@@ -22,6 +22,7 @@ use tokio::sync::{RwLock, broadcast};
 
 use crate::Outgoing;
 use crate::db;
+use crate::delivery::{check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
 
 /// How far an entry's own time may be from the server's clock.
@@ -153,6 +154,25 @@ impl CommunityService {
                     pb::event::Event::GroupBehind(pb::GroupBehind {
                         channel,
                         head_sequence: sequence,
+                    }),
+                ));
+            }
+        }
+    }
+
+    /// Tells the readers of each channel `device` may read that it can be
+    /// added now: sent when a device first publishes key packages, so a
+    /// listed device that connects after members found it had none is
+    /// added at once rather than at their next change.
+    pub fn announce_device(&self, device: &PublicKey) {
+        let views = self.views.read().expect("views lock");
+        for (&channel, readers) in &views.readers {
+            if readers.devices.contains_key(device) {
+                let _ = self.events.send(Outgoing::to_readers(
+                    readers,
+                    pb::event::Event::GroupBehind(pb::GroupBehind {
+                        channel,
+                        head_sequence: views.newest(channel).unwrap_or(0),
                     }),
                 ));
             }
@@ -398,17 +418,27 @@ impl CommunityService {
     }
 
     /// Checks an entry with the shared core and, if it replays, stores it.
-    /// `author` is the signed-in identity, which must have signed it; `ip`
-    /// is the client's address, for ban prefixes; `now` is Unix seconds.
+    /// `author` is the signed-in identity, which must have signed it, and
+    /// `device` its device; `packages`, that device's key packages, are
+    /// stored with the entry when it is the author's own and leaves the
+    /// author a member, so members told of it can add the device at once.
+    /// `ip` is the client's address, for ban prefixes; `now` is Unix
+    /// seconds.
+    #[allow(clippy::too_many_arguments)]
     pub async fn submit(
         &self,
         author: &PublicKey,
+        device: &PublicKey,
         signed: &Signed,
         claim_token: &str,
         relay: Option<&pb::Relay>,
+        packages: Option<&pb::PublishKeyPackages>,
         ip: IpAddr,
         now: u64,
     ) -> Result<pb::EntryAccepted, Failure> {
+        if let Some(p) = packages {
+            check_key_packages(&p.packages, &p.last_resort)?;
+        }
         let (entry, signer) = community::open_entry(signed).map_err(|e| match e {
             EntryError::BadSignature => ApiError::new(
                 ErrorCode::BadSignature,
@@ -445,7 +475,10 @@ impl CommunityService {
 
         let mut guard = self.state.write().await;
         let Some(c) = guard.as_mut() else {
-            return self.found(&mut guard, signed, claim_token, accepted).await;
+            let packages = packages.filter(|_| own).map(|p| (device, p));
+            return self
+                .found(&mut guard, signed, claim_token, packages, accepted)
+                .await;
         };
         if entry.sequence <= c.head_sequence {
             // A repeat of an entry already stored is accepted again, and not
@@ -480,7 +513,13 @@ impl CommunityService {
                 .into());
             }
         }
-        match self.store_entry(signed, &applied, author, ip).await {
+        let packages = packages
+            .filter(|_| own && next.is_member(author))
+            .map(|p| (device, p));
+        match self
+            .store_entry(signed, &applied, author, packages, ip)
+            .await
+        {
             Ok(()) => {
                 // Sent under the lock, so members receive entries in order.
                 let event = Outgoing::to_members(
@@ -518,12 +557,14 @@ impl CommunityService {
     }
 
     /// Stores an applied entry and what it implies (ban prefixes, the
-    /// removed member's attestation, a joiner's network) in one transaction.
+    /// removed member's attestation, a joiner's network, the submitting
+    /// device's key packages) in one transaction.
     async fn store_entry(
         &self,
         signed: &Signed,
         applied: &community::Applied,
         author: &PublicKey,
+        packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
         ip: IpAddr,
     ) -> Result<(), ServerError> {
         let mut tx = self.pool.begin().await?;
@@ -558,6 +599,9 @@ impl CommunityService {
             }
             _ => {}
         }
+        if let Some((device, p)) = packages {
+            store_key_packages(&mut tx, device, &p.packages, &p.last_resort).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -567,6 +611,7 @@ impl CommunityService {
         guard: &mut Option<Community>,
         signed: &Signed,
         claim_token: &str,
+        packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
         accepted: pb::EntryAccepted,
     ) -> Result<pb::EntryAccepted, Failure> {
         let expected = db::setting(&self.pool, CLAIM_TOKEN)
@@ -594,6 +639,11 @@ impl CommunityService {
             .execute(&mut *tx)
             .await
             .map_err(ServerError::from)?;
+        if let Some((device, p)) = packages {
+            store_key_packages(&mut tx, device, &p.packages, &p.last_resort)
+                .await
+                .map_err(ServerError::from)?;
+        }
         tx.commit().await.map_err(ServerError::from)?;
         self.track(&community, &Effect::AccessChanged);
         let event = Outgoing::to_members(

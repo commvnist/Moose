@@ -399,9 +399,11 @@ async fn handle(
                 .community
                 .submit(
                     &session.identity,
+                    &session.device,
                     &entry,
                     &s.claim_token,
                     s.relay.as_ref(),
+                    s.key_packages.as_ref(),
                     ip,
                     now_seconds(),
                 )

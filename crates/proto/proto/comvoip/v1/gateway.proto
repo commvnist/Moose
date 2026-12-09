@@ -100,6 +100,11 @@ message SubmitEntry {
   // purpose) of exactly this entry's sequence and hash, by a member before
   // and after it, that the community accepted it before.
   Relay relay = 3;
+  // The submitting device's key packages, stored with the entry when it
+  // makes or keeps the submitter a member (a Join, an UpdateIdentity that
+  // lists a new device), so members told of the entry can already add the
+  // device to channel groups. Ignored for a relayed entry.
+  PublishKeyPackages key_packages = 4;
 }
 
 message Relay {

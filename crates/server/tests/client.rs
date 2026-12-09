@@ -1,0 +1,576 @@
+//! The client engine against a real server: setting up a community from
+//! the setup link, joining it by invite, a person's second device, and
+//! encrypted text in channels whose readers change.
+//!
+//! Set COMVOIP_TEST_DATABASE_URL as tests/gateway.rs says.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use comvoip_client::{Engine, Event, Intent, Keys, Message as Text};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// One device running the engine over its own connection.
+struct Peer {
+    engine: Engine,
+    socket: Socket,
+    /// Events not yet looked for, oldest first.
+    events: Vec<Event>,
+    /// Key package requests sent.
+    claims: usize,
+}
+
+fn keys_for(person: &Person, device: &SigningKey, document: Signed) -> Keys {
+    Keys {
+        identity: SigningKey::from_seed(&person.identity.to_seed()),
+        device: SigningKey::from_seed(&device.to_seed()),
+        document,
+        certificate: issue_device_certificate(&person.identity, device.public(), "Laptop", 1),
+    }
+}
+
+/// A document listing `devices`, each certified as `document_with` does.
+fn document_listing(person: &Person, devices: &[&SigningKey], version: u64) -> Signed {
+    sign_document(
+        &person.identity,
+        &DocumentContent {
+            recovery: person.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: devices
+                .iter()
+                .map(|d| issue_device_certificate(&person.identity, d.public(), "Laptop", 1))
+                .collect(),
+            revoked: vec![],
+            version,
+        },
+    )
+}
+
+impl Peer {
+    async fn connect(server: &TestServer, keys: Keys, intent: Intent) -> Self {
+        let (socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+                .await
+                .unwrap();
+        let engine = Engine::new(keys, DOMAIN, intent).unwrap();
+        let mut peer = Peer {
+            engine,
+            socket,
+            events: Vec::new(),
+            claims: 0,
+        };
+        peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
+        peer
+    }
+
+    async fn of(server: &TestServer, person: &Person, intent: Intent) -> Self {
+        let keys = keys_for(person, &person.device, person.document(1, vec![]));
+        Self::connect(server, keys, intent).await
+    }
+
+    /// Sends what the engine queued.
+    async fn flush(&mut self) {
+        let (frames, events) = self.engine.take();
+        self.events.extend(events);
+        for frame in frames {
+            if let Some(Request::ClaimKeyPackage(_)) =
+                pb::ClientFrame::decode(frame.as_slice()).unwrap().request
+            {
+                self.claims += 1;
+            }
+            self.socket
+                .send(WsMessage::Binary(frame.into()))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Runs the connection until an event `pick` accepts, and returns it;
+    /// fails after 20 s.
+    async fn until(&mut self, pick: impl Fn(&Event) -> bool) -> Event {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            self.flush().await;
+            if let Some(i) = self.events.iter().position(&pick) {
+                return self.events.remove(i);
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no matching event within 20 s; seen {:?}",
+                self.events
+            );
+            self.step(deadline).await;
+        }
+    }
+
+    /// Runs the connection for `wait`, collecting events.
+    async fn run_for(&mut self, wait: Duration) {
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            self.flush().await;
+            self.step(deadline).await;
+        }
+    }
+
+    /// Takes one frame, or lets the engine's next wake-up pass, whichever
+    /// comes first, by `deadline` at the latest.
+    async fn step(&mut self, deadline: tokio::time::Instant) {
+        let until = match self.engine.next_wakeup() {
+            Some(at) => deadline.min(
+                tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now_ms())),
+            ),
+            None => deadline,
+        };
+        match tokio::time::timeout_at(until, self.socket.next()).await {
+            Ok(message) => {
+                if let WsMessage::Binary(bytes) =
+                    message.expect("the connection stays open").unwrap()
+                {
+                    self.engine.receive(&bytes, now_ms()).unwrap();
+                }
+            }
+            Err(_) => self.engine.tick(now_ms()),
+        }
+    }
+
+    async fn ready(&mut self, channel: u64) {
+        self.until(|e| *e == Event::ChannelReady { channel }).await;
+    }
+
+    async fn text(&mut self, channel: u64, body: &str) -> Text {
+        let Event::Message(m) = self
+            .until(|e| matches!(e, Event::Message(m) if m.channel == channel && m.text == body))
+            .await
+        else {
+            unreachable!()
+        };
+        m
+    }
+
+    async fn send(&mut self, channel: u64, body: &str) {
+        self.engine.send_text(channel, body, now_ms());
+        self.text(channel, body).await;
+    }
+
+    fn channel(&self, name: &str) -> u64 {
+        self.engine
+            .text_channels()
+            .into_iter()
+            .find(|(_, n)| n == name)
+            .unwrap_or_else(|| panic!("no channel {name}"))
+            .0
+    }
+}
+
+/// A server set up by its owner's engine from the setup link, with the
+/// invite code `welcome`, and its "#general" channel's id.
+async fn set_up() -> (TestServer, Person, Peer, u64) {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let owner = Person::new();
+    let intent = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: b"welcome".to_vec(),
+    };
+    let mut peer = Peer::of(&server, &owner, intent).await;
+    peer.until(|e| matches!(e, Event::ChannelReady { .. }))
+        .await;
+    let general = peer.channel("general");
+    (server, owner, peer, general)
+}
+
+fn joining() -> Intent {
+    Intent::Join {
+        invite_code: b"welcome".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let c = owner_peer.engine.community().unwrap();
+    assert_eq!(c.name, "Friends");
+    assert!(c.acts_as_owner(&owner.id()));
+    let kinds: Vec<_> = c
+        .channels
+        .values()
+        .map(|ch| (ch.name.clone(), ch.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("general".into(), comvoip_core::community::ChannelKind::Text),
+            (
+                "General".into(),
+                comvoip_core::community::ChannelKind::Voice
+            ),
+        ]
+    );
+    owner_peer.send(general, "first").await;
+
+    // Alice joins with the invite; the owner's device adds hers to the
+    // channel's group, and they exchange messages both ways.
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    assert!(alice_peer.engine.is_member());
+    alice_peer
+        .engine
+        .send_text(general, "hi from alice", now_ms());
+    let sent = tokio::join!(
+        alice_peer.text(general, "hi from alice"),
+        owner_peer.text(general, "hi from alice")
+    );
+    assert_eq!(sent.1.sender, alice.id());
+    assert!(!sent.1.history);
+    owner_peer
+        .engine
+        .send_text(general, "hello alice", now_ms());
+    let got = tokio::join!(
+        owner_peer.text(general, "hello alice"),
+        alice_peer.text(general, "hello alice")
+    );
+    assert_eq!(got.1.sender, owner.id());
+    // Sent before she joined, "first" is history her device holds no key
+    // for; it isn't shown (keyrings share it in a later step).
+    assert!(
+        !alice_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "first"))
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_invite_is_refused_and_leaves_no_member() {
+    let (server, _owner, _owner_peer, _) = set_up().await;
+    let mallory = Person::new();
+    let mut peer = Peer::of(
+        &server,
+        &mallory,
+        Intent::Join {
+            invite_code: b"guess".to_vec(),
+        },
+    )
+    .await;
+    peer.until(|e| matches!(e, Event::Failed { channel: None, .. }))
+        .await;
+    assert!(!peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn the_setup_link_cannot_found_a_community_twice() {
+    let (server, _owner, _peer, _) = set_up().await;
+    let other = Person::new();
+    let intent = Intent::Found {
+        claim_token: "anything".into(),
+        name: "Mine".into(),
+        invite_code: b"x".to_vec(),
+    };
+    let mut peer = Peer::of(&server, &other, intent).await;
+    peer.until(|e| matches!(e, Event::Failed { channel: None, .. }))
+        .await;
+    assert!(!peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn a_second_device_lists_itself_and_reads_what_follows() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+
+    // Her phone signs in with a newer document listing both devices; it
+    // submits the UpdateIdentity entry that lists it, and is added.
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let mut phone = Peer::connect(
+        &server,
+        keys_for(&alice, &phone_key, document),
+        Intent::SignIn,
+    )
+    .await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.ready(general)),
+    )
+    .await;
+    let listed = &phone.engine.community().unwrap().members[&alice.id()];
+    assert_eq!(listed.identity.document().devices.len(), 2);
+
+    owner_peer.engine.send_text(general, "to both", now_ms());
+    let (_, from_phone, from_laptop) = tokio::join!(
+        owner_peer.text(general, "to both"),
+        phone.text(general, "to both"),
+        laptop.text(general, "to both")
+    );
+    assert_eq!(from_phone.id, from_laptop.id);
+}
+
+#[tokio::test]
+async fn devices_racing_to_start_a_group_end_in_one() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+
+    // A new channel reaches both devices at once; both try to start its
+    // group, one wins, and the other joins from the winner's welcome.
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "random".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    let random = owner_peer.channel_after("random").await;
+    let (_, _) = tokio::join!(owner_peer.ready(random), alice_peer.ready(random));
+    alice_peer.engine.send_text(random, "one group", now_ms());
+    tokio::join!(
+        alice_peer.text(random, "one group"),
+        owner_peer.text(random, "one group")
+    );
+}
+
+#[tokio::test]
+async fn a_kicked_member_reads_nothing_sent_after() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::Kick(pb::Kick {
+                member: alice.id().to_vec(),
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    // The owner's next message waits for the group to drop her devices.
+    owner_peer.send(general, "after the kick").await;
+    alice_peer.run_for(Duration::from_secs(2)).await;
+    assert!(
+        !alice_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "after the kick"))
+    );
+}
+
+/// Runs `peer`'s connection while `work` (another peer's wait) runs.
+async fn alongside<T>(peer: &mut Peer, work: impl std::future::Future<Output = T>) -> T {
+    tokio::pin!(work);
+    loop {
+        peer.flush().await;
+        tokio::select! {
+            biased;
+            out = &mut work => return out,
+            () = peer.step(tokio::time::Instant::now() + Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+impl Peer {
+    /// Runs the connection until the log has a text channel `name`.
+    async fn channel_after(&mut self, name: &str) -> u64 {
+        loop {
+            if let Some((id, _)) = self
+                .engine
+                .text_channels()
+                .into_iter()
+                .find(|(_, n)| n == name)
+            {
+                return id;
+            }
+            self.until(|e| *e == Event::CommunityChanged).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_commit_whose_answer_is_lost_is_found_after_reconnecting() {
+    let (server, owner, mut owner_peer, _) = set_up().await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "random".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+
+    // Run until the engine sends the commit that starts the new group,
+    // send it, and drop the connection before its answer.
+    'sent: loop {
+        let message = owner_peer.socket.next().await.unwrap().unwrap();
+        if let WsMessage::Binary(bytes) = message {
+            owner_peer.engine.receive(&bytes, now_ms()).unwrap();
+        }
+        let (frames, events) = owner_peer.engine.take();
+        owner_peer.events.extend(events);
+        for frame in frames {
+            let commit = matches!(
+                pb::ClientFrame::decode(frame.as_slice()).unwrap().request,
+                Some(Request::SubmitCommit(_))
+            );
+            owner_peer
+                .socket
+                .send(WsMessage::Binary(frame.into()))
+                .await
+                .unwrap();
+            if commit {
+                break 'sent;
+            }
+        }
+    }
+    owner_peer.socket.close(None).await.unwrap();
+    // The server orders it all the same.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    owner_peer.engine.disconnected();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    owner_peer.socket = socket;
+    let random = owner_peer.channel("random");
+    owner_peer.ready(random).await;
+    owner_peer.send(random, "still mine").await;
+}
+
+#[tokio::test]
+async fn a_challenge_from_another_server_is_not_signed() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let person = Person::new();
+    let keys = keys_for(&person, &person.device, person.document(1, vec![]));
+    let mut engine = Engine::new(keys, "elsewhere.example", Intent::SignIn).unwrap();
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+            .await
+            .unwrap();
+    let Some(Ok(WsMessage::Binary(challenge))) = socket.next().await else {
+        panic!("expected a challenge")
+    };
+    let err = engine.receive(&challenge, now_ms()).unwrap_err();
+    assert!(
+        matches!(err, comvoip_client::ClientError::WrongServer { .. }),
+        "{err}"
+    );
+    assert!(engine.take().0.is_empty());
+}
+
+#[tokio::test]
+async fn a_joiner_whose_document_lists_an_unconnected_device_still_reads() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let phone = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone], 1);
+    let mut alice_peer = Peer::connect(
+        &server,
+        keys_for(&alice, &alice.device, document),
+        joining(),
+    )
+    .await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alice_peer
+        .engine
+        .send_text(general, "my phone is off", now_ms());
+    alongside(&mut owner_peer, alice_peer.text(general, "my phone is off")).await;
+}
+
+#[tokio::test]
+async fn devices_that_never_connected_are_not_asked_for_on_every_message() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let others: Vec<SigningKey> = (0..5).map(|_| SigningKey::generate()).collect();
+    let mut devices = vec![&alice.device];
+    devices.extend(&others);
+    let document = document_listing(&alice, &devices, 1);
+    let mut alice_peer = Peer::connect(
+        &server,
+        keys_for(&alice, &alice.device, document),
+        joining(),
+    )
+    .await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    let before = (owner_peer.claims, alice_peer.claims);
+    for i in 0..3 {
+        let body = format!("message {i}");
+        owner_peer.engine.send_text(general, &body, now_ms());
+        alongside(&mut owner_peer, alice_peer.text(general, &body)).await;
+        alice_peer.engine.send_text(general, &body, now_ms());
+        alongside(&mut alice_peer, owner_peer.text(general, &body)).await;
+    }
+    assert_eq!((owner_peer.claims, alice_peer.claims), before);
+}
+
+#[tokio::test]
+async fn text_for_a_voice_channel_is_refused() {
+    let (_server, _owner, mut owner_peer, _) = set_up().await;
+    let voice = *owner_peer
+        .engine
+        .community()
+        .unwrap()
+        .channels
+        .iter()
+        .find(|(_, c)| c.kind == comvoip_core::community::ChannelKind::Voice)
+        .unwrap()
+        .0;
+    owner_peer.engine.send_text(voice, "hello?", now_ms());
+    owner_peer
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == voice))
+        .await;
+}
+
+#[tokio::test]
+async fn a_listed_device_that_connects_later_is_added_and_reads_what_follows() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 1);
+    let mut laptop = Peer::connect(
+        &server,
+        keys_for(&alice, &alice.device, document.clone()),
+        joining(),
+    )
+    .await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    // A message while her phone has never connected: its claim finds no
+    // key package.
+    owner_peer.send(general, "phone off").await;
+    alongside(&mut owner_peer, laptop.text(general, "phone off")).await;
+
+    let mut phone = Peer::connect(
+        &server,
+        keys_for(&alice, &phone_key, document),
+        Intent::SignIn,
+    )
+    .await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.ready(general)),
+    )
+    .await;
+    owner_peer.engine.send_text(general, "phone on", now_ms());
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.text(general, "phone on")),
+    )
+    .await;
+}

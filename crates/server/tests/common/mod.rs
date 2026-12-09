@@ -331,6 +331,7 @@ impl Client {
             entry: Some(entry),
             claim_token: token.into(),
             relay: None,
+            key_packages: None,
         });
         self.request(request).await.map(|r| match r {
             Reply::EntryAccepted(a) => a,
@@ -349,6 +350,7 @@ impl Client {
             entry: Some(entry),
             claim_token: String::new(),
             relay: Some(relay),
+            key_packages: None,
         });
         self.request(request).await.map(|r| match r {
             Reply::EntryAccepted(a) => a,

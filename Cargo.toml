@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/core", "crates/server", "crates/wasm"]
+members = ["crates/proto", "crates/core", "crates/client", "crates/server", "crates/wasm"]
 
 [workspace.package]
 edition = "2024"
@@ -10,6 +10,7 @@ version = "0.1.0"
 [workspace.dependencies]
 comvoip-proto = { path = "crates/proto" }
 comvoip-core = { path = "crates/core" }
+comvoip-client = { path = "crates/client" }
 ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

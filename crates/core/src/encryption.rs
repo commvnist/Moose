@@ -894,6 +894,13 @@ impl Group {
         self.keep_epoch_key(&device.provider)
     }
 
+    /// Removes a group this device started whose first commit lost the
+    /// race to another device's, so the winner's welcome to the same group
+    /// id can be joined.
+    pub fn delete(mut self, device: &Device) -> Result<(), EncryptionError> {
+        self.mls.delete(device.provider.storage()).map_err(mls)
+    }
+
     /// Drops this device's own commit that the server refused.
     pub fn discard_own_commit(&mut self, device: &Device) -> Result<(), EncryptionError> {
         self.mls

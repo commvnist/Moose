@@ -115,48 +115,26 @@ impl Delivery {
         if !community.is_member(&session.identity).await {
             return Err(ApiError::not_a_member().into());
         }
-        if packages.len() > MAX_KEY_PACKAGES as usize {
-            return Err(too_large().into());
-        }
-        if packages
-            .iter()
-            .any(|p| p.is_empty() || p.len() > MAX_KEY_PACKAGE_BYTES)
-            || last_resort.len() > MAX_KEY_PACKAGE_BYTES
-        {
-            return Err(ApiError::malformed().into());
-        }
-        let device = session.device.as_bytes().as_slice();
+        check_key_packages(packages, last_resort)?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        for package in packages {
-            sqlx::query("INSERT INTO key_packages (device_key, package) VALUES ($1, $2)")
-                .bind(device)
-                .bind(package)
-                .execute(&mut *tx)
-                .await
-                .map_err(ServerError::from)?;
-        }
-        if !last_resort.is_empty() {
-            sqlx::query(
-                "INSERT INTO key_packages (device_key, package, last_resort) VALUES ($1, $2, true)
-                 ON CONFLICT (device_key) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
-            )
-            .bind(device)
-            .bind(last_resort)
-            .execute(&mut *tx)
-            .await
-            .map_err(ServerError::from)?;
-        }
-        sqlx::query(
-            "DELETE FROM key_packages WHERE device_key = $1 AND NOT last_resort AND id NOT IN
-               (SELECT id FROM key_packages WHERE device_key = $1 AND NOT last_resort
-                ORDER BY id DESC LIMIT $2)",
+        let had: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE device_key = $1 AND last_resort)",
         )
-        .bind(device)
-        .bind(MAX_KEY_PACKAGES)
-        .execute(&mut *tx)
+        .bind(session.device.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
         .await
         .map_err(ServerError::from)?;
+        store_key_packages(&mut tx, &session.device, packages, last_resort)
+            .await
+            .map_err(ServerError::from)?;
         tx.commit().await.map_err(ServerError::from)?;
+        // Only a device's first last-resort package is news, since claims
+        // never remove it: announcing every publish, or one after its
+        // other packages were claimed, would let any member make every
+        // reader ask again at will.
+        if !had && !last_resort.is_empty() {
+            community.announce_device(&session.device);
+        }
         Ok(())
     }
 
@@ -634,4 +612,58 @@ impl Delivery {
             .await?;
         Ok(())
     }
+}
+
+/// Refuses more packages than a device keeps, or any empty or oversized.
+pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<(), ApiError> {
+    if packages.len() > MAX_KEY_PACKAGES as usize {
+        return Err(too_large());
+    }
+    if packages
+        .iter()
+        .any(|p| p.is_empty() || p.len() > MAX_KEY_PACKAGE_BYTES)
+        || last_resort.len() > MAX_KEY_PACKAGE_BYTES
+    {
+        return Err(ApiError::malformed());
+    }
+    Ok(())
+}
+
+/// Stores `device`'s key packages, checked by [`check_key_packages`], in
+/// `tx`: keeps its newest 100, and replaces its last-resort package when
+/// one is given.
+pub async fn store_key_packages(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    device: &PublicKey,
+    packages: &[Vec<u8>],
+    last_resort: &[u8],
+) -> Result<(), sqlx::Error> {
+    let device = device.as_bytes().as_slice();
+    for package in packages {
+        sqlx::query("INSERT INTO key_packages (device_key, package) VALUES ($1, $2)")
+            .bind(device)
+            .bind(package)
+            .execute(&mut **tx)
+            .await?;
+    }
+    if !last_resort.is_empty() {
+        sqlx::query(
+            "INSERT INTO key_packages (device_key, package, last_resort) VALUES ($1, $2, true)
+             ON CONFLICT (device_key) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
+        )
+        .bind(device)
+        .bind(last_resort)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query(
+        "DELETE FROM key_packages WHERE device_key = $1 AND NOT last_resort AND id NOT IN
+           (SELECT id FROM key_packages WHERE device_key = $1 AND NOT last_resort
+            ORDER BY id DESC LIMIT $2)",
+    )
+    .bind(device)
+    .bind(MAX_KEY_PACKAGES)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }

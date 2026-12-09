@@ -1,0 +1,1522 @@
+//! The ComVOIP client engine: one device's connection to one community
+//! server, without any I/O of its own.
+//!
+//! The caller opens a WebSocket to `wss://{server}/v1/gateway`, passes each
+//! binary frame it receives to [`Engine::receive`], and sends every frame
+//! [`Engine::take`] returns, in order; [`Engine::take`] also returns what
+//! the person should see ([`Event`]). The engine signs in, founds the
+//! community with the setup link's token or joins it with an invite,
+//! lists a new device in the log, replays the log, keeps one MLS group per
+//! readable text channel in step with it, and seals and opens messages.
+//! The web app runs it in a worker; tests run it against a real server.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
+use comvoip_core::encryption::{
+    Device, EncryptionError, Group, Head, ReaderTracker, Readers, channel_group_id,
+};
+use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
+use comvoip_core::permissions::Permissions;
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{
+    self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
+    response::Result as Reply, server_frame::Frame,
+};
+
+/// Key packages published at a time; a device keeps up to 100 on the
+/// server, and each add to a channel group takes one.
+const KEY_PACKAGES: usize = 10;
+/// Entries asked for at once (the server's most).
+const ENTRIES_PAGE: u32 = 500;
+/// Messages of history loaded when a channel opens.
+const HISTORY_PAGE: u32 = 50;
+/// Requests sent per second at most, and in a burst: below the server's
+/// per-connection limit (20 a second, bursts of 60), so a sign-in to a
+/// community with many channels is paced rather than refused.
+const REQUESTS_PER_SECOND: f64 = 15.0;
+const REQUEST_BURST: f64 = 40.0;
+/// How long a request the server refused as too fast waits to go again.
+const RATE_LIMITED_WAIT_MS: u64 = 1_000;
+/// How long a device whose key package request found none (one listed in
+/// a document but never connected to this server) is left out of the
+/// devices to add, so each sync doesn't ask for it again.
+const UNCLAIMABLE_WAIT_MS: u64 = 60_000;
+/// How many of a group's newest commits are searched for a welcome that
+/// adds this device.
+const WELCOME_SEARCH: u64 = 20;
+/// Messages kept per channel while its group can't open them yet; past
+/// this the oldest are dropped (history brings them back once it can).
+const MAX_EARLY: usize = 500;
+
+/// This device's keys and the identity document that lists it.
+pub struct Keys {
+    pub identity: SigningKey,
+    pub device: SigningKey,
+    /// The identity document, signed by `identity`, listing `device`.
+    pub document: Signed,
+    /// `device`'s certificate, signed by `identity`.
+    pub certificate: Signed,
+}
+
+/// What signing in should lead to when this identity is not yet a member.
+#[derive(Clone, Debug)]
+pub enum Intent {
+    /// Only sign in; a non-member stays one.
+    SignIn,
+    /// Found the community with the setup link's claim token, then create
+    /// "#general", the "General" voice channel and an invite with `invite_code`.
+    Found {
+        claim_token: String,
+        name: String,
+        invite_code: Vec<u8>,
+    },
+    /// Join with an invite's secret code.
+    Join { invite_code: Vec<u8> },
+}
+
+/// What the person should see.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// Signed in; `member` is false until a join or founding lands.
+    SignedIn {
+        member: bool,
+    },
+    /// The log moved: names, channels, members or permissions may differ.
+    CommunityChanged,
+    /// A channel's group holds this device: messages can be sent and read.
+    ChannelReady {
+        channel: Id,
+    },
+    Message(Message),
+    /// Something failed that the person should know of, with what to do.
+    Failed {
+        channel: Option<Id>,
+        message: String,
+    },
+}
+
+/// A message that opened, from history or as it arrived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub channel: Id,
+    /// The server's id, ordering messages within the community.
+    pub id: u64,
+    pub sender: PublicKey,
+    pub device: PublicKey,
+    /// When the sender sealed it, Unix seconds, by the sender's clock.
+    pub sent_at: u64,
+    /// When the server stored it, Unix seconds.
+    pub server_time: u64,
+    pub text: String,
+    /// Loaded from history rather than received live.
+    pub history: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("the server sent a frame that doesn't decode")]
+    Malformed,
+    #[error("the server signed in as {got}, not {expected}")]
+    WrongServer { expected: String, got: String },
+    #[error(transparent)]
+    Encryption(#[from] EncryptionError),
+}
+
+/// A request in flight, with what its answer continues.
+#[derive(Debug)]
+enum Pending {
+    Auth,
+    Head,
+    Entries,
+    Submit(Signed),
+    Publish,
+    Commits { channel: Id, searching: bool },
+    Welcome { channel: Id, rest: Vec<u64> },
+    Claim { channel: Id, device: PublicKey },
+    Commit { channel: Id },
+    Send { channel: Id },
+    History { channel: Id },
+}
+
+/// A channel's group and the work queued on it.
+#[derive(Default)]
+struct Channel {
+    group: Option<Group>,
+    /// The group was created here and its first commit isn't ordered yet;
+    /// losing that race drops it.
+    unordered: bool,
+    /// A step (fetching commits, claiming packages, committing, sending)
+    /// is in flight; another sync waits for it.
+    busy: bool,
+    /// Something happened while busy that needs another sync.
+    again: bool,
+    /// This device's commit sent and not yet answered: after a lost
+    /// answer, finding it among the group's commits merges it.
+    sent_commit: Option<Vec<u8>>,
+    /// Key packages claimed for the commit being prepared.
+    claims: BTreeMap<PublicKey, Option<Vec<u8>>>,
+    /// Texts waiting to be sealed and sent, oldest first.
+    outbox: VecDeque<String>,
+    /// Messages that arrived before the group could open them.
+    early: Vec<pb::StoredMessage>,
+    ready: bool,
+    /// Message ids already shown.
+    seen: BTreeSet<u64>,
+}
+
+pub struct Engine {
+    keys: Keys,
+    device: Device,
+    server_name: String,
+    intent: Intent,
+    signed_in: bool,
+    member: bool,
+    /// The log, entry `i` at sequence `i`, and its replay.
+    log: Vec<Signed>,
+    community: Option<Community>,
+    tracker: ReaderTracker,
+    /// Each channel's readers after every entry that changed them, oldest
+    /// first, so a commit's readers can be found for the head it names.
+    readers: BTreeMap<Id, Vec<Readers>>,
+    channels: BTreeMap<Id, Channel>,
+    /// Requests sent and not yet answered, kept whole to send again if the
+    /// server refuses one as too fast.
+    requests: HashMap<u64, (Pending, Request)>,
+    /// Requests waiting for the rate allowance, each with the earliest
+    /// time (ms) it may go.
+    queue: VecDeque<(u64, Pending, Request)>,
+    tokens: f64,
+    refilled_ms: u64,
+    /// Devices whose key package request found none, with when (ms).
+    unclaimable: HashMap<PublicKey, u64>,
+    next_id: u64,
+    /// Changes to sign and submit, one at a time, on top of the log.
+    changes: VecDeque<Change>,
+    submitting: bool,
+    /// The change at the front was refused once and is being signed again.
+    retried: bool,
+    fetching_entries: bool,
+    /// Whether this connection has published key packages.
+    published: bool,
+    /// Unix seconds and milliseconds, as last given.
+    now: u64,
+    now_ms: u64,
+    out: Vec<Vec<u8>>,
+    events: Vec<Event>,
+}
+
+impl Engine {
+    /// An engine for this device on `server_name` (the domain it connects
+    /// to), set to `intent`.
+    pub fn new(keys: Keys, server_name: &str, intent: Intent) -> Result<Self, ClientError> {
+        let device = Device::new(
+            SigningKey::from_seed(&keys.device.to_seed()),
+            keys.certificate.clone(),
+        )?;
+        Ok(Self {
+            keys,
+            device,
+            server_name: server_name.to_owned(),
+            intent,
+            signed_in: false,
+            member: false,
+            log: Vec::new(),
+            community: None,
+            tracker: ReaderTracker::default(),
+            readers: BTreeMap::new(),
+            channels: BTreeMap::new(),
+            requests: HashMap::new(),
+            queue: VecDeque::new(),
+            tokens: REQUEST_BURST,
+            refilled_ms: 0,
+            unclaimable: HashMap::new(),
+            next_id: 1,
+            changes: VecDeque::new(),
+            submitting: false,
+            retried: false,
+            fetching_entries: false,
+            published: false,
+            now: 0,
+            now_ms: 0,
+            out: Vec::new(),
+            events: Vec::new(),
+        })
+    }
+
+    /// Frames to send, in order, and events to show, since the last call.
+    pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
+        (
+            std::mem::take(&mut self.out),
+            std::mem::take(&mut self.events),
+        )
+    }
+
+    /// The community as this device's log replays, once known.
+    pub fn community(&self) -> Option<&Community> {
+        self.community.as_ref()
+    }
+
+    pub fn identity(&self) -> PublicKey {
+        self.keys.identity.public()
+    }
+
+    pub fn is_member(&self) -> bool {
+        self.member
+    }
+
+    /// The text channels this identity may view, by position then id.
+    pub fn text_channels(&self) -> Vec<(Id, String)> {
+        let Some(c) = &self.community else {
+            return Vec::new();
+        };
+        let me = self.identity();
+        let mut list: Vec<_> = c
+            .channels
+            .iter()
+            .filter(|(id, ch)| {
+                ch.kind == comvoip_core::community::ChannelKind::Text
+                    && c.channel_permissions(&me, **id, self.now)
+                        .contains(Permissions::VIEW_CHANNEL)
+            })
+            .map(|(id, ch)| (ch.position, *id, ch.name.clone()))
+            .collect();
+        list.sort();
+        list.into_iter().map(|(_, id, name)| (id, name)).collect()
+    }
+
+    /// The connection closed: forgets what was in flight. Call before
+    /// passing frames from a new connection.
+    pub fn disconnected(&mut self) {
+        self.requests.clear();
+        self.queue.clear();
+        // An announcement may have been missed while away.
+        self.unclaimable.clear();
+        self.signed_in = false;
+        self.submitting = false;
+        self.fetching_entries = false;
+        self.published = false;
+        for channel in self.channels.values_mut() {
+            channel.busy = false;
+            channel.claims.clear();
+        }
+    }
+
+    /// Queues `text` for `channel`; it is sealed and sent once the
+    /// channel's group is in step with the log. A channel that isn't a
+    /// text channel this identity may view in the log as replayed so far
+    /// (any channel, before the log loads) gets [`Event::Failed`] at once
+    /// instead.
+    pub fn send_text(&mut self, channel: Id, text: &str, now_ms: u64) {
+        self.set_time(now_ms);
+        if !self.text_channels().iter().any(|(id, _)| *id == channel) {
+            return self.fail(Some(channel), "Messages can't be sent here.");
+        }
+        self.channels
+            .entry(channel)
+            .or_default()
+            .outbox
+            .push_back(text.to_owned());
+        self.sync_channel(channel);
+        self.pump();
+    }
+
+    /// When [`Engine::tick`] should next be called (Unix ms): requests
+    /// are waiting for the rate allowance. None when nothing waits.
+    pub fn next_wakeup(&self) -> Option<u64> {
+        let token_at = if self.tokens >= 1.0 {
+            self.refilled_ms
+        } else {
+            let wait = (1.0 - self.tokens) / REQUESTS_PER_SECOND * 1000.0;
+            self.refilled_ms + wait.ceil() as u64
+        };
+        self.queue
+            .iter()
+            .map(|(not_before, _, _)| (*not_before).max(token_at))
+            .min()
+    }
+
+    /// Lets time pass: sends requests whose turn has come.
+    pub fn tick(&mut self, now_ms: u64) {
+        self.set_time(now_ms);
+        self.pump();
+    }
+
+    fn set_time(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+        self.now = self.now_ms / 1000;
+    }
+
+    /// Takes one frame from the server; `now_ms` is Unix milliseconds.
+    /// After an error the connection's state is unknown: call
+    /// [`Engine::disconnected`] and connect again.
+    pub fn receive(&mut self, frame: &[u8], now_ms: u64) -> Result<(), ClientError> {
+        self.set_time(now_ms);
+        let result = self.receive_frame(frame);
+        self.pump();
+        result
+    }
+
+    fn receive_frame(&mut self, frame: &[u8]) -> Result<(), ClientError> {
+        let frame = pb::ServerFrame::decode(frame).map_err(|_| ClientError::Malformed)?;
+        match frame.frame {
+            Some(Frame::Challenge(c)) => self.challenged(c),
+            Some(Frame::Response(r)) => {
+                let Some((pending, request)) = self.requests.remove(&r.request_id) else {
+                    return Ok(());
+                };
+                match r.result {
+                    Some(Reply::Error(e))
+                        if e.code == ErrorCode::RateLimited as i32
+                            && !matches!(pending, Pending::Auth) =>
+                    {
+                        // Sent again once the server's allowance refills.
+                        self.tokens = 0.0;
+                        let at = self.now_ms + RATE_LIMITED_WAIT_MS;
+                        self.queue.push_back((at, pending, request));
+                        Ok(())
+                    }
+                    Some(Reply::Error(e)) => self.failed(pending, e),
+                    Some(reply) => self.answered(pending, reply),
+                    None => Err(ClientError::Malformed),
+                }
+            }
+            Some(Frame::Event(e)) => {
+                self.event(e.event);
+                Ok(())
+            }
+            None => Err(ClientError::Malformed),
+        }
+    }
+
+    // -- Requests -----------------------------------------------------------
+
+    /// Queues a request; [`Engine::pump`] sends it within the rate.
+    fn request(&mut self, pending: Pending, request: Request) {
+        self.queue.push_back((0, pending, request));
+    }
+
+    /// Sends queued requests, oldest first, as the rate allows.
+    fn pump(&mut self) {
+        let elapsed = self.now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
+        self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
+        self.refilled_ms = self.now_ms;
+        while self.tokens >= 1.0 {
+            let Some(i) = self.queue.iter().position(|(at, _, _)| *at <= self.now_ms) else {
+                return;
+            };
+            let (_, pending, request) = self.queue.remove(i).expect("found above");
+            self.tokens -= 1.0;
+            let id = self.next_id;
+            self.next_id += 1;
+            self.out.push(
+                pb::ClientFrame {
+                    request_id: id,
+                    request: Some(request.clone()),
+                }
+                .encode_to_vec(),
+            );
+            self.requests.insert(id, (pending, request));
+        }
+    }
+
+    fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
+        self.events.push(Event::Failed {
+            channel,
+            message: message.into(),
+        });
+    }
+
+    fn challenged(&mut self, c: pb::Challenge) -> Result<(), ClientError> {
+        // A signature names the server, so it can't be replayed to another.
+        if c.server_name != self.server_name {
+            return Err(ClientError::WrongServer {
+                expected: self.server_name.clone(),
+                got: c.server_name,
+            });
+        }
+        let signature = self.keys.device.sign(
+            Purpose::LoginChallenge,
+            pb::LoginChallenge {
+                nonce: c.nonce,
+                server_name: c.server_name,
+            }
+            .encode_to_vec(),
+        );
+        self.request(
+            Pending::Auth,
+            Request::Auth(pb::Auth {
+                identity_document: Some(self.keys.document.clone()),
+                device_key: self.keys.device.public().to_vec(),
+                challenge_signature: Some(signature),
+            }),
+        );
+        Ok(())
+    }
+
+    fn answered(&mut self, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+        match (pending, reply) {
+            (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
+            (Pending::Head, Reply::Head(head)) => self.join_at(head),
+            (Pending::Entries, Reply::Entries(e)) => self.entries(e),
+            (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
+                self.submitting = false;
+                self.retried = false;
+                let changed = self.take_entry(&entry);
+                self.after_entry(changed);
+            }
+            (Pending::Publish, Reply::Ok(_)) => {}
+            (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
+                self.commits(channel, searching, c)?;
+            }
+            (Pending::Welcome { channel, rest }, Reply::Welcome(w)) => {
+                self.welcome(channel, rest, &w.welcome);
+            }
+            (Pending::Claim { channel, device }, Reply::KeyPackage(p)) => {
+                self.claimed(channel, device, Some(p.package))?;
+            }
+            (Pending::Commit { channel }, Reply::CommitAccepted(_)) => {
+                let ch = self.channels.entry(channel).or_default();
+                if let Some(group) = &mut ch.group {
+                    group.merge_own_commit(&self.device)?;
+                }
+                ch.sent_commit = None;
+                ch.unordered = false;
+                ch.busy = false;
+                self.sync_channel(channel);
+            }
+            (Pending::Send { channel }, Reply::MessageAccepted(a)) => {
+                let ch = self.channels.entry(channel).or_default();
+                ch.busy = false;
+                if let Some(text) = ch.outbox.pop_front()
+                    && ch.seen.insert(a.id)
+                {
+                    self.events.push(Event::Message(Message {
+                        channel,
+                        id: a.id,
+                        sender: self.keys.identity.public(),
+                        device: self.keys.device.public(),
+                        sent_at: self.now,
+                        server_time: a.server_time,
+                        text,
+                        history: false,
+                    }));
+                }
+                self.sync_channel(channel);
+            }
+            (Pending::History { channel }, Reply::Messages(m)) => {
+                self.history(channel, m.messages);
+            }
+            _ => return Err(ClientError::Malformed),
+        }
+        Ok(())
+    }
+
+    fn failed(&mut self, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+        let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+        match pending {
+            Pending::Auth | Pending::Head | Pending::Publish | Pending::Entries => {
+                self.fetching_entries = false;
+                self.fail(None, e.message);
+            }
+            Pending::Submit(entry) => {
+                self.submitting = false;
+                let change = open_change(&entry).filter(|_| self.member && !self.retried);
+                if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
+                    (change, code)
+                {
+                    // Perhaps another entry landed first: catch up, then
+                    // sign it once more on top of the new head.
+                    self.retried = true;
+                    self.changes.push_front(change);
+                    self.fetch_entries();
+                } else {
+                    self.retried = false;
+                    self.changes.clear();
+                    self.fail(None, e.message);
+                }
+            }
+            Pending::Commits { channel, .. } | Pending::History { channel } => {
+                self.idle(channel);
+                self.fail(Some(channel), e.message);
+            }
+            Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
+            Pending::Claim { channel, device } => self.claimed(channel, device, None)?,
+            Pending::Commit { channel } => {
+                let ch = self.channels.entry(channel).or_default();
+                ch.sent_commit = None;
+                if let Some(group) = &mut ch.group {
+                    group.discard_own_commit(&self.device)?;
+                }
+                if ch.unordered {
+                    // Another device started the group first.
+                    ch.unordered = false;
+                    if let Some(group) = ch.group.take() {
+                        group.delete(&self.device)?;
+                    }
+                }
+                ch.busy = false;
+                match code {
+                    ErrorCode::StaleEpoch | ErrorCode::StaleHead => {
+                        if code == ErrorCode::StaleHead {
+                            self.fetch_entries();
+                        }
+                        self.sync_channel(channel);
+                    }
+                    _ => {
+                        self.idle(channel);
+                        self.fail(Some(channel), e.message);
+                    }
+                }
+            }
+            Pending::Send { channel } => {
+                let ch = self.channels.entry(channel).or_default();
+                ch.busy = false;
+                match code {
+                    // The group moved or must follow the log first; the
+                    // text stays queued and is sealed again.
+                    ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
+                        ch.again = true;
+                        self.sync_channel(channel);
+                    }
+                    _ => {
+                        ch.outbox.pop_front();
+                        self.fail(Some(channel), e.message);
+                        self.sync_channel(channel);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -- Signing in and the log ---------------------------------------------
+
+    fn ready(&mut self, ready: pb::Ready) {
+        self.signed_in = true;
+        self.member = ready.member;
+        self.events.push(Event::SignedIn {
+            member: ready.member,
+        });
+        if ready.member {
+            self.fetch_entries();
+            return;
+        }
+        match self.intent.clone() {
+            Intent::Found {
+                claim_token,
+                name,
+                invite_code,
+            } if ready.needs_founding => {
+                let found = sign_entry(
+                    &self.keys.identity,
+                    0,
+                    None,
+                    self.now,
+                    Change::Found(pb::Found {
+                        name,
+                        owner_document: Some(self.keys.document.clone()),
+                    }),
+                );
+                self.changes.extend([
+                    Change::CreateChannel(pb::CreateChannel {
+                        kind: pb::ChannelKind::Text.into(),
+                        name: "general".into(),
+                        ..Default::default()
+                    }),
+                    Change::CreateChannel(pb::CreateChannel {
+                        kind: pb::ChannelKind::Voice.into(),
+                        name: "General".into(),
+                        position: 1,
+                        ..Default::default()
+                    }),
+                    Change::CreateInvite(pb::CreateInvite {
+                        code_hash: comvoip_core::community::invite_code_hash(&invite_code).to_vec(),
+                        expires_at: 0,
+                        max_uses: 0,
+                    }),
+                ]);
+                self.submit(found, claim_token);
+            }
+            Intent::Found { .. } => {
+                self.fail(
+                    None,
+                    "This server is already set up. Ask its owner for an invite.",
+                );
+            }
+            Intent::Join { .. } => self.request(Pending::Head, Request::GetHead(pb::GetHead {})),
+            Intent::SignIn => {}
+        }
+    }
+
+    /// Signs the Join on top of the head the server gave.
+    fn join_at(&mut self, head: pb::Head) {
+        let Intent::Join { invite_code } = self.intent.clone() else {
+            return;
+        };
+        let Ok(previous) = head.hash.try_into() else {
+            return self.fail(None, "The server sent an invalid log head.");
+        };
+        let entry = sign_entry(
+            &self.keys.identity,
+            head.sequence + 1,
+            Some(previous),
+            self.now,
+            Change::Join(pb::Join {
+                invite_code,
+                identity_document: Some(self.keys.document.clone()),
+            }),
+        );
+        self.submit(entry, String::new());
+    }
+
+    /// Submits an entry, carrying this device's key packages when the
+    /// entry is what makes the device a reader.
+    fn submit(&mut self, entry: Signed, claim_token: String) {
+        let key_packages = match open_change(&entry) {
+            Some(Change::Found(_) | Change::Join(_) | Change::UpdateIdentity(_)) => {
+                self.published = true;
+                self.key_packages()
+            }
+            _ => None,
+        };
+        self.submitting = true;
+        self.request(
+            Pending::Submit(entry.clone()),
+            Request::SubmitEntry(pb::SubmitEntry {
+                entry: Some(entry),
+                claim_token,
+                relay: None,
+                key_packages,
+            }),
+        );
+    }
+
+    fn key_packages(&mut self) -> Option<pb::PublishKeyPackages> {
+        let packages: Result<Vec<_>, _> = (0..KEY_PACKAGES)
+            .map(|_| self.device.key_package())
+            .collect();
+        match (packages, self.device.last_resort_key_package()) {
+            (Ok(packages), Ok(last_resort)) => Some(pb::PublishKeyPackages {
+                packages,
+                last_resort,
+            }),
+            _ => {
+                self.fail(None, "Couldn't make this device's encryption keys.");
+                None
+            }
+        }
+    }
+
+    /// Signs and submits the next queued change on top of the log.
+    fn submit_next(&mut self) {
+        if self.submitting || self.fetching_entries {
+            return;
+        }
+        let Some(change) = self.changes.pop_front() else {
+            return;
+        };
+        let Some(c) = &self.community else {
+            self.changes.push_front(change);
+            return;
+        };
+        let entry = sign_entry(
+            &self.keys.identity,
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            self.now,
+            change,
+        );
+        self.submit(entry, String::new());
+    }
+
+    fn fetch_entries(&mut self) {
+        if self.fetching_entries {
+            return;
+        }
+        self.fetching_entries = true;
+        let (after, from_start) = match &self.community {
+            Some(c) => (c.head_sequence, false),
+            None => (0, true),
+        };
+        self.request(
+            Pending::Entries,
+            Request::GetEntries(pb::GetEntries {
+                after,
+                from_start,
+                limit: ENTRIES_PAGE,
+            }),
+        );
+    }
+
+    fn entries(&mut self, e: pb::Entries) {
+        self.fetching_entries = false;
+        let got = e.entries.len();
+        for entry in &e.entries {
+            let _ = self.take_entry(entry);
+        }
+        let behind = match (&self.community, &e.head) {
+            (Some(c), Some(head)) => c.head_sequence < head.sequence,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if behind && got > 0 {
+            return self.fetch_entries();
+        }
+        self.caught_up();
+    }
+
+    /// The log reaches the server's head: list this device if the log
+    /// doesn't yet, publish key packages, bring every channel in step, and
+    /// submit what is queued.
+    fn caught_up(&mut self) {
+        let me = self.identity();
+        let Some(c) = &self.community else { return };
+        self.member = c.is_member(&me);
+        if !self.member {
+            return;
+        }
+        let listed = c.members[&me]
+            .identity
+            .document()
+            .devices
+            .iter()
+            .any(|d| d.device_key == self.keys.device.public());
+        if !listed && !self.queued_identity_update() {
+            // Only devices the log lists can read channels.
+            self.changes
+                .push_front(Change::UpdateIdentity(pb::UpdateIdentity {
+                    document: Some(self.keys.document.clone()),
+                }));
+        } else if listed && !self.published {
+            self.published = true;
+            if let Some(p) = self.key_packages() {
+                self.request(Pending::Publish, Request::PublishKeyPackages(p));
+            }
+        }
+        self.submit_next();
+        // An unlisted device is refused every channel until its entry lands.
+        if listed {
+            for (id, _) in self.text_channels() {
+                self.sync_channel(id);
+            }
+        }
+    }
+
+    fn queued_identity_update(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|c| matches!(c, Change::UpdateIdentity(_)))
+    }
+
+    /// Applies one entry from the server: the next in sequence is replayed,
+    /// a repeat is ignored, and a gap is filled by fetching.
+    /// Returns the channels whose readers it changed.
+    fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
+        let sequence = self.log.len() as u64;
+        let Some(next) = open_sequence(entry) else {
+            return Vec::new();
+        };
+        if next < sequence {
+            return Vec::new();
+        }
+        if next > sequence {
+            self.fetch_entries();
+            return Vec::new();
+        }
+        let applied = match &mut self.community {
+            None => Community::found(entry).map(|(c, _)| {
+                self.community = Some(c);
+                Effect::AccessChanged
+            }),
+            Some(c) => c.apply(entry).map(|a| a.effect),
+        };
+        let effect = match applied {
+            Ok(effect) => effect,
+            Err(e) => {
+                self.refused_entry(e);
+                return Vec::new();
+            }
+        };
+        self.log.push(entry.clone());
+        let c = self.community.as_ref().expect("applied above");
+        let changed = self.tracker.observe(c, &effect, &|_| None);
+        for channel in &changed {
+            let readers = self.tracker.readers[channel].clone();
+            self.readers.entry(*channel).or_default().push(readers);
+        }
+        self.events.push(Event::CommunityChanged);
+        changed
+    }
+
+    /// After one entry: becoming a member starts everything; otherwise the
+    /// channels whose readers changed follow, and queued changes go on.
+    fn after_entry(&mut self, changed: Vec<Id>) {
+        let me = self.identity();
+        if !self.member && self.community.as_ref().is_some_and(|c| c.is_member(&me)) {
+            return self.caught_up();
+        }
+        for channel in changed {
+            self.sync_channel(channel);
+        }
+        self.submit_next();
+    }
+
+    fn refused_entry(&mut self, e: EntryError) {
+        self.fail(
+            None,
+            format!("The server sent a change that doesn't follow the community's rules ({e})."),
+        );
+    }
+
+    /// The readers of `channel` at log sequence `sequence`.
+    fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
+        let entry = self.log.get(usize::try_from(sequence).ok()?)?;
+        let mut readers = self
+            .readers
+            .get(&channel)?
+            .iter()
+            .rev()
+            .find(|r| r.head.sequence <= sequence)?
+            .clone();
+        readers.head = Head {
+            sequence,
+            hash: entry_hash(entry),
+        };
+        Some(readers)
+    }
+
+    fn current_readers(&self, channel: Id) -> Option<Readers> {
+        self.readers_at(channel, self.community.as_ref()?.head_sequence)
+    }
+
+    // -- Events ---------------------------------------------------------------
+
+    fn event(&mut self, event: Option<pb::event::Event>) {
+        use pb::event::Event as E;
+        match event {
+            // While fetching, the fetch brings it.
+            Some(E::EntryAppended(entry)) if !self.fetching_entries => {
+                let changed = self.take_entry(&entry);
+                self.after_entry(changed);
+            }
+            Some(E::GroupBehind(b)) => {
+                // Readers changed, or a device that had no key packages
+                // published some: ask for every missing device again.
+                self.unclaimable.clear();
+                if self.community.as_ref().map(|c| c.head_sequence) < Some(b.head_sequence) {
+                    self.fetch_entries();
+                }
+                self.sync_channel(b.channel);
+            }
+            Some(E::Commit(c)) => self.sync_channel(c.channel),
+            Some(E::Message(m)) => self.arrived(m, true),
+            _ => {}
+        }
+    }
+
+    // -- Channel groups -------------------------------------------------------
+
+    /// Brings `channel`'s group in step with the server and the log, then
+    /// sends what is queued. One step runs at a time per channel.
+    fn sync_channel(&mut self, channel: Id) {
+        if !self.member || !self.signed_in {
+            return;
+        }
+        // Voice channels carry no messages; their call keys come later.
+        let text = self
+            .community
+            .as_ref()
+            .and_then(|c| c.channels.get(&channel))
+            .is_some_and(|ch| ch.kind == comvoip_core::community::ChannelKind::Text);
+        if !text {
+            return;
+        }
+        let ch = self.channels.entry(channel).or_default();
+        if ch.busy {
+            ch.again = true;
+            return;
+        }
+        ch.busy = true;
+        ch.again = false;
+        let from_epoch = ch.group.as_ref().map_or(0, Group::epoch);
+        self.request(
+            Pending::Commits {
+                channel,
+                searching: false,
+            },
+            Request::GetCommits(pb::GetCommits {
+                channel,
+                from_epoch,
+                limit: 0,
+            }),
+        );
+    }
+
+    /// The step ended: runs another sync if one was asked for meanwhile.
+    fn idle(&mut self, channel: Id) {
+        let ch = self.channels.entry(channel).or_default();
+        ch.busy = false;
+        if ch.again {
+            self.sync_channel(channel);
+        }
+    }
+
+    fn commits(
+        &mut self,
+        channel: Id,
+        searching: bool,
+        page: pb::Commits,
+    ) -> Result<(), ClientError> {
+        let has_group = self
+            .channels
+            .get(&channel)
+            .is_some_and(|c| c.group.is_some());
+        if !has_group {
+            if page.epoch == 0 {
+                return self.start_group(channel);
+            }
+            if !searching && page.epoch > WELCOME_SEARCH {
+                // Look among the newest commits for the one that added
+                // this device.
+                self.request(
+                    Pending::Commits {
+                        channel,
+                        searching: true,
+                    },
+                    Request::GetCommits(pb::GetCommits {
+                        channel,
+                        from_epoch: page.epoch - WELCOME_SEARCH,
+                        limit: 0,
+                    }),
+                );
+                return Ok(());
+            }
+            let candidates: Vec<u64> = page
+                .commits
+                .iter()
+                .filter(|c| c.has_welcome)
+                .map(|c| c.epoch)
+                .collect();
+            self.try_welcomes(channel, candidates);
+            return Ok(());
+        }
+        let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        let mut last = None;
+        for commit in &page.commits {
+            let ch = &self.channels[&channel];
+            let group = ch.group.as_ref().expect("checked above");
+            if commit.epoch < group.epoch() {
+                continue;
+            }
+            if let Some(sent) = self.channels[&channel].sent_commit.clone() {
+                // The answer to this device's commit was lost with a
+                // connection: it either landed here or lost to this one.
+                let ch = self.channels.get_mut(&channel).expect("present");
+                ch.sent_commit = None;
+                let unordered = std::mem::take(&mut ch.unordered);
+                let group = ch.group.as_mut().expect("checked above");
+                if sent == commit.commit {
+                    group.merge_own_commit(&self.device)?;
+                    last = Some(commit.epoch);
+                    continue;
+                }
+                group.discard_own_commit(&self.device)?;
+                if unordered {
+                    if let Some(group) = ch.group.take() {
+                        group.delete(&self.device)?;
+                    }
+                    ch.again = true;
+                    self.idle(channel);
+                    return Ok(());
+                }
+            }
+            if commit.head_sequence > head {
+                // The commit names entries this device hasn't replayed yet.
+                self.fetch_entries();
+                self.channels.get_mut(&channel).expect("present").again = true;
+                self.idle(channel);
+                return Ok(());
+            }
+            // Taken out while the commit is judged, which reads the log.
+            let mut group = self
+                .channels
+                .get_mut(&channel)
+                .and_then(|c| c.group.take())
+                .expect("checked above");
+            let result = self.device.process_commit(&mut group, &commit.commit, |h| {
+                self.readers_at(channel, h.sequence)
+                    .ok_or(EncryptionError::UnknownHead)
+            });
+            let ch = self.channels.get_mut(&channel).expect("present");
+            ch.group = Some(group);
+            if let Err(e) = result {
+                self.idle(channel);
+                self.fail(
+                    Some(channel),
+                    format!("A change to this channel's encryption was refused ({e})."),
+                );
+                return Ok(());
+            }
+            last = Some(commit.epoch);
+            if !ch.group.as_ref().is_some_and(Group::is_active) {
+                // Removed from the group: it can't be read until re-added.
+                ch.group = None;
+                ch.ready = false;
+            }
+        }
+        let epoch = self.channels[&channel]
+            .group
+            .as_ref()
+            .map_or(0, Group::epoch);
+        if page.epoch > epoch && last.is_some() {
+            self.request(
+                Pending::Commits {
+                    channel,
+                    searching: false,
+                },
+                Request::GetCommits(pb::GetCommits {
+                    channel,
+                    from_epoch: epoch,
+                    limit: 0,
+                }),
+            );
+            return Ok(());
+        }
+        self.follow_log(channel)
+    }
+
+    /// Starts the channel's group here, committed under the log's current
+    /// head so the server orders it; another device starting it first wins.
+    fn start_group(&mut self, channel: Id) -> Result<(), ClientError> {
+        let Some(first) = self.log.first() else {
+            self.idle(channel);
+            return Ok(());
+        };
+        let start = Head {
+            sequence: 0,
+            hash: entry_hash(first),
+        };
+        let group = self
+            .device
+            .create_group(&channel_group_id(channel), start)?;
+        let ch = self.channels.entry(channel).or_default();
+        ch.group = Some(group);
+        ch.unordered = true;
+        self.follow_log(channel)
+    }
+
+    fn try_welcomes(&mut self, channel: Id, mut candidates: Vec<u64>) {
+        let Some(epoch) = candidates.pop() else {
+            // Not added yet: a member adds this device when it next brings
+            // the group in step.
+            return self.idle(channel);
+        };
+        self.request(
+            Pending::Welcome {
+                channel,
+                rest: candidates,
+            },
+            Request::GetWelcome(pb::GetWelcome { channel, epoch }),
+        );
+    }
+
+    fn welcome(&mut self, channel: Id, rest: Vec<u64>, welcome: &[u8]) {
+        let joined = {
+            let this = &*self;
+            this.device.join(welcome, |head| {
+                this.readers_at(channel, head.sequence)
+                    .filter(|r| r.head == head)
+                    .ok_or(EncryptionError::UnknownHead)
+            })
+        };
+        match joined {
+            Ok(group) => {
+                let ch = self.channels.entry(channel).or_default();
+                ch.group = Some(group);
+                ch.unordered = false;
+                ch.busy = false;
+                // Catch up with the commits after the one that added it.
+                self.sync_channel(channel);
+            }
+            Err(_) => self.try_welcomes(channel, rest),
+        }
+    }
+
+    /// With the group at the server's epoch: commits it to the log's
+    /// readers if they changed, claiming key packages for devices to add;
+    /// otherwise sends what is queued.
+    fn follow_log(&mut self, channel: Id) -> Result<(), ClientError> {
+        let Some(readers) = self.current_readers(channel) else {
+            self.idle(channel);
+            return Ok(());
+        };
+        let newest = self.tracker.newest(channel).unwrap_or(0);
+        let ch = self.channels.get_mut(&channel).expect("synced channel");
+        let group = ch.group.as_ref().expect("a group to follow");
+        let members: BTreeSet<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
+        let now_ms = self.now_ms;
+        let unclaimable = &self.unclaimable;
+        let missing: Vec<PublicKey> = readers
+            .devices
+            .keys()
+            .filter(|d| !members.contains(d))
+            .filter(|d| {
+                unclaimable
+                    .get(d)
+                    .is_none_or(|at| now_ms.saturating_sub(*at) >= UNCLAIMABLE_WAIT_MS)
+            })
+            .copied()
+            .collect();
+        let extra = members.iter().any(|d| !readers.devices.contains_key(d));
+        let behind = group.head().is_none_or(|h| h.sequence < newest);
+        if ch.unordered || extra || behind || !missing.is_empty() {
+            if missing.is_empty() {
+                return self.commit(channel, &readers);
+            }
+            ch.claims.clear();
+            for device in missing {
+                ch.claims.insert(device, None);
+            }
+            let devices: Vec<PublicKey> = ch.claims.keys().copied().collect();
+            for device in devices {
+                self.request(
+                    Pending::Claim { channel, device },
+                    Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+                        device_key: device.to_vec(),
+                    }),
+                );
+            }
+            return Ok(());
+        }
+        self.in_step(channel)
+    }
+
+    /// The group follows the log (as far as devices with packages go):
+    /// the channel is ready, its history loads, messages that waited open,
+    /// and queued texts go out.
+    fn in_step(&mut self, channel: Id) -> Result<(), ClientError> {
+        let ch = self.channels.get_mut(&channel).expect("synced channel");
+        if !ch.ready {
+            ch.ready = true;
+            self.events.push(Event::ChannelReady { channel });
+            self.request(
+                Pending::History { channel },
+                Request::GetHistory(pb::GetHistory {
+                    channel,
+                    before: 0,
+                    limit: HISTORY_PAGE,
+                }),
+            );
+        }
+        let early = std::mem::take(&mut self.channels.get_mut(&channel).expect("present").early);
+        for m in early {
+            self.arrived(m, false);
+        }
+        self.send_next(channel)
+    }
+
+    fn claimed(
+        &mut self,
+        channel: Id,
+        device: PublicKey,
+        package: Option<Vec<u8>>,
+    ) -> Result<(), ClientError> {
+        match &package {
+            Some(_) => self.unclaimable.remove(&device),
+            None => self.unclaimable.insert(device, self.now_ms),
+        };
+        let ch = self.channels.entry(channel).or_default();
+        if let Some(slot) = ch.claims.get_mut(&device) {
+            // A device with no package left is added later.
+            *slot = Some(package.unwrap_or_default());
+        }
+        if ch.claims.values().any(Option::is_none) {
+            return Ok(());
+        }
+        match self.current_readers(channel) {
+            Some(readers) => self.commit(channel, &readers),
+            None => {
+                self.idle(channel);
+                Ok(())
+            }
+        }
+    }
+
+    fn commit(&mut self, channel: Id, readers: &Readers) -> Result<(), ClientError> {
+        let ch = self.channels.get_mut(&channel).expect("synced channel");
+        let claims = std::mem::take(&mut ch.claims);
+        let group = ch.group.as_mut().expect("a group to commit");
+        let epoch = group.epoch();
+        let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
+        match self.device.reconcile(group, readers, &packages)? {
+            Some(commit) => {
+                ch.sent_commit = Some(commit.commit.clone());
+                self.request(
+                    Pending::Commit { channel },
+                    Request::SubmitCommit(pb::SubmitCommit {
+                        channel,
+                        epoch,
+                        commit: commit.commit,
+                        welcome: commit.welcome.unwrap_or_default(),
+                        head_sequence: readers.head.sequence,
+                    }),
+                );
+                Ok(())
+            }
+            // Nothing changes: the devices to add have no packages (a
+            // listed device that never connected here); they are added
+            // once they publish some.
+            None => self.in_step(channel),
+        }
+    }
+
+    /// Seals and sends the oldest queued text, if the group is ready.
+    fn send_next(&mut self, channel: Id) -> Result<(), ClientError> {
+        let gossip = self.log.last().cloned();
+        let ch = self.channels.get_mut(&channel).expect("synced channel");
+        let (Some(group), Some(text)) = (&ch.group, ch.outbox.front()) else {
+            self.idle(channel);
+            return Ok(());
+        };
+        if ch.again {
+            self.idle(channel);
+            return Ok(());
+        }
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: text.clone(),
+                reply_to: vec![],
+            })),
+        };
+        let envelope = match self.device.seal(group, content, gossip, self.now) {
+            Ok(envelope) => envelope,
+            Err(EncryptionError::TooLarge) => {
+                ch.outbox.pop_front();
+                self.fail(Some(channel), "That message is too long to send.");
+                return self.send_next(channel);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let epoch = group.epoch();
+        self.request(
+            Pending::Send { channel },
+            Request::SendMessage(pb::SendMessage {
+                channel,
+                epoch,
+                envelope,
+            }),
+        );
+        Ok(())
+    }
+
+    // -- Messages -------------------------------------------------------------
+
+    /// Opens a message as it arrives. One the group can't open yet waits
+    /// for the group to catch up, once (`wait`); after that it is dropped.
+    fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
+        let channel = m.channel;
+        let newest = self.tracker.newest(channel).unwrap_or(0);
+        let ch = self.channels.entry(channel).or_default();
+        if ch.seen.contains(&m.id) {
+            return;
+        }
+        let Some(group) = &ch.group else {
+            keep_early(&mut ch.early, m);
+            return self.sync_channel(channel);
+        };
+        let opened = match group.open_live(&m.envelope, newest) {
+            Ok(opened) => Ok(opened),
+            // Sealed at an epoch this device's group hasn't reached, or
+            // under a log head it hasn't replayed: wait for the group.
+            Err(EncryptionError::BehindLog) => Err(true),
+            Err(EncryptionError::NoEpochKey(e)) if e > group.epoch() => Err(true),
+            // The server accepted it at the group's epoch then; a commit
+            // ordered after it has since moved this device on.
+            Err(EncryptionError::StaleEpoch(_)) => group.open(&m.envelope).map_err(|_| false),
+            Err(_) => Err(false),
+        };
+        match opened {
+            Ok(opened) => {
+                ch.seen.insert(m.id);
+                if let Some(text) = text_of(&opened.content) {
+                    self.events.push(Event::Message(Message {
+                        channel,
+                        id: m.id,
+                        sender: opened.identity,
+                        device: opened.device,
+                        sent_at: opened.sent_at,
+                        server_time: m.server_time,
+                        text,
+                        history: false,
+                    }));
+                }
+            }
+            Err(true) if wait => {
+                keep_early(&mut ch.early, m);
+                self.sync_channel(channel);
+            }
+            Err(_) => {
+                ch.seen.insert(m.id);
+                self.fail(
+                    Some(channel),
+                    "A message couldn't be opened, so it isn't shown.",
+                );
+            }
+        }
+    }
+
+    fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) {
+        let ch = self.channels.entry(channel).or_default();
+        let Some(group) = &ch.group else { return };
+        let mut opened = Vec::new();
+        for m in messages {
+            if ch.seen.contains(&m.id) {
+                continue;
+            }
+            // Messages from before this device joined open only with keys
+            // shared from another member's keyring.
+            let Ok(o) = group.open(&m.envelope) else {
+                continue;
+            };
+            ch.seen.insert(m.id);
+            if let Some(text) = text_of(&o.content) {
+                opened.push(Message {
+                    channel,
+                    id: m.id,
+                    sender: o.identity,
+                    device: o.device,
+                    sent_at: o.sent_at,
+                    server_time: m.server_time,
+                    text,
+                    history: true,
+                });
+            }
+        }
+        opened.sort_by_key(|m| m.id);
+        self.events.extend(opened.into_iter().map(Event::Message));
+    }
+}
+
+fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
+    if early.len() == MAX_EARLY {
+        early.remove(0);
+    }
+    early.push(m);
+}
+
+fn text_of(content: &pb::Content) -> Option<String> {
+    match &content.kind {
+        Some(pb::content::Kind::Text(t)) => Some(t.body.clone()),
+        _ => None,
+    }
+}
+
+fn open_change(entry: &Signed) -> Option<Change> {
+    comvoip_core::community::open_entry(entry)
+        .ok()
+        .and_then(|(e, _)| e.change)
+}
+
+fn open_sequence(entry: &Signed) -> Option<u64> {
+    comvoip_core::community::open_entry(entry)
+        .ok()
+        .map(|(e, _)| e.sequence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use comvoip_core::address::Address;
+    use comvoip_core::identity::{
+        DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+    };
+
+    fn engine() -> Engine {
+        let identity = SigningKey::generate();
+        let device = SigningKey::generate();
+        let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
+        let document = sign_document(
+            &identity,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![certificate.clone()],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        let keys = Keys {
+            identity,
+            device,
+            document,
+            certificate,
+        };
+        Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
+    }
+
+    fn head_requests(engine: &mut Engine, n: usize) {
+        for _ in 0..n {
+            engine.request(Pending::Head, Request::GetHead(pb::GetHead {}));
+        }
+    }
+
+    const T0: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn requests_stay_within_the_servers_allowance() {
+        // The server allows each connection 20 requests a second, in
+        // bursts of 60 (gateway.rs); every request must still go out.
+        let mut e = engine();
+        head_requests(&mut e, 200);
+        let mut sent = Vec::new();
+        let mut now = T0;
+        loop {
+            e.tick(now);
+            sent.extend(e.take().0.iter().map(|_| now));
+            match e.next_wakeup() {
+                Some(at) => now = at.max(now + 1),
+                None => break,
+            }
+        }
+        assert_eq!(sent.len(), 200);
+        let (mut tokens, mut last) = (60.0_f64, T0);
+        for t in sent {
+            tokens = (tokens + (t - last) as f64 / 1000.0 * 20.0).min(60.0);
+            last = t;
+            assert!(tokens >= 1.0, "refused at {} ms", t - T0);
+            tokens -= 1.0;
+        }
+    }
+
+    #[test]
+    fn a_request_refused_as_too_fast_goes_again_a_second_later() {
+        let mut e = engine();
+        e.tick(T0);
+        head_requests(&mut e, 1);
+        e.tick(T0);
+        let (frames, _) = e.take();
+        let first = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        let refusal = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: first.request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::RateLimited.into(),
+                    message: "Slow down.".into(),
+                    reference: String::new(),
+                })),
+            })),
+        };
+        e.receive(&refusal.encode_to_vec(), T0 + 10).unwrap();
+        let (frames, events) = e.take();
+        assert!(frames.is_empty() && events.is_empty());
+        assert_eq!(e.next_wakeup(), Some(T0 + 1_010));
+        e.tick(T0 + 1_010);
+        let (frames, _) = e.take();
+        assert_eq!(frames.len(), 1);
+        let again = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        assert_ne!(again.request_id, first.request_id);
+        assert_eq!(again.request, first.request);
+    }
+}

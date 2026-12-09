@@ -945,3 +945,207 @@ async fn oversized_or_empty_deliveries_are_refused_before_anything_is_stored() {
         .unwrap();
     assert_eq!(first, vec![1, 0]);
 }
+
+#[tokio::test]
+async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then() {
+    let (server, owner, mut owner_client) = founded().await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let alice = Person::new();
+    let alice_device = device(&alice);
+    let package = alice_device.key_package().unwrap();
+    let packages = Some(pb::PublishKeyPackages {
+        packages: vec![package.clone()],
+        last_resort: vec![],
+    });
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+
+    // A refused join stores nothing.
+    let wrong = alice_client
+        .entry(&alice.identity, join(&alice, b"guess"))
+        .await;
+    alice_client
+        .request(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(wrong),
+            key_packages: packages.clone(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    let err = owner_client
+        .claim_package(&alice.device.public())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+
+    // An accepted one stores them with the entry: a member told of the
+    // join can claim one at once.
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"welcome"))
+        .await;
+    alice_client
+        .request(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(entry),
+            key_packages: packages.clone(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    owner_client
+        .event_where(|e| match e {
+            pb::event::Event::EntryAppended(_) => Some(()),
+            _ => None,
+        })
+        .await;
+    let claimed = owner_client
+        .claim_package(&alice.device.public())
+        .await
+        .unwrap();
+    assert_eq!(claimed, package);
+
+    // Oversized packages are refused before the entry is looked at.
+    let next = alice_client
+        .entry(
+            &alice.identity,
+            Change::SetNickname(pb::SetNickname {
+                member: alice.id().to_vec(),
+                nickname: "Al".into(),
+            }),
+        )
+        .await;
+    let err = alice_client
+        .request(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(next),
+            key_packages: Some(pb::PublishKeyPackages {
+                packages: vec![vec![1; 16 * 1024 + 1]],
+                last_resort: vec![],
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+
+    // An entry that leaves its author no member stores none.
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM key_packages WHERE device_key = $1")
+            .bind(alice.device.public().as_bytes().as_slice())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    let before = stored().await;
+    let leave = alice_client
+        .entry(&alice.identity, Change::Leave(pb::Leave {}))
+        .await;
+    alice_client
+        .request(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(leave),
+            key_packages: Some(pb::PublishKeyPackages {
+                packages: vec![vec![9; 64]],
+                last_resort: vec![],
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert_eq!(stored().await, before);
+}
+
+#[tokio::test]
+async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers() {
+    let (server, owner, mut owner_client) = founded().await;
+    let general = owner_client
+        .submit_change(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "general".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    owner_client.head().await;
+    owner_client.events.clear();
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"welcome"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    let joined = owner_client
+        .event_where(|e| match e {
+            pb::event::Event::GroupBehind(b) => Some(b),
+            _ => None,
+        })
+        .await;
+    assert_eq!(joined.channel, general);
+
+    let alice_device = device(&alice);
+    let package = alice_device.key_package().unwrap();
+    let last_resort = alice_device.last_resort_key_package().unwrap();
+
+    // Packages without a last-resort one, published, claimed away and
+    // published again, are never news: claims can empty that set at will.
+    owner_client.head().await;
+    owner_client.events.clear();
+    for _ in 0..2 {
+        alice_client
+            .publish_packages(vec![package.clone()])
+            .await
+            .unwrap();
+        alice_client
+            .claim_package(&alice.device.public())
+            .await
+            .unwrap();
+    }
+    no_group_behind(&mut owner_client).await;
+
+    // Her first last-resort package is: readers may add her device now.
+    alice_client
+        .publish_with_last_resort(vec![package.clone()], last_resort.clone())
+        .await
+        .unwrap();
+    let announced = owner_client
+        .event_where(|e| match e {
+            pb::event::Event::GroupBehind(b) => Some(b),
+            _ => None,
+        })
+        .await;
+    assert_eq!(announced.channel, general);
+
+    // Later ones are no news, even once the others are claimed away.
+    owner_client.events.clear();
+    alice_client
+        .publish_with_last_resort(vec![package.clone()], last_resort)
+        .await
+        .unwrap();
+    while alice_client
+        .claim_package(&alice.device.public())
+        .await
+        .unwrap()
+        == package
+    {}
+    alice_client
+        .publish_packages(vec![package.clone()])
+        .await
+        .unwrap();
+    no_group_behind(&mut owner_client).await;
+}
+
+/// Asserts that `client` holds and receives no GroupBehind (waiting 0.5 s
+/// after a round trip).
+async fn no_group_behind(client: &mut Client) {
+    client.head().await;
+    let next = tokio::time::timeout(std::time::Duration::from_millis(500), client.frame()).await;
+    assert!(next.is_err(), "unexpected {next:?}");
+    assert!(
+        !client
+            .events
+            .iter()
+            .any(|e| matches!(e.event, Some(pb::event::Event::GroupBehind(_))))
+    );
+}
