@@ -1,0 +1,103 @@
+//! The web app's files, served at every path the API leaves free.
+//!
+//! The app is a single page: `/claim`, `/invite` and `/` all load
+//! `index.html`, and the page reads the rest from the URL fragment, which
+//! never reaches the server. Files under `/assets/` carry a hash in their
+//! names, so they are cached for good; everything else is checked again on
+//! every load, so an update reaches users at their next visit. An asset
+//! with a `.gz` copy beside it goes compressed to browsers that accept it.
+
+use axum::Router;
+use axum::http::{HeaderName, HeaderValue, header};
+use axum::response::Response;
+use tower_http::services::{ServeDir, ServeFile};
+use tower_http::set_header::SetResponseHeaderLayer;
+
+use crate::config::Config;
+
+/// The app's routes, or None when `config.web_dir` holds no built app.
+pub fn routes<S: Clone + Send + Sync + 'static>(config: &Config) -> Option<Router<S>> {
+    let dir = &config.web_dir;
+    let index = dir.join("index.html");
+    if !index.is_file() {
+        tracing::warn!(
+            web_dir = %dir.display(),
+            "no web app found there (index.html is missing); serving the API only"
+        );
+        return None;
+    }
+    let assets = Router::new()
+        .nest_service(
+            "/assets",
+            ServeDir::new(dir.join("assets")).precompressed_gzip(),
+        )
+        .layer(axum::middleware::map_response(cache_found_assets));
+    let pages = Router::new()
+        .fallback_service(ServeDir::new(dir).fallback(ServeFile::new(index)))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        ));
+    let mut app = assets.merge(pages);
+    for (name, value) in security_headers(config) {
+        app = app.layer(SetResponseHeaderLayer::overriding(name, value));
+    }
+    Some(app)
+}
+
+/// Hashed assets never change, so a found one is kept for good; a missing
+/// one is not, so a later deploy that adds it is seen.
+async fn cache_found_assets(mut response: Response) -> Response {
+    if response.status().is_success() {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
+    response
+}
+
+/// Headers that keep the page's code to this server's own files: no
+/// inline or foreign scripts, no framing, connections only back here.
+fn security_headers(config: &Config) -> Vec<(HeaderName, HeaderValue)> {
+    let origin = &config.web_origin;
+    let socket_scheme = if origin.scheme() == "https" {
+        "wss"
+    } else {
+        "ws"
+    };
+    let host = origin.host_str().unwrap_or_default();
+    let socket = match origin.port() {
+        Some(port) => format!("{socket_scheme}://{host}:{port}"),
+        None => format!("{socket_scheme}://{host}"),
+    };
+    let policy = format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
+         connect-src 'self' {socket}; img-src 'self' data: blob:; style-src 'self'; \
+         font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
+         form-action 'self'"
+    );
+    let mut headers = vec![
+        (
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ),
+        (
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ),
+        (
+            HeaderName::from_static("permissions-policy"),
+            HeaderValue::from_static(
+                "publickey-credentials-create=(self), publickey-credentials-get=(self), \
+                 microphone=(self), camera=(), geolocation=()",
+            ),
+        ),
+    ];
+    // The origin comes from the server's own settings and was parsed as a
+    // URL, so it holds no characters a header refuses.
+    if let Ok(value) = HeaderValue::from_str(&policy) {
+        headers.push((header::CONTENT_SECURITY_POLICY, value));
+    }
+    headers
+}

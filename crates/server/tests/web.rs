@@ -1,0 +1,120 @@
+//! The web app's files: served at its pages, with headers that keep the
+//! page's code to the server's own files.
+//!
+//! Set COMVOIP_TEST_DATABASE_URL as for the gateway tests.
+
+mod common;
+
+use common::*;
+
+/// A folder holding a stand-in for the built app.
+fn built_app() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "comvoip-web-{}",
+        rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+    ));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        "<!doctype html><title>the app</title>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("assets/index-abc123.js"), "console.log('app')").unwrap();
+    std::fs::write(dir.join("assets/index-abc123.js.gz"), b"gzip bytes").unwrap();
+    dir
+}
+
+async fn get(server: &TestServer, path: &str) -> reqwest::Response {
+    reqwest::get(format!("http://{}{path}", server.addr))
+        .await
+        .unwrap()
+}
+
+fn header<'a>(response: &'a reqwest::Response, name: &str) -> &'a str {
+    response
+        .headers()
+        .get(name)
+        .map(|v| v.to_str().unwrap())
+        .unwrap_or("")
+}
+
+#[tokio::test]
+async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
+    let dir = built_app();
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.web_dir = dir.clone()).await;
+
+    for page in ["/", "/invite", "/claim"] {
+        let response = get(&server, page).await;
+        assert_eq!(response.status(), 200, "{page}");
+        assert_eq!(header(&response, "cache-control"), "no-cache", "{page}");
+        let policy = header(&response, "content-security-policy").to_owned();
+        for part in [
+            "default-src 'self'",
+            "script-src 'self' 'wasm-unsafe-eval';",
+            &format!("connect-src 'self' wss://{DOMAIN};"),
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+        ] {
+            assert!(
+                policy.contains(part),
+                "{page}: {part:?} missing from {policy:?}"
+            );
+        }
+        assert_eq!(header(&response, "x-content-type-options"), "nosniff");
+        assert_eq!(header(&response, "referrer-policy"), "no-referrer");
+        assert!(response.text().await.unwrap().contains("the app"), "{page}");
+    }
+
+    let asset = get(&server, "/assets/index-abc123.js").await;
+    assert_eq!(asset.status(), 200);
+    assert_eq!(header(&asset, "content-encoding"), "");
+    assert_eq!(
+        header(&asset, "cache-control"),
+        "public, max-age=31536000, immutable"
+    );
+    assert!(header(&asset, "content-type").contains("javascript"));
+
+    let compressed = reqwest::Client::new()
+        .get(format!("http://{}/assets/index-abc123.js", server.addr))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(header(&compressed, "content-encoding"), "gzip");
+    assert!(header(&compressed, "content-type").contains("javascript"));
+    assert_eq!(compressed.bytes().await.unwrap().as_ref(), b"gzip bytes");
+
+    // A missing asset is missing, not the page: a stale page asking for an
+    // old file fails visibly instead of running HTML as a script.
+    let missing = get(&server, "/assets/index-old.js").await;
+    assert_eq!(missing.status(), 404);
+    // ...and not remembered as missing for a year.
+    assert!(!header(&missing, "cache-control").contains("immutable"));
+    // The API keeps its own answers.
+    assert_eq!(get(&server, "/healthz").await.status(), 200);
+    let api = reqwest::Client::new()
+        .post(format!("http://{}/v1/invite", server.addr))
+        .json(&serde_json::json!({ "invite_code": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(header(&api, "content-type").contains("json"));
+    // An API path the server doesn't know is a JSON 404, not the page.
+    let unknown = get(&server, "/v1/no-such-thing").await;
+    assert_eq!(unknown.status(), 404);
+    assert!(header(&unknown, "content-type").contains("json"));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn without_a_built_app_only_the_api_is_served() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_dir = std::env::temp_dir().join("comvoip-web-absent")
+    })
+    .await;
+    assert_eq!(get(&server, "/").await.status(), 404);
+    assert_eq!(get(&server, "/healthz").await.status(), 200);
+}

@@ -352,6 +352,18 @@ pub struct Conflict {
 }
 
 #[derive(Deserialize, Serialize, Debug)]
+pub struct InviteCode {
+    pub invite_code: String,
+}
+
+/// What an invite page shows before anyone signs up.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct InvitePreview {
+    pub name: String,
+    pub member_count: u32,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
 pub struct Me {
     pub name: String,
     pub identity_key: String,
@@ -943,6 +955,42 @@ pub async fn password_login_finish(
 }
 
 // -- Signed-in account -----------------------------------------------------
+
+/// The community an invite leads to, for the invite page. The code goes
+/// in the body, never the URL, so access logs don't hold it.
+pub async fn invite_preview(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<InviteCode>,
+) -> Result<Json<InvitePreview>, Failure> {
+    limit(&app, peer, &headers)?;
+    let code_hash = invite_code_hash(&decode_b64(&body.invite_code)?);
+    match app
+        .community
+        .preview_invite(&code_hash, now_seconds())
+        .await
+    {
+        Ok(p) => Ok(Json(InvitePreview {
+            name: p.name,
+            member_count: p.member_count,
+        })),
+        Err(error) => Err(Failure {
+            status: StatusCode::FORBIDDEN,
+            error,
+            cause: String::new(),
+        }),
+    }
+}
+
+/// An API path this server doesn't serve.
+pub async fn unknown_path() -> Failure {
+    Failure::new(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "This server has no such API. Update the app and try again.",
+    )
+}
 
 pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Me>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;

@@ -31,6 +31,36 @@ jobs:
       - run: cargo clippy -p comvoip-wasm --target wasm32-unknown-unknown --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  web:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup toolchain install 1.97 --profile minimal --target wasm32-unknown-unknown && rustup default 1.97
+      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - run: sudo apt-get install -y postgresql-client
+      - run: npm ci --ignore-scripts
+      - run: npx playwright install --with-deps chromium
+      - run: cargo build --locked -p comvoip-server
+      - run: npm run build
+      - run: npm test
+
   install:
     runs-on: ubuntu-24.04
     steps:
@@ -41,7 +71,7 @@ jobs:
 
   image:
     if: github.event_name == 'push'
-    needs: [check, install]
+    needs: [check, web, install]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

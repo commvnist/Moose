@@ -1,0 +1,615 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { Client, WorkerError } from "./client";
+import { Cancelled, NoPrf, makePasskey, passkeysLikely } from "./passkey";
+import type { Admission, Channel, ChatMessage, Member, Screen } from "./protocol";
+
+const client = new Client();
+
+type Route =
+  | { page: "claim"; token: string }
+  | { page: "invite"; code: string }
+  | { page: "home" };
+
+function route(): Route {
+  const fragment = location.hash.slice(1);
+  if (location.pathname === "/claim" && fragment) return { page: "claim", token: fragment };
+  if (location.pathname === "/invite" && fragment) return { page: "invite", code: fragment };
+  return { page: "home" };
+}
+
+export function App() {
+  const [account, setAccount] = useState<boolean | null>(null);
+  const [screen, setScreen] = useState<Screen | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const here = useMemo(route, []);
+
+  useEffect(() => {
+    const stop = client.onScreen(setScreen);
+    client
+      .request<{ account: boolean }>({ op: "init" })
+      .then((r) => setAccount(r.account))
+      .catch((e: Error) => setFailure(e.message));
+    return stop;
+  }, []);
+
+  if (failure) {
+    return (
+      <Centered>
+        <h1>Something went wrong</h1>
+        <p className="muted">{failure}</p>
+        <button className="primary" onClick={() => location.reload()}>
+          Reload
+        </button>
+      </Centered>
+    );
+  }
+  if (account === null) {
+    return (
+      <Centered>
+        <p className="muted">Loading…</p>
+      </Centered>
+    );
+  }
+  if (account && screen) return <Chat screen={screen} />;
+  if (here.page === "claim" || here.page === "invite") {
+    return (
+      <Onboarding
+        route={here}
+        onDone={() => {
+          // The link's secret has done its job; keep it out of the address
+          // bar and history.
+          history.replaceState(null, "", "/");
+          setAccount(true);
+        }}
+      />
+    );
+  }
+  return (
+    <Centered>
+      <Logo />
+      <h1>Welcome to ComVOIP</h1>
+      <p className="muted">
+        Private chat and calls for your community. To join, open the invite link someone sent you.
+      </p>
+    </Centered>
+  );
+}
+
+function Centered({ children }: { children: React.ReactNode }) {
+  return (
+    <main className="centered">
+      <div className="card">{children}</div>
+    </main>
+  );
+}
+
+function Logo() {
+  return (
+    <div className="logo" aria-hidden="true">
+      <svg viewBox="0 0 48 48" width="48" height="48">
+        <rect x="2" y="2" width="44" height="44" rx="14" className="logo-bg" />
+        <path d="M14 18h20a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4H22l-6 5v-5h-2a4 4 0 0 1-4-4v-8a4 4 0 0 1 4-4z" className="logo-fg" />
+      </svg>
+    </div>
+  );
+}
+
+// -- Onboarding ---------------------------------------------------------------
+
+type Stage =
+  | { step: "form" }
+  | { step: "passkey" }
+  | { step: "working" }
+  | { step: "password"; reason: string };
+
+function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invite" }; onDone: () => void }) {
+  const founding = route.page === "claim";
+  const admission: Admission = founding ? { claimToken: route.token } : { inviteCode: route.code };
+  const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState("");
+  const [communityName, setCommunityName] = useState("");
+  const [password, setPassword] = useState("");
+  const [stage, setStage] = useState<Stage>({ step: "form" });
+  const [error, setError] = useState<string | null>(null);
+  const [usePassword, setUsePassword] = useState(false);
+
+  useEffect(() => {
+    if (route.page === "invite") {
+      client
+        .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: route.code })
+        .then(setPreview)
+        .catch((e: Error) => setPreviewError(e.message));
+    }
+    passkeysLikely().then((likely) => setUsePassword(!likely));
+  }, [route]);
+
+  const name = displayName.trim();
+  const community = communityName.trim();
+  const ready = name.length > 0 && (!founding || community.length > 0);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!ready) return;
+    setError(null);
+    const extra = founding ? { communityName: community } : {};
+    if (usePassword || stage.step === "password") {
+      if (password.length < 8) {
+        setError("Use at least 8 characters.");
+        return;
+      }
+      setStage({ step: "working" });
+      try {
+        await client.request({ op: "passwordRegister", displayName: name, admission, password, ...extra });
+        onDone();
+      } catch (e) {
+        setStage({ step: "password", reason: "" });
+        setError((e as Error).message);
+      }
+      return;
+    }
+    try {
+      setStage({ step: "working" });
+      const options = await client.request<Parameters<typeof makePasskey>[0]>({
+        op: "passkeyStart",
+        displayName: name,
+        admission,
+        ...extra,
+      });
+      setStage({ step: "passkey" });
+      const made = await makePasskey(options);
+      setStage({ step: "working" });
+      await client.request({ op: "passkeyFinish", ...made });
+      onDone();
+    } catch (e) {
+      if (e instanceof NoPrf) {
+        setUsePassword(true);
+        setStage({ step: "password", reason: "Your browser's passkeys can't protect an encrypted account here." });
+      } else if (e instanceof Cancelled) {
+        setStage({ step: "form" });
+        setError("The passkey prompt was closed. Try again, or use a password instead.");
+      } else {
+        setStage({ step: "form" });
+        setError(e instanceof WorkerError || e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  if (previewError) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This invite doesn't work</h1>
+        <p className="muted">{previewError}</p>
+        <p className="muted">Ask whoever sent it for a new link.</p>
+      </Centered>
+    );
+  }
+
+  const busy = stage.step === "working" || stage.step === "passkey";
+  const passwordMode = usePassword || stage.step === "password";
+  return (
+    <Centered>
+      <Logo />
+      {founding ? (
+        <>
+          <h1>Set up your community</h1>
+          <p className="muted">Name it and say who you are. You can change both later.</p>
+        </>
+      ) : (
+        <>
+          <p className="eyebrow">You're invited to join</p>
+          <h1>{preview ? preview.name : "…"}</h1>
+          {preview && (
+            <p className="muted">
+              {preview.member_count} {preview.member_count === 1 ? "member" : "members"}
+            </p>
+          )}
+        </>
+      )}
+      <form onSubmit={submit} className="stack">
+        {founding && (
+          <label>
+            <span>Community name</span>
+            <input
+              value={communityName}
+              onChange={(e) => setCommunityName(e.target.value)}
+              placeholder="e.g. Book club"
+              maxLength={100}
+              disabled={busy}
+              autoFocus
+            />
+          </label>
+        )}
+        <label>
+          <span>What should people call you?</span>
+          <input
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            placeholder="Your name"
+            maxLength={64}
+            disabled={busy}
+            autoFocus={!founding}
+            autoComplete="nickname"
+          />
+        </label>
+        {passwordMode && (
+          <label>
+            <span>Choose a password</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="At least 8 characters"
+              autoComplete="new-password"
+              disabled={busy}
+            />
+            <small className="muted">
+              {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
+              It unlocks your account on other devices; nobody else can see it, not even the server.
+            </small>
+          </label>
+        )}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={!ready || busy}>
+          {stage.step === "passkey"
+            ? "Waiting for your passkey…"
+            : stage.step === "working"
+              ? "Setting things up…"
+              : founding
+                ? "Create community"
+                : `Join${preview ? ` ${preview.name}` : ""}`}
+        </button>
+        {!passwordMode && !busy && (
+          <button type="button" className="link" onClick={() => setUsePassword(true)}>
+            Use a password instead
+          </button>
+        )}
+      </form>
+      <p className="fine">
+        Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
+      </p>
+    </Centered>
+  );
+}
+
+// -- Chat ---------------------------------------------------------------------
+
+function sortedChannels(channels: Channel[], categories: { id: number; name: string; position: number }[]) {
+  const groups: { id: number | null; name: string | null; channels: Channel[] }[] = [];
+  const visible = channels.filter((c) => c.canView).sort((a, b) => a.position - b.position || a.id - b.id);
+  const loose = visible.filter((c) => c.category === null || !categories.some((k) => k.id === c.category));
+  if (loose.length) groups.push({ id: null, name: null, channels: loose });
+  for (const k of [...categories].sort((a, b) => a.position - b.position || a.id - b.id)) {
+    const inside = visible.filter((c) => c.category === k.id);
+    if (inside.length) groups.push({ id: k.id, name: k.name, channels: inside });
+  }
+  return groups;
+}
+
+function Chat({ screen }: { screen: Screen }) {
+  const community = screen.view?.community ?? null;
+  const groups = useMemo(
+    () => (community ? sortedChannels(community.channels, community.categories) : []),
+    [community],
+  );
+  const firstText = groups.flatMap((g) => g.channels).find((c) => c.kind === "text");
+  const [selected, setSelected] = useState<number | null>(null);
+  const channel =
+    community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
+  const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+
+  if (!community) {
+    return (
+      <Centered>
+        <p className="muted">
+          {screen.connection === "online" ? "Loading your community…" : "Connecting…"}
+        </p>
+        {screen.notice && <p className="error">{screen.notice}</p>}
+      </Centered>
+    );
+  }
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <header className="community">
+          <h2>{community.name}</h2>
+          {screen.inviteLink && <InviteButton link={screen.inviteLink} />}
+        </header>
+        <nav aria-label="Channels">
+          {groups.map((g) => (
+            <section key={g.id ?? "loose"}>
+              {g.name && <h3>{g.name}</h3>}
+              <ul>
+                {g.channels.map((c) => (
+                  <li key={c.id}>
+                    {c.kind === "text" ? (
+                      <button
+                        className={c.id === channel?.id ? "channel active" : "channel"}
+                        onClick={() => setSelected(c.id)}
+                        aria-current={c.id === channel?.id ? "page" : undefined}
+                      >
+                        <span className="sigil" aria-hidden="true">
+                          #
+                        </span>
+                        {c.name}
+                      </button>
+                    ) : (
+                      <button className="channel" disabled title="Voice calls are coming soon">
+                        <span className="sigil" aria-hidden="true">
+                          <SpeakerIcon />
+                        </span>
+                        {c.name}
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </nav>
+        <Me screen={screen} members={members} />
+      </aside>
+      <main className="conversation">
+        {screen.connection !== "online" && (
+          <div className="banner" role="status">
+            {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
+          </div>
+        )}
+        {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {channel ? (
+          <Conversation
+            key={channel.id}
+            channel={channel}
+            screen={screen}
+            members={members}
+          />
+        ) : (
+          <div className="empty">No text channels you can see yet.</div>
+        )}
+      </main>
+      <aside className="members" aria-label="Members">
+        <h3>Members — {community.members.length}</h3>
+        <ul>
+          {[...community.members]
+            .sort((a, b) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b)))
+            .map((m) => (
+              <li key={m.id} title={m.address}>
+                <Avatar name={label(m)} />
+                <span className="member-name">{label(m)}</span>
+                {m.owner && (
+                  <span className="badge" title="Owner">
+                    owner
+                  </span>
+                )}
+              </li>
+            ))}
+        </ul>
+      </aside>
+    </div>
+  );
+}
+
+function SpeakerIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" className="icon">
+      <path d="M2 6h3l4-3v10l-4-3H2z" />
+      <path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.5 3.5a6 6 0 0 1 0 9" className="icon-line" />
+    </svg>
+  );
+}
+
+function label(m: Member | undefined): string {
+  return m ? m.nickname || m.name : "Someone";
+}
+
+function Avatar({ name }: { name: string }) {
+  let hash = 0;
+  for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)!) >>> 0;
+  const hue = hash % 360;
+  return (
+    <span className="avatar" data-hue={hue} aria-hidden="true" ref={(el) => el?.style.setProperty("--hue", String(hue))}>
+      {[...name][0]?.toUpperCase() ?? "?"}
+    </span>
+  );
+}
+
+function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
+  const me = screen.view ? members.get(screen.view.me) : undefined;
+  if (!me) return null;
+  return (
+    <footer className="me">
+      <Avatar name={label(me)} />
+      <div>
+        <div className="member-name">{label(me)}</div>
+        <div className="fine">{me.address}</div>
+      </div>
+    </footer>
+  );
+}
+
+function InviteButton({ link }: { link: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      className="invite"
+      onClick={async () => {
+        await navigator.clipboard?.writeText(link).catch(() => undefined);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 2000);
+      }}
+      title={link}
+    >
+      {copied ? "Link copied" : "Invite people"}
+    </button>
+  );
+}
+
+function RecoveryBanner({ recovery }: { recovery: string }) {
+  const [open, setOpen] = useState(false);
+  const [hidden, setHidden] = useState(false);
+  if (hidden) return null;
+  return (
+    <div className="banner recovery" role="region" aria-label="Recovery key">
+      {open ? (
+        <>
+          <p>Keep this somewhere safe, like a password manager. It's the only way back in if this device is lost.</p>
+          <code className="recovery-key">{recovery}</code>
+          <div className="row">
+            <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>Copy</button>
+            <button className="primary" onClick={() => client.request({ op: "recoverySaved" })}>
+              I've saved it
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p>Save your recovery key, so you can get back in if you lose this device.</p>
+          <div className="row">
+            <button className="primary" onClick={() => setOpen(true)}>
+              Show key
+            </button>
+            <button onClick={() => setHidden(true)}>Later</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function time(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  const today = new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  return sameDay
+    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function Conversation({
+  channel,
+  screen,
+  members,
+}: {
+  channel: Channel;
+  screen: Screen;
+  members: Map<string, Member>;
+}) {
+  const messages = screen.messages[channel.id] ?? [];
+  const pending = screen.pending.filter((p) => p.channel === channel.id);
+  const [draft, setDraft] = useState("");
+  const end = useRef<HTMLDivElement>(null);
+  const ready = screen.ready.includes(channel.id);
+
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "end" });
+  }, [messages.length, pending.length]);
+
+  function send() {
+    const text = draft.trim();
+    if (!text) return;
+    setDraft("");
+    void client.request({ op: "send", channel: channel.id, text });
+  }
+
+  function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      send();
+    }
+  }
+
+  return (
+    <>
+      <header className="channel-header">
+        <h2>
+          <span className="sigil" aria-hidden="true">
+            #
+          </span>
+          {channel.name}
+        </h2>
+        {channel.topic && <p className="muted">{channel.topic}</p>}
+        <span className="lock" title="End-to-end encrypted">
+          Encrypted
+        </span>
+      </header>
+      <div className="messages" role="log" aria-label={`Messages in ${channel.name}`}>
+        {messages.length === 0 && pending.length === 0 && (
+          <div className="empty">
+            {ready ? `This is the start of #${channel.name}. Say hello!` : "Setting up encryption for this channel…"}
+          </div>
+        )}
+        {messages.map((m, i) => (
+          <MessageRow key={m.id} message={m} previous={messages[i - 1]} members={members} />
+        ))}
+        {pending.map((p) => (
+          <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
+            <div className="body">
+              <p>{p.text}</p>
+              <small className="muted">{p.failed ? "Not sent" : "Sending…"}</small>
+            </div>
+          </div>
+        ))}
+        <div ref={end} />
+      </div>
+      {screen.notice && (
+        <p className="notice" role="alert">
+          {screen.notice}
+        </p>
+      )}
+      <form
+        className="composer"
+        onSubmit={(e) => {
+          e.preventDefault();
+          send();
+        }}
+      >
+        <textarea
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={onKey}
+          placeholder={channel.canSend ? `Message #${channel.name}` : "You can't send messages here"}
+          disabled={!channel.canSend}
+          rows={1}
+          aria-label={`Message #${channel.name}`}
+          maxLength={4000}
+        />
+        <button className="primary" type="submit" disabled={!channel.canSend || !draft.trim()}>
+          Send
+        </button>
+      </form>
+    </>
+  );
+}
+
+function MessageRow({
+  message,
+  previous,
+  members,
+}: {
+  message: ChatMessage;
+  previous: ChatMessage | undefined;
+  members: Map<string, Member>;
+}) {
+  const sender = members.get(message.sender);
+  const grouped =
+    previous && previous.sender === message.sender && message.serverTime - previous.serverTime < 300;
+  return (
+    <div className={grouped ? "message grouped" : "message"}>
+      {grouped ? <span className="gutter" /> : <Avatar name={label(sender)} />}
+      <div className="body">
+        {!grouped && (
+          <div className="meta">
+            <strong>{label(sender)}</strong>
+            <time className="muted">{time(message.serverTime)}</time>
+          </div>
+        )}
+        <p>{message.text}</p>
+      </div>
+    </div>
+  );
+}

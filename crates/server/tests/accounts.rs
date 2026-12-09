@@ -977,3 +977,32 @@ async fn concurrent_new_items_do_not_pass_the_vault_cap() {
         "{statuses:?}"
     );
 }
+
+#[tokio::test]
+async fn an_invite_shows_its_community_before_sign_up_and_a_wrong_one_is_refused() {
+    let (server, _owner, _client) = founded_with_invite(b"preview code", 0).await;
+    let http = Http::new(&server);
+
+    let good = http
+        .post(
+            "/v1/invite",
+            json!({ "invite_code": B64.encode(b"preview code") }),
+        )
+        .await;
+    assert_eq!(good.status, 200, "{:?}", good.body);
+    assert_eq!(good.body, json!({ "name": "Friends", "member_count": 1 }));
+
+    let wrong = http
+        .post(
+            "/v1/invite",
+            json!({ "invite_code": B64.encode(b"another code") }),
+        )
+        .await;
+    assert_eq!(wrong.status, 403, "{:?}", wrong.body);
+    assert!(wrong.body.get("name").is_none());
+
+    let malformed = http
+        .post("/v1/invite", json!({ "invite_code": "not base64!" }))
+        .await;
+    assert_eq!(malformed.status, 400, "{:?}", malformed.body);
+}

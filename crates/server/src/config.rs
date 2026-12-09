@@ -28,6 +28,10 @@ pub struct Config {
     /// Where the web app runs; passkeys are bound to its host. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
+    /// The built web app, served at every path the API doesn't use.
+    /// Defaults to `/usr/share/comvoip/web`, where the image puts it; a
+    /// missing folder serves no app.
+    pub web_dir: std::path::PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,8 +87,12 @@ impl Config {
                 "it names no host".into(),
             ));
         }
+        let web_dir = lookup("COMVOIP_WEB_DIR")
+            .unwrap_or_else(|| "/usr/share/comvoip/web".into())
+            .into();
         Ok(Config {
             web_origin,
+            web_dir,
             domain,
             database_url,
             listen,

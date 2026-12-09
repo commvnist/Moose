@@ -1,0 +1,56 @@
+// The page's side of the worker: requests with replies, and screen updates.
+
+import type { Envelope, Push, ReplyEnvelope, Request, Screen } from "./protocol";
+
+export class WorkerError extends Error {
+  constructor(
+    message: string,
+    public code?: string,
+  ) {
+    super(message);
+  }
+}
+
+export class Client {
+  private worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+  private next = 1;
+  private waiting = new Map<number, (reply: ReplyEnvelope["reply"]) => void>();
+  private listeners = new Set<(screen: Screen) => void>();
+
+  constructor() {
+    this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
+      const data = event.data;
+      if ("type" in data) {
+        for (const listener of this.listeners) listener(data.screen);
+        return;
+      }
+      this.waiting.get(data.id)?.(data.reply);
+      this.waiting.delete(data.id);
+    };
+    // The worker's script itself failed (an old page after an update, a
+    // blocked file): nothing will answer, so say so instead of waiting.
+    this.worker.onerror = (event) => {
+      event.preventDefault();
+      for (const answer of this.waiting.values()) {
+        answer({ ok: false, message: "The app couldn't start. Reload the page to try again." });
+      }
+      this.waiting.clear();
+    };
+  }
+
+  request<T = unknown>(request: Request): Promise<T> {
+    const id = this.next++;
+    return new Promise<T>((resolve, reject) => {
+      this.waiting.set(id, (reply) => {
+        if (reply.ok) resolve(reply.value as T);
+        else reject(new WorkerError(reply.message, reply.code));
+      });
+      this.worker.postMessage({ id, request } satisfies Envelope);
+    });
+  }
+
+  onScreen(listener: (screen: Screen) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+}

@@ -13,6 +13,7 @@ pub mod error;
 pub mod gateway;
 pub mod identity;
 pub mod limits;
+pub mod web;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -193,7 +194,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let web = web::routes(&app.config);
+    let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
         .route("/healthz", get(health))
         .route(
@@ -236,7 +238,14 @@ pub fn router(app: Arc<App>) -> Router {
             "/.well-known/comvoip/id/{name}",
             get(account::identity_document),
         )
-        .with_state(app)
+        .route("/v1/invite", post(account::invite_preview))
+        // Any other API path is a JSON 404, never the web app's page.
+        .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
+        .with_state(app);
+    match web {
+        Some(web) => api.merge(web),
+        None => api,
+    }
 }
 
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
