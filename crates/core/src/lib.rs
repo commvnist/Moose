@@ -5,5 +5,7 @@
 //! to, what a community looks like, and who may read it.
 
 pub mod address;
+pub mod community;
 pub mod identity;
 pub mod keys;
+pub mod permissions;

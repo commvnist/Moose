@@ -21,3 +21,8 @@ prost-build = "0.14"
 protox = "0.10"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
+
+# Optimise dependencies (the cryptography above all) in debug builds, so
+# tests that sign and verify thousands of entries stay fast.
+[profile.dev.package."*"]
+opt-level = 2

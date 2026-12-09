@@ -1,0 +1,1314 @@
+//! The signed community log and the state it replays to.
+//!
+//! A community is the result of applying its log, entry by entry, from the
+//! owner's founding entry. [`Community::apply`] accepts an entry only if it
+//! extends the head, is signed by its author, and its author was entitled to
+//! make that change at that point. The server and every client run this same
+//! function, so they derive the same roles, channels, members and
+//! permissions, and none of them trusts another's account of it.
+//!
+//! Limits: names 1 to 100 characters, topics up to 1,024, nicknames up to
+//! 32, 250 roles, 500 categories and channels together, 10,000 members (each
+//! refused with [`EntryError::Limit`]); entries up to 64 KiB (refused with
+//! [`EntryError::TooLarge`]).
+//!
+//! The log is never pruned, so the entries a client sends repeatedly by
+//! mistake are refused when they would change nothing: revoking a revoked
+//! invite, setting the same timeout, roles or nickname, and offering an
+//! identity document that is not newer.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use comvoip_proto::Message;
+use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
+use sha2::{Digest, Sha256};
+
+use crate::identity::{self, IdentityError, KnownIdentity};
+use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
+use crate::permissions::{self, Evaluation, Overwrite, Permissions};
+
+pub type Hash = [u8; 32];
+/// Roles, categories and channels are named by the sequence number of the
+/// entry that created them. @everyone is role 0.
+pub type Id = u64;
+pub const EVERYONE: Id = 0;
+
+pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
+const MAX_NAME: usize = 100;
+const MAX_TOPIC: usize = 1024;
+const MAX_NICKNAME: usize = 32;
+const MAX_ROLES: usize = 250;
+const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
+const MAX_MEMBERS: usize = 10_000;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum EntryError {
+    #[error("the entry could not be decoded")]
+    Malformed,
+    #[error("the entry is too large")]
+    TooLarge,
+    #[error("the entry's signature does not verify for its author")]
+    BadSignature,
+    #[error("the entry is not the next one: expected sequence {expected}")]
+    WrongSequence { expected: u64 },
+    #[error("the entry does not follow the current head")]
+    WrongPrevious,
+    #[error("the entry's time is earlier than the previous entry's")]
+    TimeWentBackwards,
+    #[error("the first entry must found the community, and only the first")]
+    NotFounding,
+    #[error("the author is not a member")]
+    NotAMember,
+    #[error("the author lacks the permission to do this")]
+    NotPermitted,
+    #[error("the author's highest role is not above the target")]
+    Hierarchy,
+    #[error("no such {0}")]
+    NotFound(&'static str),
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("a limit was reached: {0}")]
+    Limit(&'static str),
+    #[error("identity: {0}")]
+    Identity(IdentityError),
+}
+
+impl From<IdentityError> for EntryError {
+    fn from(e: IdentityError) -> Self {
+        EntryError::Identity(e)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinPolicy {
+    InviteOnly,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelKind {
+    Text,
+    Voice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Subject {
+    Role(Id),
+    Member(PublicKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Role {
+    pub name: String,
+    pub color: u32,
+    pub permissions: Permissions,
+    pub hoist: bool,
+    pub mentionable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Category {
+    pub name: String,
+    pub position: i64,
+    pub overwrites: BTreeMap<Subject, Overwrite>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Channel {
+    pub kind: ChannelKind,
+    pub name: String,
+    pub topic: String,
+    pub category: Option<Id>,
+    pub position: i64,
+    /// When true, the channel uses its category's overwrites.
+    pub synced: bool,
+    pub overwrites: BTreeMap<Subject, Overwrite>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub roles: BTreeSet<Id>,
+    pub nickname: String,
+    pub joined_at: u64,
+    pub timeout_until: u64,
+    pub identity: KnownIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub creator: PublicKey,
+    pub expires_at: u64,
+    pub max_uses: u32,
+    pub uses: u32,
+    pub revoked: bool,
+    /// The sequence of the entry that created it.
+    pub created: u64,
+}
+
+/// What applying an entry changed that callers act on beyond reading state
+/// (removing devices from encryption groups, hiding a deleted message).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    /// Who can view channels may have changed.
+    AccessChanged,
+    MemberJoined(PublicKey),
+    MemberRemoved {
+        member: PublicKey,
+        banned: bool,
+    },
+    IdentityRotated {
+        old: PublicKey,
+        new: PublicKey,
+    },
+    IdentityDisputed(PublicKey),
+    MessageDeleted {
+        channel: Id,
+        message_id: Vec<u8>,
+    },
+}
+
+/// A verified entry and what it did.
+#[derive(Clone, Debug)]
+pub struct Applied {
+    pub sequence: u64,
+    pub hash: Hash,
+    pub author: PublicKey,
+    pub created_at: u64,
+    pub effect: Effect,
+}
+
+/// The state a community's log replays to.
+#[derive(Clone, Debug)]
+pub struct Community {
+    pub root_hash: Hash,
+    pub head_sequence: u64,
+    pub head_hash: Hash,
+    pub head_time: u64,
+    pub name: String,
+    pub icon: Vec<u8>,
+    pub join_policy: JoinPolicy,
+    pub retention_days: u32,
+    pub owner: PublicKey,
+    pub roles: BTreeMap<Id, Role>,
+    /// Role ids from lowest to highest; @everyone is always first.
+    pub role_order: Vec<Id>,
+    pub categories: BTreeMap<Id, Category>,
+    pub channels: BTreeMap<Id, Channel>,
+    pub members: BTreeMap<PublicKey, Member>,
+    pub bans: BTreeMap<PublicKey, String>,
+    pub invites: BTreeMap<Hash, Invite>,
+    /// Every key of every identity found disputed here, with the sequence
+    /// of the entry that disputed it. Such a key may join again only by an
+    /// invite created after that entry (someone vouched for it since), and
+    /// none may be rotated to.
+    pub disputed: BTreeMap<PublicKey, u64>,
+    /// Every identity key rotated away from here. Its holder may have been
+    /// a thief, so none of them may join again or be rotated to.
+    pub retired: BTreeSet<PublicKey>,
+}
+
+pub fn entry_hash(signed: &Signed) -> Hash {
+    Sha256::digest(&signed.body).into()
+}
+
+pub fn invite_code_hash(code: &[u8]) -> Hash {
+    Sha256::digest(code).into()
+}
+
+fn check_text(text: &str, min: usize, max: usize, what: &'static str) -> Result<(), EntryError> {
+    let length = text.chars().count();
+    if length < min || length > max || text.chars().any(char::is_control) {
+        return Err(EntryError::Limit(what));
+    }
+    Ok(())
+}
+
+fn key(bytes: &[u8]) -> Result<PublicKey, EntryError> {
+    PublicKey::from_bytes(bytes).map_err(|_| EntryError::Malformed)
+}
+
+/// Decodes and verifies an entry's signature, without judging it against
+/// any state.
+pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryError> {
+    if signed.body.len() > MAX_ENTRY_BYTES {
+        return Err(EntryError::TooLarge);
+    }
+    let entry =
+        CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+    let author = key(&entry.author)?;
+    author
+        .verify(Purpose::CommunityEntry, signed)
+        .map_err(|e| match e {
+            KeyError::BadPublicKey => EntryError::Malformed,
+            _ => EntryError::BadSignature,
+        })?;
+    Ok((entry, author))
+}
+
+/// Builds and signs an entry.
+pub fn sign_entry(
+    author: &SigningKey,
+    sequence: u64,
+    previous_hash: Option<Hash>,
+    created_at: u64,
+    change: PbChange,
+) -> Signed {
+    let entry = CommunityEntry {
+        sequence,
+        previous_hash: previous_hash.map(|h| h.to_vec()).unwrap_or_default(),
+        author: author.public().to_vec(),
+        created_at,
+        change: Some(change),
+    };
+    author.sign(Purpose::CommunityEntry, entry.encode_to_vec())
+}
+
+impl Community {
+    /// Starts a community from its founding entry.
+    pub fn found(signed: &Signed) -> Result<(Self, Applied), EntryError> {
+        let (entry, author) = open_entry(signed)?;
+        let Some(PbChange::Found(found)) = entry.change else {
+            return Err(EntryError::NotFounding);
+        };
+        if entry.sequence != 0 || !entry.previous_hash.is_empty() {
+            return Err(EntryError::NotFounding);
+        }
+        check_text(&found.name, 1, MAX_NAME, "name")?;
+        let document = found.owner_document.as_ref().ok_or(EntryError::Malformed)?;
+        let identity = KnownIdentity::first_seen(document)?;
+        if identity.current_key() != author {
+            return Err(EntryError::Invalid(
+                "the owner's document is for another identity",
+            ));
+        }
+        let hash = entry_hash(signed);
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            EVERYONE,
+            Role {
+                name: "@everyone".into(),
+                color: 0,
+                permissions: Permissions::EVERYONE_DEFAULT,
+                hoist: false,
+                mentionable: false,
+            },
+        );
+        let mut members = BTreeMap::new();
+        members.insert(
+            author,
+            Member {
+                roles: BTreeSet::new(),
+                nickname: String::new(),
+                joined_at: entry.created_at,
+                timeout_until: 0,
+                identity,
+            },
+        );
+        let community = Community {
+            root_hash: hash,
+            head_sequence: 0,
+            head_hash: hash,
+            head_time: entry.created_at,
+            name: found.name,
+            icon: Vec::new(),
+            join_policy: JoinPolicy::InviteOnly,
+            retention_days: 0,
+            owner: author,
+            roles,
+            role_order: vec![EVERYONE],
+            categories: BTreeMap::new(),
+            channels: BTreeMap::new(),
+            members,
+            bans: BTreeMap::new(),
+            invites: BTreeMap::new(),
+            disputed: BTreeMap::new(),
+            retired: BTreeSet::new(),
+        };
+        let applied = Applied {
+            sequence: 0,
+            hash,
+            author,
+            created_at: entry.created_at,
+            effect: Effect::MemberJoined(author),
+        };
+        Ok((community, applied))
+    }
+
+    /// Replays a whole log from its founding entry.
+    pub fn replay(entries: &[Signed]) -> Result<Self, (usize, EntryError)> {
+        let (first, rest) = entries.split_first().ok_or((0, EntryError::NotFounding))?;
+        let (mut community, _) = Community::found(first).map_err(|e| (0, e))?;
+        for (index, signed) in rest.iter().enumerate() {
+            community.apply(signed).map_err(|e| (index + 1, e))?;
+        }
+        Ok(community)
+    }
+
+    /// Checks that an entry extends the head and that its author was
+    /// entitled to make it; if so, applies it. On error nothing changes.
+    ///
+    /// Times (invite expiry, timeouts) are judged by the entry's own
+    /// `created_at`, which only has to not go backwards here; the server
+    /// refuses to append an entry whose time is far from its own clock.
+    pub fn apply(&mut self, signed: &Signed) -> Result<Applied, EntryError> {
+        let (entry, author) = open_entry(signed)?;
+        if entry.sequence != self.head_sequence + 1 {
+            return Err(EntryError::WrongSequence {
+                expected: self.head_sequence + 1,
+            });
+        }
+        if entry.previous_hash != self.head_hash {
+            return Err(EntryError::WrongPrevious);
+        }
+        if entry.created_at < self.head_time {
+            return Err(EntryError::TimeWentBackwards);
+        }
+        let change = entry.change.ok_or(EntryError::Malformed)?;
+        let context = Context {
+            author,
+            sequence: entry.sequence,
+            time: entry.created_at,
+        };
+        let effect = self.change(&context, change)?;
+        let hash = entry_hash(signed);
+        self.head_sequence = entry.sequence;
+        self.head_hash = hash;
+        self.head_time = entry.created_at;
+        Ok(Applied {
+            sequence: entry.sequence,
+            hash,
+            author,
+            created_at: entry.created_at,
+            effect,
+        })
+    }
+
+    // -- Queries -----------------------------------------------------------
+
+    pub fn is_member(&self, identity: &PublicKey) -> bool {
+        self.members.contains_key(identity)
+    }
+
+    /// Whether this key holds the owner's powers. A disputed owner keeps
+    /// the owner's place, so the community still has one, but cannot act
+    /// as owner: whoever else holds its recovery key must gain nothing.
+    pub fn acts_as_owner(&self, identity: &PublicKey) -> bool {
+        *identity == self.owner && !self.disputed.contains_key(identity)
+    }
+
+    /// Position of a member's highest role; the owner is above everyone.
+    fn rank(&self, member: &PublicKey) -> usize {
+        if self.acts_as_owner(member) {
+            return usize::MAX;
+        }
+        let Some(m) = self.members.get(member) else {
+            return 0;
+        };
+        self.role_order
+            .iter()
+            .rposition(|id| m.roles.contains(id))
+            .unwrap_or(0)
+    }
+
+    fn role_rank(&self, role: Id) -> Option<usize> {
+        self.role_order.iter().position(|&id| id == role)
+    }
+
+    /// A member's community-level permissions.
+    pub fn base_permissions(&self, member: &PublicKey) -> Permissions {
+        let Some(m) = self.members.get(member) else {
+            return Permissions::NONE;
+        };
+        let roles: Vec<_> = m
+            .roles
+            .iter()
+            .filter_map(|id| self.roles.get(id))
+            .map(|r| r.permissions)
+            .collect();
+        permissions::base(
+            self.acts_as_owner(member),
+            self.roles[&EVERYONE].permissions,
+            &roles,
+        )
+    }
+
+    fn overwrites_of<'a>(&'a self, channel: &'a Channel) -> &'a BTreeMap<Subject, Overwrite> {
+        match channel.category.and_then(|c| self.categories.get(&c)) {
+            Some(category) if channel.synced => &category.overwrites,
+            _ => &channel.overwrites,
+        }
+    }
+
+    /// A member's permissions in one channel, at time `now` (for timeouts).
+    pub fn channel_permissions(&self, member: &PublicKey, channel: Id, now: u64) -> Permissions {
+        let (Some(m), Some(c)) = (self.members.get(member), self.channels.get(&channel)) else {
+            return Permissions::NONE;
+        };
+        let overwrites = self.overwrites_of(c);
+        let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
+        permissions::in_channel(&Evaluation {
+            is_owner: self.acts_as_owner(member),
+            everyone: self.roles[&EVERYONE].permissions,
+            roles: m
+                .roles
+                .iter()
+                .filter_map(|id| self.roles.get(id))
+                .map(|r| r.permissions)
+                .collect(),
+            everyone_overwrite: get(Subject::Role(EVERYONE)),
+            role_overwrites: m.roles.iter().map(|&id| get(Subject::Role(id))).collect(),
+            member_overwrite: get(Subject::Member(*member)),
+            timed_out: m.timeout_until > now,
+        })
+    }
+
+    /// The members who may view a channel: the readers of its encryption
+    /// group. Timeouts do not change who may read.
+    pub fn channel_viewers(&self, channel: Id) -> BTreeSet<PublicKey> {
+        self.members
+            .keys()
+            .filter(|m| {
+                self.channel_permissions(m, channel, 0)
+                    .contains(Permissions::VIEW_CHANNEL)
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Roles in display order, highest first, with their members.
+    pub fn roles_highest_first(&self) -> impl Iterator<Item = (Id, &Role)> {
+        self.role_order
+            .iter()
+            .rev()
+            .map(move |id| (*id, &self.roles[id]))
+    }
+
+    // -- Applying changes --------------------------------------------------
+
+    fn require_member(&self, who: &PublicKey) -> Result<(), EntryError> {
+        if self.members.contains_key(who) {
+            Ok(())
+        } else {
+            Err(EntryError::NotAMember)
+        }
+    }
+
+    fn require(&self, who: &PublicKey, permission: Permissions) -> Result<(), EntryError> {
+        self.require_member(who)?;
+        if self.base_permissions(who).contains(permission) {
+            Ok(())
+        } else {
+            Err(EntryError::NotPermitted)
+        }
+    }
+
+    /// The author may act on `target` only if their highest role is above
+    /// the target's highest role; nobody acts on the owner but the owner.
+    fn require_above(&self, author: &PublicKey, target: &PublicKey) -> Result<(), EntryError> {
+        if *target == self.owner && !self.acts_as_owner(author) {
+            return Err(EntryError::Hierarchy);
+        }
+        if self.acts_as_owner(author) || self.rank(author) > self.rank(target) {
+            Ok(())
+        } else {
+            Err(EntryError::Hierarchy)
+        }
+    }
+
+    fn require_role_below(&self, author: &PublicKey, role: Id) -> Result<(), EntryError> {
+        let rank = self.role_rank(role).ok_or(EntryError::NotFound("role"))?;
+        if self.acts_as_owner(author) || self.rank(author) > rank {
+            Ok(())
+        } else {
+            Err(EntryError::Hierarchy)
+        }
+    }
+
+    /// Nobody may grant a permission they do not hold themselves.
+    fn require_grantable(
+        &self,
+        author: &PublicKey,
+        granted: Permissions,
+    ) -> Result<(), EntryError> {
+        if self.base_permissions(author).contains(granted) {
+            Ok(())
+        } else {
+            Err(EntryError::NotPermitted)
+        }
+    }
+
+    fn check_capacity(&self) -> Result<(), EntryError> {
+        if self.channels.len() + self.categories.len() >= MAX_CHANNELS_AND_CATEGORIES {
+            return Err(EntryError::Limit("channels and categories"));
+        }
+        Ok(())
+    }
+
+    fn change(&mut self, cx: &Context, change: PbChange) -> Result<Effect, EntryError> {
+        let author = cx.author;
+        match change {
+            PbChange::Found(_) => Err(EntryError::NotFounding),
+            PbChange::SetCommunity(c) => {
+                self.require(&author, Permissions::MANAGE_SERVER)?;
+                if let Some(name) = &c.name {
+                    check_text(name, 1, MAX_NAME, "name")?;
+                }
+                if let Some(icon) = &c.icon
+                    && !(icon.is_empty() || icon.len() == 32)
+                {
+                    return Err(EntryError::Invalid("an icon is a 32-byte blob hash"));
+                }
+                let policy = match c.join_policy {
+                    None => None,
+                    Some(p) => Some(match pb::JoinPolicy::try_from(p) {
+                        Ok(pb::JoinPolicy::InviteOnly) => JoinPolicy::InviteOnly,
+                        Ok(pb::JoinPolicy::Open) => JoinPolicy::Open,
+                        Err(_) => return Err(EntryError::Invalid("unknown join policy")),
+                    }),
+                };
+                if let Some(name) = c.name {
+                    self.name = name;
+                }
+                if let Some(icon) = c.icon {
+                    self.icon = icon;
+                }
+                if let Some(policy) = policy {
+                    self.join_policy = policy;
+                }
+                if let Some(days) = c.retention_days {
+                    self.retention_days = days;
+                }
+                Ok(Effect::None)
+            }
+            PbChange::CreateCategory(c) => {
+                self.require(&author, Permissions::MANAGE_CHANNELS)?;
+                check_text(&c.name, 1, MAX_NAME, "name")?;
+                self.check_capacity()?;
+                self.categories.insert(
+                    cx.sequence,
+                    Category {
+                        name: c.name,
+                        position: c.position,
+                        overwrites: BTreeMap::new(),
+                    },
+                );
+                Ok(Effect::None)
+            }
+            PbChange::EditCategory(c) => {
+                self.require(&author, Permissions::MANAGE_CHANNELS)?;
+                if let Some(name) = &c.name {
+                    check_text(name, 1, MAX_NAME, "name")?;
+                }
+                let category = self
+                    .categories
+                    .get_mut(&c.category)
+                    .ok_or(EntryError::NotFound("category"))?;
+                if let Some(name) = c.name {
+                    category.name = name;
+                }
+                if let Some(position) = c.position {
+                    category.position = position;
+                }
+                Ok(Effect::None)
+            }
+            PbChange::DeleteCategory(c) => {
+                self.require(&author, Permissions::MANAGE_CHANNELS)?;
+                let category = self
+                    .categories
+                    .remove(&c.category)
+                    .ok_or(EntryError::NotFound("category"))?;
+                // Channels keep the overwrites they had through the category.
+                for channel in self
+                    .channels
+                    .values_mut()
+                    .filter(|ch| ch.category == Some(c.category))
+                {
+                    if channel.synced {
+                        channel.overwrites = category.overwrites.clone();
+                    }
+                    channel.category = None;
+                    channel.synced = false;
+                }
+                Ok(Effect::None)
+            }
+            PbChange::CreateChannel(c) => {
+                self.require(&author, Permissions::MANAGE_CHANNELS)?;
+                check_text(&c.name, 1, MAX_NAME, "name")?;
+                check_text(&c.topic, 0, MAX_TOPIC, "topic")?;
+                self.check_capacity()?;
+                let kind = match pb::ChannelKind::try_from(c.kind) {
+                    Ok(pb::ChannelKind::Text) => ChannelKind::Text,
+                    Ok(pb::ChannelKind::Voice) => ChannelKind::Voice,
+                    Err(_) => return Err(EntryError::Invalid("unknown channel kind")),
+                };
+                let category = match c.category {
+                    0 => None,
+                    id if self.categories.contains_key(&id) => Some(id),
+                    _ => return Err(EntryError::NotFound("category")),
+                };
+                self.channels.insert(
+                    cx.sequence,
+                    Channel {
+                        kind,
+                        name: c.name,
+                        topic: c.topic,
+                        category,
+                        position: c.position,
+                        synced: category.is_some(),
+                        overwrites: BTreeMap::new(),
+                    },
+                );
+                Ok(Effect::AccessChanged)
+            }
+            PbChange::EditChannel(c) => {
+                self.require(&author, Permissions::MANAGE_CHANNELS)?;
+                if let Some(name) = &c.name {
+                    check_text(name, 1, MAX_NAME, "name")?;
+                }
+                if let Some(topic) = &c.topic {
+                    check_text(topic, 0, MAX_TOPIC, "topic")?;
+                }
+                let category = match c.category {
+                    None => None,
+                    Some(0) => Some(None),
+                    Some(id) if self.categories.contains_key(&id) => Some(Some(id)),
+                    Some(_) => return Err(EntryError::NotFound("category")),
+                };
+                let channel = self
+                    .channels
+                    .get_mut(&c.channel)
+                    .ok_or(EntryError::NotFound("channel"))?;
+                let access_before = (channel.category, channel.synced);
+                if let Some(name) = c.name {
+                    channel.name = name;
+                }
+                if let Some(topic) = c.topic {
+                    channel.topic = topic;
+                }
+                if let Some(position) = c.position {
+                    channel.position = position;
+                }
+                if let Some(category) = category {
+                    channel.category = category;
+                }
+                if let Some(synced) = c.synced_with_category {
+                    channel.synced = synced;
+                }
+                if channel.category.is_none() {
+                    channel.synced = false;
+                }
+                let changed = access_before != (channel.category, channel.synced);
+                Ok(if changed {
+                    Effect::AccessChanged
+                } else {
+                    Effect::None
+                })
+            }
+            PbChange::DeleteChannel(c) => {
+                self.require(&author, Permissions::MANAGE_CHANNELS)?;
+                self.channels
+                    .remove(&c.channel)
+                    .ok_or(EntryError::NotFound("channel"))?;
+                Ok(Effect::AccessChanged)
+            }
+            PbChange::CreateRole(c) => {
+                self.require(&author, Permissions::MANAGE_ROLES)?;
+                check_text(&c.name, 1, MAX_NAME, "name")?;
+                if self.roles.len() >= MAX_ROLES {
+                    return Err(EntryError::Limit("roles"));
+                }
+                let permissions = Permissions::from_bits(c.permissions);
+                self.require_grantable(&author, permissions)?;
+                self.roles.insert(
+                    cx.sequence,
+                    Role {
+                        name: c.name,
+                        color: c.color,
+                        permissions,
+                        hoist: c.hoist,
+                        mentionable: c.mentionable,
+                    },
+                );
+                // New roles start just above @everyone.
+                self.role_order.insert(1, cx.sequence);
+                Ok(Effect::None)
+            }
+            PbChange::EditRole(c) => {
+                self.require(&author, Permissions::MANAGE_ROLES)?;
+                self.require_role_below(&author, c.role)?;
+                if let Some(name) = &c.name {
+                    if c.role == EVERYONE {
+                        return Err(EntryError::Invalid("@everyone cannot be renamed"));
+                    }
+                    check_text(name, 1, MAX_NAME, "name")?;
+                }
+                let permissions = c.permissions.map(Permissions::from_bits);
+                if let Some(p) = permissions {
+                    let current = self.roles[&c.role].permissions;
+                    self.require_grantable(&author, p.minus(current))?;
+                }
+                let role = self
+                    .roles
+                    .get_mut(&c.role)
+                    .ok_or(EntryError::NotFound("role"))?;
+                if let Some(name) = c.name {
+                    role.name = name;
+                }
+                if let Some(color) = c.color {
+                    role.color = color;
+                }
+                if let Some(p) = permissions {
+                    role.permissions = p;
+                }
+                if let Some(hoist) = c.hoist {
+                    role.hoist = hoist;
+                }
+                if let Some(mentionable) = c.mentionable {
+                    role.mentionable = mentionable;
+                }
+                Ok(if permissions.is_some() {
+                    Effect::AccessChanged
+                } else {
+                    Effect::None
+                })
+            }
+            PbChange::DeleteRole(c) => {
+                self.require(&author, Permissions::MANAGE_ROLES)?;
+                if c.role == EVERYONE {
+                    return Err(EntryError::Invalid("@everyone cannot be deleted"));
+                }
+                self.require_role_below(&author, c.role)?;
+                self.roles.remove(&c.role);
+                self.role_order.retain(|&id| id != c.role);
+                for member in self.members.values_mut() {
+                    member.roles.remove(&c.role);
+                }
+                let subject = Subject::Role(c.role);
+                for channel in self.channels.values_mut() {
+                    channel.overwrites.remove(&subject);
+                }
+                for category in self.categories.values_mut() {
+                    category.overwrites.remove(&subject);
+                }
+                Ok(Effect::AccessChanged)
+            }
+            PbChange::MoveRole(c) => {
+                self.require(&author, Permissions::MANAGE_ROLES)?;
+                if c.role == EVERYONE {
+                    return Err(EntryError::Invalid("@everyone cannot be moved"));
+                }
+                self.require_role_below(&author, c.role)?;
+                let target = c.position as usize;
+                if target < 1 || target >= self.role_order.len() {
+                    return Err(EntryError::Invalid("position out of range"));
+                }
+                // The role must stay below the author after the move.
+                if !self.acts_as_owner(&author) && target >= self.rank(&author) {
+                    return Err(EntryError::Hierarchy);
+                }
+                self.role_order.retain(|&id| id != c.role);
+                self.role_order.insert(target, c.role);
+                Ok(Effect::None)
+            }
+            PbChange::SetMemberRoles(c) => {
+                self.require(&author, Permissions::MANAGE_ROLES)?;
+                let member = key(&c.member)?;
+                self.require_member(&member)?;
+                let wanted: BTreeSet<Id> = c.roles.into_iter().collect();
+                if wanted.contains(&EVERYONE) {
+                    return Err(EntryError::Invalid("@everyone is implicit"));
+                }
+                let current = self.members[&member].roles.clone();
+                if wanted == current {
+                    return Err(EntryError::Invalid("the roles change nothing"));
+                }
+                for role in wanted.symmetric_difference(&current) {
+                    self.require_role_below(&author, *role)?;
+                }
+                for role in wanted.difference(&current) {
+                    self.require_grantable(&author, self.roles[role].permissions)?;
+                }
+                if member != author {
+                    self.require_above(&author, &member)?;
+                }
+                self.members.get_mut(&member).expect("checked").roles = wanted;
+                Ok(Effect::AccessChanged)
+            }
+            PbChange::SetOverwrite(c) => {
+                let allow = Permissions::from_bits(c.allow);
+                let deny = Permissions::from_bits(c.deny);
+                if !allow.minus(Permissions::CHANNEL).is_empty()
+                    || !deny.minus(Permissions::CHANNEL).is_empty()
+                {
+                    return Err(EntryError::Invalid(
+                        "overwrites hold channel permissions only",
+                    ));
+                }
+                if allow.0 & deny.0 != 0 {
+                    return Err(EntryError::Invalid(
+                        "a permission cannot be both allowed and denied",
+                    ));
+                }
+                self.require(&author, Permissions::MANAGE_ROLES)?;
+                self.require_grantable(&author, allow.union(deny))?;
+                let subject = match c.subject.ok_or(EntryError::Malformed)? {
+                    pb::set_overwrite::Subject::Role(role) => {
+                        self.require_role_below(&author, role).or_else(|e| {
+                            // Anyone allowed to manage roles may set @everyone's overwrite.
+                            if role == EVERYONE { Ok(()) } else { Err(e) }
+                        })?;
+                        Subject::Role(role)
+                    }
+                    pb::set_overwrite::Subject::Member(m) => {
+                        let member = key(&m)?;
+                        self.require_member(&member)?;
+                        if member != author {
+                            self.require_above(&author, &member)?;
+                        }
+                        Subject::Member(member)
+                    }
+                };
+                let overwrites = match c.target.ok_or(EntryError::Malformed)? {
+                    pb::set_overwrite::Target::Channel(id) => {
+                        let channel = self
+                            .channels
+                            .get_mut(&id)
+                            .ok_or(EntryError::NotFound("channel"))?;
+                        // Editing a synced channel's overwrites un-syncs it,
+                        // starting from the category's.
+                        if channel.synced {
+                            let inherited = channel
+                                .category
+                                .and_then(|c| self.categories.get(&c))
+                                .map(|c| c.overwrites.clone())
+                                .unwrap_or_default();
+                            channel.overwrites = inherited;
+                            channel.synced = false;
+                        }
+                        &mut channel.overwrites
+                    }
+                    pb::set_overwrite::Target::Category(id) => {
+                        &mut self
+                            .categories
+                            .get_mut(&id)
+                            .ok_or(EntryError::NotFound("category"))?
+                            .overwrites
+                    }
+                };
+                if allow.is_empty() && deny.is_empty() {
+                    overwrites.remove(&subject);
+                } else {
+                    overwrites.insert(subject, Overwrite { allow, deny });
+                }
+                Ok(Effect::AccessChanged)
+            }
+            PbChange::CreateInvite(c) => {
+                self.require(&author, Permissions::CREATE_INVITE)?;
+                let hash: Hash = c
+                    .code_hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| EntryError::Malformed)?;
+                if self.invites.contains_key(&hash) {
+                    return Err(EntryError::Invalid("invite already exists"));
+                }
+                self.invites.insert(
+                    hash,
+                    Invite {
+                        creator: author,
+                        expires_at: c.expires_at,
+                        max_uses: c.max_uses,
+                        uses: 0,
+                        revoked: false,
+                        created: cx.sequence,
+                    },
+                );
+                Ok(Effect::None)
+            }
+            PbChange::RevokeInvite(c) => {
+                let hash: Hash = c
+                    .code_hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| EntryError::Malformed)?;
+                self.require_member(&author)?;
+                let invite = self
+                    .invites
+                    .get(&hash)
+                    .ok_or(EntryError::NotFound("invite"))?;
+                if invite.revoked {
+                    return Err(EntryError::Invalid("the invite is already revoked"));
+                }
+                if invite.creator != author {
+                    self.require(&author, Permissions::MANAGE_SERVER)?;
+                }
+                self.invites.get_mut(&hash).expect("checked").revoked = true;
+                Ok(Effect::None)
+            }
+            PbChange::Join(c) => {
+                if self.members.contains_key(&author) {
+                    return Err(EntryError::Invalid("already a member"));
+                }
+                if self.bans.contains_key(&author) {
+                    return Err(EntryError::Invalid("banned"));
+                }
+                if self.retired.contains(&author) {
+                    return Err(EntryError::Invalid("this key was rotated away from"));
+                }
+                if self.members.len() >= MAX_MEMBERS {
+                    return Err(EntryError::Limit("members"));
+                }
+                let document = c.identity_document.as_ref().ok_or(EntryError::Malformed)?;
+                let identity = KnownIdentity::first_seen(document)?;
+                if identity.current_key() != author {
+                    return Err(EntryError::Invalid("the document is for another identity"));
+                }
+                let disputed_at = self.disputed.get(&author).copied();
+                let invite = if c.invite_code.is_empty() {
+                    if disputed_at.is_some() {
+                        return Err(EntryError::Identity(IdentityError::Disputed));
+                    }
+                    if self.join_policy != JoinPolicy::Open {
+                        return Err(EntryError::Invalid("this community needs an invite"));
+                    }
+                    None
+                } else {
+                    let hash = invite_code_hash(&c.invite_code);
+                    let invite = self
+                        .invites
+                        .get(&hash)
+                        .ok_or(EntryError::NotFound("invite"))?;
+                    if invite.revoked
+                        || (invite.expires_at != 0 && cx.time > invite.expires_at)
+                        || (invite.max_uses != 0 && invite.uses >= invite.max_uses)
+                    {
+                        return Err(EntryError::Invalid("the invite is no longer valid"));
+                    }
+                    if disputed_at.is_some_and(|at| invite.created <= at) {
+                        return Err(EntryError::Identity(IdentityError::Disputed));
+                    }
+                    Some(hash)
+                };
+                if let Some(hash) = invite {
+                    self.invites.get_mut(&hash).expect("checked").uses += 1;
+                }
+                self.members.insert(
+                    author,
+                    Member {
+                        roles: BTreeSet::new(),
+                        nickname: String::new(),
+                        joined_at: cx.time,
+                        timeout_until: 0,
+                        identity,
+                    },
+                );
+                Ok(Effect::MemberJoined(author))
+            }
+            PbChange::Leave(_) => {
+                self.require_member(&author)?;
+                if author == self.owner {
+                    return Err(EntryError::Invalid("the owner cannot leave"));
+                }
+                self.members.remove(&author);
+                Ok(Effect::MemberRemoved {
+                    member: author,
+                    banned: false,
+                })
+            }
+            PbChange::Kick(c) => {
+                let member = key(&c.member)?;
+                if member == author {
+                    return Err(EntryError::Invalid("cannot kick yourself"));
+                }
+                self.require(&author, Permissions::KICK_MEMBERS)?;
+                self.require_member(&member)?;
+                self.require_above(&author, &member)?;
+                self.members.remove(&member);
+                Ok(Effect::MemberRemoved {
+                    member,
+                    banned: false,
+                })
+            }
+            PbChange::Ban(c) => {
+                let member = key(&c.member)?;
+                self.require(&author, Permissions::BAN_MEMBERS)?;
+                check_text(&c.reason, 0, MAX_TOPIC, "reason")?;
+                if member == author {
+                    return Err(EntryError::Invalid("cannot ban yourself"));
+                }
+                if self.members.contains_key(&member) {
+                    self.require_above(&author, &member)?;
+                } else if member == self.owner {
+                    return Err(EntryError::Hierarchy);
+                }
+                self.members.remove(&member);
+                self.bans.insert(member, c.reason);
+                Ok(Effect::MemberRemoved {
+                    member,
+                    banned: true,
+                })
+            }
+            PbChange::Unban(c) => {
+                let member = key(&c.member)?;
+                self.require(&author, Permissions::BAN_MEMBERS)?;
+                self.bans
+                    .remove(&member)
+                    .ok_or(EntryError::NotFound("ban"))?;
+                Ok(Effect::None)
+            }
+            PbChange::Timeout(c) => {
+                let member = key(&c.member)?;
+                self.require(&author, Permissions::TIMEOUT_MEMBERS)?;
+                self.require_member(&member)?;
+                self.require_above(&author, &member)?;
+                let target = self.members.get_mut(&member).expect("checked");
+                if target.timeout_until == c.until {
+                    return Err(EntryError::Invalid("the timeout changes nothing"));
+                }
+                target.timeout_until = c.until;
+                Ok(Effect::None)
+            }
+            PbChange::SetNickname(c) => {
+                let member = key(&c.member)?;
+                self.require_member(&member)?;
+                check_text(&c.nickname, 0, MAX_NICKNAME, "nickname")?;
+                if member == author {
+                    self.require(&author, Permissions::CHANGE_NICKNAME)?;
+                } else {
+                    self.require(&author, Permissions::MANAGE_NICKNAMES)?;
+                    self.require_above(&author, &member)?;
+                }
+                let target = self.members.get_mut(&member).expect("checked");
+                if target.nickname == c.nickname {
+                    return Err(EntryError::Invalid("the nickname changes nothing"));
+                }
+                target.nickname = c.nickname;
+                Ok(Effect::None)
+            }
+            PbChange::DeleteMessage(c) => {
+                self.require_member(&author)?;
+                if !self
+                    .channel_permissions(&author, c.channel, cx.time)
+                    .contains(Permissions::MANAGE_MESSAGES)
+                {
+                    return Err(EntryError::NotPermitted);
+                }
+                if c.message_id.is_empty() || c.message_id.len() > 64 {
+                    return Err(EntryError::Malformed);
+                }
+                Ok(Effect::MessageDeleted {
+                    channel: c.channel,
+                    message_id: c.message_id,
+                })
+            }
+            PbChange::RotateIdentity(c) => {
+                let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
+                let document = c.new_document.as_ref().ok_or(EntryError::Malformed)?;
+                let named = pb::RotationStatement::decode(statement.body.as_slice())
+                    .map_err(|_| EntryError::Malformed)?;
+                // Whoever lost their old key posts with the new one.
+                if author.as_bytes().as_slice() != named.new_identity_key.as_slice() {
+                    self.require_member(&author)?;
+                }
+                let subject = self.member_with_key(&key(&named.old_identity_key)?)?;
+                let mut known = self.members[&subject].identity.clone();
+                match known.offer_rotation(statement)? {
+                    identity::Change::Rotated { old, new } => {
+                        if self.members.contains_key(&new)
+                            || self.bans.contains_key(&new)
+                            || self.disputed.contains_key(&new)
+                            || self.retired.contains(&new)
+                        {
+                            return Err(EntryError::Invalid("the new key is already in use here"));
+                        }
+                        known.offer_document(document)?;
+                        self.rekey(old, new, known);
+                        Ok(Effect::IdentityRotated { old, new })
+                    }
+                    identity::Change::Disputed => {
+                        // The conflicting key is the other holder's.
+                        self.disputed
+                            .insert(key(&named.new_identity_key)?, cx.sequence);
+                        Ok(self.remove_disputed(subject, known, cx.sequence))
+                    }
+                    _ => Err(EntryError::Invalid("the rotation changes nothing")),
+                }
+            }
+            PbChange::ChangeRecovery(c) => {
+                self.require_member(&author)?;
+                let statement = c.statement.as_ref().ok_or(EntryError::Malformed)?;
+                let named = pb::RecoveryChange::decode(statement.body.as_slice())
+                    .map_err(|_| EntryError::Malformed)?;
+                let subject = self.member_with_key(&key(&named.identity_key)?)?;
+                let mut known = self.members[&subject].identity.clone();
+                match known.offer_recovery_change(statement)? {
+                    identity::Change::RecoveryChanged => {
+                        self.members
+                            .get_mut(&subject)
+                            .expect("found above")
+                            .identity = known;
+                        Ok(Effect::None)
+                    }
+                    identity::Change::Disputed => {
+                        Ok(self.remove_disputed(subject, known, cx.sequence))
+                    }
+                    _ => Err(EntryError::Invalid("the recovery change changes nothing")),
+                }
+            }
+            PbChange::UpdateIdentity(c) => {
+                self.require_member(&author)?;
+                let document = c.document.as_ref().ok_or(EntryError::Malformed)?;
+                let subject = identity::verify_document(document)?.identity_key;
+                let member = self
+                    .members
+                    .get_mut(&subject)
+                    .ok_or(EntryError::NotFound("member"))?;
+                let mut known = member.identity.clone();
+                match known.offer_document(document)? {
+                    identity::Change::Updated => {
+                        member.identity = known;
+                        Ok(Effect::AccessChanged)
+                    }
+                    _ => Err(EntryError::Invalid("the document changes nothing")),
+                }
+            }
+        }
+    }
+
+    /// Moves a member, their roles, overwrites, ownership and the invites
+    /// they created from an old identity key to a new one, and retires the
+    /// old key.
+    fn rekey(&mut self, old: PublicKey, new: PublicKey, known: KnownIdentity) {
+        self.retired.insert(old);
+        if let Some(mut member) = self.members.remove(&old) {
+            member.identity = known;
+            self.members.insert(new, member);
+        }
+        if self.owner == old {
+            self.owner = new;
+        }
+        let (old_subject, new_subject) = (Subject::Member(old), Subject::Member(new));
+        let move_overwrite = |overwrites: &mut BTreeMap<Subject, Overwrite>| {
+            if let Some(o) = overwrites.remove(&old_subject) {
+                overwrites.insert(new_subject, o);
+            }
+        };
+        self.channels
+            .values_mut()
+            .for_each(|c| move_overwrite(&mut c.overwrites));
+        self.categories
+            .values_mut()
+            .for_each(|c| move_overwrite(&mut c.overwrites));
+        for invite in self.invites.values_mut().filter(|i| i.creator == old) {
+            invite.creator = new;
+        }
+    }
+
+    /// The member whose identity has, or once had, this key. Statements
+    /// name the key they act on, so finding their subject needs no
+    /// signature checks; the subject's own rules then verify the statement.
+    fn member_with_key(&self, identity_key: &PublicKey) -> Result<PublicKey, EntryError> {
+        if self.members.contains_key(identity_key) {
+            return Ok(*identity_key);
+        }
+        self.members
+            .iter()
+            .find(|(_, m)| m.identity.key_history().contains(identity_key))
+            .map(|(k, _)| *k)
+            .ok_or(EntryError::NotFound("member"))
+    }
+
+    /// A disputed identity loses its roles and membership, deterministically
+    /// on every replay; its keys may join again only by an invite created
+    /// after this point. A disputed owner keeps the owner's place, so the
+    /// community still has one, but loses its roles and every owner power
+    /// ([`Community::acts_as_owner`]); clients show the dispute from the
+    /// stored identity.
+    fn remove_disputed(
+        &mut self,
+        member: PublicKey,
+        known: KnownIdentity,
+        sequence: u64,
+    ) -> Effect {
+        for key in known.key_history() {
+            self.disputed.insert(key, sequence);
+        }
+        if member == self.owner {
+            let m = self
+                .members
+                .get_mut(&member)
+                .expect("the owner is a member");
+            m.roles.clear();
+            m.identity = known;
+        } else {
+            self.members.remove(&member);
+        }
+        Effect::IdentityDisputed(member)
+    }
+}
+
+struct Context {
+    author: PublicKey,
+    sequence: u64,
+    time: u64,
+}
+
+/// Signs an attestation of the head a member holds.
+pub fn sign_attestation(member: &SigningKey, community: &Community, now: u64) -> Signed {
+    let attestation = pb::Attestation {
+        root_hash: community.root_hash.to_vec(),
+        head_sequence: community.head_sequence,
+        head_hash: community.head_hash.to_vec(),
+        created_at: now,
+    };
+    member.sign(Purpose::Attestation, attestation.encode_to_vec())
+}
+
+/// A verified attestation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attested {
+    pub head_sequence: u64,
+    pub head_hash: Hash,
+    pub created_at: u64,
+}
+
+/// Verifies an attestation by a member of `community`.
+pub fn verify_attestation(
+    community: &Community,
+    signer: &PublicKey,
+    signed: &Signed,
+) -> Result<Attested, EntryError> {
+    community.require_member(signer)?;
+    let body = signer
+        .verify(Purpose::Attestation, signed)
+        .map_err(|_| EntryError::BadSignature)?;
+    let a = pb::Attestation::decode(body).map_err(|_| EntryError::Malformed)?;
+    if a.root_hash != community.root_hash {
+        return Err(EntryError::Invalid("attestation for another community"));
+    }
+    Ok(Attested {
+        head_sequence: a.head_sequence,
+        head_hash: a
+            .head_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| EntryError::Malformed)?,
+        created_at: a.created_at,
+    })
+}
+
+/// Two entries signed by one author over the same predecessor prove that
+/// author equivocated. Returns the author if so.
+pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
+    let (ea, author_a) = open_entry(a).ok()?;
+    let (eb, author_b) = open_entry(b).ok()?;
+    (author_a == author_b
+        && ea.previous_hash == eb.previous_hash
+        && ea.sequence == eb.sequence
+        && a.body != b.body)
+        .then_some(author_a)
+}
+
+#[cfg(test)]
+mod tests;
