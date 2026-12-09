@@ -1,0 +1,95 @@
+---
+status: proposed
+date: 2026-12-09
+decision-makers: Nick (project owner; chose this option and signed permission changes on 2026-12-09, record text awaits his yes)
+---
+
+# End-to-end encrypted community channels with history for new members
+
+## Context and Problem Statement
+
+Communities have text channels whose readers are decided by roles and permissions (owner's request, 2026-12-09). The stack record (0001) encrypts all messages with MLS. Plain MLS lets a member read only messages sent while they were in the group, so someone who joins a channel, or a user who adds a new device, sees an empty channel. Community chat is expected to show its past to new members who are allowed to read it.
+
+The choice decides the format of every stored channel message, so it is expensive to reverse.
+
+## Decision Drivers
+
+1. The server cannot read channel messages (stack record driver 1).
+2. A member allowed to read history sees the channel's past on joining, and on each new device.
+3. A member who loses access to a channel cannot read messages sent after that.
+4. Every message proves which device and identity sent it.
+5. Works with roles changing often and channels of up to 1,000 members, about 3,000 devices (proposed; record 0001's confirmed figure is 1,000 connected devices per host, for latency).
+
+## Considered Options
+
+1. **Epoch keys from the channel's MLS group, shared with new members by existing members.**
+2. **Plain MLS: no history before joining.**
+3. **Channels not end-to-end encrypted** (TLS and encryption at rest; the server can read them).
+4. **A separate channel key handed out by the server** to whoever its permissions allow.
+5. **Epoch keys shared by members, with roles held only by the server** (no signed log; whoever runs the server can grant itself access).
+
+## Decision Outcome
+
+Chosen: option 1, **epoch keys shared by members**, because it is the only option that meets drivers 1 to 4 together.
+
+1. Each text channel has one MLS group whose members are the devices of every member allowed to view it. The server, named in the group's `external_senders` extension, proposes adding and removing devices as roles and permissions change; any online member device commits the proposal, and a device whose user gains access may also join itself by external commit, which the server accepts only if its permissions allow.
+2. **Permission changes are signed, so the server alone cannot add a reader.** The community is founded by its owner's identity key. Every change that decides who can read (roles, role assignments, overwrites, channel creation, the join policy, invites, joins, kicks and bans) is signed by the identity key of the member who made it, and forms a hash-linked log rooted in the owner's founding entry. Each client replays that log with the same permission rules the server uses, and commits an add, accepts an external join, or sends a keyring only for a device whose user the log entitles. The server orders and stores the log but cannot forge an entry. Each entry's signature covers the previous entry's hash. A join without an invite is an entry signed by the joiner, which clients accept only while the log's join policy admits anyone. Each channel group's context (an MLS GroupContext extension) carries the log head it was last committed under, and each log entry that changes who can view a channel is followed by a commit in that channel's group carrying the new head. Clients refuse a commit, keyring request or message in a channel whose group head predates the newest entry, in their own replay, that changes who can view that channel; entries that change nothing for a channel leave its group alone. Before sending in a channel, a client commits the removal of every device whose user its own replay no longer entitles to view it, whether or not the server proposed one. The invite link carries the hash of the founding entry, and each member's saved server list stores it, so every client refuses a log with another root. A server that forges entries cannot add a reader. A server that withholds an entry from some members can keep a removed device reading those members' messages until their views meet, because clients can detect a fork but not force freshness: a client that receives a commit, message or log entry under a head it cannot fetch refuses it and shows "This server may be hiding changes".
+3. Each MLS epoch yields a *channel epoch key*: `MLS-Exporter("ComVOIP channel message", channel_id, 32)`. A message is encrypted once with it (ChaCha20-Poly1305) and signed by the sender's device key; the server stores and forwards that ciphertext with its epoch number. The MLS group itself carries only commits and key-sharing messages.
+4. When a device joins a channel and its user holds the "read message history" permission, an existing member device sends it, inside the MLS group, the list of past epoch keys it holds (the *keyring*). New devices of an existing member receive the keyring the same way. The server marks the request served so only one device answers.
+5. A removal moves the group to a new epoch, and its key is derived from secrets the removed device never receives, so it cannot read later messages. It keeps the keys it already had: what it could read before stays readable to it. A server removal is only a proposal until a member device commits it, so clients commit pending removals before they send, and the server refuses messages at an epoch with uncommitted removals and refuses history to removed devices.
+6. Direct conversations and group DMs name no external sender: only their members can add or remove devices, so the hosting server cannot add itself.
+7. Direct conversations use the same format, so a user's new device receives the DM history from their other devices.
+
+### Consequences
+
+* Good, because the server holds only ciphertext and cannot decrypt any epoch, and cannot add a reader without a signed change from a member entitled to make it.
+* Good, because new members and new devices see history they are entitled to, without the server holding any key.
+* Good, because sender signatures make every message attributable to a device certified by an identity key.
+* Bad, because every member device keeps every past epoch key, so a device stolen today exposes the whole history it was allowed to read; plain MLS would expose only the current epoch. This is the cost of having history at all.
+* Bad, because history arrives only when another permitted member device is online; a brand new channel member may wait.
+* Bad, because permission changes need a client to sign them and every client to replay the log, which is more client work than trusting the server's role data. Without that log (option 1 with server-held roles), whoever runs the server could grant itself a role and receive every channel's whole history.
+* Bad, because a server that withholds a kick or removal entry from some members keeps the removed device reading those members' messages until their views meet; clients detect and show the fork once traffic from an up-to-date member reaches them, but cannot bound how long that takes.
+* Bad, because a member entitled to grant access, or the owner, can still let in anyone they choose, and in a community whose signed join policy admits anyone, any new identity (the operator's included) becomes a reader of the channels everyone can view; the guarantee is strongest for invite-only communities and restricted channels; clients show every device joining a channel, and verified friends see a warning on any unverified device.
+* Reversing it: stored messages are encrypted under epoch keys, so switching format needs every member to re-encrypt or the old history to be dropped.
+
+### Confirmation
+
+* A test removes a member's device from a channel and shows it cannot decrypt the next message.
+* A test joins a device with "read message history" and shows it decrypts messages from before its join; one without the permission gets no keyring.
+* A test has the server withhold a kick's removal proposal and shows the next sender's client removes the device anyway, so the kicked device cannot decrypt that message.
+* A test has the server serve a log with another founding entry and shows the client refuses to join.
+* A test has the server propose adding a device with no signed log entry entitling it, and shows no client commits it or sends it a keyring.
+* A test feeds a message signed by a device whose certificate does not chain to the claimed identity and shows the client rejects it.
+
+## Pros and Cons of the Options
+
+### Epoch keys shared by members (chosen)
+
+* Good, because it meets drivers 1 to 4, as above.
+* Bad, because of the stored-key exposure and wait for history noted under Consequences.
+
+### Plain MLS, no history before joining
+
+* Good, because a stolen device reveals the least.
+* Bad, because new members and new devices see empty channels, which fails driver 2.
+
+### Channels not end-to-end encrypted
+
+* Good, because the server can search, moderate and serve history instantly.
+* Bad, because a server operator, or anyone who breaches the server, reads every channel, which fails driver 1.
+
+### A key handed out by the server
+
+* Good, because history is instant.
+* Bad, because the server holds the key and could read everything, which fails driver 1.
+
+### Epoch keys with server-held roles
+
+* Good, because clients trust the server's role data and need no signed log or replay.
+* Bad, because whoever runs the server can give itself a role and receive every channel's whole history, which fails driver 1.
+
+## More Information
+
+* MLS exporter: RFC 9420 §8.5. External senders and external commits: RFC 9420 §12.1.8.1 and §12.4.3.2; both are supported by OpenMLS (OpenMLS book, read 2026-12-09, https://latest.openmls.tech/book/).
+* The IETF MLS working group has no history-sharing standard as of draft-ietf-mls-extensions-11 (November 2026); if one is published, a new record weighs moving to it.
+* Assumption whose failure reopens this record: MLS groups of about 3,000 devices with frequent joins stay fast enough in the WebAssembly core. The stack record's spike, extended to 3,000 leaves, measures commit processing time at that size.
