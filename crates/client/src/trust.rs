@@ -20,9 +20,9 @@ use crate::{Engine, Event, Notice, Pending};
 
 /// How often this member attests while online (ms).
 const ATTEST_EVERY_MS: u64 = 60 * 60 * 1000;
-/// How long the stored attestations may take (ms); past this, trust is
-/// judged from those heard, so a server that never answers can't keep the
-/// warning from showing.
+/// How long the stored attestations and this connection's own may take
+/// (ms); past this, trust is judged from those heard, so a server that
+/// never answers can't keep the warning from showing.
 const LOAD_WAIT_MS: u64 = 10_000;
 
 /// Attestation state of one connection.
@@ -36,8 +36,13 @@ pub(crate) struct Attestations {
     /// when the answer is due (ms).
     fetched: bool,
     due_ms: Option<u64>,
-    /// Their answer came (or failed): trust is shown only from then, so a
-    /// reconnect doesn't flash a warning the stored ones would clear.
+    /// The stored attestations' answer came (or failed).
+    stored_done: bool,
+    /// This connection's own attestation awaits the server's answer.
+    own_pending: bool,
+    /// Both answers came (or failed, or `due_ms` passed): trust is shown
+    /// only from then, so a reconnect doesn't flash a warning that the
+    /// stored attestations, or a returning moderator's own, would clear.
     loaded: bool,
     /// The trust last shown.
     shown: Option<Trust>,
@@ -49,6 +54,8 @@ impl Attestations {
         self.attested_ms = None;
         self.fetched = false;
         self.due_ms = None;
+        self.stored_done = false;
+        self.own_pending = false;
         self.loaded = false;
     }
 }
@@ -82,6 +89,7 @@ impl Engine {
             .is_none_or(|at| self.now_ms >= at + ATTEST_EVERY_MS);
         if let (true, Some(c)) = (due, &self.community) {
             self.attestations.attested_ms = Some(self.now_ms);
+            self.attestations.own_pending = true;
             let signed = sign_attestation(&self.keys.identity, c, self.now);
             self.request(
                 Pending::Attest(signed.clone()),
@@ -97,6 +105,26 @@ impl Engine {
     pub(crate) fn attested(&mut self, signed: &Signed) {
         let me = self.identity();
         self.heard_attestation(me, signed);
+        self.own_answered();
+    }
+
+    /// The server refused or lost this member's attestation.
+    pub(crate) fn attest_failed(&mut self) {
+        self.own_answered();
+    }
+
+    fn own_answered(&mut self) {
+        self.attestations.own_pending = false;
+        self.load_if_answered();
+    }
+
+    /// Trust loads once the stored attestations and this connection's own
+    /// have both been answered.
+    fn load_if_answered(&mut self) {
+        let a = &self.attestations;
+        if !a.loaded && a.stored_done && !a.own_pending {
+            self.update_trust_loaded();
+        }
     }
 
     /// An attestation from the server, stored or just made.
@@ -123,7 +151,8 @@ impl Engine {
     /// The server couldn't give the stored attestations: trust is judged
     /// from those heard so far.
     pub(crate) fn attestations_failed(&mut self) {
-        self.update_trust_loaded();
+        self.attestations.stored_done = true;
+        self.load_if_answered();
     }
 
     /// The stored attestations: judged together, once all are in.
@@ -136,7 +165,8 @@ impl Engine {
             };
             self.heard_attestation(signer, &signed);
         }
-        self.update_trust_loaded();
+        self.attestations.stored_done = true;
+        self.load_if_answered();
     }
 
     fn update_trust_loaded(&mut self) {

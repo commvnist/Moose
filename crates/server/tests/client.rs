@@ -1469,6 +1469,23 @@ async fn a_server_that_never_gives_the_stored_attestations_still_gets_the_warnin
     .await;
 }
 
+#[tokio::test]
+async fn a_moderator_back_after_a_day_is_not_warned_about_their_own_absence() {
+    let (server, _owner, owner_peer, _bob_peer, _general) = with_bob().await;
+    // The stored attestations hold only the owner's day-old one; the
+    // owner's own new attestation answers it.
+    let mut owner_peer = reconnect(&server, owner_peer, 25 * HOUR_MS, Double::default()).await;
+    owner_peer.run_for(Duration::from_secs(3)).await;
+    assert!(
+        !owner_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Notice(Notice::Trust(_)))),
+        "{:?}",
+        owner_peer.events
+    );
+}
+
 /// Makes `channel` private to the owner and `member`.
 async fn make_private(server: &TestServer, owner: &Person, channel: u64, member: PublicKey) {
     let (mut admin, _) = Client::login(server, owner).await;
@@ -1519,8 +1536,13 @@ async fn a_text_sent_before_a_pause_is_known_is_refused_once_it_is() {
     let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
     make_private(&server, &owner, general, bob_peer.engine.identity()).await;
     // A week on with no moderator heard from, Bob's app restarts and
-    // sends at once.
-    let mut bob_peer = reconnect(&server, bob_peer, 8 * 24 * HOUR_MS, Double::default()).await;
+    // sends at once. The stored attestations never come, so the channel
+    // is ready long before the pause is known.
+    let double = Double {
+        ignore_attestations: true,
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, 8 * 24 * HOUR_MS, double).await;
     bob_peer
         .engine
         .send_text(general, "anyone?", bob_peer.clock());

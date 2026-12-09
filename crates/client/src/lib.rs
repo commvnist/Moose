@@ -778,7 +778,7 @@ impl Engine {
             // Asked again on the next connection; a refused attestation is
             // made again at the next hourly one or on reconnecting.
             Pending::Attestations => self.attestations_failed(),
-            Pending::Attest(_) => {}
+            Pending::Attest(_) => self.attest_failed(),
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
