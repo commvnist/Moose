@@ -22,7 +22,7 @@ use trust::Attestations;
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
 use comvoip_core::encryption::{
     Device, EncryptionError, Group, Head, KeyringSecret, Opened, ReaderTracker, Readers,
-    channel_group_id,
+    commit_frame, group_id, parse_group_id,
 };
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
 use comvoip_core::permissions::Permissions;
@@ -64,6 +64,14 @@ const KEYRING_REQUEST_FRESH: u64 = 3_600;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
+/// Whether `commit` starts a group of `channel` that replaces another:
+/// its framing names a group starting at the epoch it is ordered at.
+fn replaces(channel: Id, commit: &pb::GroupCommit) -> bool {
+    commit_frame(&commit.commit)
+        .and_then(|(group, epoch)| Some((parse_group_id(&group)?, epoch)))
+        .is_some_and(|((c, start), epoch)| c == channel && start == commit.epoch && epoch == 0)
+}
+
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -179,8 +187,10 @@ enum Pending {
         channel: Id,
         searching: bool,
     },
+    /// The welcome of the commit at `epoch`; `rest` are other candidates.
     Welcome {
         channel: Id,
+        epoch: u64,
         rest: Vec<u64>,
     },
     Claim {
@@ -215,6 +225,12 @@ enum Outgoing {
 #[derive(Default)]
 struct Channel {
     group: Option<Group>,
+    /// While `group` replaces it (unordered): the group it replaces, kept
+    /// in case another commit is ordered first.
+    previous: Option<Group>,
+    /// The epoch keys of a group another device replaced, kept until
+    /// this device joins the group that replaced it.
+    kept_keys: BTreeMap<u64, [u8; 32]>,
     /// The group was created here and its first commit isn't ordered yet;
     /// losing that race drops it.
     unordered: bool,
@@ -338,22 +354,25 @@ impl Engine {
         let groups = self
             .channels
             .iter()
-            .filter(|(_, ch)| ch.group.is_some() || !ch.outbox.is_empty())
+            .filter(|(_, ch)| {
+                ch.group.is_some() || !ch.outbox.is_empty() || !ch.kept_keys.is_empty()
+            })
             .map(|(&channel, ch)| pb::ChannelGroup {
                 channel,
+                // A replacement's keys include those of the group it replaces.
                 epoch_keys: ch
                     .group
                     .as_ref()
-                    .map(|g| {
-                        g.epoch_keys()
-                            .into_iter()
-                            .map(|(epoch, key)| pb::EpochKey {
-                                epoch,
-                                key: key.to_vec(),
-                            })
-                            .collect()
+                    .map_or_else(|| ch.kept_keys.clone(), Group::epoch_keys)
+                    .into_iter()
+                    .map(|(epoch, key)| pb::EpochKey {
+                        epoch,
+                        key: key.to_vec(),
                     })
-                    .unwrap_or_default(),
+                    .collect(),
+                start: ch.group.as_ref().map_or(0, Group::start),
+                has_previous: ch.previous.is_some(),
+                previous_start: ch.previous.as_ref().map_or(0, Group::start),
                 // Keyring messages aren't kept: a restored device asks again.
                 outbox: ch
                     .outbox
@@ -413,27 +432,30 @@ impl Engine {
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         for g in state.groups {
-            let group = if g.has_group {
-                let keys = g
-                    .epoch_keys
-                    .into_iter()
-                    .map(|k| {
-                        let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
-                        Ok((k.epoch, key))
-                    })
-                    .collect::<Result<BTreeMap<_, _>, ClientError>>()?;
-                Some(
-                    engine
-                        .device
-                        .load_group(&channel_group_id(g.channel), keys)?,
-                )
-            } else {
-                None
+            let keys = g
+                .epoch_keys
+                .into_iter()
+                .map(|k| {
+                    let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
+                    Ok((k.epoch, key))
+                })
+                .collect::<Result<BTreeMap<_, _>, ClientError>>()?;
+            let load = |start: u64| {
+                engine
+                    .device
+                    .load_group(&group_id(g.channel, start), keys.clone())
             };
+            let group = g.has_group.then(|| load(g.start)).transpose()?;
+            let previous = (g.has_group && g.has_previous)
+                .then(|| load(g.previous_start))
+                .transpose()?;
+            let kept_keys = if g.has_group { BTreeMap::new() } else { keys };
             engine.channels.insert(
                 g.channel,
                 Channel {
                     group,
+                    previous,
+                    kept_keys,
                     unordered: g.unordered,
                     sent_commit: (!g.sent_commit.is_empty()).then_some(g.sent_commit),
                     outbox: g.outbox.into_iter().map(Outgoing::Text).collect(),
@@ -692,8 +714,15 @@ impl Engine {
             (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
                 self.commits(channel, searching, c)?;
             }
-            (Pending::Welcome { channel, rest }, Reply::Welcome(w)) => {
-                self.welcome(channel, rest, &w.welcome);
+            (
+                Pending::Welcome {
+                    channel,
+                    epoch,
+                    rest,
+                },
+                Reply::Welcome(w),
+            ) => {
+                self.welcome(channel, epoch, rest, &w.welcome)?;
             }
             (Pending::Claim { channel, device }, Reply::KeyPackage(p)) => {
                 self.claimed(channel, device, Some(p.package))?;
@@ -702,6 +731,9 @@ impl Engine {
                 let ch = self.channels.entry(channel).or_default();
                 if let Some(group) = &mut ch.group {
                     group.merge_own_commit(&self.device)?;
+                }
+                if let Some(previous) = ch.previous.take() {
+                    previous.delete(&self.device)?;
                 }
                 ch.sent_commit = None;
                 ch.unordered = false;
@@ -773,7 +805,7 @@ impl Engine {
                 self.idle(channel);
                 self.fail(Some(channel), e.message);
             }
-            Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
+            Pending::Welcome { channel, rest, .. } => self.try_welcomes(channel, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
             // Asked again on the next connection; a refused attestation is
             // made again at the next hourly one or on reconnecting.
@@ -790,12 +822,10 @@ impl Engine {
                     group.discard_own_commit(&self.device)?;
                 }
                 if ch.unordered {
-                    // Another device started the group first.
-                    ch.unordered = false;
-                    if let Some(group) = ch.group.take() {
-                        group.delete(&self.device)?;
-                    }
+                    // Another commit was ordered first.
+                    self.drop_unordered(channel)?;
                 }
+                let ch = self.channels.entry(channel).or_default();
                 ch.busy = false;
                 match code {
                     ErrorCode::StaleEpoch | ErrorCode::StaleHead => {
@@ -1293,13 +1323,19 @@ impl Engine {
                 }
                 group.discard_own_commit(&self.device)?;
                 if unordered {
-                    if let Some(group) = ch.group.take() {
-                        group.delete(&self.device)?;
-                    }
-                    ch.again = true;
+                    self.drop_unordered(channel)?;
+                    self.channels.get_mut(&channel).expect("present").again = true;
                     self.idle(channel);
                     return Ok(());
                 }
+            }
+            let start = self.channels[&channel]
+                .group
+                .as_ref()
+                .expect("checked above")
+                .start();
+            if replaces(channel, commit) && commit.epoch != start {
+                return self.group_replaced(channel, commit.epoch);
             }
             if commit.head_sequence > head {
                 // The commit names entries this device hasn't replayed yet.
@@ -1321,6 +1357,20 @@ impl Engine {
             let ch = self.channels.get_mut(&channel).expect("present");
             ch.group = Some(group);
             if let Err(e) = result {
+                // A group that replaced this one later on is joined; else
+                // this device replaces it, if it may send.
+                if let Some(later) = page
+                    .commits
+                    .iter()
+                    .filter(|c| c.epoch > commit.epoch && replaces(channel, c))
+                    .map(|c| c.epoch)
+                    .next_back()
+                {
+                    return self.group_replaced(channel, later);
+                }
+                if self.may_send(channel) {
+                    return self.replace_group(channel, page.epoch);
+                }
                 self.idle(channel);
                 self.fail(
                     Some(channel),
@@ -1337,6 +1387,7 @@ impl Engine {
                     group.delete(&self.device)?;
                 }
                 ch.ready = false;
+                break;
             }
         }
         let epoch = self.channels[&channel]
@@ -1360,6 +1411,61 @@ impl Engine {
         self.follow_log(channel)
     }
 
+    /// Drops a group started here whose first commit another commit beat
+    /// to the server, going back to the group it would have replaced.
+    fn drop_unordered(&mut self, channel: Id) -> Result<(), ClientError> {
+        let ch = self.channels.entry(channel).or_default();
+        ch.unordered = false;
+        if let Some(group) = ch.group.take() {
+            group.delete(&self.device)?;
+        }
+        ch.group = ch.previous.take();
+        Ok(())
+    }
+
+    /// Whether this device may send in `channel`, and so move its group.
+    fn may_send(&self, channel: Id) -> bool {
+        let me = self.identity();
+        self.can_read(channel)
+            && self.community.as_ref().is_some_and(|c| {
+                c.channel_permissions(&me, channel, self.now)
+                    .contains(Permissions::SEND_MESSAGES)
+            })
+    }
+
+    /// Every device refused an ordered commit (this one did): a new group
+    /// replaces the channel's, starting at the server's epoch `at` under
+    /// the log's current head, with every device the log entitles. It
+    /// keeps the old group's epoch keys, so history still opens.
+    fn replace_group(&mut self, channel: Id, at: u64) -> Result<(), ClientError> {
+        let Some(readers) = self.readers_with_me(channel) else {
+            self.idle(channel);
+            return Ok(());
+        };
+        let mut group = self.device.create_group(channel, at, readers.head)?;
+        let ch = self.channels.get_mut(&channel).expect("synced channel");
+        let previous = ch.group.take().expect("a group to replace");
+        group.adopt_keys(previous.epoch_keys());
+        ch.previous = Some(previous);
+        ch.group = Some(group);
+        ch.unordered = true;
+        self.follow_log(channel)
+    }
+
+    /// Another device replaced the channel's group by the commit at
+    /// `epoch`: this device leaves its group, keeps its epoch keys, and
+    /// joins the new one by that commit's welcome (or waits to be added).
+    fn group_replaced(&mut self, channel: Id, epoch: u64) -> Result<(), ClientError> {
+        let ch = self.channels.get_mut(&channel).expect("synced channel");
+        if let Some(group) = ch.group.take() {
+            ch.kept_keys.extend(group.epoch_keys());
+            group.delete(&self.device)?;
+        }
+        ch.ready = false;
+        self.try_welcomes(channel, vec![epoch]);
+        Ok(())
+    }
+
     /// Starts the channel's group here, committed under the log's current
     /// head so the server orders it; another device starting it first wins.
     fn start_group(&mut self, channel: Id) -> Result<(), ClientError> {
@@ -1371,9 +1477,7 @@ impl Engine {
             sequence: 0,
             hash: entry_hash(first),
         };
-        let group = self
-            .device
-            .create_group(&channel_group_id(channel), start)?;
+        let group = self.device.create_group(channel, 0, start)?;
         let ch = self.channels.entry(channel).or_default();
         ch.group = Some(group);
         ch.unordered = true;
@@ -1389,13 +1493,20 @@ impl Engine {
         self.request(
             Pending::Welcome {
                 channel,
+                epoch,
                 rest: candidates,
             },
             Request::GetWelcome(pb::GetWelcome { channel, epoch }),
         );
     }
 
-    fn welcome(&mut self, channel: Id, rest: Vec<u64>, welcome: &[u8]) {
+    fn welcome(
+        &mut self,
+        channel: Id,
+        epoch: u64,
+        rest: Vec<u64>,
+        welcome: &[u8],
+    ) -> Result<(), ClientError> {
         let joined = {
             let this = &*self;
             this.device.join(welcome, |head| {
@@ -1405,8 +1516,17 @@ impl Engine {
             })
         };
         match joined {
-            Ok(group) => {
+            // The group must stand where the server ordered the commit
+            // that added this device, or its epochs would name others'.
+            Ok(group)
+                if group.epoch() != epoch + 1 || group.group_id()[..8] != channel.to_be_bytes() =>
+            {
+                group.delete(&self.device)?;
+                self.try_welcomes(channel, rest);
+            }
+            Ok(mut group) => {
                 let ch = self.channels.entry(channel).or_default();
+                group.adopt_keys(std::mem::take(&mut ch.kept_keys));
                 ch.group = Some(group);
                 ch.unordered = false;
                 ch.busy = false;
@@ -1415,6 +1535,7 @@ impl Engine {
             }
             Err(_) => self.try_welcomes(channel, rest),
         }
+        Ok(())
     }
 
     /// With the group at the server's epoch: commits it to the log's
@@ -1523,7 +1644,12 @@ impl Engine {
         let group = ch.group.as_mut().expect("a group to commit");
         let epoch = group.epoch();
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
-        match self.device.reconcile(group, readers, &packages)? {
+        // A group started here is committed even alone, so the server
+        // orders it.
+        match self
+            .device
+            .reconcile(group, readers, &packages, ch.unordered)?
+        {
             Some(commit) => {
                 ch.sent_commit = Some(commit.commit.clone());
                 self.request(

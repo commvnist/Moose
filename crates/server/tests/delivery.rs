@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use comvoip_core::encryption::{Device, Group, Head, Readers, channel_group_id};
+use comvoip_core::encryption::{Device, Group, Head, Readers};
 
 // -- Helpers ----------------------------------------------------------------
 
@@ -165,7 +165,10 @@ impl Client {
 fn spare_commit(me: &Device, group: &mut Group, readers: &Readers) -> Vec<u8> {
     let mut moved = readers.clone();
     moved.head.sequence += 1;
-    let commit = me.reconcile(group, &moved, &|_| None).unwrap().unwrap();
+    let commit = me
+        .reconcile(group, &moved, &|_| None, false)
+        .unwrap()
+        .unwrap();
     group.discard_own_commit(me).unwrap();
     commit.commit
 }
@@ -181,7 +184,7 @@ async fn commit_to(
     packages: &std::collections::BTreeMap<PublicKey, Vec<u8>>,
 ) -> pb::SubmitCommit {
     let commit = me
-        .reconcile(group, readers, &|d| packages.get(d).cloned())
+        .reconcile(group, readers, &|d| packages.get(d).cloned(), false)
         .unwrap()
         .expect("the group needs a commit");
     let submit = pb::SubmitCommit {
@@ -289,9 +292,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     let entries = owner_client.entries().await.unwrap();
     let readers = readers_at(&entries, general, head.sequence);
     assert_eq!(readers.devices.len(), 3);
-    let mut owner_group = owner_device
-        .create_group(&general.to_be_bytes(), readers.head)
-        .unwrap();
+    let mut owner_group = owner_device.create_group(general, 0, readers.head).unwrap();
     let packages = [(alice.device.public(), package)].into_iter().collect();
     let first = commit_to(
         &mut owner_client,
@@ -575,11 +576,9 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
     let readers = readers_at(&entries, general, general);
     // Started under the founding entry, so the first commit moves it on.
     let founding = readers_at(&entries, general, 0).head;
-    let mut group = owner_device
-        .create_group(&general.to_be_bytes(), founding)
-        .unwrap();
+    let mut group = owner_device.create_group(general, 0, founding).unwrap();
     let commit = owner_device
-        .reconcile(&mut group, &readers, &|_| None)
+        .reconcile(&mut group, &readers, &|_| None, false)
         .unwrap()
         .unwrap();
     owner_client
@@ -665,12 +664,10 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
     let head = owner_client.head().await.sequence;
     for &channel in &channels {
         let founding = readers_at(&entries, channel, 0).head;
-        let mut group = owner_device
-            .create_group(&channel.to_be_bytes(), founding)
-            .unwrap();
+        let mut group = owner_device.create_group(channel, 0, founding).unwrap();
         let readers = readers_at(&entries, channel, head);
         let commit = owner_device
-            .reconcile(&mut group, &readers, &|_| None)
+            .reconcile(&mut group, &readers, &|_| None, false)
             .unwrap()
             .unwrap()
             .commit;
@@ -758,9 +755,7 @@ async fn channel_with_group(owner: &Person, client: &mut Client) -> (u64, Device
     let me = device(owner);
     let entries = client.entries().await.unwrap();
     let founding = readers_at(&entries, channel, 0).head;
-    let mut group = me
-        .create_group(&channel_group_id(channel), founding)
-        .unwrap();
+    let mut group = me.create_group(channel, 0, founding).unwrap();
     let readers = readers_at(&entries, channel, channel);
     commit_to(
         client,
@@ -910,7 +905,7 @@ async fn a_member_stores_at_most_its_budget_of_commits_and_messages() {
         let mut moved = readers.clone();
         moved.head.sequence += n + 1;
         let commit = me
-            .reconcile(&mut group, &moved, &|_| None)
+            .reconcile(&mut group, &moved, &|_| None, false)
             .unwrap()
             .unwrap();
         let room = budget - used - 200 * 1024 - commit.commit.len();
@@ -1195,4 +1190,64 @@ async fn no_group_behind(client: &mut Client) {
             .iter()
             .any(|e| matches!(e.event, Some(pb::event::Event::GroupBehind(_))))
     );
+}
+
+#[tokio::test]
+async fn a_group_is_replaced_only_by_a_new_group_starting_at_the_channels_epoch() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, me, mut old, _) = channel_with_group(&owner, &mut client).await;
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, channel, channel);
+    let at = old.epoch();
+    assert_eq!(at, 1);
+    let first_commit = |start: u64| {
+        let mut group = me.create_group(channel, start, readers.head).unwrap();
+        let commit = me
+            .reconcile(&mut group, &readers, &|_| None, true)
+            .unwrap()
+            .unwrap();
+        (group, commit.commit)
+    };
+    let submit = |epoch: u64, commit: Vec<u8>| pb::SubmitCommit {
+        channel,
+        epoch,
+        commit,
+        welcome: vec![],
+        head_sequence: readers.head.sequence,
+    };
+
+    // A new group must start at the epoch it is ordered at, and that must
+    // be the channel's.
+    let (_, ahead) = first_commit(at + 1);
+    let err = client.commit(submit(at, ahead.clone())).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    let err = client.commit(submit(at + 1, ahead)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleEpoch);
+
+    let (mut replacing, commit) = first_commit(at);
+    assert_eq!(client.commit(submit(at, commit)).await.unwrap(), at + 1);
+    replacing.merge_own_commit(&me).unwrap();
+    assert_eq!(replacing.epoch(), at + 1);
+
+    // A device still in the replaced group, at the channel's epoch, is
+    // told the channel moved on.
+    let _ = me.reconcile(&mut old, &readers, &|_| None, true).unwrap();
+    old.merge_own_commit(&me).unwrap();
+    assert_eq!(old.epoch(), at + 1);
+    let stale = spare_commit(&me, &mut old, &readers);
+    let err = client.commit(submit(at + 1, stale)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleEpoch);
+
+    // The new group goes on, and messages are taken at its epochs.
+    let next = me
+        .reconcile(&mut replacing, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client.commit(submit(at + 1, next.commit)).await.unwrap(),
+        at + 2
+    );
+    replacing.merge_own_commit(&me).unwrap();
+    let sealed = me.seal(&replacing, text("after"), None, 1).unwrap();
+    client.send(channel, at + 2, sealed).await.unwrap();
 }

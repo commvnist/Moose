@@ -35,6 +35,14 @@ message ChannelGroup {
   bytes sent_commit = 4;
   // The group was started here and its first commit isn't ordered yet.
   bool unordered = 5;
-  // Whether this device holds the group (false: only queued texts).
+  // Whether this device holds the group (false: only queued texts, and
+  // epoch_keys, if any, are kept from a replaced group until this device
+  // joins the group that replaced it).
   bool has_group = 6;
+  // The channel epoch the group started at.
+  uint64 start = 7;
+  // The group is a replacement started here (unordered) and the group it
+  // replaces, starting at previous_start, is kept until it is ordered.
+  bool has_previous = 8;
+  uint64 previous_start = 9;
 }

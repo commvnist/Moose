@@ -197,15 +197,21 @@ impl Delivery {
             .into());
         }
         // The framing is the one part of a commit the server can read: it
-        // must name this channel's group and the epoch it claims to start,
-        // so bytes no member could process are never ordered.
-        let group = comvoip_core::encryption::channel_group_id(c.channel);
-        if comvoip_core::encryption::commit_frame(&c.commit) != Some((group.to_vec(), c.epoch)) {
-            return Err(ApiError::new(
+        // must name this channel's group and the epoch it claims to start
+        // (checked once the group's state is read), so bytes no member
+        // could process are never ordered.
+        let wrong_frame = || {
+            Failure::from(ApiError::new(
                 ErrorCode::Malformed,
                 "That isn't a change to this channel's encryption at that point.",
-            )
-            .into());
+            ))
+        };
+        let (frame_group, frame_epoch) =
+            comvoip_core::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
+        let (frame_channel, frame_start) =
+            comvoip_core::encryption::parse_group_id(&frame_group).ok_or_else(wrong_frame)?;
+        if frame_channel != c.channel || frame_start.checked_add(frame_epoch) != Some(c.epoch) {
+            return Err(wrong_frame());
         }
         // A member who may not send (timed out, or read-only) can't move
         // the group either.
@@ -222,17 +228,26 @@ impl Delivery {
         }
         let _order = self.order.lock().await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let row =
-            sqlx::query("SELECT epoch, head_sequence FROM groups WHERE channel = $1 FOR UPDATE")
-                .bind(i(c.channel))
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(ServerError::from)?;
-        let (epoch, head) = match row {
-            Some(r) => (u(r.get(0)), u(r.get(1))),
-            None => (0, 0),
+        let row = sqlx::query(
+            "SELECT epoch, head_sequence, start_epoch FROM groups WHERE channel = $1 FOR UPDATE",
+        )
+        .bind(i(c.channel))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let (epoch, head, start) = match row {
+            Some(r) => (u(r.get(0)), u(r.get(1)), u(r.get(2))),
+            None => (0, 0, 0),
         };
         if c.epoch != epoch {
+            return Err(stale_epoch(epoch).into());
+        }
+        // A commit to the current group, or the first commit of a group
+        // that replaces it, starting at this epoch. A commit to an earlier
+        // group comes from a device that hasn't seen it replaced: it
+        // catches up as after any lost race.
+        let replaces = frame_start != start;
+        if replaces && (frame_start != epoch || frame_epoch != 0) {
             return Err(stale_epoch(epoch).into());
         }
         if c.head_sequence < head {
@@ -246,12 +261,14 @@ impl Delivery {
         // a race cost nothing.
         self.charge(session, c.commit.len() + c.welcome.len())?;
         sqlx::query(
-            "INSERT INTO groups (channel, epoch, head_sequence) VALUES ($1, $2, $3)
-             ON CONFLICT (channel) DO UPDATE SET epoch = EXCLUDED.epoch, head_sequence = EXCLUDED.head_sequence",
+            "INSERT INTO groups (channel, epoch, head_sequence, start_epoch) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (channel) DO UPDATE SET epoch = EXCLUDED.epoch,
+                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch",
         )
         .bind(i(c.channel))
         .bind(i(epoch + 1))
         .bind(i(c.head_sequence))
+        .bind(i(frame_start))
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;

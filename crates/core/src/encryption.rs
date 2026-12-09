@@ -321,9 +321,27 @@ pub fn commit_frame(bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
     ))
 }
 
-/// The MLS group id of a channel's group.
-pub fn channel_group_id(channel: Id) -> [u8; 8] {
-    channel.to_be_bytes()
+/// The MLS group id of the channel's group that starts at channel epoch
+/// `start`: the channel id and `start`, 8 bytes each, big-endian. A
+/// channel's epochs count on from one group to the next that replaces
+/// it, so a group starting at `start` is at channel epoch `start + n` at
+/// its MLS epoch `n`.
+pub fn group_id(channel: Id, start: u64) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&channel.to_be_bytes());
+    id[8..].copy_from_slice(&start.to_be_bytes());
+    id
+}
+
+/// The channel and start epoch a group id names; `None` unless it is one
+/// [`group_id`] makes.
+pub fn parse_group_id(id: &[u8]) -> Option<(Id, u64)> {
+    let id: [u8; 16] = id.try_into().ok()?;
+    let (channel, start) = id.split_at(8);
+    Some((
+        u64::from_be_bytes(channel.try_into().ok()?),
+        u64::from_be_bytes(start.try_into().ok()?),
+    ))
 }
 
 /// One device's MLS state: its keys and every group it is in.
@@ -396,20 +414,23 @@ impl Device {
             .map_err(mls)
     }
 
-    /// Starts a group with this device alone, at `head`.
-    pub fn create_group(&self, group_id: &[u8], head: Head) -> Result<Group, EncryptionError> {
+    /// Starts `channel`'s group with this device alone, at channel epoch
+    /// `start` and log head `head`.
+    pub fn create_group(
+        &self,
+        channel: Id,
+        start: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
         let mls = MlsGroup::builder()
-            .with_group_id(GroupId::from_slice(group_id))
+            .with_group_id(GroupId::from_slice(&group_id(channel, start)))
             .ciphersuite(CIPHERSUITE)
             .with_capabilities(capabilities())
             .with_group_context_extensions(head_extensions(head)?)
             .use_ratchet_tree_extension(true)
             .build(&self.provider, &DeviceSigner(&self.key), self.credential())
             .map_err(mls)?;
-        let mut group = Group {
-            mls,
-            epoch_keys: BTreeMap::new(),
-        };
+        let mut group = Group::new(mls, BTreeMap::new())?;
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
     }
@@ -443,10 +464,7 @@ impl Device {
             &readers,
         )?;
         let mls = staged.into_group(&self.provider).map_err(mls)?;
-        let mut group = Group {
-            mls,
-            epoch_keys: BTreeMap::new(),
-        };
+        let mut group = Group::new(mls, BTreeMap::new())?;
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
     }
@@ -455,13 +473,16 @@ impl Device {
     /// longer entitled and adds each entitled device whose key package
     /// `key_package` supplies (devices it has none for are left for later).
     /// Returns the commit and, if devices were added, their welcome; or
-    /// nothing when the group already matches. The caller sends the commit
-    /// and, once the server orders it, calls [`Group::merge_own_commit`].
+    /// nothing when the group already matches, unless `always` (a new
+    /// group's first commit, which the server must order even when this
+    /// device reads alone). The caller sends the commit and, once the
+    /// server orders it, calls [`Group::merge_own_commit`].
     pub fn reconcile(
         &self,
         group: &mut Group,
         readers: &Readers,
         key_package: &dyn Fn(&PublicKey) -> Option<Vec<u8>>,
+        always: bool,
     ) -> Result<Option<Commit>, EncryptionError> {
         let mut present = BTreeSet::new();
         let mut removals = Vec::new();
@@ -498,7 +519,7 @@ impl Device {
             }
         }
         let head_changes = group_head(group.mls.extensions()) != Some(readers.head);
-        if removals.is_empty() && adds.is_empty() && !head_changes {
+        if removals.is_empty() && adds.is_empty() && !head_changes && !always {
             return Ok(None);
         }
         let bundle = group
@@ -589,12 +610,14 @@ impl Device {
         gossip: Option<Signed>,
         now: u64,
     ) -> Result<Vec<u8>, EncryptionError> {
-        let epoch = group.mls.epoch().as_u64();
+        let epoch = group.epoch();
         let key = group
             .epoch_keys
             .get(&epoch)
             .ok_or(EncryptionError::NoEpochKey(epoch))?;
-        let group_id = group.mls.group_id().as_slice().to_vec();
+        // Messages name the channel, not the group, so they open with the
+        // keys of whichever group of the channel sealed them.
+        let group_id = group.channel.to_be_bytes().to_vec();
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
         let body = pb::SealedBody {
@@ -778,13 +801,13 @@ impl Device {
         let mls = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
             .map_err(mls)?
             .ok_or(EncryptionError::Malformed)?;
-        Ok(Group {
+        Group::new(
             mls,
-            epoch_keys: epoch_keys
+            epoch_keys
                 .into_iter()
                 .map(|(e, k)| (e, Zeroizing::new(k)))
                 .collect(),
-        })
+        )
     }
 }
 
@@ -844,9 +867,12 @@ pub struct Commit {
 /// The secret half of a keyring request; used once.
 pub struct KeyringSecret(x25519_dalek::StaticSecret);
 
-/// One device's view of a group, with the epoch keys it holds.
+/// One device's view of a group, with the epoch keys it holds, by
+/// channel epoch (those of earlier groups of the channel included).
 pub struct Group {
     mls: MlsGroup,
+    channel: Id,
+    start: u64,
     epoch_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
 }
 
@@ -864,12 +890,42 @@ pub struct Opened {
 }
 
 impl Group {
+    fn new(
+        mls: MlsGroup,
+        epoch_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+    ) -> Result<Self, EncryptionError> {
+        let (channel, start) =
+            parse_group_id(mls.group_id().as_slice()).ok_or(EncryptionError::Malformed)?;
+        Ok(Self {
+            mls,
+            channel,
+            start,
+            epoch_keys,
+        })
+    }
+
     pub fn group_id(&self) -> &[u8] {
         self.mls.group_id().as_slice()
     }
 
+    /// The channel epoch this group started at.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// The channel epoch the group is at.
     pub fn epoch(&self) -> u64 {
-        self.mls.epoch().as_u64()
+        self.start + self.mls.epoch().as_u64()
+    }
+
+    /// Takes the keys of an earlier group of the channel, keeping any
+    /// this group holds already.
+    pub fn adopt_keys(&mut self, keys: BTreeMap<u64, [u8; 32]>) {
+        for (epoch, key) in keys {
+            self.epoch_keys
+                .entry(epoch)
+                .or_insert_with(|| Zeroizing::new(key));
+        }
     }
 
     /// The log head the group was last committed under.
@@ -924,6 +980,12 @@ impl Group {
             .export_secret(provider.crypto(), EPOCH_KEY_LABEL, &[], 32)
             .map_err(mls)?;
         let key: [u8; 32] = key.try_into().map_err(|_| EncryptionError::Malformed)?;
+        // A replacing group's first epoch holds only its creator and shares
+        // its channel epoch with the group it replaces: it gets no key, so
+        // nothing is sealed there.
+        if self.start > 0 && self.mls.epoch().as_u64() == 0 {
+            return Ok(());
+        }
         self.epoch_keys.insert(self.epoch(), Zeroizing::new(key));
         Ok(())
     }
@@ -967,7 +1029,7 @@ impl Group {
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
         let id: [u8; 32] = Sha256::digest(envelope).into();
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
-        if envelope.group_id != self.group_id() {
+        if envelope.group_id != self.channel.to_be_bytes() {
             return Err(EncryptionError::BadMessage);
         }
         let key = self
@@ -1166,9 +1228,9 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
         .collect::<Result<_, EncryptionError>>()?;
     let lookup = |d: &PublicKey| packages.get(d).cloned();
     let (first, second) = (&devices[0], &devices[1]);
-    let mut group = first.create_group(b"bench", readers.head)?;
+    let mut group = first.create_group(1, 0, readers.head)?;
     let commit = first
-        .reconcile(&mut group, &readers, &lookup)?
+        .reconcile(&mut group, &readers, &lookup, false)?
         .ok_or(EncryptionError::Malformed)?;
     group.merge_own_commit(first)?;
     let welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
@@ -1178,7 +1240,7 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
     let mut step = |readers: &Readers| -> Result<(f64, f64), EncryptionError> {
         let started = now_ms();
         let commit = first
-            .reconcile(&mut group, readers, &lookup)?
+            .reconcile(&mut group, readers, &lookup, false)?
             .ok_or(EncryptionError::Malformed)?;
         group.merge_own_commit(first)?;
         let commit_ms = now_ms() - started;

@@ -1605,3 +1605,92 @@ async fn a_text_sent_before_a_pause_is_known_is_refused_once_it_is() {
             .any(|e| matches!(e, Event::Message(m) if m.text == "anyone?"))
     );
 }
+
+/// The epoch of `channel`'s group on the server.
+async fn group_epoch(client: &mut Client, channel: u64) -> u64 {
+    let Ok(Reply::Commits(page)) = client
+        .request(Request::GetCommits(pb::GetCommits {
+            channel,
+            from_epoch: 0,
+            limit: 0,
+        }))
+        .await
+    else {
+        panic!("no commits")
+    };
+    page.epoch
+}
+
+/// Orders a commit to `channel`'s group at its current epoch that no
+/// member can process: made by the owner's device in a group of its own
+/// that only shares the channel group's id. Returns that epoch.
+async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
+    use comvoip_core::encryption::{Device, Readers};
+    let (mut client, _) = Client::login(server, owner).await;
+    let epoch = group_epoch(&mut client, channel).await;
+    let entries = client.entries().await.unwrap();
+    let community = Community::replay(&entries).unwrap();
+    let readers = Readers::of_channel(&community, channel, &|_| None);
+    let me = Device::new(
+        SigningKey::from_seed(&owner.device.to_seed()),
+        issue_device_certificate(&owner.identity, owner.device.public(), "Laptop", 1),
+    )
+    .unwrap();
+    let mut fake = me.create_group(channel, 0, readers.head).unwrap();
+    let commit = loop {
+        let commit = me
+            .reconcile(&mut fake, &readers, &|_| None, true)
+            .unwrap()
+            .unwrap();
+        if fake.epoch() == epoch {
+            break commit.commit;
+        }
+        fake.merge_own_commit(&me).unwrap();
+    };
+    let reply = client
+        .request(Request::SubmitCommit(pb::SubmitCommit {
+            channel,
+            epoch,
+            commit,
+            welcome: vec![],
+            head_sequence: readers.head.sequence,
+        }))
+        .await;
+    assert!(matches!(reply, Ok(Reply::CommitAccepted(_))), "{reply:?}");
+    epoch
+}
+
+#[tokio::test]
+async fn a_channel_wedged_by_a_commit_no_device_accepts_goes_on_in_a_new_group() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "before").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
+    let wedged = wedge(&server, &owner, general).await;
+    // Both devices refuse it; one replaces the group and the other joins
+    // that group rather than replacing it again.
+    alongside(&mut bob_peer, owner_peer.send(general, "after")).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "after")).await;
+    bob_peer.send(general, "and back").await;
+    alongside(&mut bob_peer, owner_peer.text(general, "and back")).await;
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    assert_eq!(group_epoch(&mut admin, general).await, wedged + 2);
+    for peer in [&owner_peer, &bob_peer] {
+        let failed: Vec<_> = peer
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Failed { .. }))
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+    // Restarted, each still reads what was said before, under the old
+    // group's keys (no keyring reaches them): the device that replaced the
+    // group and the one that joined the new one.
+    let keyless = || Double {
+        drop_control: true,
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, 0, keyless()).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
+    let mut owner_peer = reconnect(&server, owner_peer, 0, keyless()).await;
+    alongside(&mut bob_peer, owner_peer.text(general, "before")).await;
+}

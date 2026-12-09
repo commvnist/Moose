@@ -156,16 +156,14 @@ fn group_of(
     readers: &Readers,
 ) -> (Device, Group, Vec<(Device, Group)>) {
     let owner_device = owner.device();
-    let mut group = owner_device
-        .create_group(b"channel-1", readers.head)
-        .unwrap();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
     let devices: Vec<Device> = others.iter().map(|p| p.device()).collect();
     let packages: BTreeMap<PublicKey, Vec<u8>> = devices
         .iter()
         .map(|d| (d.device_key(), d.key_package().unwrap()))
         .collect();
     let Some(commit) = owner_device
-        .reconcile(&mut group, readers, &|d| packages.get(d).cloned())
+        .reconcile(&mut group, readers, &|d| packages.get(d).cloned(), false)
         .unwrap()
     else {
         assert!(others.is_empty(), "a commit adding the others");
@@ -258,7 +256,7 @@ fn members_added_by_the_log_exchange_messages_signed_by_their_devices() {
     let mut owner_group = owner_group;
     assert!(
         owner_device
-            .reconcile(&mut owner_group, &readers, &|_| None)
+            .reconcile(&mut owner_group, &readers, &|_| None, false)
             .unwrap()
             .is_none()
     );
@@ -275,16 +273,14 @@ fn a_welcome_listing_a_device_the_log_does_not_entitle_is_refused() {
     let mut forged = log.readers(channel);
     forged.devices.insert(mallory.device_key(), mallory.id());
     let owner_device = owner.device();
-    let mut group = owner_device
-        .create_group(b"channel-1", forged.head)
-        .unwrap();
+    let mut group = owner_device.create_group(1, 0, forged.head).unwrap();
     let (bob_device, mallory_device) = (bob.device(), mallory.device());
     let packages = BTreeMap::from([
         (bob.device_key(), bob_device.key_package().unwrap()),
         (mallory.device_key(), mallory_device.key_package().unwrap()),
     ]);
     let commit = owner_device
-        .reconcile(&mut group, &forged, &|d| packages.get(d).cloned())
+        .reconcile(&mut group, &forged, &|d| packages.get(d).cloned(), false)
         .unwrap()
         .unwrap();
     let honest = log.readers(channel);
@@ -300,13 +296,11 @@ fn a_welcome_at_a_head_this_device_has_not_replayed_is_refused() {
     let channel = log.channel(&owner);
     let readers = log.readers(channel);
     let owner_device = owner.device();
-    let mut group = owner_device
-        .create_group(b"channel-1", readers.head)
-        .unwrap();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
     let bob_device = bob.device();
     let package = bob_device.key_package().unwrap();
     let commit = owner_device
-        .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
     // Bob's replay is one entry behind and answers for its own head.
@@ -332,7 +326,7 @@ fn a_commit_adding_a_device_the_receivers_replay_does_not_entitle_is_refused() {
     forged.devices.insert(carol.device_key(), carol.id());
     let package = carol.device().key_package().unwrap();
     let commit = owner_device
-        .reconcile(&mut owner_group, &forged, &|_| Some(package.clone()))
+        .reconcile(&mut owner_group, &forged, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
     let refused =
@@ -361,7 +355,7 @@ fn a_removed_device_reads_nothing_sealed_after_its_removal() {
     );
     let after = log.readers(channel);
     let commit = owner_device
-        .reconcile(&mut owner_group, &after, &|_| None)
+        .reconcile(&mut owner_group, &after, &|_| None, false)
         .unwrap()
         .unwrap();
     assert!(commit.welcome.is_none());
@@ -409,7 +403,7 @@ fn a_commit_that_keeps_a_device_the_log_removed_is_refused() {
     let mut stale = after.clone();
     stale.devices.insert(bob.device_key(), bob.id());
     let commit = owner_device
-        .reconcile(&mut owner_group, &stale, &|_| None)
+        .reconcile(&mut owner_group, &stale, &|_| None, false)
         .unwrap()
         .unwrap();
     let refused =
@@ -438,7 +432,7 @@ fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
     );
 
     let mut other_group = pb::Envelope::decode(sealed.as_slice()).unwrap();
-    other_group.group_id = b"channel-2".to_vec();
+    other_group.group_id = 2u64.to_be_bytes().to_vec();
     assert_eq!(
         bob_group.open(&other_group.encode_to_vec()).unwrap_err(),
         EncryptionError::BadMessage
@@ -450,7 +444,7 @@ fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
     let key = owner_group.epoch_keys()[&epoch];
     let envelope = envelope_by(
         &key,
-        b"channel-1",
+        &1u64.to_be_bytes(),
         epoch,
         &SigningKey::from_seed(&bob.device_seed),
         &owner.certificate,
@@ -474,7 +468,8 @@ fn a_device_refuses_a_certificate_for_another_key_and_a_ciphertext_over_64_kib()
     let device = person.device();
     let group = device
         .create_group(
-            b"g",
+            1,
+            0,
             Head {
                 sequence: 0,
                 hash: [0; 32],
@@ -514,7 +509,7 @@ fn a_new_reader_entitled_to_history_gets_the_keyring_and_reads_older_messages() 
     let bob_device = bob.device();
     let package = bob_device.key_package().unwrap();
     let commit = owner_device
-        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()))
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
@@ -674,7 +669,7 @@ fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
     drop((bob_device, bob_group));
     let restored = bob.device();
     restored.import_store(store);
-    let group = restored.load_group(b"channel-1", keys).unwrap();
+    let group = restored.load_group(&group_id(1, 0), keys).unwrap();
     assert_eq!(body(&group.open(&sealed).unwrap()), "kept");
     assert_eq!(group.members().len(), 2);
 }
@@ -713,7 +708,7 @@ fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
     let after = log.readers(channel);
     let package = carol.device().key_package().unwrap();
     let commit = owner_device
-        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()))
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
@@ -730,7 +725,7 @@ fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
             XNonce::from_slice(&envelope.nonce),
             Payload {
                 msg: &envelope.ciphertext,
-                aad: &envelope_aad(b"channel-1", first_epoch),
+                aad: &envelope_aad(&1u64.to_be_bytes(), first_epoch),
             },
         )
         .unwrap();
@@ -738,7 +733,7 @@ fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
     let key = bob_group.epoch_keys()[&epoch];
     let nonce = [9u8; 24];
     let moved = pb::Envelope {
-        group_id: b"channel-1".to_vec(),
+        group_id: 1u64.to_be_bytes().to_vec(),
         epoch,
         nonce: nonce.to_vec(),
         ciphertext: XChaCha20Poly1305::new((&key).into())
@@ -746,7 +741,7 @@ fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
                 XNonce::from_slice(&nonce),
                 Payload {
                     msg: &inner,
-                    aad: &envelope_aad(b"channel-1", epoch),
+                    aad: &envelope_aad(&1u64.to_be_bytes(), epoch),
                 },
             )
             .unwrap(),
@@ -772,12 +767,10 @@ fn a_key_package_whose_certificate_names_another_identity_is_not_added() {
     let impostor = Device::new(bob_key, certificate).unwrap();
     let package = impostor.key_package().unwrap();
     let owner_device = owner.device();
-    let mut group = owner_device
-        .create_group(b"channel-1", readers.head)
-        .unwrap();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
     assert!(
         owner_device
-            .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
             .unwrap()
             .is_none()
     );
@@ -868,12 +861,10 @@ fn a_leaf_presenting_another_devices_certificate_with_its_own_key_is_not_added()
         .to_bytes()
         .unwrap();
     let owner_device = owner.device();
-    let mut group = owner_device
-        .create_group(b"channel-1", readers.head)
-        .unwrap();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
     assert!(
         owner_device
-            .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
             .unwrap()
             .is_none()
     );
@@ -898,7 +889,7 @@ fn a_commit_naming_an_older_head_than_the_groups_is_refused() {
     );
     let after = log.readers(channel);
     let removal = owner_device
-        .reconcile(&mut owner_group, &after, &|_| None)
+        .reconcile(&mut owner_group, &after, &|_| None, false)
         .unwrap()
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
@@ -911,7 +902,7 @@ fn a_commit_naming_an_older_head_than_the_groups_is_refused() {
     let bob_again = bob.device();
     let package = bob_again.key_package().unwrap();
     let rollback = owner_device
-        .reconcile(&mut owner_group, &before, &|_| Some(package.clone()))
+        .reconcile(&mut owner_group, &before, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
     let epoch = carol_group.epoch();
@@ -1048,7 +1039,7 @@ fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from
         EncryptionError::BehindLog
     );
     let removal = owner_device
-        .reconcile(&mut owner_group, &after, &|_| None)
+        .reconcile(&mut owner_group, &after, &|_| None, false)
         .unwrap()
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
@@ -1076,7 +1067,7 @@ fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from
     assert_ne!(current_key, old_key);
     let leaked = envelope_by(
         &current_key,
-        b"channel-1",
+        &1u64.to_be_bytes(),
         epoch,
         &SigningKey::from_seed(&bob.device_seed),
         &bob.certificate,
@@ -1243,7 +1234,7 @@ fn a_live_message_whose_certificate_names_another_identity_for_a_members_device_
     let epoch = owner_group.epoch();
     let message = envelope_by(
         &owner_group.epoch_keys()[&epoch],
-        b"channel-1",
+        &1u64.to_be_bytes(),
         epoch,
         &SigningKey::from_seed(&bob.device_seed),
         &certificate,
@@ -1295,7 +1286,8 @@ fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
     let device = person.device();
     let group = device
         .create_group(
-            b"g",
+            1,
+            0,
             Head {
                 sequence: 0,
                 hash: [0; 32],
@@ -1344,7 +1336,8 @@ fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_large
     let device = person.device();
     let group = device
         .create_group(
-            b"g",
+            1,
+            0,
             Head {
                 sequence: 0,
                 hash: [0; 32],
@@ -1381,7 +1374,7 @@ fn a_keyring_answer_holds_only_the_epochs_below_the_one_asked() {
     let bob_device = bob.device();
     let package = bob_device.key_package().unwrap();
     let commit = owner_device
-        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()))
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
@@ -1578,17 +1571,15 @@ fn a_commits_framing_names_its_group_and_epoch_and_nothing_else_passes_for_one()
     let channel = log.channel(&owner);
     let readers = log.readers(channel);
     let owner_device = owner.device();
-    let mut group = owner_device
-        .create_group(&channel_group_id(channel), readers.head)
-        .unwrap();
+    let mut group = owner_device.create_group(channel, 0, readers.head).unwrap();
     let package = bob.device().key_package().unwrap();
     let commit = owner_device
-        .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
     assert_eq!(
         commit_frame(&commit.commit),
-        Some((channel.to_be_bytes().to_vec(), 0))
+        Some((group_id(channel, 0).to_vec(), 0))
     );
     group.merge_own_commit(&owner_device).unwrap();
     let sealed = owner_device.seal(&group, text("hi"), None, 5000).unwrap();
@@ -1628,10 +1619,10 @@ fn a_last_resort_key_package_adds_its_device_to_more_than_one_group() {
     let ordinary = bob_device.key_package().unwrap();
     for (package, reusable) in [(last_resort, true), (ordinary, false)] {
         for n in 0..2u8 {
-            let id = [u8::from(reusable), n];
-            let mut group = owner_device.create_group(&id, readers.head).unwrap();
+            let id = u64::from(reusable) * 2 + u64::from(n);
+            let mut group = owner_device.create_group(id, 0, readers.head).unwrap();
             let commit = owner_device
-                .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+                .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
                 .unwrap()
                 .unwrap();
             let joined = bob_device.join(commit.welcome.as_ref().unwrap(), |_| Ok(readers.clone()));
@@ -1642,4 +1633,39 @@ fn a_last_resort_key_package_adds_its_device_to_more_than_one_group() {
             );
         }
     }
+}
+
+#[test]
+fn a_group_replacing_another_opens_what_it_sealed_and_counts_its_epochs_on() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, old, _) = group_of(&owner, &[&bob], &readers);
+    assert_eq!(old.epoch(), 1);
+    let before = owner_device.seal(&old, text("before"), None, 1).unwrap();
+
+    // Replaced at the epoch the old group is at: the old group's key for
+    // that epoch stays, and the new group's first epoch has none.
+    let mut new = owner_device.create_group(1, 1, readers.head).unwrap();
+    new.adopt_keys(old.epoch_keys());
+    assert_eq!((new.start(), new.epoch()), (1, 1));
+    assert_eq!(body(&new.open(&before).unwrap()), "before");
+    let package = bob.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut new, &readers, &|_| Some(package.clone()), true)
+        .unwrap()
+        .unwrap();
+    new.merge_own_commit(&owner_device).unwrap();
+    assert_eq!(new.epoch(), 2);
+    assert_eq!(
+        commit_frame(&commit.commit),
+        Some((group_id(1, 1).to_vec(), 0))
+    );
+    let after = owner_device.seal(&new, text("after"), None, 2).unwrap();
+    assert_eq!(body(&new.open(&before).unwrap()), "before");
+    assert_eq!(body(&new.open(&after).unwrap()), "after");
+    // The old group can't open what the new one sealed.
+    assert!(old.open(&after).is_err());
 }
