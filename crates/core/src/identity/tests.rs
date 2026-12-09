@@ -1,0 +1,358 @@
+use super::*;
+use crate::address::Address;
+
+struct Fixture {
+    identity: SigningKey,
+    recovery: RecoveryKey,
+    device: SigningKey,
+    address: Address,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            identity: SigningKey::generate(),
+            recovery: RecoveryKey::generate(),
+            device: SigningKey::generate(),
+            address: Address::parse("alice@a.example").unwrap(),
+        }
+    }
+
+    fn document(&self, identity: &SigningKey, version: u64, revoked: Vec<PublicKey>) -> Signed {
+        let certificate = issue_device_certificate(identity, self.device.public(), "Laptop", 100);
+        sign_document(
+            identity,
+            &DocumentContent {
+                recovery: self.recovery.public(),
+                address: self.address.clone(),
+                display_name: "Alice".into(),
+                devices: vec![certificate],
+                revoked,
+                version,
+            },
+        )
+    }
+}
+
+#[test]
+fn a_document_verifies_and_finds_its_device() {
+    let f = Fixture::new();
+    let document = verify_document(&f.document(&f.identity, 1, vec![])).unwrap();
+    assert_eq!(document.identity_key, f.identity.public());
+    assert_eq!(document.address.to_string(), "alice@a.example");
+    assert_eq!(document.device(&f.device.public()).unwrap().label, "Laptop");
+}
+
+#[test]
+fn a_revoked_device_is_not_found() {
+    let f = Fixture::new();
+    let document = verify_document(&f.document(&f.identity, 2, vec![f.device.public()])).unwrap();
+    assert_eq!(
+        document.device(&f.device.public()),
+        Err(IdentityError::UnknownDevice)
+    );
+}
+
+#[test]
+fn a_device_certified_by_another_identity_is_refused() {
+    let f = Fixture::new();
+    let other = SigningKey::generate();
+    let foreign = issue_device_certificate(&other, f.device.public(), "Phone", 1);
+    let signed = sign_document(
+        &f.identity,
+        &DocumentContent {
+            recovery: f.recovery.public(),
+            address: f.address.clone(),
+            display_name: "Alice".into(),
+            devices: vec![foreign],
+            revoked: vec![],
+            version: 1,
+        },
+    );
+    // The foreign certificate's signature fails under Alice's key.
+    assert_eq!(
+        verify_document(&signed),
+        Err(IdentityError::Key(KeyError::BadSignature))
+    );
+}
+
+#[test]
+fn a_document_signed_by_a_key_other_than_the_one_it_names_is_refused() {
+    let f = Fixture::new();
+    let mut signed = f.document(&f.identity, 1, vec![]);
+    let other = SigningKey::generate();
+    signed.signature = other
+        .sign(Purpose::IdentityDocument, signed.body.clone())
+        .signature;
+    assert_eq!(
+        verify_document(&signed),
+        Err(IdentityError::Key(KeyError::BadSignature))
+    );
+}
+
+#[test]
+fn newer_document_replaces_and_older_or_conflicting_is_refused() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 5, vec![])).unwrap();
+    assert_eq!(
+        known.offer_document(&f.document(&f.identity, 5, vec![])),
+        Ok(Change::Unchanged)
+    );
+    assert_eq!(
+        known.offer_document(&f.document(&f.identity, 4, vec![])),
+        Err(IdentityError::StaleVersion)
+    );
+    assert_eq!(
+        known.offer_document(&f.document(&f.identity, 5, vec![f.device.public()])),
+        Err(IdentityError::VersionConflict)
+    );
+    assert_eq!(
+        known.offer_document(&f.document(&f.identity, 6, vec![])),
+        Ok(Change::Updated)
+    );
+    assert_eq!(known.document().version, 6);
+}
+
+#[test]
+fn a_document_naming_another_recovery_key_is_refused() {
+    // A thief with the identity key cannot swap in a recovery key of their own.
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let thief_recovery = RecoveryKey::generate();
+    let forged = sign_document(
+        &f.identity,
+        &DocumentContent {
+            recovery: thief_recovery.public(),
+            address: f.address.clone(),
+            display_name: "Alice".into(),
+            devices: vec![],
+            revoked: vec![],
+            version: 2,
+        },
+    );
+    assert_eq!(
+        known.offer_document(&forged),
+        Err(IdentityError::RecoveryMismatch)
+    );
+}
+
+#[test]
+fn rotation_signed_by_recovery_moves_the_identity_and_refuses_the_old_key() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 3, vec![])).unwrap();
+    let new_identity = SigningKey::generate();
+    let statement = sign_rotation(&f.recovery, f.identity.public(), new_identity.public(), 200);
+    let change = known.offer_rotation(&statement).unwrap();
+    assert_eq!(
+        change,
+        Change::Rotated {
+            old: f.identity.public(),
+            new: new_identity.public()
+        }
+    );
+    assert_eq!(known.current_key(), new_identity.public());
+    assert!(!known.document_is_current());
+    assert_eq!(
+        known.offer_document(&f.document(&new_identity, 1, vec![])),
+        Ok(Change::Updated)
+    );
+    assert!(known.document_is_current());
+    // A document still signed by the stolen old key is refused.
+    assert_eq!(
+        known.offer_document(&f.document(&f.identity, 99, vec![])),
+        Err(IdentityError::NotCurrentIdentity)
+    );
+    assert_eq!(
+        known.key_history(),
+        vec![f.identity.public(), new_identity.public()]
+    );
+}
+
+#[test]
+fn rotation_signed_by_the_identity_key_is_refused() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let thief_key = SigningKey::generate();
+    let statement = RotationStatement {
+        old_identity_key: f.identity.public().to_vec(),
+        new_identity_key: thief_key.public().to_vec(),
+        issued_at: 1,
+    };
+    let signed = f
+        .identity
+        .sign(Purpose::RotationStatement, statement.encode_to_vec());
+    assert_eq!(
+        known.offer_rotation(&signed),
+        Err(IdentityError::NotRecoveryKey)
+    );
+}
+
+#[test]
+fn rotation_from_a_key_not_in_use_is_refused() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let (unrelated, new) = (SigningKey::generate(), SigningKey::generate());
+    let statement = sign_rotation(&f.recovery, unrelated.public(), new.public(), 1);
+    assert_eq!(
+        known.offer_rotation(&statement),
+        Err(IdentityError::UnknownOldKey)
+    );
+}
+
+#[test]
+fn conflicting_rotations_dispute_the_identity() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let (k1, k2) = (SigningKey::generate(), SigningKey::generate());
+    let r1 = sign_rotation(&f.recovery, f.identity.public(), k1.public(), 10);
+    let r2 = sign_rotation(&f.recovery, f.identity.public(), k2.public(), 11);
+    known.offer_rotation(&r1).unwrap();
+    assert_eq!(known.offer_rotation(&r1), Ok(Change::Unchanged));
+    assert_eq!(known.offer_rotation(&r2), Ok(Change::Disputed));
+    assert!(known.is_disputed());
+    assert_eq!(
+        known.offer_document(&f.document(&k1, 2, vec![])),
+        Err(IdentityError::Disputed)
+    );
+}
+
+#[test]
+fn recovery_change_needs_the_current_recovery_key() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let new_recovery = RecoveryKey::generate();
+    let thief = RecoveryKey::generate();
+    let forged = sign_recovery_change(&thief, f.identity.public(), new_recovery.public(), 1);
+    assert_eq!(
+        known.offer_recovery_change(&forged),
+        Err(IdentityError::NotRecoveryKey)
+    );
+    let real = sign_recovery_change(&f.recovery, f.identity.public(), new_recovery.public(), 1);
+    assert_eq!(
+        known.offer_recovery_change(&real),
+        Ok(Change::RecoveryChanged)
+    );
+    // Documents must now name the new recovery key.
+    assert_eq!(
+        known.offer_document(&f.document(&f.identity, 2, vec![])),
+        Err(IdentityError::RecoveryMismatch)
+    );
+}
+
+#[test]
+fn recovery_key_round_trips_through_its_display_form() {
+    let key = RecoveryKey::generate();
+    let shown = key.to_display();
+    // 34 bytes = 272 bits -> 55 base32 characters, in groups of 4.
+    assert_eq!(shown.replace('-', "").len(), 55);
+    let parsed = RecoveryKey::parse(&shown.to_lowercase().replace('-', " ")).unwrap();
+    assert_eq!(parsed.public(), key.public());
+}
+
+#[test]
+fn recovery_key_typo_is_caught_by_the_checksum() {
+    let key = RecoveryKey::from_seed([9; 32]);
+    let shown = key.to_display();
+    let mut chars: Vec<char> = shown.chars().collect();
+    chars[0] = if chars[0] == '0' { '1' } else { '0' };
+    let typo: String = chars.into_iter().collect();
+    assert_eq!(
+        RecoveryKey::parse(&typo).err(),
+        Some(IdentityError::BadRecoveryKey)
+    );
+    assert_eq!(
+        RecoveryKey::parse("short").err(),
+        Some(IdentityError::BadRecoveryKey)
+    );
+}
+
+#[test]
+fn recovery_key_derives_distinct_sign_and_seal_keys_deterministically() {
+    let a = RecoveryKey::from_seed([1; 32]);
+    let b = RecoveryKey::from_seed([1; 32]);
+    assert_eq!(a.public(), b.public());
+    assert_ne!(a.public().sign_key, a.public().seal_key);
+}
+
+#[test]
+fn a_client_that_missed_two_rotations_follows_them_in_order() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let (k1, k2) = (SigningKey::generate(), SigningKey::generate());
+    let r1 = sign_rotation(&f.recovery, f.identity.public(), k1.public(), 1);
+    let r2 = sign_rotation(&f.recovery, k1.public(), k2.public(), 2);
+    assert!(matches!(
+        known.offer_rotation(&r1),
+        Ok(Change::Rotated { .. })
+    ));
+    assert!(matches!(
+        known.offer_rotation(&r2),
+        Ok(Change::Rotated { .. })
+    ));
+    assert_eq!(
+        known.offer_document(&f.document(&k2, 1, vec![])),
+        Ok(Change::Updated)
+    );
+    assert_eq!(
+        known.key_history(),
+        vec![f.identity.public(), k1.public(), k2.public()]
+    );
+}
+
+#[test]
+fn conflicting_recovery_changes_dispute_the_identity() {
+    // A thief holding the recovery key moves it first; the owner's later
+    // change, signed by the same replaced key, must dispute, not be ignored.
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let (thief, owner) = (RecoveryKey::generate(), RecoveryKey::generate());
+    let by_thief = sign_recovery_change(&f.recovery, f.identity.public(), thief.public(), 1);
+    let by_owner = sign_recovery_change(&f.recovery, f.identity.public(), owner.public(), 2);
+    assert_eq!(
+        known.offer_recovery_change(&by_thief),
+        Ok(Change::RecoveryChanged)
+    );
+    assert_eq!(
+        known.offer_recovery_change(&by_thief),
+        Ok(Change::Unchanged)
+    );
+    assert_eq!(known.offer_recovery_change(&by_owner), Ok(Change::Disputed));
+    assert!(known.is_disputed());
+}
+
+#[test]
+fn a_rotation_signed_by_a_replaced_recovery_key_disputes_the_identity() {
+    let f = Fixture::new();
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    let thief_recovery = RecoveryKey::generate();
+    let change = sign_recovery_change(&f.recovery, f.identity.public(), thief_recovery.public(), 1);
+    known.offer_recovery_change(&change).unwrap();
+    let thief_key = SigningKey::generate();
+    let thief_rotation = sign_rotation(&thief_recovery, f.identity.public(), thief_key.public(), 2);
+    assert!(matches!(
+        known.offer_rotation(&thief_rotation),
+        Ok(Change::Rotated { .. })
+    ));
+    let owner_key = SigningKey::generate();
+    let owner_rotation = sign_rotation(&f.recovery, f.identity.public(), owner_key.public(), 3);
+    assert_eq!(known.offer_rotation(&owner_rotation), Ok(Change::Disputed));
+}
+
+#[test]
+fn a_certificate_naming_another_identity_in_its_body_is_refused() {
+    let f = Fixture::new();
+    let other = SigningKey::generate();
+    let certificate = DeviceCertificate {
+        identity_key: other.public().to_vec(),
+        device_key: f.device.public().to_vec(),
+        issued_at: 1,
+        label: "Phone".into(),
+    };
+    let signed = f
+        .identity
+        .sign(Purpose::DeviceCertificate, certificate.encode_to_vec());
+    assert_eq!(
+        verify_device_certificate(&f.identity.public(), &signed),
+        Err(IdentityError::ForeignDevice)
+    );
+}

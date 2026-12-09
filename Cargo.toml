@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/proto", "crates/core"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94"
+version = "0.1.0"
+
+[workspace.dependencies]
+comvoip-proto = { path = "crates/proto" }
+comvoip-core = { path = "crates/core" }
+ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = { version = "0.2", features = ["js"] }
+sha2 = "0.10"
+hkdf = "0.12"
+prost = "0.14"
+prost-build = "0.14"
+protox = "0.10"
+thiserror = "2"
+zeroize = { version = "1", features = ["derive"] }

@@ -1,0 +1,9 @@
+//! ComVOIP's shared core.
+//!
+//! The server and every client run this same code, so that every party
+//! derives the same answers from the same signed data: who a device belongs
+//! to, what a community looks like, and who may read it.
+
+pub mod address;
+pub mod identity;
+pub mod keys;

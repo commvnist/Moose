@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+// Identity: keys, device certificates, identity documents and recovery
+// statements. Every signed structure travels as the exact bytes that were
+// signed (`body`) plus the signature, so verification never depends on
+// re-encoding.
+package comvoip.v1;
+
+// Bytes signed by one key. `body` is an encoded message of the kind its
+// container names; `signature` is Ed25519 over `context || body`, where the
+// context string is fixed per kind (see comvoip-core).
+message Signed {
+  bytes body = 1;
+  bytes signature = 2;
+}
+
+// Issued by an identity key for one device key.
+message DeviceCertificate {
+  bytes identity_key = 1; // Ed25519 public key, 32 bytes
+  bytes device_key = 2;   // Ed25519 public key, 32 bytes
+  uint64 issued_at = 3;   // Unix seconds
+  string label = 4;       // Shown to the user, e.g. "Firefox on Linux"
+}
+
+// The public half of a recovery key.
+message RecoveryPublic {
+  bytes sign_key = 1; // Ed25519 public key, 32 bytes
+  bytes seal_key = 2; // X25519 public key, 32 bytes
+}
+
+// Published by the home server; signed by the identity key.
+message IdentityDocument {
+  bytes identity_key = 1;
+  RecoveryPublic recovery = 2;
+  string address = 3;                 // name@home.example
+  repeated Signed devices = 4;        // each a DeviceCertificate
+  repeated bytes revoked_devices = 5; // device public keys
+  uint64 version = 6;                 // strictly increases
+  string display_name = 7;
+}
+
+// Signed by the current recovery signing key: the identity key moves.
+message RotationStatement {
+  bytes old_identity_key = 1;
+  bytes new_identity_key = 2;
+  uint64 issued_at = 3;
+}
+
+// Signed by the current recovery signing key: the recovery key moves.
+message RecoveryChange {
+  bytes identity_key = 1;
+  RecoveryPublic new_recovery = 2;
+  uint64 issued_at = 3;
+}

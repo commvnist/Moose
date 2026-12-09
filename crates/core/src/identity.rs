@@ -1,0 +1,599 @@
+//! Identities: identity keys, device certificates, identity documents, the
+//! recovery key, and the rules a client follows to track another user's
+//! identity over time (pinning, rotation, disputes).
+
+use std::collections::BTreeSet;
+
+use comvoip_proto::Message;
+use comvoip_proto::v1::{
+    DeviceCertificate, IdentityDocument, RecoveryChange, RecoveryPublic, RotationStatement, Signed,
+};
+use hkdf::Hkdf;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::address::Address;
+use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum IdentityError {
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error("the data could not be decoded")]
+    Malformed,
+    #[error("the address in the document is not valid")]
+    BadAddress,
+    #[error("a device certificate was issued by another identity")]
+    ForeignDevice,
+    #[error("the device is not certified by this identity, or has been revoked")]
+    UnknownDevice,
+    #[error("the document is signed by a key other than this identity's current key")]
+    NotCurrentIdentity,
+    #[error("the document names a different recovery key than the one pinned")]
+    RecoveryMismatch,
+    #[error("the document's version is not newer than the one already held")]
+    StaleVersion,
+    #[error("two different documents claim the same version")]
+    VersionConflict,
+    #[error("the statement is not signed by this identity's recovery key")]
+    NotRecoveryKey,
+    #[error("the statement rotates a key this identity does not currently use")]
+    UnknownOldKey,
+    #[error("this identity is disputed: two rotations signed by its recovery key conflict")]
+    Disputed,
+    #[error("a recovery key is 55 characters from the recovery key alphabet with a valid checksum")]
+    BadRecoveryKey,
+}
+
+fn decode<M: Message + Default>(bytes: &[u8]) -> Result<M, IdentityError> {
+    M::decode(bytes).map_err(|_| IdentityError::Malformed)
+}
+
+// ---------------------------------------------------------------------------
+// Recovery key
+
+/// The recovery key: a 32-byte seed from which a signing key (for rotation
+/// statements) and an X25519 key (to which the vault key is sealed) are
+/// derived. It is shown to the user once and never stored in the vault.
+pub struct RecoveryKey {
+    seed: Zeroizing<[u8; 32]>,
+}
+
+/// The X25519 secret derived from a recovery key.
+pub type SealSecret = x25519_dalek::StaticSecret;
+
+const RECOVERY_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+impl RecoveryKey {
+    pub fn generate() -> Self {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, seed.as_mut());
+        Self { seed }
+    }
+
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self {
+            seed: Zeroizing::new(seed),
+        }
+    }
+
+    fn derive(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
+        let hk = Hkdf::<Sha256>::new(None, self.seed.as_ref());
+        let mut out = Zeroizing::new([0u8; 32]);
+        hk.expand(info, out.as_mut())
+            .expect("32 bytes is a valid HKDF length");
+        out
+    }
+
+    pub fn signing_key(&self) -> SigningKey {
+        SigningKey::from_seed(&self.derive(b"comvoip.v1 recovery sign"))
+    }
+
+    pub fn seal_secret(&self) -> SealSecret {
+        SealSecret::from(*self.derive(b"comvoip.v1 recovery seal"))
+    }
+
+    pub fn public(&self) -> RecoveryPublic {
+        RecoveryPublic {
+            sign_key: self.signing_key().public().to_vec(),
+            seal_key: x25519_dalek::PublicKey::from(&self.seal_secret())
+                .as_bytes()
+                .to_vec(),
+        }
+    }
+
+    /// The form shown to and typed by people: 32 bytes plus a 2-byte
+    /// checksum in Crockford base32 (55 characters), in groups of 4 separated
+    /// by `-`.
+    pub fn to_display(&self) -> String {
+        let mut bytes = self.seed.to_vec();
+        bytes.extend_from_slice(&Sha256::digest(self.seed.as_ref())[..2]);
+        let mut chars = String::new();
+        let (mut buffer, mut bits) = (0u32, 0u32);
+        for byte in bytes {
+            buffer = (buffer << 8) | u32::from(byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                chars.push(RECOVERY_ALPHABET[((buffer >> bits) & 31) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            chars.push(RECOVERY_ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
+        }
+        chars
+            .as_bytes()
+            .chunks(4)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("-")
+    }
+
+    /// Parses the displayed form. Case, spaces and dashes are ignored, and
+    /// the letters I, L and O are read as 1, 1 and 0, as Crockford base32
+    /// defines.
+    pub fn parse(input: &str) -> Result<Self, IdentityError> {
+        let mut values = Vec::with_capacity(55);
+        for c in input.chars() {
+            let c = match c.to_ascii_uppercase() {
+                '-' | ' ' => continue,
+                'I' | 'L' => '1',
+                'O' => '0',
+                other => other,
+            };
+            let value = RECOVERY_ALPHABET
+                .iter()
+                .position(|&a| a as char == c)
+                .ok_or(IdentityError::BadRecoveryKey)?;
+            values.push(value as u32);
+        }
+        if values.len() != 55 {
+            return Err(IdentityError::BadRecoveryKey);
+        }
+        let mut bytes = Vec::with_capacity(34);
+        let (mut buffer, mut bits) = (0u32, 0u32);
+        for value in values {
+            buffer = (buffer << 5) | value;
+            bits += 5;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        if bytes.len() != 34 || buffer != 0 {
+            return Err(IdentityError::BadRecoveryKey);
+        }
+        let seed: [u8; 32] = bytes[..32].try_into().unwrap();
+        if Sha256::digest(seed)[..2] != bytes[32..] {
+            return Err(IdentityError::BadRecoveryKey);
+        }
+        Ok(Self::from_seed(seed))
+    }
+}
+
+/// A parsed recovery public key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub sign_key: PublicKey,
+    pub seal_key: [u8; 32],
+}
+
+impl Recovery {
+    fn parse(public: Option<&RecoveryPublic>) -> Result<Self, IdentityError> {
+        let public = public.ok_or(IdentityError::Malformed)?;
+        let seal_key: [u8; 32] = public
+            .seal_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| IdentityError::Malformed)?;
+        Ok(Self {
+            sign_key: PublicKey::from_bytes(&public.sign_key)?,
+            seal_key,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device certificates and identity documents
+
+/// A device certificate whose signature has been checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub identity_key: PublicKey,
+    pub device_key: PublicKey,
+    pub issued_at: u64,
+    pub label: String,
+}
+
+pub fn issue_device_certificate(
+    identity: &SigningKey,
+    device_key: PublicKey,
+    label: &str,
+    now: u64,
+) -> Signed {
+    let certificate = DeviceCertificate {
+        identity_key: identity.public().to_vec(),
+        device_key: device_key.to_vec(),
+        issued_at: now,
+        label: label.to_string(),
+    };
+    identity.sign(Purpose::DeviceCertificate, certificate.encode_to_vec())
+}
+
+/// Verifies a device certificate against the identity key that must have
+/// issued it.
+pub fn verify_device_certificate(
+    identity: &PublicKey,
+    signed: &Signed,
+) -> Result<Device, IdentityError> {
+    let body = identity.verify(Purpose::DeviceCertificate, signed)?;
+    let certificate: DeviceCertificate = decode(body)?;
+    let identity_key = PublicKey::from_bytes(&certificate.identity_key)?;
+    if identity_key != *identity {
+        return Err(IdentityError::ForeignDevice);
+    }
+    Ok(Device {
+        identity_key,
+        device_key: PublicKey::from_bytes(&certificate.device_key)?,
+        issued_at: certificate.issued_at,
+        label: certificate.label,
+    })
+}
+
+/// An identity document whose signature, devices and address have been
+/// checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    pub identity_key: PublicKey,
+    pub recovery: Recovery,
+    pub address: Address,
+    pub display_name: String,
+    pub devices: Vec<Device>,
+    pub revoked: BTreeSet<PublicKey>,
+    pub version: u64,
+    /// SHA-256 of the signed body, to tell two documents of one version apart.
+    pub digest: [u8; 32],
+}
+
+impl Document {
+    /// The certified, unrevoked device with this key.
+    pub fn device(&self, device_key: &PublicKey) -> Result<&Device, IdentityError> {
+        if self.revoked.contains(device_key) {
+            return Err(IdentityError::UnknownDevice);
+        }
+        self.devices
+            .iter()
+            .find(|d| d.device_key == *device_key)
+            .ok_or(IdentityError::UnknownDevice)
+    }
+}
+
+/// What a document says, before it is signed.
+#[derive(Clone, Debug)]
+pub struct DocumentContent {
+    pub recovery: RecoveryPublic,
+    pub address: Address,
+    pub display_name: String,
+    pub devices: Vec<Signed>,
+    pub revoked: Vec<PublicKey>,
+    pub version: u64,
+}
+
+pub fn sign_document(identity: &SigningKey, content: &DocumentContent) -> Signed {
+    let document = IdentityDocument {
+        identity_key: identity.public().to_vec(),
+        recovery: Some(content.recovery.clone()),
+        address: content.address.to_string(),
+        devices: content.devices.clone(),
+        revoked_devices: content.revoked.iter().map(PublicKey::to_vec).collect(),
+        version: content.version,
+        display_name: content.display_name.clone(),
+    };
+    identity.sign(Purpose::IdentityDocument, document.encode_to_vec())
+}
+
+/// Verifies a document is self-consistent: signed by the identity key it
+/// names, with every device certified by that key. It does not decide
+/// whether the document may replace one already held; see [`KnownIdentity`].
+pub fn verify_document(signed: &Signed) -> Result<Document, IdentityError> {
+    // The key is inside the body; parse it, then check the signature with it.
+    let unverified: IdentityDocument = decode(&signed.body)?;
+    let identity_key = PublicKey::from_bytes(&unverified.identity_key)?;
+    identity_key.verify(Purpose::IdentityDocument, signed)?;
+    let address = Address::parse(&unverified.address).map_err(|_| IdentityError::BadAddress)?;
+    let devices = unverified
+        .devices
+        .iter()
+        .map(|d| verify_device_certificate(&identity_key, d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let revoked = unverified
+        .revoked_devices
+        .iter()
+        .map(|k| PublicKey::from_bytes(k))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(Document {
+        identity_key,
+        recovery: Recovery::parse(unverified.recovery.as_ref())?,
+        address,
+        display_name: unverified.display_name,
+        devices,
+        revoked,
+        version: unverified.version,
+        digest: Sha256::digest(&signed.body).into(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Recovery statements
+
+pub fn sign_rotation(recovery: &RecoveryKey, old: PublicKey, new: PublicKey, now: u64) -> Signed {
+    let statement = RotationStatement {
+        old_identity_key: old.to_vec(),
+        new_identity_key: new.to_vec(),
+        issued_at: now,
+    };
+    recovery
+        .signing_key()
+        .sign(Purpose::RotationStatement, statement.encode_to_vec())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rotation {
+    pub old_identity_key: PublicKey,
+    pub new_identity_key: PublicKey,
+    pub issued_at: u64,
+}
+
+pub fn verify_rotation(recovery: &Recovery, signed: &Signed) -> Result<Rotation, IdentityError> {
+    let body = recovery
+        .sign_key
+        .verify(Purpose::RotationStatement, signed)
+        .map_err(|_| IdentityError::NotRecoveryKey)?;
+    let statement: RotationStatement = decode(body)?;
+    Ok(Rotation {
+        old_identity_key: PublicKey::from_bytes(&statement.old_identity_key)?,
+        new_identity_key: PublicKey::from_bytes(&statement.new_identity_key)?,
+        issued_at: statement.issued_at,
+    })
+}
+
+pub fn sign_recovery_change(
+    current: &RecoveryKey,
+    identity_key: PublicKey,
+    new_recovery: RecoveryPublic,
+    now: u64,
+) -> Signed {
+    let change = RecoveryChange {
+        identity_key: identity_key.to_vec(),
+        new_recovery: Some(new_recovery),
+        issued_at: now,
+    };
+    current
+        .signing_key()
+        .sign(Purpose::RecoveryChange, change.encode_to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Tracking another user's identity
+
+/// What a client knows about one user's identity, and the rules for
+/// changing it.
+///
+/// * The recovery key is pinned on first sight.
+/// * A document may replace the held one only if it is signed by the
+///   current identity key, names the pinned recovery key and has a higher
+///   version.
+/// * Only the pinned recovery key can rotate the identity key or replace
+///   itself. A rotation applies on its own, so a client that missed several
+///   rotations can follow them in order; the held document stays the last
+///   one known until one signed by the new key arrives.
+/// * Anything signed by a recovery key that has already been replaced, and
+///   that does not repeat what that key already signed, disputes the
+///   identity, as does a second, different rotation away from one key.
+///   Both can only happen when two parties hold one recovery key.
+#[derive(Clone, Debug)]
+pub struct KnownIdentity {
+    document: Document,
+    current_key: PublicKey,
+    recovery: Recovery,
+    /// Every rotation applied, oldest first.
+    rotated: Vec<Rotation>,
+    /// Every replaced recovery key, with the key that replaced it.
+    replaced_recoveries: Vec<(Recovery, Recovery)>,
+    disputed: bool,
+}
+
+/// The outcome of offering new information to a [`KnownIdentity`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing new.
+    Unchanged,
+    /// A newer document replaced the held one.
+    Updated,
+    /// The identity key moved. Documents are accepted again once one signed
+    /// by the new key arrives.
+    Rotated {
+        old: PublicKey,
+        new: PublicKey,
+    },
+    RecoveryChanged,
+    /// Two statements signed by one recovery key conflict; the identity is
+    /// now disputed.
+    Disputed,
+}
+
+impl KnownIdentity {
+    /// Starts tracking from a first-seen document, pinning its recovery key.
+    pub fn first_seen(signed: &Signed) -> Result<Self, IdentityError> {
+        let document = verify_document(signed)?;
+        Ok(Self {
+            current_key: document.identity_key,
+            recovery: document.recovery,
+            document,
+            rotated: Vec::new(),
+            replaced_recoveries: Vec::new(),
+            disputed: false,
+        })
+    }
+
+    pub fn current_key(&self) -> PublicKey {
+        self.current_key
+    }
+
+    /// The newest document known. After a rotation it may still be signed
+    /// by an earlier key until a document from the new key arrives; see
+    /// [`KnownIdentity::document_is_current`].
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    pub fn document_is_current(&self) -> bool {
+        self.document.identity_key == self.current_key
+    }
+
+    pub fn recovery(&self) -> Recovery {
+        self.recovery
+    }
+
+    pub fn is_disputed(&self) -> bool {
+        self.disputed
+    }
+
+    /// Every key this identity has ever used, oldest first.
+    pub fn key_history(&self) -> Vec<PublicKey> {
+        let mut keys: Vec<_> = self.rotated.iter().map(|r| r.old_identity_key).collect();
+        keys.push(self.current_key);
+        keys
+    }
+
+    fn dispute(&mut self) -> Result<Change, IdentityError> {
+        self.disputed = true;
+        Ok(Change::Disputed)
+    }
+
+    pub fn offer_document(&mut self, signed: &Signed) -> Result<Change, IdentityError> {
+        if self.disputed {
+            return Err(IdentityError::Disputed);
+        }
+        let document = verify_document(signed)?;
+        if document.identity_key != self.current_key {
+            return Err(IdentityError::NotCurrentIdentity);
+        }
+        if document.recovery != self.recovery {
+            return Err(IdentityError::RecoveryMismatch);
+        }
+        if !self.document_is_current() {
+            self.document = document;
+            return Ok(Change::Updated);
+        }
+        match document.version.cmp(&self.document.version) {
+            std::cmp::Ordering::Less => Err(IdentityError::StaleVersion),
+            std::cmp::Ordering::Equal if document.digest == self.document.digest => {
+                Ok(Change::Unchanged)
+            }
+            std::cmp::Ordering::Equal => Err(IdentityError::VersionConflict),
+            std::cmp::Ordering::Greater => {
+                self.document = document;
+                Ok(Change::Updated)
+            }
+        }
+    }
+
+    /// Applies a rotation statement signed by the pinned recovery key.
+    pub fn offer_rotation(&mut self, statement: &Signed) -> Result<Change, IdentityError> {
+        let rotation = match verify_rotation(&self.recovery, statement) {
+            Ok(rotation) => rotation,
+            Err(IdentityError::NotRecoveryKey) => {
+                // Signed by a recovery key this identity has moved away
+                // from: two parties hold that key.
+                if self
+                    .replaced_recoveries
+                    .iter()
+                    .any(|(old, _)| verify_rotation(old, statement).is_ok())
+                {
+                    let rotation = self
+                        .replaced_recoveries
+                        .iter()
+                        .find_map(|(old, _)| verify_rotation(old, statement).ok())
+                        .expect("checked above");
+                    if self.rotated.contains(&rotation) {
+                        return Ok(Change::Unchanged);
+                    }
+                    return self.dispute();
+                }
+                return Err(IdentityError::NotRecoveryKey);
+            }
+            Err(other) => return Err(other),
+        };
+        if let Some(earlier) = self
+            .rotated
+            .iter()
+            .find(|r| r.old_identity_key == rotation.old_identity_key)
+        {
+            if earlier.new_identity_key == rotation.new_identity_key {
+                return Ok(Change::Unchanged);
+            }
+            return self.dispute();
+        }
+        if self.disputed {
+            return Err(IdentityError::Disputed);
+        }
+        if rotation.old_identity_key != self.current_key {
+            return Err(IdentityError::UnknownOldKey);
+        }
+        self.rotated.push(rotation);
+        self.current_key = rotation.new_identity_key;
+        Ok(Change::Rotated {
+            old: rotation.old_identity_key,
+            new: rotation.new_identity_key,
+        })
+    }
+
+    /// Applies a recovery-key change signed by the pinned recovery key.
+    /// Documents after it must name the new recovery key.
+    pub fn offer_recovery_change(&mut self, signed: &Signed) -> Result<Change, IdentityError> {
+        let parse = |recovery: &Recovery| -> Result<(PublicKey, Recovery), IdentityError> {
+            let body = recovery
+                .sign_key
+                .verify(Purpose::RecoveryChange, signed)
+                .map_err(|_| IdentityError::NotRecoveryKey)?;
+            let change: RecoveryChange = decode(body)?;
+            Ok((
+                PublicKey::from_bytes(&change.identity_key)?,
+                Recovery::parse(change.new_recovery.as_ref())?,
+            ))
+        };
+        let (identity_key, new_recovery) = match parse(&self.recovery) {
+            Ok(parsed) => parsed,
+            Err(IdentityError::NotRecoveryKey) => {
+                for (old, successor) in self.replaced_recoveries.clone() {
+                    if let Ok((_, named)) = parse(&old) {
+                        return if named == successor {
+                            Ok(Change::Unchanged)
+                        } else {
+                            self.dispute()
+                        };
+                    }
+                }
+                return Err(IdentityError::NotRecoveryKey);
+            }
+            Err(other) => return Err(other),
+        };
+        if self.disputed {
+            return Err(IdentityError::Disputed);
+        }
+        if identity_key != self.current_key {
+            return Err(IdentityError::UnknownOldKey);
+        }
+        if new_recovery == self.recovery {
+            return Ok(Change::Unchanged);
+        }
+        self.replaced_recoveries.push((self.recovery, new_recovery));
+        self.recovery = new_recovery;
+        Ok(Change::RecoveryChanged)
+    }
+}
+
+#[cfg(test)]
+mod tests;
