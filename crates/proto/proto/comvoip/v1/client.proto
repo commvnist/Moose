@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+import "comvoip/v1/encryption.proto";
+
+// A client engine's state, kept by the app between sessions (encrypted at
+// rest by the app, since it holds the device's secrets) so that a reload
+// keeps this device's place in every channel group. Never sent anywhere.
+message ClientState {
+  bytes identity_seed = 1;
+  bytes device_seed = 2;
+  Signed document = 3;
+  Signed certificate = 4;
+  // The community log, entry i at sequence i.
+  repeated Signed log = 5;
+  // The MLS store: every group's state and this device's key package
+  // secrets.
+  repeated StoreEntry store = 6;
+  repeated ChannelGroup groups = 7;
+}
+
+message StoreEntry {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message ChannelGroup {
+  uint64 channel = 1;
+  repeated EpochKey epoch_keys = 2;
+  // Texts queued and not yet accepted by the server, oldest first.
+  repeated string outbox = 3;
+  // This device's commit sent and not yet answered.
+  bytes sent_commit = 4;
+  // The group was started here and its first commit isn't ordered yet.
+  bool unordered = 5;
+  // Whether this device holds the group (false: only queued texts).
+  bool has_group = 6;
+}

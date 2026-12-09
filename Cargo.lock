@@ -619,8 +619,14 @@ dependencies = [
 name = "comvoip-wasm"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "comvoip-client",
  "comvoip-core",
+ "comvoip-proto",
  "js-sys",
+ "opaque-ke",
+ "rand_core 0.6.4",
+ "serde_json",
  "wasm-bindgen",
 ]
 

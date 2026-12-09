@@ -574,3 +574,41 @@ async fn a_listed_device_that_connects_later_is_added_and_reads_what_follows() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_restored_engine_keeps_its_place_in_the_group() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    owner_peer.send(general, "before the reload").await;
+    alongside(
+        &mut owner_peer,
+        alice_peer.text(general, "before the reload"),
+    )
+    .await;
+
+    // The page reloads: the engine is rebuilt from its snapshot.
+    let state = alice_peer.engine.snapshot();
+    alice_peer.socket.close(None).await.unwrap();
+    drop(alice_peer);
+    owner_peer.send(general, "while away").await;
+
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut alice_peer = Peer {
+        engine,
+        socket,
+        events: Vec::new(),
+        claims: 0,
+    };
+    assert!(alice_peer.engine.is_member());
+    let missed = alongside(&mut owner_peer, alice_peer.text(general, "while away")).await;
+    assert!(missed.history);
+    owner_peer
+        .engine
+        .send_text(general, "welcome back", now_ms());
+    alongside(&mut owner_peer, alice_peer.text(general, "welcome back")).await;
+}

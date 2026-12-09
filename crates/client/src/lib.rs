@@ -244,6 +244,113 @@ impl Engine {
         })
     }
 
+    /// This engine's state, to restore with [`Engine::restore`] after a
+    /// reload: the device's keys, the log, the MLS store and each
+    /// channel's group and queued texts. It holds the device's secrets, so
+    /// the caller keeps it encrypted at rest and sends it nowhere.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let groups = self
+            .channels
+            .iter()
+            .filter(|(_, ch)| ch.group.is_some() || !ch.outbox.is_empty())
+            .map(|(&channel, ch)| pb::ChannelGroup {
+                channel,
+                epoch_keys: ch
+                    .group
+                    .as_ref()
+                    .map(|g| {
+                        g.epoch_keys()
+                            .into_iter()
+                            .map(|(epoch, key)| pb::EpochKey {
+                                epoch,
+                                key: key.to_vec(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                outbox: ch.outbox.iter().cloned().collect(),
+                sent_commit: ch.sent_commit.clone().unwrap_or_default(),
+                unordered: ch.unordered,
+                has_group: ch.group.is_some(),
+            })
+            .collect();
+        pb::ClientState {
+            identity_seed: self.keys.identity.to_seed().to_vec(),
+            device_seed: self.keys.device.to_seed().to_vec(),
+            document: Some(self.keys.document.clone()),
+            certificate: Some(self.keys.certificate.clone()),
+            log: self.log.clone(),
+            store: self
+                .device
+                .export_store()
+                .into_iter()
+                .map(|(key, value)| pb::StoreEntry { key, value })
+                .collect(),
+            groups,
+        }
+        .encode_to_vec()
+    }
+
+    /// An engine from a [`Engine::snapshot`], for `server_name`, to sign
+    /// in again on a new connection. It signs in only; a snapshot saved
+    /// before this device was a member restores as a non-member.
+    pub fn restore(state: &[u8], server_name: &str) -> Result<Self, ClientError> {
+        let state = pb::ClientState::decode(state).map_err(|_| ClientError::Malformed)?;
+        let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
+            let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
+            Ok(SigningKey::from_seed(&seed))
+        };
+        let keys = Keys {
+            identity: seed(&state.identity_seed)?,
+            device: seed(&state.device_seed)?,
+            document: state.document.ok_or(ClientError::Malformed)?,
+            certificate: state.certificate.ok_or(ClientError::Malformed)?,
+        };
+        let mut engine = Self::new(keys, server_name, Intent::SignIn)?;
+        engine
+            .device
+            .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
+        for entry in &state.log {
+            let _ = engine.take_entry(entry);
+        }
+        engine.fetching_entries = false;
+        engine.requests.clear();
+        engine.queue.clear();
+        let me = engine.identity();
+        engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
+        for g in state.groups {
+            let group = if g.has_group {
+                let keys = g
+                    .epoch_keys
+                    .into_iter()
+                    .map(|k| {
+                        let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
+                        Ok((k.epoch, key))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, ClientError>>()?;
+                Some(
+                    engine
+                        .device
+                        .load_group(&channel_group_id(g.channel), keys)?,
+                )
+            } else {
+                None
+            };
+            engine.channels.insert(
+                g.channel,
+                Channel {
+                    group,
+                    unordered: g.unordered,
+                    sent_commit: (!g.sent_commit.is_empty()).then_some(g.sent_commit),
+                    outbox: g.outbox.into(),
+                    ..Channel::default()
+                },
+            );
+        }
+        engine.events.clear();
+        Ok(engine)
+    }
+
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         (
