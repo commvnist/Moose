@@ -84,6 +84,8 @@ test.describe.serial("a community from its setup link", () => {
     invite = (await owner.getByRole("button", { name: "Invite people" }).getAttribute("title"))!;
     expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#`));
     await expect(log(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+    await send(owner, "the club starts here");
+    await expect(log(owner).getByText("the club starts here")).toBeVisible();
   });
 
   test("a new person goes from the invite link to chatting with one decision", async ({ browser }) => {
@@ -96,6 +98,8 @@ test.describe.serial("a community from its setup link", () => {
     await shot(erin, "2-invite");
     await erin.getByRole("button", { name: "Join Book club" }).click();
 
+    // What was said before she joined reaches her too.
+    await expect(log(erin).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
     await send(erin, "hello from Erin");
     await expect(log(erin).getByText("hello from Erin")).toBeVisible({ timeout: 60_000 });
     await expect(erin.locator(".message.pending")).toHaveCount(0);

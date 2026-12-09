@@ -422,7 +422,13 @@ impl Delivery {
             }
             .into());
         }
-        if !self.may_send(community, session, m.channel, now).await {
+        // Control messages carry keys, never text, so reading is enough.
+        let allowed = if m.control {
+            community.is_reader(m.channel, &session.device)
+        } else {
+            self.may_send(community, session, m.channel, now).await
+        };
+        if !allowed {
             return Err(ApiError::not_permitted().into());
         }
         let _order = self.order.lock().await;
@@ -446,14 +452,15 @@ impl Delivery {
         }
         self.charge(session, m.envelope.len())?;
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO messages (channel, sender_device, epoch, envelope, server_time)
-             VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            "INSERT INTO messages (channel, sender_device, epoch, envelope, server_time, control)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
         )
         .bind(i(m.channel))
         .bind(session.device.as_bytes().as_slice())
         .bind(i(epoch))
         .bind(&m.envelope)
         .bind(i(now))
+        .bind(m.control)
         .fetch_one(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -464,6 +471,7 @@ impl Delivery {
             epoch,
             envelope: m.envelope.clone(),
             server_time: now,
+            control: m.control,
         };
         if let Some(readers) = community.readers(m.channel) {
             let _ = self.events.send(Outgoing::to_readers(
@@ -489,7 +497,7 @@ impl Delivery {
         }
         let before = if h.before == 0 { i64::MAX } else { i(h.before) };
         let rows = sqlx::query(
-            "SELECT id, sender_device, epoch, envelope, server_time FROM messages
+            "SELECT id, sender_device, epoch, envelope, server_time, control FROM messages
              WHERE channel = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
         )
         .bind(i(h.channel))
@@ -508,6 +516,7 @@ impl Delivery {
                     epoch: u(r.get(2)),
                     envelope: r.get(3),
                     server_time: u(r.get(4)),
+                    control: r.get(5),
                 })
                 .collect(),
         })
@@ -523,13 +532,14 @@ impl Delivery {
         if !community.is_reader(k.channel, &session.device) {
             return Err(ApiError::not_permitted().into());
         }
-        let in_channel: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM messages WHERE id = $1 AND channel = $2")
-                .bind(i(k.message_id))
-                .bind(i(k.channel))
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(ServerError::from)?;
+        let in_channel: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE id = $1 AND channel = $2 AND control",
+        )
+        .bind(i(k.message_id))
+        .bind(i(k.channel))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
         if in_channel.is_none() {
             return Err(not_found("such message").into());
         }

@@ -602,6 +602,58 @@ fn a_keyring_goes_only_to_a_reader_entitled_to_history_and_opens_only_for_its_re
     );
 }
 
+#[test]
+fn only_a_reader_entitled_to_history_and_holding_older_keys_answers_a_keyring_request() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, carol_group) = joined.pop().unwrap();
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    // Bob may read history; Carol may not.
+    let mut allowed = readers.clone();
+    allowed.history.insert(bob.id());
+    assert!(!allowed.history.contains(&carol.id()));
+
+    let (_, ask) = bob_device.keyring_request();
+    let sealed = bob_device.seal(&bob_group, ask, None, 1).unwrap();
+    // Carol's device would send keys Bob refuses: it doesn't answer.
+    let request = carol_group.open(&sealed).unwrap();
+    assert_eq!(
+        carol_device
+            .answer_keyring(&carol_group, &request, &allowed, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+    // The owner, entitled and holding the keys, answers.
+    let request = owner_group.open(&sealed).unwrap();
+    assert!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &allowed, readers.head.sequence)
+            .is_ok()
+    );
+    // Asked for keys older than any the owner holds, it has nothing to
+    // send, so it leaves the request to a reader who has.
+    let oldest = *owner_group.epoch_keys().keys().next().unwrap();
+    let (_, ask) = bob_device.keyring_request_before(oldest);
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    assert_eq!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &allowed, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NothingToShare
+    );
+}
+
 // -- State ----------------------------------------------------------------------
 
 #[test]
@@ -1055,9 +1107,11 @@ fn a_keyring_from_a_member_whose_identity_may_not_read_history_is_refused() {
     let (carol_device, carol_group) = joined.pop().unwrap();
     let (bob_device, mut bob_group) = joined.pop().unwrap();
 
-    // Carol's replay wrongly lets bob read history, so she answers him.
+    // Carol's replay wrongly lets both of them read history, so she
+    // answers him.
     let mut wrong = readers.clone();
     wrong.history.insert(bob.id());
+    wrong.history.insert(carol.id());
     let (secret, ask) = bob_device.keyring_request();
     let request = carol_group
         .open(&bob_device.seal(&bob_group, ask, None, 1).unwrap())

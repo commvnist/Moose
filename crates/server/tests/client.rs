@@ -240,14 +240,33 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
         alice_peer.text(general, "hello alice")
     );
     assert_eq!(got.1.sender, owner.id());
-    // Sent before she joined, "first" is history her device holds no key
-    // for; it isn't shown (keyrings share it in a later step).
-    assert!(
-        !alice_peer
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Message(m) if m.text == "first"))
-    );
+    // Sent before she joined, "first" opens with the owner's keyring,
+    // which her device asked for, and shows as history.
+    let first = alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
+    assert!(first.history);
+    assert_eq!(first.sender, owner.id());
+}
+
+#[tokio::test]
+async fn history_reaches_a_later_member_through_a_member_who_got_it_by_keyring() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    owner_peer.send(general, "before anyone").await;
+
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let got = alongside(&mut owner_peer, bob_peer.text(general, "before anyone")).await;
+    assert!(got.history);
+
+    // The owner leaves; only Bob, who holds the old keys by keyring, can
+    // add Carol and answer her request.
+    drop(owner_peer);
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut bob_peer, carol_peer.ready(general)).await;
+    let got = alongside(&mut bob_peer, carol_peer.text(general, "before anyone")).await;
+    assert!(got.history);
+    assert_eq!(got.sender, owner.id());
 }
 
 #[tokio::test]
@@ -611,4 +630,117 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         .engine
         .send_text(general, "welcome back", now_ms());
     alongside(&mut owner_peer, alice_peer.text(general, "welcome back")).await;
+}
+
+#[tokio::test]
+async fn a_member_who_may_read_but_not_send_still_gets_the_history() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    owner_peer.send(general, "announcement").await;
+    // #general becomes read-only for everyone but the owner.
+    let (mut owner_client, _) = Client::login(&server, &owner).await;
+    let read_only = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            comvoip_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+    });
+    let entry = owner_client.entry(&owner.identity, read_only).await;
+    owner_client.submit(entry).await.unwrap();
+
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    let got = alongside(&mut owner_peer, carol_peer.text(general, "announcement")).await;
+    assert!(got.history);
+}
+
+#[tokio::test]
+async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_connects() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.send(general, "old").await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+
+    // Carol asks for the keyring while the owner's device isn't reading;
+    // then it closes without having seen the request.
+    carol_peer.run_for(Duration::from_secs(2)).await;
+    assert!(
+        !carol_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "old"))
+    );
+    let state = owner_peer.engine.snapshot();
+    owner_peer.socket.close(None).await.unwrap();
+    drop(owner_peer);
+
+    // Back later, the owner's device finds the request in the channel's
+    // history and answers it while Carol is still waiting.
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut owner_peer = Peer {
+        engine,
+        socket,
+        events: Vec::new(),
+        claims: 0,
+    };
+    let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
+    assert!(got.history);
+}
+
+#[tokio::test]
+async fn a_text_sent_as_a_control_message_is_not_shown() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    owner_peer.send(general, "said once").await;
+    alongside(&mut owner_peer, carol_peer.text(general, "said once")).await;
+
+    // The same sealed text again, marked as keyring traffic, which the
+    // server takes from readers who may not send.
+    let (mut raw, _) = Client::login(&server, &owner).await;
+    let Reply::Messages(page) = raw
+        .request(Request::GetHistory(pb::GetHistory {
+            channel: general,
+            before: 0,
+            limit: 1,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("no history")
+    };
+    let text = &page.messages[0];
+    raw.request(Request::SendMessage(pb::SendMessage {
+        channel: general,
+        epoch: text.epoch,
+        envelope: text.envelope.clone(),
+        control: true,
+    }))
+    .await
+    .unwrap();
+    owner_peer.send(general, "after").await;
+    alongside(&mut owner_peer, carol_peer.text(general, "after")).await;
+    assert!(
+        !carol_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "said once"))
+    );
+    // Nor as history, to a member who joins later.
+    let dave = Person::new();
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    alongside(&mut owner_peer, dave_peer.text(general, "after")).await;
+    let shown = dave_peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Message(m) if m.text == "said once"))
+        .count();
+    assert_eq!(shown, 1);
 }

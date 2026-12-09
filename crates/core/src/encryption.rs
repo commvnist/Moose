@@ -74,6 +74,8 @@ pub enum EncryptionError {
     BadMessage,
     #[error("the message seals to more than 64 KiB")]
     TooLarge,
+    #[error("this device holds no epoch key the keyring request asks for")]
+    NothingToShare,
     #[error("MLS: {0}")]
     Mls(String),
 }
@@ -658,7 +660,11 @@ impl Device {
     /// Answers an opened keyring request with the newest
     /// [`MAX_KEYRING_KEYS`] epoch keys this device holds for the group below
     /// the request's `before_epoch`, if `readers` (this device's own replay) lets
-    /// the requester's identity read history and lists its device. As with
+    /// the requester's identity read history and lists its device, and lets
+    /// this device's own identity read history (the requester refuses keys
+    /// from anyone else). A device holding no key below `before_epoch`
+    /// answers nothing ([`EncryptionError::NothingToShare`]), so a reader
+    /// who holds them answers instead. As with
     /// [`Group::open_live`], nothing is answered while the group's head is
     /// older than `newest`, the newest replayed entry that changes who can
     /// view the channel.
@@ -677,6 +683,7 @@ impl Device {
         };
         if readers.devices.get(&request.device) != Some(&request.identity)
             || !readers.history.contains(&request.identity)
+            || !readers.history.contains(&self.identity())
         {
             return Err(EncryptionError::NotEntitled);
         }
@@ -686,6 +693,9 @@ impl Device {
             .try_into()
             .map_err(|_| EncryptionError::Malformed)?;
         let keyring = keyring_page(&group.epoch_keys, ask.before_epoch);
+        if keyring.keys.is_empty() {
+            return Err(EncryptionError::NothingToShare);
+        }
         Ok(pb::Content {
             kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
                 device_key: request.device.to_vec(),

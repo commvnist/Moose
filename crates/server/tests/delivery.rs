@@ -100,10 +100,22 @@ impl Client {
         epoch: u64,
         envelope: Vec<u8>,
     ) -> Result<u64, pb::Error> {
+        self.send_as(channel, epoch, envelope, false).await
+    }
+
+    /// Sends a keyring request or answer (`control`) or a text.
+    async fn send_as(
+        &mut self,
+        channel: u64,
+        epoch: u64,
+        envelope: Vec<u8>,
+        control: bool,
+    ) -> Result<u64, pb::Error> {
         let request = Request::SendMessage(pb::SendMessage {
             channel,
             epoch,
             envelope,
+            control,
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m.id,
@@ -385,6 +397,13 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     let history = alice_client.history(general).await.unwrap();
     assert_eq!(history.iter().map(|m| m.id).collect::<Vec<_>>(), vec![id]);
 
+    // Only keyring traffic is claimable: a text isn't.
+    let err = owner_client.claim_keyring(general, id).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    let id = owner_client
+        .send_as(general, 1, sealed.clone(), true)
+        .await
+        .unwrap();
     // One reader claims the answer to a keyring request; the next is told
     // it's taken.
     owner_client.claim_keyring(general, id).await.unwrap();
@@ -413,7 +432,35 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     };
     let err = carol_client.commit(by_carol).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
-    assert_eq!(carol_client.history(general).await.unwrap().len(), 1);
+    let history = carol_client.history(general).await.unwrap();
+    assert_eq!(
+        history.iter().map(|m| m.control).collect::<Vec<_>>(),
+        [true, false]
+    );
+    // She may not send text, but she may still ask for keys: a control
+    // message is accepted from any reader and reaches the others marked.
+    let err = carol_client
+        .send(general, 1, sealed.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let asked = carol_client
+        .send_as(general, 1, sealed.clone(), true)
+        .await
+        .unwrap();
+    let heard = alice_client
+        .event_where(|e| match e {
+            pb::event::Event::Message(m) if m.id == asked => Some(m),
+            _ => None,
+        })
+        .await;
+    assert!(heard.control);
+    // An outsider may not, control or not.
+    let err = outsider_client
+        .send_as(general, 1, sealed.clone(), true)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
 
     // The owner kicks Alice: the channel's readers hear the group is
     // behind, and no message is accepted until a commit follows the kick.
@@ -482,9 +529,9 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
         (2, kick, kick)
     );
     // Without a limit, a page holds everything up to 100: both commits and
-    // both messages.
+    // all four messages (two texts, two keyring messages).
     assert_eq!(commits.commits.len(), 2);
-    assert_eq!(owner_client.history(general).await.unwrap().len(), 2);
+    assert_eq!(owner_client.history(general).await.unwrap().len(), 4);
 
     // Alice heard of her own kick. Back by invite, she receives nothing the
     // channel ordered while she was away: every event goes to those who

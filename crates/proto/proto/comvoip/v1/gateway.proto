@@ -238,6 +238,9 @@ message SendMessage {
   uint64 channel = 1;
   uint64 epoch = 2;
   bytes envelope = 3; // ≤ 66 KiB encoded
+  // A keyring request or answer: accepted from any reader, not only those
+  // who may send, and delivered marked so; clients show no text from it.
+  bool control = 4;
 }
 
 message MessageAccepted {
@@ -252,6 +255,7 @@ message StoredMessage {
   uint64 epoch = 4;
   bytes envelope = 5;
   uint64 server_time = 6;
+  bool control = 7;
 }
 
 // Messages before `before` (0: the newest), newest first, at most `limit`

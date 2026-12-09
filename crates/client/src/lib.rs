@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
 use comvoip_core::encryption::{
-    Device, EncryptionError, Group, Head, ReaderTracker, Readers, channel_group_id,
+    Device, EncryptionError, Group, Head, KeyringSecret, Opened, ReaderTracker, Readers,
+    channel_group_id,
 };
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
 use comvoip_core::permissions::Permissions;
@@ -48,6 +49,11 @@ const WELCOME_SEARCH: u64 = 20;
 /// Messages kept per channel while its group can't open them yet; past
 /// this the oldest are dropped (history brings them back once it can).
 const MAX_EARLY: usize = 500;
+/// A keyring request found in history is answered if the server ordered it
+/// at most this long ago (seconds). A requester keeps the secret that opens
+/// the answer only for its connection and asks again on its next one, so
+/// older requests are left.
+const KEYRING_REQUEST_FRESH: u64 = 3_600;
 
 /// This device's keys and the identity document that lists it.
 pub struct Keys {
@@ -131,12 +137,40 @@ enum Pending {
     Entries,
     Submit(Signed),
     Publish,
-    Commits { channel: Id, searching: bool },
-    Welcome { channel: Id, rest: Vec<u64> },
-    Claim { channel: Id, device: PublicKey },
-    Commit { channel: Id },
-    Send { channel: Id },
-    History { channel: Id },
+    Commits {
+        channel: Id,
+        searching: bool,
+    },
+    Welcome {
+        channel: Id,
+        rest: Vec<u64>,
+    },
+    Claim {
+        channel: Id,
+        device: PublicKey,
+    },
+    Commit {
+        channel: Id,
+    },
+    Send {
+        channel: Id,
+    },
+    History {
+        channel: Id,
+    },
+    /// Claiming a keyring request this device can answer with `answer`.
+    KeyringClaim {
+        channel: Id,
+        answer: pb::Content,
+    },
+}
+
+/// Something to seal and send in a channel.
+enum Outgoing {
+    /// A person's text, shown once the server accepts it.
+    Text(String),
+    /// A keyring request or answer, never shown.
+    Control(pb::Content),
 }
 
 /// A channel's group and the work queued on it.
@@ -156,8 +190,18 @@ struct Channel {
     sent_commit: Option<Vec<u8>>,
     /// Key packages claimed for the commit being prepared.
     claims: BTreeMap<PublicKey, Option<Vec<u8>>>,
-    /// Texts waiting to be sealed and sent, oldest first.
-    outbox: VecDeque<String>,
+    /// Texts and keyring messages waiting to be sealed and sent, oldest
+    /// first.
+    outbox: VecDeque<Outgoing>,
+    /// The secret that opens the answer to this device's keyring request,
+    /// while one is out.
+    keyring: Option<KeyringSecret>,
+    /// A keyring was asked for on this connection; asked again only after
+    /// an answer brings keys, or on the next connection.
+    asked_keyring: bool,
+    /// Keyring requests this device claimed on this connection, so one
+    /// seen again in history isn't answered twice.
+    keyring_claimed: BTreeSet<u64>,
     /// Messages that arrived before the group could open them.
     early: Vec<pb::StoredMessage>,
     ready: bool,
@@ -268,7 +312,15 @@ impl Engine {
                             .collect()
                     })
                     .unwrap_or_default(),
-                outbox: ch.outbox.iter().cloned().collect(),
+                // Keyring messages aren't kept: a restored device asks again.
+                outbox: ch
+                    .outbox
+                    .iter()
+                    .filter_map(|o| match o {
+                        Outgoing::Text(text) => Some(text.clone()),
+                        Outgoing::Control(_) => None,
+                    })
+                    .collect(),
                 sent_commit: ch.sent_commit.clone().unwrap_or_default(),
                 unordered: ch.unordered,
                 has_group: ch.group.is_some(),
@@ -342,7 +394,7 @@ impl Engine {
                     group,
                     unordered: g.unordered,
                     sent_commit: (!g.sent_commit.is_empty()).then_some(g.sent_commit),
-                    outbox: g.outbox.into(),
+                    outbox: g.outbox.into_iter().map(Outgoing::Text).collect(),
                     ..Channel::default()
                 },
             );
@@ -406,6 +458,12 @@ impl Engine {
         for channel in self.channels.values_mut() {
             channel.busy = false;
             channel.claims.clear();
+            // Keyring requests and answers belong to this connection's
+            // view; history is asked for again on the next one.
+            channel.outbox.retain(|o| matches!(o, Outgoing::Text(_)));
+            channel.keyring = None;
+            channel.asked_keyring = false;
+            channel.keyring_claimed.clear();
         }
     }
 
@@ -423,7 +481,7 @@ impl Engine {
             .entry(channel)
             .or_default()
             .outbox
-            .push_back(text.to_owned());
+            .push_back(Outgoing::Text(text.to_owned()));
         self.sync_channel(channel);
         self.pump();
     }
@@ -595,7 +653,7 @@ impl Engine {
             (Pending::Send { channel }, Reply::MessageAccepted(a)) => {
                 let ch = self.channels.entry(channel).or_default();
                 ch.busy = false;
-                if let Some(text) = ch.outbox.pop_front()
+                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front()
                     && ch.seen.insert(a.id)
                 {
                     self.events.push(Event::Message(Message {
@@ -613,6 +671,11 @@ impl Engine {
             }
             (Pending::History { channel }, Reply::Messages(m)) => {
                 self.history(channel, m.messages);
+            }
+            (Pending::KeyringClaim { channel, answer }, Reply::Ok(_)) => {
+                let ch = self.channels.entry(channel).or_default();
+                ch.outbox.push_back(Outgoing::Control(answer));
+                self.sync_channel(channel);
             }
             _ => return Err(ClientError::Malformed),
         }
@@ -648,6 +711,9 @@ impl Engine {
                 self.fail(Some(channel), e.message);
             }
             Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
+            // Another reader answers it (ALREADY_DONE), or the request is
+            // gone: nothing for this device to do.
+            Pending::KeyringClaim { .. } => {}
             Pending::Claim { channel, device } => self.claimed(channel, device, None)?,
             Pending::Commit { channel } => {
                 let ch = self.channels.entry(channel).or_default();
@@ -687,8 +753,9 @@ impl Engine {
                         self.sync_channel(channel);
                     }
                     _ => {
-                        ch.outbox.pop_front();
-                        self.fail(Some(channel), e.message);
+                        if let Some(Outgoing::Text(_)) = ch.outbox.pop_front() {
+                            self.fail(Some(channel), e.message);
+                        }
                         self.sync_channel(channel);
                     }
                 }
@@ -1382,7 +1449,7 @@ impl Engine {
     fn send_next(&mut self, channel: Id) -> Result<(), ClientError> {
         let gossip = self.log.last().cloned();
         let ch = self.channels.get_mut(&channel).expect("synced channel");
-        let (Some(group), Some(text)) = (&ch.group, ch.outbox.front()) else {
+        let (Some(group), Some(next)) = (&ch.group, ch.outbox.front()) else {
             self.idle(channel);
             return Ok(());
         };
@@ -1390,11 +1457,15 @@ impl Engine {
             self.idle(channel);
             return Ok(());
         }
-        let content = pb::Content {
-            kind: Some(pb::content::Kind::Text(pb::Text {
-                body: text.clone(),
-                reply_to: vec![],
-            })),
+        let control = matches!(next, Outgoing::Control(_));
+        let content = match next {
+            Outgoing::Text(text) => pb::Content {
+                kind: Some(pb::content::Kind::Text(pb::Text {
+                    body: text.clone(),
+                    reply_to: vec![],
+                })),
+            },
+            Outgoing::Control(content) => content.clone(),
         };
         let envelope = match self.device.seal(group, content, gossip, self.now) {
             Ok(envelope) => envelope,
@@ -1412,6 +1483,7 @@ impl Engine {
                 channel,
                 epoch,
                 envelope,
+                control,
             }),
         );
         Ok(())
@@ -1446,7 +1518,12 @@ impl Engine {
         match opened {
             Ok(opened) => {
                 ch.seen.insert(m.id);
-                if let Some(text) = text_of(&opened.content) {
+                // A control message may come from a reader who may not
+                // send, so it carries keys only, never text; keyring
+                // contents travel only as control messages.
+                if m.control {
+                    self.keyring_content(channel, m.id, &opened, newest);
+                } else if let Some(text) = text_of(&opened.content) {
                     self.events.push(Event::Message(Message {
                         channel,
                         id: m.id,
@@ -1473,18 +1550,107 @@ impl Engine {
         }
     }
 
+    /// A keyring request from another device, which this device answers
+    /// if it may (claiming it first, so one reader answers), or the answer
+    /// to this device's own request.
+    fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
+        let readers = self.current_readers(channel);
+        let mine = self.keys.device.public();
+        let ch = self.channels.entry(channel).or_default();
+        let (Some(group), Some(readers)) = (&mut ch.group, readers) else {
+            return;
+        };
+        match &opened.content.kind {
+            Some(pb::content::Kind::KeyringRequest(_))
+                if opened.device != mine && !ch.keyring_claimed.contains(&id) =>
+            {
+                // Not entitled, or behind the log: another reader answers,
+                // or the requester asks again later.
+                if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
+                    ch.keyring_claimed.insert(id);
+                    self.request(
+                        Pending::KeyringClaim { channel, answer },
+                        Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
+                            channel,
+                            message_id: id,
+                        }),
+                    );
+                }
+            }
+            Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
+                let Some(secret) = &ch.keyring else { return };
+                if let Ok(added) = self.device.accept_keyring(group, secret, opened, &readers) {
+                    ch.keyring = None;
+                    if added > 0 {
+                        // Older messages open now; a later page of keys, if
+                        // any is still missing, is asked for from there.
+                        ch.asked_keyring = false;
+                        self.request(
+                            Pending::History { channel },
+                            Request::GetHistory(pb::GetHistory {
+                                channel,
+                                before: 0,
+                                limit: HISTORY_PAGE,
+                            }),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) {
+        let me = self.identity();
+        let may_read_history = self
+            .current_readers(channel)
+            .is_some_and(|r| r.history.contains(&me));
         let ch = self.channels.entry(channel).or_default();
         let Some(group) = &ch.group else { return };
         let mut opened = Vec::new();
+        // Some text was sealed before this device's oldest key, so only
+        // another member's keyring opens it.
+        let mut missing_older = false;
+        // Keyring requests in this page, and the requests already answered
+        // in it (by the seal key each answer names).
+        let mut requests = Vec::new();
+        let mut answered = BTreeSet::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
                 continue;
             }
-            // Messages from before this device joined open only with keys
-            // shared from another member's keyring.
-            let Ok(o) = group.open(&m.envelope) else {
+            if m.control {
+                // A request made while no reader was online waits here
+                // for one to come.
+                if let Ok(o) = group.open(&m.envelope) {
+                    match &o.content.kind {
+                        Some(pb::content::Kind::KeyringRequest(r)) => {
+                            if self.now.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH {
+                                requests.push((m.id, r.seal_key.clone(), o));
+                            }
+                        }
+                        Some(pb::content::Kind::KeyringDelivery(d)) => {
+                            answered.insert(d.request_seal_key.clone());
+                        }
+                        _ => {}
+                    }
+                }
                 continue;
+            }
+            let o = match group.open(&m.envelope) {
+                Ok(o) => o,
+                Err(EncryptionError::NoEpochKey(epoch)) => {
+                    if group
+                        .epoch_keys()
+                        .keys()
+                        .next()
+                        .is_none_or(|&oldest| epoch < oldest)
+                    {
+                        missing_older = true;
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             ch.seen.insert(m.id);
             if let Some(text) = text_of(&o.content) {
@@ -1502,6 +1668,25 @@ impl Engine {
         }
         opened.sort_by_key(|m| m.id);
         self.events.extend(opened.into_iter().map(Event::Message));
+        let newest = self.tracker.newest(channel).unwrap_or(0);
+        for (id, seal_key, request) in requests {
+            if !answered.contains(&seal_key) {
+                self.keyring_content(channel, id, &request, newest);
+            }
+        }
+        let ch = self.channels.entry(channel).or_default();
+        let Some(group) = &ch.group else { return };
+        if missing_older && may_read_history && !ch.asked_keyring {
+            ch.asked_keyring = true;
+            let oldest = group.epoch_keys().keys().next().copied();
+            let (secret, request) = match oldest {
+                Some(oldest) => self.device.keyring_request_before(oldest),
+                None => self.device.keyring_request(),
+            };
+            ch.keyring = Some(secret);
+            ch.outbox.push_back(Outgoing::Control(request));
+            self.sync_channel(channel);
+        }
     }
 }
 
