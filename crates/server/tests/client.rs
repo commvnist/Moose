@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use comvoip_client::{Engine, Event, Intent, Keys, Message as Text, Notice};
+use comvoip_client::{Engine, Event, Intent, Keys, Message as Text, Notice, Trust};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -1277,4 +1277,151 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
     };
     owner_peer.send(general, "second").await;
     alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
+}
+
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+#[tokio::test]
+async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
+    let (server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    bob_peer.clock_ahead_ms = 25 * HOUR_MS;
+    bob_peer.engine.tick(bob_peer.clock());
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::Notice(Notice::Trust(Trust::Warn))),
+    )
+    .await;
+    assert!(
+        !owner_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Notice(Notice::Trust(_))))
+    );
+    // A new connection shows it again at once.
+    let state = bob_peer.engine.snapshot();
+    bob_peer.socket.close(None).await.unwrap();
+    drop(bob_peer);
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut bob_peer = Peer {
+        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double: Double::default(),
+        clock_ahead_ms: 25 * HOUR_MS,
+    };
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::Notice(Notice::Trust(Trust::Warn))),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_moderators_later_attestation_keeps_a_member_trusted() {
+    let (server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    // The owner comes back a day later and attests.
+    let state = owner_peer.engine.snapshot();
+    owner_peer.socket.close(None).await.unwrap();
+    drop(owner_peer);
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut owner_peer = Peer {
+        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double: Double::default(),
+        clock_ahead_ms: 25 * HOUR_MS,
+    };
+    // Bob hears it before his own clock moves on.
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    bob_peer.clock_ahead_ms = 26 * HOUR_MS;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    assert!(
+        !bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Notice(Notice::Trust(_))))
+    );
+    // Bob's next connection finds it among the stored attestations.
+    let state = bob_peer.engine.snapshot();
+    bob_peer.socket.close(None).await.unwrap();
+    drop(bob_peer);
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut bob_peer = Peer {
+        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double: Double::default(),
+        clock_ahead_ms: 26 * HOUR_MS,
+    };
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    assert!(
+        !bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Notice(Notice::Trust(_))))
+    );
+    // A day after that attestation, the warning comes.
+    bob_peer.clock_ahead_ms = 50 * HOUR_MS;
+    bob_peer.engine.tick(bob_peer.clock());
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::Notice(Notice::Trust(Trust::Warn))),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn after_a_week_without_a_moderator_sending_pauses_in_private_channels() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    // #general becomes private to the owner and Bob.
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    for (subject, allow, deny) in [
+        (
+            pb::set_overwrite::Subject::Role(comvoip_core::community::EVERYONE),
+            0,
+            view,
+        ),
+        (
+            pb::set_overwrite::Subject::Member(bob_peer.engine.identity().to_vec()),
+            view,
+            0,
+        ),
+    ] {
+        let change = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(general)),
+            subject: Some(subject),
+            allow,
+            deny,
+        });
+        let entry = admin.entry(&owner.identity, change).await;
+        admin.submit(entry).await.unwrap();
+    }
+    owner_peer.send(general, "just us").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "just us")).await;
+
+    bob_peer.clock_ahead_ms = 8 * 24 * HOUR_MS;
+    bob_peer.engine.tick(bob_peer.clock());
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::Notice(Notice::Trust(Trust::Paused))),
+    )
+    .await;
+    bob_peer
+        .engine
+        .send_text(general, "still there?", bob_peer.clock());
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
+    )
+    .await;
 }

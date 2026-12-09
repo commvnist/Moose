@@ -33,6 +33,7 @@ message ClientFrame {
     GetHistory get_history = 22;
     ClaimKeyringRequest claim_keyring_request = 23;
     GetWelcome get_welcome = 24;
+    GetAttestations get_attestations = 25;
   }
 }
 
@@ -115,6 +116,14 @@ message Relay {
 message EntryAccepted {
   uint64 sequence = 1;
   bytes hash = 2;
+}
+
+// Members only: the latest attestation of each member, newest first, at
+// most 1,000.
+message GetAttestations {}
+
+message Attestations {
+  repeated AttestationEvent attestations = 1;
 }
 
 message Attest {
@@ -302,6 +311,7 @@ message Response {
     MessageAccepted message_accepted = 19;
     Messages messages = 20;
     Welcome welcome = 21;
+    Attestations attestations = 22;
   }
 }
 

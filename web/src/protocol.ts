@@ -85,6 +85,8 @@ export interface Screen {
   inviteLink: string | null;
   recovery: string | null;
   notice: string | null;
+  /// A standing warning about the server, shown until it clears.
+  banner: string | null;
 }
 
 export type Push = { type: "screen"; screen: Screen };

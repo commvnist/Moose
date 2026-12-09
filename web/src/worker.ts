@@ -107,6 +107,7 @@ const screen: Screen = {
   inviteLink: null,
   recovery: null,
   notice: null,
+  banner: null,
 };
 
 /// An account being made with a passkey, between the two halves.
@@ -221,7 +222,8 @@ type EngineEvent =
   | { type: "failed"; channel: number | null; message: string }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
-  | { type: "notice"; notice: "equivocated"; identity: string };
+  | { type: "notice"; notice: "equivocated"; identity: string }
+  | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" };
 
 function handle(events: EngineEvent[]) {
   let changed = false;
@@ -283,6 +285,14 @@ function notice(event: Extract<EngineEvent, { type: "notice" }>) {
       if (m) m.invalidState = true;
       break;
     }
+    case "trust":
+      screen.banner =
+        event.trust === "fine"
+          ? null
+          : event.trust === "warn"
+            ? "This server hasn't shown recent activity from a moderator."
+            : "This server hasn't shown activity from a moderator for a week, so sending is paused in private channels until one is online.";
+      break;
     case "equivocated": {
       const who = screen.view?.community?.members.find((x) => x.id === event.identity);
       screen.notice = `${who?.name ?? "A member"} signed two different versions of one change; this server's version is kept.`;

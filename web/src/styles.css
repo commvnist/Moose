@@ -556,3 +556,11 @@ textarea {
   color: var(--danger);
   font-size: 0.8rem;
 }
+
+.banner {
+  margin: 0 1.25rem 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  font-size: 0.85rem;
+}

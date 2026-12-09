@@ -13,7 +13,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys, Notice};
+use comvoip_client::{Engine, Event, Intent, Keys, Notice, Trust};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, suggest_name as suggest};
 use comvoip_core::community::Id;
@@ -367,7 +367,8 @@ impl Session {
 /// "changed"}`, `{type: "ready", channel}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
 /// channel, message}` or `{type: "notice", notice: "hidingChanges" |
-/// "invalidState" | "equivocated", channel?, id?, identity?}`.
+/// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
+/// trust?: "fine" | "warn" | "paused"}`.
 fn event_json(event: &Event) -> Value {
     match event {
         Event::SignedIn { member } => json!({"type": "signedIn", "member": member}),
@@ -394,6 +395,14 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::Equivocated { identity }) => {
             json!({"type": "notice", "notice": "equivocated", "identity": hex(identity)})
+        }
+        Event::Notice(Notice::Trust(trust)) => {
+            let trust = match trust {
+                Trust::Fine => "fine",
+                Trust::Warn => "warn",
+                Trust::Paused => "paused",
+            };
+            json!({"type": "notice", "notice": "trust", "trust": trust})
         }
     }
 }

@@ -478,6 +478,15 @@ async fn handle(
                 Err(f) => failure_reply(id, f),
             }
         }
+        Request::GetAttestations(_) => {
+            if !app.community.is_member(&session.identity).await {
+                return error_reply(id, &ApiError::not_a_member(), "attestations by non-member");
+            }
+            match app.community.attestations().await {
+                Ok(a) => reply(id, Reply::Attestations(a)),
+                Err(f) => failure_reply(id, f),
+            }
+        }
         Request::Attest(a) => {
             let Some(attestation) = a.attestation else {
                 return error_reply(id, &ApiError::malformed(), "no attestation");

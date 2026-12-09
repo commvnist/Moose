@@ -11,10 +11,13 @@
 //! The web app runs it in a worker; tests run it against a real server.
 
 mod catch_up;
+mod trust;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use catch_up::Gossip;
+pub use comvoip_core::gossip::Trust;
+use trust::Attestations;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
 use comvoip_core::encryption::{
@@ -58,6 +61,9 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
+/// Why nothing is sent in a restricted channel after a week without a
+/// moderator's attestation.
+const PAUSED: &str = "Sending is paused here until a moderator is online.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -123,6 +129,11 @@ pub enum Notice {
     /// This member signed two different changes at one place in the log;
     /// the server's is followed.
     Equivocated { identity: PublicKey },
+    /// How far moderators' attestations let the log be trusted, when it
+    /// changes: Warn is "This server hasn't shown recent activity from a
+    /// moderator"; Paused also pauses sending in channels @everyone can't
+    /// view.
+    Trust(Trust),
 }
 
 /// A message that opened, from history or as it arrived.
@@ -161,6 +172,8 @@ enum Pending {
     Submit(Signed),
     /// An entry the server lacked, given back with a vouch.
     Relay(Signed),
+    Attestations,
+    Attest(Signed),
     Publish,
     Commits {
         channel: Id,
@@ -269,6 +282,7 @@ pub struct Engine {
     /// Whether this connection has published key packages.
     published: bool,
     gossip: Gossip,
+    attestations: Attestations,
     /// Unix seconds and milliseconds, as last given.
     now: u64,
     now_ms: u64,
@@ -308,6 +322,7 @@ impl Engine {
             fetching_entries: false,
             published: false,
             gossip: Gossip::default(),
+            attestations: Attestations::default(),
             now: 0,
             now_ms: 0,
             out: Vec::new(),
@@ -484,6 +499,7 @@ impl Engine {
         self.published = false;
         // Heads are heard again from the next messages.
         self.gossip = Gossip::default();
+        self.attestations.reconnected();
         for channel in self.channels.values_mut() {
             channel.busy = false;
             channel.claims.clear();
@@ -509,6 +525,9 @@ impl Engine {
         if self.gossip.hiding {
             return self.fail(Some(channel), HIDING);
         }
+        if self.paused_for_moderator(channel) {
+            return self.fail(Some(channel), PAUSED);
+        }
         self.channels
             .entry(channel)
             .or_default()
@@ -531,6 +550,7 @@ impl Engine {
             .iter()
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .chain(self.catch_up_wakeup())
+            .chain(self.trust_wakeup())
             .min()
     }
 
@@ -538,6 +558,7 @@ impl Engine {
     pub fn tick(&mut self, now_ms: u64) {
         self.set_time(now_ms);
         self.catch_up_tick();
+        self.attest_if_due();
         self.pump();
     }
 
@@ -665,6 +686,8 @@ impl Engine {
                 self.after_entry(changed);
             }
             (Pending::Relay(entry), Reply::EntryAccepted(_)) => self.relayed(&entry),
+            (Pending::Attestations, Reply::Attestations(a)) => self.stored_attestations(a),
+            (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
             (Pending::Publish, Reply::Ok(_)) => {}
             (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
                 self.commits(channel, searching, c)?;
@@ -752,6 +775,10 @@ impl Engine {
             }
             Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
+            // Asked again on the next connection; an attestation of a head
+            // the server lacks is made again once it holds it.
+            Pending::Attestations => self.attestations_failed(),
+            Pending::Attest(_) => {}
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
@@ -1016,6 +1043,7 @@ impl Engine {
             for (id, _) in self.text_channels() {
                 self.sync_channel(id);
             }
+            self.attest_if_due();
         }
     }
 
@@ -1076,6 +1104,8 @@ impl Engine {
             self.sync_channel(channel);
         }
         self.submit_next();
+        // Who moderates may have changed.
+        self.update_trust();
     }
 
     fn refused_entry(&mut self, e: EntryError) {
@@ -1127,6 +1157,13 @@ impl Engine {
             }
             Some(E::Commit(c)) => self.sync_channel(c.channel),
             Some(E::Message(m)) => self.arrived(m, true),
+            Some(E::Attestation(a)) => {
+                if let (Ok(signer), Some(signed)) =
+                    (PublicKey::from_bytes(&a.signer), a.attestation)
+                {
+                    self.heard_attestation(signer, &signed);
+                }
+            }
             _ => {}
         }
     }

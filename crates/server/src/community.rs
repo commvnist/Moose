@@ -698,6 +698,28 @@ impl CommunityService {
         record_presence(&mut conn, identity, ip).await
     }
 
+    /// The latest attestation of each member, newest first, at most
+    /// [`MAX_ATTESTATIONS`]. A removed member's is deleted with them.
+    pub async fn attestations(&self) -> Result<pb::Attestations, Failure> {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT signer, attestation FROM attestations ORDER BY created_at DESC LIMIT $1",
+        )
+        .bind(MAX_ATTESTATIONS)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let attestations = rows
+            .into_iter()
+            .filter_map(|(signer, encoded)| {
+                Some(pb::AttestationEvent {
+                    signer,
+                    attestation: Some(Signed::decode(encoded.as_slice()).ok()?),
+                })
+            })
+            .collect();
+        Ok(pb::Attestations { attestations })
+    }
+
     /// Keeps a member's latest attestation of a head this server holds.
     pub async fn attest(&self, signer: &PublicKey, signed: &Signed) -> Result<(), Failure> {
         // Held until the row is stored, so a removal (which deletes the
@@ -830,6 +852,10 @@ impl From<ServerError> for Failure {
         Failure::Server(e)
     }
 }
+
+/// Attestations sent at once: enough for every moderator of a community
+/// this server is sized for.
+const MAX_ATTESTATIONS: i64 = 1_000;
 
 /// Whether `relay` is a vouch for exactly the entry's sequence and hash by
 /// a member both before and after it: so no joiner vouches for their own

@@ -556,6 +556,11 @@ function Conversation({
         ))}
         <div ref={end} />
       </div>
+      {screen.banner && (
+        <p className="banner" role="status">
+          {screen.banner}
+        </p>
+      )}
       {screen.notice && (
         <p className="notice" role="alert">
           {screen.notice}

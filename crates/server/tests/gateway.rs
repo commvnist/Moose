@@ -304,6 +304,22 @@ async fn a_member_attests_only_a_head_this_server_holds() {
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotAMember);
+
+    // Members read the kept attestations; others don't.
+    let Reply::Attestations(kept) = owner_client
+        .request(Request::GetAttestations(pb::GetAttestations {}))
+        .await
+        .unwrap()
+    else {
+        panic!("no attestations")
+    };
+    assert_eq!(kept.attestations.len(), 1);
+    assert_eq!(kept.attestations[0].signer, owner.id().to_vec());
+    let err = client
+        .request(Request::GetAttestations(pb::GetAttestations {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotAMember);
 }
 
 #[tokio::test]
