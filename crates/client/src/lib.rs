@@ -1495,9 +1495,9 @@ impl Engine {
         self.follow_log(channel)
     }
 
-    /// Another device replaced the channel's group by the commit at
-    /// `epoch`: this device leaves its group, keeps its epoch keys, and
-    /// joins the new one by that commit's welcome (or waits to be added).
+    /// Another device replaced the channel's group by `commit`: this device
+    /// leaves its group, keeps its epoch keys, and joins the new one by that
+    /// commit's welcome (or waits to be added).
     fn group_replaced(&mut self, channel: Id, commit: &pb::GroupCommit) -> Result<(), ClientError> {
         let ch = self.channels.get_mut(&channel).expect("synced channel");
         if let Some(group) = ch.group.take() {
