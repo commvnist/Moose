@@ -1,0 +1,53 @@
+# The ComVOIP stack: the server, its database and Caddy for HTTPS.
+# install.sh writes .env beside this file; see it for the settings.
+name: comvoip
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: comvoip
+      POSTGRES_DB: comvoip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run install.sh, which sets it}
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "comvoip", "-d", "comvoip"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  comvoipd:
+    image: ${COMVOIP_IMAGE:-ghcr.io/commvnist/comvoip:latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      COMVOIP_DOMAIN: ${COMVOIP_DOMAIN:?run install.sh, which sets it}
+      COMVOIP_DATABASE_URL: postgres://comvoip:${POSTGRES_PASSWORD}@postgres:5432/comvoip
+      COMVOIP_BEHIND_PROXY: "true"
+      RUST_LOG: info,sqlx=warn
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - comvoipd
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      COMVOIP_DOMAIN: ${COMVOIP_DOMAIN}
+      COMVOIP_TLS: ${COMVOIP_TLS:-public}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  postgres:
+  caddy_data:
+  caddy_config:

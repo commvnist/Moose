@@ -1,0 +1,22 @@
+# HTTPS for the ComVOIP server. Caddy obtains and renews the certificate
+# for COMVOIP_DOMAIN itself. COMVOIP_TLS=internal uses Caddy's own CA
+# instead, for tests without public DNS.
+
+(tls_public) {
+}
+
+(tls_internal) {
+	tls internal
+}
+
+{$COMVOIP_DOMAIN} {
+	import tls_{$COMVOIP_TLS:public}
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+	reverse_proxy comvoipd:8080
+}

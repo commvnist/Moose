@@ -1,0 +1,4 @@
+target
+!target/release/comvoipd
+.git
+**/node_modules

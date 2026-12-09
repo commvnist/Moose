@@ -267,16 +267,27 @@ impl CommunityService {
     }
 
     /// Makes a fresh one-time claim token, replacing any earlier one, and
-    /// returns it. Whoever presents it may found the community.
-    pub async fn new_claim_token(&self) -> Result<String, ServerError> {
+    /// returns it; `None` once the community is founded, checked in the
+    /// same statement that stores it. Whoever presents it may found the
+    /// community.
+    pub async fn new_claim_token(&self) -> Result<Option<String>, ServerError> {
         const ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
         // 32 characters from a 32-letter alphabet: 160 bits, uniform.
         let token: String = crate::random_bytes::<32>()
             .iter()
             .map(|b| ALPHABET[(b % 32) as usize] as char)
             .collect();
-        db::set_setting(&self.pool, CLAIM_TOKEN, &Sha256::digest(token.as_bytes())).await?;
-        Ok(token)
+        let stored = sqlx::query(
+            "INSERT INTO server_settings (name, value)
+               SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM governance_log)
+             ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value
+               WHERE NOT EXISTS (SELECT 1 FROM governance_log)",
+        )
+        .bind(CLAIM_TOKEN)
+        .bind(Sha256::digest(token.as_bytes()).as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok((stored.rows_affected() == 1).then_some(token))
     }
 
     pub async fn head(&self) -> Option<pb::Head> {

@@ -1,0 +1,68 @@
+# Checks every change; on main, also publishes the server image.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.97 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown && rustup default 1.97
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p comvoip-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.97 --profile minimal && rustup default 1.97
+      - run: cargo build --release --locked -p comvoip-server
+      - run: sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
+
+  image:
+    if: github.event_name == 'push'
+    needs: [check, install]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: release
+          push: true
+          tags: |
+            ghcr.io/commvnist/comvoip:latest
+            ghcr.io/commvnist/comvoip:${{ github.sha }}
+      # Self-hosters pull without signing in: fail here, not in their
+      # installs, if the published image can't be pulled that way.
+      - run: docker logout ghcr.io && docker pull ghcr.io/commvnist/comvoip:${{ github.sha }}

@@ -153,6 +153,16 @@ impl Started {
     }
 }
 
+/// A fresh link that finishes setting up the server, replacing any
+/// earlier one; `None` once the server is set up.
+pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
+    let pool = db::connect(&config.database_url).await?;
+    let (events, _) = broadcast::channel(1);
+    let community = CommunityService::load(pool, events).await?;
+    let token = community.new_claim_token().await?;
+    Ok(token.map(|token| format!("https://{}/claim#{token}", config.domain)))
+}
+
 pub async fn start(config: Config) -> Result<Started, ServerError> {
     let pool = db::connect(&config.database_url).await?;
     start_with_pool(config, pool).await
@@ -164,7 +174,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let claim_token = if community.is_founded().await {
         None
     } else {
-        Some(community.new_claim_token().await?)
+        community.new_claim_token().await?
     };
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());

@@ -52,6 +52,8 @@ async fn founding_needs_the_claim_token_once_and_the_log_survives_a_restart() {
     client.submit(general).await.unwrap();
     let head = client.head().await;
 
+    // No new setup link can be made once the server is set up.
+    assert_eq!(server.app.community.new_claim_token().await.unwrap(), None);
     let server = server.restart().await;
     assert_eq!(server.claim_token, None);
     let (mut client, ready) = Client::login(&server, &owner).await;
