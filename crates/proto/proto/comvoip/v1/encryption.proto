@@ -68,6 +68,11 @@ message Text {
 // keys it holds. Answered only for readers entitled to history.
 message KeyringRequest {
   bytes seal_key = 1; // X25519 public key, 32 bytes, used once
+  // Only epochs below this one; unset for the newest. A keyring holds at
+  // most MAX_KEYRING_KEYS keys, newest first, so a requester pages back by
+  // asking again below the oldest epoch it received, and stops once a page
+  // is empty or reaches epoch 0.
+  optional uint64 before_epoch = 2;
 }
 
 // A keyring sealed to one request's key, so only the requesting device

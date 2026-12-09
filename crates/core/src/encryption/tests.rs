@@ -1263,3 +1263,92 @@ fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
         .seal(&group, content, Some(largest), u64::MAX)
         .unwrap();
 }
+
+#[test]
+fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_largest_entry() {
+    let keys: BTreeMap<u64, Zeroizing<[u8; 32]>> = (1..=MAX_KEYRING_KEYS as u64 + 5)
+        .map(|e| (e, Zeroizing::new([e as u8; 32])))
+        .collect();
+    let newest = keyring_page(&keys, None);
+    assert_eq!(newest.keys.len(), MAX_KEYRING_KEYS);
+    assert_eq!(newest.keys[0].epoch, MAX_KEYRING_KEYS as u64 + 5);
+    let oldest_received = newest.keys.last().unwrap().epoch;
+    assert_eq!(oldest_received, 6);
+    let next = keyring_page(&keys, Some(oldest_received));
+    assert_eq!(
+        next.keys.iter().map(|k| k.epoch).collect::<Vec<_>>(),
+        vec![5, 4, 3, 2, 1]
+    );
+    assert!(keyring_page(&keys, Some(1)).keys.is_empty());
+    let mut with_zero = keys.clone();
+    with_zero.insert(0, Zeroizing::new([0; 32]));
+    assert!(keyring_page(&with_zero, Some(0)).keys.is_empty());
+
+    // The largest page, sealed to a request key and delivered beside the
+    // largest gossiped entry, fits a sealed message.
+    let person = Person::new();
+    let device = person.device();
+    let group = device
+        .create_group(
+            b"g",
+            Head {
+                sequence: 0,
+                hash: [0; 32],
+            },
+        )
+        .unwrap();
+    let (secret, _) = device.keyring_request();
+    let public = *x25519_dalek::PublicKey::from(&secret.0).as_bytes();
+    let content = pb::Content {
+        kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+            device_key: person.device_key().to_vec(),
+            request_seal_key: public.to_vec(),
+            sealed_keyring: sealed_box::seal(KEYRING_LABEL, &public, &newest.encode_to_vec()),
+        })),
+    };
+    let largest = Signed {
+        body: vec![7; crate::community::MAX_ENTRY_BYTES],
+        signature: vec![0; 64],
+    };
+    device
+        .seal(&group, content, Some(largest), u64::MAX)
+        .unwrap();
+}
+
+#[test]
+fn a_keyring_answer_holds_only_the_epochs_below_the_one_asked() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[], &readers);
+    log.admit(&owner, &bob);
+    let after = log.readers(channel);
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()))
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let bob_group = bob_device
+        .join(commit.welcome.as_ref().unwrap(), |_| Ok(after.clone()))
+        .unwrap();
+    let newest = owner_group.epoch();
+    assert!(newest >= 1);
+
+    let (secret, ask) = bob_device.keyring_request_before(newest);
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    let answer = owner_device
+        .answer_keyring(&owner_group, &request, &after, after.head.sequence)
+        .unwrap();
+    let Some(pb::content::Kind::KeyringDelivery(d)) = answer.kind else {
+        panic!("not a keyring delivery");
+    };
+    let opened = sealed_box::open(KEYRING_LABEL, &secret.0, &d.sealed_keyring).unwrap();
+    let keyring = pb::Keyring::decode(opened.as_slice()).unwrap();
+    let epochs: Vec<u64> = keyring.keys.iter().map(|k| k.epoch).collect();
+    assert_eq!(epochs, (0..newest).rev().collect::<Vec<_>>());
+}
