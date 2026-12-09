@@ -1769,3 +1769,73 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
 }
+
+#[tokio::test]
+async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
+    use comvoip_core::encryption::{Device, Readers};
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "before").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let epoch = group_epoch(&mut client, general).await;
+    let entries = client.entries().await.unwrap();
+    let community = Community::replay(&entries).unwrap();
+    let readers = Readers::of_channel(&community, general, &|_| None);
+    let me = Device::new(
+        SigningKey::from_seed(&owner.device.to_seed()),
+        issue_device_certificate(&owner.identity, owner.device.public(), "Laptop", 1),
+    )
+    .unwrap();
+    let mut packages = std::collections::BTreeMap::new();
+    for device in readers
+        .devices
+        .keys()
+        .filter(|d| **d != owner.device.public())
+    {
+        let Ok(Reply::KeyPackage(p)) = client
+            .request(Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+                device_key: device.to_vec(),
+            }))
+            .await
+        else {
+            panic!("no package")
+        };
+        packages.insert(*device, p.package);
+    }
+    // A group starting one epoch earlier that stands, after two commits,
+    // where the ordered commit leads.
+    let mut forged = me.create_group(general, epoch - 1, readers.head).unwrap();
+    me.reconcile(&mut forged, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    forged.merge_own_commit(&me).unwrap();
+    let adding = me
+        .reconcile(&mut forged, &readers, &|d| packages.get(d).cloned(), false)
+        .unwrap()
+        .unwrap();
+    forged.merge_own_commit(&me).unwrap();
+    assert_eq!(forged.epoch(), epoch + 1);
+    let mut alone = me.create_group(general, epoch, readers.head).unwrap();
+    let commit = me
+        .reconcile(&mut alone, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    let reply = client
+        .request(Request::SubmitCommit(pb::SubmitCommit {
+            channel: general,
+            epoch,
+            commit: commit.commit,
+            welcome: adding.welcome.unwrap(),
+            head_sequence: readers.head.sequence,
+        }))
+        .await;
+    assert!(matches!(reply, Ok(Reply::CommitAccepted(_))), "{reply:?}");
+    // The owner's device runs no honest engine from here on.
+    drop(owner_peer);
+    bob_peer.run_for(Duration::from_secs(3)).await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut bob_peer, carol_peer.ready(general)).await;
+    bob_peer.send(general, "hello carol").await;
+    alongside(&mut bob_peer, carol_peer.text(general, "hello carol")).await;
+}

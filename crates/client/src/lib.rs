@@ -64,6 +64,24 @@ const KEYRING_REQUEST_FRESH: u64 = 3_600;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
+/// An ordered commit whose welcome may add this device: its epoch, and
+/// the group its framing names, which a joined group must be.
+#[derive(Debug)]
+struct Candidate {
+    epoch: u64,
+    group: Vec<u8>,
+}
+
+impl Candidate {
+    fn of(commit: &pb::GroupCommit) -> Option<Self> {
+        let (group, _) = commit_frame(&commit.commit)?;
+        Some(Self {
+            epoch: commit.epoch,
+            group,
+        })
+    }
+}
+
 /// Whether `commit` starts a group of `channel` that replaces another:
 /// its framing names a group starting at the epoch it is ordered at.
 fn replaces(channel: Id, commit: &pb::GroupCommit) -> bool {
@@ -187,11 +205,11 @@ enum Pending {
         channel: Id,
         searching: bool,
     },
-    /// The welcome of the commit at `epoch`; `rest` are other candidates.
+    /// The welcome of `candidate`'s commit; `rest` are other candidates.
     Welcome {
         channel: Id,
-        epoch: u64,
-        rest: Vec<u64>,
+        candidate: Candidate,
+        rest: Vec<Candidate>,
     },
     Claim {
         channel: Id,
@@ -720,12 +738,12 @@ impl Engine {
             (
                 Pending::Welcome {
                     channel,
-                    epoch,
+                    candidate,
                     rest,
                 },
                 Reply::Welcome(w),
             ) => {
-                self.welcome(channel, epoch, rest, &w.welcome)?;
+                self.welcome(channel, candidate, rest, &w.welcome)?;
             }
             (Pending::Claim { channel, device }, Reply::KeyPackage(p)) => {
                 self.claimed(channel, device, Some(p.package))?;
@@ -1298,11 +1316,11 @@ impl Engine {
                 );
                 return Ok(());
             }
-            let candidates: Vec<u64> = page
+            let candidates: Vec<Candidate> = page
                 .commits
                 .iter()
                 .filter(|c| c.has_welcome)
-                .map(|c| c.epoch)
+                .filter_map(Candidate::of)
                 .collect();
             self.try_welcomes(channel, candidates);
             return Ok(());
@@ -1341,7 +1359,7 @@ impl Engine {
                 .expect("checked above")
                 .start();
             if replaces(channel, commit) && commit.epoch != start {
-                return self.group_replaced(channel, commit.epoch);
+                return self.group_replaced(channel, commit);
             }
             if commit.head_sequence > head {
                 // The commit names entries this device hasn't replayed yet.
@@ -1368,9 +1386,7 @@ impl Engine {
                 if let Some(later) = page
                     .commits
                     .iter()
-                    .filter(|c| c.epoch > commit.epoch && replaces(channel, c))
-                    .map(|c| c.epoch)
-                    .next_back()
+                    .rfind(|c| c.epoch > commit.epoch && replaces(channel, c))
                 {
                     return self.group_replaced(channel, later);
                 }
@@ -1423,9 +1439,10 @@ impl Engine {
         let ch = self.channels.entry(channel).or_default();
         ch.unordered = false;
         if let Some(group) = ch.group.take() {
-            if ch.previous.is_none() {
-                // It replaced no group of this device's: its keys are the
-                // ones kept from the group replaced before.
+            if ch.previous.is_none() && group.start() > 0 {
+                // It replaced no group of this device's (a restart after
+                // being left out): its keys are the ones kept from the
+                // group replaced before.
                 ch.kept_keys.extend(group.epoch_keys());
             }
             group.delete(&self.device)?;
@@ -1481,14 +1498,14 @@ impl Engine {
     /// Another device replaced the channel's group by the commit at
     /// `epoch`: this device leaves its group, keeps its epoch keys, and
     /// joins the new one by that commit's welcome (or waits to be added).
-    fn group_replaced(&mut self, channel: Id, epoch: u64) -> Result<(), ClientError> {
+    fn group_replaced(&mut self, channel: Id, commit: &pb::GroupCommit) -> Result<(), ClientError> {
         let ch = self.channels.get_mut(&channel).expect("synced channel");
         if let Some(group) = ch.group.take() {
             ch.kept_keys.extend(group.epoch_keys());
             group.delete(&self.device)?;
         }
         ch.ready = false;
-        self.try_welcomes(channel, vec![epoch]);
+        self.try_welcomes(channel, Candidate::of(commit).into_iter().collect());
         Ok(())
     }
 
@@ -1510,8 +1527,8 @@ impl Engine {
         self.follow_log(channel)
     }
 
-    fn try_welcomes(&mut self, channel: Id, mut candidates: Vec<u64>) {
-        let Some(epoch) = candidates.pop() else {
+    fn try_welcomes(&mut self, channel: Id, mut candidates: Vec<Candidate>) {
+        let Some(candidate) = candidates.pop() else {
             let ch = self.channels.entry(channel).or_default();
             let left_out = ch.group.is_none() && !ch.kept_keys.is_empty();
             if left_out && self.may_send(channel) {
@@ -1536,10 +1553,11 @@ impl Engine {
             // the group in step.
             return self.idle(channel);
         };
+        let epoch = candidate.epoch;
         self.request(
             Pending::Welcome {
                 channel,
-                epoch,
+                candidate,
                 rest: candidates,
             },
             Request::GetWelcome(pb::GetWelcome { channel, epoch }),
@@ -1549,8 +1567,8 @@ impl Engine {
     fn welcome(
         &mut self,
         channel: Id,
-        epoch: u64,
-        rest: Vec<u64>,
+        candidate: Candidate,
+        rest: Vec<Candidate>,
         welcome: &[u8],
     ) -> Result<(), ClientError> {
         let joined = {
@@ -1562,10 +1580,11 @@ impl Engine {
             })
         };
         match joined {
-            // The group must stand where the server ordered the commit
-            // that added this device, or its epochs would name others'.
+            // The group must be the one the ordered commit names, standing
+            // where the server ordered it, or its epochs would name others'
+            // and its commits would never be ordered.
             Ok(group)
-                if group.epoch() != epoch + 1 || group.group_id()[..8] != channel.to_be_bytes() =>
+                if group.epoch() != candidate.epoch + 1 || group.group_id() != candidate.group =>
             {
                 group.delete(&self.device)?;
                 self.try_welcomes(channel, rest);
