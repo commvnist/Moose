@@ -1202,3 +1202,64 @@ fn a_live_message_whose_certificate_names_another_identity_for_a_members_device_
         EncryptionError::NotEntitled
     );
 }
+
+#[test]
+fn readers_change_with_a_kick_or_a_history_overwrite_and_not_with_a_rename() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let start = log.readers(channel);
+    log.by(
+        &owner,
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Renamed".into()),
+            ..Default::default()
+        }),
+    );
+    let renamed = log.readers(channel);
+    assert_ne!(renamed.head, start.head);
+    assert!(!renamed.changed_since(&start));
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let no_history = log.readers(channel);
+    assert!(no_history.changed_since(&renamed));
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    assert!(log.readers(channel).changed_since(&no_history));
+}
+
+#[test]
+fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
+    let person = Person::new();
+    let device = person.device();
+    let group = device
+        .create_group(
+            b"g",
+            Head {
+                sequence: 0,
+                hash: [0; 32],
+            },
+        )
+        .unwrap();
+    let largest = Signed {
+        body: vec![7; crate::community::MAX_ENTRY_BYTES],
+        signature: vec![0; 64],
+    };
+    let entries = crate::gossip::answer(&vec![largest.clone(); 20], 0, u64::MAX);
+    assert!(entries.len() > 1);
+    let content = pb::Content {
+        kind: Some(pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
+            entries,
+        })),
+    };
+    device
+        .seal(&group, content, Some(largest), u64::MAX)
+        .unwrap();
+}

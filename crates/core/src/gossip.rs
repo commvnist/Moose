@@ -1,0 +1,298 @@
+//! Head gossip and attestation clocks: how a client catches up with a log
+//! head it learns from another member, and how long it trusts a community
+//! without hearing from a moderator.
+//!
+//! Every sealed message carries its sender's newest server-accepted entry,
+//! and every member signs an hourly attestation of its head. A server that
+//! withholds an entry from some members is caught when one of them hears of
+//! a later head: the client fetches the entries in between from the server,
+//! asks the sender for whatever the server does not supply, accepts the
+//! head only once the chain replays from its own log, and re-submits what
+//! the server lacked. A made-up or conflicting entry stops no one: an entry
+//! that does not replay is ignored, and one that conflicts with the
+//! server's is the server's word against an author who signed two.
+
+use comvoip_proto::v1::Signed;
+
+use crate::community::{Attested, Community, EntryError, Hash, Id, entry_hash, equivocation};
+use crate::keys::PublicKey;
+use crate::permissions::Permissions;
+
+/// A head another member says it holds: from a message's gossiped entry
+/// (whole) or from an attestation (sequence and hash only).
+#[derive(Clone, Debug)]
+pub struct Heard<'a> {
+    pub sequence: u64,
+    pub hash: Hash,
+    /// The entry itself, when gossiped; none for an attestation.
+    pub entry: Option<&'a Signed>,
+}
+
+impl<'a> Heard<'a> {
+    /// The head a gossiped entry names. Refuses an entry that does not
+    /// decode or whose signature does not verify.
+    pub fn gossiped(entry: &'a Signed) -> Result<Self, EntryError> {
+        let (opened, _) = crate::community::open_entry(entry)?;
+        Ok(Self {
+            sequence: opened.sequence,
+            hash: entry_hash(entry),
+            entry: Some(entry),
+        })
+    }
+
+    pub fn attested(attested: &Attested) -> Self {
+        Self {
+            sequence: attested.head_sequence,
+            hash: attested.head_hash,
+            entry: None,
+        }
+    }
+}
+
+/// What a heard head asks of this client before [`catch_up`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// This client's log already holds that head.
+    Nothing,
+    /// The entries after `after`, up to and including `through`: first
+    /// from the server, then whatever it lacks from the member heard.
+    Entries { after: u64, through: u64 },
+    /// The log holds another entry at that sequence. `equivocator` is the
+    /// author, when the heard entry and the held one are both signed by it
+    /// over the same predecessor; otherwise the heard head is not this
+    /// community's and stops no one.
+    Conflict { equivocator: Option<PublicKey> },
+}
+
+/// What hearing of a head needs. `log` is this client's whole log, entry
+/// `i` at sequence `i`; `community` is its replay.
+pub fn need(community: &Community, log: &[Signed], heard: &Heard) -> Need {
+    if heard.sequence > community.head_sequence {
+        return Need::Entries {
+            after: community.head_sequence,
+            through: heard.sequence,
+        };
+    }
+    let held = usize::try_from(heard.sequence)
+        .ok()
+        .and_then(|i| log.get(i));
+    match held {
+        Some(held) if entry_hash(held) == heard.hash => Need::Nothing,
+        held => Need::Conflict {
+            equivocator: held.zip(heard.entry).and_then(|(a, b)| equivocation(a, b)),
+        },
+    }
+}
+
+/// How a catch-up ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The log now reaches the heard head.
+    Reached,
+    /// The server supplied, at the heard sequence, another entry whose
+    /// chain replays; the log follows the server's.
+    FollowedServer,
+    /// Neither the server nor the member supplied a chain that replays to
+    /// the heard head. The member's message is shown as "sent with an
+    /// invalid community state"; nothing else changes.
+    Unreached,
+}
+
+/// The result of [`catch_up`]: the advanced replay and what to do next.
+#[derive(Debug)]
+pub struct CatchUp {
+    pub community: Community,
+    /// The entries appended to the log, in order.
+    pub appended: Vec<Signed>,
+    /// Entries only the member supplied, to re-submit to the server (with
+    /// this client's attestation of the new head). If the server refuses
+    /// them while supplying nothing at their sequence, it is hiding
+    /// changes, and the client stops sending in the community.
+    pub resubmit: Vec<Signed>,
+    /// The author of a heard entry that conflicts with the server's, when
+    /// the two prove it signed both.
+    pub equivocator: Option<PublicKey>,
+    pub outcome: Outcome,
+}
+
+/// Advances `community` toward a heard head with the entries the server
+/// supplied (`from_server`, in order from the head) and then those the
+/// member supplied (`from_member`, any range). The server's chain is
+/// followed as far as it replays; the member's entries fill in only where
+/// the server's stop, and only if they reach the heard head.
+pub fn catch_up(
+    community: &Community,
+    heard: &Heard,
+    from_server: &[Signed],
+    from_member: &[Signed],
+) -> CatchUp {
+    let mut state = community.clone();
+    let mut appended = Vec::new();
+    let mut at_heard = None;
+    for entry in from_server {
+        let Ok(applied) = state.apply(entry) else {
+            break;
+        };
+        if applied.sequence == heard.sequence {
+            at_heard = Some(entry);
+        }
+        appended.push(entry.clone());
+    }
+    if let Some(servers) = at_heard {
+        let ours = entry_hash(servers) == heard.hash;
+        return CatchUp {
+            community: state,
+            appended,
+            resubmit: Vec::new(),
+            equivocator: if ours {
+                None
+            } else {
+                heard.entry.and_then(|h| equivocation(servers, h))
+            },
+            outcome: if ours {
+                Outcome::Reached
+            } else {
+                Outcome::FollowedServer
+            },
+        };
+    }
+    // Fill in from the member, on a copy, so a chain that does not reach
+    // the heard head leaves only the server's part applied.
+    let mut filled = state.clone();
+    let mut resubmit = Vec::new();
+    for entry in from_member {
+        let Ok((opened, _)) = crate::community::open_entry(entry) else {
+            continue;
+        };
+        if opened.sequence != filled.head_sequence + 1 || opened.sequence > heard.sequence {
+            continue;
+        }
+        if filled.apply(entry).is_err() {
+            break;
+        }
+        resubmit.push(entry.clone());
+    }
+    if filled.head_sequence == heard.sequence && filled.head_hash == heard.hash {
+        appended.extend(resubmit.iter().cloned());
+        return CatchUp {
+            community: filled,
+            appended,
+            resubmit,
+            equivocator: None,
+            outcome: Outcome::Reached,
+        };
+    }
+    unreached(state, appended)
+}
+
+/// The most encoded bytes of entries one answer carries: with the largest
+/// gossiped head entry and the sealing around it, an answer always fits a
+/// sealed message.
+pub const MAX_ANSWER_BYTES: usize = 40 * 1024;
+
+/// The entries of `log` after `after` through `through`, as many as fit
+/// [`MAX_ANSWER_BYTES`] (always at least one when any is asked for and
+/// held), to answer a member's request; a receiver that needs more asks
+/// again from where this ends.
+pub fn answer(log: &[Signed], after: u64, through: u64) -> Vec<Signed> {
+    let start = usize::try_from(after.saturating_add(1)).unwrap_or(usize::MAX);
+    let end = usize::try_from(through.saturating_add(1))
+        .unwrap_or(usize::MAX)
+        .min(log.len());
+    let mut out = Vec::new();
+    let mut size = 0;
+    for entry in log.get(start..end).unwrap_or_default() {
+        size += prost_len(entry);
+        if size > MAX_ANSWER_BYTES && !out.is_empty() {
+            break;
+        }
+        out.push(entry.clone());
+    }
+    out
+}
+
+/// An entry's exact cost inside an `EntriesDelivery`.
+fn prost_len(entry: &Signed) -> usize {
+    use comvoip_proto::Message as _;
+    comvoip_proto::v1::EntriesDelivery {
+        entries: vec![entry.clone()],
+    }
+    .encoded_len()
+}
+
+fn unreached(community: Community, appended: Vec<Signed>) -> CatchUp {
+    CatchUp {
+        community,
+        appended,
+        resubmit: Vec::new(),
+        equivocator: None,
+        outcome: Outcome::Unreached,
+    }
+}
+
+// -- Attestation clocks ---------------------------------------------------------
+
+/// After this long without a moderator's attestation, the client warns.
+pub const WARN_AFTER_SECONDS: u64 = 24 * 60 * 60;
+/// After this long, sending pauses in channels @everyone cannot view.
+pub const PAUSE_AFTER_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// The permissions whose holders' attestations keep a community trusted:
+/// those who can remove a reader.
+pub const MODERATION: Permissions = Permissions::KICK_MEMBERS
+    .union(Permissions::BAN_MEMBERS)
+    .union(Permissions::MANAGE_ROLES);
+
+/// How far to trust a community's log, from its moderators' attestations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    Fine,
+    /// "This server hasn't shown recent activity from a moderator."
+    Warn,
+    /// Sending pauses in channels @everyone cannot view: "Sending is
+    /// paused here until a moderator is online."
+    Paused,
+}
+
+/// The newest time a current moderator attested a head this client's log
+/// holds. `attestations` pairs each signer with its verified attestation;
+/// one whose head is not in `log` (not yet caught up, or made up) counts
+/// for nothing.
+pub fn moderator_last_seen(
+    community: &Community,
+    log: &[Signed],
+    attestations: &[(PublicKey, Attested)],
+) -> Option<u64> {
+    attestations
+        .iter()
+        .filter(|(signer, _)| community.base_permissions(signer).intersects(MODERATION))
+        .filter(|(_, a)| {
+            usize::try_from(a.head_sequence)
+                .ok()
+                .and_then(|i| log.get(i))
+                .is_some_and(|e| entry_hash(e) == a.head_hash)
+        })
+        .map(|(_, a)| a.created_at)
+        .max()
+}
+
+/// The trust to show at `now`, given the last moderator attestation and
+/// when this client joined (a new member is not warned before it could
+/// have heard one).
+pub fn trust(now: u64, last_seen: Option<u64>, joined_at: u64) -> Trust {
+    let since = last_seen.unwrap_or(joined_at).max(joined_at);
+    match now.saturating_sub(since) {
+        age if age > PAUSE_AFTER_SECONDS => Trust::Paused,
+        age if age > WARN_AFTER_SECONDS => Trust::Warn,
+        _ => Trust::Fine,
+    }
+}
+
+/// Whether sending in `channel` pauses at this trust: only in channels
+/// @everyone cannot view, where a hidden kick would leak something.
+pub fn sending_paused(community: &Community, channel: Id, trust: Trust) -> bool {
+    trust == Trust::Paused && !community.everyone_may_view(channel)
+}
+
+#[cfg(test)]
+mod tests;

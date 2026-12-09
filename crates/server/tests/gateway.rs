@@ -186,10 +186,23 @@ async fn entries_must_be_the_signers_own_recent_and_on_the_head() {
     let alice = Person::new();
     let (mut alice_client, _) = Client::login(&server, &alice).await;
 
-    // Alice relays an entry signed by the owner.
+    // Alice relays an entry signed by the owner, with no vouch: refused as
+    // not hers, whatever its time.
     let entry = owner_client.entry(&owner.identity, invite(b"x")).await;
     assert_eq!(
         code(&alice_client.submit(entry).await.unwrap_err()),
+        ErrorCode::NotPermitted
+    );
+    let head = owner_client.head().await;
+    let future = sign_entry(
+        &owner.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now() + 3600,
+        invite(b"x"),
+    );
+    assert_eq!(
+        code(&alice_client.submit(future).await.unwrap_err()),
         ErrorCode::NotPermitted
     );
 
@@ -703,4 +716,102 @@ async fn presence_is_kept_only_for_members() {
         .await
         .unwrap();
     assert!(rows.contains(&owner.id().to_vec()));
+}
+
+/// `attester`'s vouch for the entry at `sequence` with `hash`.
+fn vouch(attester: &Person, root: &[u8], sequence: u64, hash: &[u8]) -> pb::Relay {
+    let attestation = pb::Attestation {
+        root_hash: root.to_vec(),
+        head_sequence: sequence,
+        head_hash: hash.to_vec(),
+        created_at: now(),
+    };
+    pb::Relay {
+        attester: attester.id().to_vec(),
+        attestation: Some(
+            attester
+                .identity
+                .sign(Purpose::Vouch, attestation.encode_to_vec()),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn an_entry_signed_by_another_or_long_ago_is_added_only_with_a_members_vouch_for_it() {
+    let (server, owner, mut owner_client) = founded().await;
+    let root = entry_hash(&owner_client.entries().await.unwrap()[0]).to_vec();
+    let alice = Person::new();
+    let entry = owner_client.entry(&owner.identity, invite(b"alice")).await;
+    owner_client.submit(entry).await.unwrap();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"alice"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+
+    // An owner's entry that this server never stored (as after a restore
+    // from an old backup), relayed by alice.
+    let old = owner_client.entry(&owner.identity, invite(b"old")).await;
+    let sequence = owner_client.head().await.sequence + 1;
+    let hash = entry_hash(&old);
+    // A vouch must name this entry and this community, and be signed as a
+    // vouch: an attestation of the same head does not do.
+    let mut as_attestation = vouch(&alice, &root, sequence, &hash);
+    let body = as_attestation.attestation.as_ref().unwrap().body.clone();
+    as_attestation.attestation = Some(alice.identity.sign(Purpose::Attestation, body));
+    for relay in [
+        vouch(&alice, &root, sequence + 1, &hash),
+        vouch(&alice, &[0; 32], sequence, &hash),
+        as_attestation,
+    ] {
+        assert_eq!(
+            code(&alice_client.relay(old.clone(), relay).await.unwrap_err()),
+            ErrorCode::NotPermitted
+        );
+    }
+    // Another member's vouch adds it.
+    alice_client
+        .relay(old, vouch(&alice, &root, sequence, &hash))
+        .await
+        .unwrap();
+    assert_eq!(owner_client.head().await.hash, hash.to_vec());
+
+    // So does its author's own: after a restore from an old backup the
+    // author may be the only one still holding it.
+    let own = owner_client.entry(&owner.identity, invite(b"own")).await;
+    let sequence = owner_client.head().await.sequence + 1;
+    let relay = vouch(&owner, &root, sequence, &entry_hash(&own));
+    alice_client.relay(own, relay).await.unwrap();
+
+    // No vouch makes an entry from the future acceptable: it would stall
+    // every later entry until its time.
+    let head = owner_client.head().await;
+    let future = sign_entry(
+        &owner.identity,
+        head.sequence + 1,
+        Some(head.hash.clone().try_into().unwrap()),
+        now() + 3600,
+        invite(b"future"),
+    );
+    let relay = vouch(&alice, &root, head.sequence + 1, &entry_hash(&future));
+    assert_eq!(
+        code(&alice_client.relay(future, relay).await.unwrap_err()),
+        ErrorCode::Clock
+    );
+
+    // A newcomer's join, relayed by another newcomer and vouched for by
+    // the joiner: refused, the joiner was no member before it.
+    let entry = owner_client.entry(&owner.identity, invite(b"carol")).await;
+    owner_client.submit(entry).await.unwrap();
+    let (carol, dave) = (Person::new(), Person::new());
+    let (mut dave_client, _) = Client::login(&server, &dave).await;
+    let joining = dave_client
+        .entry(&carol.identity, join(&carol, b"carol"))
+        .await;
+    let sequence = dave_client.head().await.sequence + 1;
+    let relay = vouch(&carol, &root, sequence, &entry_hash(&joining));
+    assert_eq!(
+        code(&dave_client.relay(joining, relay).await.unwrap_err()),
+        ErrorCode::NotPermitted
+    );
 }

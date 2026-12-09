@@ -122,6 +122,16 @@ pub struct Readers {
 }
 
 impl Readers {
+    /// Whether these readers differ from `earlier` in the devices entitled
+    /// or the identities allowed history: whether the entries between the
+    /// two heads change who can view the channel. A client replaying its
+    /// log keeps, per channel, the sequence of the newest entry for which
+    /// this holds; that is the `newest` that [`Group::open_live`] and
+    /// [`Device::answer_keyring`] take.
+    pub fn changed_since(&self, earlier: &Readers) -> bool {
+        self.devices != earlier.devices || self.history != earlier.history
+    }
+
     /// The devices of the members who may view `channel`, as `community`
     /// replays at its head. `documents` gives each identity's current
     /// unrevoked device keys (from the newest identity document this

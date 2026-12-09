@@ -1393,3 +1393,49 @@ fn a_key_rotated_away_from_cannot_be_rotated_back_to() {
     );
     assert!(log.state.is_member(&new_key.public()));
 }
+
+#[test]
+fn a_join_carrying_the_largest_identity_document_fits_an_entry_and_a_larger_one_is_refused() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    let document = |revoked: usize| {
+        sign_document(
+            &alice.key,
+            &DocumentContent {
+                recovery: alice.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "x".repeat(64),
+                devices: vec![],
+                revoked: (0..revoked)
+                    .map(|_| SigningKey::generate().public())
+                    .collect(),
+                version: 1,
+            },
+        )
+    };
+    let largest = (0..400)
+        .map(document)
+        .take_while(|d| d.body.len() <= identity::MAX_DOCUMENT_BYTES)
+        .last()
+        .unwrap();
+    assert!(largest.body.len() > identity::MAX_DOCUMENT_BYTES - 40);
+    let code = b"alice";
+    log.by(&owner, invite(code, 0, 0));
+    let join_with = |doc: Signed| {
+        PbChange::Join(pb::Join {
+            invite_code: code.to_vec(),
+            identity_document: Some(doc),
+        })
+    };
+    let over = document(largest_revoked(&largest) + 1);
+    assert_eq!(
+        log.try_by(&alice, join_with(over)).unwrap_err(),
+        EntryError::Identity(IdentityError::TooLarge)
+    );
+    log.by(&alice, join_with(largest));
+}
+
+fn largest_revoked(document: &Signed) -> usize {
+    identity::verify_document(document).unwrap().revoked.len()
+}

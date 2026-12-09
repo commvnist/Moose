@@ -18,6 +18,7 @@ pub enum Purpose {
     LoginChallenge,
     CommunityEntry,
     Attestation,
+    Vouch,
     Message,
 }
 
@@ -31,6 +32,7 @@ impl Purpose {
             Purpose::LoginChallenge => b"comvoip.v1 login-challenge",
             Purpose::CommunityEntry => b"comvoip.v1 community-entry",
             Purpose::Attestation => b"comvoip.v1 attestation",
+            Purpose::Vouch => b"comvoip.v1 vouch",
             Purpose::Message => b"comvoip.v1 message",
         }
     }

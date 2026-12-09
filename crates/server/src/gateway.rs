@@ -304,7 +304,14 @@ async fn handle(
             };
             match app
                 .community
-                .submit(&session.identity, &entry, &s.claim_token, ip, now_seconds())
+                .submit(
+                    &session.identity,
+                    &entry,
+                    &s.claim_token,
+                    s.relay.as_ref(),
+                    ip,
+                    now_seconds(),
+                )
                 .await
             {
                 Ok(accepted) => reply(id, Reply::EntryAccepted(accepted)),

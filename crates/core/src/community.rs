@@ -9,7 +9,7 @@
 //!
 //! Limits: names 1 to 100 characters, topics up to 1,024, nicknames up to
 //! 32, 250 roles, 500 categories and channels together, 10,000 members (each
-//! refused with [`EntryError::Limit`]); entries up to 64 KiB (refused with
+//! refused with [`EntryError::Limit`]); entries up to 16 KiB (refused with
 //! [`EntryError::TooLarge`]).
 //!
 //! The log is never pruned, so the entries a client sends repeatedly by
@@ -33,7 +33,9 @@ pub type Hash = [u8; 32];
 pub type Id = u64;
 pub const EVERYONE: Id = 0;
 
-pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
+/// Small enough that a sealed message (64 KiB) always has room for the
+/// head entry it gossips, whole.
+pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_NAME: usize = 100;
 const MAX_TOPIC: usize = 1024;
 const MAX_NICKNAME: usize = 32;
@@ -461,6 +463,28 @@ impl Community {
             member_overwrite: get(Subject::Member(*member)),
             timed_out: m.timeout_until > now,
         })
+    }
+
+    /// Whether @everyone, with no other role, may view a channel: such a
+    /// channel hides nothing from any member.
+    pub fn everyone_may_view(&self, channel: Id) -> bool {
+        let Some(c) = self.channels.get(&channel) else {
+            return false;
+        };
+        let overwrites = self.overwrites_of(c);
+        permissions::in_channel(&Evaluation {
+            is_owner: false,
+            everyone: self.roles[&EVERYONE].permissions,
+            roles: vec![],
+            everyone_overwrite: overwrites
+                .get(&Subject::Role(EVERYONE))
+                .copied()
+                .unwrap_or_default(),
+            role_overwrites: vec![],
+            member_overwrite: Overwrite::default(),
+            timed_out: false,
+        })
+        .contains(Permissions::VIEW_CHANNEL)
     }
 
     /// The members who may view a channel: the readers of its encryption
@@ -1279,9 +1303,47 @@ pub fn verify_attestation(
     signer: &PublicKey,
     signed: &Signed,
 ) -> Result<Attested, EntryError> {
+    verify_head(Purpose::Attestation, community, signer, signed)
+}
+
+/// Signs a vouch: that the entry at `sequence` with `hash` belongs to the
+/// community's log, for a server that lacks it. Signed for its own
+/// purpose, so a vouch for an old entry never passes as an attestation of
+/// the head the member holds.
+pub fn sign_vouch(
+    member: &SigningKey,
+    community: &Community,
+    sequence: u64,
+    hash: Hash,
+    now: u64,
+) -> Signed {
+    let vouch = pb::Attestation {
+        root_hash: community.root_hash.to_vec(),
+        head_sequence: sequence,
+        head_hash: hash.to_vec(),
+        created_at: now,
+    };
+    member.sign(Purpose::Vouch, vouch.encode_to_vec())
+}
+
+/// Verifies a vouch by a member of `community`.
+pub fn verify_vouch(
+    community: &Community,
+    signer: &PublicKey,
+    signed: &Signed,
+) -> Result<Attested, EntryError> {
+    verify_head(Purpose::Vouch, community, signer, signed)
+}
+
+fn verify_head(
+    purpose: Purpose,
+    community: &Community,
+    signer: &PublicKey,
+    signed: &Signed,
+) -> Result<Attested, EntryError> {
     community.require_member(signer)?;
     let body = signer
-        .verify(Purpose::Attestation, signed)
+        .verify(purpose, signed)
         .map_err(|_| EntryError::BadSignature)?;
     let a = pb::Attestation::decode(body).map_err(|_| EntryError::Malformed)?;
     if a.root_hash != community.root_hash {

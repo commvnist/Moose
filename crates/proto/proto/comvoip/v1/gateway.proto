@@ -87,6 +87,16 @@ message Entries {
 message SubmitEntry {
   Signed entry = 1;
   string claim_token = 2;
+  // For an entry the submitter did not sign, or timed more than 5 minutes
+  // before the server's clock: a vouch (an Attestation signed for the vouch
+  // purpose) of exactly this entry's sequence and hash, by a member before
+  // and after it, that the community accepted it before.
+  Relay relay = 3;
+}
+
+message Relay {
+  bytes attester = 1;
+  Signed attestation = 2;
 }
 
 message EntryAccepted {

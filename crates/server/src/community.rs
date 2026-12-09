@@ -244,6 +244,7 @@ impl CommunityService {
         author: &PublicKey,
         signed: &Signed,
         claim_token: &str,
+        relay: Option<&pb::Relay>,
         ip: IpAddr,
         now: u64,
     ) -> Result<pb::EntryAccepted, Failure> {
@@ -254,18 +255,25 @@ impl CommunityService {
             ),
             _ => ApiError::malformed(),
         })?;
-        if signer != *author {
-            return Err(ApiError::new(
-                ErrorCode::NotPermitted,
-                "Changes must be signed by the identity you're signed in as.",
-            )
-            .into());
-        }
-        if entry.created_at.abs_diff(now) > MAX_CLOCK_SKEW_SECONDS {
-            return Err(ApiError::new(
-                ErrorCode::Clock,
-                "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
-            )
+        // An entry is the submitter's own, signed now, unless it is relayed:
+        // one the community accepted before (a server restored from an old
+        // backup, or one that withheld it), vouched for by a member.
+        let own = signer == *author && entry.created_at.abs_diff(now) <= MAX_CLOCK_SKEW_SECONDS;
+        // A relayed entry may be old, never from the future: every later
+        // entry would be refused until its time.
+        let from_future = entry.created_at > now.saturating_add(MAX_CLOCK_SKEW_SECONDS);
+        if (!own && relay.is_none()) || from_future {
+            return Err(if signer != *author && relay.is_none() {
+                ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "Changes must be signed by the identity you're signed in as.",
+                )
+            } else {
+                ApiError::new(
+                    ErrorCode::Clock,
+                    "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
+                )
+            }
             .into());
         }
         let hash = community::entry_hash(signed);
@@ -295,12 +303,22 @@ impl CommunityService {
                 .into()),
             };
         }
-        if let Some(Change::Join(join)) = &entry.change {
+        if let (true, Some(Change::Join(join))) = (own, &entry.change) {
             self.check_ban_prefix(c, join, ip).await?;
         }
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();
         let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
+        if !own {
+            let relay = relay.expect("checked above");
+            if !vouches(c, &next, relay, &applied) {
+                return Err(ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "This change isn't vouched for by a current member, so it can't be added for someone else.",
+                )
+                .into());
+            }
+        }
         match self.store_entry(signed, &applied, author, ip).await {
             Ok(()) => {
                 *c = next;
@@ -584,6 +602,28 @@ impl From<ServerError> for Failure {
     fn from(e: ServerError) -> Self {
         Failure::Server(e)
     }
+}
+
+/// Whether `relay` is a vouch for exactly the entry's sequence and hash by
+/// a member both before and after it: so no joiner vouches for their own
+/// (backdated) join, and a member the entry removes vouches for nothing.
+/// An author may vouch for their own entry: after a restore from an old
+/// backup, they may be the only one holding it.
+fn vouches(
+    before: &Community,
+    after: &Community,
+    relay: &pb::Relay,
+    applied: &community::Applied,
+) -> bool {
+    let Ok(attester) = PublicKey::from_bytes(&relay.attester) else {
+        return false;
+    };
+    let Some(attestation) = &relay.attestation else {
+        return false;
+    };
+    before.is_member(&attester)
+        && community::verify_vouch(after, &attester, attestation)
+            .is_ok_and(|a| a.head_sequence == applied.sequence && a.head_hash == applied.hash)
 }
 
 #[cfg(test)]

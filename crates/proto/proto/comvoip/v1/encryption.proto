@@ -41,7 +41,22 @@ message Content {
     Text text = 1;
     KeyringRequest keyring_request = 2;
     KeyringDelivery keyring_delivery = 3;
+    EntriesRequest entries_request = 4;
+    EntriesDelivery entries_delivery = 5;
   }
+}
+
+// Asks a member whose message gossiped a head the server did not supply
+// for the log entries after `after`, through `through`.
+message EntriesRequest {
+  uint64 after = 1;
+  uint64 through = 2;
+}
+
+// Answers an EntriesRequest: the entries the sender holds in that range,
+// in order. The receiver replays them before trusting any.
+message EntriesDelivery {
+  repeated Signed entries = 1;
 }
 
 message Text {

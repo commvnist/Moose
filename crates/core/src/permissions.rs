@@ -101,6 +101,11 @@ impl Permissions {
         self.0 & other.0 == other.0
     }
 
+    /// Whether any permission of `other` is in `self`.
+    pub const fn intersects(self, other: Permissions) -> bool {
+        self.0 & other.0 != 0
+    }
+
     pub const fn union(self, other: Permissions) -> Self {
         Permissions(self.0 | other.0)
     }

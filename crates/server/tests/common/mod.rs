@@ -6,7 +6,9 @@ pub use std::net::SocketAddr;
 pub use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use comvoip_core::address::Address;
-pub use comvoip_core::community::{Community, invite_code_hash, sign_attestation, sign_entry};
+pub use comvoip_core::community::{
+    Community, entry_hash, invite_code_hash, sign_attestation, sign_entry,
+};
 pub use comvoip_core::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
 };
@@ -305,6 +307,25 @@ impl Client {
         let request = Request::SubmitEntry(pb::SubmitEntry {
             entry: Some(entry),
             claim_token: token.into(),
+            relay: None,
+        });
+        self.request(request).await.map(|r| match r {
+            Reply::EntryAccepted(a) => a,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    /// Submits an entry someone else signed, or signed long ago, vouched
+    /// for by `relay`.
+    pub async fn relay(
+        &mut self,
+        entry: Signed,
+        relay: pb::Relay,
+    ) -> Result<pb::EntryAccepted, pb::Error> {
+        let request = Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(entry),
+            claim_token: String::new(),
+            relay: Some(relay),
         });
         self.request(request).await.map(|r| match r {
             Reply::EntryAccepted(a) => a,

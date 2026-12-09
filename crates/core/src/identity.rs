@@ -19,6 +19,8 @@ use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
 pub enum IdentityError {
     #[error(transparent)]
     Key(#[from] KeyError),
+    #[error("the identity document is over 8 KiB: remove old devices from it")]
+    TooLarge,
     #[error("the data could not be decoded")]
     Malformed,
     #[error("the address in the document is not valid")]
@@ -293,10 +295,18 @@ pub fn sign_document(identity: &SigningKey, content: &DocumentContent) -> Signed
     identity.sign(Purpose::IdentityDocument, document.encode_to_vec())
 }
 
+/// The largest identity document body: about 40 devices and 100 revoked
+/// keys. Small enough that a community entry carrying one (a Join, an
+/// UpdateIdentity) stays under the 16 KiB entry limit.
+pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024;
+
 /// Verifies a document is self-consistent: signed by the identity key it
 /// names, with every device certified by that key. It does not decide
 /// whether the document may replace one already held; see [`KnownIdentity`].
 pub fn verify_document(signed: &Signed) -> Result<Document, IdentityError> {
+    if signed.body.len() > MAX_DOCUMENT_BYTES {
+        return Err(IdentityError::TooLarge);
+    }
     // The key is inside the body; parse it, then check the signature with it.
     let unverified: IdentityDocument = decode(&signed.body)?;
     let identity_key = PublicKey::from_bytes(&unverified.identity_key)?;

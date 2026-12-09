@@ -1,0 +1,523 @@
+use super::*;
+use crate::address::Address;
+use crate::community::{invite_code_hash, sign_attestation, sign_entry, verify_attestation};
+use crate::identity::{DocumentContent, RecoveryKey, sign_document};
+use crate::keys::SigningKey;
+use comvoip_proto::Message as _;
+use comvoip_proto::v1 as pb;
+use comvoip_proto::v1::community_entry::Change;
+
+struct Person {
+    key: SigningKey,
+    recovery: RecoveryKey,
+}
+
+impl Person {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::generate(),
+            recovery: RecoveryKey::generate(),
+        }
+    }
+
+    fn id(&self) -> PublicKey {
+        self.key.public()
+    }
+
+    fn document(&self) -> Signed {
+        sign_document(
+            &self.key,
+            &DocumentContent {
+                recovery: self.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![],
+                revoked: vec![],
+                version: 1,
+            },
+        )
+    }
+}
+
+/// A log as the server holds it, entry `i` at sequence `i`.
+#[derive(Clone)]
+struct Log {
+    entries: Vec<Signed>,
+    state: Community,
+    time: u64,
+}
+
+impl Log {
+    fn found(owner: &Person) -> Self {
+        let change = Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(owner.document()),
+        });
+        let first = sign_entry(&owner.key, 0, None, 1000, change);
+        let (state, _) = Community::found(&first).unwrap();
+        Log {
+            entries: vec![first],
+            state,
+            time: 1000,
+        }
+    }
+
+    /// Signs the next entry without appending it.
+    fn next(&self, author: &Person, change: Change) -> Signed {
+        sign_entry(
+            &author.key,
+            self.state.head_sequence + 1,
+            Some(self.state.head_hash),
+            self.time + 10,
+            change,
+        )
+    }
+
+    fn push(&mut self, signed: Signed) -> Signed {
+        self.state.apply(&signed).unwrap();
+        self.time += 10;
+        self.entries.push(signed.clone());
+        signed
+    }
+
+    fn by(&mut self, author: &Person, change: Change) -> Signed {
+        let signed = self.next(author, change);
+        self.push(signed)
+    }
+
+    fn admit(&mut self, owner: &Person, person: &Person) {
+        let code = person.id().to_vec();
+        self.by(
+            owner,
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: invite_code_hash(&code).to_vec(),
+                expires_at: 0,
+                max_uses: 0,
+            }),
+        );
+        self.by(
+            person,
+            Change::Join(pb::Join {
+                invite_code: code,
+                identity_document: Some(person.document()),
+            }),
+        );
+    }
+
+    fn rename(&mut self, author: &Person, name: &str) -> Signed {
+        self.by(
+            author,
+            Change::SetCommunity(pb::SetCommunity {
+                name: Some(name.into()),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn after(&self, sequence: u64) -> Vec<Signed> {
+        self.entries[sequence as usize + 1..].to_vec()
+    }
+}
+
+/// The owner and bob are members; `client` is bob's view, behind the
+/// server by the entries added after it was taken.
+fn community() -> (Person, Person, Log) {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    (owner, bob, log)
+}
+
+#[test]
+fn a_held_head_needs_nothing_and_a_later_one_needs_the_entries_between() {
+    let (owner, _, mut log) = community();
+    let client = log.clone();
+    let head = log.entries.last().unwrap().clone();
+    assert_eq!(
+        need(
+            &client.state,
+            &client.entries,
+            &Heard::gossiped(&head).unwrap()
+        ),
+        Need::Nothing
+    );
+    log.rename(&owner, "A");
+    let later = log.rename(&owner, "B");
+    assert_eq!(
+        need(
+            &client.state,
+            &client.entries,
+            &Heard::gossiped(&later).unwrap()
+        ),
+        Need::Entries {
+            after: client.state.head_sequence,
+            through: client.state.head_sequence + 2
+        }
+    );
+}
+
+#[test]
+fn a_heard_entry_conflicting_with_a_held_one_marks_its_author_only_if_it_signed_both() {
+    let (owner, bob, log) = community();
+    let held = log.entries.last().unwrap();
+    // Bob signed the held join; he also signs another entry at its place.
+    let mut before = log.clone();
+    before.entries.pop();
+    before.state = Community::replay(&before.entries).unwrap();
+    let other = before.next(&bob, Change::Leave(pb::Leave {}));
+    assert_eq!(equivocation(held, &other), Some(bob.id()));
+    assert_eq!(
+        need(&log.state, &log.entries, &Heard::gossiped(&other).unwrap()),
+        Need::Conflict {
+            equivocator: Some(bob.id())
+        }
+    );
+    // The owner's entry at that place proves nothing against bob or the
+    // owner: different authors.
+    let owners = before.next(&owner, Change::Leave(pb::Leave {}));
+    assert_eq!(
+        need(&log.state, &log.entries, &Heard::gossiped(&owners).unwrap()),
+        Need::Conflict { equivocator: None }
+    );
+}
+
+#[test]
+fn an_attested_head_the_log_does_not_hold_conflicts_without_an_equivocator() {
+    let (_, bob, log) = community();
+    let mut attested = verify_attestation(
+        &log.state,
+        &bob.id(),
+        &sign_attestation(&bob.key, &log.state, 5000),
+    )
+    .unwrap();
+    assert_eq!(
+        need(&log.state, &log.entries, &Heard::attested(&attested)),
+        Need::Nothing
+    );
+    attested.head_hash = [9; 32];
+    assert_eq!(
+        need(&log.state, &log.entries, &Heard::attested(&attested)),
+        Need::Conflict { equivocator: None }
+    );
+}
+
+#[test]
+fn the_servers_entries_reach_a_heard_head_with_nothing_to_resubmit() {
+    let (owner, _, mut log) = community();
+    let client = log.clone();
+    log.rename(&owner, "A");
+    let head = log.rename(&owner, "B");
+    let caught = catch_up(
+        &client.state,
+        &Heard::gossiped(&head).unwrap(),
+        &log.after(client.state.head_sequence),
+        &[],
+    );
+    assert_eq!(caught.outcome, Outcome::Reached);
+    assert_eq!(caught.community.head_hash, log.state.head_hash);
+    assert_eq!(caught.appended.len(), 2);
+    assert!(caught.resubmit.is_empty());
+}
+
+#[test]
+fn entries_the_server_withholds_are_taken_from_the_member_and_resubmitted() {
+    let (owner, bob, mut log) = community();
+    let client = log.clone();
+    let rename = log.rename(&owner, "A");
+    let kick = log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let head = log.rename(&owner, "C");
+    // The server shows bob's client only the rename, hiding the kick and
+    // what follows; the owner's message gossips the head.
+    let caught = catch_up(
+        &client.state,
+        &Heard::gossiped(&head).unwrap(),
+        std::slice::from_ref(&rename),
+        &log.after(client.state.head_sequence),
+    );
+    assert_eq!(caught.outcome, Outcome::Reached);
+    assert_eq!(caught.community.head_hash, log.state.head_hash);
+    assert!(!caught.community.is_member(&bob.id()));
+    assert_eq!(caught.resubmit, vec![kick, head]);
+    assert_eq!(caught.appended.len(), 3);
+}
+
+#[test]
+fn a_made_up_head_stops_no_one_and_keeps_what_the_server_supplied() {
+    let (owner, bob, mut log) = community();
+    let client = log.clone();
+    let rename = log.rename(&owner, "A");
+    // Bob invents a later entry by the owner that the owner never signed:
+    // he can only sign it himself, and as a member he may not rename.
+    let fake = log.next(
+        &bob,
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Mine".into()),
+            ..Default::default()
+        }),
+    );
+    let caught = catch_up(
+        &client.state,
+        &Heard::gossiped(&fake).unwrap(),
+        std::slice::from_ref(&rename),
+        &[rename.clone(), fake.clone()],
+    );
+    assert_eq!(caught.outcome, Outcome::Unreached);
+    assert_eq!(caught.community.head_hash, log.state.head_hash);
+    assert_eq!(caught.appended, vec![rename]);
+    assert!(caught.resubmit.is_empty());
+}
+
+#[test]
+fn a_heard_entry_that_conflicts_with_the_servers_follows_the_server_and_proves_equivocation() {
+    let (owner, _, mut log) = community();
+    let client = log.clone();
+    let server_side = log.next(
+        &owner,
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Server's".into()),
+            ..Default::default()
+        }),
+    );
+    let gossiped = log.next(
+        &owner,
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Gossiped".into()),
+            ..Default::default()
+        }),
+    );
+    log.push(server_side.clone());
+    let caught = catch_up(
+        &client.state,
+        &Heard::gossiped(&gossiped).unwrap(),
+        std::slice::from_ref(&server_side),
+        std::slice::from_ref(&gossiped),
+    );
+    assert_eq!(caught.outcome, Outcome::FollowedServer);
+    assert_eq!(caught.community.name, "Server's");
+    assert_eq!(caught.equivocator, Some(owner.id()));
+    assert!(caught.resubmit.is_empty());
+}
+
+#[test]
+fn a_member_chain_that_stops_short_of_the_heard_head_appends_none_of_it() {
+    let (owner, _, mut log) = community();
+    let client = log.clone();
+    let first = log.rename(&owner, "A");
+    let head = log.rename(&owner, "B");
+    let caught = catch_up(
+        &client.state,
+        &Heard::gossiped(&head).unwrap(),
+        &[],
+        &[first],
+    );
+    assert_eq!(caught.outcome, Outcome::Unreached);
+    assert_eq!(caught.community.head_hash, client.state.head_hash);
+    assert!(caught.appended.is_empty() && caught.resubmit.is_empty());
+}
+
+// -- Attestation clocks -----------------------------------------------------------
+
+#[test]
+fn only_a_moderators_attestation_of_a_held_head_counts() {
+    let (owner, bob, log) = community();
+    let owners = verify_attestation(
+        &log.state,
+        &owner.id(),
+        &sign_attestation(&owner.key, &log.state, 5000),
+    )
+    .unwrap();
+    let bobs = verify_attestation(
+        &log.state,
+        &bob.id(),
+        &sign_attestation(&bob.key, &log.state, 6000),
+    )
+    .unwrap();
+    assert_eq!(
+        moderator_last_seen(
+            &log.state,
+            &log.entries,
+            &[(owner.id(), owners.clone()), (bob.id(), bobs)]
+        ),
+        Some(5000)
+    );
+    // A head past the log, or another entry at a held sequence, counts
+    // for nothing.
+    let mut ahead = owners.clone();
+    ahead.head_sequence += 1;
+    let mut other = owners;
+    other.head_hash = [9; 32];
+    assert_eq!(
+        moderator_last_seen(
+            &log.state,
+            &log.entries,
+            &[(owner.id(), ahead), (owner.id(), other)]
+        ),
+        None
+    );
+}
+
+#[test]
+fn trust_warns_after_a_day_and_pauses_after_a_week_counted_from_joining_at_the_earliest() {
+    let joined = 1_000_000;
+    assert_eq!(
+        trust(joined + WARN_AFTER_SECONDS, None, joined),
+        Trust::Fine
+    );
+    assert_eq!(
+        trust(joined + WARN_AFTER_SECONDS + 1, None, joined),
+        Trust::Warn
+    );
+    assert_eq!(
+        trust(joined + PAUSE_AFTER_SECONDS, None, joined),
+        Trust::Warn
+    );
+    assert_eq!(
+        trust(joined + PAUSE_AFTER_SECONDS + 1, None, joined),
+        Trust::Paused
+    );
+    // An attestation older than joining does not shorten the clock.
+    assert_eq!(
+        trust(joined + WARN_AFTER_SECONDS, Some(joined - 10), joined),
+        Trust::Fine
+    );
+    let seen = joined + 50;
+    assert_eq!(
+        trust(seen + WARN_AFTER_SECONDS + 1, Some(seen), joined),
+        Trust::Warn
+    );
+}
+
+#[test]
+fn a_pause_applies_only_where_everyone_cannot_view() {
+    let (owner, _, mut log) = community();
+    for name in ["open", "staff"] {
+        log.by(
+            &owner,
+            Change::CreateChannel(pb::CreateChannel {
+                kind: pb::ChannelKind::Text as i32,
+                name: name.into(),
+                category: 0,
+                topic: String::new(),
+                position: 0,
+            }),
+        );
+    }
+    let mut ids = log.state.channels.keys().copied();
+    let (open, staff) = (ids.next().unwrap(), ids.next().unwrap());
+    log.by(
+        &owner,
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(staff)),
+            subject: Some(pb::set_overwrite::Subject::Role(crate::community::EVERYONE)),
+            allow: 0,
+            deny: Permissions::VIEW_CHANNEL.0,
+        }),
+    );
+    assert!(!sending_paused(&log.state, open, Trust::Paused));
+    assert!(sending_paused(&log.state, staff, Trust::Paused));
+    assert!(!sending_paused(&log.state, staff, Trust::Warn));
+}
+
+#[test]
+fn a_member_chain_to_another_entry_at_the_heard_sequence_does_not_reach_it() {
+    let (owner, _, mut log) = community();
+    let client = log.clone();
+    let rename = |name: &str| {
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+    };
+    let heard = log.next(&owner, rename("Heard"));
+    let other = log.next(&owner, rename("Other"));
+    log.push(other.clone());
+    let caught = catch_up(
+        &client.state,
+        &Heard::gossiped(&heard).unwrap(),
+        &[],
+        &[other],
+    );
+    assert_eq!(caught.outcome, Outcome::Unreached);
+    assert_eq!(caught.community.head_hash, client.state.head_hash);
+    assert!(caught.resubmit.is_empty());
+}
+
+#[test]
+fn an_answer_holds_the_asked_range_capped_and_nothing_past_the_log() {
+    let (owner, _, mut log) = community();
+    for i in 0..3 {
+        log.rename(&owner, &format!("N{i}"));
+    }
+    let head = log.state.head_sequence;
+    let got = answer(&log.entries, head - 2, head);
+    assert_eq!(got, log.entries[(head - 1) as usize..].to_vec());
+    assert_eq!(answer(&log.entries, head - 2, head + 10).len(), 2);
+    assert!(answer(&log.entries, head, head + 1).is_empty());
+    assert!(answer(&log.entries, u64::MAX - 1, u64::MAX).is_empty());
+    assert!(answer(&log.entries, 3, 1).is_empty());
+    // Entries stop at the byte budget, but one entry always goes.
+    let big = Signed {
+        body: vec![7; crate::community::MAX_ENTRY_BYTES],
+        signature: vec![0; 64],
+    };
+    let many = vec![big.clone(); 10];
+    let got = answer(&many, 0, u64::MAX);
+    let encoded = pb::EntriesDelivery {
+        entries: got.clone(),
+    }
+    .encoded_len();
+    assert!(encoded <= MAX_ANSWER_BYTES, "{encoded}");
+    assert!(
+        pb::EntriesDelivery {
+            entries: many[1..got.len() + 2].to_vec()
+        }
+        .encoded_len()
+            > MAX_ANSWER_BYTES
+    );
+    let huge = Signed {
+        body: vec![7; MAX_ANSWER_BYTES + 1],
+        signature: vec![],
+    };
+    assert_eq!(
+        answer(&[huge.clone(), huge.clone(), huge.clone()], 0, 2),
+        vec![huge]
+    );
+}
+
+#[test]
+fn an_attestation_counts_from_a_member_holding_only_one_moderation_permission() {
+    let (owner, bob, mut log) = community();
+    log.by(
+        &owner,
+        Change::CreateRole(pb::CreateRole {
+            name: "Kickers".into(),
+            color: 0,
+            permissions: Permissions::KICK_MEMBERS.0,
+            hoist: false,
+            mentionable: false,
+        }),
+    );
+    let kickers = log.state.head_sequence;
+    log.by(
+        &owner,
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: bob.id().to_vec(),
+            roles: vec![kickers],
+        }),
+    );
+    let bobs = verify_attestation(
+        &log.state,
+        &bob.id(),
+        &sign_attestation(&bob.key, &log.state, 6000),
+    )
+    .unwrap();
+    assert_eq!(
+        moderator_last_seen(&log.state, &log.entries, &[(bob.id(), bobs)]),
+        Some(6000)
+    );
+}
