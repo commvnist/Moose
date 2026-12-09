@@ -231,6 +231,9 @@ struct Channel {
     /// The epoch keys of a group another device replaced, kept until
     /// this device joins the group that replaced it.
     kept_keys: BTreeMap<u64, [u8; 32]>,
+    /// The group that replaced this device's admits it nowhere: the next
+    /// page of commits starts another group at the channel's epoch.
+    orphan: bool,
     /// The group was created here and its first commit isn't ordered yet;
     /// losing that race drops it.
     unordered: bool,
@@ -1276,6 +1279,9 @@ impl Engine {
             if page.epoch == 0 {
                 return self.start_group(channel);
             }
+            if std::mem::take(&mut self.channels.entry(channel).or_default().orphan) {
+                return self.restart_group(channel, page.epoch);
+            }
             if !searching && page.epoch > WELCOME_SEARCH {
                 // Look among the newest commits for the one that added
                 // this device.
@@ -1417,6 +1423,11 @@ impl Engine {
         let ch = self.channels.entry(channel).or_default();
         ch.unordered = false;
         if let Some(group) = ch.group.take() {
+            if ch.previous.is_none() {
+                // It replaced no group of this device's: its keys are the
+                // ones kept from the group replaced before.
+                ch.kept_keys.extend(group.epoch_keys());
+            }
             group.delete(&self.device)?;
         }
         ch.group = ch.previous.take();
@@ -1447,6 +1458,21 @@ impl Engine {
         let previous = ch.group.take().expect("a group to replace");
         group.adopt_keys(previous.epoch_keys());
         ch.previous = Some(previous);
+        ch.group = Some(group);
+        ch.unordered = true;
+        self.follow_log(channel)
+    }
+
+    /// Starts a group at the channel's epoch `at` for a device that a
+    /// replacing group left out, keeping the epoch keys it held.
+    fn restart_group(&mut self, channel: Id, at: u64) -> Result<(), ClientError> {
+        let Some(readers) = self.readers_with_me(channel) else {
+            self.idle(channel);
+            return Ok(());
+        };
+        let mut group = self.device.create_group(channel, at, readers.head)?;
+        let ch = self.channels.get_mut(&channel).expect("synced channel");
+        group.adopt_keys(std::mem::take(&mut ch.kept_keys));
         ch.group = Some(group);
         ch.unordered = true;
         self.follow_log(channel)
@@ -1486,6 +1512,26 @@ impl Engine {
 
     fn try_welcomes(&mut self, channel: Id, mut candidates: Vec<u64>) {
         let Some(epoch) = candidates.pop() else {
+            let ch = self.channels.entry(channel).or_default();
+            let left_out = ch.group.is_none() && !ch.kept_keys.is_empty();
+            if left_out && self.may_send(channel) {
+                // A group replaced this device's yet admits it nowhere, and
+                // perhaps no one: this device replaces it in turn, at the
+                // channel's epoch the next page gives.
+                self.channels.get_mut(&channel).expect("present").orphan = true;
+                self.request(
+                    Pending::Commits {
+                        channel,
+                        searching: false,
+                    },
+                    Request::GetCommits(pb::GetCommits {
+                        channel,
+                        from_epoch: 0,
+                        limit: 1,
+                    }),
+                );
+                return;
+            }
             // Not added yet: a member adds this device when it next brings
             // the group in step.
             return self.idle(channel);

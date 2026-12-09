@@ -1694,3 +1694,78 @@ async fn a_channel_wedged_by_a_commit_no_device_accepts_goes_on_in_a_new_group()
     let mut owner_peer = reconnect(&server, owner_peer, 0, keyless()).await;
     alongside(&mut bob_peer, owner_peer.text(general, "before")).await;
 }
+
+#[tokio::test]
+async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
+    use comvoip_core::encryption::{Device, Readers};
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "before").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
+    // The owner's device starts a group of its own at the channel's
+    // epoch, adding no one.
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let epoch = group_epoch(&mut client, general).await;
+    let entries = client.entries().await.unwrap();
+    let community = Community::replay(&entries).unwrap();
+    let readers = Readers::of_channel(&community, general, &|_| None);
+    let me = Device::new(
+        SigningKey::from_seed(&owner.device.to_seed()),
+        issue_device_certificate(&owner.identity, owner.device.public(), "Laptop", 1),
+    )
+    .unwrap();
+    let mut alone = me.create_group(general, epoch, readers.head).unwrap();
+    let commit = me
+        .reconcile(&mut alone, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    assert!(commit.welcome.is_none());
+    let reply = client
+        .request(Request::SubmitCommit(pb::SubmitCommit {
+            channel: general,
+            epoch,
+            commit: commit.commit,
+            welcome: vec![],
+            head_sequence: readers.head.sequence,
+        }))
+        .await;
+    assert!(matches!(reply, Ok(Reply::CommitAccepted(_))), "{reply:?}");
+    alongside(&mut bob_peer, owner_peer.send(general, "after")).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "after")).await;
+}
+
+#[tokio::test]
+async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
+    let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    owner_peer.send(general, "just us").await;
+    let bob = bob_peer.engine.identity();
+    let state = bob_peer.engine.snapshot();
+    drop(bob_peer);
+    // While Bob is away, his view goes and comes back, each change
+    // committed by the owner.
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    for (allow, deny, text) in [(0, view, "without bob"), (view, 0, "bob again")] {
+        let change = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(general)),
+            subject: Some(pb::set_overwrite::Subject::Member(bob.to_vec())),
+            allow,
+            deny,
+        });
+        let entry = admin.entry(&owner.identity, change).await;
+        admin.submit(entry).await.unwrap();
+        owner_peer.send(general, text).await;
+    }
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut bob_peer = Peer {
+        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double: Double::default(),
+        clock_ahead_ms: 0,
+    };
+    alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
+}
