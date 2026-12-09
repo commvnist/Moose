@@ -35,7 +35,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::community::{Community, Hash, Id};
+use crate::community::{Community, Effect, Hash, Id};
 use crate::identity::verify_device_certificate;
 use crate::keys::{PublicKey, Purpose, SigningKey};
 use crate::permissions::Permissions;
@@ -142,32 +142,60 @@ impl Readers {
         channel: Id,
         documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) -> Self {
-        let mut devices = BTreeMap::new();
-        let mut history = BTreeSet::new();
-        for identity in community.channel_viewers(channel) {
-            let keys = documents(&identity).unwrap_or_else(|| {
-                let document = community.members[&identity].identity.document();
-                document
-                    .devices
-                    .iter()
-                    .filter(|d| !document.revoked.contains(&d.device_key))
-                    .map(|d| d.device_key)
-                    .collect()
-            });
-            for device in keys {
-                devices.insert(device, identity);
-            }
-            if community
-                .channel_permissions(&identity, channel, 0)
-                .contains(Permissions::READ_MESSAGE_HISTORY)
-            {
-                history.insert(identity);
-            }
-        }
-        Self {
+        let mut readers = Self {
             head: Head::of(community),
-            devices,
-            history,
+            devices: BTreeMap::new(),
+            history: BTreeSet::new(),
+        };
+        for identity in community.channel_viewers(channel) {
+            readers.add_member(community, channel, identity, documents);
+        }
+        readers
+    }
+
+    /// Adds one identity's devices, and its history right, if it may view
+    /// the channel.
+    fn add_member(
+        &mut self,
+        community: &Community,
+        channel: Id,
+        identity: PublicKey,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) {
+        let permissions = community.channel_permissions(&identity, channel, 0);
+        if !permissions.contains(Permissions::VIEW_CHANNEL) {
+            return;
+        }
+        let keys = documents(&identity).unwrap_or_else(|| {
+            let document = community.members[&identity].identity.document();
+            document
+                .devices
+                .iter()
+                .filter(|d| !document.revoked.contains(&d.device_key))
+                .map(|d| d.device_key)
+                .collect()
+        });
+        for device in keys {
+            self.devices.insert(device, identity);
+        }
+        if permissions.contains(Permissions::READ_MESSAGE_HISTORY) {
+            self.history.insert(identity);
+        }
+    }
+
+    /// Recomputes one identity's part, at `community`'s head.
+    fn update_member(
+        &mut self,
+        community: &Community,
+        channel: Id,
+        identity: PublicKey,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) {
+        self.head = Head::of(community);
+        self.devices.retain(|_, owner| *owner != identity);
+        self.history.remove(&identity);
+        if community.members.contains_key(&identity) {
+            self.add_member(community, channel, identity, documents);
         }
     }
 }
@@ -235,7 +263,10 @@ fn certificate_owner(certificate: &Signed) -> Result<(PublicKey, PublicKey), Enc
 fn capabilities() -> Capabilities {
     Capabilities::builder()
         .ciphersuites(vec![CIPHERSUITE])
-        .extensions(vec![ExtensionType::Unknown(HEAD_EXTENSION)])
+        .extensions(vec![
+            ExtensionType::Unknown(HEAD_EXTENSION),
+            ExtensionType::LastResort,
+        ])
         .build()
 }
 
@@ -271,6 +302,26 @@ fn check_members(
         }
     }
     Ok(())
+}
+
+/// The group id and epoch a commit's framing names, read without any key:
+/// what a server ordering commits can check. `None` unless the bytes are
+/// one MLS commit message.
+pub fn commit_frame(bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let message = MlsMessageIn::tls_deserialize_exact(bytes).ok()?;
+    let protocol = message.try_into_protocol_message().ok()?;
+    if protocol.content_type() != ContentType::Commit {
+        return None;
+    }
+    Some((
+        protocol.group_id().as_slice().to_vec(),
+        protocol.epoch().as_u64(),
+    ))
+}
+
+/// The MLS group id of a channel's group.
+pub fn channel_group_id(channel: Id) -> [u8; 8] {
+    channel.to_be_bytes()
 }
 
 /// One device's MLS state: its keys and every group it is in.
@@ -315,8 +366,22 @@ impl Device {
 
     /// A fresh key package, for others to add this device to a group.
     pub fn key_package(&self) -> Result<Vec<u8>, EncryptionError> {
-        let bundle = KeyPackage::builder()
-            .leaf_node_capabilities(capabilities())
+        self.build_key_package(false)
+    }
+
+    /// A key package marked last resort: its keys stay after a welcome
+    /// uses them, so it can add this device to any number of groups. The
+    /// server hands it out once the device's other packages are claimed.
+    pub fn last_resort_key_package(&self) -> Result<Vec<u8>, EncryptionError> {
+        self.build_key_package(true)
+    }
+
+    fn build_key_package(&self, last_resort: bool) -> Result<Vec<u8>, EncryptionError> {
+        let mut builder = KeyPackage::builder().leaf_node_capabilities(capabilities());
+        if last_resort {
+            builder = builder.mark_as_last_resort();
+        }
+        let bundle = builder
             .build(
                 CIPHERSUITE,
                 &self.provider,
@@ -929,6 +994,93 @@ impl Group {
             gossip: body.gossip,
             id,
         })
+    }
+}
+
+/// Who may read each channel as a log replays, and the sequence of the
+/// newest entry that changed it: the `newest` a channel's group must have
+/// been committed at before its messages open live. The server keeps one
+/// to refuse messages in a group behind the log; a client keeps one per
+/// community it replays.
+#[derive(Clone, Debug, Default)]
+pub struct ReaderTracker {
+    pub readers: BTreeMap<Id, Readers>,
+    pub newest_change: BTreeMap<Id, u64>,
+}
+
+impl ReaderTracker {
+    /// Takes in the state after one more entry and what it did (for the
+    /// founding entry, [`Effect::AccessChanged`]), and returns the channels
+    /// whose readers it changed. A change to one member's membership
+    /// recomputes only that member's part; a deleted channel is forgotten.
+    pub fn observe(
+        &mut self,
+        after: &Community,
+        effect: &Effect,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) -> Vec<Id> {
+        self.readers.retain(|id, _| after.channels.contains_key(id));
+        self.newest_change
+            .retain(|id, _| after.channels.contains_key(id));
+        let members: Vec<PublicKey> = match effect {
+            Effect::None | Effect::MessageDeleted { .. } => vec![],
+            Effect::MemberJoined(m) | Effect::IdentityDisputed(m) => vec![*m],
+            Effect::MemberRemoved { member, .. } => vec![*member],
+            Effect::IdentityRotated { old, new } => vec![*old, *new],
+            Effect::AccessChanged => {
+                return self.recompute(after, documents, |_| true);
+            }
+        };
+        let mut changed = self.recompute(after, documents, |tracked| !tracked);
+        for &channel in after.channels.keys() {
+            let readers = self.readers.get_mut(&channel).expect("recomputed above");
+            let before = readers.clone();
+            for &m in &members {
+                readers.update_member(after, channel, m, documents);
+            }
+            readers.head = Head::of(after);
+            if readers.changed_since(&before) {
+                self.newest_change.insert(channel, after.head_sequence);
+                if !changed.contains(&channel) {
+                    changed.push(channel);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Recomputes whole every channel `whole` picks (given whether the
+    /// channel is already tracked: new channels are always computed), and
+    /// returns those whose readers changed.
+    fn recompute(
+        &mut self,
+        after: &Community,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        whole: impl Fn(bool) -> bool,
+    ) -> Vec<Id> {
+        let mut changed = Vec::new();
+        for &channel in after.channels.keys() {
+            let tracked = self.readers.contains_key(&channel);
+            if tracked && !whole(tracked) {
+                continue;
+            }
+            let now = Readers::of_channel(after, channel, documents);
+            let differs = self
+                .readers
+                .get(&channel)
+                .is_none_or(|before| now.changed_since(before));
+            if differs {
+                self.newest_change.insert(channel, after.head_sequence);
+                changed.push(channel);
+            }
+            self.readers.insert(channel, now);
+        }
+        changed
+    }
+
+    /// The sequence a channel's group must be committed at, at least.
+    pub fn newest(&self, channel: Id) -> Option<u64> {
+        self.newest_change.get(&channel).copied()
     }
 }
 

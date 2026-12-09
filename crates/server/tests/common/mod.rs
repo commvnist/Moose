@@ -38,6 +38,7 @@ pub struct TestServer {
     pub addr: SocketAddr,
     pub pool: PgPool,
     pub claim_token: Option<String>,
+    pub app: std::sync::Arc<comvoip_server::App>,
     pub stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub task: tokio::task::JoinHandle<()>,
 }
@@ -103,6 +104,7 @@ impl TestServer {
             addr,
             pool,
             claim_token: started.claim_token,
+            app: started.app,
             stop: Some(stop),
             task,
         }
@@ -295,6 +297,27 @@ impl Client {
         }
     }
 
+    /// The next event, from those kept while waiting for replies or the
+    /// next frame.
+    pub async fn event(&mut self) -> pb::event::Event {
+        if !self.events.is_empty() {
+            return self.events.remove(0).event.unwrap();
+        }
+        match self.frame().await {
+            Frame::Event(e) => e.event.unwrap(),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    /// Skips events until one `pick` returns something for.
+    pub async fn event_where<T>(&mut self, pick: impl Fn(pb::event::Event) -> Option<T>) -> T {
+        loop {
+            if let Some(found) = pick(self.event().await) {
+                return found;
+            }
+        }
+    }
+
     pub async fn submit(&mut self, entry: Signed) -> Result<pb::EntryAccepted, pb::Error> {
         self.submit_with_token(entry, "").await
     }
@@ -398,7 +421,12 @@ pub fn join(person: &Person, code: &[u8]) -> Change {
 
 /// A founded server with its owner signed in.
 pub async fn founded() -> (TestServer, Person, Client) {
-    let server = TestServer::start().await;
+    founded_with(|_| {}).await
+}
+
+/// A founded server, configured by `configure`, with its owner signed in.
+pub async fn founded_with(configure: impl FnOnce(&mut Config)) -> (TestServer, Person, Client) {
+    let server = TestServer::start_configured(fresh_database().await, configure).await;
     let owner = Person::new();
     let (mut client, ready) = Client::login(&server, &owner).await;
     assert!(ready.needs_founding);

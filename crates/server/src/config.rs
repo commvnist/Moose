@@ -17,6 +17,14 @@ pub struct Config {
     /// How long a connection may send nothing before it is closed. Not read
     /// from the environment: clients are built around 120 seconds.
     pub idle_timeout: std::time::Duration,
+    /// How long a reply that may approach the frame limit (commits, a
+    /// welcome) may take to send, beyond the time its size needs on the
+    /// slowest link, before the connection is closed. Not read from the
+    /// environment.
+    pub large_reply_timeout: std::time::Duration,
+    /// The slowest link a large reply is given time for, in bytes a
+    /// second (1 Mbit/s): its bound grows by its size at this rate.
+    pub slowest_link_bytes_per_second: u64,
     /// Where the web app runs; passkeys are bound to its host. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
@@ -82,6 +90,8 @@ impl Config {
             listen,
             behind_proxy,
             idle_timeout: std::time::Duration::from_secs(120),
+            large_reply_timeout: std::time::Duration::from_secs(30),
+            slowest_link_bytes_per_second: 131_072,
         })
     }
 }

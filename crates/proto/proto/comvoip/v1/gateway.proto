@@ -25,6 +25,14 @@ message ClientFrame {
     Attest attest = 14;
     PublishIdentity publish_identity = 15;
     PreviewInvite preview_invite = 16;
+    PublishKeyPackages publish_key_packages = 17;
+    ClaimKeyPackage claim_key_package = 18;
+    SubmitCommit submit_commit = 19;
+    GetCommits get_commits = 20;
+    SendMessage send_message = 21;
+    GetHistory get_history = 22;
+    ClaimKeyringRequest claim_keyring_request = 23;
+    GetWelcome get_welcome = 24;
   }
 }
 
@@ -124,6 +132,151 @@ message InvitePreview {
   bytes root_hash = 4;
 }
 
+// -- Delivery ---------------------------------------------------------------
+//
+// Each channel has one MLS group. The server cannot read it: it orders the
+// group's commits (one per epoch), stores and forwards sealed messages, and
+// keeps key packages. Every device checks commits and messages itself.
+
+// This device's key packages, for others to add it to groups. At most 100
+// are kept per device; older ones go first. `last_resort`, when set,
+// replaces the device's one package marked last resort (MLS last-resort
+// extension), which a claim returns once the others are gone, so claiming
+// every package never stops the device from being added.
+message PublishKeyPackages {
+  repeated bytes packages = 1; // each an MLS KeyPackage message, ≤ 16 KiB
+  bytes last_resort = 2;
+}
+
+// Takes the oldest key package of a member's device, removing it, or its
+// last-resort package, kept. NOT_FOUND when the device has none.
+message ClaimKeyPackage {
+  bytes device_key = 1;
+}
+
+message KeyPackage {
+  bytes package = 1;
+}
+
+// A commit moving the channel's group from `epoch` to `epoch + 1`, made
+// under the log head `head_sequence`, by a device that may read and send
+// in the channel. Its MLS framing must name the channel's group (the
+// channel id, 8 bytes big-endian) and `epoch`, else MALFORMED. STALE_EPOCH
+// when the group is not at `epoch` (another commit won; fetch it and
+// reconcile again); STALE_HEAD when `head_sequence` is older than the
+// group's or newer than the log's. Commit and welcome ≤ 15 MiB together.
+message SubmitCommit {
+  uint64 channel = 1;
+  uint64 epoch = 2;
+  bytes commit = 3;
+  bytes welcome = 4;          // empty when the commit adds no one
+  uint64 head_sequence = 5;
+}
+
+message CommitAccepted {
+  uint64 epoch = 1; // the group's new epoch
+}
+
+// The channel's commits that start at `from_epoch` or later, oldest
+// first, at most `limit` (≤ 100; 0 for 100) and about 4 MiB (always at least one),
+// without their welcomes. For devices that may read the channel.
+message GetCommits {
+  uint64 channel = 1;
+  uint64 from_epoch = 2;
+  uint32 limit = 3;
+}
+
+// A commit as the server orders it. Its welcome, which carries the whole
+// group's tree, goes only to the devices it adds, by GetWelcome.
+message GroupCommit {
+  uint64 channel = 1;
+  uint64 epoch = 2;         // the epoch the commit starts
+  bytes commit = 3;
+  reserved 4;
+  uint64 head_sequence = 5;
+  bool has_welcome = 6;
+}
+
+// The welcome of the commit that started at `epoch`. NOT_FOUND when that
+// commit added no one or has expired.
+message GetWelcome {
+  uint64 channel = 1;
+  uint64 epoch = 2;
+}
+
+message Welcome {
+  bytes welcome = 1;
+}
+
+// Sent to a channel's readers when a commit is ordered. It carries no
+// commit bytes, so its cost does not grow with the commit: readers fetch
+// the commit with GetCommits, and the devices it adds its welcome.
+message CommitOrdered {
+  uint64 channel = 1;
+  uint64 epoch = 2;          // the epoch the commit starts
+  uint64 head_sequence = 3;
+  bool has_welcome = 4;
+}
+
+message Commits {
+  repeated GroupCommit commits = 1;
+  uint64 epoch = 2;         // the group's current epoch
+  uint64 head_sequence = 3; // the log head its last commit was made under
+  uint64 newest_change = 4; // the newest entry that changed its readers
+}
+
+// A sealed message (an Envelope) at the group's current epoch. Refused with
+// STALE_EPOCH when `epoch` is not the group's, with GROUP_BEHIND while an
+// entry that changed who may read the channel has no commit after it, and
+// with NOT_PERMITTED without Send Messages.
+message SendMessage {
+  uint64 channel = 1;
+  uint64 epoch = 2;
+  bytes envelope = 3; // ≤ 66 KiB encoded
+}
+
+message MessageAccepted {
+  uint64 id = 1;
+  uint64 server_time = 2;
+}
+
+message StoredMessage {
+  uint64 id = 1;
+  uint64 channel = 2;
+  bytes sender_device = 3;
+  uint64 epoch = 4;
+  bytes envelope = 5;
+  uint64 server_time = 6;
+}
+
+// Messages before `before` (0: the newest), newest first, at most `limit`
+// (≤ 100; 0 for 100). For devices that may read the channel.
+message GetHistory {
+  uint64 channel = 1;
+  uint64 before = 2;
+  uint32 limit = 3;
+}
+
+message Messages {
+  repeated StoredMessage messages = 1;
+}
+
+// Claims the answer to the keyring request in message `message_id`, so
+// one device answers it. ALREADY_DONE when another device claimed it in
+// the last 5 minutes; a claim older than that may be taken over.
+message ClaimKeyringRequest {
+  uint64 channel = 1;
+  uint64 message_id = 2;
+}
+
+// Sent to a channel's readers when a log entry changed who may read it:
+// its group must be committed at `head_sequence` before messages there are
+// accepted.
+message GroupBehind {
+  uint64 channel = 1;
+  uint64 head_sequence = 2;
+}
+
 message Response {
   uint64 request_id = 1;
   oneof result {
@@ -134,6 +287,12 @@ message Response {
     EntryAccepted entry_accepted = 13;
     Empty ok = 14;
     InvitePreview invite_preview = 15;
+    KeyPackage key_package = 16;
+    CommitAccepted commit_accepted = 17;
+    Commits commits = 18;
+    MessageAccepted message_accepted = 19;
+    Messages messages = 20;
+    Welcome welcome = 21;
   }
 }
 
@@ -160,6 +319,10 @@ enum ErrorCode {
   ERROR_CODE_INTERNAL = 11;
   ERROR_CODE_NOT_FOUND = 12;
   ERROR_CODE_CLOCK = 13;
+  ERROR_CODE_STALE_EPOCH = 14;
+  ERROR_CODE_GROUP_BEHIND = 15;
+  ERROR_CODE_ALREADY_DONE = 16;
+  ERROR_CODE_TOO_LARGE = 17;
 }
 
 message Event {
@@ -167,6 +330,9 @@ message Event {
     Signed entry_appended = 1;
     AttestationEvent attestation = 2;
     Signed identity_updated = 3;
+    GroupBehind group_behind = 4;
+    CommitOrdered commit = 5;
+    StoredMessage message = 6;
   }
 }
 

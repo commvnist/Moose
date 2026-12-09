@@ -1352,3 +1352,240 @@ fn a_keyring_answer_holds_only_the_epochs_below_the_one_asked() {
     let epochs: Vec<u64> = keyring.keys.iter().map(|k| k.epoch).collect();
     assert_eq!(epochs, (0..newest).rev().collect::<Vec<_>>());
 }
+
+/// Applies `change` by `author` and checks the tracker against a full
+/// recomputation of every channel, and that it reports exactly the
+/// channels whose readers changed.
+fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Change) {
+    let before: BTreeMap<Id, Readers> = log
+        .state
+        .channels
+        .keys()
+        .map(|&c| (c, log.readers(c)))
+        .collect();
+    let applied = log.by(author, change);
+    let mut changed = tracker.observe(&log.state, &applied.effect, &|_| None);
+    changed.sort();
+    let mut expected = Vec::new();
+    for &channel in log.state.channels.keys() {
+        let now = log.readers(channel);
+        assert_eq!(tracker.readers[&channel], now, "channel {channel}");
+        if before.get(&channel).is_none_or(|b| now.changed_since(b)) {
+            expected.push(channel);
+            assert_eq!(tracker.newest(channel), Some(log.state.head_sequence));
+        }
+    }
+    assert_eq!(changed, expected);
+    assert_eq!(tracker.readers.len(), log.state.channels.len());
+}
+
+#[test]
+fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
+    let (owner, bob, mut carol, dave) =
+        (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let mut tracker = ReaderTracker::default();
+    tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    let general = log.channel(&owner);
+    tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    let code = |p: &Person| p.id().to_vec();
+    for p in [&bob, &carol, &dave] {
+        track(
+            &mut log,
+            &mut tracker,
+            &owner,
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: crate::community::invite_code_hash(&code(p)).to_vec(),
+                expires_at: 0,
+                max_uses: 0,
+            }),
+        );
+        track(
+            &mut log,
+            &mut tracker,
+            p,
+            Change::Join(pb::Join {
+                invite_code: code(p),
+                identity_document: Some(p.document()),
+            }),
+        );
+    }
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: "staff".into(),
+            category: 0,
+            topic: String::new(),
+            position: 0,
+        }),
+    );
+    let staff = log.state.head_sequence;
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        deny_everyone(staff, Permissions::VIEW_CHANNEL),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        deny_everyone(general, Permissions::READ_MESSAGE_HISTORY),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Renamed".into()),
+            ..Default::default()
+        }),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    // Carol rotates to a new identity key; her devices move with it.
+    let new_identity = SigningKey::generate();
+    let new_device = SigningKey::generate();
+    let mut rotated = Person {
+        certificate: issue_device_certificate(&new_identity, new_device.public(), "Phone", 2),
+        identity: new_identity,
+        device_seed: new_device.to_seed(),
+        recovery: std::mem::replace(&mut carol.recovery, RecoveryKey::generate()),
+    };
+    let statement =
+        crate::identity::sign_rotation(&rotated.recovery, carol.id(), rotated.id(), log.time + 10);
+    track(
+        &mut log,
+        &mut tracker,
+        &rotated,
+        Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(statement),
+            new_document: Some(rotated.document()),
+        }),
+    );
+    assert_eq!(
+        tracker.readers[&general].devices.get(&rotated.device_key()),
+        Some(&rotated.id())
+    );
+    // Someone else holding Carol's recovery key rotates her old key too:
+    // the identity is disputed, and its devices read no channel.
+    let thief_identity = SigningKey::generate();
+    let thief_device = SigningKey::generate();
+    let statement = crate::identity::sign_rotation(
+        &rotated.recovery,
+        carol.id(),
+        thief_identity.public(),
+        log.time + 20,
+    );
+    let thief = Person {
+        certificate: issue_device_certificate(&thief_identity, thief_device.public(), "Phone", 3),
+        identity: thief_identity,
+        device_seed: thief_device.to_seed(),
+        recovery: std::mem::replace(&mut rotated.recovery, RecoveryKey::generate()),
+    };
+    track(
+        &mut log,
+        &mut tracker,
+        &thief,
+        Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(statement),
+            new_document: Some(thief.document()),
+        }),
+    );
+    assert!(
+        !tracker.readers[&general]
+            .devices
+            .contains_key(&rotated.device_key())
+    );
+    track(&mut log, &mut tracker, &dave, Change::Leave(pb::Leave {}));
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::DeleteChannel(pb::DeleteChannel { channel: staff }),
+    );
+    assert!(tracker.newest(staff).is_none());
+}
+
+#[test]
+fn a_commits_framing_names_its_group_and_epoch_and_nothing_else_passes_for_one() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_group(&channel_group_id(channel), readers.head)
+        .unwrap();
+    let package = bob.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        commit_frame(&commit.commit),
+        Some((channel.to_be_bytes().to_vec(), 0))
+    );
+    group.merge_own_commit(&owner_device).unwrap();
+    let sealed = owner_device.seal(&group, text("hi"), None, 5000).unwrap();
+    // An MLS message of the group at this epoch that is no commit.
+    let application = group
+        .mls
+        .create_message(
+            &owner_device.provider,
+            &DeviceSigner(&owner_device.key),
+            b"not a commit",
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert!(MlsMessageIn::tls_deserialize_exact(&application).is_ok());
+    for not_a_commit in [
+        vec![],
+        vec![0xAB; 64],
+        package,
+        commit.welcome.unwrap(),
+        sealed,
+        application,
+    ] {
+        assert_eq!(commit_frame(&not_a_commit), None);
+    }
+}
+
+#[test]
+fn a_last_resort_key_package_adds_its_device_to_more_than_one_group() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, bob_device) = (owner.device(), bob.device());
+    let last_resort = bob_device.last_resort_key_package().unwrap();
+    let ordinary = bob_device.key_package().unwrap();
+    for (package, reusable) in [(last_resort, true), (ordinary, false)] {
+        for n in 0..2u8 {
+            let id = [u8::from(reusable), n];
+            let mut group = owner_device.create_group(&id, readers.head).unwrap();
+            let commit = owner_device
+                .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+                .unwrap()
+                .unwrap();
+            let joined = bob_device.join(commit.welcome.as_ref().unwrap(), |_| Ok(readers.clone()));
+            assert_eq!(
+                joined.is_ok(),
+                n == 0 || reusable,
+                "join {n}, reusable {reusable}"
+            );
+        }
+    }
+}

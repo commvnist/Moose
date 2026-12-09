@@ -8,6 +8,7 @@ pub mod account;
 pub mod community;
 pub mod config;
 pub mod db;
+pub mod delivery;
 pub mod error;
 pub mod gateway;
 pub mod identity;
@@ -21,6 +22,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
+use comvoip_proto::Message as _;
 use comvoip_proto::v1 as pb;
 use sqlx::PgPool;
 use tokio::sync::broadcast;
@@ -38,12 +40,97 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
+/// An event and who receives it.
+#[derive(Debug)]
+pub struct Outgoing {
+    pub event: pb::Event,
+    pub audience: Audience,
+    /// The event as one encoded server frame, shared by every connection
+    /// that sends it.
+    pub frame: axum::body::Bytes,
+}
+
+/// Who receives an event: fixed when the event is ordered, so a member
+/// removed a moment later still misses it, and one added later doesn't
+/// receive what came before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Audience {
+    /// These members' signed-in devices.
+    Members(std::collections::BTreeSet<comvoip_core::keys::PublicKey>),
+    /// These devices: a channel's readers.
+    Devices(std::collections::BTreeSet<comvoip_core::keys::PublicKey>),
+}
+
+impl Outgoing {
+    /// To each member of every community state given: an entry goes to
+    /// the members before and after it, so a member it removes hears of it.
+    pub fn to_members<'a>(
+        states: impl IntoIterator<Item = &'a comvoip_core::community::Community>,
+        event: pb::event::Event,
+    ) -> Arc<Self> {
+        let members = states
+            .into_iter()
+            .flat_map(|c| c.members.keys().copied())
+            .collect();
+        Self::new(event, Audience::Members(members))
+    }
+
+    /// To the devices `readers` entitles.
+    pub fn to_readers(
+        readers: &comvoip_core::encryption::Readers,
+        event: pb::event::Event,
+    ) -> Arc<Self> {
+        Self::new(
+            event,
+            Audience::Devices(readers.devices.keys().copied().collect()),
+        )
+    }
+
+    fn new(event: pb::event::Event, audience: Audience) -> Arc<Self> {
+        let event = pb::Event { event: Some(event) };
+        let frame = pb::ServerFrame {
+            frame: Some(pb::server_frame::Frame::Event(event.clone())),
+        }
+        .encode_to_vec()
+        .into();
+        Arc::new(Self {
+            event,
+            audience,
+            frame,
+        })
+    }
+
+    pub fn reaches(
+        &self,
+        identity: &comvoip_core::keys::PublicKey,
+        device: &comvoip_core::keys::PublicKey,
+    ) -> bool {
+        match &self.audience {
+            Audience::Members(members) => members.contains(identity),
+            Audience::Devices(devices) => devices.contains(device),
+        }
+    }
+}
+
+/// Large replies at once: 16 of up to 16 MiB each.
+const LARGE_REPLIES: usize = 16;
+/// Large replies one member may have waiting or in flight, so no member
+/// holds the server's whole allowance.
+pub const LARGE_REPLIES_PER_MEMBER: usize = 2;
+
 /// Everything a request handler reaches.
 pub struct App {
     pub config: Config,
     pub pool: PgPool,
     pub community: CommunityService,
-    pub events: broadcast::Sender<Arc<pb::Event>>,
+    pub delivery: crate::delivery::Delivery,
+    /// Replies that may each approach the 16 MiB frame limit (commits,
+    /// welcomes) being built or sent at once, server-wide.
+    pub large_replies: Arc<tokio::sync::Semaphore>,
+    /// Large replies each identity has waiting or in flight.
+    pub large_by_member:
+        std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
+    pub events: broadcast::Sender<Arc<Outgoing>>,
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
@@ -80,10 +167,14 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         Some(community.new_claim_token().await?)
     };
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
+    let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
     let app = Arc::new(App {
         config,
         pool,
         community,
+        delivery,
+        large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
+        large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         events,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         accounts,
@@ -165,6 +256,9 @@ pub async fn serve(
             }
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
+            }
+            if let Err(e) = expiring.delivery.expire(&expiring.community).await {
+                tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");
             }
         }
     });

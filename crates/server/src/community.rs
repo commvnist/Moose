@@ -8,7 +8,8 @@
 
 use std::net::IpAddr;
 
-use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Invite};
+use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
+use comvoip_core::encryption::{ReaderTracker, Readers};
 use comvoip_core::identity::KnownIdentity;
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message;
@@ -19,6 +20,7 @@ use std::sync::Arc;
 
 use tokio::sync::{RwLock, broadcast};
 
+use crate::Outgoing;
 use crate::db;
 use crate::error::{ApiError, ServerError};
 
@@ -31,7 +33,11 @@ const CLAIM_TOKEN: &str = "claim_token_sha256";
 pub struct CommunityService {
     pool: PgPool,
     state: RwLock<Option<Community>>,
-    events: broadcast::Sender<Arc<pb::Event>>,
+    /// Who may read each channel, and the newest entry that changed it.
+    /// Written only under the state's write lock, so it never runs ahead
+    /// of or behind the state for long.
+    views: std::sync::RwLock<ReaderTracker>,
+    events: broadcast::Sender<Arc<Outgoing>>,
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -102,18 +108,162 @@ impl CommunityService {
     /// Replays the stored log.
     pub async fn load(
         pool: PgPool,
-        events: broadcast::Sender<Arc<pb::Event>>,
+        events: broadcast::Sender<Arc<Outgoing>>,
     ) -> Result<Self, ServerError> {
-        let state = replay(&pool).await?;
+        let (state, tracker) = replay(&pool).await?;
         Ok(Self {
             pool,
             state: RwLock::new(state),
+            views: std::sync::RwLock::new(tracker),
             events,
         })
     }
 
     pub async fn is_founded(&self) -> bool {
         self.state.read().await.is_some()
+    }
+
+    /// Takes in a state after one more entry and announces, to each
+    /// channel's new readers, that its group must be committed at this
+    /// head before messages there open.
+    fn track(&self, state: &Community, effect: &Effect) {
+        let mut views = self.views.write().expect("views lock");
+        for channel in views.observe(state, effect, &|_| None) {
+            let Some(readers) = views.readers.get(&channel) else {
+                continue;
+            };
+            let _ = self.events.send(Outgoing::to_readers(
+                readers,
+                pb::event::Event::GroupBehind(pb::GroupBehind {
+                    channel,
+                    head_sequence: state.head_sequence,
+                }),
+            ));
+        }
+    }
+
+    /// Announces `GroupBehind` for each channel whose readers the entry at
+    /// `sequence` changed, from the tracker as replayed.
+    fn announce_behind(&self, sequence: u64) {
+        let views = self.views.read().expect("views lock");
+        for (&channel, readers) in &views.readers {
+            if views.newest(channel) == Some(sequence) {
+                let _ = self.events.send(Outgoing::to_readers(
+                    readers,
+                    pb::event::Event::GroupBehind(pb::GroupBehind {
+                        channel,
+                        head_sequence: sequence,
+                    }),
+                ));
+            }
+        }
+    }
+
+    /// Sends `event` to every member now.
+    pub async fn announce(&self, event: pb::event::Event) {
+        let guard = self.state.read().await;
+        let _ = self.events.send(Outgoing::to_members(guard.iter(), event));
+    }
+
+    /// The devices that may read a channel now, if it exists.
+    pub fn readers(&self, channel: Id) -> Option<Readers> {
+        self.views
+            .read()
+            .expect("views lock")
+            .readers
+            .get(&channel)
+            .cloned()
+    }
+
+    /// Whether `device` may read `channel` now.
+    pub fn is_reader(&self, channel: Id, device: &PublicKey) -> bool {
+        self.views
+            .read()
+            .expect("views lock")
+            .readers
+            .get(&channel)
+            .is_some_and(|r| r.devices.contains_key(device))
+    }
+
+    /// The sequence of the newest entry that changed who may read a
+    /// channel: its group must be committed at least there.
+    pub fn newest_change(&self, channel: Id) -> Option<u64> {
+        self.views.read().expect("views lock").newest(channel)
+    }
+
+    /// A member's permissions in a channel at `now`.
+    pub async fn channel_permissions(
+        &self,
+        member: &PublicKey,
+        channel: Id,
+        now: u64,
+    ) -> comvoip_core::permissions::Permissions {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.channel_permissions(member, channel, now))
+            .unwrap_or(comvoip_core::permissions::Permissions::NONE)
+    }
+
+    /// Whether `device` belongs to a member now.
+    pub async fn is_member_device(&self, device: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        let Some(c) = guard.as_ref() else {
+            return false;
+        };
+        c.members.values().any(|m| {
+            let d = m.identity.document();
+            d.devices.iter().any(|x| x.device_key == *device) && !d.revoked.contains(device)
+        })
+    }
+
+    /// The channels that exist now, with the log head they were read at.
+    pub async fn channel_ids(&self) -> (Vec<Id>, u64) {
+        let guard = self.state.read().await;
+        guard.as_ref().map_or((Vec::new(), 0), |c| {
+            (c.channels.keys().copied().collect(), c.head_sequence)
+        })
+    }
+
+    /// Runs `f` with every unrevoked device key of every member, as the log
+    /// lists them, holding the state so no member joins until it finishes.
+    pub async fn with_member_devices<F, Fut, T>(&self, f: F) -> T
+    where
+        F: FnOnce(Vec<Vec<u8>>) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let guard = self.state.read().await;
+        let devices = guard
+            .as_ref()
+            .map(|c| {
+                c.members
+                    .values()
+                    .flat_map(|m| {
+                        let d = m.identity.document();
+                        d.devices
+                            .iter()
+                            .map(|x| x.device_key)
+                            .filter(|k| !d.revoked.contains(k))
+                            .map(|k| k.to_vec())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let out = f(devices).await;
+        drop(guard);
+        out
+    }
+
+    /// The retention in days (0: forever).
+    pub async fn retention_days(&self) -> u32 {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.retention_days)
+            .unwrap_or(0)
     }
 
     /// Makes a fresh one-time claim token, replacing any earlier one, and
@@ -321,29 +471,34 @@ impl CommunityService {
         }
         match self.store_entry(signed, &applied, author, ip).await {
             Ok(()) => {
-                *c = next;
-                let event = pb::Event {
-                    event: Some(pb::event::Event::EntryAppended(signed.clone())),
-                };
                 // Sent under the lock, so members receive entries in order.
-                let _ = self.events.send(Arc::new(event));
+                let event = Outgoing::to_members(
+                    [&*c, &next],
+                    pb::event::Event::EntryAppended(signed.clone()),
+                );
+                *c = next;
+                self.track(c, &applied.effect);
+                let _ = self.events.send(event);
                 Ok(accepted)
             }
             Err(e) => {
                 // The commit may have landed with its acknowledgement lost:
                 // re-read the table if it can be read, else keep the old state.
-                let Ok(state) = replay(&self.pool).await else {
+                let Ok((state, tracker)) = replay(&self.pool).await else {
                     return Err(e.into());
                 };
+                *self.views.write().expect("views lock") = tracker;
                 let landed = state.as_ref().is_some_and(|c| {
                     c.head_sequence == applied.sequence && c.head_hash == applied.hash
                 });
+                let event = Outgoing::to_members(
+                    guard.iter().chain(state.iter()),
+                    pb::event::Event::EntryAppended(signed.clone()),
+                );
                 *guard = state;
                 if landed {
-                    let event = pb::Event {
-                        event: Some(pb::event::Event::EntryAppended(signed.clone())),
-                    };
-                    let _ = self.events.send(Arc::new(event));
+                    self.announce_behind(applied.sequence);
+                    let _ = self.events.send(event);
                     return Ok(accepted);
                 }
                 Err(e.into())
@@ -429,11 +584,13 @@ impl CommunityService {
             .await
             .map_err(ServerError::from)?;
         tx.commit().await.map_err(ServerError::from)?;
+        self.track(&community, &Effect::AccessChanged);
+        let event = Outgoing::to_members(
+            [&community],
+            pb::event::Event::EntryAppended(signed.clone()),
+        );
         *guard = Some(community);
-        let event = pb::Event {
-            event: Some(pb::event::Event::EntryAppended(signed.clone())),
-        };
-        let _ = self.events.send(Arc::new(event));
+        let _ = self.events.send(event);
         Ok(accepted)
     }
 
@@ -526,9 +683,10 @@ impl CommunityService {
             signer: signer.to_vec(),
             attestation: Some(signed.clone()),
         };
-        let _ = self.events.send(Arc::new(pb::Event {
-            event: Some(pb::event::Event::Attestation(event)),
-        }));
+        let _ = self.events.send(Outgoing::to_members(
+            guard.iter(),
+            pb::event::Event::Attestation(event),
+        ));
         drop(guard);
         Ok(())
     }
@@ -567,21 +725,29 @@ async fn record_presence(
     Ok(())
 }
 
-async fn replay(pool: &PgPool) -> Result<Option<Community>, ServerError> {
+async fn replay(pool: &PgPool) -> Result<(Option<Community>, ReaderTracker), ServerError> {
     let rows: Vec<Vec<u8>> =
         sqlx::query_scalar("SELECT entry FROM governance_log ORDER BY sequence")
             .fetch_all(pool)
             .await?;
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    let entries = rows
-        .iter()
-        .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())))
-        .collect::<Result<Vec<_>, _>>()?;
-    Community::replay(&entries).map(Some).map_err(|(index, e)| {
+    let mut tracker = ReaderTracker::default();
+    let Some((first, rest)) = rows.split_first() else {
+        return Ok((None, tracker));
+    };
+    let decode =
+        |b: &Vec<u8>| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()));
+    let corrupt = |index: usize, e: EntryError| {
         ServerError::Corrupt(format!("stored entry {index} does not replay: {e}"))
-    })
+    };
+    let (mut community, applied) = Community::found(&decode(first)?).map_err(|e| corrupt(0, e))?;
+    tracker.observe(&community, &applied.effect, &|_| None);
+    for (index, row) in rest.iter().enumerate() {
+        let applied = community
+            .apply(&decode(row)?)
+            .map_err(|e| corrupt(index + 1, e))?;
+        tracker.observe(&community, &applied.effect, &|_| None);
+    }
+    Ok((Some(community), tracker))
 }
 
 /// Why a request failed: refused for the client's reasons, or broken on the

@@ -19,8 +19,11 @@ use crate::error::ApiError;
 use crate::identity::{self, LoginError, Session};
 use crate::limits::Bucket;
 use crate::random_bytes;
+use comvoip_core::keys::PublicKey;
 
-pub const MAX_FRAME_BYTES: usize = 256 * 1024;
+/// A frame's largest size, in both directions: the 16 MiB that WebSocket
+/// clients accept by default, which holds a commit with its welcome.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn now_seconds() -> u64 {
@@ -56,11 +59,62 @@ pub async fn upgrade(
 ) -> Response {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
     ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
             if let Err(reason) = run(app, socket, ip).await {
                 tracing::debug!(%ip, reason, "gateway connection closed");
             }
         })
+}
+
+/// One member's claim on the server's allowance of large replies: counted
+/// against the member at once, holding a server-wide permit once acquired.
+struct LargeReply {
+    app: Arc<App>,
+    member: PublicKey,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl LargeReply {
+    /// Counts one more large reply for `member`, unless it has its share.
+    fn reserve(app: &Arc<App>, member: PublicKey) -> Option<Self> {
+        let mut counts = app.large_by_member.lock().expect("large replies lock");
+        let count = counts.entry(member).or_insert(0);
+        if *count >= crate::LARGE_REPLIES_PER_MEMBER {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            app: app.clone(),
+            member,
+            _permit: None,
+        })
+    }
+
+    async fn acquire(mut self) -> Result<Self, &'static str> {
+        let permit = self.app.large_replies.clone().acquire_owned().await;
+        self._permit = Some(permit.map_err(|_| "server stopping")?);
+        Ok(self)
+    }
+}
+
+impl Drop for LargeReply {
+    fn drop(&mut self) {
+        let mut counts = self.app.large_by_member.lock().expect("large replies lock");
+        if let Some(count) = counts.get_mut(&self.member) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.member);
+            }
+        }
+    }
+}
+
+fn reply_len(message: &WsMessage) -> usize {
+    match message {
+        WsMessage::Binary(bytes) => bytes.len(),
+        _ => 0,
+    }
 }
 
 fn frame(f: pb::server_frame::Frame) -> WsMessage {
@@ -184,15 +238,54 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
             incoming = next_message(&mut rx) => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 let Some(request) = incoming? else { continue };
+                // Replies that can reach the frame limit wait their turn, so
+                // the server holds at most a bounded number at once however
+                // many readers ask together.
+                let large = match request.request {
+                    // Only members reach the large-reply path; anyone else
+                    // is refused below without holding any of it.
+                    Some(Request::GetCommits(_) | Request::GetWelcome(_))
+                        if app.community.is_member(&session.identity).await =>
+                    {
+                        match LargeReply::reserve(&app, session.identity) {
+                            Some(slot) => Some(slot.acquire().await?),
+                            None => {
+                                let busy = ApiError::new(
+                                    ErrorCode::RateLimited,
+                                    "Too many downloads at once. The app will try again in a moment.",
+                                );
+                                let reply = error_reply(request.request_id, &busy, "large replies per member");
+                                tx.send(reply).await.map_err(|_| "send failed")?;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 let response = respond(&app, &session, ip, &mut limit, request).await;
-                tx.send(response).await.map_err(|_| "send failed")?;
+                if large.is_some() {
+                    // A connection that stops reading gives back its share
+                    // of the allowance by being closed.
+                    // The bound grows with the reply's size on the slowest link.
+                    let bound = app.config.large_reply_timeout
+                        + Duration::from_secs(
+                            reply_len(&response) as u64
+                                / app.config.slowest_link_bytes_per_second.max(1),
+                        );
+                    tokio::time::timeout(bound, tx.send(response))
+                        .await
+                        .map_err(|_| "large reply not taken in time")?
+                        .map_err(|_| "send failed")?;
+                } else {
+                    tx.send(response).await.map_err(|_| "send failed")?;
+                }
+                drop(large);
             }
             event = events.recv() => {
                 match event {
-                    Ok(event) => {
-                        if app.community.is_member(&session.identity).await {
-                            let event = frame(pb::server_frame::Frame::Event((*event).clone()));
-                            tx.send(event).await.map_err(|_| "send failed")?;
+                    Ok(out) => {
+                        if out.reaches(&session.identity, &session.device) {
+                            tx.send(WsMessage::Binary(out.frame.clone())).await.map_err(|_| "send failed")?;
                         }
                     }
                     // A client that fell behind reconnects and catches up from the log.
@@ -318,6 +411,71 @@ async fn handle(
                 Err(f) => failure_reply(id, f),
             }
         }
+        Request::PublishKeyPackages(p) => {
+            match app
+                .delivery
+                .publish_key_packages(&app.community, session, &p.packages, &p.last_resort)
+                .await
+            {
+                Ok(()) => reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => failure_reply(id, f),
+            }
+        }
+        Request::ClaimKeyPackage(c) => {
+            let Ok(device) = PublicKey::from_bytes(&c.device_key) else {
+                return error_reply(id, &ApiError::malformed(), "bad device key");
+            };
+            match app
+                .delivery
+                .claim_key_package(&app.community, session, &device)
+                .await
+            {
+                Ok(package) => reply(id, Reply::KeyPackage(package)),
+                Err(f) => failure_reply(id, f),
+            }
+        }
+        Request::SubmitCommit(c) => {
+            match app
+                .delivery
+                .submit_commit(&app.community, session, &c, now_seconds())
+                .await
+            {
+                Ok(accepted) => reply(id, Reply::CommitAccepted(accepted)),
+                Err(f) => failure_reply(id, f),
+            }
+        }
+        Request::GetCommits(g) => match app.delivery.commits(&app.community, session, &g).await {
+            Ok(commits) => reply(id, Reply::Commits(commits)),
+            Err(f) => failure_reply(id, f),
+        },
+        Request::SendMessage(m) => {
+            match app
+                .delivery
+                .send(&app.community, session, &m, now_seconds())
+                .await
+            {
+                Ok(accepted) => reply(id, Reply::MessageAccepted(accepted)),
+                Err(f) => failure_reply(id, f),
+            }
+        }
+        Request::GetWelcome(w) => match app.delivery.welcome(&app.community, session, &w).await {
+            Ok(welcome) => reply(id, Reply::Welcome(welcome)),
+            Err(f) => failure_reply(id, f),
+        },
+        Request::GetHistory(h) => match app.delivery.history(&app.community, session, &h).await {
+            Ok(messages) => reply(id, Reply::Messages(messages)),
+            Err(f) => failure_reply(id, f),
+        },
+        Request::ClaimKeyringRequest(k) => {
+            match app
+                .delivery
+                .claim_keyring_request(&app.community, session, &k)
+                .await
+            {
+                Ok(()) => reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => failure_reply(id, f),
+            }
+        }
         Request::Attest(a) => {
             let Some(attestation) = a.attestation else {
                 return error_reply(id, &ApiError::malformed(), "no attestation");
@@ -337,10 +495,9 @@ async fn handle(
             };
             match identity::publish(&app.pool, &session.identity, &document, known).await {
                 Ok(Some(newest)) => {
-                    let event = pb::Event {
-                        event: Some(pb::event::Event::IdentityUpdated(newest)),
-                    };
-                    let _ = app.events.send(Arc::new(event));
+                    app.community
+                        .announce(pb::event::Event::IdentityUpdated(newest))
+                        .await;
                     reply(id, Reply::Ok(pb::Empty {}))
                 }
                 Ok(None) => reply(id, Reply::Ok(pb::Empty {})),

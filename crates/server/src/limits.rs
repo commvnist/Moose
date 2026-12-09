@@ -27,14 +27,22 @@ impl Bucket {
     /// Takes one token at `now`. On refusal, returns how long until one is
     /// available, in whole seconds rounded up.
     pub fn take(&mut self, now: Instant) -> Result<(), u64> {
+        self.take_amount(now, 1.0)
+    }
+
+    /// Takes `amount` tokens at `now` (at most the burst). On refusal,
+    /// takes none and returns how long until that many are available, in
+    /// whole seconds rounded up.
+    pub fn take_amount(&mut self, now: Instant, amount: f64) -> Result<(), u64> {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
         self.last = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        let amount = amount.min(self.burst);
+        if self.tokens >= amount {
+            self.tokens -= amount;
             Ok(())
         } else {
-            Err(((1.0 - self.tokens) / self.per_second).ceil() as u64)
+            Err(((amount - self.tokens) / self.per_second).ceil() as u64)
         }
     }
 
@@ -61,6 +69,11 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
     }
 
     pub fn take(&self, key: &K, now: Instant) -> Result<(), u64> {
+        self.take_amount(key, now, 1.0)
+    }
+
+    /// Takes `amount` from `key`'s bucket, as [`Bucket::take_amount`].
+    pub fn take_amount(&self, key: &K, now: Instant, amount: f64) -> Result<(), u64> {
         let mut buckets = self.buckets.lock().expect("limiter lock");
         // Forget full buckets now and then, so memory follows active keys.
         if buckets.len() > 10_000 {
@@ -69,7 +82,7 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
         buckets
             .entry(key.clone())
             .or_insert_with(|| Bucket::new(self.per_second, self.burst))
-            .take(now)
+            .take_amount(now, amount)
     }
 }
 
@@ -88,6 +101,16 @@ mod tests {
         assert_eq!(bucket.take(start), Err(1));
         assert_eq!(bucket.take(start + Duration::from_millis(500)), Err(1));
         bucket.take(start + Duration::from_millis(1000)).unwrap();
+    }
+
+    #[test]
+    fn an_amount_is_taken_whole_or_not_at_all() {
+        let start = Instant::now();
+        let mut bucket = Bucket::new(10.0, 100.0);
+        bucket.take_amount(start, 60.0).unwrap();
+        assert_eq!(bucket.take_amount(start, 50.0), Err(1));
+        bucket.take_amount(start, 40.0).unwrap();
+        assert_eq!(bucket.take_amount(start, 1.0), Err(1));
     }
 
     #[test]
