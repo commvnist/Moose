@@ -1136,6 +1136,18 @@ impl Engine {
         self.readers_at(channel, self.community.as_ref()?.head_sequence)
     }
 
+    /// The readers of `channel` at the log's head, if this device is one.
+    /// A device that may no longer read commits nothing: MLS can't commit
+    /// one's own removal, so it leaves that to other members.
+    fn readers_with_me(&self, channel: Id) -> Option<Readers> {
+        self.current_readers(channel)
+            .filter(|r| r.devices.contains_key(&self.device.device_key()))
+    }
+
+    fn can_read(&self, channel: Id) -> bool {
+        self.readers_with_me(channel).is_some()
+    }
+
     // -- Events ---------------------------------------------------------------
 
     fn event(&mut self, event: Option<pb::event::Event>) {
@@ -1183,6 +1195,11 @@ impl Engine {
             .and_then(|c| c.channels.get(&channel))
             .is_some_and(|ch| ch.kind == comvoip_core::community::ChannelKind::Text);
         if !text {
+            return;
+        }
+        if !self.can_read(channel) {
+            // Its group is kept: a later entry may give the view back
+            // before any member's commit removes this device.
             return;
         }
         let ch = self.channels.entry(channel).or_default();
@@ -1313,8 +1330,12 @@ impl Engine {
             }
             last = Some(commit.epoch);
             if !ch.group.as_ref().is_some_and(Group::is_active) {
-                // Removed from the group: it can't be read until re-added.
-                ch.group = None;
+                // Removed from the group: it can't be read until re-added,
+                // and a welcome back to the same group id needs the old
+                // one gone from the store.
+                if let Some(group) = ch.group.take() {
+                    group.delete(&self.device)?;
+                }
                 ch.ready = false;
             }
         }
@@ -1400,7 +1421,7 @@ impl Engine {
     /// readers if they changed, claiming key packages for devices to add;
     /// otherwise sends what is queued.
     fn follow_log(&mut self, channel: Id) -> Result<(), ClientError> {
-        let Some(readers) = self.current_readers(channel) else {
+        let Some(readers) = self.readers_with_me(channel) else {
             self.idle(channel);
             return Ok(());
         };
@@ -1487,7 +1508,7 @@ impl Engine {
         if ch.claims.values().any(Option::is_none) {
             return Ok(());
         }
-        match self.current_readers(channel) {
+        match self.readers_with_me(channel) {
             Some(readers) => self.commit(channel, &readers),
             None => {
                 self.idle(channel);

@@ -1510,6 +1510,52 @@ async fn make_private(server: &TestServer, owner: &Person, channel: u64, member:
 }
 
 #[tokio::test]
+async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_it_returns() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    owner_peer.send(general, "just us").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "just us")).await;
+    // A second overwrite on Bob takes his view away.
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let change = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Member(
+            bob_peer.engine.identity().to_vec(),
+        )),
+        allow: 0,
+        deny: view,
+    });
+    let entry = admin.entry(&owner.identity, change).await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut bob_peer, owner_peer.send(general, "without bob")).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    let wrong: Vec<_> = bob_peer
+        .events
+        .iter()
+        .filter(|e| match e {
+            Event::Failed { .. } => true,
+            Event::Message(m) => m.text == "without bob",
+            _ => false,
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    // Given the view back, Bob reads again.
+    let change = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Member(
+            bob_peer.engine.identity().to_vec(),
+        )),
+        allow: view,
+        deny: 0,
+    });
+    let entry = admin.entry(&owner.identity, change).await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut bob_peer, owner_peer.send(general, "welcome back")).await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome back")).await;
+}
+
+#[tokio::test]
 async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
     let (server, owner, owner_peer, bob_peer, general) = with_bob().await;
     make_private(&server, &owner, general, bob_peer.engine.identity()).await;
