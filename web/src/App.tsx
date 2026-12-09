@@ -610,7 +610,7 @@ function MessageRow({
         )}
         <p>{message.text}</p>
         {message.invalidState && (
-          <small className="warning">Sent with a community state that couldn't be confirmed</small>
+          <small className="warning">Sent with an invalid community state</small>
         )}
       </div>
     </div>

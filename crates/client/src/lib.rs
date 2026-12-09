@@ -720,7 +720,12 @@ impl Engine {
     fn failed(&mut self, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
         let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
         match pending {
-            Pending::Auth | Pending::Head | Pending::Publish | Pending::Entries => {
+            Pending::Entries => {
+                self.fetching_entries = false;
+                self.fail(None, e.message);
+                self.entries_failed_for_catch_up();
+            }
+            Pending::Auth | Pending::Head | Pending::Publish => {
                 self.fetching_entries = false;
                 self.fail(None, e.message);
             }
@@ -746,7 +751,7 @@ impl Engine {
                 self.fail(Some(channel), e.message);
             }
             Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
-            Pending::Relay(_) => self.relay_refused(),
+            Pending::Relay(_) => self.relay_refused(code),
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
@@ -1483,6 +1488,33 @@ impl Engine {
     }
 
     /// Seals and sends the oldest queued text, if the group is ready.
+    /// The server is hiding changes: every queued text fails, except one
+    /// the server is already answering, and nothing else goes.
+    fn stop_sending(&mut self) {
+        let sending: BTreeSet<Id> = self
+            .requests
+            .values()
+            .map(|(p, _)| p)
+            .chain(self.queue.iter().map(|(_, p, _)| p))
+            .filter_map(|p| match p {
+                Pending::Send { channel } => Some(*channel),
+                _ => None,
+            })
+            .collect();
+        let mut failed = Vec::new();
+        for (&id, ch) in &mut self.channels {
+            let keep = usize::from(sending.contains(&id)).min(ch.outbox.len());
+            for item in ch.outbox.drain(keep..) {
+                if let Outgoing::Text(_) = item {
+                    failed.push(id);
+                }
+            }
+        }
+        for id in failed {
+            self.fail(Some(id), HIDING);
+        }
+    }
+
     fn send_next(&mut self, channel: Id) -> Result<(), ClientError> {
         let gossip = self.log.last().cloned();
         let ch = self.channels.get_mut(&channel).expect("synced channel");
@@ -1602,7 +1634,9 @@ impl Engine {
     /// delivery (head gossip), or a keyring request or answer.
     fn control_content(&mut self, channel: Id, id: u64, opened: Opened, newest: u64) {
         match opened.content.kind.clone() {
-            Some(pb::content::Kind::EntriesRequest(r)) => self.entries_requested(channel, &r),
+            Some(pb::content::Kind::EntriesRequest(r)) => {
+                self.entries_requested(channel, opened.device, &r);
+            }
             Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
             _ => self.keyring_content(channel, id, &opened, newest),
         }
@@ -1821,6 +1855,39 @@ mod tests {
     }
 
     const T0: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn once_a_server_is_hiding_changes_queued_texts_fail_but_one_being_sent_is_left() {
+        let mut e = engine();
+        for (channel, texts) in [(1, ["sending", "queued"]), (2, ["first", "second"])] {
+            e.channels.entry(channel).or_default().outbox.extend([
+                Outgoing::Text(texts[0].into()),
+                Outgoing::Control(pb::Content::default()),
+                Outgoing::Text(texts[1].into()),
+            ]);
+        }
+        // Channel 1's front text is with the server.
+        e.request(
+            Pending::Send { channel: 1 },
+            Request::GetHead(pb::GetHead {}),
+        );
+        e.stop_sending();
+        let failed: Vec<_> = e
+            .take()
+            .1
+            .into_iter()
+            .filter_map(|ev| match ev {
+                Event::Failed { channel, .. } => channel,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, vec![1, 2, 2]);
+        assert!(matches!(
+            e.channels[&1].outbox.iter().collect::<Vec<_>>()[..],
+            [Outgoing::Text(t)] if t == "sending"
+        ));
+        assert!(e.channels[&2].outbox.is_empty());
+    }
 
     #[test]
     fn requests_stay_within_the_servers_allowance() {

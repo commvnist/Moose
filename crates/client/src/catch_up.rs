@@ -9,12 +9,12 @@
 //! supplying nothing in its place, is hiding changes: sending stops. A
 //! sender that can't supply a chain that replays has its message marked.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use comvoip_core::community::{Community, Hash, Id, sign_vouch};
 use comvoip_core::gossip::{self, Heard, Need, Outcome};
 use comvoip_core::keys::PublicKey;
-use comvoip_proto::v1::{self as pb, Signed, client_frame::Request};
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::{Engine, Event, Notice, Outgoing, Pending};
 
@@ -25,6 +25,14 @@ pub(crate) const MEMBER_ANSWER_WAIT_MS: u64 = 10_000;
 /// Heads heard while a catch-up runs, kept to check after it; past this
 /// the oldest are dropped (the newest head covers them).
 const MAX_HEARD: usize = 64;
+/// How far ahead of this device's clock (seconds) an entry a sender
+/// supplies may be dated; the server refuses entries further ahead, so a
+/// member could otherwise make every receiver take an honest refusal for
+/// hiding.
+const MAX_AHEAD_SECONDS: u64 = 300;
+/// Requests for entries answered per connection; past this, requests are
+/// left unanswered (each answer is a stored message of up to 40 KiB).
+const MAX_ANSWERS: usize = 256;
 
 /// A gossiped head and the message that carried it.
 #[derive(Clone, Debug)]
@@ -44,6 +52,9 @@ pub(crate) struct CatchingUp {
     stage: Stage,
     /// Entries the sender supplied so far, in order.
     from_member: Vec<Signed>,
+    /// Where the last request to the sender started: it is asked again
+    /// only from further on.
+    asked_after: Option<u64>,
     /// The entries the server lacked, to give back to it, in order.
     resubmit: VecDeque<Signed>,
     /// Messages whose gossip named this head, marked if it isn't reached.
@@ -71,6 +82,9 @@ pub(crate) struct Gossip {
     /// The server refused a chain that replays: nothing more is sent on
     /// this connection.
     pub(crate) hiding: bool,
+    /// Requests for entries this device answered: (requester, after,
+    /// through), so each is answered once.
+    answered: BTreeSet<(PublicKey, u64, u64)>,
 }
 
 impl Engine {
@@ -130,6 +144,7 @@ impl Engine {
                     head,
                     stage: Stage::Server,
                     from_member: Vec::new(),
+                    asked_after: None,
                     resubmit: VecDeque::new(),
                     messages,
                 });
@@ -191,7 +206,19 @@ impl Engine {
                 self.events.push(Event::Notice(Notice::HidingChanges));
                 self.gossip.current = None;
                 self.gossip.waiting.clear();
+                self.stop_sending();
             }
+        }
+    }
+
+    /// The server answered a fetch with an error. Before the sender is
+    /// asked, that is the server supplying nothing, so the sender is asked;
+    /// while checking a refusal, it proves nothing, so the catch-up ends.
+    pub(crate) fn entries_failed_for_catch_up(&mut self) {
+        match self.gossip.current.as_ref().map(|c| c.stage) {
+            Some(Stage::Server) => self.fetched_for_catch_up(),
+            Some(Stage::Verifying) => self.next_catch_up(),
+            _ => {}
         }
     }
 
@@ -201,6 +228,7 @@ impl Engine {
             return;
         };
         current.stage = Stage::Member { until_ms };
+        current.asked_after = Some(after);
         let channel = current.head.channel;
         let device = current.head.device.to_vec();
         self.channels
@@ -218,8 +246,16 @@ impl Engine {
     }
 
     /// Another member asks this device for entries its message gossiped.
-    pub(crate) fn entries_requested(&mut self, channel: Id, r: &pb::EntriesRequest) {
-        if r.device != self.keys.device.public().to_vec() {
+    pub(crate) fn entries_requested(
+        &mut self,
+        channel: Id,
+        requester: PublicKey,
+        r: &pb::EntriesRequest,
+    ) {
+        if r.device != self.keys.device.public().to_vec()
+            || self.gossip.answered.len() >= MAX_ANSWERS
+            || !self.gossip.answered.insert((requester, r.after, r.through))
+        {
             return;
         }
         let entries = gossip::answer(&self.log, r.after, r.through);
@@ -255,18 +291,25 @@ impl Engine {
         };
         let result = gossip::catch_up(community, &heard, &[], &current.from_member);
         match result.outcome {
+            Outcome::Reached if result.resubmit.iter().any(|e| ahead(e, self.now)) => {
+                // Dated past what the server takes: this sender's chain
+                // can't be the community's.
+                self.unreached();
+            }
             Outcome::Reached => {
                 current.stage = Stage::Resubmitting;
                 current.resubmit = result.resubmit.into();
                 self.resubmit_next();
             }
-            Outcome::FollowedServer => self.next_catch_up(),
-            Outcome::Unreached => {
+            // No server entries were given, so the server's chain can't
+            // be followed here.
+            Outcome::FollowedServer | Outcome::Unreached => {
                 // An answer holds at most 40 KiB of entries: ask again
-                // from where the chain the sender supplied ends.
+                // from where the chain the sender supplied ends, only if
+                // the answer moved it on.
                 let reached = replays_through(community, &current.from_member);
                 let through = current.head.sequence;
-                if got_any && reached < through {
+                if got_any && reached < through && Some(reached) > current.asked_after {
                     self.ask_member(reached, through);
                 } else {
                     self.unreached();
@@ -313,8 +356,23 @@ impl Engine {
     }
 
     /// The server refused an entry it lacked: fetch again, and stop
-    /// sending if it still supplies nothing in that entry's place.
-    pub(crate) fn relay_refused(&mut self) {
+    /// sending if it still supplies nothing in that entry's place. An
+    /// error that says nothing of the entry (the server failing) ends the
+    /// catch-up instead; later messages bring the head again.
+    pub(crate) fn relay_refused(&mut self, code: ErrorCode) {
+        let refusal = matches!(
+            code,
+            ErrorCode::EntryRefused
+                | ErrorCode::NotPermitted
+                | ErrorCode::StaleHead
+                | ErrorCode::Clock
+                | ErrorCode::BadSignature
+                | ErrorCode::Malformed
+                | ErrorCode::TooLarge
+        );
+        if !refusal {
+            return self.next_catch_up();
+        }
         let Some(current) = &mut self.gossip.current else {
             return;
         };
@@ -351,6 +409,12 @@ impl Engine {
             self.unreached();
         }
     }
+}
+
+/// Whether `entry` is dated further ahead of `now` than the server takes.
+fn ahead(entry: &Signed, now: u64) -> bool {
+    comvoip_core::community::open_entry(entry)
+        .is_ok_and(|(e, _)| e.created_at > now.saturating_add(MAX_AHEAD_SECONDS))
 }
 
 /// The sequence a chain of `entries` replays through on top of
