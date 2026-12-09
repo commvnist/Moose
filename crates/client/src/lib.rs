@@ -10,7 +10,11 @@
 //! readable text channel in step with it, and seals and opens messages.
 //! The web app runs it in a worker; tests run it against a real server.
 
+mod catch_up;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use catch_up::Gossip;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
 use comvoip_core::encryption::{
@@ -54,6 +58,8 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
+/// Why nothing is sent once the server refuses changes other members hold.
+const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
 /// This device's keys and the identity document that lists it.
 pub struct Keys {
@@ -100,6 +106,23 @@ pub enum Event {
         channel: Option<Id>,
         message: String,
     },
+    /// Something about the community's state the person should know of.
+    Notice(Notice),
+}
+
+/// What head gossip found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// The server refused a change other members hold and supplies none in
+    /// its place: "This server may be hiding changes." Nothing more is sent
+    /// on this connection.
+    HidingChanges,
+    /// The message was sent with a community state neither the server nor
+    /// its sender could show: "Sent with an invalid community state."
+    InvalidState { channel: Id, id: u64 },
+    /// This member signed two different changes at one place in the log;
+    /// the server's is followed.
+    Equivocated { identity: PublicKey },
 }
 
 /// A message that opened, from history or as it arrived.
@@ -136,6 +159,8 @@ enum Pending {
     Head,
     Entries,
     Submit(Signed),
+    /// An entry the server lacked, given back with a vouch.
+    Relay(Signed),
     Publish,
     Commits {
         channel: Id,
@@ -243,6 +268,7 @@ pub struct Engine {
     fetching_entries: bool,
     /// Whether this connection has published key packages.
     published: bool,
+    gossip: Gossip,
     /// Unix seconds and milliseconds, as last given.
     now: u64,
     now_ms: u64,
@@ -281,6 +307,7 @@ impl Engine {
             retried: false,
             fetching_entries: false,
             published: false,
+            gossip: Gossip::default(),
             now: 0,
             now_ms: 0,
             out: Vec::new(),
@@ -455,6 +482,8 @@ impl Engine {
         self.submitting = false;
         self.fetching_entries = false;
         self.published = false;
+        // Heads are heard again from the next messages.
+        self.gossip = Gossip::default();
         for channel in self.channels.values_mut() {
             channel.busy = false;
             channel.claims.clear();
@@ -477,6 +506,9 @@ impl Engine {
         if !self.text_channels().iter().any(|(id, _)| *id == channel) {
             return self.fail(Some(channel), "Messages can't be sent here.");
         }
+        if self.gossip.hiding {
+            return self.fail(Some(channel), HIDING);
+        }
         self.channels
             .entry(channel)
             .or_default()
@@ -498,12 +530,14 @@ impl Engine {
         self.queue
             .iter()
             .map(|(not_before, _, _)| (*not_before).max(token_at))
+            .chain(self.catch_up_wakeup())
             .min()
     }
 
     /// Lets time pass: sends requests whose turn has come.
     pub fn tick(&mut self, now_ms: u64) {
         self.set_time(now_ms);
+        self.catch_up_tick();
         self.pump();
     }
 
@@ -630,6 +664,7 @@ impl Engine {
                 let changed = self.take_entry(&entry);
                 self.after_entry(changed);
             }
+            (Pending::Relay(entry), Reply::EntryAccepted(_)) => self.relayed(&entry),
             (Pending::Publish, Reply::Ok(_)) => {}
             (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
                 self.commits(channel, searching, c)?;
@@ -711,6 +746,7 @@ impl Engine {
                 self.fail(Some(channel), e.message);
             }
             Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
+            Pending::Relay(_) => self.relay_refused(),
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
@@ -938,6 +974,7 @@ impl Engine {
             return self.fetch_entries();
         }
         self.caught_up();
+        self.fetched_for_catch_up();
     }
 
     /// The log reaches the server's head: list this device if the log
@@ -1457,6 +1494,14 @@ impl Engine {
             self.idle(channel);
             return Ok(());
         }
+        if self.gossip.hiding {
+            if let Some(Outgoing::Text(_)) = ch.outbox.pop_front() {
+                self.fail(Some(channel), HIDING);
+            } else {
+                ch.outbox.pop_front();
+            }
+            return self.send_next(channel);
+        }
         let control = matches!(next, Outgoing::Control(_));
         let content = match next {
             Outgoing::Text(text) => pb::Content {
@@ -1521,8 +1566,11 @@ impl Engine {
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
+                if let Some(gossip) = opened.gossip.clone() {
+                    self.heard(channel, m.id, opened.device, gossip);
+                }
                 if m.control {
-                    self.keyring_content(channel, m.id, &opened, newest);
+                    self.control_content(channel, m.id, opened, newest);
                 } else if let Some(text) = text_of(&opened.content) {
                     self.events.push(Event::Message(Message {
                         channel,
@@ -1547,6 +1595,16 @@ impl Engine {
                     "A message couldn't be opened, so it isn't shown.",
                 );
             }
+        }
+    }
+
+    /// A control message as it arrives: a request for entries, or their
+    /// delivery (head gossip), or a keyring request or answer.
+    fn control_content(&mut self, channel: Id, id: u64, opened: Opened, newest: u64) {
+        match opened.content.kind.clone() {
+            Some(pb::content::Kind::EntriesRequest(r)) => self.entries_requested(channel, &r),
+            Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
+            _ => self.keyring_content(channel, id, &opened, newest),
         }
     }
 
@@ -1615,6 +1673,8 @@ impl Engine {
         // in it (by the seal key each answer names).
         let mut requests = Vec::new();
         let mut answered = BTreeSet::new();
+        // Heads the texts gossiped, checked once the page is shown.
+        let mut heads = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
                 continue;
@@ -1653,6 +1713,9 @@ impl Engine {
                 Err(_) => continue,
             };
             ch.seen.insert(m.id);
+            if let Some(gossip) = o.gossip.clone() {
+                heads.push((m.id, o.device, gossip));
+            }
             if let Some(text) = text_of(&o.content) {
                 opened.push(Message {
                     channel,
@@ -1668,6 +1731,9 @@ impl Engine {
         }
         opened.sort_by_key(|m| m.id);
         self.events.extend(opened.into_iter().map(Event::Message));
+        for (id, device, gossip) in heads {
+            self.heard(channel, id, device, gossip);
+        }
         let newest = self.tracker.newest(channel).unwrap_or(0);
         for (id, seal_key, request) in requests {
             if !answered.contains(&seal_key) {

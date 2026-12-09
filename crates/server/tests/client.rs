@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use comvoip_client::{Engine, Event, Intent, Keys, Message as Text};
+use comvoip_client::{Engine, Event, Intent, Keys, Message as Text, Notice};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -26,6 +26,58 @@ struct Peer {
     events: Vec<Event>,
     /// Key package requests sent.
     claims: usize,
+    /// The server as this device sees it, misbehaving on demand.
+    double: Double,
+}
+
+/// A server that hides log entries from one device: it stands between
+/// that device's engine and the real server.
+#[derive(Default)]
+struct Double {
+    /// Entries from this sequence on are kept from the device: never
+    /// announced, never supplied, and the head it reports stops before.
+    hide_from: Option<u64>,
+    /// Entries the device gives back are refused rather than passed on.
+    refuse_relays: bool,
+    /// Control messages (keyring and entries traffic) never reach it.
+    drop_control: bool,
+    /// Entries the device gave back, with a vouch.
+    relays: usize,
+}
+
+impl Double {
+    /// The frame the device gets instead of `bytes`, if any.
+    fn incoming(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut frame = pb::ServerFrame::decode(bytes).unwrap();
+        let hidden = |e: &Signed| {
+            let (entry, _) = comvoip_core::community::open_entry(e).unwrap();
+            self.hide_from.is_some_and(|from| entry.sequence >= from)
+        };
+        match &mut frame.frame {
+            Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
+                pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
+                pb::event::Event::Message(m) if self.drop_control && m.control => return None,
+                _ => {}
+            },
+            Some(Frame::Response(pb::Response {
+                result: Some(reply),
+                ..
+            })) => match reply {
+                Reply::Entries(e) => {
+                    e.entries.retain(|x| !hidden(x));
+                    if let (Some(from), Some(head)) = (self.hide_from, &mut e.head) {
+                        head.sequence = head.sequence.min(from - 1);
+                    }
+                }
+                Reply::Messages(page) if self.drop_control => {
+                    page.messages.retain(|m| !m.control);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Some(frame.encode_to_vec())
+    }
 }
 
 fn keys_for(person: &Person, device: &SigningKey, document: Signed) -> Keys {
@@ -67,6 +119,7 @@ impl Peer {
             socket,
             events: Vec::new(),
             claims: 0,
+            double: Double::default(),
         };
         peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
         peer
@@ -77,15 +130,44 @@ impl Peer {
         Self::connect(server, keys, intent).await
     }
 
-    /// Sends what the engine queued.
+    /// Sends what the engine queued, and what it queues on hearing from
+    /// the double.
     async fn flush(&mut self) {
-        let (frames, events) = self.engine.take();
-        self.events.extend(events);
+        loop {
+            let (frames, events) = self.engine.take();
+            self.events.extend(events);
+            if frames.is_empty() {
+                return;
+            }
+            self.send_frames(frames).await;
+        }
+    }
+
+    async fn send_frames(&mut self, frames: Vec<Vec<u8>>) {
         for frame in frames {
-            if let Some(Request::ClaimKeyPackage(_)) =
-                pb::ClientFrame::decode(frame.as_slice()).unwrap().request
-            {
-                self.claims += 1;
+            let decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+            match &decoded.request {
+                Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::SubmitEntry(s)) if s.relay.is_some() => {
+                    self.double.relays += 1;
+                    if self.double.refuse_relays {
+                        let refusal = pb::ServerFrame {
+                            frame: Some(Frame::Response(pb::Response {
+                                request_id: decoded.request_id,
+                                result: Some(Reply::Error(pb::Error {
+                                    code: ErrorCode::NotPermitted.into(),
+                                    message: "refused".into(),
+                                    reference: String::new(),
+                                })),
+                            })),
+                        };
+                        self.engine
+                            .receive(&refusal.encode_to_vec(), now_ms())
+                            .unwrap();
+                        continue;
+                    }
+                }
+                _ => {}
             }
             self.socket
                 .send(WsMessage::Binary(frame.into()))
@@ -134,6 +216,7 @@ impl Peer {
             Ok(message) => {
                 if let WsMessage::Binary(bytes) =
                     message.expect("the connection stays open").unwrap()
+                    && let Some(bytes) = self.double.incoming(&bytes)
                 {
                     self.engine.receive(&bytes, now_ms()).unwrap();
                 }
@@ -622,6 +705,7 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         socket,
         events: Vec::new(),
         claims: 0,
+        double: Double::default(),
     };
     assert!(alice_peer.engine.is_member());
     let missed = alongside(&mut owner_peer, alice_peer.text(general, "while away")).await;
@@ -688,6 +772,7 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         socket,
         events: Vec::new(),
         claims: 0,
+        double: Double::default(),
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
     assert!(got.history);
@@ -743,4 +828,98 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
         .filter(|e| matches!(e, Event::Message(m) if m.text == "said once"))
         .count();
     assert_eq!(shown, 1);
+}
+
+/// The owner adds a channel the server then hides from Bob; Bob is set up
+/// in #general first.
+async fn hidden_from_bob() -> (TestServer, Peer, Peer, u64) {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    bob_peer.double.hide_from = Some(bob_peer.engine.community().unwrap().head_sequence + 1);
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "plans".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.channel_after("plans").await;
+    (server, owner_peer, bob_peer, general)
+}
+
+fn notices(peer: &Peer) -> Vec<&Notice> {
+    peer.events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Notice(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_change_the_server_withholds_is_recovered_from_the_sender_and_given_back() {
+    let (_server, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;
+    // The owner's message carries the head that holds the new channel.
+    owner_peer.send(general, "see the new channel").await;
+    alongside(
+        &mut owner_peer,
+        bob_peer.text(general, "see the new channel"),
+    )
+    .await;
+    alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
+    assert!(bob_peer.double.relays >= 1);
+    assert_eq!(notices(&bob_peer), Vec::<&Notice>::new());
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_a_withheld_change_back_stops_the_member_sending() {
+    let (_server, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;
+    bob_peer.double.refuse_relays = true;
+    owner_peer.send(general, "see the new channel").await;
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::Notice(Notice::HidingChanges)),
+    )
+    .await;
+    bob_peer
+        .engine
+        .send_text(general, "anyone there?", now_ms());
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
+    )
+    .await;
+    assert!(
+        bob_peer
+            .engine
+            .text_channels()
+            .iter()
+            .all(|(_, n)| n != "plans")
+    );
+}
+
+#[tokio::test]
+async fn a_message_whose_sender_cant_show_its_state_is_marked() {
+    let (_server, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;
+    // The owner's answer never reaches Bob.
+    bob_peer.double.drop_control = true;
+    owner_peer.send(general, "see the new channel").await;
+    let text = alongside(
+        &mut owner_peer,
+        bob_peer.text(general, "see the new channel"),
+    )
+    .await;
+    let marked = Event::Notice(Notice::InvalidState {
+        channel: general,
+        id: text.id,
+    });
+    alongside(&mut owner_peer, bob_peer.until(|e| *e == marked)).await;
+    assert_eq!(bob_peer.double.relays, 0);
 }

@@ -218,7 +218,10 @@ type EngineEvent =
   | { type: "changed" }
   | { type: "ready"; channel: number }
   | ({ type: "message"; history: boolean } & ChatMessage)
-  | { type: "failed"; channel: number | null; message: string };
+  | { type: "failed"; channel: number | null; message: string }
+  | { type: "notice"; notice: "hidingChanges" }
+  | { type: "notice"; notice: "invalidState"; channel: number; id: number }
+  | { type: "notice"; notice: "equivocated"; identity: string };
 
 function handle(events: EngineEvent[]) {
   let changed = false;
@@ -256,11 +259,35 @@ function handle(events: EngineEvent[]) {
         }
         changed = true;
         break;
+      case "notice":
+        notice(event);
+        changed = true;
+        break;
     }
   }
   if (changed) {
     screen.view = JSON.parse(session!.view(Date.now())) as View;
     push();
+  }
+}
+
+function notice(event: Extract<EngineEvent, { type: "notice" }>) {
+  switch (event.notice) {
+    case "hidingChanges":
+      screen.notice =
+        "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
+      for (const p of screen.pending) p.failed = true;
+      break;
+    case "invalidState": {
+      const m = screen.messages[event.channel]?.find((x) => x.id === event.id);
+      if (m) m.invalidState = true;
+      break;
+    }
+    case "equivocated": {
+      const who = screen.view?.community?.members.find((x) => x.id === event.identity);
+      screen.notice = `${who?.name ?? "A member"} signed two different versions of one change; this server's version is kept.`;
+      break;
+    }
   }
 }
 

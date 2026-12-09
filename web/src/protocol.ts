@@ -61,6 +61,9 @@ export interface ChatMessage {
   sentAt: number;
   serverTime: number;
   text: string;
+  /// Sent with a community state neither the server nor its sender could
+  /// show.
+  invalidState?: boolean;
 }
 
 export interface PendingMessage {

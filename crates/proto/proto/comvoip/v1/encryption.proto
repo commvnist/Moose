@@ -47,10 +47,12 @@ message Content {
 }
 
 // Asks a member whose message gossiped a head the server did not supply
-// for the log entries after `after`, through `through`.
+// for the log entries after `after`, through `through`. Only the device
+// named answers.
 message EntriesRequest {
   uint64 after = 1;
   uint64 through = 2;
+  bytes device = 3; // the device key of the member asked
 }
 
 // Answers an EntriesRequest: the entries the sender holds in that range,

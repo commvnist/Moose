@@ -13,7 +13,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys};
+use comvoip_client::{Engine, Event, Intent, Keys, Notice};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, suggest_name as suggest};
 use comvoip_core::community::Id;
@@ -365,8 +365,9 @@ impl Session {
 
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "message", channel, id,
-/// sender, sentAt, serverTime, text, history}` or `{type: "failed",
-/// channel, message}`.
+/// sender, sentAt, serverTime, text, history}`, `{type: "failed",
+/// channel, message}` or `{type: "notice", notice: "hidingChanges" |
+/// "invalidState" | "equivocated", channel?, id?, identity?}`.
 fn event_json(event: &Event) -> Value {
     match event {
         Event::SignedIn { member } => json!({"type": "signedIn", "member": member}),
@@ -384,6 +385,15 @@ fn event_json(event: &Event) -> Value {
         }),
         Event::Failed { channel, message } => {
             json!({"type": "failed", "channel": channel, "message": message})
+        }
+        Event::Notice(Notice::HidingChanges) => {
+            json!({"type": "notice", "notice": "hidingChanges"})
+        }
+        Event::Notice(Notice::InvalidState { channel, id }) => {
+            json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})
+        }
+        Event::Notice(Notice::Equivocated { identity }) => {
+            json!({"type": "notice", "notice": "equivocated", "identity": hex(identity)})
         }
     }
 }
