@@ -141,6 +141,15 @@ impl SigningKey {
         PublicKey(self.0.verifying_key().to_bytes())
     }
 
+    /// Signs bytes as they are, with no context string: only for a protocol
+    /// that binds its own labels into what it signs. MLS signs a TLS-encoded
+    /// SignContent whose first byte is the short length prefix of
+    /// `"MLS 1.0 " || label`, never the 'c' (0x63) every context string here
+    /// begins with.
+    pub(crate) fn sign_raw(&self, message: &[u8]) -> [u8; 64] {
+        self.0.sign(message).to_bytes()
+    }
+
     pub fn sign(&self, purpose: Purpose, body: Vec<u8>) -> Signed {
         let signature = self.0.sign(&purpose.signed_bytes(&body));
         Signed {

@@ -50,7 +50,7 @@ pub async fn fresh_database() -> PgPool {
         "comvoip_test_{:016x}",
         u64::from_le_bytes(comvoip_server::random_bytes())
     );
-    sqlx::query(&format!("CREATE DATABASE {name}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
         .execute(&admin)
         .await
         .unwrap();

@@ -18,7 +18,11 @@ zeroize.workspace = true
 opaque-ke.workspace = true
 argon2.workspace = true
 chacha20poly1305.workspace = true
+openmls.workspace = true
+openmls_libcrux_crypto.workspace = true
+openmls_traits.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom.workspace = true
+openmls = { workspace = true, features = ["js"] }
 

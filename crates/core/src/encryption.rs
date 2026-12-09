@@ -1,0 +1,1034 @@
+//! End-to-end encryption for channels and conversations.
+//!
+//! Each channel (and each conversation) is an MLS group (RFC 9420, OpenMLS)
+//! of devices, using the hybrid post-quantum ciphersuite
+//! `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`. A device's MLS
+//! signature key is its device key, and its MLS credential is its device
+//! certificate, so every leaf chains to an identity key.
+//!
+//! Membership follows the community log: a commit carries, in a group
+//! context extension, the log head it was made under, and a device accepts
+//! a commit or a welcome only if its own replay at that head entitles every
+//! device in the resulting group (see [`Readers`]).
+//!
+//! Messages are not MLS application messages. Each epoch yields a 32-byte
+//! epoch key (the MLS exporter, label `comvoip.v1 epoch-key`); a message is
+//! sealed with it (XChaCha20-Poly1305) and signed by the sending device.
+//! Members keep every epoch key they held, and hand them to a new reader
+//! entitled to history as a keyring sealed to that reader alone, so history
+//! stays readable to whom the log allows and to no one else. The cost is
+//! that a message has no forward secrecy within its epoch; every commit
+//! starts a new epoch.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{self as pb, Signed};
+use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::*;
+use openmls_libcrux_crypto::Provider;
+use openmls_traits::signatures::{Signer, SignerError};
+use openmls_traits::types::SignatureScheme;
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::community::{Community, Hash, Id};
+use crate::identity::verify_device_certificate;
+use crate::keys::{PublicKey, Purpose, SigningKey};
+use crate::permissions::Permissions;
+use crate::sealed_box;
+
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+/// The group context extension holding the log head (private-use range).
+const HEAD_EXTENSION: u16 = 0xF0C0;
+const EPOCH_KEY_LABEL: &str = "comvoip.v1 epoch-key";
+const ENVELOPE_CONTEXT: &[u8] = b"comvoip.v1 envelope";
+const KEYRING_LABEL: &[u8] = b"comvoip.v1 keyring";
+/// Largest envelope ciphertext: the server's message limit.
+pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
+/// The AEAD tag added to every ciphertext.
+const TAG_BYTES: usize = 16;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum EncryptionError {
+    #[error("malformed MLS or envelope data")]
+    Malformed,
+    #[error("the device certificate does not belong to this device key")]
+    BadCredential,
+    #[error("a device in the group is not entitled by the log at the commit's head")]
+    NotEntitled,
+    #[error("the commit names no log head, or one this device has not replayed")]
+    UnknownHead,
+    #[error("the message was sealed at epoch {0}, before the group's current one")]
+    StaleEpoch(u64),
+    #[error(
+        "the group has not yet been committed at the newest log entry that changes who can view it"
+    )]
+    BehindLog,
+    #[error("no key for epoch {0}")]
+    NoEpochKey(u64),
+    #[error("the message does not open or its signature does not verify")]
+    BadMessage,
+    #[error("the message seals to more than 64 KiB")]
+    TooLarge,
+    #[error("MLS: {0}")]
+    Mls(String),
+}
+
+fn mls<E: std::fmt::Display>(e: E) -> EncryptionError {
+    EncryptionError::Mls(e.to_string())
+}
+
+/// A log position: the sequence and hash of an accepted entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub sequence: u64,
+    pub hash: Hash,
+}
+
+impl Head {
+    pub fn of(community: &Community) -> Self {
+        Self {
+            sequence: community.head_sequence,
+            hash: community.head_hash,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.sequence.to_be_bytes().to_vec();
+        out.extend_from_slice(&self.hash);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (sequence, hash) = bytes.split_at_checked(8)?;
+        Some(Self {
+            sequence: u64::from_be_bytes(sequence.try_into().ok()?),
+            hash: hash.try_into().ok()?,
+        })
+    }
+}
+
+/// The devices entitled to a group at one log head, each with its
+/// identity, and which identities may also read history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Readers {
+    pub head: Head,
+    pub devices: BTreeMap<PublicKey, PublicKey>,
+    pub history: BTreeSet<PublicKey>,
+}
+
+impl Readers {
+    /// The devices of the members who may view `channel`, as `community`
+    /// replays at its head. `documents` gives each identity's current
+    /// unrevoked device keys (from the newest identity document this
+    /// device holds); identities it does not know contribute the devices
+    /// of the document they joined with.
+    pub fn of_channel(
+        community: &Community,
+        channel: Id,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) -> Self {
+        let mut devices = BTreeMap::new();
+        let mut history = BTreeSet::new();
+        for identity in community.channel_viewers(channel) {
+            let keys = documents(&identity).unwrap_or_else(|| {
+                let document = community.members[&identity].identity.document();
+                document
+                    .devices
+                    .iter()
+                    .filter(|d| !document.revoked.contains(&d.device_key))
+                    .map(|d| d.device_key)
+                    .collect()
+            });
+            for device in keys {
+                devices.insert(device, identity);
+            }
+            if community
+                .channel_permissions(&identity, channel, 0)
+                .contains(Permissions::READ_MESSAGE_HISTORY)
+            {
+                history.insert(identity);
+            }
+        }
+        Self {
+            head: Head::of(community),
+            devices,
+            history,
+        }
+    }
+}
+
+/// The device key as OpenMLS's signer.
+struct DeviceSigner<'a>(&'a SigningKey);
+
+impl Signer for DeviceSigner<'_> {
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        Ok(self.0.sign_raw(payload).to_vec())
+    }
+
+    fn signature_scheme(&self) -> SignatureScheme {
+        SignatureScheme::ED25519
+    }
+}
+
+/// Device certificates already verified, by the SHA-256 of their bytes,
+/// so checking a group of thousands of leaves verifies each certificate
+/// once per device rather than once per commit.
+#[derive(Default)]
+struct Verified(std::cell::RefCell<std::collections::HashMap<[u8; 32], (PublicKey, PublicKey)>>);
+
+impl Verified {
+    /// Who a leaf belongs to: its credential is a device certificate for
+    /// the leaf's signature key.
+    fn leaf_owner(
+        &self,
+        credential: &Credential,
+        signature_key: &[u8],
+    ) -> Result<(PublicKey, PublicKey), EncryptionError> {
+        let basic = BasicCredential::try_from(credential.clone())
+            .map_err(|_| EncryptionError::BadCredential)?;
+        let digest: [u8; 32] = Sha256::digest(basic.identity()).into();
+        let known = self.0.borrow().get(&digest).copied();
+        let (identity, device) = match known {
+            Some(owner) => owner,
+            None => {
+                let certificate =
+                    Signed::decode(basic.identity()).map_err(|_| EncryptionError::BadCredential)?;
+                let owner = certificate_owner(&certificate)?;
+                self.0.borrow_mut().insert(digest, owner);
+                owner
+            }
+        };
+        if device.as_bytes().as_slice() != signature_key {
+            return Err(EncryptionError::BadCredential);
+        }
+        Ok((identity, device))
+    }
+}
+
+/// The identity and device a device certificate names, once its signature
+/// verifies against the identity key inside it.
+fn certificate_owner(certificate: &Signed) -> Result<(PublicKey, PublicKey), EncryptionError> {
+    let body = pb::DeviceCertificate::decode(certificate.body.as_slice())
+        .map_err(|_| EncryptionError::BadCredential)?;
+    let identity =
+        PublicKey::from_bytes(&body.identity_key).map_err(|_| EncryptionError::BadCredential)?;
+    let device = verify_device_certificate(&identity, certificate)
+        .map_err(|_| EncryptionError::BadCredential)?;
+    Ok((identity, device.device_key))
+}
+
+fn capabilities() -> Capabilities {
+    Capabilities::builder()
+        .ciphersuites(vec![CIPHERSUITE])
+        .extensions(vec![ExtensionType::Unknown(HEAD_EXTENSION)])
+        .build()
+}
+
+/// The group context extensions: the head, and the requirement that every
+/// member's leaf supports it, so no device that ignores heads can join.
+fn head_extensions(head: Head) -> Result<Extensions<GroupContext>, EncryptionError> {
+    Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[ExtensionType::Unknown(HEAD_EXTENSION)],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(HEAD_EXTENSION, UnknownExtension(head.encode())),
+    ])
+    .map_err(mls)
+}
+
+fn group_head(extensions: &Extensions<GroupContext>) -> Option<Head> {
+    Head::decode(&extensions.unknown(HEAD_EXTENSION)?.0)
+}
+
+/// Checks every leaf (credential, signature key) of a group state against
+/// `readers`.
+fn check_members(
+    verified: &Verified,
+    members: impl Iterator<Item = (Credential, Vec<u8>)>,
+    readers: &Readers,
+) -> Result<(), EncryptionError> {
+    for (credential, signature_key) in members {
+        let (identity, device) = verified.leaf_owner(&credential, &signature_key)?;
+        if readers.devices.get(&device) != Some(&identity) {
+            return Err(EncryptionError::NotEntitled);
+        }
+    }
+    Ok(())
+}
+
+/// One device's MLS state: its keys and every group it is in.
+pub struct Device {
+    provider: Provider,
+    key: SigningKey,
+    certificate: Signed,
+    identity: PublicKey,
+    verified: Verified,
+}
+
+impl Device {
+    /// A device with its key and the certificate its identity issued it.
+    pub fn new(key: SigningKey, certificate: Signed) -> Result<Self, EncryptionError> {
+        let (identity, device) = certificate_owner(&certificate)?;
+        if device != key.public() {
+            return Err(EncryptionError::BadCredential);
+        }
+        Ok(Self {
+            provider: Provider::new().map_err(mls)?,
+            key,
+            certificate,
+            identity,
+            verified: Verified::default(),
+        })
+    }
+
+    pub fn identity(&self) -> PublicKey {
+        self.identity
+    }
+
+    pub fn device_key(&self) -> PublicKey {
+        self.key.public()
+    }
+
+    fn credential(&self) -> CredentialWithKey {
+        CredentialWithKey {
+            credential: BasicCredential::new(self.certificate.encode_to_vec()).into(),
+            signature_key: self.key.public().to_vec().into(),
+        }
+    }
+
+    /// A fresh key package, for others to add this device to a group.
+    pub fn key_package(&self) -> Result<Vec<u8>, EncryptionError> {
+        let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities())
+            .build(
+                CIPHERSUITE,
+                &self.provider,
+                &DeviceSigner(&self.key),
+                self.credential(),
+            )
+            .map_err(mls)?;
+        MlsMessageOut::from(bundle.key_package().clone())
+            .to_bytes()
+            .map_err(mls)
+    }
+
+    /// Starts a group with this device alone, at `head`.
+    pub fn create_group(&self, group_id: &[u8], head: Head) -> Result<Group, EncryptionError> {
+        let mls = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(group_id))
+            .ciphersuite(CIPHERSUITE)
+            .with_capabilities(capabilities())
+            .with_group_context_extensions(head_extensions(head)?)
+            .use_ratchet_tree_extension(true)
+            .build(&self.provider, &DeviceSigner(&self.key), self.credential())
+            .map_err(mls)?;
+        let mut group = Group {
+            mls,
+            epoch_keys: BTreeMap::new(),
+        };
+        group.keep_epoch_key(&self.provider)?;
+        Ok(group)
+    }
+
+    /// Joins a group from a welcome, if every member it lists is entitled
+    /// at the head the group names. `readers` is asked for that head.
+    pub fn join(
+        &self,
+        welcome: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        let message =
+            MlsMessageIn::tls_deserialize_exact(welcome).map_err(|_| EncryptionError::Malformed)?;
+        let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
+            return Err(EncryptionError::Malformed);
+        };
+        let config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .build();
+        let staged =
+            StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None).map_err(mls)?;
+        let head =
+            group_head(staged.group_context().extensions()).ok_or(EncryptionError::UnknownHead)?;
+        let readers = readers(head)?;
+        if readers.head != head {
+            return Err(EncryptionError::UnknownHead);
+        }
+        check_members(
+            &self.verified,
+            staged.members().map(|m| (m.credential, m.signature_key)),
+            &readers,
+        )?;
+        let mls = staged.into_group(&self.provider).map_err(mls)?;
+        let mut group = Group {
+            mls,
+            epoch_keys: BTreeMap::new(),
+        };
+        group.keep_epoch_key(&self.provider)?;
+        Ok(group)
+    }
+
+    /// Brings a group's membership to `readers`: removes every device no
+    /// longer entitled and adds each entitled device whose key package
+    /// `key_package` supplies (devices it has none for are left for later).
+    /// Returns the commit and, if devices were added, their welcome; or
+    /// nothing when the group already matches. The caller sends the commit
+    /// and, once the server orders it, calls [`Group::merge_own_commit`].
+    pub fn reconcile(
+        &self,
+        group: &mut Group,
+        readers: &Readers,
+        key_package: &dyn Fn(&PublicKey) -> Option<Vec<u8>>,
+    ) -> Result<Option<Commit>, EncryptionError> {
+        let mut present = BTreeSet::new();
+        let mut removals = Vec::new();
+        for member in group.mls.members() {
+            match self
+                .verified
+                .leaf_owner(&member.credential, &member.signature_key)
+            {
+                Ok((identity, device)) if readers.devices.get(&device) == Some(&identity) => {
+                    present.insert(device);
+                }
+                _ => removals.push(member.index),
+            }
+        }
+        let mut adds = Vec::new();
+        for (device, identity) in &readers.devices {
+            if present.contains(device) {
+                continue;
+            }
+            let Some(bytes) = key_package(device) else {
+                continue;
+            };
+            let Ok(package) = verify_key_package(&self.provider, &bytes) else {
+                continue;
+            };
+            let Ok((owner, key)) = self.verified.leaf_owner(
+                package.leaf_node().credential(),
+                package.leaf_node().signature_key().as_slice(),
+            ) else {
+                continue;
+            };
+            if key == *device && owner == *identity {
+                adds.push(package);
+            }
+        }
+        let head_changes = group_head(group.mls.extensions()) != Some(readers.head);
+        if removals.is_empty() && adds.is_empty() && !head_changes {
+            return Ok(None);
+        }
+        let bundle = group
+            .mls
+            .commit_builder()
+            .consume_proposal_store(false)
+            .propose_removals(removals)
+            .propose_adds(adds)
+            .propose_group_context_extensions(head_extensions(readers.head)?)
+            .map_err(mls)?
+            .load_psks(self.provider.storage())
+            .map_err(mls)?
+            .build(
+                self.provider.rand(),
+                self.provider.crypto(),
+                &DeviceSigner(&self.key),
+                |_| true,
+            )
+            .map_err(mls)?
+            .stage_commit(&self.provider)
+            .map_err(mls)?;
+        let (commit, welcome, _) = bundle.into_messages();
+        Ok(Some(Commit {
+            commit: commit.to_bytes().map_err(mls)?,
+            welcome: welcome.map(|w| w.to_bytes()).transpose().map_err(mls)?,
+        }))
+    }
+
+    /// Applies another member's commit, if the head it names is no older
+    /// than the group's, replays in this device's log, and entitles every
+    /// device of the resulting group. `readers` must answer only for the
+    /// head it is given, never for an older one.
+    pub fn process_commit(
+        &self,
+        group: &mut Group,
+        commit: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<(), EncryptionError> {
+        let message =
+            MlsMessageIn::tls_deserialize_exact(commit).map_err(|_| EncryptionError::Malformed)?;
+        let protocol = message
+            .try_into_protocol_message()
+            .map_err(|_| EncryptionError::Malformed)?;
+        let processed = group
+            .mls
+            .process_message(&self.provider, protocol)
+            .map_err(mls)?;
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return Err(EncryptionError::Malformed);
+        };
+        let verdict = (|| {
+            let head = group_head(staged.group_context().extensions())
+                .ok_or(EncryptionError::UnknownHead)?;
+            // A commit may not wind the group back to an older head, which
+            // would re-admit devices a later entry removed.
+            if group_head(group.mls.extensions())
+                .is_some_and(|current| current.sequence > head.sequence)
+            {
+                return Err(EncryptionError::UnknownHead);
+            }
+            let readers = readers(head)?;
+            if readers.head != head {
+                return Err(EncryptionError::UnknownHead);
+            }
+            check_members(
+                &self.verified,
+                staged_members(&group.mls, &staged)?.into_iter(),
+                &readers,
+            )
+        })();
+        // A refused commit leaves the group at its current epoch.
+        verdict?;
+        group
+            .mls
+            .merge_staged_commit(&self.provider, *staged)
+            .map_err(mls)?;
+        if group.mls.is_active() {
+            group.keep_epoch_key(&self.provider)?;
+        }
+        Ok(())
+    }
+
+    /// Seals `content` at the group's current epoch.
+    pub fn seal(
+        &self,
+        group: &Group,
+        content: pb::Content,
+        gossip: Option<Signed>,
+        now: u64,
+    ) -> Result<Vec<u8>, EncryptionError> {
+        let epoch = group.mls.epoch().as_u64();
+        let key = group
+            .epoch_keys
+            .get(&epoch)
+            .ok_or(EncryptionError::NoEpochKey(epoch))?;
+        let group_id = group.mls.group_id().as_slice().to_vec();
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let body = pb::SealedBody {
+            group_id: group_id.clone(),
+            epoch,
+            sent_at: now,
+            content: Some(content),
+            gossip,
+            nonce: nonce.to_vec(),
+        };
+        let sealed = pb::Sealed {
+            body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
+            device_certificate: Some(self.certificate.clone()),
+        };
+        if sealed.encoded_len() + TAG_BYTES > MAX_CIPHERTEXT_BYTES {
+            return Err(EncryptionError::TooLarge);
+        }
+        let mut nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut nonce);
+        let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &sealed.encode_to_vec(),
+                    aad: &envelope_aad(&group_id, epoch),
+                },
+            )
+            .map_err(|_| EncryptionError::BadMessage)?;
+        Ok(pb::Envelope {
+            group_id,
+            epoch,
+            nonce: nonce.to_vec(),
+            ciphertext,
+        }
+        .encode_to_vec())
+    }
+
+    /// Asks for history: returns the request to seal and send, and the
+    /// secret that opens the answer.
+    pub fn keyring_request(&self) -> (KeyringSecret, pb::Content) {
+        let secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let public = x25519_dalek::PublicKey::from(&secret);
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::KeyringRequest(pb::KeyringRequest {
+                seal_key: public.as_bytes().to_vec(),
+            })),
+        };
+        (KeyringSecret(secret), content)
+    }
+
+    /// Answers an opened keyring request with every epoch key this device
+    /// holds for the group, if `readers` (this device's own replay) lets
+    /// the requester's identity read history and lists its device. As with
+    /// [`Group::open_live`], nothing is answered while the group's head is
+    /// older than `newest`, the newest replayed entry that changes who can
+    /// view the channel.
+    pub fn answer_keyring(
+        &self,
+        group: &Group,
+        request: &Opened,
+        readers: &Readers,
+        newest: u64,
+    ) -> Result<pb::Content, EncryptionError> {
+        if group.head().is_none_or(|head| head.sequence < newest) {
+            return Err(EncryptionError::BehindLog);
+        }
+        let Some(pb::content::Kind::KeyringRequest(ask)) = &request.content.kind else {
+            return Err(EncryptionError::Malformed);
+        };
+        if readers.devices.get(&request.device) != Some(&request.identity)
+            || !readers.history.contains(&request.identity)
+        {
+            return Err(EncryptionError::NotEntitled);
+        }
+        let seal_key: [u8; 32] = ask
+            .seal_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| EncryptionError::Malformed)?;
+        let keyring = pb::Keyring {
+            keys: group
+                .epoch_keys
+                .iter()
+                .map(|(epoch, key)| pb::EpochKey {
+                    epoch: *epoch,
+                    key: key.to_vec(),
+                })
+                .collect(),
+        };
+        Ok(pb::Content {
+            kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+                device_key: request.device.to_vec(),
+                request_seal_key: seal_key.to_vec(),
+                sealed_keyring: sealed_box::seal(
+                    KEYRING_LABEL,
+                    &seal_key,
+                    &keyring.encode_to_vec(),
+                ),
+            })),
+        })
+    }
+
+    /// Takes the epoch keys from a delivery answering this device's
+    /// request, sent by a device whose identity `readers` (this device's
+    /// replay) lets read history. Keys for epochs the group already holds
+    /// are kept as they are, so a delivery cannot replace a key this device
+    /// derived.
+    pub fn accept_keyring(
+        &self,
+        group: &mut Group,
+        secret: &KeyringSecret,
+        delivery: &Opened,
+        readers: &Readers,
+    ) -> Result<usize, EncryptionError> {
+        let Some(pb::content::Kind::KeyringDelivery(d)) = &delivery.content.kind else {
+            return Err(EncryptionError::Malformed);
+        };
+        if readers.devices.get(&delivery.device) != Some(&delivery.identity)
+            || !readers.history.contains(&delivery.identity)
+        {
+            return Err(EncryptionError::NotEntitled);
+        }
+        let public = x25519_dalek::PublicKey::from(&secret.0);
+        if d.device_key != self.key.public().to_vec() || d.request_seal_key != public.as_bytes() {
+            return Err(EncryptionError::Malformed);
+        }
+        let keyring =
+            sealed_box::open(KEYRING_LABEL, &secret.0, &d.sealed_keyring).map_err(|e| match e {
+                sealed_box::Unopened::Short => EncryptionError::Malformed,
+                sealed_box::Unopened::Failed => EncryptionError::BadMessage,
+            })?;
+        let keyring =
+            pb::Keyring::decode(keyring.as_slice()).map_err(|_| EncryptionError::Malformed)?;
+        let mut added = 0;
+        for k in keyring.keys {
+            let key: [u8; 32] = k
+                .key
+                .as_slice()
+                .try_into()
+                .map_err(|_| EncryptionError::Malformed)?;
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                group.epoch_keys.entry(k.epoch)
+            {
+                slot.insert(Zeroizing::new(key));
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    /// The whole MLS store, for the caller to keep encrypted at rest.
+    pub fn export_store(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let values = self.provider.storage().values.read().expect("store lock");
+        values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Restores a store exported by [`Device::export_store`].
+    pub fn import_store(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) {
+        let mut values = self.provider.storage().values.write().expect("store lock");
+        values.extend(entries);
+    }
+
+    /// Loads a group from the store, with the epoch keys kept beside it.
+    pub fn load_group(
+        &self,
+        group_id: &[u8],
+        epoch_keys: BTreeMap<u64, [u8; 32]>,
+    ) -> Result<Group, EncryptionError> {
+        let mls = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
+            .map_err(mls)?
+            .ok_or(EncryptionError::Malformed)?;
+        Ok(Group {
+            mls,
+            epoch_keys: epoch_keys
+                .into_iter()
+                .map(|(e, k)| (e, Zeroizing::new(k)))
+                .collect(),
+        })
+    }
+}
+
+/// Every leaf (credential, signature key) a staged commit leaves in the
+/// group, and every leaf it installs.
+fn staged_members(
+    group: &MlsGroup,
+    staged: &StagedCommit,
+) -> Result<Vec<(Credential, Vec<u8>)>, EncryptionError> {
+    let removed: BTreeSet<LeafNodeIndex> = staged
+        .remove_proposals()
+        .map(|p| p.remove_proposal().removed())
+        .collect();
+    let mut members: Vec<_> = group
+        .members()
+        .filter(|m| !removed.contains(&m.index))
+        .map(|m| (m.credential, m.signature_key))
+        .collect();
+    let leaves = staged
+        .add_proposals()
+        .map(|add| add.add_proposal().key_package().leaf_node().clone())
+        .chain(
+            staged
+                .update_proposals()
+                .map(|u| u.update_proposal().leaf_node().clone()),
+        )
+        .chain(staged.update_path_leaf_node().cloned());
+    // A leaf replaced by an update or the committer's path appears in both
+    // its old and new form; both must be entitled.
+    for leaf in leaves {
+        members.push((
+            leaf.credential().clone(),
+            leaf.signature_key().as_slice().to_vec(),
+        ));
+    }
+    Ok(members)
+}
+
+fn verify_key_package(provider: &Provider, bytes: &[u8]) -> Result<KeyPackage, EncryptionError> {
+    let message =
+        MlsMessageIn::tls_deserialize_exact(bytes).map_err(|_| EncryptionError::Malformed)?;
+    let MlsMessageBodyIn::KeyPackage(package) = message.extract() else {
+        return Err(EncryptionError::Malformed);
+    };
+    package
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .map_err(|_| EncryptionError::Malformed)
+}
+
+/// A commit to send, and the welcome for the devices it adds.
+#[derive(Debug)]
+pub struct Commit {
+    pub commit: Vec<u8>,
+    pub welcome: Option<Vec<u8>>,
+}
+
+/// The secret half of a keyring request; used once.
+pub struct KeyringSecret(x25519_dalek::StaticSecret);
+
+/// One device's view of a group, with the epoch keys it holds.
+pub struct Group {
+    mls: MlsGroup,
+    epoch_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+}
+
+/// A message that opened and whose signature verified.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    pub identity: PublicKey,
+    pub device: PublicKey,
+    pub epoch: u64,
+    pub sent_at: u64,
+    pub content: pb::Content,
+    pub gossip: Option<Signed>,
+    /// SHA-256 of the envelope: the message's id.
+    pub id: [u8; 32],
+}
+
+impl Group {
+    pub fn group_id(&self) -> &[u8] {
+        self.mls.group_id().as_slice()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.mls.epoch().as_u64()
+    }
+
+    /// The log head the group was last committed under.
+    pub fn head(&self) -> Option<Head> {
+        group_head(self.mls.extensions())
+    }
+
+    /// Whether this device is still in the group.
+    pub fn is_active(&self) -> bool {
+        self.mls.is_active()
+    }
+
+    /// The (identity, device) of every member.
+    pub fn members(&self) -> Vec<(PublicKey, PublicKey)> {
+        let verified = Verified::default();
+        self.mls
+            .members()
+            .filter_map(|m| verified.leaf_owner(&m.credential, &m.signature_key).ok())
+            .collect()
+    }
+
+    /// The epoch keys, for the caller to keep with the stored group.
+    pub fn epoch_keys(&self) -> BTreeMap<u64, [u8; 32]> {
+        self.epoch_keys.iter().map(|(e, k)| (*e, **k)).collect()
+    }
+
+    /// Applies this device's own commit once the server has ordered it.
+    pub fn merge_own_commit(&mut self, device: &Device) -> Result<(), EncryptionError> {
+        self.mls
+            .merge_pending_commit(&device.provider)
+            .map_err(mls)?;
+        self.keep_epoch_key(&device.provider)
+    }
+
+    /// Drops this device's own commit that the server refused.
+    pub fn discard_own_commit(&mut self, device: &Device) -> Result<(), EncryptionError> {
+        self.mls
+            .clear_pending_commit(device.provider.storage())
+            .map_err(mls)
+    }
+
+    fn keep_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
+        let key = self
+            .mls
+            .export_secret(provider.crypto(), EPOCH_KEY_LABEL, &[], 32)
+            .map_err(mls)?;
+        let key: [u8; 32] = key.try_into().map_err(|_| EncryptionError::Malformed)?;
+        self.epoch_keys.insert(self.epoch(), Zeroizing::new(key));
+        Ok(())
+    }
+
+    /// Opens a message as it arrives: only while the group's head is no
+    /// older than `newest`, the sequence of the newest entry in this
+    /// device's replay that changes who can view the channel; only at the
+    /// group's current epoch; and only from a device in the group now. A
+    /// device removed from the group, still sealing at its last epoch, is
+    /// refused here, and so is every message while the removal's commit has
+    /// not landed. The server accepts a message only at the group's stored
+    /// epoch, so an honest message is never at an older epoch when it
+    /// arrives.
+    pub fn open_live(&self, envelope: &[u8], newest: u64) -> Result<Opened, EncryptionError> {
+        if self.head().is_none_or(|head| head.sequence < newest) {
+            return Err(EncryptionError::BehindLog);
+        }
+        let opened = self.open(envelope)?;
+        if opened.epoch != self.epoch() {
+            return Err(EncryptionError::StaleEpoch(opened.epoch));
+        }
+        // Only the sender's own leaf is checked, so the cost does not grow
+        // with the group.
+        let owner = self
+            .mls
+            .members()
+            .find(|m| m.signature_key == opened.device.as_bytes().as_slice())
+            .and_then(|m| {
+                Verified::default()
+                    .leaf_owner(&m.credential, &m.signature_key)
+                    .ok()
+            });
+        if owner != Some((opened.identity, opened.device)) {
+            return Err(EncryptionError::NotEntitled);
+        }
+        Ok(opened)
+    }
+
+    /// Opens a stored message sealed at any epoch this device holds the key
+    /// of, as history.
+    pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
+        let id: [u8; 32] = Sha256::digest(envelope).into();
+        let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
+        if envelope.group_id != self.group_id() {
+            return Err(EncryptionError::BadMessage);
+        }
+        let key = self
+            .epoch_keys
+            .get(&envelope.epoch)
+            .ok_or(EncryptionError::NoEpochKey(envelope.epoch))?;
+        if envelope.nonce.len() != 24 {
+            return Err(EncryptionError::Malformed);
+        }
+        let plaintext = XChaCha20Poly1305::new(key.as_ref().into())
+            .decrypt(
+                XNonce::from_slice(&envelope.nonce),
+                Payload {
+                    msg: &envelope.ciphertext,
+                    aad: &envelope_aad(&envelope.group_id, envelope.epoch),
+                },
+            )
+            .map_err(|_| EncryptionError::BadMessage)?;
+        let sealed =
+            pb::Sealed::decode(plaintext.as_slice()).map_err(|_| EncryptionError::Malformed)?;
+        let certificate = sealed
+            .device_certificate
+            .ok_or(EncryptionError::Malformed)?;
+        let (identity, device) = certificate_owner(&certificate)?;
+        let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
+        let body = device
+            .verify(Purpose::Message, &signed)
+            .map_err(|_| EncryptionError::BadMessage)?;
+        let body = pb::SealedBody::decode(body).map_err(|_| EncryptionError::Malformed)?;
+        // The signature covers the group and epoch, so a member cannot
+        // replay another's message into another group or epoch.
+        if body.group_id != envelope.group_id || body.epoch != envelope.epoch {
+            return Err(EncryptionError::BadMessage);
+        }
+        Ok(Opened {
+            identity,
+            device,
+            epoch: body.epoch,
+            sent_at: body.sent_at,
+            content: body.content.ok_or(EncryptionError::Malformed)?,
+            gossip: body.gossip,
+            id,
+        })
+    }
+}
+
+fn envelope_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
+    let mut aad = ENVELOPE_CONTEXT.to_vec();
+    aad.extend_from_slice(group_id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+#[cfg(test)]
+mod tests;
+
+/// Measures the operations whose cost grows with group size, in a group
+/// of `size` devices: committing a removal, applying it as another member,
+/// and committing an add (its welcome carries the whole ratchet tree).
+/// `now_ms` reads a clock in milliseconds (the platform's own, so this
+/// runs in WebAssembly too).
+#[doc(hidden)]
+pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, EncryptionError> {
+    let started = now_ms();
+    let devices: Vec<Device> = (0..size + 1)
+        .map(|_| {
+            let (identity, device) = (SigningKey::generate(), SigningKey::generate());
+            let certificate =
+                crate::identity::issue_device_certificate(&identity, device.public(), "bench", 0);
+            Device::new(device, certificate)
+        })
+        .collect::<Result<_, _>>()?;
+    let mut readers = Readers {
+        head: Head {
+            sequence: 1,
+            hash: [1; 32],
+        },
+        devices: devices[..size]
+            .iter()
+            .map(|d| (d.device_key(), d.identity()))
+            .collect(),
+        history: BTreeSet::new(),
+    };
+    let packages: BTreeMap<PublicKey, Vec<u8>> = devices
+        .iter()
+        .map(|d| Ok((d.device_key(), d.key_package()?)))
+        .collect::<Result<_, EncryptionError>>()?;
+    let lookup = |d: &PublicKey| packages.get(d).cloned();
+    let (first, second) = (&devices[0], &devices[1]);
+    let mut group = first.create_group(b"bench", readers.head)?;
+    let commit = first
+        .reconcile(&mut group, &readers, &lookup)?
+        .ok_or(EncryptionError::Malformed)?;
+    group.merge_own_commit(first)?;
+    let welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
+    let mut joined = second.join(&welcome, |_| Ok(readers.clone()))?;
+    let setup_ms = now_ms() - started;
+
+    let mut step = |readers: &Readers| -> Result<(f64, f64), EncryptionError> {
+        let started = now_ms();
+        let commit = first
+            .reconcile(&mut group, readers, &lookup)?
+            .ok_or(EncryptionError::Malformed)?;
+        group.merge_own_commit(first)?;
+        let commit_ms = now_ms() - started;
+        let started = now_ms();
+        second.process_commit(&mut joined, &commit.commit, |_| Ok(readers.clone()))?;
+        Ok((commit_ms, now_ms() - started))
+    };
+    readers.devices.remove(&devices[size - 1].device_key());
+    readers.head = Head {
+        sequence: 2,
+        hash: [2; 32],
+    };
+    let (remove_ms, process_ms) = step(&readers)?;
+    readers
+        .devices
+        .insert(devices[size].device_key(), devices[size].identity());
+    readers.head = Head {
+        sequence: 3,
+        hash: [3; 32],
+    };
+    let (add_ms, _) = step(&readers)?;
+    let message = first.seal(&group, text_content("benchmark"), None, 0)?;
+    let started = now_ms();
+    joined.open_live(&message, readers.head.sequence)?;
+    let open_ms = now_ms() - started;
+    Ok(Benchmark {
+        size,
+        setup_ms,
+        remove_ms,
+        add_ms,
+        process_ms,
+        open_ms,
+    })
+}
+
+fn text_content(body: &str) -> pb::Content {
+    pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: body.into(),
+            reply_to: vec![],
+        })),
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Benchmark {
+    pub size: usize,
+    pub setup_ms: f64,
+    /// Committing a removal.
+    pub remove_ms: f64,
+    /// Committing an add, welcome included.
+    pub add_ms: f64,
+    /// Another member applying the removal.
+    pub process_ms: f64,
+    /// Opening one arriving message as another member.
+    pub open_ms: f64,
+}

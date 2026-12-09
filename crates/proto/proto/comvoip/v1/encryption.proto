@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+// End-to-end encrypted messages. The server stores and relays envelopes;
+// everything inside them is visible only to holders of the group's epoch
+// key, which members derive from MLS and hand to new readers as keyrings.
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+
+// What the server sees: the group, the epoch whose key sealed it, and
+// XChaCha20-Poly1305 ciphertext whose associated data is
+// `"comvoip.v1 envelope" || group_id || epoch (8 bytes, big-endian)`.
+message Envelope {
+  bytes group_id = 1;
+  uint64 epoch = 2;
+  bytes nonce = 3;      // 24 bytes
+  bytes ciphertext = 4; // an encoded Sealed
+}
+
+// The plaintext of an envelope: a body signed by the sending device, and
+// that device's certificate, so any reader of the epoch can tell who sent
+// it without the group's member list of that time.
+message Sealed {
+  Signed body = 1;               // a SealedBody, signed by the device key
+  Signed device_certificate = 2; // a DeviceCertificate
+}
+
+message SealedBody {
+  bytes group_id = 1; // must equal the envelope's
+  uint64 epoch = 2;   // must equal the envelope's
+  uint64 sent_at = 3; // Unix seconds, as the sender's clock says
+  Content content = 4;
+  // The newest community log entry the sender holds that the server has
+  // accepted, so readers learn of changes the server might hide.
+  Signed gossip = 5;
+  bytes nonce = 6; // 16 random bytes: tells two identical sends apart
+}
+
+message Content {
+  oneof kind {
+    Text text = 1;
+    KeyringRequest keyring_request = 2;
+    KeyringDelivery keyring_delivery = 3;
+  }
+}
+
+message Text {
+  string body = 1;
+  bytes reply_to = 2; // the message id replied to, or empty
+}
+
+// Sent by a device new to a group: asks a member to hand over the epoch
+// keys it holds. Answered only for readers entitled to history.
+message KeyringRequest {
+  bytes seal_key = 1; // X25519 public key, 32 bytes, used once
+}
+
+// A keyring sealed to one request's key, so only the requesting device
+// can open it even though the whole group sees the delivery.
+message KeyringDelivery {
+  bytes device_key = 1; // the requesting device
+  bytes request_seal_key = 2;
+  bytes sealed_keyring = 3; // an encoded Keyring, sealed to request_seal_key
+}
+
+message Keyring {
+  repeated EpochKey keys = 1;
+}
+
+message EpochKey {
+  uint64 epoch = 1;
+  bytes key = 2; // 32 bytes
+}

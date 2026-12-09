@@ -1,0 +1,15 @@
+[package]
+name = "comvoip-wasm"
+description = "The ComVOIP core compiled to WebAssembly for the web app's worker"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+comvoip-core.workspace = true
+wasm-bindgen.workspace = true
+js-sys.workspace = true

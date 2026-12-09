@@ -19,6 +19,9 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use crate::identity::RecoveryKey;
+use crate::sealed_box;
+
+const RECOVERY_LABEL: &[u8] = b"comvoip.v1 vault-wrap recovery";
 
 /// OPAQUE as RFC 9807 defines it, on Ristretto255 with SHA-512, the 3DH key
 /// exchange and Argon2id (the crate's defaults: 19 MiB, 2 passes) to
@@ -96,26 +99,20 @@ impl VaultKey {
         Self::from_opened(open(&kek, b"password", wrapped)?)
     }
 
-    /// Seals this key to a recovery key's public X25519 key: an ephemeral
-    /// key agreement, so only the recovery key's holder can open it.
+    /// Seals this key to a recovery key's public X25519 key, so only the
+    /// recovery key's holder can open it.
     pub fn seal_to_recovery(&self, recovery_seal_key: &[u8; 32]) -> Vec<u8> {
-        let ephemeral = x25519_dalek::EphemeralSecret::random_from_rng(rand_core::OsRng);
-        let ephemeral_public = x25519_dalek::PublicKey::from(&ephemeral);
-        let shared = ephemeral.diffie_hellman(&x25519_dalek::PublicKey::from(*recovery_seal_key));
-        let kek = derive(shared.as_bytes(), b"comvoip.v1 vault-wrap recovery");
-        let mut out = ephemeral_public.as_bytes().to_vec();
-        out.extend(seal(&kek, ephemeral_public.as_bytes(), self.0.as_ref()));
-        out
+        sealed_box::seal(RECOVERY_LABEL, recovery_seal_key, self.0.as_ref())
     }
 
     pub fn open_with_recovery(recovery: &RecoveryKey, sealed: &[u8]) -> Result<Self, VaultError> {
-        let (ephemeral, rest) = sealed.split_at_checked(32).ok_or(VaultError::Malformed)?;
-        let ephemeral: [u8; 32] = ephemeral.try_into().expect("split at 32");
-        let shared = recovery
-            .seal_secret()
-            .diffie_hellman(&x25519_dalek::PublicKey::from(ephemeral));
-        let kek = derive(shared.as_bytes(), b"comvoip.v1 vault-wrap recovery");
-        Self::from_opened(open(&kek, &ephemeral, rest)?)
+        let opened = sealed_box::open(RECOVERY_LABEL, &recovery.seal_secret(), sealed).map_err(
+            |e| match e {
+                sealed_box::Unopened::Short => VaultError::Malformed,
+                sealed_box::Unopened::Failed => VaultError::WrongKey,
+            },
+        )?;
+        Self::from_opened(opened)
     }
 
     fn from_opened(opened: Zeroizing<Vec<u8>>) -> Result<Self, VaultError> {
@@ -234,6 +231,13 @@ mod tests {
                 .as_bytes(),
             key.as_bytes()
         );
-        assert!(VaultKey::open_with_recovery(&RecoveryKey::generate(), &sealed).is_err());
+        assert_eq!(
+            VaultKey::open_with_recovery(&RecoveryKey::generate(), &sealed).err(),
+            Some(VaultError::WrongKey)
+        );
+        assert_eq!(
+            VaultKey::open_with_recovery(&recovery, &sealed[..10]).err(),
+            Some(VaultError::Malformed)
+        );
     }
 }

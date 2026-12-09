@@ -1,0 +1,1204 @@
+use super::*;
+use crate::address::Address;
+use crate::community::{Applied, sign_entry};
+use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+use comvoip_proto::v1::community_entry::Change;
+
+/// A person with one device.
+struct Person {
+    identity: SigningKey,
+    device_seed: [u8; 32],
+    certificate: Signed,
+    recovery: RecoveryKey,
+}
+
+impl Person {
+    fn new() -> Self {
+        let identity = SigningKey::generate();
+        let device = SigningKey::generate();
+        let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
+        Self {
+            identity,
+            device_seed: device.to_seed(),
+            certificate,
+            recovery: RecoveryKey::generate(),
+        }
+    }
+
+    fn id(&self) -> PublicKey {
+        self.identity.public()
+    }
+
+    fn device_key(&self) -> PublicKey {
+        SigningKey::from_seed(&self.device_seed).public()
+    }
+
+    fn device(&self) -> Device {
+        Device::new(
+            SigningKey::from_seed(&self.device_seed),
+            self.certificate.clone(),
+        )
+        .unwrap()
+    }
+
+    fn document(&self) -> Signed {
+        sign_document(
+            &self.identity,
+            &DocumentContent {
+                recovery: self.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![self.certificate.clone()],
+                revoked: vec![],
+                version: 1,
+            },
+        )
+    }
+}
+
+struct Log {
+    state: Community,
+    time: u64,
+}
+
+impl Log {
+    fn found(owner: &Person) -> Self {
+        let change = Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(owner.document()),
+        });
+        let first = sign_entry(&owner.identity, 0, None, 1000, change);
+        let (state, _) = Community::found(&first).unwrap();
+        Log { state, time: 1000 }
+    }
+
+    fn by(&mut self, author: &Person, change: Change) -> Applied {
+        self.time += 10;
+        let signed = sign_entry(
+            &author.identity,
+            self.state.head_sequence + 1,
+            Some(self.state.head_hash),
+            self.time,
+            change,
+        );
+        self.state.apply(&signed).unwrap()
+    }
+
+    fn admit(&mut self, owner: &Person, person: &Person) {
+        let code = person.id().to_vec();
+        self.by(
+            owner,
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: crate::community::invite_code_hash(&code).to_vec(),
+                expires_at: 0,
+                max_uses: 0,
+            }),
+        );
+        self.by(
+            person,
+            Change::Join(pb::Join {
+                invite_code: code,
+                identity_document: Some(person.document()),
+            }),
+        );
+    }
+
+    /// The id of a new text channel.
+    fn channel(&mut self, owner: &Person) -> Id {
+        self.by(
+            owner,
+            Change::CreateChannel(pb::CreateChannel {
+                kind: pb::ChannelKind::Text as i32,
+                name: "general".into(),
+                category: 0,
+                topic: String::new(),
+                position: 0,
+            }),
+        );
+        *self.state.channels.keys().max().unwrap()
+    }
+
+    fn readers(&self, channel: Id) -> Readers {
+        Readers::of_channel(&self.state, channel, &|_| None)
+    }
+}
+
+fn text(body: &str) -> pb::Content {
+    pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: body.into(),
+            reply_to: vec![],
+        })),
+    }
+}
+
+fn body(opened: &Opened) -> &str {
+    match &opened.content.kind {
+        Some(pb::content::Kind::Text(t)) => &t.body,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+fn deny_everyone(channel: Id, deny: Permissions) -> Change {
+    Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(channel)),
+        subject: Some(pb::set_overwrite::Subject::Role(crate::community::EVERYONE)),
+        allow: 0,
+        deny: deny.0,
+    })
+}
+
+/// A channel group of the owner and `others`, each joined from the
+/// owner's welcome; returns the owner's group and theirs.
+fn group_of(
+    owner: &Person,
+    others: &[&Person],
+    readers: &Readers,
+) -> (Device, Group, Vec<(Device, Group)>) {
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_group(b"channel-1", readers.head)
+        .unwrap();
+    let devices: Vec<Device> = others.iter().map(|p| p.device()).collect();
+    let packages: BTreeMap<PublicKey, Vec<u8>> = devices
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let Some(commit) = owner_device
+        .reconcile(&mut group, readers, &|d| packages.get(d).cloned())
+        .unwrap()
+    else {
+        assert!(others.is_empty(), "a commit adding the others");
+        return (owner_device, group, vec![]);
+    };
+    group.merge_own_commit(&owner_device).unwrap();
+    let joined = devices
+        .into_iter()
+        .map(|d| {
+            let g = d
+                .join(commit.welcome.as_ref().unwrap(), |_| Ok(readers.clone()))
+                .unwrap();
+            (d, g)
+        })
+        .collect();
+    (owner_device, group, joined)
+}
+
+// -- Readers ------------------------------------------------------------------
+
+#[test]
+fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permission() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    assert_eq!(readers.devices.len(), 3);
+    assert_eq!(readers.devices[&bob.device_key()], bob.id());
+    assert_eq!(readers.history.len(), 3);
+    assert_eq!(readers.head, Head::of(&log.state));
+
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    assert_eq!(readers.devices.len(), 3);
+    assert_eq!(readers.history, BTreeSet::from([owner.id()]));
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: carol.id().to_vec(),
+        }),
+    );
+    let readers = log.readers(channel);
+    assert!(!readers.devices.contains_key(&carol.device_key()));
+
+    // A newer document's devices replace the joined one's.
+    let replacement = SigningKey::generate().public();
+    let readers = Readers::of_channel(&log.state, channel, &|id| {
+        (*id == bob.id()).then(|| vec![replacement])
+    });
+    assert_eq!(readers.devices.get(&replacement), Some(&bob.id()));
+    assert!(!readers.devices.contains_key(&bob.device_key()));
+}
+
+// -- Groups -------------------------------------------------------------------
+
+#[test]
+fn members_added_by_the_log_exchange_messages_signed_by_their_devices() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    assert_eq!(owner_group.epoch(), bob_group.epoch());
+    assert_eq!(bob_group.head(), Some(readers.head));
+    assert_eq!(bob_group.members().len(), 2);
+
+    let sealed = owner_device
+        .seal(&owner_group, text("hi bob"), None, 5000)
+        .unwrap();
+    let opened = bob_group.open(&sealed).unwrap();
+    assert_eq!(body(&opened), "hi bob");
+    assert_eq!(
+        (opened.identity, opened.device),
+        (owner.id(), owner.device_key())
+    );
+    assert_eq!(opened.sent_at, 5000);
+
+    let reply = bob_device.seal(&bob_group, text("hi"), None, 5001).unwrap();
+    assert_eq!(owner_group.open(&reply).unwrap().identity, bob.id());
+
+    // A group with nothing to change makes no commit.
+    let mut owner_group = owner_group;
+    assert!(
+        owner_device
+            .reconcile(&mut owner_group, &readers, &|_| None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_welcome_listing_a_device_the_log_does_not_entitle_is_refused() {
+    let (owner, bob, mallory) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    // The owner's device adds a stranger by claiming readers the log
+    // does not give.
+    let mut forged = log.readers(channel);
+    forged.devices.insert(mallory.device_key(), mallory.id());
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_group(b"channel-1", forged.head)
+        .unwrap();
+    let (bob_device, mallory_device) = (bob.device(), mallory.device());
+    let packages = BTreeMap::from([
+        (bob.device_key(), bob_device.key_package().unwrap()),
+        (mallory.device_key(), mallory_device.key_package().unwrap()),
+    ]);
+    let commit = owner_device
+        .reconcile(&mut group, &forged, &|d| packages.get(d).cloned())
+        .unwrap()
+        .unwrap();
+    let honest = log.readers(channel);
+    let refused = bob_device.join(commit.welcome.as_ref().unwrap(), |_| Ok(honest.clone()));
+    assert_eq!(refused.err(), Some(EncryptionError::NotEntitled));
+}
+
+#[test]
+fn a_welcome_at_a_head_this_device_has_not_replayed_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_group(b"channel-1", readers.head)
+        .unwrap();
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+        .unwrap()
+        .unwrap();
+    // Bob's replay is one entry behind and answers for its own head.
+    let mut behind = readers.clone();
+    behind.head.sequence -= 1;
+    let refused = bob_device.join(commit.welcome.as_ref().unwrap(), |_| Ok(behind.clone()));
+    assert_eq!(refused.err(), Some(EncryptionError::UnknownHead));
+}
+
+#[test]
+fn a_commit_adding_a_device_the_receivers_replay_does_not_entitle_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let epoch = bob_group.epoch();
+
+    // The owner's device claims carol may read, though the log says not.
+    let mut forged = readers.clone();
+    forged.devices.insert(carol.device_key(), carol.id());
+    let package = carol.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &forged, &|_| Some(package.clone()))
+        .unwrap()
+        .unwrap();
+    let refused =
+        bob_device.process_commit(&mut bob_group, &commit.commit, |_| Ok(readers.clone()));
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+    assert_eq!(bob_group.epoch(), epoch);
+}
+
+#[test]
+fn a_removed_device_reads_nothing_sealed_after_its_removal() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None)
+        .unwrap()
+        .unwrap();
+    assert!(commit.welcome.is_none());
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    // Bob's own replay may lag; he applies his removal either way.
+    bob_device
+        .process_commit(&mut bob_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    assert!(!bob_group.is_active());
+    assert_eq!(owner_group.members().len(), 2);
+    assert_eq!(carol_group.head(), Some(after.head));
+
+    let secret = owner_device
+        .seal(&owner_group, text("after bob"), None, 6000)
+        .unwrap();
+    assert_eq!(body(&carol_group.open(&secret).unwrap()), "after bob");
+    assert_eq!(
+        bob_group.open(&secret).unwrap_err(),
+        EncryptionError::NoEpochKey(owner_group.epoch())
+    );
+}
+
+#[test]
+fn a_commit_that_keeps_a_device_the_log_removed_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    // The owner's device commits the new head but keeps bob.
+    let mut stale = after.clone();
+    stale.devices.insert(bob.device_key(), bob.id());
+    let commit = owner_device
+        .reconcile(&mut owner_group, &stale, &|_| None)
+        .unwrap()
+        .unwrap();
+    let refused =
+        carol_device.process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()));
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+}
+
+// -- Messages -----------------------------------------------------------------
+
+#[test]
+fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (_, bob_group) = joined.pop().unwrap();
+    let sealed = owner_device.seal(&owner_group, text("x"), None, 1).unwrap();
+
+    let mut changed = pb::Envelope::decode(sealed.as_slice()).unwrap();
+    *changed.ciphertext.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        bob_group.open(&changed.encode_to_vec()).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+
+    let mut other_group = pb::Envelope::decode(sealed.as_slice()).unwrap();
+    other_group.group_id = b"channel-2".to_vec();
+    assert_eq!(
+        bob_group.open(&other_group.encode_to_vec()).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+
+    // A member who signs with their own device but presents another
+    // device's certificate is caught by the signature.
+    let epoch = owner_group.epoch();
+    let key = owner_group.epoch_keys()[&epoch];
+    let envelope = envelope_by(
+        &key,
+        b"channel-1",
+        epoch,
+        &SigningKey::from_seed(&bob.device_seed),
+        &owner.certificate,
+        text("I am the owner"),
+    );
+    assert_eq!(
+        bob_group.open(&envelope).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+}
+
+#[test]
+fn a_device_refuses_a_certificate_for_another_key_and_a_ciphertext_over_64_kib() {
+    let person = Person::new();
+    let other = SigningKey::generate();
+    assert_eq!(
+        Device::new(other, person.certificate.clone()).err(),
+        Some(EncryptionError::BadCredential)
+    );
+
+    let device = person.device();
+    let group = device
+        .create_group(
+            b"g",
+            Head {
+                sequence: 0,
+                hash: [0; 32],
+            },
+        )
+        .unwrap();
+    // The largest text that seals fills the ciphertext limit exactly; one
+    // byte more is refused.
+    let ciphertext_len = |n: usize| {
+        device
+            .seal(&group, text(&"x".repeat(n)), None, 1)
+            .map(|e| pb::Envelope::decode(e.as_slice()).unwrap().ciphertext.len())
+    };
+    let largest = (0..MAX_CIPHERTEXT_BYTES)
+        .rev()
+        .find(|&n| ciphertext_len(n).is_ok())
+        .unwrap();
+    assert_eq!(ciphertext_len(largest), Ok(MAX_CIPHERTEXT_BYTES));
+    assert_eq!(ciphertext_len(largest + 1), Err(EncryptionError::TooLarge));
+}
+
+// -- History ------------------------------------------------------------------
+
+#[test]
+fn a_new_reader_entitled_to_history_gets_the_keyring_and_reads_older_messages() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[], &readers);
+    let before = owner_device
+        .seal(&owner_group, text("before bob"), None, 1)
+        .unwrap();
+
+    log.admit(&owner, &bob);
+    let after = log.readers(channel);
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()))
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let mut bob_group = bob_device
+        .join(commit.welcome.as_ref().unwrap(), |_| Ok(after.clone()))
+        .unwrap();
+    assert!(matches!(
+        bob_group.open(&before),
+        Err(EncryptionError::NoEpochKey(_))
+    ));
+
+    let (secret, ask) = bob_device.keyring_request();
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    // A request is not answered while the group lags the log.
+    assert_eq!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &after, after.head.sequence + 1)
+            .unwrap_err(),
+        EncryptionError::BehindLog
+    );
+    let answer = owner_device
+        .answer_keyring(&owner_group, &request, &after, after.head.sequence)
+        .unwrap();
+    let delivery = bob_group
+        .open(&owner_device.seal(&owner_group, answer, None, 3).unwrap())
+        .unwrap();
+    assert!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &after)
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(body(&bob_group.open(&before).unwrap()), "before bob");
+}
+
+#[test]
+fn a_keyring_goes_only_to_a_reader_entitled_to_history_and_opens_only_for_its_requester() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, bob_group) = joined.pop().unwrap();
+
+    let (_, ask) = bob_device.keyring_request();
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 1).unwrap())
+        .unwrap();
+    assert_eq!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &readers, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+
+    // With history allowed again, bob is answered; carol, who sees the
+    // delivery too, cannot use it.
+    let mut allowed = readers.clone();
+    allowed.history.insert(bob.id());
+    let (_, ask) = bob_device.keyring_request();
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    let answer = owner_device
+        .answer_keyring(&owner_group, &request, &allowed, readers.head.sequence)
+        .unwrap();
+    let delivery = carol_group
+        .open(&owner_device.seal(&owner_group, answer, None, 3).unwrap())
+        .unwrap();
+    let (carol_secret, _) = carol_device.keyring_request();
+    assert_eq!(
+        carol_device
+            .accept_keyring(&mut carol_group, &carol_secret, &delivery, &allowed)
+            .unwrap_err(),
+        EncryptionError::Malformed
+    );
+}
+
+// -- State ----------------------------------------------------------------------
+
+#[test]
+fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    let sealed = owner_device
+        .seal(&owner_group, text("kept"), None, 1)
+        .unwrap();
+
+    let store = bob_device.export_store();
+    let keys = bob_group.epoch_keys();
+    drop((bob_device, bob_group));
+    let restored = bob.device();
+    restored.import_store(store);
+    let group = restored.load_group(b"channel-1", keys).unwrap();
+    assert_eq!(body(&group.open(&sealed).unwrap()), "kept");
+    assert_eq!(group.members().len(), 2);
+}
+
+/// `cargo test --release -p comvoip-core benchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "takes minutes; run by hand with --release"]
+fn benchmark_3000_leaves() {
+    let start = std::time::Instant::now();
+    let result = benchmark(3000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    println!("{result:?}");
+}
+
+#[test]
+fn the_benchmark_runs_on_a_small_group() {
+    let start = std::time::Instant::now();
+    let result = benchmark(4, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    assert_eq!(result.size, 4);
+}
+
+#[test]
+fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let first_epoch = owner_group.epoch();
+    let original = owner_device
+        .seal(&owner_group, text("old"), None, 1)
+        .unwrap();
+
+    log.admit(&owner, &carol);
+    let after = log.readers(channel);
+    let package = carol.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()))
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    bob_device
+        .process_commit(&mut bob_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+
+    // Bob takes the owner's signed plaintext from the old epoch and seals
+    // it under the new epoch's key, as if the owner had sent it now.
+    let envelope = pb::Envelope::decode(original.as_slice()).unwrap();
+    let old_key = bob_group.epoch_keys()[&first_epoch];
+    let inner = XChaCha20Poly1305::new((&old_key).into())
+        .decrypt(
+            XNonce::from_slice(&envelope.nonce),
+            Payload {
+                msg: &envelope.ciphertext,
+                aad: &envelope_aad(b"channel-1", first_epoch),
+            },
+        )
+        .unwrap();
+    let epoch = bob_group.epoch();
+    let key = bob_group.epoch_keys()[&epoch];
+    let nonce = [9u8; 24];
+    let moved = pb::Envelope {
+        group_id: b"channel-1".to_vec(),
+        epoch,
+        nonce: nonce.to_vec(),
+        ciphertext: XChaCha20Poly1305::new((&key).into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &inner,
+                    aad: &envelope_aad(b"channel-1", epoch),
+                },
+            )
+            .unwrap(),
+    };
+    assert_eq!(
+        owner_group.open(&moved.encode_to_vec()).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+}
+
+#[test]
+fn a_key_package_whose_certificate_names_another_identity_is_not_added() {
+    let (owner, bob, mallory) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    // Mallory certifies bob's device key under her own identity (she
+    // learnt the seed here only to build the package; the point is the
+    // certificate's identity).
+    let bob_key = SigningKey::from_seed(&bob.device_seed);
+    let certificate = issue_device_certificate(&mallory.identity, bob_key.public(), "Stolen", 1);
+    let impostor = Device::new(bob_key, certificate).unwrap();
+    let package = impostor.key_package().unwrap();
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_group(b"channel-1", readers.head)
+        .unwrap();
+    assert!(
+        owner_device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_keyring_cannot_replace_an_epoch_key_the_device_already_holds() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let epoch = bob_group.epoch();
+
+    // A member answers with a wrong key for the current epoch.
+    let (secret, ask) = bob_device.keyring_request();
+    let pb::content::Kind::KeyringRequest(ask) = ask.kind.unwrap() else {
+        unreachable!()
+    };
+    let keyring = pb::Keyring {
+        keys: vec![pb::EpochKey {
+            epoch,
+            key: vec![0; 32],
+        }],
+    };
+    let seal_key: [u8; 32] = ask.seal_key.as_slice().try_into().unwrap();
+    let delivery = pb::Content {
+        kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+            device_key: bob.device_key().to_vec(),
+            request_seal_key: ask.seal_key.clone(),
+            sealed_keyring: sealed_box::seal(KEYRING_LABEL, &seal_key, &keyring.encode_to_vec()),
+        })),
+    };
+    let delivery = bob_group
+        .open(&owner_device.seal(&owner_group, delivery, None, 1).unwrap())
+        .unwrap();
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &readers)
+            .unwrap(),
+        0
+    );
+    let later = owner_device
+        .seal(&owner_group, text("still readable"), None, 2)
+        .unwrap();
+    assert_eq!(body(&bob_group.open(&later).unwrap()), "still readable");
+
+    // A keyring too short to be a sealed box is malformed, not a wrong key.
+    let short = pb::Content {
+        kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+            device_key: bob.device_key().to_vec(),
+            request_seal_key: ask.seal_key.clone(),
+            sealed_keyring: vec![0; 10],
+        })),
+    };
+    let short = bob_group
+        .open(&owner_device.seal(&owner_group, short, None, 3).unwrap())
+        .unwrap();
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &short, &readers)
+            .unwrap_err(),
+        EncryptionError::Malformed
+    );
+}
+
+#[test]
+fn a_leaf_presenting_another_devices_certificate_with_its_own_key_is_not_added() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    // Mallory's key signs a key package that carries bob's certificate.
+    let mallory = SigningKey::generate();
+    let provider = Provider::new().unwrap();
+    let credential = CredentialWithKey {
+        credential: BasicCredential::new(bob.certificate.encode_to_vec()).into(),
+        signature_key: mallory.public().to_vec().into(),
+    };
+    let bundle = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities())
+        .build(CIPHERSUITE, &provider, &DeviceSigner(&mallory), credential)
+        .unwrap();
+    let package = MlsMessageOut::from(bundle.key_package().clone())
+        .to_bytes()
+        .unwrap();
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_group(b"channel-1", readers.head)
+        .unwrap();
+    assert!(
+        owner_device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_commit_naming_an_older_head_than_the_groups_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let before = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &before);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    let removal = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &removal.commit, |_| Ok(after.clone()))
+        .unwrap();
+
+    // A commit back at the head before the kick, re-adding bob. Carol's
+    // replay answers truthfully for that older head.
+    let bob_again = bob.device();
+    let package = bob_again.key_package().unwrap();
+    let rollback = owner_device
+        .reconcile(&mut owner_group, &before, &|_| Some(package.clone()))
+        .unwrap()
+        .unwrap();
+    let epoch = carol_group.epoch();
+    let refused = carol_device.process_commit(&mut carol_group, &rollback.commit, |head| {
+        Ok(if head == before.head {
+            before.clone()
+        } else {
+            after.clone()
+        })
+    });
+    assert_eq!(refused, Err(EncryptionError::UnknownHead));
+    assert_eq!(carol_group.epoch(), epoch);
+    assert_eq!(carol_group.head(), Some(after.head));
+}
+
+#[test]
+fn a_commit_whose_update_path_moves_a_leaf_to_a_device_the_log_does_not_entitle_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    // Bob's identity certifies a new device that his document never lists,
+    // and his leaf moves to it.
+    let unlisted = SigningKey::generate();
+    let certificate = issue_device_certificate(&bob.identity, unlisted.public(), "Unlisted", 2);
+    let credential = CredentialWithKey {
+        credential: BasicCredential::new(certificate.encode_to_vec()).into(),
+        signature_key: unlisted.public().to_vec().into(),
+    };
+    let bundle = bob_group
+        .mls
+        .self_update_with_new_signer(
+            &bob_device.provider,
+            &DeviceSigner(&bob_device.key),
+            NewSignerBundle {
+                signer: &DeviceSigner(&unlisted),
+                credential_with_key: credential,
+            },
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    let (commit, _, _) = bundle.into_messages();
+    let epoch = owner_group.epoch();
+    let refused =
+        owner_device.process_commit(&mut owner_group, &commit.to_bytes().unwrap(), |_| {
+            Ok(readers.clone())
+        });
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+    assert_eq!(owner_group.epoch(), epoch);
+}
+
+/// An envelope at `epoch` of `group`, sealed with `key` and signed by
+/// `signer` presenting `certificate`, built by hand as a device holding a
+/// leaked or stale key could.
+fn envelope_by(
+    key: &[u8; 32],
+    group_id: &[u8],
+    epoch: u64,
+    signer: &SigningKey,
+    certificate: &Signed,
+    content: pb::Content,
+) -> Vec<u8> {
+    let body = pb::SealedBody {
+        group_id: group_id.to_vec(),
+        epoch,
+        sent_at: 1,
+        content: Some(content),
+        gossip: None,
+        nonce: vec![0; 16],
+    };
+    let sealed = pb::Sealed {
+        body: Some(signer.sign(Purpose::Message, body.encode_to_vec())),
+        device_certificate: Some(certificate.clone()),
+    };
+    let nonce = [7u8; 24];
+    let ciphertext = XChaCha20Poly1305::new(key.into())
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &sealed.encode_to_vec(),
+                aad: &envelope_aad(group_id, epoch),
+            },
+        )
+        .unwrap();
+    pb::Envelope {
+        group_id: group_id.to_vec(),
+        epoch,
+        nonce: nonce.to_vec(),
+        ciphertext,
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from_a_current_member()
+{
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    let old_epoch = bob_group.epoch();
+    let old_key = bob_group.epoch_keys()[&old_epoch];
+
+    let live = owner_device
+        .seal(&owner_group, text("now"), None, 1)
+        .unwrap();
+    assert_eq!(
+        body(&carol_group.open_live(&live, readers.head.sequence).unwrap()),
+        "now"
+    );
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    // Until the removal is committed, nothing opens live, even from a
+    // member who stays.
+    assert_eq!(
+        carol_group
+            .open_live(&live, after.head.sequence)
+            .unwrap_err(),
+        EncryptionError::BehindLog
+    );
+    let removal = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &removal.commit, |_| Ok(after.clone()))
+        .unwrap();
+
+    // Bob, never applying his removal, still seals at his last epoch: that
+    // is history, not a live message.
+    let stale = bob_device
+        .seal(&bob_group, text("still here"), None, 2)
+        .unwrap();
+    assert_eq!(
+        carol_group
+            .open_live(&stale, after.head.sequence)
+            .unwrap_err(),
+        EncryptionError::StaleEpoch(old_epoch)
+    );
+    assert_eq!(body(&carol_group.open(&stale).unwrap()), "still here");
+
+    // Holding the current epoch's key (leaked to him) does not make bob a
+    // member.
+    let epoch = carol_group.epoch();
+    let current_key = carol_group.epoch_keys()[&epoch];
+    assert_ne!(current_key, old_key);
+    let leaked = envelope_by(
+        &current_key,
+        b"channel-1",
+        epoch,
+        &SigningKey::from_seed(&bob.device_seed),
+        &bob.certificate,
+        text("let me in"),
+    );
+    assert_eq!(
+        carol_group
+            .open_live(&leaked, after.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+}
+
+#[test]
+fn a_keyring_from_a_member_whose_identity_may_not_read_history_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    assert!(!readers.history.contains(&carol.id()));
+    let (_, _, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    // Carol's replay wrongly lets bob read history, so she answers him.
+    let mut wrong = readers.clone();
+    wrong.history.insert(bob.id());
+    let (secret, ask) = bob_device.keyring_request();
+    let request = carol_group
+        .open(&bob_device.seal(&bob_group, ask, None, 1).unwrap())
+        .unwrap();
+    let answer = carol_device
+        .answer_keyring(&carol_group, &request, &wrong, readers.head.sequence)
+        .unwrap();
+    let delivery = bob_group
+        .open(&carol_device.seal(&carol_group, answer, None, 2).unwrap())
+        .unwrap();
+    let mut entitled = readers.clone();
+    entitled.history.insert(bob.id());
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &entitled)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+    // From a device no longer in the channel, the same.
+    let mut carol_gone = entitled.clone();
+    carol_gone.history.insert(carol.id());
+    carol_gone.devices.remove(&carol.device_key());
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &carol_gone)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+    // Once carol may read history, her keyring is taken.
+    let mut carol_allowed = entitled.clone();
+    carol_allowed.history.insert(carol.id());
+    assert!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &carol_allowed)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_commit_carrying_an_update_proposal_to_a_device_the_log_does_not_entitle_is_refused() {
+    // The API never stores another member's proposal; this builds the case
+    // with OpenMLS directly, as a later proposal path or a hostile client
+    // could, so the receiver's own check is what refuses it.
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    let unlisted = SigningKey::generate();
+    let certificate = issue_device_certificate(&bob.identity, unlisted.public(), "Unlisted", 2);
+    let (proposal, _) = bob_group
+        .mls
+        .propose_self_update_with_new_signer(
+            &bob_device.provider,
+            &DeviceSigner(&bob_device.key),
+            NewSignerBundle {
+                signer: &DeviceSigner(&unlisted),
+                credential_with_key: CredentialWithKey {
+                    credential: BasicCredential::new(certificate.encode_to_vec()).into(),
+                    signature_key: unlisted.public().to_vec().into(),
+                },
+            },
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    let proposal = proposal.to_bytes().unwrap();
+    for (device, group) in [
+        (&owner_device, &mut owner_group),
+        (&carol_device, &mut carol_group),
+    ] {
+        let message = MlsMessageIn::tls_deserialize_exact(proposal.as_slice()).unwrap();
+        let processed = group
+            .mls
+            .process_message(
+                &device.provider,
+                message.try_into_protocol_message().unwrap(),
+            )
+            .unwrap();
+        let ProcessedMessageContent::ProposalMessage(queued) = processed.into_content() else {
+            panic!("expected a proposal");
+        };
+        group
+            .mls
+            .store_pending_proposal(device.provider.storage(), *queued)
+            .unwrap();
+    }
+    let bundle = owner_group
+        .mls
+        .commit_builder()
+        .consume_proposal_store(true)
+        .load_psks(owner_device.provider.storage())
+        .unwrap()
+        .build(
+            owner_device.provider.rand(),
+            owner_device.provider.crypto(),
+            &DeviceSigner(&owner_device.key),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&owner_device.provider)
+        .unwrap();
+    let (commit, _, _) = bundle.into_messages();
+    let epoch = carol_group.epoch();
+    let refused =
+        carol_device.process_commit(&mut carol_group, &commit.to_bytes().unwrap(), |_| {
+            Ok(readers.clone())
+        });
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+    assert_eq!(carol_group.epoch(), epoch);
+}
+
+#[test]
+fn a_live_message_whose_certificate_names_another_identity_for_a_members_device_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (_, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (_, bob_group) = joined.pop().unwrap();
+    // A second identity certifies bob's device key; bob's device signs.
+    let other = SigningKey::generate();
+    let certificate = issue_device_certificate(&other, bob.device_key(), "Laptop", 1);
+    let epoch = owner_group.epoch();
+    let message = envelope_by(
+        &owner_group.epoch_keys()[&epoch],
+        b"channel-1",
+        epoch,
+        &SigningKey::from_seed(&bob.device_seed),
+        &certificate,
+        text("from another identity"),
+    );
+    assert_eq!(
+        bob_group
+            .open_live(&message, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+}

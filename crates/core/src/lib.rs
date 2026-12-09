@@ -7,6 +7,8 @@
 pub mod account;
 pub mod address;
 pub mod community;
+pub mod encryption;
 pub mod identity;
 pub mod keys;
 pub mod permissions;
+mod sealed_box;

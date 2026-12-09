@@ -499,9 +499,9 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
         let database = database.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
-            ))
+            )))
             .execute(&admin)
             .await
             .unwrap();
@@ -521,10 +521,12 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
     // While the database is still unreachable, the head has not moved.
     assert_eq!(owner_client.head().await.sequence, 0);
 
-    sqlx::query(&format!("ALTER DATABASE {database} ALLOW_CONNECTIONS true"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER DATABASE {database} ALLOW_CONNECTIONS true"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
     let pool = comvoip_server::db::connect(&format!(
         "{}/{database}",
         std::env::var("COMVOIP_TEST_DATABASE_URL")
