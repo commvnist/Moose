@@ -698,16 +698,29 @@ impl CommunityService {
         record_presence(&mut conn, identity, ip).await
     }
 
-    /// The latest attestation of each member, newest first, at most
-    /// [`MAX_ATTESTATIONS`]. A removed member's is deleted with them.
+    /// The latest attestation of each current moderator (a member holding
+    /// Kick, Ban or Manage Roles): the only ones a client's trust rests on,
+    /// so other members can't crowd them out. A removed member's is
+    /// deleted with them.
     pub async fn attestations(&self) -> Result<pb::Attestations, Failure> {
-        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
-            "SELECT signer, attestation FROM attestations ORDER BY created_at DESC LIMIT $1",
-        )
-        .bind(MAX_ATTESTATIONS)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(ServerError::from)?;
+        let moderators: Vec<Vec<u8>> = {
+            let guard = self.state.read().await;
+            let c = guard.as_ref().ok_or_else(not_founded)?;
+            c.members
+                .keys()
+                .filter(|m| {
+                    c.base_permissions(m)
+                        .intersects(comvoip_core::gossip::MODERATION)
+                })
+                .map(|m| m.to_vec())
+                .collect()
+        };
+        let rows: Vec<(Vec<u8>, Vec<u8>)> =
+            sqlx::query_as("SELECT signer, attestation FROM attestations WHERE signer = ANY($1)")
+                .bind(&moderators)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(ServerError::from)?;
         let attestations = rows
             .into_iter()
             .filter_map(|(signer, encoded)| {
@@ -852,10 +865,6 @@ impl From<ServerError> for Failure {
         Failure::Server(e)
     }
 }
-
-/// Attestations sent at once: enough for every moderator of a community
-/// this server is sized for.
-const MAX_ATTESTATIONS: i64 = 1_000;
 
 /// Whether `relay` is a vouch for exactly the entry's sequence and hash by
 /// a member both before and after it: so no joiner vouches for their own

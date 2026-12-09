@@ -775,8 +775,8 @@ impl Engine {
             }
             Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
-            // Asked again on the next connection; an attestation of a head
-            // the server lacks is made again once it holds it.
+            // Asked again on the next connection; a refused attestation is
+            // made again at the next hourly one or on reconnecting.
             Pending::Attestations => self.attestations_failed(),
             Pending::Attest(_) => {}
             // Another reader answers it (ALREADY_DONE), or the request is
@@ -1555,6 +1555,8 @@ impl Engine {
     fn send_next(&mut self, channel: Id) -> Result<(), ClientError> {
         let gossip = self.log.last().cloned();
         let held = self.sending_held();
+        let paused = self.paused_for_moderator(channel);
+        let awaiting = self.awaiting_trust(channel);
         let ch = self.channels.get_mut(&channel).expect("synced channel");
         let (Some(group), Some(next)) = (&ch.group, ch.outbox.front()) else {
             self.idle(channel);
@@ -1570,7 +1572,12 @@ impl Engine {
             }
             return self.send_next(channel);
         }
-        if held {
+        if paused && matches!(ch.outbox.front(), Some(Outgoing::Text(_))) {
+            ch.outbox.pop_front();
+            self.fail(Some(channel), PAUSED);
+            return self.send_next(channel);
+        }
+        if held || awaiting {
             // Sent once the server's state is settled.
             self.idle(channel);
             return Ok(());

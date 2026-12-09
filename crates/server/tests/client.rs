@@ -50,6 +50,8 @@ struct Double {
     /// Live messages arrive with their server time lowered by this much
     /// (seconds).
     backdate_s: u64,
+    /// Requests for the stored attestations are never answered.
+    ignore_attestations: bool,
     /// Requests for entries fail as the server failing.
     fail_entries: bool,
     /// Control messages the device sent.
@@ -176,6 +178,7 @@ impl Peer {
             match &decoded.request {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
                 Some(Request::SendMessage(m)) if m.control => self.double.sent_control += 1,
+                Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
                     self.engine
                         .receive(&refuse(ErrorCode::Internal).encode_to_vec(), self.clock())
@@ -1424,4 +1427,113 @@ async fn after_a_week_without_a_moderator_sending_pauses_in_private_channels() {
         bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
     )
     .await;
+}
+
+/// `peer` reconnects from its snapshot with its clock `ahead_ms` ahead and
+/// the server double `double`.
+async fn reconnect(server: &TestServer, peer: Peer, ahead_ms: u64, double: Double) -> Peer {
+    let mut peer = peer;
+    let state = peer.engine.snapshot();
+    peer.socket.close(None).await.unwrap();
+    drop(peer);
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    Peer {
+        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double,
+        clock_ahead_ms: ahead_ms,
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_never_gives_the_stored_attestations_still_gets_the_warning() {
+    let (server, _owner, mut owner_peer, bob_peer, _general) = with_bob().await;
+    let mut bob_peer = reconnect(
+        &server,
+        bob_peer,
+        25 * HOUR_MS,
+        Double {
+            ignore_attestations: true,
+            ..Double::default()
+        },
+    )
+    .await;
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::Notice(Notice::Trust(Trust::Warn))),
+    )
+    .await;
+}
+
+/// Makes `channel` private to the owner and `member`.
+async fn make_private(server: &TestServer, owner: &Person, channel: u64, member: PublicKey) {
+    let (mut admin, _) = Client::login(server, owner).await;
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    for (subject, allow, deny) in [
+        (
+            pb::set_overwrite::Subject::Role(comvoip_core::community::EVERYONE),
+            0,
+            view,
+        ),
+        (pb::set_overwrite::Subject::Member(member.to_vec()), view, 0),
+    ] {
+        let change = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(subject),
+            allow,
+            deny,
+        });
+        let entry = admin.entry(&owner.identity, change).await;
+        admin.submit(entry).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_text_sent_before_the_stored_attestations_load_waits_for_them() {
+    let (server, owner, owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    // A week on, the owner is back and attests; Bob's app restarts and
+    // sends at once.
+    let week = 8 * 24 * HOUR_MS;
+    let mut owner_peer = reconnect(&server, owner_peer, week, Double::default()).await;
+    owner_peer.run_for(Duration::from_secs(2)).await;
+    let mut bob_peer = reconnect(&server, bob_peer, week, Double::default()).await;
+    bob_peer
+        .engine
+        .send_text(general, "back again", bob_peer.clock());
+    alongside(&mut bob_peer, owner_peer.text(general, "back again")).await;
+    assert!(
+        !bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Failed { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_text_sent_before_a_pause_is_known_is_refused_once_it_is() {
+    let (server, owner, mut owner_peer, bob_peer, general) = with_bob().await;
+    make_private(&server, &owner, general, bob_peer.engine.identity()).await;
+    // A week on with no moderator heard from, Bob's app restarts and
+    // sends at once.
+    let mut bob_peer = reconnect(&server, bob_peer, 8 * 24 * HOUR_MS, Double::default()).await;
+    bob_peer
+        .engine
+        .send_text(general, "anyone?", bob_peer.clock());
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
+    )
+    .await;
+    alongside(&mut bob_peer, owner_peer.run_for(Duration::from_secs(2))).await;
+    assert!(
+        !owner_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "anyone?"))
+    );
 }

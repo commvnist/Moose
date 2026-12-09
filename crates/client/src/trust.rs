@@ -20,6 +20,10 @@ use crate::{Engine, Event, Notice, Pending};
 
 /// How often this member attests while online (ms).
 const ATTEST_EVERY_MS: u64 = 60 * 60 * 1000;
+/// How long the stored attestations may take (ms); past this, trust is
+/// judged from those heard, so a server that never answers can't keep the
+/// warning from showing.
+const LOAD_WAIT_MS: u64 = 10_000;
 
 /// Attestation state of one connection.
 #[derive(Debug, Default)]
@@ -28,8 +32,10 @@ pub(crate) struct Attestations {
     latest: BTreeMap<PublicKey, Attested>,
     /// When this member last attested on this connection (ms).
     attested_ms: Option<u64>,
-    /// The stored attestations were asked for on this connection.
+    /// The stored attestations were asked for on this connection, with
+    /// when the answer is due (ms).
     fetched: bool,
+    due_ms: Option<u64>,
     /// Their answer came (or failed): trust is shown only from then, so a
     /// reconnect doesn't flash a warning the stored ones would clear.
     loaded: bool,
@@ -42,6 +48,7 @@ impl Attestations {
     pub(crate) fn reconnected(&mut self) {
         self.attested_ms = None;
         self.fetched = false;
+        self.due_ms = None;
         self.loaded = false;
     }
 }
@@ -55,10 +62,19 @@ impl Engine {
         }
         if !self.attestations.fetched {
             self.attestations.fetched = true;
+            self.attestations.due_ms = Some(self.now_ms + LOAD_WAIT_MS);
             self.request(
                 Pending::Attestations,
                 Request::GetAttestations(pb::GetAttestations {}),
             );
+        }
+        if !self.attestations.loaded
+            && self
+                .attestations
+                .due_ms
+                .is_some_and(|due| self.now_ms >= due)
+        {
+            self.update_trust_loaded();
         }
         let due = self
             .attestations
@@ -107,8 +123,7 @@ impl Engine {
     /// The server couldn't give the stored attestations: trust is judged
     /// from those heard so far.
     pub(crate) fn attestations_failed(&mut self) {
-        self.attestations.loaded = true;
-        self.update_trust();
+        self.update_trust_loaded();
     }
 
     /// The stored attestations: judged together, once all are in.
@@ -121,8 +136,14 @@ impl Engine {
             };
             self.heard_attestation(signer, &signed);
         }
+        self.update_trust_loaded();
+    }
+
+    fn update_trust_loaded(&mut self) {
+        // Judged before held texts are sealed.
         self.attestations.loaded = true;
         self.update_trust();
+        self.trust_loaded();
     }
 
     /// The trust the log has now, if this device is a member.
@@ -156,8 +177,38 @@ impl Engine {
         }
     }
 
-    /// Whether sending in `channel` waits for a moderator.
+    /// Whether a text for `channel` waits to be sealed until the stored
+    /// attestations load: only in channels @everyone can't view, where a
+    /// pause could apply.
+    pub(crate) fn awaiting_trust(&self, channel: Id) -> bool {
+        !self.attestations.loaded
+            && self
+                .community
+                .as_ref()
+                .is_some_and(|c| !c.everyone_may_view(channel))
+    }
+
+    /// Texts held for the stored attestations go (or fail) now.
+    fn trust_loaded(&mut self) {
+        self.attestations.loaded = true;
+        let queued: Vec<Id> = self
+            .channels
+            .iter()
+            .filter(|(_, ch)| !ch.outbox.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for channel in queued {
+            self.sync_channel(channel);
+        }
+    }
+
+    /// Whether sending in `channel` waits for a moderator. Not before the
+    /// stored attestations have loaded: a text queued meanwhile is checked
+    /// when it is sealed.
     pub(crate) fn paused_for_moderator(&self, channel: Id) -> bool {
+        if !self.attestations.loaded {
+            return false;
+        }
         match (self.trust(), &self.community) {
             (Some(trust), Some(c)) => gossip::sending_paused(c, channel, trust),
             _ => false,
@@ -185,6 +236,10 @@ impl Engine {
             .map(|after| (since + after + 1) * 1000)
             .find(|&at| at > self.now_ms);
         let attest = self.attestations.attested_ms.map(|at| at + ATTEST_EVERY_MS);
-        change.into_iter().chain(attest).min()
+        let load = self
+            .attestations
+            .due_ms
+            .filter(|_| !self.attestations.loaded);
+        change.into_iter().chain(attest).chain(load).min()
     }
 }

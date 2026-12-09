@@ -118,8 +118,8 @@ message EntryAccepted {
   bytes hash = 2;
 }
 
-// Members only: the latest attestation of each member, newest first, at
-// most 1,000.
+// Members only: the latest attestation of each current moderator (a
+// member holding Kick, Ban or Manage Roles).
 message GetAttestations {}
 
 message Attestations {

@@ -305,6 +305,20 @@ async fn a_member_attests_only_a_head_this_server_holds() {
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotAMember);
 
+    // A member who moderates nothing attests too, but only moderators'
+    // attestations are given out, so no number of members crowds them out.
+    let entry = owner_client.entry(&owner.identity, invite(b"bob")).await;
+    owner_client.submit(entry).await.unwrap();
+    let bob = Person::new();
+    let (mut bob_client, _) = Client::login(&server, &bob).await;
+    let entry = bob_client.entry(&bob.identity, join(&bob, b"bob")).await;
+    bob_client.submit(entry).await.unwrap();
+    let joined = Community::replay(&bob_client.entries().await.unwrap()).unwrap();
+    bob_client
+        .request(attest(sign_attestation(&bob.identity, &joined, now() + 60)))
+        .await
+        .unwrap();
+
     // Members read the kept attestations; others don't.
     let Reply::Attestations(kept) = owner_client
         .request(Request::GetAttestations(pb::GetAttestations {}))
