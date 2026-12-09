@@ -74,9 +74,9 @@ Chosen stack, in order of how expensive each layer is to reverse:
 12. **Packaging: OCI images and one Docker Compose file (app server, PostgreSQL, Valkey, LiveKit, Caddy for automatic TLS certificates).** A Helm chart can follow from the same images once someone needs Kubernetes.
 13. **Android push: content-free wake-up pushes through FCM, with UnifiedPush as an option** for operators who want no Google dependency; a push carries no message content or sender.
 
-### Performance targets (proposed)
+### Performance targets
 
-Proposed until the owner confirms them; each is measured by a load test before the feature ships.
+Confirmed by the owner (2026-12-09); each is measured by a load test before the feature ships.
 
 * A 20-person video call (720p simulcast, every camera on) runs on one LiveKit node of 4 vCPUs with no participant's outbound packet loss above 2%.
 * A text message reaches every online member's device within 300 ms at the 95th percentile, measured on one host, with 1,000 connected devices.
