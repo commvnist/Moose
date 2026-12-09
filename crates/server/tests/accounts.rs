@@ -1,0 +1,979 @@
+//! Home accounts end to end: passkeys, passwords (OPAQUE), admission,
+//! sessions, the vault and identity documents, against a real PostgreSQL.
+//!
+//! Set COMVOIP_TEST_DATABASE_URL as for the gateway tests.
+
+mod common;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::*;
+use comvoip_core::account::Suite;
+use opaque_ke::{
+    ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+    ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
+};
+use serde_json::{Value, json};
+use webauthn_authenticator_rs::WebauthnAuthenticator;
+use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+use webauthn_rs::prelude::{
+    CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse, Url,
+};
+
+const ORIGIN: &str = "http://localhost";
+
+async fn server() -> TestServer {
+    TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+    })
+    .await
+}
+
+/// A founded server, its owner's gateway connection, and an invite with
+/// `max_uses` (0: unlimited) under `code`.
+async fn founded_with_invite(code: &[u8], max_uses: u32) -> (TestServer, Person, Client) {
+    let server = server().await;
+    let owner = Person::new();
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let token = server.claim_token.clone().unwrap();
+    client
+        .submit_with_token(found(&owner), &token)
+        .await
+        .unwrap();
+    let change = Change::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        expires_at: 0,
+        max_uses,
+    });
+    let entry = client.entry(&owner.identity, change).await;
+    client.submit(entry).await.unwrap();
+    (server, owner, client)
+}
+
+struct Http {
+    base: String,
+    client: reqwest::Client,
+}
+
+#[derive(Debug)]
+struct HttpReply {
+    status: u16,
+    body: Value,
+}
+
+impl HttpReply {
+    fn code(&self) -> &str {
+        self.body["code"].as_str().unwrap_or("")
+    }
+}
+
+impl Http {
+    fn new(server: &TestServer) -> Self {
+        Self {
+            base: format!("http://{}", server.addr),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> HttpReply {
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        HttpReply { status, body }
+    }
+
+    async fn post(&self, path: &str, body: Value) -> HttpReply {
+        self.send(self.client.post(format!("{}{path}", self.base)).json(&body))
+            .await
+    }
+
+    async fn get_as(&self, path: &str, token: &str) -> HttpReply {
+        self.send(
+            self.client
+                .get(format!("{}{path}", self.base))
+                .bearer_auth(token),
+        )
+        .await
+    }
+
+    async fn put_as(&self, path: &str, token: &str, body: Value) -> HttpReply {
+        self.send(
+            self.client
+                .put(format!("{}{path}", self.base))
+                .bearer_auth(token)
+                .json(&body),
+        )
+        .await
+    }
+
+    async fn post_as(&self, path: &str, token: &str) -> HttpReply {
+        self.send(
+            self.client
+                .post(format!("{}{path}", self.base))
+                .bearer_auth(token),
+        )
+        .await
+    }
+}
+
+/// A new account's identity document naming `name@chat.example`.
+fn new_account(person: &Person, name: &str) -> Value {
+    let document = person.document_at(&format!("{name}@{DOMAIN}"), 1);
+    json!({
+        "identity_document": B64.encode(document.encode_to_vec()),
+        "vault": [{ "item": "keys/vault", "ciphertext": B64.encode(b"wrapped vault key") }],
+    })
+}
+
+/// A device's passkey, with the user handle the server gave it (the soft
+/// authenticator keeps no resident credentials, so the test supplies it).
+struct Passkey {
+    authenticator: SoftPasskey,
+    credential_id: Vec<u8>,
+    user_handle: Vec<u8>,
+}
+
+async fn passkey_register(
+    http: &Http,
+    name: &str,
+    person: &Person,
+    admission: Value,
+) -> Result<(Passkey, String), HttpReply> {
+    let mut start = json!({ "name": name, "display_name": "Alice" });
+    start
+        .as_object_mut()
+        .unwrap()
+        .extend(admission.as_object().unwrap().clone());
+    let started = http.post("/v1/account/passkey/register/start", start).await;
+    if started.status != 200 {
+        return Err(started);
+    }
+    let options: CreationChallengeResponse =
+        serde_json::from_value(started.body["options"].clone()).unwrap();
+    assert_eq!(
+        started.body["options"]["publicKey"]["authenticatorSelection"]["residentKey"],
+        "required"
+    );
+    let user_handle = options.public_key.user.id.to_vec();
+    // The soft authenticator keeps no resident credentials and refuses a
+    // request for one; a browser's passkey provider honours it.
+    let mut options = options;
+    if let Some(selection) = options.public_key.authenticator_selection.as_mut() {
+        selection.resident_key = Some(webauthn_rs_proto::ResidentKeyRequirement::Discouraged);
+        selection.require_resident_key = false;
+    }
+    let mut authenticator = SoftPasskey::new(true);
+    let credential = authenticator
+        .do_registration(Url::parse(ORIGIN).unwrap(), options)
+        .unwrap();
+    let credential_id = credential.raw_id.to_vec();
+    let finished = http
+        .post(
+            "/v1/account/passkey/register/finish",
+            json!({
+                "ceremony": started.body["ceremony"],
+                "credential": credential,
+                "account": new_account(person, name),
+            }),
+        )
+        .await;
+    if finished.status != 200 {
+        return Err(finished);
+    }
+    let token = finished.body["token"].as_str().unwrap().to_string();
+    Ok((
+        Passkey {
+            authenticator,
+            credential_id,
+            user_handle,
+        },
+        token,
+    ))
+}
+
+async fn passkey_login(http: &Http, passkey: &mut Passkey) -> HttpReply {
+    let user_handle = passkey.user_handle.clone();
+    passkey_login_as(http, passkey, user_handle).await
+}
+
+/// Signs in, with the authenticator claiming `user_handle`.
+async fn passkey_login_as(http: &Http, passkey: &mut Passkey, user_handle: Vec<u8>) -> HttpReply {
+    let started = http
+        .post("/v1/account/passkey/login/start", json!({}))
+        .await;
+    assert_eq!(started.status, 200, "{:?}", started.body);
+    let mut options: RequestChallengeResponse =
+        serde_json::from_value(started.body["options"].clone()).unwrap();
+    // A browser finds the resident credential itself; the soft authenticator
+    // needs to be told which one.
+    assert!(options.public_key.allow_credentials.is_empty());
+    options.public_key.allow_credentials = vec![webauthn_rs_proto::AllowCredentials {
+        type_: "public-key".into(),
+        id: passkey.credential_id.clone(),
+        transports: None,
+    }];
+    let mut credential: PublicKeyCredential = passkey
+        .authenticator
+        .do_authentication(Url::parse(ORIGIN).unwrap(), options)
+        .unwrap();
+    credential.response.user_handle = Some(user_handle);
+    http.post(
+        "/v1/account/passkey/login/finish",
+        json!({ "ceremony": started.body["ceremony"], "credential": credential }),
+    )
+    .await
+}
+
+async fn password_register(
+    http: &Http,
+    name: &str,
+    password: &str,
+    person: &Person,
+    admission: Value,
+) -> HttpReply {
+    let mut rng = rand_core::OsRng;
+    let client = ClientRegistration::<Suite>::start(&mut rng, password.as_bytes()).unwrap();
+    let mut start = json!({ "name": name, "request": B64.encode(client.message.serialize()) });
+    start
+        .as_object_mut()
+        .unwrap()
+        .extend(admission.as_object().unwrap().clone());
+    let started = http
+        .post("/v1/account/password/register/start", start)
+        .await;
+    if started.status != 200 {
+        return started;
+    }
+    let response = RegistrationResponse::<Suite>::deserialize(
+        &B64.decode(started.body["response"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let finished = client
+        .state
+        .finish(
+            &mut rng,
+            password.as_bytes(),
+            response,
+            ClientRegistrationFinishParameters::default(),
+        )
+        .unwrap();
+    http.post(
+        "/v1/account/password/register/finish",
+        json!({
+            "ceremony": started.body["ceremony"],
+            "upload": B64.encode(finished.message.serialize()),
+            "account": new_account(person, name),
+        }),
+    )
+    .await
+}
+
+/// Signs in with a password. A wrong password fails on the device, as
+/// OPAQUE does, before anything is sent: the device then sends a random
+/// finalization so the server sees a failed attempt.
+async fn password_login(http: &Http, name: &str, password: &str) -> HttpReply {
+    let mut rng = rand_core::OsRng;
+    let client = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).unwrap();
+    let started = http
+        .post(
+            "/v1/account/password/login/start",
+            json!({ "name": name, "request": B64.encode(client.message.serialize()) }),
+        )
+        .await;
+    if started.status != 200 {
+        return started;
+    }
+    let response = CredentialResponse::<Suite>::deserialize(
+        &B64.decode(started.body["response"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let finalization = match client.state.finish(
+        &mut rng,
+        password.as_bytes(),
+        response,
+        ClientLoginFinishParameters::default(),
+    ) {
+        Ok(finished) => finished.message.serialize().to_vec(),
+        // The finalization of some other successful exchange: well formed
+        // but not this one's.
+        Err(_) => other_finalization(),
+    };
+    http.post(
+        "/v1/account/password/login/finish",
+        json!({ "ceremony": started.body["ceremony"], "finalization": B64.encode(finalization) }),
+    )
+    .await
+}
+
+fn other_finalization() -> Vec<u8> {
+    use opaque_ke::{ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup};
+    let mut rng = rand_core::OsRng;
+    let setup = ServerSetup::<Suite>::new(&mut rng);
+    let reg = ClientRegistration::<Suite>::start(&mut rng, b"x").unwrap();
+    let response = ServerRegistration::<Suite>::start(&setup, reg.message, b"x").unwrap();
+    let upload = reg
+        .state
+        .finish(&mut rng, b"x", response.message, Default::default())
+        .unwrap();
+    let record = ServerRegistration::finish(upload.message);
+    let login = ClientLogin::<Suite>::start(&mut rng, b"x").unwrap();
+    let server = ServerLogin::start(
+        &mut rng,
+        &setup,
+        Some(record),
+        login.message,
+        b"x",
+        ServerLoginParameters::default(),
+    )
+    .unwrap();
+    login
+        .state
+        .finish(&mut rng, b"x", server.message, Default::default())
+        .unwrap()
+        .message
+        .serialize()
+        .to_vec()
+}
+
+fn claim(server: &TestServer) -> Value {
+    json!({ "claim_token": server.claim_token.clone().unwrap() })
+}
+
+fn invite_admission(code: &[u8]) -> Value {
+    json!({ "invite_code": B64.encode(code) })
+}
+
+// -- Tests ----------------------------------------------------------------
+
+#[tokio::test]
+async fn the_setup_link_makes_a_passkey_account_that_signs_in_and_out() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let alice = Person::new();
+    let (mut passkey, token) = passkey_register(&http, "Alice", &alice, claim(&server))
+        .await
+        .unwrap();
+
+    // The name is stored in its canonical form.
+    let me = http.get_as("/v1/account/me", &token).await;
+    assert_eq!(me.status, 200);
+    assert_eq!(me.body["name"], "alice");
+    assert_eq!(me.body["identity_key"], B64.encode(alice.id().to_vec()));
+
+    // The credential presented under a user handle not its own fails.
+    let wrong = passkey_login_as(&http, &mut passkey, vec![7; 16]).await;
+    assert_eq!((wrong.status, wrong.code()), (401, "BAD_SIGNATURE"));
+
+    let signed_in = passkey_login(&http, &mut passkey).await;
+    assert_eq!(signed_in.status, 200, "{:?}", signed_in.body);
+    assert_eq!(signed_in.body["name"], "alice");
+    let second = signed_in.body["token"].as_str().unwrap().to_string();
+
+    // Signing out ends that session only.
+    assert_eq!(
+        http.post_as("/v1/account/sign-out", &second).await.status,
+        204
+    );
+    let gone = http.get_as("/v1/account/me", &second).await;
+    assert_eq!((gone.status, gone.code()), (401, "NOT_AUTHENTICATED"));
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
+}
+
+#[tokio::test]
+async fn the_setup_link_makes_only_the_first_account() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let admission = claim(&server);
+    password_register(
+        &http,
+        "owner",
+        "pw-owner-1",
+        &Person::new(),
+        admission.clone(),
+    )
+    .await;
+    let second = password_register(&http, "mallory", "pw", &Person::new(), admission).await;
+    assert_eq!((second.status, second.code()), (403, "NOT_PERMITTED"));
+}
+
+#[tokio::test]
+async fn an_account_needs_an_invite_or_the_setup_link() {
+    let (server, _, _) = founded_with_invite(b"welcome", 0).await;
+    let http = Http::new(&server);
+    let none = password_register(&http, "bob", "pw", &Person::new(), json!({})).await;
+    assert_eq!((none.status, none.code()), (403, "NOT_PERMITTED"));
+    let wrong = password_register(
+        &http,
+        "bob",
+        "pw",
+        &Person::new(),
+        invite_admission(b"nope"),
+    )
+    .await;
+    assert_eq!((wrong.status, wrong.code()), (403, "NOT_FOUND"));
+    // Founding deleted the claim token.
+    let stale = password_register(
+        &http,
+        "bob",
+        "pw",
+        &Person::new(),
+        json!({ "claim_token": server.claim_token.clone().unwrap() }),
+    )
+    .await;
+    assert_eq!(stale.status, 403);
+    let ok = password_register(
+        &http,
+        "bob",
+        "pw",
+        &Person::new(),
+        invite_admission(b"welcome"),
+    )
+    .await;
+    assert_eq!(ok.status, 200, "{:?}", ok.body);
+}
+
+#[tokio::test]
+async fn an_invite_makes_no_more_accounts_than_it_has_uses() {
+    let (server, _, _) = founded_with_invite(b"two", 2).await;
+    let http = Http::new(&server);
+    for name in ["bob", "carol"] {
+        let made =
+            password_register(&http, name, "pw", &Person::new(), invite_admission(b"two")).await;
+        assert_eq!(made.status, 200, "{:?}", made.body);
+    }
+    let third = password_register(
+        &http,
+        "dave",
+        "pw",
+        &Person::new(),
+        invite_admission(b"two"),
+    )
+    .await;
+    assert_eq!((third.status, third.code()), (403, "NOT_PERMITTED"));
+}
+
+#[tokio::test]
+async fn a_password_signs_in_and_a_wrong_one_or_unknown_name_fails_alike() {
+    let (server, _, _) = founded_with_invite(b"welcome", 0).await;
+    let http = Http::new(&server);
+    let made = password_register(
+        &http,
+        "bob",
+        "correct horse",
+        &Person::new(),
+        invite_admission(b"welcome"),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{:?}", made.body);
+
+    let ok = password_login(&http, "Bob", "correct horse").await;
+    assert_eq!(ok.status, 200, "{:?}", ok.body);
+    assert_eq!(ok.body["name"], "bob");
+    let token = ok.body["token"].as_str().unwrap();
+    assert_eq!(http.get_as("/v1/account/me", token).await.status, 200);
+
+    let wrong = password_login(&http, "bob", "battery staple").await;
+    let unknown = password_login(&http, "nobody", "correct horse").await;
+    assert_eq!((wrong.status, wrong.code()), (401, "BAD_SIGNATURE"));
+    assert_eq!((unknown.status, unknown.code()), (401, "BAD_SIGNATURE"));
+    assert_eq!(wrong.body["message"], unknown.body["message"]);
+}
+
+#[tokio::test]
+async fn a_taken_name_is_refused_in_any_letter_case() {
+    let (server, _, _) = founded_with_invite(b"welcome", 0).await;
+    let http = Http::new(&server);
+    let first = password_register(
+        &http,
+        "bob",
+        "pw",
+        &Person::new(),
+        invite_admission(b"welcome"),
+    )
+    .await;
+    assert_eq!(first.status, 200);
+    let again = password_register(
+        &http,
+        "BOB",
+        "pw",
+        &Person::new(),
+        invite_admission(b"welcome"),
+    )
+    .await;
+    assert_eq!((again.status, again.code()), (409, "ENTRY_REFUSED"));
+}
+
+#[tokio::test]
+async fn a_ceremony_finishes_once() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let mut rng = rand_core::OsRng;
+    let client = ClientRegistration::<Suite>::start(&mut rng, b"pw").unwrap();
+    let mut start = json!({ "name": "owner", "request": B64.encode(client.message.serialize()) });
+    start
+        .as_object_mut()
+        .unwrap()
+        .extend(claim(&server).as_object().unwrap().clone());
+    let started = http
+        .post("/v1/account/password/register/start", start)
+        .await;
+    let response = RegistrationResponse::<Suite>::deserialize(
+        &B64.decode(started.body["response"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let upload = client
+        .state
+        .finish(&mut rng, b"pw", response, Default::default())
+        .unwrap();
+    let finish = json!({
+        "ceremony": started.body["ceremony"],
+        "upload": B64.encode(upload.message.serialize()),
+        "account": new_account(&Person::new(), "owner"),
+    });
+    let first = http
+        .post("/v1/account/password/register/finish", finish.clone())
+        .await;
+    assert_eq!(first.status, 200, "{:?}", first.body);
+    let second = http
+        .post("/v1/account/password/register/finish", finish)
+        .await;
+    assert_eq!((second.status, second.code()), (400, "NOT_FOUND"));
+}
+
+#[tokio::test]
+async fn the_identity_document_must_name_the_account_here() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let person = Person::new();
+    let mut rng = rand_core::OsRng;
+    let client = ClientRegistration::<Suite>::start(&mut rng, b"pw").unwrap();
+    let mut start = json!({ "name": "owner", "request": B64.encode(client.message.serialize()) });
+    start
+        .as_object_mut()
+        .unwrap()
+        .extend(claim(&server).as_object().unwrap().clone());
+    let started = http
+        .post("/v1/account/password/register/start", start)
+        .await;
+    let response = RegistrationResponse::<Suite>::deserialize(
+        &B64.decode(started.body["response"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let upload = client
+        .state
+        .finish(&mut rng, b"pw", response, Default::default())
+        .unwrap();
+    let elsewhere = person.document_at("owner@other.example", 1);
+    let refused = http
+        .post(
+            "/v1/account/password/register/finish",
+            json!({
+                "ceremony": started.body["ceremony"],
+                "upload": B64.encode(upload.message.serialize()),
+                "account": { "identity_document": B64.encode(elsewhere.encode_to_vec()) },
+            }),
+        )
+        .await;
+    assert_eq!((refused.status, refused.code()), (400, "MALFORMED"));
+    assert_eq!(
+        refused.body["message"],
+        "The identity document must name owner@chat.example."
+    );
+}
+
+#[tokio::test]
+async fn the_vault_keeps_versions_and_returns_the_current_item_on_conflict() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+
+    let list = http.get_as("/v1/account/vault", &token).await;
+    assert_eq!(list.body["items"][0]["item"], "keys/vault");
+    assert_eq!(list.body["items"][0]["version"], 1);
+
+    let put =
+        |version: i64, text: &str| json!({ "ciphertext": B64.encode(text), "version": version });
+    let created = http
+        .put_as("/v1/account/vault/servers/list", &token, put(0, "a"))
+        .await;
+    assert_eq!((created.status, &created.body["version"]), (200, &json!(1)));
+    let updated = http
+        .put_as("/v1/account/vault/servers/list", &token, put(1, "b"))
+        .await;
+    assert_eq!(updated.body["version"], 2);
+    // Another device still holding version 1 loses no work: it gets the
+    // current item back to merge.
+    let stale = http
+        .put_as("/v1/account/vault/servers/list", &token, put(1, "c"))
+        .await;
+    assert_eq!(stale.status, 409);
+    assert_eq!(stale.body["current"]["version"], 2);
+    assert_eq!(stale.body["current"]["ciphertext"], B64.encode("b"));
+    // Creating an item that exists is a conflict too.
+    let exists = http
+        .put_as("/v1/account/vault/servers/list", &token, put(0, "d"))
+        .await;
+    assert_eq!(exists.status, 409);
+
+    let bad_name = http
+        .put_as("/v1/account/vault/Servers", &token, put(0, "e"))
+        .await;
+    assert_eq!(bad_name.status, 400);
+    let too_big = http
+        .put_as(
+            "/v1/account/vault/big",
+            &token,
+            put(0, &"x".repeat(256 * 1024 + 1)),
+        )
+        .await;
+    assert_eq!(too_big.status, 400);
+    let outsider = http
+        .put_as("/v1/account/vault/servers/list", "AAAA", put(2, "f"))
+        .await;
+    assert_eq!(
+        (outsider.status, outsider.code()),
+        (401, "NOT_AUTHENTICATED")
+    );
+}
+
+#[tokio::test]
+async fn identity_documents_are_public_for_home_accounts_only() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+
+    let response = http
+        .client
+        .get(format!("{}/.well-known/comvoip/id/owner", http.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    let bytes = response.bytes().await.unwrap();
+    let signed = pb::Signed::decode(bytes.as_ref()).unwrap();
+    let document = comvoip_core::identity::verify_document(&signed).unwrap();
+    assert_eq!(document.identity_key, owner.id());
+
+    let missing = http
+        .client
+        .get(format!("{}/.well-known/comvoip/id/nobody", http.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+}
+
+#[tokio::test]
+async fn account_requests_from_one_network_are_rate_limited() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let mut limited = None;
+    for attempt in 0..30 {
+        let reply = http
+            .post("/v1/account/passkey/login/start", json!({}))
+            .await;
+        if reply.status == 429 {
+            limited = Some((attempt, reply));
+            break;
+        }
+    }
+    let (attempt, reply) = limited.expect("a 429 within 30 attempts");
+    assert_eq!(attempt, 20, "the burst is 20");
+    assert_eq!(reply.code(), "RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn password_attempts_on_one_name_are_limited_from_any_network() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+        c.behind_proxy = true;
+    })
+    .await;
+    let http = Http::new(&server);
+    let mut statuses = Vec::new();
+    for i in 0..11 {
+        // A different network each time, through a trusted proxy.
+        let mut rng = rand_core::OsRng;
+        let client = ClientLogin::<Suite>::start(&mut rng, b"guess").unwrap();
+        let reply = http
+            .send(
+                http.client
+                    .post(format!("{}/v1/account/password/login/start", http.base))
+                    .header("x-forwarded-for", format!("10.0.{i}.1"))
+                    .json(&json!({ "name": "owner", "request": B64.encode(client.message.serialize()) })),
+            )
+            .await;
+        statuses.push(reply.status);
+    }
+    assert_eq!(statuses[..10], [200; 10]);
+    assert_eq!(statuses[10], 429);
+}
+
+#[tokio::test]
+async fn expiry_removes_only_expired_sessions() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let live = made.body["token"].as_str().unwrap().to_string();
+    let old = password_login(&http, "owner", "pw").await.body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_hash = <sha2::Sha256 as sha2::Digest>::digest(B64.decode(&old).unwrap());
+    sqlx::query("UPDATE account_sessions SET expires_at = now() - interval '1 second' WHERE token_hash = $1")
+        .bind(old_hash.as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    comvoip_server::account::expire(&server.pool).await.unwrap();
+    let left: Vec<Vec<u8>> = sqlx::query_scalar("SELECT token_hash FROM account_sessions")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left.len(), 1);
+    assert_ne!(left[0], old_hash.as_slice());
+    assert_eq!(http.get_as("/v1/account/me", &live).await.status, 200);
+    assert_eq!(http.get_as("/v1/account/me", &old).await.status, 401);
+}
+
+#[tokio::test]
+async fn a_ceremony_finishes_only_at_its_own_endpoint() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let started = http
+        .post("/v1/account/passkey/login/start", json!({}))
+        .await;
+    let misused = http
+        .post(
+            "/v1/account/password/login/finish",
+            json!({ "ceremony": started.body["ceremony"], "finalization": B64.encode(other_finalization()) }),
+        )
+        .await;
+    assert_eq!((misused.status, misused.code()), (400, "NOT_FOUND"));
+}
+
+/// Starts a password registration per name, then sends every finish at once.
+async fn register_at_once(http: &Http, names: &[&str], admission: Value) -> Vec<u16> {
+    let mut rng = rand_core::OsRng;
+    let mut finishes = Vec::new();
+    for name in names {
+        let client = ClientRegistration::<Suite>::start(&mut rng, b"pw").unwrap();
+        let mut start = json!({ "name": name, "request": B64.encode(client.message.serialize()) });
+        start
+            .as_object_mut()
+            .unwrap()
+            .extend(admission.as_object().unwrap().clone());
+        let started = http
+            .post("/v1/account/password/register/start", start)
+            .await;
+        assert_eq!(started.status, 200, "{:?}", started.body);
+        let response = RegistrationResponse::<Suite>::deserialize(
+            &B64.decode(started.body["response"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let upload = client
+            .state
+            .finish(&mut rng, b"pw", response, Default::default())
+            .unwrap();
+        finishes.push(json!({
+            "ceremony": started.body["ceremony"],
+            "upload": B64.encode(upload.message.serialize()),
+            "account": new_account(&Person::new(), name),
+        }));
+    }
+    let sends = finishes.into_iter().map(|f| async move {
+        http.post("/v1/account/password/register/finish", f)
+            .await
+            .status
+    });
+    futures_util::future::join_all(sends).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_setup_links_make_one_account() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let statuses =
+        register_at_once(&http, &["a1", "a2", "a3", "a4", "a5", "a6"], claim(&server)).await;
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_registrations_respect_an_invites_uses() {
+    let (server, _, _) = founded_with_invite(b"once", 1).await;
+    let http = Http::new(&server);
+    let statuses = register_at_once(
+        &http,
+        &["b1", "b2", "b3", "b4", "b5", "b6"],
+        invite_admission(b"once"),
+    )
+    .await;
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn each_use_renews_a_session_for_30_days() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE account_sessions SET expires_at = now() + interval '1 day'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
+    let renewed: bool =
+        sqlx::query_scalar("SELECT expires_at > now() + interval '29 days' FROM account_sessions")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert!(renewed, "a used session expires 30 days after its use");
+}
+
+/// Starts a password registration under the setup link and returns the
+/// finishing request for `account`.
+async fn started_registration(http: &Http, server: &TestServer, name: &str) -> Value {
+    let mut rng = rand_core::OsRng;
+    let client = ClientRegistration::<Suite>::start(&mut rng, b"pw").unwrap();
+    let mut start = json!({ "name": name, "request": B64.encode(client.message.serialize()) });
+    start
+        .as_object_mut()
+        .unwrap()
+        .extend(claim(server).as_object().unwrap().clone());
+    let started = http
+        .post("/v1/account/password/register/start", start)
+        .await;
+    let response = RegistrationResponse::<Suite>::deserialize(
+        &B64.decode(started.body["response"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let upload = client
+        .state
+        .finish(&mut rng, b"pw", response, Default::default())
+        .unwrap();
+    json!({
+        "ceremony": started.body["ceremony"],
+        "upload": B64.encode(upload.message.serialize()),
+        "account": new_account(&Person::new(), name),
+    })
+}
+
+#[tokio::test]
+async fn an_expired_ceremony_cannot_finish() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let finish = started_registration(&http, &server, "owner").await;
+    sqlx::query("UPDATE ceremonies SET expires_at = now() - interval '1 second'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let late = http
+        .post("/v1/account/password/register/finish", finish)
+        .await;
+    assert_eq!((late.status, late.code()), (400, "NOT_FOUND"));
+}
+
+#[tokio::test]
+async fn a_first_vault_naming_an_item_twice_is_refused_as_malformed() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let mut finish = started_registration(&http, &server, "owner").await;
+    let item = json!({ "item": "keys/vault", "ciphertext": B64.encode(b"x") });
+    finish["account"]["vault"] = json!([item.clone(), item]);
+    let refused = http
+        .post("/v1/account/password/register/finish", finish)
+        .await;
+    assert_eq!((refused.status, refused.code()), (400, "MALFORMED"));
+    assert_eq!(refused.body["message"], "Each vault item is named once.");
+}
+
+#[tokio::test]
+async fn a_full_vault_takes_no_new_item_but_still_updates() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    // The account starts with one item; fill it to 1,000.
+    sqlx::query(
+        "INSERT INTO vault_items (name, item, ciphertext, version)
+         SELECT 'owner', 'filler/' || n, '\\x00', 1 FROM generate_series(1, 999) n",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let put = |version: i64| json!({ "ciphertext": B64.encode("x"), "version": version });
+    let new_item = http
+        .put_as("/v1/account/vault/one-more", &token, put(0))
+        .await;
+    assert_eq!(new_item.status, 400);
+    let update = http
+        .put_as("/v1/account/vault/keys/vault", &token, put(1))
+        .await;
+    assert_eq!(update.status, 200);
+}
+
+#[tokio::test]
+async fn an_identity_document_is_found_by_its_name_in_any_letter_case() {
+    let server = server().await;
+    let http = Http::new(&server);
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let response = http
+        .client
+        .get(format!("{}/.well-known/comvoip/id/Owner", http.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_new_items_do_not_pass_the_vault_cap() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    // One item from registration plus 994: room for 5 more.
+    sqlx::query(
+        "INSERT INTO vault_items (name, item, ciphertext, version)
+         SELECT 'owner', 'filler/' || n, '\\x00', 1 FROM generate_series(1, 994) n",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let sends = (0..20).map(|i| {
+        let (http, token) = (&http, &token);
+        async move {
+            http.put_as(
+                &format!("/v1/account/vault/new/{i}"),
+                token,
+                json!({ "ciphertext": B64.encode("x"), "version": 0 }),
+            )
+            .await
+            .status
+        }
+    });
+    let statuses = futures_util::future::join_all(sends).await;
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        5,
+        "{statuses:?}"
+    );
+}

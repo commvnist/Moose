@@ -4,6 +4,7 @@
 //! derives the same answers from the same signed data: who a device belongs
 //! to, what a community looks like, and who may read it.
 
+pub mod account;
 pub mod address;
 pub mod community;
 pub mod identity;

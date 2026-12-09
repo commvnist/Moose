@@ -23,7 +23,7 @@ use crate::random_bytes;
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn now_seconds() -> u64 {
+pub fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

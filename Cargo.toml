@@ -28,6 +28,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
 tokio-tungstenite = "0.29"
+opaque-ke = { version = "4.0", default-features = false, features = ["ristretto255", "argon2", "serde"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+webauthn-rs-proto = "0.6"
+webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
 
 # Optimise dependencies (the cryptography above all) in debug builds, so
 # tests that sign and verify thousands of entries stay fast.

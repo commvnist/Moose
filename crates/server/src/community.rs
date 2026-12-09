@@ -8,7 +8,7 @@
 
 use std::net::IpAddr;
 
-use comvoip_core::community::{self, Community, Effect, EntryError, Hash};
+use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Invite};
 use comvoip_core::identity::KnownIdentity;
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message;
@@ -32,6 +32,23 @@ pub struct CommunityService {
     pool: PgPool,
     state: RwLock<Option<Community>>,
     events: broadcast::Sender<Arc<pb::Event>>,
+}
+
+/// The invite a code hash names, if it can still be used at `now`.
+fn valid_invite<'a>(c: &'a Community, code_hash: &[u8], now: u64) -> Result<&'a Invite, ApiError> {
+    let hash: Hash = code_hash.try_into().map_err(|_| ApiError::malformed())?;
+    let invite = c
+        .invites
+        .get(&hash)
+        .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
+    let expired = invite.expires_at != 0 && now > invite.expires_at;
+    let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
+    if invite.revoked || expired || used_up {
+        return Err(refused(&EntryError::Invalid(
+            "the invite is no longer valid",
+        )));
+    }
+    Ok(invite)
 }
 
 /// The network a ban extends to: the /64 of an IPv6 address, or the IPv4
@@ -150,24 +167,30 @@ impl CommunityService {
     ) -> Result<pb::InvitePreview, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        let hash: Hash = code_hash.try_into().map_err(|_| ApiError::malformed())?;
-        let invite = c
-            .invites
-            .get(&hash)
-            .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
-        let expired = invite.expires_at != 0 && now > invite.expires_at;
-        let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
-        if invite.revoked || expired || used_up {
-            return Err(refused(&EntryError::Invalid(
-                "the invite is no longer valid",
-            )));
-        }
+        valid_invite(c, code_hash, now)?;
         Ok(pb::InvitePreview {
             name: c.name.clone(),
             icon: c.icon.clone(),
             member_count: c.members.len() as u32,
             root_hash: c.root_hash.to_vec(),
         })
+    }
+
+    /// The use limit of a usable invite (0: unlimited).
+    pub async fn invite_max_uses(&self, code_hash: &[u8], now: u64) -> Result<u32, ApiError> {
+        let guard = self.state.read().await;
+        let c = guard.as_ref().ok_or_else(not_founded)?;
+        Ok(valid_invite(c, code_hash, now)?.max_uses)
+    }
+
+    /// Whether `token` is the current claim token. False once the
+    /// community is founded, since founding deletes the token.
+    pub async fn claim_token_matches(&self, token: &str) -> Result<bool, ServerError> {
+        let stored = db::setting(&self.pool, CLAIM_TOKEN).await?;
+        Ok(stored.is_some_and(|hash| {
+            // Compare digests, so timing reveals nothing about the token.
+            hash.as_slice() == Sha256::digest(token.as_bytes()).as_slice()
+        }))
     }
 
     /// Entries after `after` (or from the founding entry), for members.

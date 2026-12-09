@@ -4,6 +4,7 @@
 //! log it checks with the shared core before storing, and serves the
 //! gateway every device connects to.
 
+pub mod account;
 pub mod community;
 pub mod config;
 pub mod db;
@@ -19,11 +20,12 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use comvoip_proto::v1 as pb;
 use sqlx::PgPool;
 use tokio::sync::broadcast;
 
+use crate::account::Accounts;
 use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
@@ -45,6 +47,7 @@ pub struct App {
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
+    pub accounts: Accounts,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -76,12 +79,14 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     } else {
         Some(community.new_claim_token().await?)
     };
+    let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let app = Arc::new(App {
         config,
         pool,
         community,
         events,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
+        accounts,
     });
     Ok(Started { app, claim_token })
 }
@@ -90,6 +95,46 @@ pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
         .route("/healthz", get(health))
+        .route(
+            "/v1/account/passkey/register/start",
+            post(account::passkey_register_start),
+        )
+        .route(
+            "/v1/account/passkey/register/finish",
+            post(account::passkey_register_finish),
+        )
+        .route(
+            "/v1/account/passkey/login/start",
+            post(account::passkey_login_start),
+        )
+        .route(
+            "/v1/account/passkey/login/finish",
+            post(account::passkey_login_finish),
+        )
+        .route(
+            "/v1/account/password/register/start",
+            post(account::password_register_start),
+        )
+        .route(
+            "/v1/account/password/register/finish",
+            post(account::password_register_finish),
+        )
+        .route(
+            "/v1/account/password/login/start",
+            post(account::password_login_start),
+        )
+        .route(
+            "/v1/account/password/login/finish",
+            post(account::password_login_finish),
+        )
+        .route("/v1/account/me", get(account::me))
+        .route("/v1/account/sign-out", post(account::sign_out))
+        .route("/v1/account/vault", get(account::vault_list))
+        .route("/v1/account/vault/{*item}", put(account::vault_put))
+        .route(
+            "/.well-known/comvoip/id/{name}",
+            get(account::identity_document),
+        )
         .with_state(app)
 }
 
@@ -104,7 +149,7 @@ async fn health(State(app): State<Arc<App>>) -> StatusCode {
 }
 
 /// Serves until the listener fails or `shutdown` completes, and runs the
-/// hourly expiry of old network prefixes meanwhile.
+/// hourly expiry of old network prefixes, sessions and ceremonies meanwhile.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     app: Arc<App>,
@@ -117,6 +162,9 @@ pub async fn serve(
             tick.tick().await;
             if let Err(e) = expiring.community.expire().await {
                 tracing::warn!(error = %e, "expiring network prefixes failed; retrying in an hour");
+            }
+            if let Err(e) = account::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
             }
         }
     });

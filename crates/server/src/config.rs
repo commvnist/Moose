@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 
 use comvoip_core::address::Host;
+use webauthn_rs::prelude::Url;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -16,6 +17,9 @@ pub struct Config {
     /// How long a connection may send nothing before it is closed. Not read
     /// from the environment: clients are built around 120 seconds.
     pub idle_timeout: std::time::Duration,
+    /// Where the web app runs; passkeys are bound to its host. Defaults to
+    /// `https://{domain}`.
+    pub web_origin: Url,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -59,7 +63,20 @@ impl Config {
                 ));
             }
         };
+        let web_origin = match lookup("COMVOIP_WEB_ORIGIN") {
+            Some(origin) => Url::parse(&origin)
+                .map_err(|e| ConfigError::Invalid("COMVOIP_WEB_ORIGIN", e.to_string()))?,
+            None => Url::parse(&format!("https://{domain}"))
+                .map_err(|e| ConfigError::Invalid("COMVOIP_DOMAIN", e.to_string()))?,
+        };
+        if web_origin.host_str().is_none() {
+            return Err(ConfigError::Invalid(
+                "COMVOIP_WEB_ORIGIN",
+                "it names no host".into(),
+            ));
+        }
         Ok(Config {
+            web_origin,
             domain,
             database_url,
             listen,
@@ -92,6 +109,7 @@ mod tests {
         assert_eq!(config.domain.to_string(), "chat.example.org");
         assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
         assert!(!config.behind_proxy);
+        assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
     }
 
     #[test]
