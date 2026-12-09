@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/core"]
+members = ["crates/proto", "crates/core", "crates/server"]
 
 [workspace.package]
 edition = "2024"
@@ -21,6 +21,13 @@ prost-build = "0.14"
 protox = "0.10"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
 
 # Optimise dependencies (the cryptography above all) in debug builds, so
 # tests that sign and verify thousands of entries stay fast.

@@ -1,0 +1,113 @@
+//! Settings, read once from the environment at start.
+
+use std::net::SocketAddr;
+
+use comvoip_core::address::Host;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The domain clients address this server by, e.g. `chat.example.org`.
+    pub domain: Host,
+    pub database_url: String,
+    pub listen: SocketAddr,
+    /// When true, the client address is the last `X-Forwarded-For` entry,
+    /// as the reverse proxy in front of the server appends it.
+    pub behind_proxy: bool,
+    /// How long a connection may send nothing before it is closed. Not read
+    /// from the environment: clients are built around 120 seconds.
+    pub idle_timeout: std::time::Duration,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{0} is not set; set it to {1}")]
+    Missing(&'static str, &'static str),
+    #[error("{0} is invalid: {1}")]
+    Invalid(&'static str, String),
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Reads settings through `lookup`, so tests need no process environment.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let domain = lookup("COMVOIP_DOMAIN").ok_or(ConfigError::Missing(
+            "COMVOIP_DOMAIN",
+            "the domain users reach this server at",
+        ))?;
+        let domain = Host::parse(&domain)
+            .map_err(|e| ConfigError::Invalid("COMVOIP_DOMAIN", e.to_string()))?;
+        let database_url = lookup("COMVOIP_DATABASE_URL").ok_or(ConfigError::Missing(
+            "COMVOIP_DATABASE_URL",
+            "a postgres:// connection URL",
+        ))?;
+        let listen = lookup("COMVOIP_LISTEN")
+            .unwrap_or_else(|| "0.0.0.0:8080".into())
+            .parse()
+            .map_err(|e: std::net::AddrParseError| {
+                ConfigError::Invalid("COMVOIP_LISTEN", e.to_string())
+            })?;
+        let behind_proxy = match lookup("COMVOIP_BEHIND_PROXY").as_deref() {
+            None | Some("false") | Some("0") => false,
+            Some("true") | Some("1") => true,
+            Some(other) => {
+                return Err(ConfigError::Invalid(
+                    "COMVOIP_BEHIND_PROXY",
+                    format!("{other:?} is not true or false"),
+                ));
+            }
+        };
+        Ok(Config {
+            domain,
+            database_url,
+            listen,
+            behind_proxy,
+            idle_timeout: std::time::Duration::from_secs(120),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn defaults_apply_and_the_domain_is_canonical() {
+        let config = Config::from_lookup(lookup(&[
+            ("COMVOIP_DOMAIN", "Chat.Example.org"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+        ]))
+        .unwrap();
+        assert_eq!(config.domain.to_string(), "chat.example.org");
+        assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
+        assert!(!config.behind_proxy);
+    }
+
+    #[test]
+    fn a_missing_or_invalid_setting_names_itself() {
+        let err =
+            Config::from_lookup(lookup(&[("COMVOIP_DATABASE_URL", "postgres://x")])).unwrap_err();
+        assert!(err.to_string().starts_with("COMVOIP_DOMAIN is not set"));
+        let err = Config::from_lookup(lookup(&[
+            ("COMVOIP_DOMAIN", "a.example"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+            ("COMVOIP_BEHIND_PROXY", "yes"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("COMVOIP_BEHIND_PROXY is invalid")
+        );
+    }
+}
