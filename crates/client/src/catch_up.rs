@@ -28,17 +28,19 @@ pub(crate) const MEMBER_ANSWER_WAIT_MS: u64 = 10_000;
 /// Heads heard while a catch-up runs, kept to check after it; past this
 /// the oldest are dropped (the newest head covers them).
 const MAX_HEARD: usize = 64;
-/// How far past the server's time (seconds) an entry a sender supplies may
-/// be dated; the server refuses entries further ahead, so a member could
-/// otherwise make every receiver take an honest refusal for hiding. The
-/// server's time is that of the message that carried the head, which is
-/// never later than the server's clock when the entry reaches it.
+/// How far ahead (seconds) an entry a sender supplies may be dated; the
+/// server refuses entries further ahead, so a member could otherwise make
+/// every receiver take an honest refusal for hiding. It is judged against
+/// the later of the server's time for the message that carried the head
+/// and this device's clock: the server alone can't backdate its way out
+/// of being caught, and only a device whose clock runs over 5 minutes fast
+/// can mistake such a refusal for hiding.
 const MAX_AHEAD_SECONDS: u64 = 300;
 /// Requests for entries answered per connection; past this, requests are
 /// left unanswered (each answer is a stored message of up to 40 KiB).
 const MAX_ANSWERS: usize = 256;
-/// Server failures retried before one counts as a refusal, and the wait
-/// before each retry (ms), growing with each.
+/// Server failures retried before one counts as a refusal, and the first
+/// wait before a retry (ms), tripled for each (1 s, 3 s, 9 s).
 const MAX_TRIES: u32 = 3;
 const RETRY_MS: u64 = 1_000;
 
@@ -53,6 +55,9 @@ pub(crate) struct HeardHead {
     hash: Hash,
     /// When the server stored the message that carried it (seconds).
     server_time: u64,
+    /// Earlier messages from the same device whose heads this one
+    /// replaced while waiting: marked with it if it isn't reached.
+    earlier: Vec<(Id, u64)>,
 }
 
 /// The catch-up under way, toward one heard head.
@@ -138,6 +143,7 @@ impl Engine {
             hash: h.hash,
             entry,
             server_time,
+            earlier: Vec::new(),
         };
         if let Some(current) = &mut self.gossip.current {
             if (current.head.sequence, current.head.hash) == (head.sequence, head.hash) {
@@ -146,7 +152,15 @@ impl Engine {
             }
             // One waiting head per device, its newest, so no member's
             // heads crowd out another's.
-            self.gossip.waiting.retain(|w| w.device != device);
+            let mut head = head;
+            self.gossip.waiting.retain_mut(|w| {
+                if w.device != device {
+                    return true;
+                }
+                head.earlier.append(&mut w.earlier);
+                head.earlier.push((w.channel, w.message));
+                false
+            });
             if self.gossip.waiting.len() == MAX_HEARD {
                 self.gossip.waiting.pop_front();
             }
@@ -156,7 +170,7 @@ impl Engine {
         self.start_catch_up(head);
     }
 
-    fn start_catch_up(&mut self, head: HeardHead) {
+    fn start_catch_up(&mut self, mut head: HeardHead) {
         let (Some(community), true) = (&self.community, self.member) else {
             return;
         };
@@ -176,7 +190,8 @@ impl Engine {
                 self.next_catch_up();
             }
             Need::Entries { .. } => {
-                let messages = vec![(head.channel, head.message)];
+                let mut messages = std::mem::take(&mut head.earlier);
+                messages.push((head.channel, head.message));
                 self.gossip.current = Some(CatchingUp {
                     head,
                     stage: Stage::Server,
@@ -193,27 +208,27 @@ impl Engine {
     }
 
     fn next_catch_up(&mut self) {
-        let held = self.sending_held();
         self.gossip.current = None;
-        if held {
-            let queued: Vec<Id> = self
-                .channels
-                .iter()
-                .filter(|(_, ch)| !ch.outbox.is_empty())
-                .map(|(&id, _)| id)
-                .collect();
-            for channel in queued {
-                self.sync_channel(channel);
-            }
+        // Anything held while the catch-up ran goes now (a busy channel
+        // ignores this and sends when its step ends).
+        let queued: Vec<Id> = self
+            .channels
+            .iter()
+            .filter(|(_, ch)| !ch.outbox.is_empty())
+            .map(|(&id, _)| id)
+            .collect();
+        for channel in queued {
+            self.sync_channel(channel);
         }
         if let Some(head) = self.gossip.waiting.pop_front() {
             self.start_catch_up(head);
         }
     }
 
-    /// Whether sending waits: a refusal is being checked, or the server
-    /// failed and is being tried again.
-    pub(crate) fn sending_held(&self) -> bool {
+    /// Whether sending waits: a refusal of changes other members hold is
+    /// being checked, or the server failed and is being tried again.
+    /// Queued texts go once it settles.
+    pub fn sending_held(&self) -> bool {
         self.gossip
             .current
             .as_ref()
@@ -290,7 +305,8 @@ impl Engine {
 
     /// The server answered a fetch with an error. Before the sender is
     /// asked, that is the server supplying nothing, so the sender is asked;
-    /// while checking a refusal, it proves nothing, so the catch-up ends.
+    /// while checking a refusal, it is a server failure, tried again and in
+    /// the end taken for hiding.
     pub(crate) fn entries_failed_for_catch_up(&mut self) {
         match self.gossip.current.as_ref().map(|c| c.stage.clone()) {
             Some(Stage::Server) => self.fetched_for_catch_up(),
@@ -373,7 +389,7 @@ impl Engine {
                 if result
                     .resubmit
                     .iter()
-                    .any(|e| ahead(e, current.head.server_time)) =>
+                    .any(|e| ahead(e, current.head.server_time.max(self.now))) =>
             {
                 // Dated past what the server takes: this sender's chain
                 // can't be the community's.
@@ -483,7 +499,7 @@ impl Engine {
                 Retry::Fetch => self.hiding_found(),
             };
         }
-        let until_ms = self.now_ms + RETRY_MS * u64::from(current.failures);
+        let until_ms = self.now_ms + RETRY_MS * 3_u64.pow(current.failures - 1);
         current.stage = Stage::Retrying { until_ms, retry };
     }
 
