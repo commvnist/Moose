@@ -8,6 +8,9 @@
 //! by this member. A server that then refuses a chain that replays, while
 //! supplying nothing in its place, is hiding changes: sending stops. A
 //! sender that can't supply a chain that replays has its message marked.
+//! An error that says nothing of the entries (the server failing) is
+//! retried a few times, sending held meanwhile, and only then counts as a
+//! refusal, so a server can't escape by failing instead of refusing.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -25,14 +28,19 @@ pub(crate) const MEMBER_ANSWER_WAIT_MS: u64 = 10_000;
 /// Heads heard while a catch-up runs, kept to check after it; past this
 /// the oldest are dropped (the newest head covers them).
 const MAX_HEARD: usize = 64;
-/// How far ahead of this device's clock (seconds) an entry a sender
-/// supplies may be dated; the server refuses entries further ahead, so a
-/// member could otherwise make every receiver take an honest refusal for
-/// hiding.
+/// How far past the server's time (seconds) an entry a sender supplies may
+/// be dated; the server refuses entries further ahead, so a member could
+/// otherwise make every receiver take an honest refusal for hiding. The
+/// server's time is that of the message that carried the head, which is
+/// never later than the server's clock when the entry reaches it.
 const MAX_AHEAD_SECONDS: u64 = 300;
 /// Requests for entries answered per connection; past this, requests are
 /// left unanswered (each answer is a stored message of up to 40 KiB).
 const MAX_ANSWERS: usize = 256;
+/// Server failures retried before one counts as a refusal, and the wait
+/// before each retry (ms), growing with each.
+const MAX_TRIES: u32 = 3;
+const RETRY_MS: u64 = 1_000;
 
 /// A gossiped head and the message that carried it.
 #[derive(Clone, Debug)]
@@ -43,6 +51,8 @@ pub(crate) struct HeardHead {
     entry: Signed,
     sequence: u64,
     hash: Hash,
+    /// When the server stored the message that carried it (seconds).
+    server_time: u64,
 }
 
 /// The catch-up under way, toward one heard head.
@@ -57,11 +67,15 @@ pub(crate) struct CatchingUp {
     asked_after: Option<u64>,
     /// The entries the server lacked, to give back to it, in order.
     resubmit: VecDeque<Signed>,
+    /// The sequence of the entry the server refused, while checking.
+    refused_at: Option<u64>,
+    /// Server failures so far.
+    failures: u32,
     /// Messages whose gossip named this head, marked if it isn't reached.
     messages: Vec<(Id, u64)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Stage {
     /// Fetching from the server.
     Server,
@@ -72,6 +86,16 @@ enum Stage {
     /// The server refused one: fetching again to see whether it now
     /// supplies another entry in its place.
     Verifying,
+    /// The server failed; this is tried again at `until_ms`.
+    Retrying { until_ms: u64, retry: Retry },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Retry {
+    /// Give this entry back again.
+    Relay(Signed),
+    /// Fetch again, while checking a refusal.
+    Fetch,
 }
 
 /// Catch-up state of one connection.
@@ -82,15 +106,24 @@ pub(crate) struct Gossip {
     /// The server refused a chain that replays: nothing more is sent on
     /// this connection.
     pub(crate) hiding: bool,
-    /// Requests for entries this device answered: (requester, after,
-    /// through), so each is answered once.
-    answered: BTreeSet<(PublicKey, u64, u64)>,
+    /// Requests for entries answered on this connection.
+    answers: usize,
+    /// Devices that didn't answer a request on this connection: their
+    /// later heads are not waited on.
+    silent: BTreeSet<PublicKey>,
 }
 
 impl Engine {
     /// A message from another device opened, gossiping `entry` as its
     /// sender's head.
-    pub(crate) fn heard(&mut self, channel: Id, message: u64, device: PublicKey, entry: Signed) {
+    pub(crate) fn heard(
+        &mut self,
+        channel: Id,
+        message: u64,
+        device: PublicKey,
+        entry: Signed,
+        server_time: u64,
+    ) {
         if device == self.keys.device.public() {
             return;
         }
@@ -104,12 +137,16 @@ impl Engine {
             sequence: h.sequence,
             hash: h.hash,
             entry,
+            server_time,
         };
         if let Some(current) = &mut self.gossip.current {
             if (current.head.sequence, current.head.hash) == (head.sequence, head.hash) {
                 current.messages.push((channel, message));
                 return;
             }
+            // One waiting head per device, its newest, so no member's
+            // heads crowd out another's.
+            self.gossip.waiting.retain(|w| w.device != device);
             if self.gossip.waiting.len() == MAX_HEARD {
                 self.gossip.waiting.pop_front();
             }
@@ -146,6 +183,8 @@ impl Engine {
                     from_member: Vec::new(),
                     asked_after: None,
                     resubmit: VecDeque::new(),
+                    refused_at: None,
+                    failures: 0,
                     messages,
                 });
                 self.fetch_entries();
@@ -154,10 +193,41 @@ impl Engine {
     }
 
     fn next_catch_up(&mut self) {
+        let held = self.sending_held();
         self.gossip.current = None;
+        if held {
+            let queued: Vec<Id> = self
+                .channels
+                .iter()
+                .filter(|(_, ch)| !ch.outbox.is_empty())
+                .map(|(&id, _)| id)
+                .collect();
+            for channel in queued {
+                self.sync_channel(channel);
+            }
+        }
         if let Some(head) = self.gossip.waiting.pop_front() {
             self.start_catch_up(head);
         }
+    }
+
+    /// Whether sending waits: a refusal is being checked, or the server
+    /// failed and is being tried again.
+    pub(crate) fn sending_held(&self) -> bool {
+        self.gossip
+            .current
+            .as_ref()
+            .is_some_and(|c| matches!(c.stage, Stage::Verifying | Stage::Retrying { .. }))
+    }
+
+    /// The server refuses entries that replay and supplies nothing in
+    /// their place.
+    fn hiding_found(&mut self) {
+        self.gossip.hiding = true;
+        self.events.push(Event::Notice(Notice::HidingChanges));
+        self.gossip.current = None;
+        self.gossip.waiting.clear();
+        self.stop_sending();
     }
 
     fn equivocated(&mut self, equivocator: Option<PublicKey>) {
@@ -196,18 +266,25 @@ impl Engine {
                 self.equivocated(equivocator);
                 self.next_catch_up();
             }
+            Need::Entries { .. }
+                if current.stage == Stage::Server && self.gossip.silent.contains(&head.device) =>
+            {
+                self.unreached();
+            }
             Need::Entries { after, through } if current.stage == Stage::Server => {
                 self.ask_member(after, through);
             }
-            Need::Entries { .. } => {
-                // The server refused entries that replay and supplies
-                // nothing in their place.
-                self.gossip.hiding = true;
-                self.events.push(Event::Notice(Notice::HidingChanges));
-                self.gossip.current = None;
-                self.gossip.waiting.clear();
-                self.stop_sending();
+            // The server now holds an entry where it refused the sender's:
+            // it took another change there first, so the sender's chain
+            // isn't the community's.
+            Need::Entries { .. }
+                if current
+                    .refused_at
+                    .is_some_and(|at| community.head_sequence >= at) =>
+            {
+                self.unreached();
             }
+            Need::Entries { .. } => self.hiding_found(),
         }
     }
 
@@ -215,9 +292,9 @@ impl Engine {
     /// asked, that is the server supplying nothing, so the sender is asked;
     /// while checking a refusal, it proves nothing, so the catch-up ends.
     pub(crate) fn entries_failed_for_catch_up(&mut self) {
-        match self.gossip.current.as_ref().map(|c| c.stage) {
+        match self.gossip.current.as_ref().map(|c| c.stage.clone()) {
             Some(Stage::Server) => self.fetched_for_catch_up(),
-            Some(Stage::Verifying) => self.next_catch_up(),
+            Some(Stage::Verifying) => self.server_failed(Retry::Fetch),
             _ => {}
         }
     }
@@ -253,8 +330,8 @@ impl Engine {
         r: &pb::EntriesRequest,
     ) {
         if r.device != self.keys.device.public().to_vec()
-            || self.gossip.answered.len() >= MAX_ANSWERS
-            || !self.gossip.answered.insert((requester, r.after, r.through))
+            || requester == self.keys.device.public()
+            || self.gossip.answers >= MAX_ANSWERS
         {
             return;
         }
@@ -262,6 +339,7 @@ impl Engine {
         if entries.is_empty() {
             return;
         }
+        self.gossip.answers += 1;
         self.channels
             .entry(channel)
             .or_default()
@@ -291,7 +369,12 @@ impl Engine {
         };
         let result = gossip::catch_up(community, &heard, &[], &current.from_member);
         match result.outcome {
-            Outcome::Reached if result.resubmit.iter().any(|e| ahead(e, self.now)) => {
+            Outcome::Reached
+                if result
+                    .resubmit
+                    .iter()
+                    .any(|e| ahead(e, current.head.server_time)) =>
+            {
                 // Dated past what the server takes: this sender's chain
                 // can't be the community's.
                 self.unreached();
@@ -357,9 +440,9 @@ impl Engine {
 
     /// The server refused an entry it lacked: fetch again, and stop
     /// sending if it still supplies nothing in that entry's place. An
-    /// error that says nothing of the entry (the server failing) ends the
-    /// catch-up instead; later messages bring the head again.
-    pub(crate) fn relay_refused(&mut self, code: ErrorCode) {
+    /// error that says nothing of the entry (the server failing) is tried
+    /// again.
+    pub(crate) fn relay_refused(&mut self, entry: &Signed, code: ErrorCode) {
         let refusal = matches!(
             code,
             ErrorCode::EntryRefused
@@ -371,14 +454,37 @@ impl Engine {
                 | ErrorCode::TooLarge
         );
         if !refusal {
-            return self.next_catch_up();
+            return self.server_failed(Retry::Relay(entry.clone()));
         }
+        self.check_refusal(entry);
+    }
+
+    fn check_refusal(&mut self, entry: &Signed) {
         let Some(current) = &mut self.gossip.current else {
             return;
         };
         current.stage = Stage::Verifying;
+        current.refused_at = Heard::gossiped(entry).ok().map(|h| h.sequence);
         current.resubmit.clear();
         self.fetch_entries();
+    }
+
+    /// The server failed: try again after a wait, holding sending; past
+    /// [`MAX_TRIES`] the failure counts as a refusal.
+    fn server_failed(&mut self, retry: Retry) {
+        let Some(current) = &mut self.gossip.current else {
+            return;
+        };
+        current.failures += 1;
+        if current.failures > MAX_TRIES {
+            return match retry {
+                Retry::Relay(entry) => self.check_refusal(&entry),
+                // Still nothing in the refused entry's place.
+                Retry::Fetch => self.hiding_found(),
+            };
+        }
+        let until_ms = self.now_ms + RETRY_MS * u64::from(current.failures);
+        current.stage = Stage::Retrying { until_ms, retry };
     }
 
     /// No one supplied a chain that replays to the heard head: the
@@ -396,22 +502,47 @@ impl Engine {
     /// When the sender's answer is due (ms), if one is awaited.
     pub(crate) fn catch_up_wakeup(&self) -> Option<u64> {
         match self.gossip.current.as_ref()?.stage {
-            Stage::Member { until_ms } => Some(until_ms),
+            Stage::Member { until_ms } | Stage::Retrying { until_ms, .. } => Some(until_ms),
             _ => None,
         }
     }
 
     pub(crate) fn catch_up_tick(&mut self) {
-        if self
+        if !self
             .catch_up_wakeup()
             .is_some_and(|until_ms| self.now_ms >= until_ms)
         {
-            self.unreached();
+            return;
+        }
+        let Some(current) = &mut self.gossip.current else {
+            return;
+        };
+        match std::mem::replace(&mut current.stage, Stage::Resubmitting) {
+            Stage::Member { .. } => {
+                self.gossip.silent.insert(current.head.device);
+                self.unreached();
+            }
+            Stage::Retrying {
+                retry: Retry::Relay(entry),
+                ..
+            } => {
+                current.resubmit.push_front(entry);
+                self.resubmit_next();
+            }
+            Stage::Retrying {
+                retry: Retry::Fetch,
+                ..
+            } => {
+                current.stage = Stage::Verifying;
+                self.fetch_entries();
+            }
+            stage => current.stage = stage,
         }
     }
 }
 
-/// Whether `entry` is dated further ahead of `now` than the server takes.
+/// Whether `entry` is dated further past the server's time `now` than the
+/// server takes.
 fn ahead(entry: &Signed, now: u64) -> bool {
     comvoip_core::community::open_entry(entry)
         .is_ok_and(|(e, _)| e.created_at > now.saturating_add(MAX_AHEAD_SECONDS))

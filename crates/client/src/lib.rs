@@ -751,7 +751,7 @@ impl Engine {
                 self.fail(Some(channel), e.message);
             }
             Pending::Welcome { channel, rest } => self.try_welcomes(channel, rest),
-            Pending::Relay(_) => self.relay_refused(code),
+            Pending::Relay(entry) => self.relay_refused(&entry, code),
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
@@ -1487,7 +1487,6 @@ impl Engine {
         }
     }
 
-    /// Seals and sends the oldest queued text, if the group is ready.
     /// The server is hiding changes: every queued text fails, except one
     /// the server is already answering, and nothing else goes.
     fn stop_sending(&mut self) {
@@ -1515,8 +1514,10 @@ impl Engine {
         }
     }
 
+    /// Seals and sends the oldest queued item, if the group is ready.
     fn send_next(&mut self, channel: Id) -> Result<(), ClientError> {
         let gossip = self.log.last().cloned();
+        let held = self.sending_held();
         let ch = self.channels.get_mut(&channel).expect("synced channel");
         let (Some(group), Some(next)) = (&ch.group, ch.outbox.front()) else {
             self.idle(channel);
@@ -1529,10 +1530,13 @@ impl Engine {
         if self.gossip.hiding {
             if let Some(Outgoing::Text(_)) = ch.outbox.pop_front() {
                 self.fail(Some(channel), HIDING);
-            } else {
-                ch.outbox.pop_front();
             }
             return self.send_next(channel);
+        }
+        if held {
+            // Sent once the server's state is settled.
+            self.idle(channel);
+            return Ok(());
         }
         let control = matches!(next, Outgoing::Control(_));
         let content = match next {
@@ -1599,7 +1603,7 @@ impl Engine {
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
                 if let Some(gossip) = opened.gossip.clone() {
-                    self.heard(channel, m.id, opened.device, gossip);
+                    self.heard(channel, m.id, opened.device, gossip, m.server_time);
                 }
                 if m.control {
                     self.control_content(channel, m.id, opened, newest);
@@ -1748,7 +1752,7 @@ impl Engine {
             };
             ch.seen.insert(m.id);
             if let Some(gossip) = o.gossip.clone() {
-                heads.push((m.id, o.device, gossip));
+                heads.push((m.id, o.device, gossip, m.server_time));
             }
             if let Some(text) = text_of(&o.content) {
                 opened.push(Message {
@@ -1765,8 +1769,8 @@ impl Engine {
         }
         opened.sort_by_key(|m| m.id);
         self.events.extend(opened.into_iter().map(Event::Message));
-        for (id, device, gossip) in heads {
-            self.heard(channel, id, device, gossip);
+        for (id, device, gossip, server_time) in heads {
+            self.heard(channel, id, device, gossip, server_time);
         }
         let newest = self.tracker.newest(channel).unwrap_or(0);
         for (id, seal_key, request) in requests {
@@ -1872,16 +1876,16 @@ mod tests {
             Request::GetHead(pb::GetHead {}),
         );
         e.stop_sending();
-        let failed: Vec<_> = e
-            .take()
-            .1
-            .into_iter()
-            .filter_map(|ev| match ev {
-                Event::Failed { channel, .. } => channel,
-                _ => None,
-            })
-            .collect();
-        assert_eq!(failed, vec![1, 2, 2]);
+        let mut failed = BTreeMap::new();
+        for ev in e.take().1 {
+            if let Event::Failed {
+                channel: Some(c), ..
+            } = ev
+            {
+                *failed.entry(c).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(failed, BTreeMap::from([(1, 1), (2, 2)]));
         assert!(matches!(
             e.channels[&1].outbox.iter().collect::<Vec<_>>()[..],
             [Outgoing::Text(t)] if t == "sending"
