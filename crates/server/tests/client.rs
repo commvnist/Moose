@@ -77,6 +77,12 @@ struct Double {
     /// This many submits that make the device a reader (a join) are
     /// answered STALE_HEAD without reaching the server.
     stale_joins: usize,
+    /// Commits that move an existing call group are answered INTERNAL
+    /// without reaching the server, as a server withholding them would; a
+    /// new group's first commit still goes.
+    withhold_call_updates: bool,
+    /// Commits to call groups the device sent to the server.
+    call_commits: usize,
 }
 
 impl Double {
@@ -232,6 +238,18 @@ impl Peer {
                         .unwrap();
                     continue;
                 }
+                Some(Request::SubmitCommit(c))
+                    if c.call
+                        && self.double.withhold_call_updates
+                        && comvoip_core::encryption::commit_frame(&c.commit)
+                            .is_some_and(|(_, epoch)| epoch > 0) =>
+                {
+                    self.engine
+                        .receive(&refuse(ErrorCode::Internal).encode_to_vec(), self.clock())
+                        .unwrap();
+                    continue;
+                }
+                Some(Request::SubmitCommit(c)) if c.call => self.double.call_commits += 1,
                 Some(Request::SubmitEntry(s)) if s.relay.is_some() => {
                     self.double.relays += 1;
                     if self.double.reveal_on_relay {
@@ -2435,4 +2453,282 @@ async fn a_conversation_invite_admits_only_the_invitee() {
     )
     .await;
     assert!(!carol_peer.in_space(space).is_member());
+}
+
+// -- Calls ----------------------------------------------------------------------
+
+/// A server set up as [`set_up`] does, with LiveKit settings (no LiveKit
+/// answers: call groups need only the settings), and its "General" voice
+/// channel's id.
+async fn set_up_with_calls() -> (TestServer, Person, Peer, u64) {
+    let server = TestServer::start_configured(fresh_database().await, |config| {
+        config.livekit = Some(comvoip_server::config::LiveKitConfig {
+            public_url: "ws://127.0.0.1:9".into(),
+            api_url: "http://127.0.0.1:9".into(),
+            api_key: "comvoip".into(),
+            api_secret: "a-test-secret-of-at-least-32-chars".into(),
+        });
+    })
+    .await;
+    let owner = Person::new();
+    let intent = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: b"welcome".to_vec(),
+    };
+    let mut peer = Peer::of(&server, &owner, intent).await;
+    peer.until(|e| matches!(e, Event::ChannelReady { .. }))
+        .await;
+    let voice = peer.voice_channel();
+    (server, owner, peer, voice)
+}
+
+impl Peer {
+    fn voice_channel(&self) -> u64 {
+        let c = self.engine.community().unwrap();
+        *c.channels
+            .iter()
+            .find(|(_, ch)| ch.kind == comvoip_core::community::ChannelKind::Voice)
+            .unwrap()
+            .0
+    }
+
+    fn device_key(&self) -> PublicKey {
+        self.engine.device_key()
+    }
+
+    /// Joins the call and waits for its token.
+    async fn join_call(&mut self, channel: u64) {
+        self.engine.join_call(channel, self.clock());
+        self.until(|e| matches!(e, Event::CallToken { channel: c, .. } if *c == channel))
+            .await;
+    }
+
+    fn room(&mut self, channel: u64, devices: &[PublicKey]) {
+        let now = self.clock();
+        self.engine.call_room(channel, devices, now);
+    }
+
+    /// Runs until the call's keys name exactly `devices`, and returns
+    /// them by device.
+    async fn keys_for(
+        &mut self,
+        channel: u64,
+        devices: &[PublicKey],
+    ) -> (u64, std::collections::BTreeMap<PublicKey, [u8; 16]>) {
+        let want: std::collections::BTreeSet<PublicKey> = devices.iter().copied().collect();
+        let Event::CallKeys { epoch, keys, .. } = self
+            .until(|e| {
+                matches!(e, Event::CallKeys { channel: c, keys, .. }
+                    if *c == channel
+                        && keys.iter().map(|k| k.device).collect::<std::collections::BTreeSet<_>>() == want)
+            })
+            .await
+        else {
+            unreachable!()
+        };
+        (epoch, keys.into_iter().map(|k| (k.device, k.key)).collect())
+    }
+}
+
+/// The owner and bob, members of a server with calls.
+async fn call_with_bob() -> (TestServer, Person, Peer, Person, Peer, u64) {
+    let (server, owner, mut owner_peer, voice) = set_up_with_calls().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    let general = owner_peer.channel("general");
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    (server, owner, owner_peer, bob, bob_peer, voice)
+}
+
+/// Both peers in the call, each told the room holds both; returns the
+/// epoch at which both hold the same keys for both.
+async fn both_in_call(owner_peer: &mut Peer, bob_peer: &mut Peer, voice: u64) -> u64 {
+    owner_peer.join_call(voice).await;
+    alongside(owner_peer, bob_peer.join_call(voice)).await;
+    let room = [owner_peer.device_key(), bob_peer.device_key()];
+    owner_peer.room(voice, &room);
+    bob_peer.room(voice, &room);
+    let (bob_epoch, bob_keys) = alongside(owner_peer, bob_peer.keys_for(voice, &room)).await;
+    let (epoch, owner_keys) = alongside(bob_peer, owner_peer.keys_for(voice, &room)).await;
+    assert_eq!(epoch, bob_epoch);
+    assert_eq!(owner_keys, bob_keys, "both derive every sender's key alike");
+    epoch
+}
+
+#[tokio::test]
+async fn two_members_in_a_call_share_its_frame_keys() {
+    let (_server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;
+    both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+}
+
+#[tokio::test]
+async fn a_device_the_room_does_not_list_is_never_added() {
+    let (server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    let general = owner_peer.channel("general");
+    alongside(
+        &mut owner_peer,
+        alongside(&mut bob_peer, carol_peer.ready(general)),
+    )
+    .await;
+    // Carol joins the call and has call packages out, but LiveKit lists
+    // her in no one else's room.
+    alongside(
+        &mut owner_peer,
+        alongside(&mut bob_peer, carol_peer.join_call(voice)),
+    )
+    .await;
+    both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+    let carol_device = carol_peer.device_key();
+    let run = Duration::from_secs(4);
+    alongside(&mut owner_peer, bob_peer.run_for(run)).await;
+    for peer in [&owner_peer, &bob_peer] {
+        assert!(
+            !peer
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::CallKeys { keys, .. }
+                if keys.iter().any(|k| k.device == carol_device))),
+            "no key is ever given for a device outside the room"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_member_who_loses_connect_gets_no_key_for_later_epochs() {
+    let (server, owner, mut owner_peer, bob, mut bob_peer, voice) = call_with_bob().await;
+    let shared = both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(voice)),
+                subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
+                allow: 0,
+                deny: comvoip_core::permissions::Permissions::CONNECT.0,
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    let owner_device = owner_peer.device_key();
+    let bob_device = bob_peer.device_key();
+    // The owner's group drops bob at once, though LiveKit still lists him.
+    let Event::CallKeys { epoch, removed, .. } = alongside(&mut bob_peer, async {
+        owner_peer
+            .until(|e| {
+                matches!(e, Event::CallKeys { keys, epoch, .. }
+                if *epoch > shared && keys.len() == 1 && keys[0].device == owner_device)
+            })
+            .await
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(epoch, shared + 1, "removed in the next epoch");
+    assert_eq!(removed, vec![bob_device]);
+    let left = alongside(&mut owner_peer, async {
+        bob_peer
+            .until(|e| matches!(e, Event::CallLeft { channel, .. } if *channel == voice))
+            .await
+    })
+    .await;
+    assert!(matches!(left, Event::CallLeft { .. }));
+    assert!(
+        !bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::CallKeys { epoch: e, .. } if *e > shared)),
+        "bob never derives a key after his removal"
+    );
+}
+
+#[tokio::test]
+async fn a_removal_the_server_never_orders_makes_the_group_replaced() {
+    let (server, owner, mut owner_peer, bob, mut bob_peer, voice) = call_with_bob().await;
+    let shared = both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+    // The owner's server withholds its first call commit: bob's removal.
+    owner_peer.double.withhold_call_updates = true;
+    let sent = owner_peer.double.call_commits;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(voice)),
+                subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
+                allow: 0,
+                deny: comvoip_core::permissions::Permissions::CONNECT.0,
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    let owner_device = owner_peer.device_key();
+    let Event::CallUnentitled { devices, .. } = alongside(&mut bob_peer, async {
+        owner_peer
+            .until(|e| matches!(e, Event::CallUnentitled { .. }))
+            .await
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(devices, vec![bob_peer.device_key()]);
+    owner_peer.events.clear();
+    alongside(&mut bob_peer, owner_peer.keys_for(voice, &[owner_device])).await;
+    assert_eq!(
+        owner_peer.double.call_commits,
+        sent + 1,
+        "after the withheld removal, only the replacing commit"
+    );
+    // The group that holds only the owner replaced the one holding bob,
+    // once the server orders it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let page = loop {
+        let page = match admin
+            .request(Request::GetCommits(pb::GetCommits {
+                channel: voice,
+                from_epoch: 0,
+                limit: 0,
+                call: true,
+            }))
+            .await
+            .unwrap()
+        {
+            Reply::Commits(c) => c,
+            other => panic!("unexpected reply {other:?}"),
+        };
+        if page.start != 0 || tokio::time::Instant::now() > deadline {
+            break page;
+        }
+        owner_peer.run_for(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        (page.start, page.epoch),
+        (shared, shared + 1),
+        "a new group started at the call's epoch"
+    );
+}
+
+#[tokio::test]
+async fn no_call_group_reaches_saved_state() {
+    let (_server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;
+    both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+    for peer in [&owner_peer, &bob_peer] {
+        let state = pb::ClientState::decode(peer.engine.snapshot().as_slice()).unwrap();
+        assert!(!state.store.is_empty(), "channel groups are saved");
+        // OpenMLS's store names a group by its id as JSON numbers; a call
+        // group's id opens with "call".
+        let call_id = b"99,97,108,108,";
+        assert!(
+            !state
+                .store
+                .iter()
+                .any(|e| e.key.windows(call_id.len()).any(|w| w == call_id)),
+            "a call group's state was saved"
+        );
+    }
 }

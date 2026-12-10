@@ -1,0 +1,852 @@
+//! A call's MLS group, kept in step with who is in the call.
+//!
+//! Each call has its own group of the devices in it (see the design's
+//! "Calls"): its epochs give every sender's frame key, so only the
+//! devices the group holds can hear or be heard. The app tells the
+//! engine who LiveKit lists in the room ([`Engine::call_room`]); the
+//! engine adds each of them that the log entitles (View Channel and
+//! Connect), removes at once any device the log no longer entitles, and
+//! after 10 seconds any device that left the room. The device at the
+//! lowest leaf commits; another commits only once a needed change has
+//! waited 3 seconds. A device not added within 10 seconds of finding a
+//! live group, or that refuses a commit, or whose removal of a device the
+//! log no longer entitles isn't ordered within 3 seconds, starts a group
+//! replacing it. The lowest leaf also commits an empty update every 5
+//! minutes.
+//!
+//! Call secrets never reach saved state: call groups live in a device
+//! state of their own ([`Engine`]'s `call_device`) that is never exported,
+//! with key packages of its own that each publish replaces.
+
+use super::*;
+
+/// How long a device that found a live call group waits to be added
+/// before it starts a group replacing it.
+pub const ADD_WAIT_MS: u64 = 10_000;
+/// How long a device that left the room keeps its place.
+pub const LEFT_GRACE_MS: u64 = 10_000;
+/// How long a device that isn't at the lowest leaf lets a needed change
+/// wait before committing it itself, and how long a removal of a device
+/// the log no longer entitles may stay unordered before the group is
+/// replaced.
+pub const COMMIT_WAIT_MS: u64 = 3_000;
+/// How often the lowest leaf moves the group to a new epoch with nothing
+/// else changed, so recorded frames can't be replayed into the call for
+/// longer.
+pub const UPDATE_EVERY_MS: u64 = 300_000;
+/// Call key packages published at a time.
+const CALL_KEY_PACKAGES: usize = 5;
+
+/// One member's frame key in a call's current epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameKey {
+    pub identity: PublicKey,
+    pub device: PublicKey,
+    /// LiveKit's key slot for it: the epoch's low 4 bits.
+    pub key_index: u8,
+    pub key: [u8; comvoip_core::call_keys::KEY_BYTES],
+}
+
+/// One call this device is in.
+#[derive(Default)]
+pub(crate) struct Call {
+    group: Option<Group>,
+    /// The group was started here and its first commit isn't ordered:
+    /// another device's commit at its epoch means it lost.
+    unordered: bool,
+    /// The group starts a replacement: its first commit is sent even with
+    /// nothing to add, so the server orders it.
+    replacing: bool,
+    /// Devices LiveKit lists in the room, as the app last said.
+    room: BTreeSet<PublicKey>,
+    /// Devices that left the room, with when (ms).
+    left: BTreeMap<PublicKey, u64>,
+    /// Since when (ms) this device has had no group while the call has a
+    /// live one: waiting for a welcome.
+    waiting_since: Option<u64>,
+    /// Since when (ms) a commit has been needed and not sent here.
+    need_since: Option<u64>,
+    /// Since when (ms) the group has held a device the log no longer
+    /// entitles.
+    removal_since: Option<u64>,
+    /// When (ms) the group's epoch last changed.
+    epoch_ms: u64,
+    /// Call key packages are published on this connection.
+    published: bool,
+    busy: bool,
+    again: bool,
+    sent_commit: Option<Vec<u8>>,
+    claims: BTreeMap<PublicKey, Option<Vec<u8>>>,
+    /// The members whose keys were last given out, for telling who left.
+    keyed: BTreeSet<PublicKey>,
+    /// Devices the log no longer entitles were reported held.
+    told_unentitled: BTreeSet<PublicKey>,
+}
+
+impl Engine {
+    /// Joins `channel`'s call: publishes this run's call key packages,
+    /// asks the server for a LiveKit token ([`Event::CallToken`]), and
+    /// from then on keeps the call's group in step, giving its keys as
+    /// [`Event::CallKeys`]. Report LiveKit's participants with
+    /// [`Engine::call_room`].
+    pub fn join_call(&mut self, channel: Id, now_ms: u64) {
+        self.set_time(now_ms);
+        if !self.member || !self.is_call_channel(channel) {
+            return self.fail(Some(channel), "There's no call here.");
+        }
+        if self.call_readers_with_me(channel).is_none() {
+            return self.fail(Some(channel), "You can't join this call.");
+        }
+        let call = self.calls.entry(channel).or_default();
+        call.waiting_since = None;
+        self.publish_call_packages(channel);
+        self.request(
+            Pending::CallToken { channel },
+            Request::JoinVoice(pb::JoinVoice { channel }),
+        );
+        self.pump();
+    }
+
+    /// The devices LiveKit lists in `channel`'s room now (this device's
+    /// own included or not), as the app reads them from LiveKit.
+    pub fn call_room(&mut self, channel: Id, devices: &[PublicKey], now_ms: u64) {
+        self.set_time(now_ms);
+        let now = self.now_ms;
+        let me = self.device.device_key();
+        let Some(call) = self.calls.get_mut(&channel) else {
+            return;
+        };
+        let room: BTreeSet<PublicKey> = devices.iter().copied().filter(|d| *d != me).collect();
+        for gone in call.room.difference(&room) {
+            call.left.insert(*gone, now);
+        }
+        for back in &room {
+            call.left.remove(back);
+        }
+        call.room = room;
+        self.sync_call(channel);
+        self.pump();
+    }
+
+    /// Leaves `channel`'s call: forgets its group and withdraws this
+    /// run's call key packages. The app leaves LiveKit's room itself.
+    pub fn leave_call(&mut self, channel: Id, now_ms: u64) {
+        self.set_time(now_ms);
+        if let Some(call) = self.calls.remove(&channel) {
+            drop_group(&self.call_device, call.group);
+        }
+        if self.calls.is_empty() {
+            self.request(
+                Pending::CallPublish { channel },
+                Request::PublishKeyPackages(pb::PublishKeyPackages {
+                    packages: vec![],
+                    last_resort: vec![],
+                    call: true,
+                }),
+            );
+        }
+        self.pump();
+    }
+
+    /// Whether `channel` has calls: a voice channel, or in a conversation
+    /// any channel.
+    pub(crate) fn is_call_channel(&self, channel: Id) -> bool {
+        self.community
+            .as_ref()
+            .and_then(|c| c.channels.get(&channel))
+            .is_some_and(|ch| {
+                self.space != 0 || ch.kind == comvoip_core::community::ChannelKind::Voice
+            })
+    }
+
+    /// Who may be in `channel`'s call at the log's head, if this device
+    /// may.
+    fn call_readers_with_me(&self, channel: Id) -> Option<Readers> {
+        let c = self.community.as_ref()?;
+        let readers = Readers::of_call(c, channel, &|_| None, self.now);
+        readers
+            .devices
+            .contains_key(&self.device.device_key())
+            .then_some(readers)
+    }
+
+    /// The call's readers for a commit or welcome made at `head`: who
+    /// this device's own replay entitles now, if `head` is in its log. A
+    /// head it hasn't replayed yet is unknown until the log catches up.
+    fn call_readers_at(&self, channel: Id, head: Head) -> Result<Readers, EncryptionError> {
+        let entry = usize::try_from(head.sequence)
+            .ok()
+            .and_then(|i| self.log.get(i))
+            .ok_or(EncryptionError::UnknownHead)?;
+        if entry_hash(entry) != head.hash {
+            return Err(EncryptionError::UnknownHead);
+        }
+        let c = self
+            .community
+            .as_ref()
+            .ok_or(EncryptionError::UnknownHead)?;
+        let mut readers = Readers::of_call(c, channel, &|_| None, self.now);
+        readers.head = head;
+        Ok(readers)
+    }
+
+    fn publish_call_packages(&mut self, channel: Id) {
+        let packages: Result<Vec<_>, _> = (0..CALL_KEY_PACKAGES)
+            .map(|_| self.call_device.key_package())
+            .collect();
+        match (packages, self.call_device.last_resort_key_package()) {
+            (Ok(packages), Ok(last_resort)) => self.request(
+                Pending::CallPublish { channel },
+                Request::PublishKeyPackages(pb::PublishKeyPackages {
+                    packages,
+                    last_resort,
+                    call: true,
+                }),
+            ),
+            _ => self.leave_with(channel, "Couldn't make this device's call keys."),
+        }
+    }
+
+    /// Leaves the call on this device's own account and says why.
+    fn leave_with(&mut self, channel: Id, message: &str) {
+        if let Some(call) = self.calls.remove(&channel) {
+            drop_group(&self.call_device, call.group);
+        }
+        self.events.push(Event::CallLeft {
+            channel,
+            message: message.into(),
+        });
+    }
+
+    /// After reconnecting, or after the log moved: every call goes on.
+    pub(crate) fn sync_calls(&mut self) {
+        let channels: Vec<Id> = self.calls.keys().copied().collect();
+        for channel in channels {
+            let call = self.calls.get_mut(&channel).expect("listed above");
+            if !call.published && self.signed_in {
+                call.published = true;
+                self.publish_call_packages(channel);
+            }
+            self.sync_call(channel);
+        }
+    }
+
+    /// The connection dropped: nothing in flight will be answered.
+    pub(crate) fn calls_disconnected(&mut self) {
+        for call in self.calls.values_mut() {
+            call.busy = false;
+            call.claims.clear();
+            call.published = false;
+        }
+    }
+
+    /// When a call next has something to do on its own (Unix ms).
+    pub(crate) fn calls_wakeup(&self) -> Option<u64> {
+        self.calls
+            .values()
+            .flat_map(|call| {
+                let in_group = call.group.is_some();
+                [
+                    call.waiting_since.map(|t| t + ADD_WAIT_MS),
+                    call.need_since.map(|t| t + COMMIT_WAIT_MS),
+                    call.removal_since.map(|t| t + COMMIT_WAIT_MS),
+                    in_group.then_some(call.epoch_ms + UPDATE_EVERY_MS),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(call.left.values().map(|t| t + LEFT_GRACE_MS))
+            })
+            .min()
+    }
+
+    /// Lets time pass for calls: those with something due go on.
+    pub(crate) fn calls_tick(&mut self) {
+        let now = self.now_ms;
+        let due: Vec<Id> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| {
+                let in_group = call.group.is_some();
+                call.waiting_since.is_some_and(|t| t + ADD_WAIT_MS <= now)
+                    || call.need_since.is_some_and(|t| t + COMMIT_WAIT_MS <= now)
+                    || call
+                        .removal_since
+                        .is_some_and(|t| t + COMMIT_WAIT_MS <= now)
+                    || (in_group && call.epoch_ms + UPDATE_EVERY_MS <= now)
+                    || call.left.values().any(|t| t + LEFT_GRACE_MS <= now)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for channel in due {
+            self.sync_call(channel);
+        }
+    }
+
+    /// Reads the call group's commits from the server, then brings the
+    /// group in step. One step runs at a time per call.
+    pub(crate) fn sync_call(&mut self, channel: Id) {
+        let Some(call) = self.calls.get_mut(&channel) else {
+            return;
+        };
+        if !self.signed_in || !call.published {
+            return;
+        }
+        if call.busy {
+            call.again = true;
+            return;
+        }
+        call.busy = true;
+        call.again = false;
+        let from_epoch = call.group.as_ref().map_or(0, Group::epoch);
+        self.request(
+            Pending::CallCommits { channel },
+            Request::GetCommits(pb::GetCommits {
+                channel,
+                from_epoch,
+                limit: 0,
+                call: true,
+            }),
+        );
+    }
+
+    fn call_idle(&mut self, channel: Id) {
+        if let Some(call) = self.calls.get_mut(&channel) {
+            call.busy = false;
+            if call.again {
+                self.sync_call(channel);
+            }
+        }
+    }
+
+    pub(crate) fn call_answered(
+        &mut self,
+        pending: Pending,
+        reply: Reply,
+    ) -> Result<(), ClientError> {
+        match (pending, reply) {
+            (Pending::CallPublish { channel }, Reply::Ok(_)) => {
+                if let Some(call) = self.calls.get_mut(&channel) {
+                    call.published = true;
+                    self.sync_call(channel);
+                }
+            }
+            (Pending::CallToken { channel }, Reply::VoiceToken(t)) => {
+                if self.calls.contains_key(&channel) {
+                    self.events.push(Event::CallToken {
+                        channel,
+                        url: t.livekit_url,
+                        token: t.token,
+                        room: t.room,
+                    });
+                }
+            }
+            (Pending::CallCommits { channel }, Reply::Commits(page)) => {
+                self.call_commits(channel, page)?;
+            }
+            (Pending::CallWelcome { channel, rest }, Reply::Welcome(w)) => {
+                self.call_welcome(channel, rest, &w.welcome)?;
+            }
+            (Pending::CallClaim { channel, device }, Reply::KeyPackage(p)) => {
+                self.call_claimed(channel, device, Some(p.package))?;
+            }
+            (Pending::CallCommit { channel }, Reply::CommitAccepted(_)) => {
+                let now = self.now_ms;
+                let Some(call) = self.calls.get_mut(&channel) else {
+                    return Ok(());
+                };
+                if let Some(group) = &mut call.group {
+                    group.merge_own_commit(&self.call_device)?;
+                }
+                call.sent_commit = None;
+                call.unordered = false;
+                call.replacing = false;
+                call.need_since = None;
+                call.epoch_ms = now;
+                call.busy = false;
+                self.give_keys(channel)?;
+                self.sync_call(channel);
+            }
+            _ => return Err(ClientError::Malformed),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn call_failed(
+        &mut self,
+        pending: Pending,
+        e: pb::Error,
+    ) -> Result<(), ClientError> {
+        let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+        match pending {
+            Pending::CallPublish { channel } | Pending::CallToken { channel } => {
+                if self.calls.contains_key(&channel) {
+                    self.leave_with(channel, &e.message);
+                }
+            }
+            Pending::CallCommits { channel } => {
+                self.call_idle(channel);
+                if code == ErrorCode::NotPermitted && self.calls.contains_key(&channel) {
+                    self.leave_with(channel, &e.message);
+                }
+            }
+            Pending::CallWelcome { channel, rest } => self.try_call_welcomes(channel, rest),
+            Pending::CallClaim { channel, device } => self.call_claimed(channel, device, None)?,
+            Pending::CallCommit { channel } => {
+                let Some(call) = self.calls.get_mut(&channel) else {
+                    return Ok(());
+                };
+                call.sent_commit = None;
+                call.busy = false;
+                if let Some(group) = &mut call.group {
+                    group.discard_own_commit(&self.call_device)?;
+                }
+                if call.unordered {
+                    // Another device's commit was ordered first: its
+                    // welcome brings this device in.
+                    let group = call.group.take();
+                    call.unordered = false;
+                    call.replacing = false;
+                    drop_group(&self.call_device, group);
+                }
+                match code {
+                    ErrorCode::StaleEpoch => self.sync_call(channel),
+                    ErrorCode::StaleHead => {
+                        self.fetch_entries();
+                        self.sync_call(channel);
+                    }
+                    ErrorCode::NotPermitted => self.leave_with(channel, &e.message),
+                    _ => self.fail(Some(channel), e.message),
+                }
+            }
+            _ => return Err(ClientError::Malformed),
+        }
+        Ok(())
+    }
+
+    fn call_commits(&mut self, channel: Id, page: pb::Commits) -> Result<(), ClientError> {
+        let Some(readers) = self.call_readers_with_me(channel) else {
+            self.leave_with(channel, "You can no longer be in this call.");
+            return Ok(());
+        };
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        let mut group = call.group.take();
+        let sent = call.sent_commit.clone();
+        let unordered = call.unordered;
+        let mut moved = false;
+        let mut refused = false;
+        let mut lost = false;
+        let mut behind = false;
+        for commit in &page.commits {
+            let Some(g) = group.as_mut() else { break };
+            if commit.epoch < g.epoch() {
+                continue;
+            }
+            if commit.epoch > g.epoch() {
+                break;
+            }
+            if sent.as_deref() == Some(commit.commit.as_slice()) {
+                // This device's own commit, whose answer was lost.
+                g.merge_own_commit(&self.call_device)?;
+                moved = true;
+                continue;
+            }
+            let same_group = commit_frame(&commit.commit).is_some_and(|(id, _)| id == g.group_id());
+            if !same_group || unordered {
+                // Another device's group (or its own start of one at the
+                // same id) was ordered first: this one is over.
+                lost = true;
+                break;
+            }
+            let result = self.call_device.process_commit(g, &commit.commit, |head| {
+                self.call_readers_at(channel, head)
+            });
+            match result {
+                Ok(()) => moved = true,
+                Err(EncryptionError::UnknownHead) => {
+                    behind = true;
+                    break;
+                }
+                Err(_) => {
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        if lost {
+            drop_group(&self.call_device, group.take());
+        }
+        let now = self.now_ms;
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        if lost {
+            call.unordered = false;
+            call.replacing = false;
+            call.sent_commit = None;
+        }
+        // Removed from the group: wait for the next welcome, or start
+        // again if none comes.
+        if group.as_ref().is_some_and(|g| !g.is_active()) {
+            let gone = group.take();
+            drop_group(&self.call_device, gone);
+        }
+        call.group = group;
+        if moved {
+            call.epoch_ms = now;
+        }
+        if moved || lost {
+            self.give_keys(channel)?;
+        }
+        if behind {
+            self.fetch_entries();
+            self.call_idle(channel);
+            return Ok(());
+        }
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        if refused {
+            // A commit this device's replay refuses: the group goes on
+            // without it, under a group it starts in its place.
+            return self.replace_call_group(channel, page.epoch, &readers);
+        }
+        if call.group.is_none() {
+            if page.start == page.epoch {
+                // No live group: start one, committed once there is
+                // someone to add.
+                return self.start_call_group(channel, page.epoch, &readers, false);
+            }
+            let waited = *call.waiting_since.get_or_insert(now);
+            if now >= waited + ADD_WAIT_MS {
+                return self.replace_call_group(channel, page.epoch, &readers);
+            }
+            let mut candidates: Vec<u64> = page
+                .commits
+                .iter()
+                .filter(|c| c.has_welcome)
+                .map(|c| c.epoch)
+                .collect();
+            candidates.reverse();
+            self.try_call_welcomes(channel, candidates);
+            return Ok(());
+        }
+        call.waiting_since = None;
+        self.plan_call_commit(channel, &readers)
+    }
+
+    /// Starts a group at `start`, alone. With `replacing`, its first
+    /// commit is sent at once, so the server orders it in place of the
+    /// current group.
+    fn start_call_group(
+        &mut self,
+        channel: Id,
+        start: u64,
+        readers: &Readers,
+        replacing: bool,
+    ) -> Result<(), ClientError> {
+        let group = self
+            .call_device
+            .create_call_group(channel, start, readers.head)?;
+        let now = self.now_ms;
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        drop_group(&self.call_device, call.group.replace(group));
+        call.unordered = true;
+        call.replacing = replacing;
+        call.waiting_since = None;
+        call.removal_since = None;
+        call.need_since = None;
+        call.epoch_ms = now;
+        self.give_keys(channel)?;
+        self.plan_call_commit(channel, readers)
+    }
+
+    fn replace_call_group(
+        &mut self,
+        channel: Id,
+        at: u64,
+        readers: &Readers,
+    ) -> Result<(), ClientError> {
+        self.start_call_group(channel, at, readers, true)
+    }
+
+    fn try_call_welcomes(&mut self, channel: Id, mut candidates: Vec<u64>) {
+        if candidates.is_empty() {
+            // Not added yet: a member adds this device once it is in the
+            // room, or it starts a group of its own after the wait.
+            return self.call_idle(channel);
+        }
+        let epoch = candidates.remove(0);
+        self.request(
+            Pending::CallWelcome {
+                channel,
+                rest: candidates,
+            },
+            Request::GetWelcome(pb::GetWelcome {
+                channel,
+                epoch,
+                call: true,
+            }),
+        );
+    }
+
+    fn call_welcome(
+        &mut self,
+        channel: Id,
+        rest: Vec<u64>,
+        welcome: &[u8],
+    ) -> Result<(), ClientError> {
+        if !self.calls.contains_key(&channel) {
+            return Ok(());
+        }
+        // A welcome holding a device this device's replay doesn't entitle
+        // is refused; after the wait this device starts its own group.
+        let joined = self
+            .call_device
+            .join(welcome, |head| self.call_readers_at(channel, head));
+        match joined {
+            Ok(group) if group.is_call() => {
+                let now = self.now_ms;
+                let call = self.calls.get_mut(&channel).expect("checked above");
+                drop_group(&self.call_device, call.group.replace(group));
+                call.unordered = false;
+                call.replacing = false;
+                call.waiting_since = None;
+                call.epoch_ms = now;
+                call.busy = false;
+                self.give_keys(channel)?;
+                // Commits after the welcome follow.
+                self.sync_call(channel);
+                Ok(())
+            }
+            Ok(group) => {
+                drop_group(&self.call_device, Some(group));
+                self.try_call_welcomes(channel, rest);
+                Ok(())
+            }
+            Err(EncryptionError::UnknownHead) => {
+                self.fetch_entries();
+                self.call_idle(channel);
+                Ok(())
+            }
+            Err(_) => {
+                self.try_call_welcomes(channel, rest);
+                Ok(())
+            }
+        }
+    }
+
+    /// The devices the group should hold: those the log entitles that are
+    /// this one, in the room, or left it less than 10 seconds ago.
+    fn call_target(&self, channel: Id, readers: &Readers) -> Readers {
+        let call = &self.calls[&channel];
+        let me = self.device.device_key();
+        let now = self.now_ms;
+        let present = |d: &PublicKey| {
+            *d == me
+                || call.room.contains(d)
+                || call.left.get(d).is_some_and(|t| now < t + LEFT_GRACE_MS)
+        };
+        Readers {
+            head: readers.head,
+            devices: readers
+                .devices
+                .iter()
+                .filter(|(d, _)| present(d))
+                .map(|(d, i)| (*d, *i))
+                .collect(),
+            history: BTreeSet::new(),
+        }
+    }
+
+    /// Decides whether this device commits now: when the group differs
+    /// from who should be in it, or its update is due; at once at the
+    /// lowest leaf, after 3 seconds elsewhere. A device the log no longer
+    /// entitles that stays in the group past 3 seconds makes this device
+    /// replace the group.
+    fn plan_call_commit(&mut self, channel: Id, readers: &Readers) -> Result<(), ClientError> {
+        let target = self.call_target(channel, readers);
+        let now = self.now_ms;
+        let unclaimable = &self.unclaimable;
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        call.left.retain(|_, t| now < *t + LEFT_GRACE_MS);
+        let Some(group) = call.group.as_ref() else {
+            {
+                self.call_idle(channel);
+                return Ok(());
+            }
+        };
+        let leaves = group.member_leaves();
+        let unentitled: BTreeSet<PublicKey> = leaves
+            .iter()
+            .filter(|(_, identity, device)| readers.devices.get(device) != Some(identity))
+            .map(|(_, _, device)| *device)
+            .collect();
+        let gone = leaves
+            .iter()
+            .any(|(_, _, device)| !target.devices.contains_key(device));
+        let members: BTreeSet<PublicKey> = leaves.iter().map(|(_, _, d)| *d).collect();
+        let to_add: Vec<PublicKey> = target
+            .devices
+            .keys()
+            .filter(|d| !members.contains(*d) && !unclaimable.contains_key(*d))
+            .copied()
+            .collect();
+        let update_due = !call.unordered && now >= call.epoch_ms + UPDATE_EVERY_MS;
+        let needed = gone || !to_add.is_empty() || update_due || call.replacing;
+        let lowest = leaves
+            .iter()
+            .filter(|(_, _, d)| target.devices.contains_key(d))
+            .map(|(leaf, _, _)| *leaf)
+            .min();
+        let mine = group.own_leaf();
+        if unentitled.is_empty() {
+            call.removal_since = None;
+            call.told_unentitled.clear();
+        } else {
+            let since = *call.removal_since.get_or_insert(now);
+            if !unentitled.is_subset(&call.told_unentitled) {
+                call.told_unentitled = unentitled.clone();
+                self.events.push(Event::CallUnentitled {
+                    channel,
+                    devices: unentitled.iter().copied().collect(),
+                });
+            }
+            if now >= since + COMMIT_WAIT_MS && !call.unordered {
+                let epoch = group.epoch();
+                return self.replace_call_group(channel, epoch, readers);
+            }
+        }
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        if !needed {
+            call.need_since = None;
+            {
+                self.call_idle(channel);
+                return Ok(());
+            }
+        }
+        let since = *call.need_since.get_or_insert(now);
+        if lowest != Some(mine) && now < since + COMMIT_WAIT_MS {
+            {
+                self.call_idle(channel);
+                return Ok(());
+            }
+        }
+        call.claims = to_add.iter().map(|d| (*d, None)).collect();
+        if to_add.is_empty() {
+            return self.call_commit(channel);
+        }
+        for device in to_add {
+            self.request(
+                Pending::CallClaim { channel, device },
+                Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+                    device_key: device.to_vec(),
+                    call: true,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    fn call_claimed(
+        &mut self,
+        channel: Id,
+        device: PublicKey,
+        package: Option<Vec<u8>>,
+    ) -> Result<(), ClientError> {
+        let Some(call) = self.calls.get_mut(&channel) else {
+            return Ok(());
+        };
+        if let Some(slot) = call.claims.get_mut(&device) {
+            // A device with no call package yet is added once it has one.
+            *slot = Some(package.unwrap_or_default());
+        }
+        if call.claims.values().any(Option::is_none) {
+            return Ok(());
+        }
+        self.call_commit(channel)
+    }
+
+    fn call_commit(&mut self, channel: Id) -> Result<(), ClientError> {
+        let Some(readers) = self.call_readers_with_me(channel) else {
+            self.leave_with(channel, "You can no longer be in this call.");
+            return Ok(());
+        };
+        let target = self.call_target(channel, &readers);
+        let call = self.calls.get_mut(&channel).expect("syncing a call");
+        let claims = std::mem::take(&mut call.claims);
+        let Some(group) = call.group.as_mut() else {
+            {
+                self.call_idle(channel);
+                return Ok(());
+            }
+        };
+        let epoch = group.epoch();
+        let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
+        let update_due = !call.unordered && self.now_ms >= call.epoch_ms + UPDATE_EVERY_MS;
+        let always = call.replacing || update_due;
+        match self
+            .call_device
+            .reconcile(group, &target, &packages, always)?
+        {
+            Some(commit) => {
+                call.sent_commit = Some(commit.commit.clone());
+                self.request(
+                    Pending::CallCommit { channel },
+                    Request::SubmitCommit(pb::SubmitCommit {
+                        channel,
+                        epoch,
+                        commit: commit.commit,
+                        welcome: commit.welcome.unwrap_or_default(),
+                        head_sequence: target.head.sequence,
+                        call: true,
+                    }),
+                );
+                Ok(())
+            }
+            None => {
+                // Nothing to change yet: those to add have no packages.
+                call.need_since = None;
+                {
+                    self.call_idle(channel);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Gives the app the current epoch's frame keys and who left.
+    fn give_keys(&mut self, channel: Id) -> Result<(), ClientError> {
+        let call = self.calls.get_mut(&channel).expect("a call");
+        let (keys, epoch) = match &call.group {
+            Some(group) => (
+                group
+                    .call_keys(&self.call_device)?
+                    .into_iter()
+                    .map(|k| FrameKey {
+                        identity: k.identity,
+                        device: k.device,
+                        key_index: k.key_index,
+                        key: *k.key,
+                    })
+                    .collect::<Vec<_>>(),
+                group.epoch(),
+            ),
+            None => (vec![], 0),
+        };
+        let now: BTreeSet<PublicKey> = keys.iter().map(|k| k.device).collect();
+        let removed = call.keyed.difference(&now).copied().collect();
+        call.keyed = now;
+        self.events.push(Event::CallKeys {
+            channel,
+            epoch,
+            keys,
+            removed,
+        });
+        Ok(())
+    }
+}
+
+/// Removes a call group from the call device's state.
+fn drop_group(device: &Device, group: Option<Group>) {
+    if let Some(group) = group {
+        // Its state lives only in memory; failing to delete it leaves
+        // nothing behind that outlives the app.
+        let _ = group.delete(device);
+    }
+}

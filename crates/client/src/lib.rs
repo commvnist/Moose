@@ -10,8 +10,11 @@
 //! readable text channel in step with it, and seals and opens messages.
 //! The web app runs it in a worker; tests run it against a real server.
 
+mod call;
 mod catch_up;
 mod trust;
+
+pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -188,6 +191,36 @@ pub enum Event {
     },
     /// Something about the community's state the person should know of.
     Notice(Notice),
+    /// The server's LiveKit token for joining `channel`'s call.
+    CallToken {
+        channel: Id,
+        url: String,
+        token: String,
+        room: String,
+    },
+    /// The call group moved to `epoch` (0 with `keys` empty: this device
+    /// holds no group now). `keys` holds every member's frame key, this
+    /// device's own included; the members are who is in the call.
+    /// `removed` are devices that held keys before and don't now.
+    CallKeys {
+        channel: Id,
+        epoch: u64,
+        keys: Vec<FrameKey>,
+        removed: Vec<PublicKey>,
+    },
+    /// The call group holds devices the log no longer entitles: send
+    /// nothing under the current key and drop theirs until they are
+    /// removed.
+    CallUnentitled {
+        channel: Id,
+        devices: Vec<PublicKey>,
+    },
+    /// This device left `channel`'s call on its own account, for the
+    /// reason given: leave LiveKit's room too.
+    CallLeft {
+        channel: Id,
+        message: String,
+    },
 }
 
 /// What head gossip found.
@@ -279,6 +312,42 @@ enum Pending {
         channel: Id,
         answer: pb::Content,
     },
+    CallPublish {
+        channel: Id,
+    },
+    CallToken {
+        channel: Id,
+    },
+    CallCommits {
+        channel: Id,
+    },
+    /// A call group's welcome; `rest` are the epochs of other commits
+    /// that may hold one for this device, newest first.
+    CallWelcome {
+        channel: Id,
+        rest: Vec<u64>,
+    },
+    CallClaim {
+        channel: Id,
+        device: PublicKey,
+    },
+    CallCommit {
+        channel: Id,
+    },
+}
+
+impl Pending {
+    fn is_call(&self) -> bool {
+        matches!(
+            self,
+            Pending::CallPublish { .. }
+                | Pending::CallToken { .. }
+                | Pending::CallCommits { .. }
+                | Pending::CallWelcome { .. }
+                | Pending::CallClaim { .. }
+                | Pending::CallCommit { .. }
+        )
+    }
 }
 
 /// Something to seal and send in a channel.
@@ -337,6 +406,11 @@ struct Channel {
 pub struct Engine {
     keys: Keys,
     device: Device,
+    /// This device again, for call groups only: its state (call groups,
+    /// call key packages) is never exported, so no call secret reaches
+    /// saved state.
+    call_device: Device,
+    calls: BTreeMap<Id, call::Call>,
     server_name: String,
     /// The log this engine follows: 0 is the server's community, any
     /// other a conversation hosted beside it. Only space 0's engine signs
@@ -401,9 +475,15 @@ impl Engine {
             SigningKey::from_seed(&keys.device.to_seed()),
             keys.certificate.clone(),
         )?;
+        let call_device = Device::new(
+            SigningKey::from_seed(&keys.device.to_seed()),
+            keys.certificate.clone(),
+        )?;
         Ok(Self {
             keys,
             device,
+            call_device,
+            calls: BTreeMap::new(),
             server_name: server_name.to_owned(),
             space: 0,
             intent,
@@ -632,6 +712,11 @@ impl Engine {
         self.keys.identity.public()
     }
 
+    /// This device's key, as LiveKit's participant identity names it.
+    pub fn device_key(&self) -> PublicKey {
+        self.device.device_key()
+    }
+
     pub fn is_member(&self) -> bool {
         // Membership is what the replayed log says, not the server's word
         // at sign-in; and a log that starts elsewhere may list this
@@ -690,6 +775,7 @@ impl Engine {
         // Heads are heard again from the next messages.
         self.gossip = Gossip::default();
         self.attestations.reconnected();
+        self.calls_disconnected();
         for channel in self.channels.values_mut() {
             channel.busy = false;
             channel.claims.clear();
@@ -769,6 +855,7 @@ impl Engine {
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .chain(self.catch_up_wakeup())
             .chain(self.trust_wakeup())
+            .chain(self.calls_wakeup())
             .min()
     }
 
@@ -777,6 +864,7 @@ impl Engine {
         self.set_time(now_ms);
         self.catch_up_tick();
         self.attest_if_due();
+        self.calls_tick();
         self.pump();
     }
 
@@ -898,6 +986,9 @@ impl Engine {
     }
 
     fn answered(&mut self, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+        if pending.is_call() {
+            return self.call_answered(pending, reply);
+        }
         match (pending, reply) {
             (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
@@ -1057,6 +1148,12 @@ impl Engine {
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
             Pending::Claim { channel, device } => self.claimed(channel, device, None)?,
+            p @ (Pending::CallPublish { .. }
+            | Pending::CallToken { .. }
+            | Pending::CallCommits { .. }
+            | Pending::CallWelcome { .. }
+            | Pending::CallClaim { .. }
+            | Pending::CallCommit { .. }) => return self.call_failed(p, e),
             Pending::Commit { channel } => {
                 let ch = self.channels.entry(channel).or_default();
                 ch.sent_commit = None;
@@ -1383,6 +1480,7 @@ impl Engine {
             for (id, _) in self.text_channels() {
                 self.sync_channel(id);
             }
+            self.sync_calls();
             self.attest_if_due();
         }
     }
@@ -1474,6 +1572,8 @@ impl Engine {
         for channel in changed {
             self.sync_channel(channel);
         }
+        // Who may be in a call may have changed.
+        self.sync_calls();
         self.submit_next();
         // Who moderates may have changed.
         self.update_trust();
@@ -1538,6 +1638,7 @@ impl Engine {
                 }
                 self.sync_channel(b.channel);
             }
+            Some(E::Commit(c)) if c.call => self.sync_call(c.channel),
             Some(E::Commit(c)) => self.sync_channel(c.channel),
             Some(E::Presence(p)) => {
                 if let Ok(who) = PublicKey::from_bytes(&p.identity) {

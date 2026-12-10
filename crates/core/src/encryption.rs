@@ -996,6 +996,19 @@ impl Group {
         self.mls.own_leaf_index().u32()
     }
 
+    /// Each member's leaf index, identity and device.
+    pub fn member_leaves(&self) -> Vec<(u32, PublicKey, PublicKey)> {
+        let verified = Verified::default();
+        self.mls
+            .members()
+            .filter_map(|m| {
+                let (identity, device) =
+                    verified.leaf_owner(&m.credential, &m.signature_key).ok()?;
+                Some((m.index.u32(), identity, device))
+            })
+            .collect()
+    }
+
     /// The frame key of every member of a call's group at its current
     /// epoch, this device's own included, as RFC 9605 §5.2 derives them:
     /// one base key exported from the epoch, each sender's key from it

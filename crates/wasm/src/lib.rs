@@ -432,6 +432,35 @@ impl Session {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
 
+    /// Joins `channel`'s call: a `callToken` event follows, then
+    /// `callKeys` events as its group moves.
+    pub fn join_call(&mut self, channel: f64, now_ms: f64) {
+        self.engine.join_call(channel as Id, now_ms as u64);
+    }
+
+    /// LiveKit's participants in the call's room, as the JSON array of
+    /// their identities (each a device key, unpadded base64url). Others
+    /// are left out.
+    pub fn call_room(
+        &mut self,
+        channel: f64,
+        identities: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let identities: Vec<String> = serde_json::from_str(identities).map_err(err)?;
+        let devices: Vec<PublicKey> = identities
+            .iter()
+            .filter_map(|i| PublicKey::from_bytes(&unb64(i).ok()?).ok())
+            .collect();
+        self.engine
+            .call_room(channel as Id, &devices, now_ms as u64);
+        Ok(())
+    }
+
+    pub fn leave_call(&mut self, channel: f64, now_ms: f64) {
+        self.engine.leave_call(channel as Id, now_ms as u64);
+    }
+
     /// Asks for a change to the community, as JSON (see
     /// [`manage::change_of`]). A change refused at once comes back as a
     /// `failed` event.
@@ -667,6 +696,41 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::Equivocated { identity }) => {
             json!({"type": "notice", "notice": "equivocated", "identity": hex(identity)})
+        }
+        Event::CallToken {
+            channel,
+            url,
+            token,
+            room,
+        } => {
+            json!({"type": "callToken", "channel": channel, "url": url, "token": token, "room": room})
+        }
+        // Devices as LiveKit names its participants (unpadded base64url);
+        // keys likewise.
+        Event::CallKeys {
+            channel,
+            epoch,
+            keys,
+            removed,
+        } => json!({
+            "type": "callKeys",
+            "channel": channel,
+            "epoch": epoch,
+            "keys": keys.iter().map(|k| json!({
+                "identity": hex(&k.identity),
+                "device": b64(k.device.as_bytes()),
+                "keyIndex": k.key_index,
+                "key": b64(&k.key),
+            })).collect::<Vec<_>>(),
+            "removed": removed.iter().map(|d| b64(d.as_bytes())).collect::<Vec<_>>(),
+        }),
+        Event::CallUnentitled { channel, devices } => json!({
+            "type": "callUnentitled",
+            "channel": channel,
+            "devices": devices.iter().map(|d| b64(d.as_bytes())).collect::<Vec<_>>(),
+        }),
+        Event::CallLeft { channel, message } => {
+            json!({"type": "callLeft", "channel": channel, "message": message})
         }
         Event::Notice(Notice::Trust(trust)) => {
             let trust = match trust {
