@@ -58,22 +58,18 @@ async fn cache_found_assets(mut response: Response) -> Response {
 }
 
 /// Headers that keep the page's code to this server's own files: no
-/// inline or foreign scripts, no framing, connections only back here.
+/// inline or foreign scripts and no framing. Connections may reach other
+/// servers, since the app joins communities hosted anywhere, but only over
+/// TLS when the page itself came over TLS.
 fn security_headers(config: &Config) -> Vec<(HeaderName, HeaderValue)> {
-    let origin = &config.web_origin;
-    let socket_scheme = if origin.scheme() == "https" {
-        "wss"
+    let connect = if config.web_origin.scheme() == "https" {
+        "wss: https:"
     } else {
-        "ws"
-    };
-    let host = origin.host_str().unwrap_or_default();
-    let socket = match origin.port() {
-        Some(port) => format!("{socket_scheme}://{host}:{port}"),
-        None => format!("{socket_scheme}://{host}"),
+        "ws: wss: http: https:"
     };
     let policy = format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
-         connect-src 'self' {socket}; img-src 'self' data: blob:; style-src 'self'; \
+         connect-src 'self' {connect}; img-src 'self' data: blob:; style-src 'self'; \
          font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; \
          form-action 'self'"
     );

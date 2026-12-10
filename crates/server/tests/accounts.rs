@@ -1006,3 +1006,44 @@ async fn an_invite_shows_its_community_before_sign_up_and_a_wrong_one_is_refused
         .await;
     assert_eq!(malformed.status, 400, "{:?}", malformed.body);
 }
+
+#[tokio::test]
+async fn an_app_on_another_server_may_preview_an_invite_and_read_a_refusal() {
+    let (server, _owner, _client) = founded_with_invite(b"preview code", 0).await;
+    let http = Http::new(&server);
+    let url = format!("{}/v1/invite", http.base);
+    let elsewhere = "https://a.example";
+
+    let preflight = http
+        .client
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("origin", elsewhere)
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "content-type")
+        .send()
+        .await
+        .unwrap();
+    assert!(preflight.status().is_success(), "{}", preflight.status());
+    let allowed = |name: &str| {
+        preflight.headers()[name]
+            .to_str()
+            .unwrap()
+            .to_ascii_lowercase()
+    };
+    assert_eq!(allowed("access-control-allow-origin"), "*");
+    assert!(allowed("access-control-allow-methods").contains("post"));
+    assert!(allowed("access-control-allow-headers").contains("content-type"));
+
+    for (code, status) in [(&b"preview code"[..], 200), (&b"another code"[..], 403)] {
+        let response = http
+            .client
+            .post(&url)
+            .header("origin", elsewhere)
+            .json(&json!({ "invite_code": B64.encode(code) }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    }
+}

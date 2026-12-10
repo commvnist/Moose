@@ -52,7 +52,8 @@ fn member(v: &Value) -> Result<Vec<u8>, JsError> {
 /// channel, role? | member?, allow, deny}`, `{kind: "kick" | "unban",
 /// member}`, `{kind: "ban", member, reason?}`, `{kind: "timeout", member,
 /// until}`, `{kind: "setNickname", member, nickname}`, `{kind: "rename",
-/// name}`. Members are hex identity keys; permissions are numbers.
+/// name}`, `{kind: "leave"}`. Members are hex identity keys; permissions
+/// are numbers.
 pub fn change_of(action: &Value) -> Result<Change, JsError> {
     let kind = text(action, "kind")?;
     Ok(match kind.as_str() {
@@ -154,6 +155,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             name: Some(text(action, "name")?),
             ..Default::default()
         }),
+        "leave" => Change::Leave(pb::Leave {}),
         _ => return Err(bad("kind")),
     })
 }

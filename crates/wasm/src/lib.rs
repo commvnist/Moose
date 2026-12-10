@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
 mod manage;
+mod servers;
 
 fn b64(bytes: &[u8]) -> String {
     B64.encode(bytes)
@@ -135,6 +136,21 @@ pub fn wrap_for_password(vault_key: &str, export_key: &str) -> Result<String, Js
 pub fn vault_seal(vault_key: &str, item: &str, plaintext: &[u8]) -> Result<String, JsError> {
     let key = VaultKey::from_bytes(key32(vault_key)?);
     Ok(b64(&key.seal(item, plaintext)))
+}
+
+/// Vault item `item`, opened; fails when it was sealed under another key
+/// or for another item.
+#[wasm_bindgen]
+pub fn vault_open(vault_key: &str, item: &str, sealed: &str) -> Result<Vec<u8>, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    Ok(key.open(item, &unb64(sealed)?).map_err(err)?.to_vec())
+}
+
+/// Two saved server lists (JSON) merged, as JSON: see [`servers::merge`].
+#[wasm_bindgen]
+pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
+    let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(err);
+    Ok(servers::merge(&parse(a)?, &parse(b)?).to_string())
 }
 
 // -- Passwords (OPAQUE) ---------------------------------------------------------

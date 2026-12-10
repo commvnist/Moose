@@ -239,9 +239,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/vault/{*item}", put(account::vault_put))
         .route(
             "/.well-known/comvoip/id/{name}",
-            get(account::identity_document),
+            get(account::identity_document)
+                .layer(axum::middleware::map_response(account::any_origin)),
         )
-        .route("/v1/invite", post(account::invite_preview))
+        // Apps served by other servers preview invites to this one.
+        .route(
+            "/v1/invite",
+            post(account::invite_preview)
+                .options(account::invite_preflight)
+                .layer(axum::middleware::map_response(account::any_origin)),
+        )
         // Any other API path is a JSON 404, never the web app's page.
         .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
         .with_state(app);

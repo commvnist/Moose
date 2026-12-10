@@ -7,9 +7,11 @@
 import init, {
   PasswordRegistration,
   Session,
+  merge_servers,
   new_identity,
   suggest_name,
   vault_key,
+  vault_open,
   vault_seal,
   wrap_for_passkey,
   wrap_for_password,
@@ -24,9 +26,11 @@ import type {
   ReplyEnvelope,
   Request,
   Screen,
+  ServerTab,
   View,
 } from "./protocol";
-import { Store, type Saved } from "./store";
+import { originOf, parseHost, serverName } from "./links";
+import { Store, upgrade, type ListEntry, type Saved } from "./store";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
 const ready = init({ module_or_path: wasmUrl });
@@ -60,7 +64,11 @@ class Problem extends Error {
   }
 }
 
-async function api<T>(path: string, body: unknown): Promise<T> {
+async function api<T>(
+  path: string,
+  body: unknown,
+  unreachable = "Can't reach the server. Check your connection and try again.",
+): Promise<T> {
   let response: Response;
   try {
     response = await fetch(path, {
@@ -69,7 +77,7 @@ async function api<T>(path: string, body: unknown): Promise<T> {
       body: JSON.stringify(body),
     });
   } catch {
-    throw new Problem("Can't reach the server. Check your connection and try again.");
+    throw new Problem(unreachable);
   }
   const text = await response.text();
   let parsed: unknown = null;
@@ -85,31 +93,60 @@ async function api<T>(path: string, body: unknown): Promise<T> {
   return parsed as T;
 }
 
+// -- Servers ------------------------------------------------------------------
+
+function socketUrl(host: string): string {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  return `${scheme}://${host}/v1/gateway`;
+}
+
 // -- State ------------------------------------------------------------------
 
 let store: Store | null = null;
 let saved: Saved | null = null;
-let session: Session | null = null;
-/// Whether `session` came from a snapshot, so signs in only.
-let restored = false;
-let socket: WebSocket | null = null;
-let backoff = 1000;
-let wakeTimer: ReturnType<typeof setTimeout> | null = null;
 let saving: Promise<void> = Promise.resolve();
 let pendingKey = 0;
 
-const screen: Screen = {
-  connection: "connecting",
-  view: null,
-  messages: {},
-  pending: [],
-  ready: [],
-  inviteLink: null,
-  recovery: null,
-  notice: null,
-  banner: null,
-  failures: 0,
-};
+function emptyScreen(host: string): Screen {
+  return {
+    host,
+    servers: [],
+    connection: "connecting",
+    view: null,
+    messages: {},
+    pending: [],
+    ready: [],
+    inviteLink: null,
+    recovery: null,
+    notice: null,
+    banner: null,
+    failures: 0,
+  };
+}
+
+/// One server's session and connection.
+interface Conn {
+  host: string;
+  session: Session | null;
+  /// Whether `session` came from a snapshot, so signs in only.
+  restored: boolean;
+  socket: WebSocket | null;
+  backoff: number;
+  wakeTimer: ReturnType<typeof setTimeout> | null;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  screen: Screen;
+  unread: boolean;
+  /// Dropped: nothing reconnects it.
+  closed: boolean;
+  /// A Leave was sent; once it lands the server is forgotten.
+  leaving: boolean;
+  /// A join waiting to settle: answered once a member, or on failure.
+  joining: { resolve: () => void; reject: (e: Problem) => void } | null;
+}
+
+const conns = new Map<string, Conn>();
+/// The server shown.
+let active = location.host;
 
 /// An account being made with a passkey, between the two halves.
 let passkeyCeremony: {
@@ -120,75 +157,104 @@ let passkeyCeremony: {
   communityName?: string;
 } | null = null;
 
+function tabs(): ServerTab[] {
+  if (!saved) return [];
+  const listed = new Map(saved.list.map((e, i) => [e.server, i]));
+  const order = (host: string) => (host === saved!.home ? -1 : (listed.get(host) ?? Infinity));
+  return [...conns.values()]
+    .filter((c) => !c.closed)
+    .sort((a, b) => order(a.host) - order(b.host))
+    .map((c) => ({
+      host: c.host,
+      name: c.screen.view?.community?.name ?? null,
+      connection: c.screen.connection,
+      unread: c.unread,
+      home: c.host === saved!.home,
+    }));
+}
+
 function push() {
-  screen.inviteLink = saved?.inviteLink ?? null;
-  screen.recovery = saved?.recovery ?? null;
-  postMessage({ type: "screen", screen });
+  const c = conns.get(active);
+  const screen = c?.screen ?? emptyScreen(active);
+  postMessage({
+    type: "screen",
+    screen: {
+      ...screen,
+      host: active,
+      servers: tabs(),
+      inviteLink: saved?.servers[active]?.inviteLink ?? null,
+      recovery: saved?.recovery ?? null,
+    },
+  });
 }
 
 // -- The engine -------------------------------------------------------------
 
-function socketUrl(): string {
-  const scheme = location.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${location.host}/v1/gateway`;
-}
-
-function setConnection(connection: Connection) {
-  screen.connection = connection;
+function setConnection(c: Conn, connection: Connection) {
+  c.screen.connection = connection;
   push();
 }
 
-function connect() {
-  if (!session) return;
-  setConnection("connecting");
-  const ws = new WebSocket(socketUrl());
+function connect(c: Conn) {
+  if (!c.session || c.closed) return;
+  c.retryTimer = null;
+  setConnection(c, "connecting");
+  const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
   ws.onopen = () => {
-    backoff = 1000;
+    c.backoff = 1000;
   };
   ws.onmessage = (event) => {
-    if (!session || socket !== ws) return;
+    if (!c.session || c.socket !== ws) return;
     try {
-      session.receive(new Uint8Array(event.data as ArrayBuffer), Date.now());
+      c.session.receive(new Uint8Array(event.data as ArrayBuffer), Date.now());
     } catch (error) {
-      console.warn("comvoip: closing the connection after a bad frame:", error);
+      console.warn(`comvoip: closing the connection to ${c.host} after a bad frame:`, error);
       ws.close();
       return;
     }
-    after();
+    after(c);
   };
   ws.onclose = () => {
-    if (socket !== ws) return;
-    socket = null;
-    session?.disconnected();
-    setConnection("offline");
+    if (c.socket !== ws) return;
+    c.socket = null;
+    c.session?.disconnected();
+    if (c.joining && c.screen.connection !== "online") {
+      // Never reached: nothing is kept of a join that didn't start.
+      fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
+      return;
+    }
+    setConnection(c, "offline");
+    if (c.closed) return;
     // Back off, with jitter, so a restarted server isn't met by every
     // client at once.
-    const wait = backoff * (0.5 + Math.random());
-    backoff = Math.min(backoff * 2, 30_000);
-    setTimeout(connect, wait);
+    const wait = c.backoff * (0.5 + Math.random());
+    c.backoff = Math.min(c.backoff * 2, 30_000);
+    c.retryTimer = setTimeout(() => connect(c), wait);
   };
-  socket = ws;
+  c.socket = ws;
 }
 
-/// Runs after every call that can change the engine: saves its state
+/// Runs after every call that can change an engine: saves its state
 /// before sending what it produced, so a reload never loses a commit or
 /// key package the server has seen; then shows its events.
-function after() {
+function after(c: Conn) {
+  const session = c.session;
   if (!session) return;
   const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
-  const ws = socket;
+  const ws = c.socket;
   if (frames.length > 0) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
-        if (!saved || !store) return;
-        saved.snapshot = snapshot;
+        const kept = saved?.servers[c.host];
+        if (!saved || !store || !kept) return;
+        kept.snapshot = snapshot;
         await store.save(saved);
       })
       .then(
         () => {
-          if (ws && ws === socket && ws.readyState === WebSocket.OPEN) {
+          if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
             for (const frame of frames) ws.send(frame);
           }
         },
@@ -200,19 +266,22 @@ function after() {
         },
       );
   }
-  handle(JSON.parse(events) as EngineEvent[]);
-  schedule();
+  handle(c, JSON.parse(events) as EngineEvent[]);
+  schedule(c);
 }
 
-function schedule() {
-  if (wakeTimer) clearTimeout(wakeTimer);
-  wakeTimer = null;
-  const at = session?.next_wakeup();
-  if (at === undefined || at === null) return;
-  wakeTimer = setTimeout(() => {
-    session?.tick(Date.now());
-    after();
-  }, Math.max(0, at - Date.now()));
+function schedule(c: Conn) {
+  if (c.wakeTimer) clearTimeout(c.wakeTimer);
+  c.wakeTimer = null;
+  const at = c.session?.next_wakeup();
+  if (at === undefined || at === null || c.closed) return;
+  c.wakeTimer = setTimeout(
+    () => {
+      c.session?.tick(Date.now());
+      after(c);
+    },
+    Math.max(0, at - Date.now()),
+  );
 }
 
 type EngineEvent =
@@ -227,21 +296,19 @@ type EngineEvent =
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" };
 
-function handle(events: EngineEvent[]) {
+function handle(c: Conn, events: EngineEvent[]) {
+  const screen = c.screen;
+  const kept = saved?.servers[c.host];
   let changed = false;
   for (const event of events) {
     switch (event.type) {
       case "signedIn":
         screen.connection = "online";
-        if (!event.member && restored && saved?.intent) {
+        if (!event.member && c.restored && kept?.intent) {
           // A restored session only signs in; join again with the intent
           // that brought this device here.
-          restart(saved.intent);
+          restart(c, kept.intent);
           return;
-        }
-        if (event.member && saved?.intent) {
-          saved.intent = null;
-          void persist();
         }
         changed = true;
         break;
@@ -253,7 +320,8 @@ function handle(events: EngineEvent[]) {
         changed = true;
         break;
       case "message":
-        addMessage(event);
+        addMessage(screen, event);
+        if (!event.history && c.host !== active && event.sender !== screen.view?.me) c.unread = true;
         changed = true;
         break;
       case "deleted": {
@@ -263,6 +331,10 @@ function handle(events: EngineEvent[]) {
         break;
       }
       case "failed":
+        if (c.joining) {
+          fail(c, event.message);
+          return;
+        }
         screen.notice = event.message;
         screen.failures += 1;
         if (event.channel !== null) {
@@ -271,18 +343,31 @@ function handle(events: EngineEvent[]) {
         changed = true;
         break;
       case "notice":
-        notice(event);
+        notice(screen, event);
         changed = true;
         break;
     }
   }
-  if (changed) {
-    screen.view = JSON.parse(session!.view(Date.now())) as View;
-    push();
+  if (!changed || !c.session) return;
+  screen.view = JSON.parse(c.session.view(Date.now())) as View;
+  if (screen.view.member && kept?.intent) {
+    kept.intent = null;
+    void persist();
   }
+  if (screen.view.member && c.joining) {
+    const joined = c.joining;
+    c.joining = null;
+    addToList(c.host);
+    joined.resolve();
+  }
+  if (c.leaving && screen.view.removed) {
+    forget(c.host);
+    return;
+  }
+  push();
 }
 
-function notice(event: Extract<EngineEvent, { type: "notice" }>) {
+function notice(screen: Screen, event: Extract<EngineEvent, { type: "notice" }>) {
   switch (event.notice) {
     case "hidingChanges":
       screen.notice =
@@ -310,7 +395,7 @@ function notice(event: Extract<EngineEvent, { type: "notice" }>) {
   }
 }
 
-function addMessage(m: ChatMessage) {
+function addMessage(screen: Screen, m: ChatMessage) {
   const list = (screen.messages[m.channel] ??= []);
   if (list.some((x) => x.id === m.id)) return;
   const message: ChatMessage = {
@@ -331,24 +416,99 @@ function addMessage(m: ChatMessage) {
   }
 }
 
-function start(newSession: Session, fromSnapshot = false) {
-  session = newSession;
-  restored = fromSnapshot;
-  screen.messages = {};
-  screen.ready = [];
-  screen.view = JSON.parse(session.view(Date.now())) as View;
-  if (socket) {
-    const old = socket;
-    socket = null;
-    old.close();
+/// A connection to `host`, started from its saved state.
+function open(host: string): Conn {
+  const c: Conn = {
+    host,
+    session: null,
+    restored: false,
+    socket: null,
+    backoff: 1000,
+    wakeTimer: null,
+    retryTimer: null,
+    screen: emptyScreen(host),
+    unread: false,
+    closed: false,
+    leaving: false,
+    joining: null,
+  };
+  conns.set(host, c);
+  const kept = saved!.servers[host];
+  if (kept.snapshot) {
+    start(c, Session.restore(unb64(kept.snapshot), serverName(host)), true);
+  } else {
+    start(c, new Session(saved!.identity, serverName(host), kept.intent ?? "{}"));
   }
-  connect();
+  return c;
 }
 
-function restart(intent: string) {
+function start(c: Conn, session: Session, fromSnapshot = false) {
+  c.session = session;
+  c.restored = fromSnapshot;
+  c.screen.messages = {};
+  c.screen.ready = [];
+  c.screen.view = JSON.parse(session.view(Date.now())) as View;
+  if (c.socket) {
+    const old = c.socket;
+    c.socket = null;
+    old.close();
+  }
+  connect(c);
+}
+
+function restart(c: Conn, intent: string) {
   if (!saved) return;
-  session?.free();
-  start(new Session(saved.identity, saved.server, intent));
+  c.session?.free();
+  start(c, new Session(saved.identity, serverName(c.host), intent));
+}
+
+/// Stops `c` for good.
+function close(c: Conn) {
+  c.closed = true;
+  if (c.wakeTimer) clearTimeout(c.wakeTimer);
+  if (c.retryTimer) clearTimeout(c.retryTimer);
+  const ws = c.socket;
+  c.socket = null;
+  ws?.close();
+  c.session?.free();
+  c.session = null;
+  conns.delete(c.host);
+  if (active === c.host && saved) active = saved.home;
+}
+
+/// A join that won't happen: nothing of it is kept.
+function fail(c: Conn, message: string) {
+  const joined = c.joining;
+  c.joining = null;
+  close(c);
+  if (saved) delete saved.servers[c.host];
+  void persist();
+  joined?.reject(new Problem(message));
+  push();
+}
+
+/// Drops `host` here and, through the shared list, on every device. The
+/// home server stays: the account lives there.
+function forget(host: string) {
+  if (!saved || host === saved.home) return;
+  const c = conns.get(host);
+  if (c) close(c);
+  delete saved.servers[host];
+  saved.list = JSON.parse(
+    merge_servers(JSON.stringify(saved.list), JSON.stringify([{ server: host, removedAt: Date.now() }])),
+  ) as ListEntry[];
+  void persist();
+  void syncList();
+  push();
+}
+
+function addToList(host: string) {
+  if (!saved) return;
+  saved.list = JSON.parse(
+    merge_servers(JSON.stringify(saved.list), JSON.stringify([{ server: host, addedAt: Date.now() }])),
+  ) as ListEntry[];
+  void persist();
+  void syncList();
 }
 
 async function persist() {
@@ -356,6 +516,72 @@ async function persist() {
     if (saved && store) await store.save(saved);
   });
   await saving;
+}
+
+// -- The shared server list ---------------------------------------------------
+
+let syncing: Promise<void> = Promise.resolve();
+
+/// Merges this device's server list with the vault's, saves the merge to
+/// both, and starts or stops servers another device added or left. Runs
+/// one at a time; failures leave the local list to merge next time.
+function syncList(): Promise<void> {
+  syncing = syncing.then(() =>
+    syncOnce().catch((error: unknown) => console.warn("comvoip: the server list didn't sync:", error)),
+  );
+  return syncing;
+}
+
+async function syncOnce() {
+  if (!saved?.vaultKey || !saved.token) return;
+  const { vaultKey, token } = saved;
+  const call = (method: string, path: string, body?: unknown) =>
+    fetch(path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  type Item = { item: string; ciphertext: string; version: number };
+  const listed = await call("GET", "/v1/account/vault");
+  if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
+  let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === "servers") ?? null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remote = current
+      ? new TextDecoder().decode(vault_open(vaultKey, "servers", current.ciphertext))
+      : "[]";
+    const merged = merge_servers(JSON.stringify(saved.list), remote);
+    apply(JSON.parse(merged) as ListEntry[]);
+    if (merged === merge_servers(remote, "[]")) return;
+    const put = await call("PUT", "/v1/account/vault/servers", {
+      ciphertext: vault_seal(vaultKey, "servers", new TextEncoder().encode(merged)),
+      version: current?.version ?? 0,
+    });
+    if (put.ok) return;
+    if (put.status !== 409) throw new Error(`saving the server list answered ${put.status}`);
+    // Changed on another device meanwhile: merge with that and try again.
+    current = ((await put.json()) as { current: Item | null }).current;
+  }
+}
+
+/// Takes `list` as this device's, opening servers it adds and closing
+/// those it removes.
+function apply(list: ListEntry[]) {
+  if (!saved) return;
+  saved.list = list;
+  for (const e of list) {
+    const present = e.addedAt > (e.removedAt ?? 0);
+    if (e.server === saved.home || parseHost(e.server) !== e.server) continue;
+    const c = conns.get(e.server);
+    if (present && !saved.servers[e.server]) {
+      saved.servers[e.server] = { snapshot: null, intent: null, inviteLink: null };
+      open(e.server);
+    } else if (!present && saved.servers[e.server] && !saved.servers[e.server].intent && !c?.joining) {
+      if (c) close(c);
+      delete saved.servers[e.server];
+    }
+  }
+  void persist();
+  push();
 }
 
 // -- Making an account ------------------------------------------------------
@@ -394,10 +620,11 @@ interface NewIdentity {
 /// The identity, its first vault items and the saved state for a new
 /// account named `name`.
 async function newAccount(displayName: string, name: string, admission: Admission, communityName?: string) {
-  const host = location.hostname;
-  const identityJson = new_identity(displayName, name, host, Date.now());
+  const host = location.host;
+  const identityJson = new_identity(displayName, name, location.hostname, Date.now());
   const identity = JSON.parse(identityJson) as NewIdentity;
   const vaultKey = vault_key();
+  const addedAt = Date.now();
   const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
   const items = [
     {
@@ -410,7 +637,7 @@ async function newAccount(displayName: string, name: string, admission: Admissio
     },
     {
       item: "servers",
-      ciphertext: vault_seal(vaultKey, "servers", encode([{ server: host, addedAt: Date.now() }])),
+      ciphertext: vault_seal(vaultKey, "servers", encode([{ server: host, addedAt }])),
     },
   ];
   let intent: unknown;
@@ -431,48 +658,109 @@ async function newAccount(displayName: string, name: string, admission: Admissio
     certificate: identity.certificate,
   };
   const state: Saved = {
-    server: host,
+    home: host,
     identity: JSON.stringify(keys),
-    snapshot: null,
-    intent: JSON.stringify(intent),
+    servers: { [host]: { snapshot: null, intent: JSON.stringify(intent), inviteLink } },
+    list: [{ server: host, addedAt }],
+    vaultKey,
+    token: null,
     recovery: identity.recovery,
     recoveryMadeAt: Date.now(),
-    inviteLink,
   };
   return { identity, vaultKey, items, state };
 }
 
-async function finishAccount(state: Saved) {
+async function finishAccount(state: Saved, session: { token: string }) {
+  state.token = session.token;
   saved = state;
   await persist();
-  start(new Session(state.identity, state.server, state.intent ?? "{}"));
+  active = state.home;
+  open(state.home);
 }
 
 // -- Requests from the page ---------------------------------------------------
+
+/// The shown server's connection, once it has a session.
+function shown(): Conn {
+  const c = conns.get(active);
+  if (!c?.session) throw new Problem("Not connected yet.");
+  return c;
+}
 
 async function serve(request: Request): Promise<unknown> {
   await ready;
   switch (request.op) {
     case "init": {
       store = await Store.open();
-      saved = await store.load();
-      if (!saved) {
+      const raw = await store.load();
+      if (!raw) {
         push();
         return { account: false };
       }
-      if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) {
-        saved.recovery = null;
-        await persist();
-      }
-      if (saved.snapshot) {
-        start(Session.restore(unb64(saved.snapshot), saved.server), true);
-      } else {
-        start(new Session(saved.identity, saved.server, saved.intent ?? "{}"));
-      }
+      saved = upgrade(raw, location.host);
+      if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
+      await persist();
+      active = saved.home;
+      for (const host of Object.keys(saved.servers)) open(host);
+      void syncList();
       return { account: true };
     }
-    case "preview":
-      return api("/v1/invite", { invite_code: request.inviteCode });
+    case "preview": {
+      const host = request.host ? parseHost(request.host) : location.host;
+      if (!host) throw new Problem("That isn't an invite link.");
+      return api(
+        `${originOf(host)}/v1/invite`,
+        { invite_code: request.inviteCode },
+        `${serverName(host)} can't be reached right now. Check the link, or try again later.`,
+      );
+    }
+    case "join": {
+      if (!saved) throw new Problem("Make an account first.");
+      const host = parseHost(request.host);
+      if (!host) throw new Problem("That isn't an invite link.");
+      active = host;
+      if (saved.servers[host]) {
+        // Already here, or already joining: show it.
+        conns.get(host)!.unread = false;
+        push();
+        return null;
+      }
+      saved.servers[host] = {
+        snapshot: null,
+        intent: JSON.stringify({ join: { inviteCode: request.inviteCode } }),
+        inviteLink: null,
+      };
+      await persist();
+      const c = open(host);
+      await new Promise<void>((resolve, reject) => {
+        c.joining = { resolve, reject };
+      });
+      return null;
+    }
+    case "switch": {
+      const c = conns.get(request.host);
+      if (!c) throw new Problem("That server isn't in your list.");
+      active = c.host;
+      c.unread = false;
+      push();
+      return null;
+    }
+    case "leave": {
+      const c = conns.get(active);
+      if (!c?.session) throw new Problem("Not connected yet.");
+      c.screen.notice = null;
+      const failures = c.screen.failures;
+      c.leaving = true;
+      c.session.act(JSON.stringify({ kind: "leave" }), Date.now());
+      after(c);
+      // Refused here (an owner can't leave): say why and stay.
+      if (c.screen.failures !== failures) c.leaving = false;
+      push();
+      return null;
+    }
+    case "forget":
+      forget(request.host);
+      return null;
     case "passkeyStart": {
       const [name, started] = await withFreeName(request.displayName, (name) =>
         api<{ ceremony: string; options: unknown }>("/v1/account/passkey/register/start", {
@@ -500,12 +788,12 @@ async function serve(request: Request): Promise<unknown> {
         item: `wrap/passkey/${(await hexDigest(credentialId)).slice(0, 32)}`,
         ciphertext: wrap_for_passkey(made.vaultKey, request.prfOutput, request.credentialId),
       });
-      await api("/v1/account/passkey/register/finish", {
+      const signedIn = await api<{ token: string }>("/v1/account/passkey/register/finish", {
         ceremony: c.ceremony,
         credential: request.credential,
         account: { identity_document: made.identity.document, vault: made.items },
       });
-      await finishAccount(made.state);
+      await finishAccount(made.state, signedIn);
       return null;
     }
     case "passwordRegister": {
@@ -527,55 +815,53 @@ async function serve(request: Request): Promise<unknown> {
           item: "wrap/password",
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
         });
-        await api("/v1/account/password/register/finish", {
+        const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
           ceremony: started.ceremony,
           upload: finished.upload,
           account: { identity_document: made.identity.document, vault: made.items },
         });
-        await finishAccount(made.state);
+        await finishAccount(made.state, signedIn);
       } finally {
         registration.free();
       }
       return null;
     }
     case "send": {
-      if (!session) throw new Problem("Not connected yet.");
+      const c = shown();
       const text = request.text.trim();
       if (!text) return null;
       const pending: PendingMessage = { key: ++pendingKey, channel: request.channel, text, failed: false };
-      screen.pending.push(pending);
-      screen.notice = null;
-      session.send_text(request.channel, text, Date.now());
-      after();
+      c.screen.pending.push(pending);
+      c.screen.notice = null;
+      c.session!.send_text(request.channel, text, Date.now());
+      after(c);
       push();
       return null;
     }
     case "act": {
-      if (!session) throw new Problem("Not connected yet.");
-      screen.notice = null;
-      session.act(JSON.stringify(request.action), Date.now());
-      after();
+      const c = shown();
+      c.screen.notice = null;
+      c.session!.act(JSON.stringify(request.action), Date.now());
+      after(c);
       push();
       return null;
     }
     case "createInvite": {
-      if (!session) throw new Problem("Not connected yet.");
-      screen.notice = null;
+      const c = shown();
+      c.screen.notice = null;
       let code: string | null = null;
       try {
-        code = session.create_invite(request.hours, request.maxUses, Date.now());
+        code = c.session!.create_invite(request.hours, request.maxUses, Date.now());
       } catch {
         // Refused: the engine says why in a failed event, handled below.
       }
-      after();
+      after(c);
       push();
-      if (code === null) throw new Problem(screen.notice ?? "The invite couldn't be made.");
-      return `${location.origin}/invite#${code}`;
+      if (code === null) throw new Problem(c.screen.notice ?? "The invite couldn't be made.");
+      return `${originOf(c.host)}/invite#${code}`;
     }
-    case "audit": {
-      if (!session) throw new Problem("Not connected yet.");
-      return JSON.parse(session.audit()) as unknown;
-    }
+    case "audit":
+      return JSON.parse(shown().session!.audit()) as unknown;
     case "recoverySaved": {
       if (saved) {
         saved.recovery = null;

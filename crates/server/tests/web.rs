@@ -52,7 +52,7 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
         for part in [
             "default-src 'self'",
             "script-src 'self' 'wasm-unsafe-eval';",
-            &format!("connect-src 'self' wss://{DOMAIN};"),
+            "connect-src 'self' wss: https:;",
             "frame-ancestors 'none'",
             "object-src 'none'",
             "base-uri 'none'",

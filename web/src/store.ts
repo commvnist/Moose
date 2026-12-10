@@ -8,21 +8,70 @@
 const DB = "comvoip";
 const STORE = "kv";
 
-/// What this browser keeps for its account.
-export interface Saved {
-  /// The server this account lives on (its domain).
-  server: string;
-  /// The identity's keys as the WebAssembly module made them (JSON).
-  identity: string;
+/// One server this account is on, as this browser keeps it.
+export interface SavedServer {
   /// The engine's last snapshot, base64url; null before the first one.
   snapshot: string | null;
   /// The intent to start a new session with while not yet a member.
   intent: string | null;
+  /// A link that invites people, when this device made one.
+  inviteLink: string | null;
+}
+
+/// An entry of the server list every device of the account shares (the
+/// vault item `servers`): a server is listed while `addedAt` is later than
+/// `removedAt`. Times in milliseconds.
+export interface ListEntry {
+  server: string;
+  addedAt: number;
+  removedAt?: number;
+}
+
+/// What this browser keeps for its account. Servers are named by host:
+/// their domain, with a port only where one is needed.
+export interface Saved {
+  /// The server this account lives on, which serves this app.
+  home: string;
+  /// The identity's keys as the WebAssembly module made them (JSON).
+  identity: string;
+  /// The servers this device is on or joining.
+  servers: Record<string, SavedServer>;
+  /// The shared server list as last merged here.
+  list: ListEntry[];
+  /// The key that seals vault items, and a session token for the home
+  /// server's account API; null for accounts made before the list synced.
+  vaultKey: string | null;
+  token: string | null;
   /// The recovery key, until the user saves it or it is 7 days old.
   recovery: string | null;
   recoveryMadeAt: number;
-  /// A link that invites people, when this device made one.
+}
+
+/// The shape saved before this browser kept several servers.
+interface SavedV1 {
+  server: string;
+  identity: string;
+  snapshot: string | null;
+  intent: string | null;
+  recovery: string | null;
+  recoveryMadeAt: number;
   inviteLink: string | null;
+}
+
+/// `raw` in the current shape. Before several servers, the one server was
+/// the home, which serves this app at `home`.
+export function upgrade(raw: Saved | SavedV1, home: string): Saved {
+  if ("servers" in raw) return raw;
+  return {
+    home,
+    identity: raw.identity,
+    servers: { [home]: { snapshot: raw.snapshot, intent: raw.intent, inviteLink: raw.inviteLink } },
+    list: [{ server: home, addedAt: 0 }],
+    vaultKey: null,
+    token: null,
+    recovery: raw.recovery,
+    recoveryMadeAt: raw.recoveryMadeAt,
+  };
 }
 
 function open(): Promise<IDBDatabase> {
@@ -60,13 +109,13 @@ export class Store {
     return new Store(db, key);
   }
 
-  async load(): Promise<Saved | null> {
+  async load(): Promise<Saved | SavedV1 | null> {
     const sealed = await call<{ iv: Uint8Array; data: ArrayBuffer } | undefined>(this.db, "readonly", (s) =>
       s.get("account"),
     );
     if (!sealed) return null;
     const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv as BufferSource }, this.key, sealed.data);
-    return JSON.parse(new TextDecoder().decode(plain)) as Saved;
+    return JSON.parse(new TextDecoder().decode(plain)) as Saved | SavedV1;
   }
 
   async save(saved: Saved): Promise<void> {

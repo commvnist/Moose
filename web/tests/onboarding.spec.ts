@@ -4,9 +4,11 @@
 
 import { execFileSync } from "node:child_process";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
-import { PORT } from "../playwright.config";
+import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
 
 const ORIGIN = `http://localhost:${PORT}`;
+const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
+const DB = process.env.E2E_DB ?? "comvoip_e2e";
 
 /// A browser profile with a platform passkey authenticator, with or
 /// without the PRF extension.
@@ -30,19 +32,33 @@ async function person(browser: Browser, prf = true): Promise<{ context: BrowserC
   return { context, page };
 }
 
-function setupLink(): string {
-  const db = process.env.E2E_DB ?? "comvoip_e2e";
-  const base = process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "");
+function databaseUrl(db: string): string {
+  return `${process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`;
+}
+
+/// The setup link of the server at `origin`, named `domain`, on `db`.
+function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
   const out = execFileSync("../target/debug/comvoipd", ["claim-link"], {
     env: {
       ...process.env,
-      COMVOIP_DATABASE_URL: `${base}/${db}`,
-      COMVOIP_DOMAIN: "localhost",
+      COMVOIP_DATABASE_URL: databaseUrl(db),
+      COMVOIP_DOMAIN: domain,
     },
   }).toString();
   const token = out.match(/claim#(\S+)/)?.[1];
   if (!token) throw new Error(`no setup link in: ${out}`);
-  return `${ORIGIN}/claim#${token}`;
+  return `${origin}/claim#${token}`;
+}
+
+/// The version of an account's sealed server list on the first server:
+/// the server sees only that it changed.
+function serverListVersion(name: string): number {
+  const out = execFileSync("psql", [
+    databaseUrl(DB),
+    "-tAc",
+    `SELECT version FROM vault_items WHERE name = '${name}' AND item = 'servers'`,
+  ]).toString();
+  return Number(out.trim());
 }
 
 async function send(page: Page, text: string) {
@@ -280,5 +296,98 @@ test.describe.serial("a community from its setup link", () => {
     await expect(audit).toContainText("Ada deleted a message");
     await shot(owner, "7-audit");
     await owner.getByRole("button", { name: "Close" }).click();
+  });
+
+  test("someone with an account joins a community on another server from its invite, and leaves it", async ({ browser }) => {
+    // Bea sets up a community on a second server.
+    const bea = (await person(browser)).page;
+    await bea.goto(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
+    await bea.getByLabel("Community name").fill("Go club");
+    await bea.getByLabel("What should people call you?").fill("Bea");
+    await bea.getByRole("button", { name: "Use a password instead" }).click();
+    await bea.getByLabel("Choose a password").fill("correct horse battery");
+    await bea.getByRole("button", { name: "Create community" }).click();
+    await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await bea.getByRole("button", { name: "Invite people" }).click();
+    const goInvite = await bea.getByLabel("Community invite link").inputValue();
+    expect(goInvite).toMatch(new RegExp(`^${ORIGIN_B}/invite#`));
+    await bea.getByRole("button", { name: "Close" }).click();
+    await expect(log(bea).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+    await send(bea, "first stone");
+    await expect(log(bea).getByText("first stone")).toBeVisible();
+
+    // Ada opens it in a browser without her keys for that server: she
+    // gives her address and lands in her own app. Her server would answer
+    // at its domain alone; here it has a port.
+    await owner.route(
+      (url) => url.host === "localhost",
+      (route) => route.fulfill({ status: 302, headers: { location: route.request().url().replace("http://localhost", ORIGIN) } }),
+    );
+    await owner.goto(goInvite);
+    await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
+    await owner.getByRole("button", { name: "Already have a ComVOIP account?" }).click();
+    await owner.getByLabel("Your address").fill("ada@localhost");
+    await owner.getByRole("button", { name: "Continue" }).click();
+    const join = owner.getByRole("dialog", { name: "Join Go club" });
+    await expect(join).toContainText("has 1 member");
+    await shot(owner, "8-join");
+    expect(new URL(owner.url()).hash).toBe("");
+    expect(new URL(owner.url()).pathname).toBe("/");
+    await join.getByRole("button", { name: "Join Go club" }).click();
+    await expect(join).toHaveCount(0, { timeout: 30_000 });
+    await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
+
+    const rail = owner.getByRole("navigation", { name: "Servers" });
+    await expect(rail.getByRole("button")).toHaveText(["BC", "GC", "+"]);
+    await expect(log(owner).getByText("first stone")).toBeVisible({ timeout: 30_000 });
+    await send(owner, "hello from another server");
+    await expect(log(bea).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
+    await expect(bea.getByRole("complementary", { name: "Members" }).locator('button[title="ada@localhost"]')).toBeVisible();
+    await shot(owner, "9-two-servers");
+
+    // News on the server not shown marks it in the rail.
+    await send(erin, "news in the book club");
+    const unread = rail.getByRole("button", { name: "Book club, new messages" });
+    await expect(unread).toBeVisible({ timeout: 30_000 });
+    await unread.click();
+    await expect(log(owner).getByText("news in the book club")).toBeVisible();
+    await expect(rail.getByRole("button", { name: "Book club", exact: true })).toBeVisible();
+
+    // Both servers come back after a reload, and the list is saved, sealed,
+    // with the account.
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await rail.getByRole("button", { name: "Go club" }).click();
+    await expect(log(owner).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => serverListVersion("ada")).toBe(2);
+
+    // Leaving takes Go club off the list, here and in the saved copy.
+    owner.once("dialog", (d) => d.accept());
+    await owner.getByRole("button", { name: "Leave Go club" }).click();
+    await expect(rail.getByRole("button")).toHaveText(["BC", "+"], { timeout: 30_000 });
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible();
+    await expect(bea.getByRole("complementary", { name: "Members" }).locator('button[title="ada@localhost"]')).toHaveCount(0, {
+      timeout: 30_000,
+    });
+    await expect.poll(() => serverListVersion("ada")).toBe(3);
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+  });
+
+  test("an invite to a server that can't be reached says so and adds nothing", async () => {
+    const rail = owner.getByRole("navigation", { name: "Servers" });
+    await rail.getByRole("button", { name: "Add a server" }).click();
+    const dialog = owner.getByRole("dialog", { name: "Add a server" });
+    await dialog.getByLabel("Invite link").fill("not a link");
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("That isn't an invite link");
+    await dialog.getByLabel("Invite link").fill(`http://c.localhost:${PORT_B + 1}/invite#abc`);
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    const join = owner.getByRole("dialog", { name: "Join a server" });
+    await expect(join.getByRole("alert")).toHaveText("c.localhost can't be reached right now. Check the link, or try again later.");
+    await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
+    await join.getByRole("button", { name: "Not now" }).click();
+    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
   });
 });

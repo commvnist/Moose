@@ -7,7 +7,8 @@ export type Admission = { claimToken: string } | { inviteCode: string };
 
 export type Request =
   | { op: "init" }
-  | { op: "preview"; inviteCode: string }
+  /// An invite's community; `host` names another server than this one.
+  | { op: "preview"; inviteCode: string; host?: string }
   | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
   | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
   | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
@@ -15,7 +16,15 @@ export type Request =
   | { op: "act"; action: Action }
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
-  | { op: "recoverySaved" };
+  | { op: "recoverySaved" }
+  /// Joins the community on `host` with an invite; settles once a member.
+  | { op: "join"; host: string; inviteCode: string }
+  /// Shows another server's community.
+  | { op: "switch"; host: string }
+  /// Leaves the community shown; another server's is then forgotten.
+  | { op: "leave" }
+  /// Drops a server this account was removed from, from every device.
+  | { op: "forget"; host: string };
 
 /// A change to the community the member asks for; members are hex
 /// identity keys and permissions bit sets.
@@ -145,8 +154,24 @@ export interface PendingMessage {
 
 export type Connection = "connecting" | "online" | "offline";
 
-/// Everything the page shows, pushed by the worker after each change.
+/// A server in the rail.
+export interface ServerTab {
+  host: string;
+  /// Its community's name, once known.
+  name: string | null;
+  connection: Connection;
+  /// New messages arrived since it was last shown.
+  unread: boolean;
+  /// The account lives here.
+  home: boolean;
+}
+
+/// Everything the page shows, pushed by the worker after each change:
+/// the server rail, and the shown server's community.
 export interface Screen {
+  /// The server shown.
+  host: string;
+  servers: ServerTab[];
   connection: Connection;
   view: View | null;
   messages: Record<number, ChatMessage[]>;

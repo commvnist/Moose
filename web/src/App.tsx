@@ -17,20 +17,30 @@ import {
   mayManage,
   type Community,
 } from "./Manage";
-import type { Admission, Channel, ChatMessage, Member, Screen } from "./protocol";
+import { domainOf, joinLink, parseHost, parseInvite, serverName } from "./links";
+import type { Admission, Channel, ChatMessage, Member, Screen, ServerTab } from "./protocol";
 
 const client = new Client();
 
 type Route =
   | { page: "claim"; token: string }
   | { page: "invite"; code: string }
+  | { page: "join"; host: string; code: string }
   | { page: "home" };
 
 function route(): Route {
   const fragment = location.hash.slice(1);
   if (location.pathname === "/claim" && fragment) return { page: "claim", token: fragment };
   if (location.pathname === "/invite" && fragment) return { page: "invite", code: fragment };
+  const host = parseHost(new URLSearchParams(location.search).get("server") ?? "");
+  if (location.pathname === "/join" && fragment && host) return { page: "join", host, code: fragment };
   return { page: "home" };
+}
+
+/// Leaves a link's secret out of the address bar and history once it has
+/// done its job.
+function forgetLink() {
+  history.replaceState(null, "", "/");
 }
 
 export function App() {
@@ -66,15 +76,24 @@ export function App() {
       </Centered>
     );
   }
-  if (account && screen) return <Chat screen={screen} />;
+  if (account && screen) return <Shell screen={screen} join={here.page === "join" ? here : null} />;
+  if (here.page === "join") {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Your account isn't on this browser</h1>
+        <p className="muted">
+          Open the invite link on the device where you use ComVOIP, and join from there.
+        </p>
+      </Centered>
+    );
+  }
   if (here.page === "claim" || here.page === "invite") {
     return (
       <Onboarding
         route={here}
         onDone={() => {
-          // The link's secret has done its job; keep it out of the address
-          // bar and history.
-          history.replaceState(null, "", "/");
+          forgetLink();
           setAccount(true);
         }}
       />
@@ -289,7 +308,203 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
+      {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} />}
     </Centered>
+  );
+}
+
+/// For people with an account on another server: their own app, which
+/// holds their keys, does the joining.
+function ElsewhereAccount({ code }: { code: string }) {
+  const [open, setOpen] = useState(false);
+  const [address, setAddress] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  if (!open) {
+    return (
+      <button type="button" className="link" onClick={() => setOpen(true)}>
+        Already have a ComVOIP account?
+      </button>
+    );
+  }
+  function go(event: FormEvent) {
+    event.preventDefault();
+    const domain = domainOf(address);
+    if (!domain) {
+      setError("Enter your address, like ada@chat.example.");
+      return;
+    }
+    if (domain === location.hostname) {
+      setError("Your account is on this server, but not on this browser. Open the invite where you use ComVOIP.");
+      return;
+    }
+    location.assign(joinLink(domain, location.host, code));
+  }
+  return (
+    <form onSubmit={go} className="stack elsewhere">
+      <label>
+        <span>Your address</span>
+        <input
+          value={address}
+          onChange={(e) => setAddress(e.target.value)}
+          placeholder="you@your.server"
+          autoComplete="username"
+          autoFocus
+        />
+        <small className="muted">You'll join from your own app, with the account you already have.</small>
+      </label>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      <button type="submit">Continue</button>
+    </form>
+  );
+}
+
+// -- Servers ------------------------------------------------------------------
+
+/// The server rail beside the shown server's community, and a join the
+/// page was opened for.
+function Shell({ screen, join }: { screen: Screen; join: { host: string; code: string } | null }) {
+  const [joining, setJoining] = useState(join);
+  const [adding, setAdding] = useState(false);
+  useEffect(() => {
+    // The invite's code is held here now; keep it out of the address bar.
+    if (join) forgetLink();
+  }, [join]);
+  return (
+    <div className="shell">
+      <ServerRail screen={screen} onAdd={() => setAdding(true)} />
+      <Chat key={screen.host} screen={screen} />
+      {joining && (
+        <JoinDialog
+          host={joining.host}
+          code={joining.code}
+          onClose={() => setJoining(null)}
+        />
+      )}
+      {adding && <AddServer onClose={() => setAdding(false)} />}
+    </div>
+  );
+}
+
+function initials(name: string): string {
+  const words = name.split(/[\s.]+/).filter(Boolean);
+  return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toUpperCase();
+}
+
+function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
+  return (
+    <nav className="rail" aria-label="Servers">
+      <ul>
+        {screen.servers.map((s: ServerTab) => {
+          const name = s.name ?? serverName(s.host);
+          const label = `${name}${s.unread ? ", new messages" : ""}${s.connection === "offline" ? ", offline" : ""}`;
+          return (
+            <li key={s.host}>
+              <button
+                className={s.host === screen.host ? "server active" : "server"}
+                aria-label={label}
+                aria-current={s.host === screen.host ? "page" : undefined}
+                title={`${name} (${serverName(s.host)})`}
+                onClick={() => void client.request({ op: "switch", host: s.host })}
+              >
+                <span aria-hidden="true">{initials(name)}</span>
+                {s.unread && <span className="dot" aria-hidden="true" />}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      <button className="server add" onClick={onAdd} aria-label="Add a server" title="Add a server">
+        +
+      </button>
+    </nav>
+  );
+}
+
+/// Joining a server from an invite link someone sent.
+function AddServer({ onClose }: { onClose: () => void }) {
+  const [link, setLink] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [invite, setInvite] = useState<{ host: string; code: string } | null>(null);
+  if (invite) return <JoinDialog host={invite.host} code={invite.code} onClose={onClose} />;
+  function next(event: FormEvent) {
+    event.preventDefault();
+    const parsed = parseInvite(link);
+    if (!parsed) {
+      setError(`That isn't an invite link. They look like ${location.protocol}//chat.example/invite#…`);
+      return;
+    }
+    setInvite(parsed);
+  }
+  return (
+    <Dialog title="Add a server" onClose={onClose}>
+      <form onSubmit={next} className="stack">
+        <label>
+          <span>Invite link</span>
+          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus />
+        </label>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={!link.trim()}>
+          Continue
+        </button>
+      </form>
+    </Dialog>
+  );
+}
+
+/// An invite's community, and joining it with this account.
+function JoinDialog({ host, code, onClose }: { host: string; code: string; onClose: () => void }) {
+  const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  useEffect(() => {
+    client
+      .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: code, host })
+      .then(setPreview)
+      .catch((e: Error) => setError(e.message));
+  }, [host, code]);
+  async function join() {
+    setWorking(true);
+    setError(null);
+    try {
+      await client.request({ op: "join", host, inviteCode: code });
+      onClose();
+    } catch (e) {
+      setWorking(false);
+      setError((e as Error).message);
+    }
+  }
+  return (
+    <Dialog title={preview ? `Join ${preview.name}` : "Join a server"} onClose={onClose}>
+      <div className="stack">
+        {preview && (
+          <p className="muted">
+            {preview.name} is on <strong>{serverName(host)}</strong> and has {preview.member_count}{" "}
+            {preview.member_count === 1 ? "member" : "members"}. You'll join with the account you have; your messages there are
+            end-to-end encrypted.
+          </p>
+        )}
+        {!preview && !error && <p className="muted">Looking up the invite…</p>}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <div className="row end">
+          <button onClick={onClose}>Not now</button>
+          <button className="primary" onClick={() => void join()} disabled={!preview || working}>
+            {working ? "Joining…" : preview ? `Join ${preview.name}` : "Join"}
+          </button>
+        </div>
+      </div>
+    </Dialog>
   );
 }
 
@@ -349,6 +564,7 @@ function Chat({ screen }: { screen: Screen }) {
       </Centered>
     );
   }
+  const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
   if (screen.view?.removed) {
     return (
       <Centered>
@@ -357,9 +573,15 @@ function Chat({ screen }: { screen: Screen }) {
         <p className="muted">
           You were removed from this community. To come back, ask someone in it for a new invite link.
         </p>
+        {!home && (
+          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
+            Remove it from your servers
+          </button>
+        )}
       </Centered>
     );
   }
+  const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
   const close = () => setOpen(null);
   return (
     <div className="app">
@@ -369,6 +591,18 @@ function Chat({ screen }: { screen: Screen }) {
           {mayManage(community.permissions) && (
             <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
               <GearIcon />
+            </button>
+          )}
+          {!owner && (
+            <button
+              className="icon-button"
+              onClick={() => {
+                if (confirm(`Leave ${community.name}? You can come back with an invite.`)) void client.request({ op: "leave" });
+              }}
+              aria-label={`Leave ${community.name}`}
+              title="Leave community"
+            >
+              <LeaveIcon />
             </button>
           )}
         </header>
@@ -607,6 +841,14 @@ function GearIcon() {
         d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM6.9 1h2.2l.4 1.9 1.3.6 1.7-1 1.5 1.5-1 1.7.6 1.3 1.9.4v2.2l-1.9.4-.6 1.3 1 1.7-1.5 1.5-1.7-1-1.3.6-.4 1.9H6.9l-.4-1.9-1.3-.6-1.7 1-1.5-1.5 1-1.7-.6-1.3L1 9.1V6.9l1.9-.4.6-1.3-1-1.7 1.5-1.5 1.7 1 1.3-.6z"
         fillRule="evenodd"
       />
+    </svg>
+  );
+}
+
+function LeaveIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
+      <path d="M9.5 2.5h-6v11h6M7 8h7M11.5 5.5 14 8l-2.5 2.5" className="icon-line" />
     </svg>
   );
 }

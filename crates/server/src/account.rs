@@ -983,6 +983,29 @@ pub async fn invite_preview(
     }
 }
 
+/// The browser's check before another origin posts an invite code here:
+/// any origin may, with a JSON body and no credentials.
+pub async fn invite_preflight() -> impl IntoResponse {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "POST"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type"),
+            (header::ACCESS_CONTROL_MAX_AGE, "86400"),
+        ],
+    )
+}
+
+/// Lets a page on any origin read the response. Only for answers that
+/// carry nothing about the caller: no cookie or token reaches them.
+pub async fn any_origin(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response
+}
+
 /// An API path this server doesn't serve.
 pub async fn unknown_path() -> Failure {
     Failure::new(
@@ -1127,7 +1150,7 @@ pub async fn identity_document(State(app): State<Arc<App>>, Path(name): Path<Str
     .bind(&name)
     .fetch_optional(&app.pool)
     .await;
-    let mut response = match document {
+    match document {
         Ok(Some(bytes)) => (
             StatusCode::OK,
             [
@@ -1139,10 +1162,5 @@ pub async fn identity_document(State(app): State<Arc<App>>, Path(name): Path<Str
             .into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => Failure::from(e).into_response(),
-    };
-    response.headers_mut().insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
-    response
+    }
 }
