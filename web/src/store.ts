@@ -188,21 +188,43 @@ export class Store {
   }
 
   async load(): Promise<Saved | SavedV1 | null> {
-    const sealed = await call<{ iv: Uint8Array; data: ArrayBuffer } | undefined>(this.db, "readonly", (s) =>
-      s.get("account"),
-    );
-    if (!sealed) return null;
-    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv as BufferSource }, this.key, sealed.data);
-    return JSON.parse(new TextDecoder().decode(plain)) as Saved | SavedV1;
+    return this.read<Saved | SavedV1>("account");
   }
 
   async save(saved: Saved): Promise<void> {
+    await this.write("account", saved);
+  }
+
+  /// The device a sign-in in progress made, kept until one succeeds so a
+  /// reload between attempts doesn't make another.
+  async loadSigningIn<T>(): Promise<T | null> {
+    return this.read<T>("signing-in");
+  }
+
+  async saveSigningIn(value: unknown | null): Promise<void> {
+    if (value === null) {
+      await call(this.db, "readwrite", (s) => s.delete("signing-in"));
+    } else {
+      await this.write("signing-in", value);
+    }
+  }
+
+  private async read<T>(name: string): Promise<T | null> {
+    const sealed = await call<{ iv: Uint8Array; data: ArrayBuffer } | undefined>(this.db, "readonly", (s) =>
+      s.get(name),
+    );
+    if (!sealed) return null;
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv as BufferSource }, this.key, sealed.data);
+    return JSON.parse(new TextDecoder().decode(plain)) as T;
+  }
+
+  private async write(name: string, value: unknown): Promise<void> {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const data = await crypto.subtle.encrypt(
       { name: "AES-GCM", iv },
       this.key,
-      new TextEncoder().encode(JSON.stringify(saved)),
+      new TextEncoder().encode(JSON.stringify(value)),
     );
-    await call(this.db, "readwrite", (s) => s.put({ iv, data }, "account"));
+    await call(this.db, "readwrite", (s) => s.put({ iv, data }, name));
   }
 }

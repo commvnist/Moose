@@ -991,15 +991,7 @@ function homeScreen(): HomeScreen | null {
 async function account(method: string, path: string, body?: unknown): Promise<Response> {
   const token = saved?.token;
   if (!token) throw new Problem("Sign in again on this device to use friends.");
-  try {
-    return await fetch(path, {
-      method,
-      headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    throw new Problem("Can't reach your server. Check your connection and try again.");
-  }
+  return authed(token, method, path, body);
 }
 
 /// The identity an address names, read from its home server.
@@ -1647,10 +1639,12 @@ function deviceLabel(): string {
 /// A passkey sign-in in progress: its ceremony.
 let signInCeremony: string | null = null;
 
-/// This browser's device while signing in, kept until a sign-in succeeds:
-/// a home that stored it but whose answer was lost already lists it, so a
-/// second attempt reuses it rather than listing a device no one holds.
-/// `certified` names the account it was certified for.
+/// This browser's device while signing in, kept in memory and in the
+/// browser's store until a sign-in succeeds: a home that stored it but
+/// whose answer was lost already lists it, so a later attempt, after a
+/// reload too, reuses it rather than listing a device no one holds.
+/// `certified` names the account it was certified for; a device key never
+/// serves two accounts.
 interface PendingDevice {
   deviceSeed: string;
   deviceKey: string;
@@ -1659,12 +1653,29 @@ interface PendingDevice {
 }
 let signInDevice: PendingDevice | null = null;
 
-function pendingDevice(): PendingDevice {
+async function pendingDevice(): Promise<PendingDevice> {
+  signInDevice ??= (await store?.loadSigningIn<PendingDevice>()) ?? null;
   if (!signInDevice) {
     const made = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
     signInDevice = { ...made, certificate: null, certified: null };
+    await keepPending();
   }
   return signInDevice;
+}
+
+/// Saves the pending device before the home can learn of it.
+async function keepPending() {
+  if (!store) throw new Problem("This browser can't save anything for this site. Allow site data and try again.");
+  await store.saveSigningIn(signInDevice);
+}
+
+/// Forgets a pending device certified for an account other than `name`.
+async function dropPendingUnlessFor(name: string) {
+  const pending = await pendingDevice();
+  if (pending.certified !== null && pending.certified !== name) {
+    signInDevice = null;
+    await store?.saveSigningIn(null);
+  }
 }
 
 /// A request to this account's home with `token`; a network failure is
@@ -1684,7 +1695,12 @@ async function authed(token: string, method: string, path: string, body?: unknow
 /// Ends a session that unlocked nothing, so the home keeps no session for
 /// a device it never lists.
 function signOut(token: string) {
-  void authed(token, "POST", "/v1/account/sign-out").catch(() => undefined);
+  void authed(token, "POST", "/v1/account/sign-out").then(
+    (r) => {
+      if (!r.ok) console.warn(`signing out an unused session answered ${r.status}; it lapses after 30 days unused`);
+    },
+    (e: unknown) => console.warn("signing out an unused session failed; it lapses after 30 days unused", e),
+  );
 }
 
 /// Finishes signing this browser in to an account, once its session and
@@ -1706,9 +1722,13 @@ async function signInWith(
   };
   const current = (await homeDocument(session.name)) ?? kept.document;
   const pending = device;
-  if (pending.certified !== session.name) {
-    pending.certificate = null;
-    pending.certified = null;
+  if (pending.certified !== null && pending.certified !== session.name) {
+    // A passkey named another account than the device was certified for:
+    // this session names that device, so start over with a new one.
+    signOut(session.token);
+    signInDevice = null;
+    await store?.saveSigningIn(null);
+    throw new Problem("Sign in again: an earlier sign-in on this browser was for another account.");
   }
   const listed = (d: string) => info(d).devices.some((x) => x.device === device.deviceKey);
   let document: string;
@@ -1724,6 +1744,7 @@ async function signInWith(
       ) as { certificate: string; document: string };
       pending.certificate = added.certificate;
       pending.certified = session.name;
+      await keepPending();
       document = added.document;
     }
     for (let attempt = 0; ; attempt++) {
@@ -1774,6 +1795,7 @@ async function signInWith(
   };
   await finishAccount(state, session);
   signInDevice = null;
+  await store?.saveSigningIn(null);
   void syncList();
   void syncVault("friends");
   void syncVault("conversations");
@@ -2214,7 +2236,7 @@ async function serve(request: Request): Promise<unknown> {
       const ceremony = signInCeremony;
       if (!ceremony) throw new Problem("Start again: the sign-in was interrupted.");
       signInCeremony = null;
-      const device = pendingDevice();
+      const device = await pendingDevice();
       const session = await api<{ token: string; name: string }>(
         "/v1/account/passkey/login/finish",
         { ceremony, credential: request.credential, device_key: device.deviceKey },
@@ -2263,7 +2285,8 @@ async function serve(request: Request): Promise<unknown> {
         } catch {
           throw new Problem("That name and password don't match an account here.");
         }
-        const device = pendingDevice();
+        await dropPendingUnlessFor(name);
+        const device = await pendingDevice();
         const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
           ceremony: started.ceremony,
           finalization: finished.finalization,

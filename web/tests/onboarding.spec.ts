@@ -725,6 +725,13 @@ test.describe.serial("a community from its setup link", () => {
     await bea2.getByRole("button", { name: "Sign in" }).click();
     await expect(bea2.getByRole("alert")).toContainText("Can't reach your server", { timeout: 30_000 });
     expect(homeVersion()).toBe("2");
+    // She reloads before trying again: the browser kept the device.
+    await bea2.reload();
+    const again = bea2.getByRole("button", { name: "Use your password instead" });
+    await expect(again.or(bea2.getByLabel("Your name here"))).toBeVisible();
+    if (await again.isVisible()) await again.click();
+    await bea2.getByLabel("Your name here").fill("bea");
+    await bea2.getByLabel("Password").fill("correct horse battery");
     await bea2.getByRole("button", { name: "Sign in" }).click();
     await expect(bea2.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     expect(laptopPuts).toBe(1);
