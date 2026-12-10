@@ -1519,6 +1519,13 @@ impl Engine {
             return;
         }
         self.keys.document = document.clone();
+        // A queued entry carries the newest document, not the one it was
+        // queued with.
+        for change in &mut self.changes {
+            if let Change::UpdateIdentity(u) = change {
+                u.document = Some(document.clone());
+            }
+        }
         if self.signed_in {
             self.request(
                 Pending::PublishIdentity,

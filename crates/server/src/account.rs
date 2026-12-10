@@ -1177,10 +1177,10 @@ pub async fn vault_put(
 }
 
 /// `PUT /v1/account/identity`: stores a new version of the account's own
-/// identity document. It must verify, keep the stored identity key,
-/// recovery key and address, and be exactly one version above the stored
-/// document; otherwise 409 returns the stored one, for the device to apply
-/// its change to and send again.
+/// identity document. It must verify and keep the stored identity key and
+/// recovery key (else 403) and address (else 400; a move lifts this), and
+/// be exactly one version above the stored document (else 409 with the
+/// stored one, for the device to apply its change to and send again).
 pub async fn identity_put(
     State(app): State<Arc<App>>,
     headers: HeaderMap,

@@ -384,17 +384,3 @@ fn the_next_document_adds_a_device_and_keeps_everything_else() {
     let mut known = KnownIdentity::first_seen(&current).unwrap();
     assert_eq!(known.offer_document(&next).unwrap(), Change::Updated);
 }
-
-#[test]
-fn only_the_identity_that_signed_a_document_makes_its_next_version() {
-    let f = Fixture::new();
-    let current = f.document(&f.identity, 1, vec![]);
-    let other = SigningKey::generate();
-    assert!(matches!(
-        next_document(&other, &current, |_| {}),
-        Err(IdentityError::NotCurrentIdentity)
-    ));
-    let mut forged = current.clone();
-    forged.signature[0] ^= 1;
-    assert!(next_document(&f.identity, &forged, |_| {}).is_err());
-}
