@@ -351,7 +351,8 @@ function handle(c: Conn, events: EngineEvent[]) {
           // Opened from the saved list, and not the community it names:
           // say so here, and stop rather than reconnect to it.
           c.halted = true;
-          c.screen.halted = event.message;
+          c.screen.halted =
+            "This server is now serving a different community from the one you joined there, so ComVOIP stopped connecting to it. It may have been reset, or someone may be impersonating it.";
           const ws = c.socket;
           c.socket = null;
           ws?.close();
