@@ -257,3 +257,55 @@ async fn a_spaces_history_holds_only_its_own_messages() {
     let envelopes: Vec<&[u8]> = m.messages.iter().map(|m| m.envelope.as_slice()).collect();
     assert_eq!(envelopes, vec![b"conversation".as_slice()]);
 }
+
+#[tokio::test]
+async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
+    let (_server, alice, mut a, bob, mut b, space) = group_with_bob().await;
+    a.space = 0;
+    let ban = Change::Ban(pb::Ban {
+        member: bob.id().to_vec(),
+        reason: "spam".into(),
+    });
+    let entry = a.entry(&alice.identity, ban).await;
+    a.submit(entry).await.unwrap();
+    b.space = 0;
+    let refused = b
+        .request(Request::GetHead(pb::GetHead {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Banned);
+    b.space = space;
+    assert_eq!(b.entries().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn opening_spaces_counts_against_the_connections_allowance() {
+    let (_server, _alice, mut a) = founded().await;
+    let mut limited = 0;
+    for _ in 0..100 {
+        match a.open_space(12345).await {
+            Err(e) if code(&e) == ErrorCode::RateLimited => limited += 1,
+            Err(e) => assert_eq!(code(&e), ErrorCode::NotFound),
+            Ok(_) => panic!("no such space"),
+        }
+    }
+    assert!(limited > 0, "100 frames at once, none limited");
+}
+
+#[tokio::test]
+async fn a_conversation_members_new_document_reaches_the_conversation() {
+    let (_server, _alice, mut a, bob, mut b, space) = group_with_bob().await;
+    a.frame_spaces.clear();
+    let publish = Request::PublishIdentity(pb::PublishIdentity {
+        identity_document: Some(bob.document(2, vec![])),
+    });
+    b.request(publish).await.unwrap();
+    a.event_where(|e| matches!(e, pb::event::Event::IdentityUpdated(_)).then_some(()))
+        .await;
+    // Bob is no community member: the event comes in the conversation alone.
+    assert!(
+        a.frame_spaces.iter().all(|s| *s == space),
+        "{:?}",
+        a.frame_spaces
+    );
+}

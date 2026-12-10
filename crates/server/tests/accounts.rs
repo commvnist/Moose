@@ -1076,3 +1076,26 @@ async fn a_conversation_invite_neither_makes_an_account_nor_shows_the_conversati
     let made = password_register(&http, "bob", "pw", &bob, invite_admission(b"for-bob")).await;
     assert_eq!((made.status, made.code()), (403, "NOT_FOUND"));
 }
+
+#[tokio::test]
+async fn a_community_invite_naming_someone_makes_no_account() {
+    let (server, owner, mut client) = founded_with_invite(b"welcome", 0).await;
+    let bob = Person::new();
+    let entry = client
+        .entry(&owner.identity, invite_for(b"bound", &bob))
+        .await;
+    client.submit(entry).await.unwrap();
+    let http = Http::new(&server);
+    let made = password_register(
+        &http,
+        "eve",
+        "pw",
+        &Person::new(),
+        invite_admission(b"bound"),
+    )
+    .await;
+    assert_eq!((made.status, made.code()), (403, "NOT_PERMITTED"));
+    // Not even by the one it names: a new account is a new identity.
+    let made = password_register(&http, "bob", "pw", &bob, invite_admission(b"bound")).await;
+    assert_eq!((made.status, made.code()), (403, "NOT_PERMITTED"));
+}

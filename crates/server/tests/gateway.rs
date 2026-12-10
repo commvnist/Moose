@@ -258,8 +258,20 @@ async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
     });
     let entry = owner_client.entry(&owner.identity, ban).await;
     owner_client.submit(entry).await.unwrap();
-    let (_, result) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
-    assert_eq!(code(&result.unwrap_err()), ErrorCode::Banned);
+    // Her open connection is refused from its next request on, and so is
+    // a new one; she still signs in, for the server's conversations.
+    let refused = alice_client
+        .request(Request::GetHead(pb::GetHead {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Banned);
+    let (mut again, ready) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
+    assert!(!ready.unwrap().member);
+    let refused = again
+        .request(Request::GetHead(pb::GetHead {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Banned);
 
     // Bob connects from the same network (all tests run on 127.0.0.1).
     let bob = Person::new();

@@ -45,6 +45,9 @@ pub struct CommunityService {
     /// of or behind the state for long.
     views: std::sync::RwLock<ReaderTracker>,
     events: broadcast::Sender<Arc<Outgoing>>,
+    /// Set, under the state's write lock, once the sweep deleted this
+    /// space; a request that still holds the service finds it gone.
+    deleted: std::sync::atomic::AtomicBool,
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -136,6 +139,7 @@ impl CommunityService {
             state: RwLock::new(state),
             views: std::sync::RwLock::new(tracker),
             events,
+            deleted: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -159,6 +163,40 @@ impl CommunityService {
 
     pub async fn is_founded(&self) -> bool {
         self.state.read().await.is_some()
+    }
+
+    /// Deletes this conversation's space and everything stored for it, if
+    /// everyone has left it, or it was never founded and `stale` (made
+    /// over a day ago). Judged and done under the state's write lock, so
+    /// no entry lands between; reads and writes outside the log need a
+    /// member, and there is none. True if deleted.
+    pub async fn delete_if_unused(&self, stale: bool) -> Result<bool, ServerError> {
+        let guard = self.state.write().await;
+        let unused = match guard.as_ref() {
+            None => stale,
+            Some(c) => c.members.is_empty(),
+        };
+        if self.space == 0 || !unused {
+            return Ok(false);
+        }
+        let space = self.sql_space();
+        let mut tx = self.pool.begin().await?;
+        for delete in [
+            "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM key_packages WHERE space = $1",
+            "DELETE FROM attestations WHERE space = $1",
+            "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM ban_prefixes WHERE space = $1",
+            "DELETE FROM governance_log WHERE space = $1",
+            "DELETE FROM spaces WHERE id = $1",
+        ] {
+            sqlx::query(delete).bind(space).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        self.deleted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Takes in a state after one more entry and announces, to each
@@ -412,11 +450,20 @@ impl CommunityService {
         })
     }
 
-    /// The use limit of a usable invite (0: unlimited).
+    /// The use limit of a usable invite (0: unlimited), for making an
+    /// account. An invite naming one identity makes none: a new account
+    /// brings a new identity, never the one named.
     pub async fn invite_max_uses(&self, code_hash: &[u8], now: u64) -> Result<u32, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        Ok(valid_invite(c, code_hash, now)?.max_uses)
+        let invite = valid_invite(c, code_hash, now)?;
+        if invite.invitee.is_some() {
+            return Err(ApiError::new(
+                ErrorCode::NotPermitted,
+                "This invite is for someone who already has an account. Sign in with that account to use it.",
+            ));
+        }
+        Ok(invite.max_uses)
     }
 
     /// Whether `token` is the current claim token. False once the
@@ -530,6 +577,11 @@ impl CommunityService {
         };
 
         let mut guard = self.state.write().await;
+        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(
+                ApiError::new(ErrorCode::NotFound, "This conversation no longer exists.").into(),
+            );
+        }
         let Some(c) = guard.as_mut() else {
             let packages = packages.filter(|_| own).map(|p| (device, p));
             return self

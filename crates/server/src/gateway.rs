@@ -165,10 +165,18 @@ impl Drop for Connected {
 /// Tells the members of the community and of every conversation the
 /// identity belongs to that it came online or went offline.
 async fn announce_presence(app: &App, identity: PublicKey, online: bool) {
-    app.community.announce(presence(identity, online)).await;
+    announce_where_member(app, identity, presence(identity, online)).await;
+}
+
+/// Sends `event` about `identity` to the members of each space it belongs
+/// to: the community and every conversation.
+async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
+    if app.community.is_member(&identity).await {
+        app.community.announce(event.clone()).await;
+    }
     for space in app.spaces.all().await {
         if space.is_member(&identity).await {
-            space.announce(presence(identity, online)).await;
+            space.announce(event.clone()).await;
         }
     }
 }
@@ -296,12 +304,6 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
             return Err("login failed");
         }
     };
-    if app.community.is_banned(&session.identity).await {
-        let _ = tx
-            .send(COMMUNITY.error(request_id, &ApiError::banned(), "banned login"))
-            .await;
-        return Err("banned");
-    }
     if let Err(e) = app.community.seen(&session.identity, ip).await {
         tracing::warn!(error = %e, "could not record presence");
     }
@@ -336,6 +338,23 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 let Some(request) = incoming? else { continue };
                 let to = To(request.space);
+                // Every frame counts against the allowance, whatever space
+                // it names or whether that space exists.
+                if let Err(wait) = limit.take(Instant::now()) {
+                    let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again in {wait} seconds."));
+                    tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
+                    continue;
+                }
+                // A community ban shuts its identity out of the community
+                // alone: the server's conversations depend on no community.
+                // Starting one is the account's, not the community's.
+                if request.space == 0
+                    && !matches!(request.request, Some(Request::CreateSpace(_)))
+                    && app.community.is_banned(&session.identity).await
+                {
+                    tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await.map_err(|_| "send failed")?;
+                    continue;
+                }
                 let opening = matches!(request.request, Some(Request::OpenSpace(_)));
                 let space = if request.space == 0 {
                     None
@@ -395,7 +414,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     }
                     _ => None,
                 };
-                let response = respond(&app, community, &session, ip, &mut limit, request).await;
+                let response = respond(&app, community, &session, ip, request).await;
                 if large.is_some() {
                     // A connection that stops reading gives back its share
                     // of the allowance by being closed.
@@ -439,22 +458,11 @@ async fn respond(
     community: &CommunityService,
     session: &Session,
     ip: IpAddr,
-    limit: &mut Bucket,
     request: pb::ClientFrame,
 ) -> WsMessage {
     let id = request.request_id;
     let to = To(request.space);
-    match limit.take(Instant::now()) {
-        Err(wait) => {
-            let message = format!("Slow down. Try again in {wait} seconds.");
-            to.error(
-                id,
-                &ApiError::new(ErrorCode::RateLimited, message),
-                "request rate",
-            )
-        }
-        Ok(()) => handle(app, community, to, session, ip, id, request.request).await,
-    }
+    handle(app, community, to, session, ip, id, request.request).await
 }
 
 /// The next client message: a frame, or `None` for a ping or pong (axum
@@ -675,9 +683,8 @@ async fn handle(
             };
             match identity::publish(&app.pool, &session.identity, &document, known).await {
                 Ok(Some(newest)) => {
-                    app.community
-                        .announce(pb::event::Event::IdentityUpdated(newest))
-                        .await;
+                    let event = pb::event::Event::IdentityUpdated(newest);
+                    announce_where_member(app, session.identity, event).await;
                     to.reply(id, Reply::Ok(pb::Empty {}))
                 }
                 Ok(None) => to.reply(id, Reply::Ok(pb::Empty {})),

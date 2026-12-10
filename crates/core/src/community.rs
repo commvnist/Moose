@@ -137,6 +137,10 @@ pub struct Member {
     pub roles: BTreeSet<Id>,
     pub nickname: String,
     pub joined_at: u64,
+    /// The log sequence of the entry that made this member: its Found or
+    /// Join. Unlike `joined_at`, which a joiner may set equal to the entry
+    /// before, it orders members by when they joined.
+    pub joined_sequence: u64,
     pub timeout_until: u64,
     pub identity: KnownIdentity,
 }
@@ -326,6 +330,7 @@ impl Community {
                 roles: BTreeSet::new(),
                 nickname: String::new(),
                 joined_at: entry.created_at,
+                joined_sequence: 0,
                 timeout_until: 0,
                 identity,
             },
@@ -1054,6 +1059,7 @@ impl Community {
                         roles: BTreeSet::new(),
                         nickname: String::new(),
                         joined_at: cx.time,
+                        joined_sequence: cx.sequence,
                         timeout_until: 0,
                         identity,
                     },
@@ -1069,10 +1075,8 @@ impl Community {
                 if author == self.owner {
                     // Ownership passes to the member who joined first; with
                     // nobody left, the space is empty and awaits deletion.
-                    if let Some((&next, _)) = self
-                        .members
-                        .iter()
-                        .min_by_key(|(key, m)| (m.joined_at, **key))
+                    if let Some((&next, _)) =
+                        self.members.iter().min_by_key(|(_, m)| m.joined_sequence)
                     {
                         self.owner = next;
                     }

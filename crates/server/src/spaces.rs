@@ -104,7 +104,7 @@ impl Spaces {
         if made >= MAX_SPACES_PER_CREATOR {
             return Err(ApiError::new(
                 ErrorCode::RateLimited,
-                "You've started as many conversations as this server keeps. Leave some you no longer use, then try again.",
+                "You've started 500 conversations on this server, the most it keeps. A conversation frees its place once everyone has left it.",
             )
             .into());
         }
@@ -147,32 +147,14 @@ impl Spaces {
         let mut map = self.map.write().await;
         let mut gone = Vec::new();
         for (&space, service) in map.iter() {
-            let unfounded = !service.is_founded().await && stale.contains(&(space as i64));
-            if unfounded || (service.is_founded().await && service.is_empty().await) {
+            if service
+                .delete_if_unused(stale.contains(&(space as i64)))
+                .await?
+            {
                 gone.push(space);
             }
         }
         for space in gone {
-            let mut tx = self.pool.begin().await?;
-            for delete in [
-                "DELETE FROM messages WHERE space = $1",
-                "DELETE FROM groups WHERE space = $1",
-                "DELETE FROM key_packages WHERE space = $1",
-                "DELETE FROM attestations WHERE space = $1",
-                "DELETE FROM member_presence WHERE space = $1",
-                "DELETE FROM ban_prefixes WHERE space = $1",
-                "DELETE FROM governance_log WHERE space = $1",
-            ] {
-                sqlx::query(delete)
-                    .bind(space as i64)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            sqlx::query("DELETE FROM spaces WHERE id = $1")
-                .bind(space as i64)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
             map.remove(&space);
         }
         Ok(())

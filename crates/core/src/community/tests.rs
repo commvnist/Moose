@@ -1506,6 +1506,30 @@ fn a_conversations_owner_may_leave_and_the_earliest_member_left_owns_it() {
 }
 
 #[test]
+fn a_later_joiner_dated_as_the_earlier_one_does_not_take_ownership() {
+    let owner = Person::new();
+    let carol = Person::new();
+    // Dave's key sorts before Carol's, so a tie on time would favour him.
+    let dave = std::iter::repeat_with(Person::new)
+        .find(|p| p.id() < carol.id())
+        .unwrap();
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    for person in [&carol, &dave] {
+        log.by(&owner, invite(&person.id().to_vec(), 0, 0));
+    }
+    log.by(&carol, join(&carol, &carol.id().to_vec()));
+    // Dave dates his Join with the time of Carol's, the entry before it.
+    log.time -= 10;
+    log.by(&dave, join(&dave, &dave.id().to_vec()));
+    assert_eq!(
+        log.state.members[&dave.id()].joined_at,
+        log.state.members[&carol.id()].joined_at
+    );
+    log.by(&owner, PbChange::Leave(pb::Leave {}));
+    assert_eq!(log.state.owner, carol.id(), "Carol joined first");
+}
+
+#[test]
 fn a_communitys_owner_still_cannot_leave() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
