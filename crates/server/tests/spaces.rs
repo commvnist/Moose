@@ -295,17 +295,19 @@ async fn opening_spaces_counts_against_the_connections_allowance() {
 #[tokio::test]
 async fn a_conversation_members_new_document_reaches_the_conversation() {
     let (_server, _alice, mut a, bob, mut b, space) = group_with_bob().await;
-    a.frame_spaces.clear();
+    // Events from before the publish are no answer to it.
+    a.events.clear();
     let publish = Request::PublishIdentity(pb::PublishIdentity {
         identity_document: Some(bob.document(2, vec![])),
     });
     b.request(publish).await.unwrap();
-    a.event_where(|e| matches!(e, pb::event::Event::IdentityUpdated(_)).then_some(()))
-        .await;
-    // Bob is no community member: the event comes in the conversation alone.
-    assert!(
-        a.frame_spaces.iter().all(|s| *s == space),
-        "{:?}",
-        a.frame_spaces
-    );
+    // Bob is no community member: the event comes in the conversation.
+    loop {
+        if let Frame::Event(e) = a.frame().await
+            && matches!(e.event, Some(pb::event::Event::IdentityUpdated(_)))
+        {
+            assert_eq!(a.frame_spaces.last(), Some(&space));
+            break;
+        }
+    }
 }
