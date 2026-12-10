@@ -17,9 +17,10 @@ import {
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import type { Client } from "./client";
 import type { CallEvent } from "./protocol";
-/// Decoded audio louder than this (RMS of samples in -1..1) shows a
-/// participant as speaking.
+/// Decoded audio louder than this (RMS of samples in -1..1, over one
+/// measuring interval) shows a participant as speaking.
 const SPEAKING_LEVEL = 0.01;
+const MEASURE_MS = 200;
 /// A participant shows as speaking this long after the last loud sample,
 /// so the sign doesn't flicker between words.
 export const SPEAKING_HOLD_MS = 800;
@@ -63,13 +64,17 @@ class FrameKeys extends BaseKeyProvider implements Keyring {
   }
 }
 
-/// What measures one participant's decoded audio. The source node is
-/// held here: a source the page drops is collected with its stream, and
-/// the analyser then hears silence.
+/// What measures one participant's decoded audio: the energy WebRTC
+/// reports for what it decoded (frames this device can't decrypt are
+/// dropped, and the gap they leave is near silent). It is read from the
+/// receiver's statistics rather than a Web Audio graph, whose source node
+/// can go silent once the page lets it be collected.
 interface Meter {
-  source: MediaStreamAudioSourceNode;
-  analyser: AnalyserNode;
+  track: RemoteTrack;
   element: HTMLMediaElement;
+  /// totalAudioEnergy and totalSamplesDuration at the last reading.
+  energy: number | null;
+  duration: number;
   loudAt: number;
 }
 
@@ -78,9 +83,9 @@ interface Live {
   room: Room | null;
   provider: FrameKeys;
   keys: KeySchedule;
-  audio: AudioContext;
   meters: Map<string, Meter>;
   meterTimer: ReturnType<typeof setInterval> | null;
+  measuring: boolean;
 }
 
 export class Calls {
@@ -135,9 +140,9 @@ export class Calls {
           if (this.live === live) void this.end("The call ended: this device couldn't update the call's encryption keys.");
         },
       ),
-      audio: new AudioContext(),
       meters: new Map(),
       meterTimer: null,
+      measuring: false,
     };
     this.live = live;
     this.changed();
@@ -189,7 +194,6 @@ export class Calls {
     if (live.meterTimer) clearInterval(live.meterTimer);
     for (const { element } of live.meters.values()) element.remove();
     await live.room?.disconnect().catch(() => {});
-    await live.audio.close().catch(() => {});
     this.changed();
   }
 
@@ -263,48 +267,59 @@ export class Calls {
         this.error = "Your microphone isn't available. You can still listen.";
       });
     }
-    live.meterTimer = setInterval(() => this.measure(live), 200);
+    live.meterTimer = setInterval(() => void this.measure(live), MEASURE_MS);
     this.changed();
   }
 
   /// Plays a member's decoded audio and measures it, so the screen shows
   /// who is audible: frames this device can't decrypt play as silence.
   private listen(live: Live, device: string, track: RemoteTrack) {
-    const old = live.meters.get(device);
-    old?.element.remove();
-    old?.source.disconnect();
+    live.meters.get(device)?.element.remove();
     const element = track.attach();
     element.muted = live.state.deafened;
     element.hidden = true;
     document.body.append(element);
-    const source = live.audio.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
-    const analyser = live.audio.createAnalyser();
-    analyser.fftSize = 512;
-    source.connect(analyser);
-    live.meters.set(device, { source, analyser, element, loudAt: -Infinity });
-    void live.audio.resume();
+    live.meters.set(device, { track, element, energy: null, duration: 0, loudAt: -Infinity });
   }
 
-  private measure(live: Live) {
+  private async measure(live: Live) {
+    if (this.live !== live || live.measuring) return;
+    live.measuring = true;
+    try {
+      for (const meter of live.meters.values()) await this.read(meter);
+    } finally {
+      live.measuring = false;
+    }
     if (this.live !== live) return;
-    const samples = new Float32Array(512);
     let changed = false;
+    const now = performance.now();
     for (const p of live.state.participants) {
       const meter = live.meters.get(p.device);
-      let speaking = false;
-      if (meter) {
-        meter.analyser.getFloatTimeDomainData(samples);
-        const rms = Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
-        const now = performance.now();
-        if (rms > SPEAKING_LEVEL) meter.loudAt = now;
-        speaking = now - meter.loudAt < SPEAKING_HOLD_MS;
-      }
+      const speaking = meter ? now - meter.loudAt < SPEAKING_HOLD_MS : false;
       if (p.speaking !== speaking && !p.me) {
         p.speaking = speaking;
         changed = true;
       }
     }
     if (changed) this.changed();
+  }
+
+  /// Takes the energy decoded since the last reading.
+  private async read(meter: Meter) {
+    const report = await meter.track.getRTCStatsReport().catch(() => undefined);
+    let inbound: { totalAudioEnergy?: number; totalSamplesDuration?: number } | undefined;
+    report?.forEach((entry: { type: string }) => {
+      if (entry.type === "inbound-rtp") inbound = entry as typeof inbound;
+    });
+    const energy = inbound?.totalAudioEnergy;
+    const duration = inbound?.totalSamplesDuration;
+    if (energy === undefined || duration === undefined) return;
+    if (meter.energy !== null && duration > meter.duration) {
+      const rms = Math.sqrt(Math.max(0, energy - meter.energy) / (duration - meter.duration));
+      if (rms > SPEAKING_LEVEL) meter.loudAt = performance.now();
+    }
+    meter.energy = energy;
+    meter.duration = duration;
   }
 
   /// The call's group says who is in the call; LiveKit's room adds who

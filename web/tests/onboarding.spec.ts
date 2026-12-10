@@ -834,7 +834,12 @@ test.describe.serial("a community from its setup link", () => {
     // the browser's memory cleanup leaves the call's audio meters running.
     for (let i = 0; i < 35; i++) {
       await owner.waitForTimeout(200);
-      for (const page of [owner, erin]) await page.evaluate(() => (globalThis as { gc?: () => void }).gc?.());
+      for (const page of [owner, erin])
+        await page.evaluate(() => {
+          const gc = (globalThis as { gc?: () => void }).gc;
+          if (!gc) throw new Error("Run Chromium with --js-flags=--expose-gc.");
+          gc();
+        });
     }
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 5_000 });
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });

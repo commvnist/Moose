@@ -957,36 +957,36 @@ function MemberList({
   const groups = memberGroups(community, channel);
   return (
     <>
-      {groups.map((g) => (
-        <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
-          <h3>
-            {g.title} — {g.members.length}
-          </h3>
-          <ul>
-            {g.members.map((m) => {
-              const color = roleColor(community.roles, m.roles);
-              return (
-                <li key={m.id}>
-                  <button
-                    className={m.online ? "member" : "member offline"}
-                    title={m.address}
-                    onClick={() => onPick(m.id)}
-                  >
-                    <Avatar name={label(m)} />
-                    <span className="member-name">{label(m)}</span>
-                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
-                    {m.owner && (
-                      <span className="badge" title="Owner">
-                        owner
-                      </span>
-                    )}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      ))}
+        {groups.map((g) => (
+          <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
+            <h3>
+              {g.title} — {g.members.length}
+            </h3>
+            <ul>
+              {g.members.map((m) => {
+                const color = roleColor(community.roles, m.roles);
+                return (
+                  <li key={m.id}>
+                    <button
+                      className={m.online ? "member" : "member offline"}
+                      title={m.address}
+                      onClick={() => onPick(m.id)}
+                    >
+                      <Avatar name={label(m)} />
+                      <span className="member-name">{label(m)}</span>
+                      {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
+                      {m.owner && (
+                        <span className="badge" title="Owner">
+                          owner
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ))}
     </>
   );
 }
@@ -1118,10 +1118,11 @@ function CallButton({
 }) {
   const { call: live } = useCall();
   if (live?.where === conversation && live.channel === channel.id) return null;
-  const joining = call !== null && !call.mine;
+  // A call this account is in on another device is joined all the same.
+  const joining = call !== null;
   return (
     <span className="call-start">
-      {joining && <span className="call-status">Call in progress</span>}
+      {joining && !call.mine && <span className="call-status">Call in progress</span>}
       <button
         disabled={!channel.canConnect}
         title={channel.canConnect ? undefined : "You can't call in this conversation"}
@@ -1184,17 +1185,26 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
   // Screens arrive often; take the time afresh with each.
   useEffect(() => setNow(Date.now()), [conversations]);
   useRingTone(ringing.length > 0);
-  if (ringing.length === 0) return null;
   const c = ringing[0];
-  const call = c.call!;
-  const caller = call.names[0] ?? "Someone";
+  const call = c?.call ?? null;
+  const caller = call?.names[0] ?? "Someone";
+  const text = !c ? "" : c.kind === "group" ? `${caller} is calling ${c.name}` : `${caller} is calling`;
+  // The announcement goes to a live region that is always there, since a
+  // region added with its text may not be read out.
+  const announce = (
+    <div className="sr-only" aria-live="assertive">
+      {text}
+    </div>
+  );
+  if (!c || !call) return announce;
   return (
-    // Not a modal dialog: it takes no focus from what the person is typing,
-    // and is announced as it appears.
-    <section className="ringing" role="region" aria-label="Incoming call" aria-live="assertive">
+    // Not a modal dialog: it takes no focus from what the person is typing.
+    <>
+    {announce}
+    <section className="ringing" role="region" aria-label="Incoming call">
       <Avatar name={c.kind === "group" ? c.name : caller} />
       <div>
-        <strong>{c.kind === "group" ? `${caller} is calling ${c.name}` : `${caller} is calling`}</strong>
+        <strong>{text}</strong>
         <small className="muted">End-to-end encrypted</small>
       </div>
       <div className="row">
@@ -1215,6 +1225,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
         </button>
       </div>
     </section>
+    </>
   );
 }
 
