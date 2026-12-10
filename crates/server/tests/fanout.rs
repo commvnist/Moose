@@ -670,8 +670,11 @@ async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is
         .execute(&a.pool)
         .await
         .unwrap();
+    // A write on b that passed its checks before b learned of the delete
+    // holds b's write gate until it is stored, however soon b learns.
+    let on_b = b.app.spaces.loaded(space).await.unwrap();
+    let gate = on_b.write_gate().await.unwrap();
     a.app.spaces.sweep().await.unwrap();
-    // A write on b that passed its checks before b learned of the delete.
     sqlx::query("INSERT INTO key_packages (space, device_key, package) VALUES ($1, $2, $3)")
         .bind(space as i64)
         .bind([7u8; 32].as_slice())
@@ -679,6 +682,7 @@ async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is
         .execute(&a.pool)
         .await
         .unwrap();
+    drop(gate);
     // b hears of the delete and clears it.
     let cleared = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -696,4 +700,50 @@ async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is
     })
     .await;
     assert!(cleared.is_ok(), "the stray write is cleared within 2 s");
+}
+
+#[tokio::test]
+async fn a_new_identity_document_reaches_conversations_the_publishing_process_never_loaded() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    // b's sweep at start, which loads every stored space, is over.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    make_home_account(&a, &owner, "owner").await;
+    let space = owner_on_a.create_space(pb::SpaceKind::Group).await.unwrap();
+    owner_on_a.open_space(space).await.unwrap();
+    owner_on_a
+        .submit(found_conversation(&owner, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let bob = Person::new();
+    let entry = owner_on_a
+        .entry(&owner.identity, invite_for(b"for-bob", &bob))
+        .await;
+    owner_on_a.submit(entry).await.unwrap();
+    let (mut bob_on_a, _) = Client::login(&a, &bob).await;
+    bob_on_a.open_space(space).await.unwrap();
+    let joined = bob_on_a.entry(&bob.identity, join(&bob, b"for-bob")).await;
+    bob_on_a.submit(joined).await.unwrap();
+    let (mut owner_on_b, _) = Client::login(&b, &owner).await;
+    assert!(
+        b.app.spaces.loaded(space).await.is_none(),
+        "b loaded the conversation, so this test shows nothing"
+    );
+    bob_on_a.events.clear();
+    owner_on_b
+        .request(Request::PublishIdentity(pb::PublishIdentity {
+            identity_document: Some(owner.document(2, vec![])),
+        }))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Frame::Event(e) = bob_on_a.frame().await
+                && matches!(e.event, Some(pb::event::Event::IdentityUpdated(_)))
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Bob, on a, hears of the owner's new document within 3 s");
 }

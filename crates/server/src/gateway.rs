@@ -180,28 +180,34 @@ pub(crate) async fn announce_presence(app: &App, identity: PublicKey, online: bo
     // Only to spaces where the identity is a member: the community's
     // members learn nothing of who uses the server's conversations.
     let event = presence(identity, online);
-    if !here {
-        return announce_where_member(app, identity, event).await;
+    if here {
+        announce_here_where_member(app, identity, event).await;
+    } else {
+        announce_where_member(app, identity, event).await;
     }
+}
+
+/// Sends `event` about `identity` to the members of each space it belongs
+/// to: the community and every conversation, on every process. Each
+/// process works out the audience from the spaces it has loaded, since it
+/// loads a conversation another made only once a client there opens it.
+async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
+    app.events.send_where_member(identity, &event);
+    announce_here_where_member(app, identity, event).await;
+}
+
+/// As [`announce_where_member`], to connections to this process only.
+pub(crate) async fn announce_here_where_member(
+    app: &App,
+    identity: PublicKey,
+    event: pb::event::Event,
+) {
     if app.community.is_member(&identity).await {
         app.community.announce_here(event.clone()).await;
     }
     for space in app.spaces.all().await {
         if space.is_member(&identity).await {
             space.announce_here(event.clone()).await;
-        }
-    }
-}
-
-/// Sends `event` about `identity` to the members of each space it belongs
-/// to: the community and every conversation.
-async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
-    if app.community.is_member(&identity).await {
-        app.community.announce(event.clone()).await;
-    }
-    for space in app.spaces.all().await {
-        if space.is_member(&identity).await {
-            space.announce(event.clone()).await;
         }
     }
 }

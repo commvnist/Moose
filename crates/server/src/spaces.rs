@@ -116,14 +116,24 @@ impl Spaces {
             .into_iter()
             .map(|(id, head)| (id as u64, head.map(|h| h as u64)))
             .collect();
+        // One space that fails holds up none of the others.
         for service in &loaded {
             let found = stored.get(&service.space());
-            service
+            let synced = service
                 .sync_to(found.copied().flatten(), found.is_some())
-                .await?;
-            service.purge_if_deleted_elsewhere().await?;
+                .await;
+            if let Err(e) = match synced {
+                Ok(()) => service.purge_if_deleted_elsewhere().await,
+                Err(e) => Err(e),
+            } {
+                tracing::warn!(error = %e, space = service.space(), "catching up with a conversation failed; retrying within 5 seconds");
+            }
         }
-        self.map.write().await.retain(|_, s| !s.is_deleted());
+        // A deleted space stays until what writes here stored for it is gone.
+        self.map
+            .write()
+            .await
+            .retain(|_, s| !s.is_deleted() || !s.is_purged());
         Ok(())
     }
 
@@ -209,7 +219,9 @@ impl Spaces {
                 .fetch_all(&self.pool)
                 .await?;
             for id in ids {
-                self.get(id as u64).await?;
+                if let Err(e) = self.get(id as u64).await {
+                    tracing::warn!(error = %e, space = id, "loading a conversation to judge it failed; retrying in an hour");
+                }
             }
         }
         let stale: Vec<i64> = sqlx::query_scalar(

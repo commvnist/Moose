@@ -596,3 +596,24 @@ async fn any_page_may_ask_to_post_to_an_inbox() {
     assert_eq!(reply.status, 204);
     assert_eq!(reply.allow_origin.as_deref(), Some("*"));
 }
+
+#[tokio::test]
+async fn an_item_posted_through_one_process_tells_its_recipient_on_another() {
+    let url = std::env::var("COMVOIP_TEST_VALKEY_URL")
+        .expect("set COMVOIP_TEST_VALKEY_URL to a Valkey URL, such as redis://127.0.0.1:6379");
+    let pool = fresh_database().await;
+    let a = TestServer::start_configured(pool.clone(), |c| c.valkey_url = Some(url.clone())).await;
+    let b = TestServer::start_configured(pool, |c| c.valkey_url = Some(url.clone())).await;
+    let (alice, bob) = (Person::new(), Person::new());
+    let (mut bob_on_b, _) = home(&b, &bob, "bob").await;
+    let posted = Http::new(&a)
+        .post_item("bob", &request(&alice, &bob, 1))
+        .await;
+    assert_eq!(posted.status, 204, "{:?}", posted.body);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        bob_on_b.event_where(|e| matches!(e, pb::event::Event::InboxChanged(_)).then_some(())),
+    )
+    .await
+    .expect("InboxChanged within 2 s on the other process");
+}

@@ -362,6 +362,11 @@ impl CommunityService {
         Ok(())
     }
 
+    /// Whether what writes here stored for this deleted space is gone.
+    pub fn is_purged(&self) -> bool {
+        self.purged.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether the sweep, here or on another process, deleted this space.
     pub fn is_deleted(&self) -> bool {
         self.deleted.load(std::sync::atomic::Ordering::Relaxed)

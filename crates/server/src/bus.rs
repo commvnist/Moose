@@ -7,7 +7,9 @@
 //! a process told that a space's log advanced reads the new entries from
 //! the database and announces them as if they were submitted to it. A
 //! conversation another process made is loaded from the database when a
-//! client here first opens it.
+//! client here first opens it. So an event for every space an identity
+//! belongs to (a new identity document) goes as a notice that each
+//! process delivers to the spaces it has loaded.
 //!
 //! Each process numbers what it publishes. A process that sees a gap in a
 //! publisher's numbers, or loses its subscription, closes its connections;
@@ -72,6 +74,9 @@ const KIND_EVENT: u8 = 1;
 const KIND_LOG: u8 = 2;
 const KIND_PRESENCE: u8 = 3;
 const KIND_BEAT: u8 = 4;
+/// An event about an identity, for the members of every space it belongs
+/// to: identity (32 bytes), then the encoded `Event`.
+const KIND_WHERE_MEMBER: u8 = 6;
 const HEADER: usize = 1 + 16 + 8;
 
 /// Where this process's events go: to its own connections and, when it
@@ -124,6 +129,20 @@ impl Events {
     pub fn send_here(&self, out: Arc<Outgoing>) {
         // No receiver is no one to tell.
         let _ = self.local.send(out);
+    }
+
+    /// Asks the other processes to send `event` to the members, connected
+    /// to them, of each space `identity` belongs to.
+    pub fn send_where_member(&self, identity: PublicKey, event: &pb::event::Event) {
+        if let Some(shared) = &self.shared {
+            let mut body = identity.as_bytes().to_vec();
+            pb::Event {
+                event: Some(event.clone()),
+            }
+            .encode(&mut body)
+            .expect("a Vec grows to fit");
+            shared.publish(KIND_WHERE_MEMBER, &body);
+        }
     }
 
     /// Tells the other processes that this one stored entries in a
@@ -796,6 +815,23 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
             Err(_) => tracing::warn!("unreadable log notice from another process ignored"),
         },
         KIND_BEAT => {}
+        KIND_WHERE_MEMBER => {
+            let decoded = received
+                .body
+                .split_at_checked(32)
+                .and_then(|(identity, event)| {
+                    Some((
+                        PublicKey::from_bytes(identity).ok()?,
+                        pb::Event::decode(event).ok()?.event?,
+                    ))
+                });
+            match decoded {
+                Some((identity, event)) => {
+                    crate::gateway::announce_here_where_member(app, identity, event).await;
+                }
+                None => tracing::warn!("undecodable member event from another process ignored"),
+            }
+        }
         KIND_LEAVE => {
             publishers.remove(&received.publisher);
         }
