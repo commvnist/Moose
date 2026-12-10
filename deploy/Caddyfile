@@ -23,8 +23,8 @@
 		reverse_proxy livekit:7880
 	}
 	handle {
-		# Every server process: `docker compose up --scale comvoipd=N`
-		# adds them under one name. A process cut off from the others
+		# Every server process (COMVOIP_PROCESSES in .env) answers under
+		# one name. A process cut off from the others
 		# answers 503, and is passed over for 10 seconds while its
 		# clients reconnect to another.
 		reverse_proxy {

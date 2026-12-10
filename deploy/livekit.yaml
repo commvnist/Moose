@@ -9,8 +9,8 @@ rtc:
   # Every call's media on one UDP port.
   udp_port: 7882
   use_external_ip: false
-# Shared with the ComVOIP server; a second LiveKit node pointed at the
-# same Valkey takes part in routing calls.
+# Shared with the ComVOIP server's processes; LiveKit keeps its room
+# routing here.
 redis:
   address: valkey:6379
 logging:

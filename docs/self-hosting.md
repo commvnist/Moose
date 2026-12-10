@@ -1,7 +1,8 @@
 # Hosting a ComVOIP server
 
 You need a Linux server with Docker (with Compose) and a domain name whose
-DNS record points at it, with ports 80 and 443 open. Then run:
+DNS record points at it, with ports 80 and 443 open, and TCP 7881 and UDP
+7882 for calls. Then run:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
@@ -11,6 +12,10 @@ It checks that `chat.example.org` reaches this machine, starts the server
 with HTTPS, and prints a link. Open the link to become the server's owner.
 If something is missing (Docker, DNS, a free port), it says what and stops
 before starting anything.
+
+Calls go to the address the domain points at. If the domain's DNS goes
+through a proxy (such as Cloudflare's), set `COMVOIP_PUBLIC_IP` to the
+server's own public address: `curl … | sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh -s chat.example.org`.
 
 The link works once. Until someone opens it, running the same command again
 prints a new one.
@@ -25,8 +30,15 @@ or run the `curl … | sudo sh -s -- --update` form of the command above.
 
 ## Where things live
 
-Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, and `.env`
-with the generated database password (readable only by root). The data is in
+Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
+and `.env` with the generated database password and LiveKit key (readable
+only by root). The data is in
 Docker volumes: `comvoip_postgres` holds the server's database, and
 `comvoip_caddy_data` holds its HTTPS certificates. Back up `comvoip_postgres`.
 Messages in it are end-to-end encrypted: the server can't read them.
+
+## More capacity
+
+To spread the load over several server processes, set `COMVOIP_PROCESSES=2`
+(or more) in `/opt/comvoip/.env` and run the update command. They share
+events through Valkey, and updates keep the count.

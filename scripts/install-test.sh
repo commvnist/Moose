@@ -63,6 +63,14 @@ fi
 docker rm -f comvoip-test-port >/dev/null
 check "a taken call port is explained" "grep -q 'UDP port 7882' '$WORK/outu' && [ ! -e '$WORK/none/.env' ]"
 
+# A public install whose domain resolves to a loopback address here (as a
+# hosts file naming the machine makes it) would send calls nowhere.
+if COMVOIP_DIR="$WORK/none" COMVOIP_TLS=public sh deploy/install.sh "$DOMAIN" > "$WORK/outl" 2>&1; then
+    echo "FAIL a loopback call address accepted"; exit 1
+fi
+check "a loopback call address is explained" "grep -q \"callers outside can't reach\" '$WORK/outl' && grep -q COMVOIP_PUBLIC_IP '$WORK/outl'"
+check "nothing left for it" "[ -z \"\$(docker ps -q --filter name=comvoip)\" ] && [ ! -e '$WORK/none/.env' ]"
+
 # A responder left running by an interrupted install doesn't block the next.
 docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 caddy:2 caddy respond --listen :80 stale >/dev/null
 
@@ -106,7 +114,8 @@ check "healthz after a failed update" "curl -fsSk https://$DOMAIN/healthz >/dev/
 
 # A second server process is configuration only: both join the fan-out,
 # and Caddy serves through them.
-(cd "$WORK/stack" && docker compose up -d --wait --wait-timeout 180 --scale comvoipd=2 >/dev/null 2>&1) \
+echo COMVOIP_PROCESSES=2 >> "$WORK/stack/.env"
+(cd "$WORK/stack" && docker compose up -d --wait --wait-timeout 180 >/dev/null 2>&1) \
     || { (cd "$WORK/stack" && docker compose logs comvoipd | tail -40); exit 1; }
 check "two server processes run" "[ \"\$(cd '$WORK/stack' && docker compose ps -q comvoipd | wc -l)\" = 2 ]"
 processes() {
@@ -117,8 +126,6 @@ processes() {
 check "both share events through valkey" "for i in \$(seq 20); do [ \"\$(processes)\" = 2 ] && exit 0; sleep 1; done; processes; exit 1"
 check "healthz through either" "for i in 1 2 3 4 5 6; do curl -fsSk https://$DOMAIN/healthz >/dev/null || exit 1; done"
 check "websocket through either" "for i in 1 2 3 4; do curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 https://$DOMAIN/v1/gateway | grep -q 101 || exit 1; done"
-(cd "$WORK/stack" && docker compose up -d --wait --scale comvoipd=1 >/dev/null 2>&1)
-
 # An update to a server whose call ports are taken (as one installed
 # before calls may find them) says so before changing anything.
 (cd "$WORK/stack" && docker compose stop livekit >/dev/null 2>&1)
@@ -136,10 +143,14 @@ pw="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$WORK/stack/.env")"
 grep -v -e '^COMVOIP_TLS=' -e '^POSTGRES_PASSWORD=' -e '^LIVEKIT_API_KEY=' -e '^LIVEKIT_API_SECRET=' "$WORK/stack/.env" > "$WORK/env"
 printf 'POSTGRES_PASSWORD=%s' "$pw" >> "$WORK/env"
 cat "$WORK/env" > "$WORK/stack/.env"
+# An address the operator set by hand.
+sed -i 's/^COMVOIP_PUBLIC_IP=.*/COMVOIP_PUBLIC_IP=198.51.100.7/' "$WORK/stack/.env"
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out5" 2>&1 || { cat "$WORK/out5"; exit 1; }
 check "update reports the server" "grep -q 'Updated' '$WORK/out5'"
 check "healthz after update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "update keeps the last line of .env" "grep -qx 'POSTGRES_PASSWORD=$pw' '$WORK/stack/.env' && grep -qx 'COMVOIP_TLS=internal' '$WORK/stack/.env'"
 check "update adds livekit keys a server installed before calls lacks" "grep -q '^LIVEKIT_API_SECRET=' '$WORK/stack/.env'"
+check "update keeps two server processes" "[ \"\$(cd '$WORK/stack' && docker compose ps -q comvoipd | wc -l)\" = 2 ]"
+check "update keeps a call address set in .env" "grep -qx 'COMVOIP_PUBLIC_IP=198.51.100.7' '$WORK/stack/.env'"
 check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 echo "install test passed"
