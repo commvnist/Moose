@@ -31,6 +31,10 @@ nsis:
 mac:
   target: dmg
   category: public.app-category.social-networking
+  # A signed build runs under the hardened runtime, which refuses the
+  # microphone and camera without these entitlements (build/entitlements.mac.plist).
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
   # What macOS shows when a call first asks for the microphone or camera.
   extendInfo:
     NSMicrophoneUsageDescription: ComVOIP uses the microphone in calls.

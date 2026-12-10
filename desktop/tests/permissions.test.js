@@ -29,7 +29,9 @@ test("no other page may, nor a request for no device or an unknown one", () => {
 });
 
 test("the frame asking decides, not the page around it", () => {
-  // securityOrigin is the asking frame's; requestingUrl may be the page's.
+  // securityOrigin is the asking frame's origin; requestingUrl is only the
+  // last URL that frame loaded (about:blank, srcdoc, a redirect), so it
+  // decides nothing while securityOrigin is given.
   assert.equal(mayRequest("media", { requestingUrl: page, securityOrigin: "https://other.example/", mediaTypes: ["audio"] }, APP), false);
 });
 
