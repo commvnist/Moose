@@ -49,7 +49,7 @@ export class KeySchedule {
   constructor(
     private ring: Keyring,
     private me: () => string | null,
-    private failed: (error: unknown) => void = () => undefined,
+    private failed: (error: unknown) => void,
     private timer: Timer = (job, ms) => {
       const t = setTimeout(job, ms);
       return () => clearTimeout(t);
