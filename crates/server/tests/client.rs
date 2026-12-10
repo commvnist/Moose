@@ -2036,6 +2036,7 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
         let Ok(Reply::KeyPackage(p)) = client
             .request(Request::ClaimKeyPackage(pb::ClaimKeyPackage {
                 device_key: device.to_vec(),
+                call: false,
             }))
             .await
         else {

@@ -626,7 +626,7 @@ async fn handle(
         Request::PublishKeyPackages(p) => {
             match app
                 .delivery
-                .publish_key_packages(community, session, &p.packages, &p.last_resort)
+                .publish_key_packages(community, session, &p.packages, &p.last_resort, p.call)
                 .await
             {
                 Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
@@ -639,7 +639,7 @@ async fn handle(
             };
             match app
                 .delivery
-                .claim_key_package(community, session, &device)
+                .claim_key_package(community, session, &device, c.call)
                 .await
             {
                 Ok(package) => to.reply(id, Reply::KeyPackage(package)),

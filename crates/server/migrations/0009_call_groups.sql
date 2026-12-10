@@ -25,3 +25,12 @@ CREATE TABLE call_commits (
     PRIMARY KEY (space, channel, epoch),
     FOREIGN KEY (space, channel) REFERENCES call_groups (space, channel) ON DELETE CASCADE
 );
+
+-- Key packages for call groups, apart from those for channel groups: a
+-- device keeps their secrets only while its app runs, and each publish
+-- replaces its earlier call packages.
+ALTER TABLE key_packages ADD COLUMN call BOOLEAN NOT NULL DEFAULT false;
+DROP INDEX key_packages_device;
+DROP INDEX key_packages_one_last_resort;
+CREATE INDEX key_packages_device ON key_packages (space, device_key, call, last_resort, id);
+CREATE UNIQUE INDEX key_packages_one_last_resort ON key_packages (space, device_key, call) WHERE last_resort;

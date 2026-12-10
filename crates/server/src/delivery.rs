@@ -153,13 +153,16 @@ impl Delivery {
         }
     }
 
-    /// Stores this device's key packages, keeping its newest 100.
+    /// Stores this device's key packages, keeping its newest 100. Call
+    /// packages (`call`) replace all the device's earlier call packages:
+    /// their secrets live only as long as the app that made them.
     pub async fn publish_key_packages(
         &self,
         community: &CommunityService,
         session: &Session,
         packages: &[Vec<u8>],
         last_resort: &[u8],
+        call: bool,
     ) -> Result<(), Failure> {
         let _gate = community.write_gate().await?;
         if !community.is_member(&session.identity).await {
@@ -168,19 +171,28 @@ impl Delivery {
         check_key_packages(packages, last_resort)?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let had: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort)",
+            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND NOT call)",
         )
         .bind(session.device.as_bytes().as_slice())
         .bind(sp(community))
         .fetch_one(&mut *tx)
         .await
         .map_err(ServerError::from)?;
+        if call {
+            sqlx::query("DELETE FROM key_packages WHERE space = $2 AND device_key = $1 AND call")
+                .bind(session.device.as_bytes().as_slice())
+                .bind(sp(community))
+                .execute(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
+        }
         store_key_packages(
             &mut tx,
             community.space(),
             &session.device,
             packages,
             last_resort,
+            call,
         )
         .await
         .map_err(ServerError::from)?;
@@ -188,21 +200,24 @@ impl Delivery {
         // Only a device's first last-resort package is news, since claims
         // never remove it: announcing every publish, or one after its
         // other packages were claimed, would let any member make every
-        // reader ask again at will.
-        if !had && !last_resort.is_empty() {
+        // reader ask again at will. Call packages only serve calls, which
+        // add devices as they join.
+        if !call && !had && !last_resort.is_empty() {
             community.announce_device(&session.device);
         }
         Ok(())
     }
 
-    /// Takes the oldest key package of a member's device, removing it, or
-    /// else its last-resort package, which is kept: claiming every package
-    /// never stops a device from being added.
+    /// Takes the oldest key package of a member's device (of its call
+    /// packages, with `call`), removing it, or else its last-resort
+    /// package, which is kept: claiming every package never stops a
+    /// device from being added.
     pub async fn claim_key_package(
         &self,
         community: &CommunityService,
         session: &Session,
         device: &PublicKey,
+        call: bool,
     ) -> Result<pb::KeyPackage, Failure> {
         if !community.is_member(&session.identity).await {
             return Err(ApiError::not_a_member().into());
@@ -214,20 +229,22 @@ impl Delivery {
         let mut package: Option<Vec<u8>> = sqlx::query_scalar(
             "DELETE FROM key_packages WHERE id =
                (SELECT id FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort
-                ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+                AND call = $3 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING package",
         )
         .bind(key)
         .bind(sp(community))
+        .bind(call)
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
         if package.is_none() {
             package = sqlx::query_scalar(
-                "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort",
+                "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND call = $3",
             )
             .bind(key)
             .bind(sp(community))
+            .bind(call)
             .fetch_optional(&self.pool)
             .await
             .map_err(ServerError::from)?;
@@ -844,36 +861,43 @@ pub async fn store_key_packages(
     device: &PublicKey,
     packages: &[Vec<u8>],
     last_resort: &[u8],
+    call: bool,
 ) -> Result<(), sqlx::Error> {
     let device = device.as_bytes().as_slice();
     let space = i(space);
     for package in packages {
-        sqlx::query("INSERT INTO key_packages (space, device_key, package) VALUES ($3, $1, $2)")
-            .bind(device)
-            .bind(package)
-            .bind(space)
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO key_packages (space, device_key, package, call) VALUES ($3, $1, $2, $4)",
+        )
+        .bind(device)
+        .bind(package)
+        .bind(space)
+        .bind(call)
+        .execute(&mut **tx)
+        .await?;
     }
     if !last_resort.is_empty() {
         sqlx::query(
-            "INSERT INTO key_packages (space, device_key, package, last_resort) VALUES ($3, $1, $2, true)
-             ON CONFLICT (space, device_key) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
+            "INSERT INTO key_packages (space, device_key, package, last_resort, call) VALUES ($3, $1, $2, true, $4)
+             ON CONFLICT (space, device_key, call) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
         )
         .bind(device)
         .bind(last_resort)
         .bind(space)
+        .bind(call)
         .execute(&mut **tx)
         .await?;
     }
     sqlx::query(
-        "DELETE FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort AND id NOT IN
+        "DELETE FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort AND call = $4
+           AND id NOT IN
            (SELECT id FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort
-            ORDER BY id DESC LIMIT $2)",
+            AND call = $4 ORDER BY id DESC LIMIT $2)",
     )
     .bind(device)
     .bind(MAX_KEY_PACKAGES)
     .bind(space)
+    .bind(call)
     .execute(&mut **tx)
     .await?;
     Ok(())

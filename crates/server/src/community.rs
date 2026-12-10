@@ -937,7 +937,15 @@ impl CommunityService {
             _ => {}
         }
         if let Some((device, p)) = packages {
-            store_key_packages(&mut tx, self.space, device, &p.packages, &p.last_resort).await?;
+            store_key_packages(
+                &mut tx,
+                self.space,
+                device,
+                &p.packages,
+                &p.last_resort,
+                false,
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1001,9 +1009,16 @@ impl CommunityService {
                 .map_err(ServerError::from)?;
         }
         if let Some((device, p)) = packages {
-            store_key_packages(&mut tx, self.space, device, &p.packages, &p.last_resort)
-                .await
-                .map_err(ServerError::from)?;
+            store_key_packages(
+                &mut tx,
+                self.space,
+                device,
+                &p.packages,
+                &p.last_resort,
+                false,
+            )
+            .await
+            .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
         self.track(&community, &Effect::AccessChanged);

@@ -539,3 +539,64 @@ async fn a_server_without_livekit_orders_no_call_group() {
         ErrorCode::Unavailable
     );
 }
+
+async fn publish(client: &mut Client, packages: &[&[u8]], last_resort: &[u8], call: bool) {
+    let reply = client
+        .request(Request::PublishKeyPackages(pb::PublishKeyPackages {
+            packages: packages.iter().map(|p| p.to_vec()).collect(),
+            last_resort: last_resort.to_vec(),
+            call,
+        }))
+        .await;
+    assert!(matches!(reply, Ok(Reply::Ok(_))), "{reply:?}");
+}
+
+async fn claim(client: &mut Client, device: &PublicKey, call: bool) -> Option<Vec<u8>> {
+    match client
+        .request(Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+            device_key: device.to_vec(),
+            call,
+        }))
+        .await
+    {
+        Ok(Reply::KeyPackage(p)) => Some(p.package),
+        Err(e) if code(&e) == ErrorCode::NotFound => None,
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn call_packages_are_kept_apart_and_each_publish_replaces_the_last() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (bob, mut bob_client) = member_joins(&server, &owner, &mut owner_client, b"bob").await;
+    let bob_device = bob.device.public();
+    publish(&mut bob_client, &[b"channel-1"], b"channel-last", false).await;
+    publish(&mut bob_client, &[b"call-1", b"call-2"], b"call-last", true).await;
+    // An app that restarted publishes afresh: the call packages it made
+    // before are gone, and channel packages are untouched.
+    publish(&mut bob_client, &[b"call-3"], b"call-last-2", true).await;
+
+    let calls = [
+        claim(&mut owner_client, &bob_device, true).await,
+        claim(&mut owner_client, &bob_device, true).await,
+        claim(&mut owner_client, &bob_device, true).await,
+    ];
+    assert_eq!(
+        calls,
+        [
+            Some(b"call-3".to_vec()),
+            Some(b"call-last-2".to_vec()),
+            Some(b"call-last-2".to_vec()),
+        ],
+        "only this run's call packages, then its call last-resort package"
+    );
+    let channels = [
+        claim(&mut owner_client, &bob_device, false).await,
+        claim(&mut owner_client, &bob_device, false).await,
+    ];
+    assert_eq!(
+        channels,
+        [Some(b"channel-1".to_vec()), Some(b"channel-last".to_vec())],
+        "a channel claim never takes a call package"
+    );
+}

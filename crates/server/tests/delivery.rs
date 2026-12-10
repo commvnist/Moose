@@ -56,6 +56,7 @@ impl Client {
         let request = Request::PublishKeyPackages(pb::PublishKeyPackages {
             packages,
             last_resort,
+            call: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::Ok(_) => (),
@@ -66,6 +67,7 @@ impl Client {
     async fn claim_package(&mut self, device: &PublicKey) -> Result<Vec<u8>, pb::Error> {
         let request = Request::ClaimKeyPackage(pb::ClaimKeyPackage {
             device_key: device.to_vec(),
+            call: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::KeyPackage(p) => p.package,
@@ -1021,6 +1023,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
     let packages = Some(pb::PublishKeyPackages {
         packages: vec![package.clone()],
         last_resort: vec![],
+        call: false,
     });
     let (mut alice_client, _) = Client::login(&server, &alice).await;
 
@@ -1083,6 +1086,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
             key_packages: Some(pb::PublishKeyPackages {
                 packages: vec![vec![1; 16 * 1024 + 1]],
                 last_resort: vec![],
+                call: false,
             }),
             ..Default::default()
         }))
@@ -1108,6 +1112,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
             key_packages: Some(pb::PublishKeyPackages {
                 packages: vec![vec![9; 64]],
                 last_resort: vec![],
+                call: false,
             }),
             ..Default::default()
         }))

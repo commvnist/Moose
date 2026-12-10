@@ -171,12 +171,18 @@ message InvitePreview {
 message PublishKeyPackages {
   repeated bytes packages = 1; // each an MLS KeyPackage message, ≤ 16 KiB
   bytes last_resort = 2;
+  // Packages for call groups, kept apart from those for channel groups:
+  // their secrets live only in the running app, never in saved state, so
+  // publishing them replaces every call package the device published
+  // before (an app that restarted can't open a welcome to the old ones).
+  bool call = 3;
 }
 
 // Takes the oldest key package of a member's device, removing it, or its
 // last-resort package, kept. NOT_FOUND when the device has none.
 message ClaimKeyPackage {
   bytes device_key = 1;
+  bool call = 2;  // one of the device's call packages
 }
 
 message KeyPackage {

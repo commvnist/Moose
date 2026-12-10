@@ -1270,6 +1270,7 @@ impl Engine {
             (Ok(packages), Ok(last_resort)) => Some(pb::PublishKeyPackages {
                 packages,
                 last_resort,
+                call: false,
             }),
             _ => {
                 self.fail(None, "Couldn't make this device's encryption keys.");
@@ -1984,6 +1985,7 @@ impl Engine {
                     Pending::Claim { channel, device },
                     Request::ClaimKeyPackage(pb::ClaimKeyPackage {
                         device_key: device.to_vec(),
+                        call: false,
                     }),
                 );
             }
