@@ -478,6 +478,36 @@ async fn waiting_items_are_capped_per_sender_and_per_recipient() {
         .await;
     let reply = http.post_item("bob", &accept(&dave, &bob, 1)).await;
     assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let listed = http.get("/v1/inbox", &bob_token).await.body["items"].clone();
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 501);
+    let from_dave = listed.iter().any(|w| {
+        let bytes = B64.decode(w["item"].as_str().unwrap()).unwrap();
+        Signed::decode(bytes.as_slice())
+            .ok()
+            .and_then(|s| open_item(&s).ok())
+            .is_some_and(|i| i.sender_key() == dave.id())
+    });
+    assert!(from_dave, "dave's accept is listed");
+
+    // Contacts' stand-ins fill the inbox to 1,000, all of it listed, and
+    // then even a contact waits.
+    sqlx::query(
+        "WITH g AS (SELECT sha256(('c' || n)::bytea) AS sender FROM generate_series(1, 499) n),
+         c AS (INSERT INTO inbox_contacts (name, identity) SELECT 'bob', sender FROM g)
+         INSERT INTO inbox_items (recipient, sender, item_id, item)
+         SELECT 'bob', sender, '\\x00000000000000000000000000000000', 'x' FROM g",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let listed = http.get("/v1/inbox", &bob_token).await.body["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(listed, 1000);
+    let reply = http.post_item("bob", &accept(&dave, &bob, 2)).await;
+    assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
 }
 
 #[tokio::test]

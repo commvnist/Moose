@@ -34,9 +34,11 @@ use crate::{App, Outgoing, community};
 const CLOCK_SKEW_SECONDS: u64 = 300;
 /// Items waiting for one recipient from one sender.
 pub const WAITING_PER_SENDER: i64 = 5;
-/// Items waiting for one recipient from senders outside its contacts, so
+/// Items waiting for one recipient, all of which its listing shows.
+pub const WAITING_PER_RECIPIENT: i64 = 1000;
+/// Of those, items from senders outside the recipient's contacts, so
 /// strangers can't fill an inbox against friends' answers and invites.
-pub const WAITING_PER_RECIPIENT: i64 = 500;
+pub const WAITING_FROM_STRANGERS: i64 = 500;
 /// How long an item is kept, read or not, so a retry is stored once.
 const KEEP_DAYS: i32 = 30;
 /// How long an identity asked by a request may answer it: the request's
@@ -223,11 +225,12 @@ pub async fn post(
         }
         _ => {}
     }
-    let (from_sender, from_strangers): (i64, i64) = sqlx::query_as(
+    let (from_sender, from_strangers, all): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(*) FILTER (WHERE i.sender = $2),
                 count(*) FILTER (WHERE NOT EXISTS (
                     SELECT 1 FROM inbox_contacts c WHERE c.name = $1 AND c.identity = i.sender
-                    AND (c.until IS NULL OR c.until > now())))
+                    AND (c.until IS NULL OR c.until > now()))),
+                count(*)
          FROM inbox_items i WHERE i.recipient = $1 AND NOT i.deleted",
     )
     .bind(&name)
@@ -240,7 +243,7 @@ pub async fn post(
             "They have several of your messages waiting already. Try again once they've seen them.",
         ));
     }
-    if !contact && from_strangers >= WAITING_PER_RECIPIENT {
+    if all >= WAITING_PER_RECIPIENT || (!contact && from_strangers >= WAITING_FROM_STRANGERS) {
         return Err(refused(
             ErrorCode::RateLimited,
             "Their inbox is full. Try again later.",
