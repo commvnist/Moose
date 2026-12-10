@@ -25,6 +25,9 @@ export interface ListEntry {
   server: string;
   addedAt: number;
   removedAt?: number;
+  /// The community's root (founding entry's hash), base64url: a device
+  /// opening the server takes only that community.
+  root?: string;
 }
 
 /// What this browser keeps for its account. Servers are named by host:

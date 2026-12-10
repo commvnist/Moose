@@ -64,6 +64,9 @@ const KEYRING_REQUEST_FRESH: u64 = 3_600;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
+/// What a person is told when a server's community isn't the one their
+/// invite named.
+const WRONG_COMMUNITY: &str = "This server isn't serving the community your invite is for, so nothing was joined. Ask for a new invite.";
 /// What a person is told when the log's rules refuse their change.
 fn change_refused(e: &EntryError) -> String {
     match e {
@@ -319,6 +322,12 @@ pub struct Engine {
     member: bool,
     /// Was a member and no longer is: kicked, banned or left.
     removed: bool,
+    /// The founding entry's hash the invite named: a server whose log
+    /// starts anywhere else is serving another community, and nothing of
+    /// it is taken.
+    pinned_root: Option<comvoip_core::community::Hash>,
+    /// The server's log started elsewhere: nothing more is fetched.
+    wrong_community: bool,
     /// Members with a device connected, as the server last said.
     online: BTreeSet<PublicKey>,
     /// Who is online was asked on this connection.
@@ -375,6 +384,8 @@ impl Engine {
             signed_in: false,
             member: false,
             removed: false,
+            pinned_root: None,
+            wrong_community: false,
             online: BTreeSet::new(),
             presence_asked: false,
             log: Vec::new(),
@@ -1061,11 +1072,28 @@ impl Engine {
         }
     }
 
+    /// Takes only a community whose founding entry hashes to `root`, as
+    /// the invite link (or the saved server list) named it.
+    pub fn pin_root(&mut self, root: comvoip_core::community::Hash) {
+        self.pinned_root = Some(root);
+    }
+
+    fn wrong_root(&self, root: &[u8]) -> bool {
+        self.pinned_root
+            .is_some_and(|pinned| pinned.as_slice() != root)
+    }
+
     /// Signs the Join on top of the head the server gave.
     fn join_at(&mut self, head: pb::Head) {
         let Intent::Join { invite_code } = self.intent.clone() else {
             return;
         };
+        if self.wrong_root(&head.root_hash) {
+            self.wrong_community = true;
+            return self.events.push(Event::AdmissionRefused {
+                message: WRONG_COMMUNITY.into(),
+            });
+        }
         let Ok(previous) = head.hash.try_into() else {
             return self.fail(None, "The server sent an invalid log head.");
         };
@@ -1143,7 +1171,7 @@ impl Engine {
     }
 
     fn fetch_entries(&mut self) {
-        if self.fetching_entries {
+        if self.fetching_entries || self.wrong_community {
             return;
         }
         self.fetching_entries = true;
@@ -1166,6 +1194,9 @@ impl Engine {
         let got = e.entries.len();
         for entry in &e.entries {
             let _ = self.take_entry(entry);
+            if self.wrong_community {
+                return;
+            }
         }
         let behind = match (&self.community, &e.head) {
             (Some(c), Some(head)) => c.head_sequence < head.sequence,
@@ -1247,10 +1278,19 @@ impl Engine {
             return Vec::new();
         }
         let applied = match &mut self.community {
-            None => Community::found(entry).map(|(c, _)| {
-                self.community = Some(c);
-                Effect::AccessChanged
-            }),
+            None => match Community::found(entry) {
+                Ok((c, _)) if self.wrong_root(&c.root_hash) => {
+                    self.wrong_community = true;
+                    self.events.push(Event::AdmissionRefused {
+                        message: WRONG_COMMUNITY.into(),
+                    });
+                    return Vec::new();
+                }
+                found => found.map(|(c, _)| {
+                    self.community = Some(c);
+                    Effect::AccessChanged
+                }),
+            },
             Some(c) => c.apply(entry).map(|a| a.effect),
         };
         let effect = match applied {

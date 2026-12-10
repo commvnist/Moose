@@ -147,11 +147,18 @@ pub fn vault_open(vault_key: &str, item: &str, sealed: &str) -> Result<Vec<u8>, 
 }
 
 /// A saved server list (JSON) with `server` added or removed at `now`
-/// (milliseconds), as JSON: see [`servers::mark`].
+/// (milliseconds), with its community's root when known, as JSON: see
+/// [`servers::mark`].
 #[wasm_bindgen]
-pub fn mark_server(list: &str, server: &str, present: bool, now: f64) -> Result<String, JsError> {
+pub fn mark_server(
+    list: &str,
+    server: &str,
+    present: bool,
+    now: f64,
+    root: Option<String>,
+) -> Result<String, JsError> {
     let list = serde_json::from_str::<Value>(list).map_err(err)?;
-    Ok(servers::mark(&list, server, present, now as u64).to_string())
+    Ok(servers::mark(&list, server, present, now as u64, root.as_deref()).to_string())
 }
 
 /// Two saved server lists (JSON) merged, as JSON: see [`servers::merge`].
@@ -237,8 +244,9 @@ pub struct Session {
 impl Session {
     /// A session for the identity [`new_identity`] made, on `server`.
     /// `intent` is JSON: `{"found": {"claimToken", "name", "inviteCode"}}`,
-    /// `{"join": {"inviteCode"}}` or `{}` (sign in only); codes are
-    /// base64url.
+    /// `{"join": {"inviteCode"}}` or `{}` (sign in only), each with an
+    /// optional `"root"`: the founding entry's hash the community must
+    /// have. Codes and the root are base64url.
     #[wasm_bindgen(constructor)]
     pub fn new(identity: &str, server: &str, intent: &str) -> Result<Session, JsError> {
         let identity: Value = serde_json::from_str(identity).map_err(err)?;
@@ -256,6 +264,10 @@ impl Session {
             certificate: Signed::decode(field("certificate")?.as_slice()).map_err(err)?,
         };
         let intent: Value = serde_json::from_str(intent).map_err(err)?;
+        let root = match intent.get("root").and_then(Value::as_str) {
+            Some(root) => Some(key32(root)?),
+            None => None,
+        };
         let code = |v: &Value| -> Result<Vec<u8>, JsError> {
             unb64(v["inviteCode"].as_str().unwrap_or_default())
         };
@@ -272,8 +284,12 @@ impl Session {
         } else {
             Intent::SignIn
         };
+        let mut engine = Engine::new(keys, server, intent).map_err(err)?;
+        if let Some(root) = root {
+            engine.pin_root(root);
+        }
         Ok(Self {
-            engine: Engine::new(keys, server, intent).map_err(err)?,
+            engine,
             names: Default::default(),
         })
     }
@@ -467,6 +483,7 @@ impl Session {
                 .collect();
             json!({
                 "name": c.name,
+                "root": b64(&c.root_hash),
                 "channels": channels,
                 "categories": categories,
                 "members": members,

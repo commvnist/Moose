@@ -122,7 +122,9 @@ test.describe.serial("a community from its setup link", () => {
 
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
-    expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#`));
+    // The link names the community's root, so no server can pass off
+    // another community as this one.
+    expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#[\\w-]+\\.[\\w-]{43}$`));
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(log(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
     await send(owner, "the club starts here");
@@ -416,6 +418,21 @@ test.describe.serial("a community from its setup link", () => {
     const join = owner.getByRole("dialog", { name: "Join a server" });
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
+    await join.getByRole("button", { name: "Not now" }).click();
+    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+  });
+
+  test("an invite whose community the server doesn't serve joins nothing", async () => {
+    // The same server and code, naming another community's root.
+    const forged = goInvite.replace(/\.[\w-]+$/, `.${"A".repeat(43)}`);
+    expect(forged).not.toBe(goInvite);
+    const rail = owner.getByRole("navigation", { name: "Servers" });
+    await rail.getByRole("button", { name: "Add a server" }).click();
+    await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
+    await owner.getByRole("button", { name: "Continue" }).click();
+    const join = owner.getByRole("dialog", { name: "Join Go club" });
+    await join.getByRole("button", { name: "Join Go club" }).click();
+    await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
     await join.getByRole("button", { name: "Not now" }).click();
     await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
   });

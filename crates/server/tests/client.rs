@@ -64,6 +64,10 @@ struct Double {
     /// short, so the server finds the entry signed on it out of place, as
     /// when another entry lands first.
     short_heads: std::cell::Cell<usize>,
+    /// Log heads name this root instead of the server's own.
+    head_root: Option<Vec<u8>>,
+    /// Requests for entries the device made.
+    entries_asked: usize,
     /// This many submits that make the device a reader (a join) are
     /// answered STALE_HEAD without reaching the server.
     stale_joins: usize,
@@ -93,6 +97,9 @@ impl Double {
                     if let (Some(from), Some(head)) = (self.hide_from, &mut e.head) {
                         head.sequence = head.sequence.min(from - 1);
                     }
+                }
+                Reply::Head(h) if self.head_root.is_some() => {
+                    h.root_hash = self.head_root.clone().unwrap();
                 }
                 Reply::Head(h) if self.short_heads.get() > 0 => {
                     self.short_heads.set(self.short_heads.get() - 1);
@@ -188,6 +195,9 @@ impl Peer {
             };
             match &decoded.request {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::GetEntries(_)) if !self.double.fail_entries => {
+                    self.double.entries_asked += 1;
+                }
                 Some(Request::SendMessage(m)) if m.control => self.double.sent_control += 1,
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
@@ -484,6 +494,59 @@ async fn a_join_retry_cut_by_a_lost_connection_is_retried_on_the_next() {
     peer.double.stale_joins = 1;
     alongside(&mut owner_peer, peer.ready(general)).await;
     assert!(peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn a_join_pinned_to_the_invites_community_goes_ahead() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let root = owner_peer.engine.community().unwrap().root_hash;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.engine.pin_root(root);
+    alongside(&mut owner_peer, peer.ready(general)).await;
+    assert!(peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn an_invite_naming_another_community_joins_nothing() {
+    let (server, _owner, mut owner_peer, _) = set_up().await;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.engine.pin_root([7; 32]);
+    let Event::AdmissionRefused { message } = peer
+        .until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(message.contains("isn't serving the community"), "{message}");
+    // No join was sent: the owner's log never names her.
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    assert!(
+        !owner_peer
+            .engine
+            .community()
+            .unwrap()
+            .is_member(&alice.id())
+    );
+}
+
+#[tokio::test]
+async fn a_server_naming_the_invites_root_over_another_log_is_caught_at_its_first_entry() {
+    let (server, _owner, _owner_peer, _) = set_up().await;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.engine.pin_root([7; 32]);
+    peer.double.head_root = Some(vec![7; 32]);
+    peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await;
+    assert!(peer.engine.community().is_none());
+    assert!(!peer.engine.is_member());
+    // Nothing more is asked of that server's log.
+    let asked = peer.double.entries_asked;
+    peer.run_for(Duration::from_millis(500)).await;
+    assert!(peer.engine.community().is_none());
+    assert_eq!(peer.double.entries_asked, asked);
 }
 
 #[tokio::test]

@@ -120,6 +120,8 @@ export interface View {
   removed: boolean;
   community: {
     name: string;
+    /// The founding entry's hash, base64url: invite links carry it.
+    root: string;
     channels: Channel[];
     categories: Category[];
     members: Member[];

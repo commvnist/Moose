@@ -374,10 +374,16 @@ function handle(c: Conn, events: EngineEvent[]) {
     kept.intent = null;
     void persist();
   }
+  const root = screen.view.community?.root;
+  if (root && kept?.inviteLink && !new URL(kept.inviteLink).hash.includes(".")) {
+    // The founding invite was made before the community had a root.
+    kept.inviteLink = `${kept.inviteLink}.${root}`;
+    void persist();
+  }
   if (screen.view.member && c.joining) {
     const joined = c.joining;
     c.joining = null;
-    addToList(c.host);
+    addToList(c.host, screen.view.community?.root);
     joined.resolve();
   }
   if (c.leaving && screen.view.removed) {
@@ -515,15 +521,15 @@ function forget(host: string) {
   const c = conns.get(host);
   if (c) close(c);
   delete saved.servers[host];
-  saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now())) as ListEntry[];
+  saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
   void persist();
   void syncList();
   push();
 }
 
-function addToList(host: string) {
+function addToList(host: string, root?: string) {
   if (!saved) return;
-  saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, true, Date.now())) as ListEntry[];
+  saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, true, Date.now(), root)) as ListEntry[];
   void persist();
   void syncList();
 }
@@ -608,7 +614,9 @@ function apply(list: ListEntry[]) {
     if (e.server === saved.home || parseHost(e.server) !== e.server) continue;
     const c = conns.get(e.server);
     if (present && !saved.servers[e.server]) {
-      saved.servers[e.server] = { snapshot: null, intent: null, inviteLink: null };
+      // Signed in only, and only to the community the list names.
+      const intent = e.root ? JSON.stringify({ root: e.root }) : null;
+      saved.servers[e.server] = { snapshot: null, intent, inviteLink: null };
       open(e.server);
     } else if (!present && saved.servers[e.server] && !saved.servers[e.server].intent && !c?.joining) {
       if (c) close(c);
@@ -621,10 +629,25 @@ function apply(list: ListEntry[]) {
 
 // -- Making an account ------------------------------------------------------
 
+/// An invite link's secret: its code, then after a dot the community's
+/// root (its founding entry's hash), which links made before roots were
+/// pinned don't carry.
+function splitInvite(secret: string): { code: string; root: string | null } {
+  const [code, root] = secret.split(".", 2);
+  return { code, root: root || null };
+}
+
+/// The intent that joins with `secret`, pinned to its root when it names
+/// one.
+function joinIntent(secret: string) {
+  const { code, root } = splitInvite(secret);
+  return { join: { inviteCode: code }, ...(root ? { root } : {}) };
+}
+
 function admissionBody(admission: Admission) {
   return "claimToken" in admission
     ? { claim_token: admission.claimToken }
-    : { invite_code: admission.inviteCode };
+    : { invite_code: splitInvite(admission.inviteCode).code };
 }
 
 /// Tries `start` with the name suggested from `displayName`, then with
@@ -684,7 +707,7 @@ async function newAccount(displayName: string, name: string, admission: Admissio
     };
     inviteLink = `${location.origin}/invite#${code}`;
   } else {
-    intent = { join: { inviteCode: admission.inviteCode } };
+    intent = joinIntent(admission.inviteCode);
   }
   const keys = {
     identitySeed: identity.identitySeed,
@@ -745,7 +768,7 @@ async function serve(request: Request): Promise<unknown> {
       if (!host) throw new Problem("That isn't an invite link.");
       return api(
         `${originOf(host)}/v1/invite`,
-        { invite_code: request.inviteCode },
+        { invite_code: splitInvite(request.inviteCode).code },
         `${serverName(host)} can't be reached right now. Check the link, or try again later.`,
       );
     }
@@ -762,7 +785,7 @@ async function serve(request: Request): Promise<unknown> {
       }
       saved.servers[host] = {
         snapshot: null,
-        intent: JSON.stringify({ join: { inviteCode: request.inviteCode } }),
+        intent: JSON.stringify(joinIntent(request.inviteCode)),
         inviteLink: null,
       };
       await persist();
@@ -893,7 +916,8 @@ async function serve(request: Request): Promise<unknown> {
       after(c);
       push();
       if (code === null) throw new Problem(c.screen.notice ?? "The invite couldn't be made.");
-      return `${originOf(c.host)}/invite#${code}`;
+      const root = c.screen.view?.community?.root;
+      return `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
     }
     case "audit":
       return JSON.parse(shown().session!.audit()) as unknown;

@@ -50,14 +50,19 @@ fn times_of(list: &Value, into: &mut BTreeMap<String, Times>) {
 
 /// `list` with `server` added (`present`) or removed at `now`, stamped
 /// past the server's last change so the newest choice wins even when this
-/// clock reads earlier than the device that made the last one.
-pub fn mark(list: &Value, server: &str, present: bool, now: u64) -> Value {
+/// clock reads earlier than the device that made the last one. An adding
+/// may name the community's `root` (its founding entry's hash).
+pub fn mark(list: &Value, server: &str, present: bool, now: u64, root: Option<&str>) -> Value {
     let mut all = BTreeMap::new();
     times_of(list, &mut all);
     let times = all.get(server).cloned().unwrap_or_default();
     let at = now.max(times.latest() + 1);
     let field = if present { "addedAt" } else { "removedAt" };
-    merge(list, &json!([{ "server": server, field: at }]))
+    let mut entry = json!({ "server": server, field: at });
+    if let (true, Some(root)) = (present, root) {
+        entry["root"] = json!(root);
+    }
+    merge(list, &json!([entry]))
 }
 
 /// Both lists in one: each server with the later adding and the later
@@ -153,12 +158,15 @@ mod tests {
     #[test]
     fn a_choice_made_on_a_clock_behind_the_last_one_still_wins() {
         let left = json!([{ "server": "b.example", "addedAt": 20, "removedAt": 40 }]);
-        let rejoined = mark(&left, "b.example", true, 30);
+        let rejoined = mark(&left, "b.example", true, 30, None);
         assert_eq!(present(&rejoined), ["b.example"]);
-        let left_again = mark(&rejoined, "b.example", false, 10);
+        let left_again = mark(&rejoined, "b.example", false, 10, Some("ignored"));
         assert_eq!(present(&left_again), Vec::<&str>::new());
-        let first = mark(&json!([]), "c.example", true, 5);
-        assert_eq!(first, json!([{ "server": "c.example", "addedAt": 5 }]));
+        let first = mark(&json!([]), "c.example", true, 5, Some("cc"));
+        assert_eq!(
+            first,
+            json!([{ "server": "c.example", "addedAt": 5, "root": "cc" }])
+        );
     }
 
     #[test]
