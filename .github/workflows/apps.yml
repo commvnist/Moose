@@ -46,12 +46,17 @@ jobs:
     steps:
       # actions/checkout can't fetch a repository of SHA-256 objects.
       - name: Check out
+        # The header goes to git through its environment, never its
+        # command line, where other processes could read the token.
         env:
           TOKEN: ${{ github.token }}
         run: |
           git init -q --object-format=sha256 .
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git checkout -q FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
@@ -75,12 +80,17 @@ jobs:
     steps:
       # actions/checkout can't fetch a repository of SHA-256 objects.
       - name: Check out
+        # The header goes to git through its environment, never its
+        # command line, where other processes could read the token.
         env:
           TOKEN: ${{ github.token }}
         run: |
           git init -q --object-format=sha256 .
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
-            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git checkout -q FETCH_HEAD
       # The Capacitor command line needs Node 24.
       - uses: actions/setup-node@v4
