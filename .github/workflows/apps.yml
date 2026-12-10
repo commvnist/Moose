@@ -2,11 +2,29 @@
 # whenever they or the web app they ship change.
 name: apps
 
+# Both apps ship the engine built from crates/, and the desktop tests run
+# against the server built from there.
 on:
   push:
-    paths: ["desktop/**", "android/**", "web/**", ".github/workflows/apps.yml"]
+    paths:
+      - "desktop/**"
+      - "android/**"
+      - "web/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/wasm.sh"
+      - ".github/workflows/apps.yml"
   pull_request:
-    paths: ["desktop/**", "android/**", "web/**", ".github/workflows/apps.yml"]
+    paths:
+      - "desktop/**"
+      - "android/**"
+      - "web/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/wasm.sh"
+      - ".github/workflows/apps.yml"
 
 permissions:
   contents: read
@@ -26,7 +44,15 @@ jobs:
     env:
       COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout can't fetch a repository of SHA-256 objects.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -47,7 +73,15 @@ jobs:
   android:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout can't fetch a repository of SHA-256 objects.
+      - name: Check out
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       # The Capacitor command line needs Node 24.
       - uses: actions/setup-node@v4
         with:
