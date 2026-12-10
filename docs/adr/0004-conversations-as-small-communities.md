@@ -21,7 +21,7 @@ Every server today holds exactly one signed community log, and the client engine
 
 ## Considered Options
 
-1. **Spaces.** A server hosts several signed logs ("spaces"). Space 0 is the server's community, as now. Each conversation is another space: a log founded by the participant who starts it, with a member limit (2 for a direct conversation, 10 for a group), one text channel, and invites bound to the invited identity. Everything else (MLS groups per channel, keyrings, gossip, kicks, root pinning) is the existing code, with two rules that differ for conversations (the owner may leave, passing ownership on; the moderator-absence warning shows in the conversation's details after 7 days and never pauses sending), run once per space over one shared connection.
+1. **Spaces.** A server hosts several signed logs ("spaces"). Space 0 is the server's community, as now. Each conversation is another space: a log founded by the participant who starts it, with a member limit (2 for a direct conversation, 10 for a group), one text channel, and invites bound to the invited identity. Everything else (MLS groups per channel, keyrings, gossip, kicks, root pinning) is the existing code, with two rules that differ for conversations (the owner may leave, passing ownership on; the moderator-absence clock runs on the owner's attestations, noting a week's absence in a direct conversation and pausing a group's sending after 7 days, as in a restricted channel), run once per space over one shared connection.
 2. **A separate conversation subsystem.** A small conversation log of its own (start, add, leave, remove) with its own MLS group handling in the server and the engine.
 3. **Conversations as private channels of the host's community.** Each conversation is a channel in the host server's community, visible only to its participants.
 
@@ -41,7 +41,7 @@ Chosen option: **1, spaces**, because it delivers R3, R8 and R11 by running code
 
 ### Confirmation
 
-Server integration tests show two spaces' isolation (a reader of one space reads nothing of another), the member limit, an invite refused for another identity, a conversation invite that can't register a home account, and that only home accounts create spaces, and that the owner may leave, ownership passing to the earliest-joined remaining member, and that an emptied space is swept. A three-server browser test shows a friend request, a direct conversation and a group conversation across homes.
+Server integration tests show two spaces' isolation (a reader of one space reads nothing of another), the member limit, an invite refused for another identity, a conversation invite that can't register a home account, and that only home accounts create spaces, and that the owner may leave, ownership passing to the earliest-joined remaining member, and that an emptied space is swept, and the clock rule (a direct conversation's note without a pause, a group's pause after 7 days without the owner's attestation). A three-server browser test shows a friend request, a direct conversation and a group conversation across homes.
 
 ## More Information
 
