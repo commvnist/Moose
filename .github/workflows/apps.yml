@@ -1,0 +1,70 @@
+# Checks the desktop and Android apps, and builds an Android APK to try,
+# whenever they or the web app they ship change.
+name: apps
+
+on:
+  push:
+    paths: ["desktop/**", "android/**", "web/**", ".github/workflows/apps.yml"]
+  pull_request:
+    paths: ["desktop/**", "android/**", "web/**", ".github/workflows/apps.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      COMVOIP_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup toolchain install 1.97 --profile minimal --target wasm32-unknown-unknown && rustup default 1.97
+      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - run: sudo apt-get install -y postgresql-client xvfb
+      # Ubuntu 24.04 keeps unprivileged user namespaces from programs
+      # without an AppArmor profile, and Chromium's sandbox needs them.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo build --locked -p comvoip-server
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: web
+      - run: npm ci --ignore-scripts && node node_modules/electron/install.js
+        working-directory: desktop
+      - run: npm run web && npx tsc -p . && xvfb-run -a npm test
+        working-directory: desktop
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # The Capacitor command line needs Node 24.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: rustup toolchain install 1.97 --profile minimal --target wasm32-unknown-unknown && rustup default 1.97
+      - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
+      - run: npm ci --ignore-scripts
+        working-directory: web
+      - run: npm ci --ignore-scripts && npm run web && npx cap sync android
+        working-directory: android
+      - run: ./gradlew --no-daemon testDebugUnitTest assembleDebug
+        working-directory: android/native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comvoip-android-debug
+          path: android/native/app/build/outputs/apk/debug/*.apk
