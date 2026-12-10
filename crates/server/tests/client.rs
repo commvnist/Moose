@@ -1849,6 +1849,7 @@ async fn group_epoch(client: &mut Client, channel: u64) -> u64 {
             channel,
             from_epoch: 0,
             limit: 0,
+            call: false,
         }))
         .await
     else {
@@ -1890,6 +1891,7 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
             commit,
             welcome: vec![],
             head_sequence: readers.head.sequence,
+            call: false,
         }))
         .await;
     assert!(matches!(reply, Ok(Reply::CommitAccepted(_))), "{reply:?}");
@@ -1962,6 +1964,7 @@ async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
             commit: commit.commit,
             welcome: vec![],
             head_sequence: readers.head.sequence,
+            call: false,
         }))
         .await;
     assert!(matches!(reply, Ok(Reply::CommitAccepted(_))), "{reply:?}");
@@ -2065,6 +2068,7 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
             commit: commit.commit,
             welcome: adding.welcome.unwrap(),
             head_sequence: readers.head.sequence,
+            call: false,
         }))
         .await;
     assert!(matches!(reply, Ok(Reply::CommitAccepted(_))), "{reply:?}");

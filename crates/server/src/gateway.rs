@@ -656,7 +656,11 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetCommits(g) => match app.delivery.commits(community, session, &g).await {
+        Request::GetCommits(g) => match app
+            .delivery
+            .commits(community, session, &g, now_seconds())
+            .await
+        {
             Ok(commits) => to.reply(id, Reply::Commits(commits)),
             Err(f) => to.failure(id, f),
         },
@@ -670,7 +674,11 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetWelcome(w) => match app.delivery.welcome(community, session, &w).await {
+        Request::GetWelcome(w) => match app
+            .delivery
+            .welcome(community, session, &w, now_seconds())
+            .await
+        {
             Ok(welcome) => to.reply(id, Reply::Welcome(welcome)),
             Err(f) => to.failure(id, f),
         },

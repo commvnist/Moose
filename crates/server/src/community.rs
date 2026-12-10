@@ -233,6 +233,7 @@ impl CommunityService {
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
+            "DELETE FROM call_groups WHERE space = $1",
             "DELETE FROM ban_prefixes WHERE space = $1",
             "DELETE FROM governance_log WHERE space = $1",
             "DELETE FROM spaces WHERE id = $1",
@@ -352,6 +353,8 @@ impl CommunityService {
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM call_rooms WHERE space = $1",
+            "DELETE FROM call_groups WHERE space = $1",
         ] {
             sqlx::query(delete)
                 .bind(self.sql_space())

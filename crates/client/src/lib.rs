@@ -1602,6 +1602,7 @@ impl Engine {
                 channel,
                 from_epoch,
                 limit: 0,
+                call: false,
             }),
         );
     }
@@ -1644,6 +1645,7 @@ impl Engine {
                         channel,
                         from_epoch: page.epoch - WELCOME_SEARCH,
                         limit: 0,
+                        call: false,
                     }),
                 );
                 return Ok(());
@@ -1758,6 +1760,7 @@ impl Engine {
                     channel,
                     from_epoch: epoch,
                     limit: 0,
+                    call: false,
                 }),
             );
             return Ok(());
@@ -1877,6 +1880,7 @@ impl Engine {
                         channel,
                         from_epoch: 0,
                         limit: 1,
+                        call: false,
                     }),
                 );
                 return;
@@ -1892,7 +1896,11 @@ impl Engine {
                 candidate,
                 rest: candidates,
             },
-            Request::GetWelcome(pb::GetWelcome { channel, epoch }),
+            Request::GetWelcome(pb::GetWelcome {
+                channel,
+                epoch,
+                call: false,
+            }),
         );
     }
 
@@ -2057,6 +2065,7 @@ impl Engine {
                         commit: commit.commit,
                         welcome: commit.welcome.unwrap_or_default(),
                         head_sequence: readers.head.sequence,
+                        call: false,
                     }),
                 );
                 Ok(())

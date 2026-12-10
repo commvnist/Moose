@@ -155,6 +155,34 @@ impl Readers {
         readers
     }
 
+    /// The devices of the members who may join `channel`'s call at `now`
+    /// (View Channel and Connect), as `community` replays at its head:
+    /// who a call's group may hold. `documents` is as for
+    /// [`Readers::of_channel`]; history is never shared in a call.
+    pub fn of_call(
+        community: &Community,
+        channel: Id,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        now: u64,
+    ) -> Self {
+        let mut readers = Self {
+            head: Head::of(community),
+            devices: BTreeMap::new(),
+            history: BTreeSet::new(),
+        };
+        let needed = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+        for identity in community.members.keys() {
+            if community
+                .channel_permissions(identity, channel, now)
+                .contains(needed)
+            {
+                readers.add_member(community, channel, *identity, documents);
+            }
+        }
+        readers.history.clear();
+        readers
+    }
+
     /// Adds one identity's devices, and its history right, if it may view
     /// the channel.
     fn add_member(
@@ -344,6 +372,27 @@ pub fn parse_group_id(id: &[u8]) -> Option<(Id, u64)> {
     ))
 }
 
+/// The tag that opens a call group's id, so no call group's id is ever a
+/// channel group's.
+const CALL_GROUP_TAG: &[u8; 4] = b"call";
+
+/// The MLS group id of `channel`'s call group that starts at call epoch
+/// `start`: "call", then the channel id and `start`, 8 bytes each,
+/// big-endian. A channel's call epochs count on from one call group to
+/// the next, as its channel epochs do.
+pub fn call_group_id(channel: Id, start: u64) -> [u8; 20] {
+    let mut id = [0u8; 20];
+    id[..4].copy_from_slice(CALL_GROUP_TAG);
+    id[4..].copy_from_slice(&group_id(channel, start));
+    id
+}
+
+/// The channel and start epoch a call group id names; `None` unless it is
+/// one [`call_group_id`] makes.
+pub fn parse_call_group_id(id: &[u8]) -> Option<(Id, u64)> {
+    parse_group_id(id.strip_prefix(CALL_GROUP_TAG.as_slice())?)
+}
+
 /// One device's MLS state: its keys and every group it is in.
 pub struct Device {
     provider: Provider,
@@ -422,8 +471,23 @@ impl Device {
         start: u64,
         head: Head,
     ) -> Result<Group, EncryptionError> {
+        self.build_group(&group_id(channel, start), head)
+    }
+
+    /// Starts `channel`'s call group with this device alone, at call epoch
+    /// `start` and log head `head`.
+    pub fn create_call_group(
+        &self,
+        channel: Id,
+        start: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
+        self.build_group(&call_group_id(channel, start), head)
+    }
+
+    fn build_group(&self, id: &[u8], head: Head) -> Result<Group, EncryptionError> {
         let mls = MlsGroup::builder()
-            .with_group_id(GroupId::from_slice(&group_id(channel, start)))
+            .with_group_id(GroupId::from_slice(id))
             .ciphersuite(CIPHERSUITE)
             .with_capabilities(capabilities())
             .with_group_context_extensions(head_extensions(head)?)
@@ -864,6 +928,17 @@ pub struct Commit {
     pub welcome: Option<Vec<u8>>,
 }
 
+/// One member's frame key in a call's current epoch.
+pub struct CallKey {
+    pub identity: PublicKey,
+    pub device: PublicKey,
+    /// The member's leaf index, which its KID carries.
+    pub leaf: u32,
+    /// The key slot: the epoch's low 4 bits.
+    pub key_index: u8,
+    pub key: Zeroizing<[u8; crate::call_keys::KEY_BYTES]>,
+}
+
 /// The secret half of a keyring request; used once.
 pub struct KeyringSecret(x25519_dalek::StaticSecret);
 
@@ -873,6 +948,7 @@ pub struct Group {
     mls: MlsGroup,
     channel: Id,
     start: u64,
+    call: bool,
     epoch_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
 }
 
@@ -894,14 +970,72 @@ impl Group {
         mls: MlsGroup,
         epoch_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
     ) -> Result<Self, EncryptionError> {
-        let (channel, start) =
-            parse_group_id(mls.group_id().as_slice()).ok_or(EncryptionError::Malformed)?;
+        let id = mls.group_id().as_slice();
+        let (channel, start, call) = match (parse_group_id(id), parse_call_group_id(id)) {
+            (Some((channel, start)), _) => (channel, start, false),
+            (None, Some((channel, start))) => (channel, start, true),
+            (None, None) => return Err(EncryptionError::Malformed),
+        };
         Ok(Self {
             mls,
             channel,
             start,
+            call,
             epoch_keys,
         })
+    }
+
+    /// Whether this is a call's group, whose epochs give frame keys for
+    /// the call rather than keys for messages.
+    pub fn is_call(&self) -> bool {
+        self.call
+    }
+
+    /// This device's leaf index in the group.
+    pub fn own_leaf(&self) -> u32 {
+        self.mls.own_leaf_index().u32()
+    }
+
+    /// The frame key of every member of a call's group at its current
+    /// epoch, this device's own included, as RFC 9605 §5.2 derives them:
+    /// one base key exported from the epoch, each sender's key from it
+    /// and its KID. Never kept: a caller holds them only for the call.
+    pub fn call_keys(&self, device: &Device) -> Result<Vec<CallKey>, EncryptionError> {
+        if !self.call {
+            return Err(EncryptionError::Malformed);
+        }
+        let base: Zeroizing<Vec<u8>> = Zeroizing::new(
+            self.mls
+                .export_secret(
+                    device.provider.crypto(),
+                    crate::call_keys::BASE_KEY_LABEL,
+                    &[],
+                    crate::call_keys::KEY_BYTES,
+                )
+                .map_err(mls)?,
+        );
+        let base: &[u8; crate::call_keys::KEY_BYTES] = base
+            .as_slice()
+            .try_into()
+            .map_err(|_| EncryptionError::Malformed)?;
+        let epoch = self.epoch();
+        let verified = Verified::default();
+        Ok(self
+            .mls
+            .members()
+            .filter_map(|m| {
+                let (identity, device) =
+                    verified.leaf_owner(&m.credential, &m.signature_key).ok()?;
+                let leaf = m.index.u32();
+                Some(CallKey {
+                    identity,
+                    device,
+                    leaf,
+                    key_index: crate::call_keys::key_index(epoch),
+                    key: crate::call_keys::frame_key(base, crate::call_keys::kid(leaf, epoch)),
+                })
+            })
+            .collect())
     }
 
     pub fn group_id(&self) -> &[u8] {
@@ -975,6 +1109,11 @@ impl Group {
     }
 
     fn keep_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
+        // A call's group seals no messages: its secrets give frame keys,
+        // which are never kept.
+        if self.call {
+            return Ok(());
+        }
         let key = self
             .mls
             .export_secret(provider.crypto(), EPOCH_KEY_LABEL, &[], 32)

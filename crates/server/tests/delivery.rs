@@ -87,6 +87,7 @@ impl Client {
             channel,
             from_epoch,
             limit: 0,
+            call: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::Commits(c) => c,
@@ -124,7 +125,11 @@ impl Client {
     }
 
     async fn welcome(&mut self, channel: u64, epoch: u64) -> Result<Vec<u8>, pb::Error> {
-        let request = Request::GetWelcome(pb::GetWelcome { channel, epoch });
+        let request = Request::GetWelcome(pb::GetWelcome {
+            channel,
+            epoch,
+            call: false,
+        });
         self.request(request).await.map(|r| match r {
             Reply::Welcome(w) => w.welcome,
             other => panic!("unexpected reply {other:?}"),
@@ -193,6 +198,7 @@ async fn commit_to(
         commit: commit.commit,
         welcome: commit.welcome.unwrap_or_default(),
         head_sequence: readers.head.sequence,
+        call: false,
     };
     let accepted = client.commit(submit.clone()).await.unwrap();
     group.merge_own_commit(me).unwrap();
@@ -588,6 +594,7 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
             commit: commit.commit,
             welcome: vec![],
             head_sequence: general,
+            call: false,
         })
         .await
         .unwrap();
@@ -677,6 +684,7 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
             commit,
             welcome: vec![],
             head_sequence: head,
+            call: false,
         };
         owner_client.commit(commit).await.unwrap();
         owner_client.send(channel, 1, vec![3]).await.unwrap();
@@ -804,6 +812,7 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
             commit,
             welcome: vec![0; 14 * 1024 * 1024],
             head_sequence: head,
+            call: false,
         })
         .await
         .unwrap();
@@ -818,7 +827,13 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     carol_client.submit(entry).await.unwrap();
 
     // The owner opens connections that ask for the welcome and never read.
-    let welcome = || Request::GetWelcome(pb::GetWelcome { channel, epoch: 1 });
+    let welcome = || {
+        Request::GetWelcome(pb::GetWelcome {
+            channel,
+            epoch: 1,
+            call: false,
+        })
+    };
     let mut stalled = Vec::new();
     for _ in 0..16 {
         let (mut c, _) = Client::login(&server, &owner).await;
@@ -860,7 +875,11 @@ async fn someone_who_is_no_member_is_refused_without_waiting_for_a_large_reply_s
         .unwrap();
     let stranger = Person::new();
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
-    let asked = stranger_client.request(Request::GetWelcome(pb::GetWelcome { channel, epoch: 0 }));
+    let asked = stranger_client.request(Request::GetWelcome(pb::GetWelcome {
+        channel,
+        epoch: 0,
+        call: false,
+    }));
     let err = tokio::time::timeout(std::time::Duration::from_secs(5), asked)
         .await
         .expect("refused at once, not queued for a slot")
@@ -918,6 +937,7 @@ async fn a_member_stores_at_most_its_budget_of_commits_and_messages() {
             commit: commit.commit,
             welcome,
             head_sequence: head,
+            call: false,
         };
         owner_client.commit(submit.clone()).await.unwrap();
         group.merge_own_commit(&me).unwrap();
@@ -1215,6 +1235,7 @@ async fn a_group_is_replaced_only_by_a_new_group_starting_at_the_channels_epoch(
         commit,
         welcome: vec![],
         head_sequence: readers.head.sequence,
+        call: false,
     };
 
     // A new group must start at the epoch it is ordered at, and that must

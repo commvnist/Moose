@@ -1672,3 +1672,206 @@ fn a_group_replacing_another_opens_what_it_sealed_and_counts_its_epochs_on() {
     // The old group can't open what the new one sealed.
     assert!(old.open(&after).is_err());
 }
+
+#[test]
+fn call_group_ids_never_read_as_channel_group_ids_and_back() {
+    let call = call_group_id(7, 9);
+    assert_eq!(&call[..4], b"call");
+    assert_eq!(parse_call_group_id(&call), Some((7, 9)));
+    assert_eq!(
+        parse_group_id(&call),
+        None,
+        "a call group is no channel group"
+    );
+    assert_eq!(
+        parse_call_group_id(&group_id(7, 9)),
+        None,
+        "nor the reverse"
+    );
+    let mut other = call;
+    other[0] = b'C';
+    assert_eq!(parse_call_group_id(&other), None);
+}
+
+// -- Call groups --------------------------------------------------------------
+
+/// The id of a new voice channel.
+fn voice_channel(log: &mut Log, owner: &Person) -> Id {
+    log.by(
+        owner,
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Voice as i32,
+            name: "lounge".into(),
+            category: 0,
+            topic: String::new(),
+            position: 0,
+        }),
+    );
+    *log.state.channels.keys().max().unwrap()
+}
+
+/// Each device's view of every member's frame key, by device.
+fn keys_by_device(group: &Group, device: &Device) -> BTreeMap<PublicKey, (u32, u8, [u8; 16])> {
+    group
+        .call_keys(device)
+        .unwrap()
+        .into_iter()
+        .map(|k| (k.device, (k.leaf, k.key_index, *k.key)))
+        .collect()
+}
+
+#[test]
+fn a_call_groups_members_derive_the_same_frame_key_for_each_sender() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = voice_channel(&mut log, &owner);
+    let readers = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    assert_eq!(readers.devices.len(), 2);
+    let owner_device = owner.device();
+    let mut owner_group = owner_device
+        .create_call_group(channel, 5, readers.head)
+        .unwrap();
+    assert!(owner_group.is_call());
+    assert_eq!(owner_group.group_id(), call_group_id(channel, 5));
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(
+            &mut owner_group,
+            &readers,
+            &|_| Some(package.clone()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let bob_group = bob_device
+        .join(commit.welcome.as_ref().unwrap(), |_| Ok(readers.clone()))
+        .unwrap();
+    assert!(bob_group.is_call());
+
+    let mine = keys_by_device(&owner_group, &owner_device);
+    let theirs = keys_by_device(&bob_group, &bob_device);
+    assert_eq!(mine, theirs, "both sides derive every sender's key alike");
+    assert_eq!(mine.len(), 2);
+    let (owner_leaf, slot, owner_key) = mine[&owner.device_key()];
+    let (bob_leaf, _, bob_key) = mine[&bob.device_key()];
+    assert_eq!((owner_leaf, bob_leaf), (0, 1));
+    assert_eq!(slot, 6, "call epoch 6 (start 5, one commit) uses slot 6");
+    assert_ne!(owner_key, bob_key, "each sender has its own key");
+    // A call group keeps no message keys and seals nothing.
+    assert!(owner_group.epoch_keys().is_empty());
+    assert!(
+        owner_device
+            .seal(&owner_group, text("hi"), None, 6000)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_call_group_admits_only_members_who_may_connect() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = voice_channel(&mut log, &owner);
+    log.by(&owner, deny_everyone(channel, Permissions::CONNECT));
+    let call = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    assert!(
+        log.readers(channel).devices.contains_key(&bob.device_key()),
+        "bob may still view the channel"
+    );
+    assert!(
+        !call.devices.contains_key(&bob.device_key()),
+        "but may not join its call"
+    );
+    assert!(call.devices.contains_key(&owner.device_key()));
+    assert!(call.history.is_empty(), "a call shares no history");
+
+    // An owner's device that adds bob anyway is refused by the welcome's
+    // own check.
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_call_group(channel, 0, call.head)
+        .unwrap();
+    let mut forged = call.clone();
+    forged.devices.insert(bob.device_key(), bob.id());
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &forged, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bob_device
+            .join(commit.welcome.as_ref().unwrap(), |_| Ok(call.clone()))
+            .err(),
+        Some(EncryptionError::NotEntitled)
+    );
+}
+
+#[test]
+fn a_device_removed_from_a_call_gets_no_key_for_later_epochs() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = voice_channel(&mut log, &owner);
+    let call = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    let owner_device = owner.device();
+    let mut owner_group = owner_device
+        .create_call_group(channel, 0, call.head)
+        .unwrap();
+    let others = [bob.device(), carol.device()];
+    let packages: BTreeMap<PublicKey, Vec<u8>> = others
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let commit = owner_device
+        .reconcile(
+            &mut owner_group,
+            &call,
+            &|d| packages.get(d).cloned(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let [bob_device, carol_device] = others;
+    let welcome = commit.welcome.unwrap();
+    let mut bob_group = bob_device.join(&welcome, |_| Ok(call.clone())).unwrap();
+    let mut carol_group = carol_device.join(&welcome, |_| Ok(call.clone())).unwrap();
+    let before = keys_by_device(&bob_group, &bob_device);
+
+    log.by(&owner, deny_everyone(channel, Permissions::CONNECT));
+    let after = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    // Only the owner keeps Connect, so both bob and carol leave the group.
+    for (device, group) in [
+        (&bob_device, &mut bob_group),
+        (&carol_device, &mut carol_group),
+    ] {
+        device
+            .process_commit(group, &commit.commit, |_| Ok(after.clone()))
+            .unwrap();
+        assert!(!group.is_active(), "removed from the call's group");
+    }
+    let now = keys_by_device(&owner_group, &owner_device);
+    assert_eq!(now.len(), 1);
+    let (_, slot, key) = now[&owner.device_key()];
+    assert_eq!(slot, 2);
+    for (_, old_slot, old_key) in before.values() {
+        assert_ne!(*old_key, key, "no key a removed device held is the new one");
+        assert_eq!(*old_slot, 1);
+    }
+    for (device, group) in [(&bob_device, &bob_group), (&carol_device, &carol_group)] {
+        assert!(
+            group.call_keys(device).is_err(),
+            "a removed device derives no key at all"
+        );
+    }
+}

@@ -196,6 +196,11 @@ message SubmitCommit {
   bytes commit = 3;
   bytes welcome = 4;          // empty when the commit adds no one
   uint64 head_sequence = 5;
+  // A commit to the channel's call group (its framing names
+  // "call" || channel || start) rather than its channel group: ordered from
+  // a device whose member has View Channel and Connect there, in a channel
+  // with calls, instead of Send Messages. NOT_PERMITTED otherwise.
+  bool call = 6;
 }
 
 message CommitAccepted {
@@ -209,6 +214,7 @@ message GetCommits {
   uint64 channel = 1;
   uint64 from_epoch = 2;
   uint32 limit = 3;
+  bool call = 4;              // the call group's, for devices that may join the call
 }
 
 // A commit as the server orders it. Its welcome, which carries the whole
@@ -220,6 +226,7 @@ message GroupCommit {
   reserved 4;
   uint64 head_sequence = 5;
   bool has_welcome = 6;
+  bool call = 7;
 }
 
 // The welcome of the commit that started at `epoch`. NOT_FOUND when that
@@ -227,6 +234,7 @@ message GroupCommit {
 message GetWelcome {
   uint64 channel = 1;
   uint64 epoch = 2;
+  bool call = 3;
 }
 
 message Welcome {
@@ -241,6 +249,9 @@ message CommitOrdered {
   uint64 epoch = 2;          // the epoch the commit starts
   uint64 head_sequence = 3;
   bool has_welcome = 4;
+  // A call group's commit: sent to the devices that may join the call,
+  // not to every reader.
+  bool call = 5;
 }
 
 message Commits {
@@ -248,6 +259,10 @@ message Commits {
   uint64 epoch = 2;         // the group's current epoch
   uint64 head_sequence = 3; // the log head its last commit was made under
   uint64 newest_change = 4; // the newest entry that changed its readers
+  // The epoch the current group started at. For a call group, equal to
+  // `epoch` once the call has ended (or none began): the next commit must
+  // start a new group there.
+  uint64 start = 5;
 }
 
 // A sealed message (an Envelope) at the group's current epoch. Refused with

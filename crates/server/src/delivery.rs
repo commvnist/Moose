@@ -104,6 +104,45 @@ fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
+/// Which of a channel's groups a request is about: its channel group,
+/// whose devices read and send messages, or its call group, whose devices
+/// are in the call. Each has its own tables and its own right to commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Channel,
+    Call,
+}
+
+impl Kind {
+    fn of(call: bool) -> Self {
+        if call { Kind::Call } else { Kind::Channel }
+    }
+
+    // The table names below are the only text these requests build into
+    // SQL; nothing a client sends is.
+    fn groups(self) -> &'static str {
+        match self {
+            Kind::Channel => "groups",
+            Kind::Call => "call_groups",
+        }
+    }
+
+    fn commits(self) -> &'static str {
+        match self {
+            Kind::Channel => "group_commits",
+            Kind::Call => "call_commits",
+        }
+    }
+
+    /// The channel and start epoch a group id of this kind names.
+    fn parse(self, id: &[u8]) -> Option<(u64, u64)> {
+        match self {
+            Kind::Channel => comvoip_core::encryption::parse_group_id(id),
+            Kind::Call => comvoip_core::encryption::parse_call_group_id(id),
+        }
+    }
+}
+
 impl Delivery {
     pub fn new(pool: PgPool, events: Arc<Events>) -> Self {
         Self {
@@ -200,7 +239,8 @@ impl Delivery {
 
     /// Orders a commit: accepted only at the group's current epoch, made
     /// under a log head no older than the group's and no newer than the
-    /// log's, by a device that may read the channel.
+    /// log's, by a device that may read the channel and send there (for a
+    /// channel group) or join its call (for a call group).
     pub async fn submit_commit(
         &self,
         community: &CommunityService,
@@ -229,15 +269,20 @@ impl Delivery {
         };
         let (frame_group, frame_epoch) =
             comvoip_core::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
-        let (frame_channel, frame_start) =
-            comvoip_core::encryption::parse_group_id(&frame_group).ok_or_else(wrong_frame)?;
+        let kind = Kind::of(c.call);
+        let (frame_channel, frame_start) = kind.parse(&frame_group).ok_or_else(wrong_frame)?;
         if frame_channel != c.channel || frame_start.checked_add(frame_epoch) != Some(c.epoch) {
             return Err(wrong_frame());
         }
         community.catch_up().await?;
         // A member who may not send (timed out, or read-only) can't move
-        // the group either.
-        if !self.may_send(community, session, c.channel, now).await {
+        // the channel's group either; one who may not join the call can't
+        // move its group.
+        let permitted = match kind {
+            Kind::Channel => self.may_send(community, session, c.channel, now).await,
+            Kind::Call => may_join_call(community, session, c.channel, now).await,
+        };
+        if !permitted {
             return Err(ApiError::not_permitted().into());
         }
         let log_head = community.head().await.map_or(0, |h| h.sequence);
@@ -250,9 +295,10 @@ impl Delivery {
         }
         let _order = self.order.lock().await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let row = sqlx::query(
-            "SELECT epoch, head_sequence, start_epoch FROM groups WHERE space = $2 AND channel = $1 FOR UPDATE",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch, head_sequence, start_epoch FROM {} WHERE space = $2 AND channel = $1 FOR UPDATE",
+            kind.groups()
+        )))
         .bind(i(c.channel))
         .bind(sp(community))
         .fetch_optional(&mut *tx)
@@ -283,11 +329,18 @@ impl Delivery {
         // Charged only once the commit will be stored, so commits that lose
         // a race cost nothing.
         self.charge(session, c.commit.len() + c.welcome.len())?;
-        sqlx::query(
-            "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
+        // A call group's row also says when it last moved, so a call read
+        // as ended before this commit never ends the group it carries.
+        let moved = match kind {
+            Kind::Channel => "",
+            Kind::Call => ", updated_at = clock_timestamp()",
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {groups} (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
-                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch",
-        )
+                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch{moved}",
+            groups = kind.groups()
+        )))
         .bind(i(c.channel))
         .bind(i(epoch + 1))
         .bind(i(c.head_sequence))
@@ -297,9 +350,10 @@ impl Delivery {
         .await
         .map_err(ServerError::from)?;
         let welcome = (!c.welcome.is_empty()).then_some(c.welcome.as_slice());
-        sqlx::query(
-            "INSERT INTO group_commits (space, channel, epoch, commit, welcome, head_sequence) VALUES ($6, $1, $2, $3, $4, $5)",
-        )
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {} (space, channel, epoch, commit, welcome, head_sequence) VALUES ($6, $1, $2, $3, $4, $5)",
+            kind.commits()
+        )))
         .bind(i(c.channel))
         .bind(i(epoch))
         .bind(&c.commit)
@@ -315,8 +369,12 @@ impl Delivery {
             epoch,
             head_sequence: c.head_sequence,
             has_welcome: welcome.is_some(),
+            call: c.call,
         };
-        if let Some(readers) = community.readers(c.channel) {
+        if let Some(mut readers) = community.readers(c.channel) {
+            if kind == Kind::Call {
+                readers = call_audience(community, readers, c.channel, now).await;
+            }
             self.events.send(Outgoing::to_readers(
                 community.space(),
                 &readers,
@@ -332,17 +390,23 @@ impl Delivery {
         community: &CommunityService,
         session: &Session,
         g: &pb::GetCommits,
+        now: u64,
     ) -> Result<pb::Commits, Failure> {
-        if !community.is_reader(g.channel, &session.device) {
+        let kind = Kind::of(g.call);
+        if !self
+            .may_fetch(community, session, kind, g.channel, now)
+            .await
+        {
             return Err(ApiError::not_permitted().into());
         }
         let limit = page_limit(g.limit);
         // The page is chosen by size before any commit is read, so a reply
         // never holds more than its 4 MiB (or its one commit) in memory.
-        let sizes: Vec<(i64, i32)> = sqlx::query_as(
-            "SELECT epoch, octet_length(commit) FROM group_commits
+        let sizes: Vec<(i64, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch, octet_length(commit) FROM {}
              WHERE space = $4 AND channel = $1 AND epoch >= $2 ORDER BY epoch LIMIT $3",
-        )
+            kind.commits()
+        )))
         .bind(i(g.channel))
         .bind(i(g.from_epoch))
         .bind(i64::from(limit))
@@ -360,10 +424,11 @@ impl Delivery {
             last = Some(*epoch);
         }
         let rows = match (sizes.first(), last) {
-            (Some(&(first, _)), Some(last)) => sqlx::query(
-                "SELECT epoch, commit, welcome IS NOT NULL, head_sequence FROM group_commits
+            (Some(&(first, _)), Some(last)) => sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT epoch, commit, welcome IS NOT NULL, head_sequence FROM {}
                  WHERE space = $4 AND channel = $1 AND epoch BETWEEN $2 AND $3 ORDER BY epoch",
-            )
+                kind.commits()
+            )))
             .bind(i(g.channel))
             .bind(first)
             .bind(last)
@@ -373,15 +438,17 @@ impl Delivery {
             .map_err(ServerError::from)?,
             _ => Vec::new(),
         };
-        let state = sqlx::query(
-            "SELECT epoch, head_sequence FROM groups WHERE space = $2 AND channel = $1",
-        )
+        let state = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch, head_sequence, start_epoch FROM {} WHERE space = $2 AND channel = $1",
+            kind.groups()
+        )))
         .bind(i(g.channel))
         .bind(sp(community))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        let (epoch, head_sequence) = state.map_or((0, 0), |r| (u(r.get(0)), u(r.get(1))));
+        let (epoch, head_sequence, start) =
+            state.map_or((0, 0, 0), |r| (u(r.get(0)), u(r.get(1)), u(r.get(2))));
         let commits = rows
             .iter()
             .map(|r| pb::GroupCommit {
@@ -390,13 +457,18 @@ impl Delivery {
                 commit: r.get(1),
                 head_sequence: u(r.get(3)),
                 has_welcome: r.get(2),
+                call: g.call,
             })
             .collect();
         Ok(pb::Commits {
             commits,
             epoch,
             head_sequence,
-            newest_change: community.newest_change(g.channel).unwrap_or(0),
+            newest_change: match kind {
+                Kind::Channel => community.newest_change(g.channel).unwrap_or(0),
+                Kind::Call => 0,
+            },
+            start,
         })
     }
 
@@ -407,13 +479,19 @@ impl Delivery {
         community: &CommunityService,
         session: &Session,
         w: &pb::GetWelcome,
+        now: u64,
     ) -> Result<pb::Welcome, Failure> {
-        if !community.is_reader(w.channel, &session.device) {
+        let kind = Kind::of(w.call);
+        if !self
+            .may_fetch(community, session, kind, w.channel, now)
+            .await
+        {
             return Err(ApiError::not_permitted().into());
         }
-        let welcome: Option<Option<Vec<u8>>> = sqlx::query_scalar(
-            "SELECT welcome FROM group_commits WHERE space = $3 AND channel = $1 AND epoch = $2",
-        )
+        let welcome: Option<Option<Vec<u8>>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT welcome FROM {} WHERE space = $3 AND channel = $1 AND epoch = $2",
+            kind.commits()
+        )))
         .bind(i(w.channel))
         .bind(i(w.epoch))
         .bind(sp(community))
@@ -453,6 +531,23 @@ impl Delivery {
                 .channel_permissions(&session.identity, channel, now)
                 .await
                 .contains(Permissions::SEND_MESSAGES)
+    }
+
+    /// Whether the asker may read this kind of group's commits: a reader
+    /// of the channel for its channel group, one who may join the call for
+    /// its call group.
+    async fn may_fetch(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        kind: Kind,
+        channel: u64,
+        now: u64,
+    ) -> bool {
+        match kind {
+            Kind::Channel => community.is_reader(channel, &session.device),
+            Kind::Call => may_join_call(community, session, channel, now).await,
+        }
     }
 
     /// Stores and forwards a sealed message at the group's current epoch.
@@ -682,6 +777,14 @@ impl Delivery {
                 .execute(&self.pool)
                 .await?;
         }
+        sqlx::query(
+            "DELETE FROM call_groups WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
+        )
+        .bind(&channels)
+        .bind(i(head))
+        .bind(sp(community))
+        .execute(&self.pool)
+        .await?;
         // Under the community's read lock, so a device whose member joins
         // meanwhile keeps the packages it publishes.
         community
@@ -755,4 +858,40 @@ pub async fn store_key_packages(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Whether the asker's device may be in `channel`'s call now: a reader of a
+/// channel with calls whose member has View Channel and Connect there.
+async fn may_join_call(
+    community: &CommunityService,
+    session: &Session,
+    channel: u64,
+    now: u64,
+) -> bool {
+    community.is_reader(channel, &session.device)
+        && community.is_call_channel(channel).await
+        && crate::calls::entitled(
+            community
+                .channel_permissions(&session.identity, channel, now)
+                .await,
+        )
+}
+
+/// The channel's readers whose member may join its call: who hears of a
+/// call group's commits.
+async fn call_audience(
+    community: &CommunityService,
+    mut readers: comvoip_core::encryption::Readers,
+    channel: u64,
+    now: u64,
+) -> comvoip_core::encryption::Readers {
+    let mut allowed = std::collections::BTreeMap::new();
+    for identity in readers.devices.values() {
+        if !allowed.contains_key(identity) {
+            let permissions = community.channel_permissions(identity, channel, now).await;
+            allowed.insert(*identity, crate::calls::entitled(permissions));
+        }
+    }
+    readers.devices.retain(|_, identity| allowed[identity]);
+    readers
 }

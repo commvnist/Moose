@@ -342,6 +342,7 @@ impl Calls {
         // stored after a newer one would bring back who has left.
         let mut tx = app.pool.begin().await.map_err(db)?;
         lock_room(&mut tx, &room).await.map_err(db)?;
+        let read_at = clock(&mut *tx).await.map_err(db)?;
         let listed = self
             .api("ListParticipants", Some(&room), json!({ "room": room }))
             .await?;
@@ -400,7 +401,7 @@ impl Calls {
             }
             kept.push(participant);
         }
-        let changed = store(&mut tx, community.space(), channel, &kept)
+        let changed = store(&mut tx, community.space(), channel, &kept, read_at)
             .await
             .map_err(db)?;
         tx.commit().await.map_err(db)?;
@@ -461,6 +462,9 @@ impl Calls {
         if self.livekit.is_none() {
             return Ok(());
         }
+        let read_at = clock(&app.pool)
+            .await
+            .map_err(|e| CallError(format!("reading the database's clock: {e}")))?;
         let listed = self.api("ListRooms", None, json!({})).await?;
         let mut live = std::collections::BTreeSet::new();
         for room in listed["rooms"].as_array().into_iter().flatten() {
@@ -508,7 +512,7 @@ impl Calls {
             let db = |e: sqlx::Error| CallError(format!("forgetting room {room}: {e}"));
             let mut tx = app.pool.begin().await.map_err(db)?;
             lock_room(&mut tx, &room).await.map_err(db)?;
-            let changed = store(&mut tx, space as u64, channel as u64, &[])
+            let changed = store(&mut tx, space as u64, channel as u64, &[], read_at)
                 .await
                 .map_err(db)?;
             tx.commit().await.map_err(db)?;
@@ -565,13 +569,24 @@ async fn lock_room(
         .map(|_| ())
 }
 
-/// Keeps `participants` as `channel`'s call (an empty call is forgotten),
-/// and says whether that changed what was kept.
+/// The database's clock, in seconds: taken before reading LiveKit, so
+/// that a call group moved after the reading is never taken for ended.
+async fn clock<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<f64, sqlx::Error> {
+    sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
+        .fetch_one(db)
+        .await
+}
+
+/// Keeps `participants`, read from LiveKit at `read_at`, as `channel`'s
+/// call, and says whether that changed what was kept. An empty call is
+/// forgotten and its call group ended, unless that group moved after
+/// `read_at`: a call that started again since the reading keeps it.
 async fn store(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     space: u64,
     channel: Id,
     participants: &[Participant],
+    read_at: f64,
 ) -> Result<bool, sqlx::Error> {
     let room = room_name(space, channel);
     let stored: Vec<Value> = participants
@@ -588,6 +603,22 @@ async fn store(
             .bind(&room)
             .execute(&mut **tx)
             .await?;
+        // The group's commits go, and its start moves to its epoch, so the
+        // next call's devices start a new group rather than carry on in
+        // one whose members have left.
+        sqlx::query(
+            "WITH ended AS (
+                 UPDATE call_groups SET start_epoch = epoch
+                 WHERE space = $1 AND channel = $2 AND updated_at < to_timestamp($3)
+                 RETURNING 1)
+             DELETE FROM call_commits
+             WHERE space = $1 AND channel = $2 AND EXISTS (SELECT 1 FROM ended)",
+        )
+        .bind(space as i64)
+        .bind(channel as i64)
+        .bind(read_at)
+        .execute(&mut **tx)
+        .await?;
     } else {
         sqlx::query(
             "INSERT INTO call_rooms (room, space, channel, participants, updated_at)
