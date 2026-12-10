@@ -12,9 +12,11 @@ import {
   Track,
   createKeyMaterialFromBuffer,
   type RemoteTrack,
+  type RemoteTrackPublication,
   type RemoteParticipant,
 } from "livekit-client";
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
+import { mayPlay } from "./callMedia";
 import type { Client } from "./client";
 import type { CallEvent } from "./protocol";
 /// Decoded audio louder than this (RMS of samples in -1..1, over one
@@ -35,8 +37,8 @@ export interface CallParticipant {
   /// Audio decoded from it is audible now.
   speaking: boolean;
   me: boolean;
-  /// Its camera, while it shows one this device can play: for another
-  /// device, decrypted with the call's keys.
+  /// Its camera, while it shows one this device may play (see
+  /// callMedia.ts): another device's only when sent end-to-end encrypted.
   video: MediaStreamTrack | null;
 }
 
@@ -78,7 +80,11 @@ class FrameKeys extends BaseKeyProvider implements Keyring {
 /// can go silent once the page lets it be collected.
 interface Meter {
   track: RemoteTrack;
+  publication: RemoteTrackPublication;
   element: HTMLMediaElement;
+  /// The audio may play (callMedia.ts); otherwise it is muted and never
+  /// counts as speaking.
+  playable: boolean;
   /// totalAudioEnergy and totalSamplesDuration at the last reading.
   energy: number | null;
   duration: number;
@@ -172,7 +178,8 @@ export class Calls {
     try {
       await live.room.localParticipant.setMicrophoneEnabled(!muted);
       live.state.muted = muted;
-    } catch {
+    } catch (e) {
+      console.error("the microphone couldn't be turned", muted ? "off" : "on", e);
       this.error = "Your microphone isn't available.";
     }
     this.changed();
@@ -183,8 +190,8 @@ export class Calls {
     if (!live?.room || (on && !live.state.canVideo)) return;
     try {
       await live.room.localParticipant.setCameraEnabled(on);
-      live.state.camera = on;
-    } catch {
+    } catch (e) {
+      console.error("the camera couldn't be turned", on ? "on" : "off", e);
       this.error = "Your camera isn't available.";
     }
     this.roster(live);
@@ -194,7 +201,7 @@ export class Calls {
     const live = this.live;
     if (!live) return;
     live.state.deafened = deafened;
-    for (const { element } of live.meters.values()) element.muted = deafened;
+    for (const meter of live.meters.values()) meter.element.muted = deafened || !meter.playable;
     this.changed();
     if (deafened && !live.state.muted) void this.setMuted(true);
   }
@@ -229,7 +236,7 @@ export class Calls {
         void live.keys.keys(event).then(() => this.roster(live));
         break;
       case "callUnentitled":
-        void live.keys.unentitledDevices(event.devices);
+        void live.keys.unentitledDevices(event.devices).then(() => this.roster(live));
         break;
       case "callLeft":
         await this.end(event.message, true);
@@ -258,8 +265,8 @@ export class Calls {
         live.meters.delete(p.identity);
         report();
       })
-      .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub, p: RemoteParticipant) => {
-        if (track.kind === Track.Kind.Audio) this.listen(live, p.identity, track);
+      .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, p: RemoteParticipant) => {
+        if (track.kind === Track.Kind.Audio) this.listen(live, p.identity, track, pub);
         this.roster(live);
       })
       .on(RoomEvent.ParticipantEncryptionStatusChanged, () => this.roster(live))
@@ -287,7 +294,8 @@ export class Calls {
     await live.keys.connected();
     report();
     if (!live.state.muted) {
-      await room.localParticipant.setMicrophoneEnabled(true).catch(() => {
+      await room.localParticipant.setMicrophoneEnabled(true).catch((e) => {
+        console.error("the microphone couldn't be turned on", e);
         live.state.muted = true;
         this.error = "Your microphone isn't available. You can still listen.";
       });
@@ -298,13 +306,14 @@ export class Calls {
 
   /// Plays a member's decoded audio and measures it, so the screen shows
   /// who is audible: frames this device can't decrypt play as silence.
-  private listen(live: Live, device: string, track: RemoteTrack) {
+  /// It stays muted until roster finds it may play.
+  private listen(live: Live, device: string, track: RemoteTrack, publication: RemoteTrackPublication) {
     live.meters.get(device)?.element.remove();
     const element = track.attach();
-    element.muted = live.state.deafened;
+    element.muted = true;
     element.hidden = true;
     document.body.append(element);
-    live.meters.set(device, { track, element, energy: null, duration: 0, loudAt: -Infinity });
+    live.meters.set(device, { track, publication, element, playable: false, energy: null, duration: 0, loudAt: -Infinity });
   }
 
   private async measure(live: Live) {
@@ -316,11 +325,13 @@ export class Calls {
       live.measuring = false;
     }
     if (this.live !== live) return;
-    let changed = false;
+    // A track's encrypted mark can change without an event this page
+    // hears, so who may be played is checked again on every reading.
+    let changed = this.gate(live);
     const now = performance.now();
     for (const p of live.state.participants) {
       const meter = live.meters.get(p.device);
-      const speaking = meter ? now - meter.loudAt < SPEAKING_HOLD_MS : false;
+      const speaking = meter?.playable ? now - meter.loudAt < SPEAKING_HOLD_MS : false;
       if (p.speaking !== speaking && !p.me) {
         p.speaking = speaking;
         changed = true;
@@ -359,21 +370,46 @@ export class Calls {
       ? [room.localParticipant, ...room.remoteParticipants.values()].filter((p) => p.trackPublications.size > 0)
       : [];
     live.state.encrypted = publishing.length === 0 ? null : publishing.every((p) => p.isEncrypted);
-    const camera = (device: string): MediaStreamTrack | null => {
-      const p = device === me ? room?.localParticipant : room?.remoteParticipants.get(device);
-      const publication = p?.getTrackPublication(Track.Source.Camera);
-      if (!publication || publication.isMuted || !publication.track) return null;
-      return publication.track.mediaStreamTrack;
-    };
+    if (room) live.state.camera = room.localParticipant.isCameraEnabled;
     live.state.participants = [...devices].map((device) => ({
       device,
       identity: live.keys.current.get(device)?.identity ?? null,
       joining: !live.keys.current.has(device),
       speaking: was.get(device)?.speaking ?? false,
       me: device === me,
-      // Until the call's group holds a device, nothing it sends is shown.
-      video: live.keys.current.has(device) ? camera(device) : null,
+      video: null,
     }));
+    this.gate(live);
     this.changed();
+  }
+
+  /// Plays only what may play (callMedia.ts): mutes audio that may not,
+  /// and shows a camera only where it may. True if a camera came or went.
+  private gate(live: Live): boolean {
+    const room = live.room;
+    const me = room?.localParticipant.identity ?? null;
+    const keysOf = (device: string) => ({
+      inGroup: live.keys.current.has(device),
+      unentitled: live.keys.isUnentitled(device),
+    });
+    for (const [device, meter] of live.meters) {
+      meter.playable = mayPlay(device, me, { encrypted: meter.publication.isEncrypted }, keysOf(device));
+      meter.element.muted = live.state.deafened || !meter.playable;
+    }
+    let changed = false;
+    for (const p of live.state.participants) {
+      const sender = p.me ? room?.localParticipant : room?.remoteParticipants.get(p.device);
+      const publication = sender?.getTrackPublication(Track.Source.Camera);
+      let shown: MediaStreamTrack | null = null;
+      if (publication?.track && !publication.isMuted) {
+        const sent = { encrypted: publication.isEncrypted };
+        if (mayPlay(p.device, me, sent, keysOf(p.device))) shown = publication.track.mediaStreamTrack;
+      }
+      if (p.video !== shown) {
+        p.video = shown;
+        changed = true;
+      }
+    }
+    return changed;
   }
 }

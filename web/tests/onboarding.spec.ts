@@ -4,6 +4,7 @@
 
 import { execFileSync } from "node:child_process";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
 
 const ORIGIN = `http://localhost:${PORT}`;
@@ -105,6 +106,8 @@ test.describe.serial("a community from its setup link", () => {
   let bea: Page;
   let invite: string;
   let goInvite: string;
+  /// Erin's call signalling marks other members' tracks unencrypted.
+  let unmark = false;
 
   test("the setup link founds the community with one passkey prompt", async ({ browser }) => {
     owner = (await person(browser)).page;
@@ -134,6 +137,23 @@ test.describe.serial("a community from its setup link", () => {
 
   test("a new person goes from the invite link to chatting with one decision", async ({ browser }) => {
     erin = (await person(browser)).page;
+    // Stands between Erin and the call server's signalling, so the voice
+    // test can play a call server that marks other members' tracks
+    // unencrypted. Set before the page loads, which is when Playwright
+    // takes over its WebSockets.
+    await erin.routeWebSocket(/\/rtc/, (page) => {
+      const server = page.connectToServer();
+      page.onMessage((message) => server.send(message));
+      server.onMessage((message) => {
+        if (!unmark || typeof message === "string") return page.send(message);
+        const response = SignalResponse.fromBinary(new Uint8Array(message));
+        const others: ParticipantInfo[] = [];
+        if (response.message.case === "join") others.push(...response.message.value.otherParticipants);
+        if (response.message.case === "update") others.push(...response.message.value.participants);
+        for (const participant of others) for (const track of participant.tracks) track.encryption = Encryption_Type.NONE;
+        page.send(Buffer.from(response.toBinary()));
+      });
+    });
     const started = Date.now();
     await erin.goto(invite);
     await expect(erin.getByRole("heading", { name: "Book club" })).toBeVisible();
@@ -845,8 +865,9 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await shot(owner, "14-voice");
 
-    // Ada shows her camera: Erin's browser plays it only once it has
-    // decrypted frames with Ada's key, and Ada sees her own picture.
+    // Ada shows her camera: Erin's browser shows it once the call's group
+    // holds Ada's device and the track is sent encrypted (callMedia.ts),
+    // and Ada sees her own picture.
     await owner.getByRole("button", { name: "Camera" }).click();
     await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "true");
     await expect(owner.getByRole("region", { name: "Video" }).getByText("You")).toBeVisible({ timeout: 30_000 });
@@ -862,6 +883,27 @@ test.describe.serial("a community from its setup link", () => {
     await shot(erin, "15-video");
     await owner.getByRole("button", { name: "Camera" }).click();
     await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
+
+    // A call server's unencrypted track: LiveKit would play a track
+    // marked unencrypted without decrypting it, so whatever the server
+    // sent would show and sound as Ada. Erin is warned and shown and
+    // played nothing of Ada's.
+    unmark = true;
+    await owner.getByRole("button", { name: "Camera" }).click();
+    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Someone in this call isn't encrypting what they send.", {
+      timeout: 30_000,
+    });
+    const audible = () =>
+      erin.evaluate(() => [...document.querySelectorAll("audio")].filter((audio) => !audio.muted).length);
+    await expect.poll(audible, { timeout: 5_000 }).toBe(0);
+    for (let i = 0; i < 10; i++) {
+      await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0);
+      await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toHaveCount(0);
+      await erin.waitForTimeout(500);
+    }
+    unmark = false;
+    await owner.getByRole("button", { name: "Camera" }).click();
+    await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "false");
 
     // Deafened, Erin plays nothing and is muted too.
     await erin.getByRole("button", { name: "Deafen" }).click();

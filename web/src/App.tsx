@@ -1318,7 +1318,7 @@ function ActiveCall({ call, error }: { call: CallState; error: string | null }) 
           {call.title}
           {call.encrypted === true && " · End-to-end encrypted"}
         </small>
-        {call.encrypted === false && <small className="error">Someone in this call isn't encrypting their audio.</small>}
+        {call.encrypted === false && <small className="error">Someone in this call isn't encrypting what they send.</small>}
         {error && <small className="error">{error}</small>}
       </div>
       <div className="row">

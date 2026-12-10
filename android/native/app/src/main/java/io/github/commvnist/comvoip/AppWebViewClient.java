@@ -39,7 +39,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
         "X-Content-Type-Options", "nosniff",
         "Referrer-Policy", "no-referrer",
         "Permissions-Policy",
-        "publickey-credentials-create=(self), publickey-credentials-get=(self), microphone=(self), camera=(), geolocation=()",
+        "publickey-credentials-create=(self), publickey-credentials-get=(self), microphone=(self), camera=(self), geolocation=()",
         "Cache-Control", "no-cache"
     );
 

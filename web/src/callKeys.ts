@@ -130,6 +130,11 @@ export class KeySchedule {
     });
   }
 
+  /// The group holds `device`, but the log no longer entitles it.
+  isUnentitled(device: string): boolean {
+    return this.unentitled.has(device);
+  }
+
   /// The group holds `devices`, which the log no longer entitles: hear
   /// nothing more from them, and send nothing anyone can read under the
   /// current key, until the group drops them.
