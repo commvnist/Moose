@@ -1323,8 +1323,26 @@ label.inline {
 .call-start {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.6rem;
   margin-left: auto;
+}
+
+.call-start button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.call-status {
+  color: #23784a;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  .call-status {
+    color: #5fd08d;
+  }
 }
 
 .call-start svg,

@@ -830,8 +830,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 30_000 });
     await expect(inLounge(owner).locator("li.joining")).toHaveCount(0);
     await expect(ownerBar).toContainText("End-to-end encrypted");
-    // Past the time old keys are kept, the current ones still decode.
-    await owner.waitForTimeout(7_000);
+    // Past the time old keys are kept, the current ones still decode, and
+    // the browser's memory cleanup leaves the call's audio meters running.
+    for (let i = 0; i < 35; i++) {
+      await owner.waitForTimeout(200);
+      for (const page of [owner, erin]) await page.evaluate(() => (globalThis as { gc?: () => void }).gc?.());
+    }
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 5_000 });
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await shot(owner, "14-voice");
@@ -867,7 +871,7 @@ test.describe.serial("a community from its setup link", () => {
     const erinBar = erin.getByRole("region", { name: "Call" });
     await expect(erinBar).toContainText("Voice connected", { timeout: 30_000 });
 
-    const ring = (page: Page) => page.getByRole("alertdialog", { name: "Incoming call" });
+    const ring = (page: Page) => page.getByRole("region", { name: "Incoming call" });
     await expect(ring(bea)).toContainText("Erin is calling Weekend plans", { timeout: 30_000 });
     await shot(bea, "15-ringing");
     await ring(bea).getByRole("button", { name: "Join" }).click();
@@ -895,7 +899,8 @@ test.describe.serial("a community from its setup link", () => {
     await ring(bea).getByRole("button", { name: "Decline" }).click();
     await expect(ring(bea)).toHaveCount(0);
     await open(bea, /^Weekend plans, call in progress/);
-    await expect(bea.getByRole("button", { name: "Join call" })).toBeVisible();
+    await expect(bea.locator("header.channel-header").getByText("Call in progress")).toBeVisible();
+    await expect(bea.getByRole("button", { name: "Join the call" })).toBeVisible();
     await erin.getByRole("button", { name: "Leave call" }).click();
     await expect(bea.getByRole("button", { name: "Call", exact: true })).toBeVisible({ timeout: 30_000 });
 

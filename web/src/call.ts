@@ -63,13 +63,23 @@ class FrameKeys extends BaseKeyProvider implements Keyring {
   }
 }
 
+/// What measures one participant's decoded audio. The source node is
+/// held here: a source the page drops is collected with its stream, and
+/// the analyser then hears silence.
+interface Meter {
+  source: MediaStreamAudioSourceNode;
+  analyser: AnalyserNode;
+  element: HTMLMediaElement;
+  loudAt: number;
+}
+
 interface Live {
   state: CallState;
   room: Room | null;
   provider: FrameKeys;
   keys: KeySchedule;
   audio: AudioContext;
-  meters: Map<string, { analyser: AnalyserNode; element: HTMLMediaElement; loudAt: number }>;
+  meters: Map<string, Meter>;
   meterTimer: ReturnType<typeof setInterval> | null;
 }
 
@@ -260,7 +270,9 @@ export class Calls {
   /// Plays a member's decoded audio and measures it, so the screen shows
   /// who is audible: frames this device can't decrypt play as silence.
   private listen(live: Live, device: string, track: RemoteTrack) {
-    live.meters.get(device)?.element.remove();
+    const old = live.meters.get(device);
+    old?.element.remove();
+    old?.source.disconnect();
     const element = track.attach();
     element.muted = live.state.deafened;
     element.hidden = true;
@@ -269,7 +281,7 @@ export class Calls {
     const analyser = live.audio.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
-    live.meters.set(device, { analyser, element, loudAt: -Infinity });
+    live.meters.set(device, { source, analyser, element, loudAt: -Infinity });
     void live.audio.resume();
   }
 

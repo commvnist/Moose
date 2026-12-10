@@ -24,6 +24,9 @@ export default defineConfig({
         "--use-fake-ui-for-media-stream",
         "--use-fake-device-for-media-stream",
         "--autoplay-policy=no-user-gesture-required",
+        // Tests force garbage collection, so what a call must keep alive is
+        // seen to be kept.
+        "--js-flags=--expose-gc",
       ],
     },
   },

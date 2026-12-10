@@ -1118,16 +1118,20 @@ function CallButton({
 }) {
   const { call: live } = useCall();
   if (live?.where === conversation && live.channel === channel.id) return null;
+  const joining = call !== null && !call.mine;
   return (
-    <button
-      className="call-start"
-      disabled={!channel.canConnect}
-      title={channel.canConnect ? undefined : "You can't call in this conversation"}
-      onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak)}
-    >
-      <SpeakerIcon />
-      {call ? "Join call" : "Call"}
-    </button>
+    <span className="call-start">
+      {joining && <span className="call-status">Call in progress</span>}
+      <button
+        disabled={!channel.canConnect}
+        title={channel.canConnect ? undefined : "You can't call in this conversation"}
+        aria-label={joining ? "Join the call" : undefined}
+        onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak)}
+      >
+        <SpeakerIcon />
+        {joining ? "Join" : "Call"}
+      </button>
+    </span>
   );
 }
 
@@ -1165,6 +1169,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
     (c) =>
       c.call &&
       !c.call.mine &&
+      c.call.canConnect &&
       c.call.startedAt !== null &&
       now - c.call.startedAt < RING_MS &&
       !declined.has(`${c.key} ${c.call.startedAt}`) &&
@@ -1184,7 +1189,9 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
   const call = c.call!;
   const caller = call.names[0] ?? "Someone";
   return (
-    <section className="ringing" role="alertdialog" aria-label="Incoming call" aria-live="assertive">
+    // Not a modal dialog: it takes no focus from what the person is typing,
+    // and is announced as it appears.
+    <section className="ringing" role="region" aria-label="Incoming call" aria-live="assertive">
       <Avatar name={c.kind === "group" ? c.name : caller} />
       <div>
         <strong>{c.kind === "group" ? `${caller} is calling ${c.name}` : `${caller} is calling`}</strong>

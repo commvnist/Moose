@@ -273,6 +273,8 @@ export interface ConversationCall {
   mine: boolean;
   /// As Channel.callStarted.
   startedAt: number | null;
+  /// This member may join it.
+  canConnect: boolean;
   canSpeak: boolean;
 }
 

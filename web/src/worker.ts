@@ -969,6 +969,7 @@ function conversationCall(view: View | null): ConversationCall | null {
     names: others.map((id) => names.get(id) ?? "Someone"),
     mine: channel.voice.some((p) => p.identity === view.me),
     startedAt: channel.callStarted,
+    canConnect: channel.canConnect,
     canSpeak: channel.canSpeak,
   };
 }
