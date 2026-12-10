@@ -35,6 +35,30 @@ pub struct Config {
     /// Valkey, through which several processes serve one community
     /// (`redis://host:6379`). Unset, one process serves it alone.
     pub valkey_url: Option<String>,
+    /// The call service. Unset, calls are unavailable and text works.
+    pub livekit: Option<LiveKitConfig>,
+}
+
+/// Where LiveKit is and the key the server signs its tokens with.
+#[derive(Clone)]
+pub struct LiveKitConfig {
+    /// The address apps connect to, e.g. `wss://chat.example.org/livekit`.
+    pub public_url: String,
+    /// The address this server reaches LiveKit's room service at, e.g.
+    /// `http://livekit:7880`.
+    pub api_url: String,
+    pub api_key: String,
+    pub api_secret: String,
+}
+
+impl std::fmt::Debug for LiveKitConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveKitConfig")
+            .field("public_url", &self.public_url)
+            .field("api_url", &self.api_url)
+            .field("api_key", &self.api_key)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -94,7 +118,9 @@ impl Config {
             .unwrap_or_else(|| "/usr/share/comvoip/web".into())
             .into();
         let valkey_url = lookup("COMVOIP_VALKEY_URL").filter(|url| !url.is_empty());
+        let livekit = livekit(&lookup)?;
         Ok(Config {
+            livekit,
             valkey_url,
             web_origin,
             web_dir,
@@ -107,6 +133,57 @@ impl Config {
             slowest_link_bytes_per_second: 131_072,
         })
     }
+}
+
+/// The LiveKit settings: all four, or none (calls unavailable).
+fn livekit(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<LiveKitConfig>, ConfigError> {
+    const NAMES: [&str; 4] = [
+        "COMVOIP_LIVEKIT_URL",
+        "COMVOIP_LIVEKIT_API_URL",
+        "COMVOIP_LIVEKIT_API_KEY",
+        "COMVOIP_LIVEKIT_API_SECRET",
+    ];
+    let values: Vec<Option<String>> = NAMES
+        .iter()
+        .map(|n| lookup(n).filter(|v| !v.is_empty()))
+        .collect();
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    if let Some(i) = values.iter().position(Option::is_none) {
+        return Err(ConfigError::Missing(
+            NAMES[i],
+            "a value: the LiveKit settings are all set or all unset",
+        ));
+    }
+    let [public_url, api_url, api_key, api_secret] = <[Option<String>; 4]>::try_from(values)
+        .expect("four settings")
+        .map(Option::unwrap);
+    if !(public_url.starts_with("wss://") || public_url.starts_with("ws://")) {
+        return Err(ConfigError::Invalid(
+            "COMVOIP_LIVEKIT_URL",
+            format!("{public_url:?} is not a ws:// or wss:// address"),
+        ));
+    }
+    if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
+        return Err(ConfigError::Invalid(
+            "COMVOIP_LIVEKIT_API_URL",
+            format!("{api_url:?} is not an http:// or https:// address"),
+        ));
+    }
+    // LiveKit refuses secrets shorter than 32 characters.
+    if api_secret.len() < 32 {
+        return Err(ConfigError::Invalid(
+            "COMVOIP_LIVEKIT_API_SECRET",
+            "it is shorter than 32 characters".into(),
+        ));
+    }
+    Ok(Some(LiveKitConfig {
+        public_url,
+        api_url: api_url.trim_end_matches('/').to_string(),
+        api_key,
+        api_secret,
+    }))
 }
 
 #[cfg(test)]
@@ -133,6 +210,37 @@ mod tests {
         assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
         assert!(!config.behind_proxy);
         assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
+        assert!(config.livekit.is_none());
+    }
+
+    #[test]
+    fn livekit_settings_are_all_or_none() {
+        let base = [
+            ("COMVOIP_DOMAIN", "a.example"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+            ("COMVOIP_LIVEKIT_URL", "wss://a.example/livekit"),
+            ("COMVOIP_LIVEKIT_API_URL", "http://livekit:7880/"),
+            ("COMVOIP_LIVEKIT_API_KEY", "comvoip"),
+            (
+                "COMVOIP_LIVEKIT_API_SECRET",
+                "0123456789abcdef0123456789abcdef",
+            ),
+        ];
+        let lk = Config::from_lookup(lookup(&base)).unwrap().livekit.unwrap();
+        assert_eq!(lk.api_url, "http://livekit:7880");
+        let err = Config::from_lookup(lookup(&base[..5])).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("COMVOIP_LIVEKIT_API_SECRET is not set"),
+            "{err}"
+        );
+        let mut short = base;
+        short[5].1 = "short";
+        let err = Config::from_lookup(lookup(&short)).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("COMVOIP_LIVEKIT_API_SECRET is invalid")
+        );
     }
 
     #[test]

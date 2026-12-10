@@ -140,7 +140,7 @@ check "healthz after the refused update" "curl -fsSk https://$DOMAIN/healthz >/d
 # Updating keeps the server running, and adds a missing setting to a
 # .env edited without a final newline without joining its last line.
 pw="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$WORK/stack/.env")"
-grep -v -e '^COMVOIP_TLS=' -e '^POSTGRES_PASSWORD=' -e '^LIVEKIT_API_KEY=' -e '^LIVEKIT_API_SECRET=' "$WORK/stack/.env" > "$WORK/env"
+grep -v -e '^COMVOIP_TLS=' -e '^POSTGRES_PASSWORD=' -e '^LIVEKIT_API_SECRET=' "$WORK/stack/.env" > "$WORK/env"
 printf 'POSTGRES_PASSWORD=%s' "$pw" >> "$WORK/env"
 cat "$WORK/env" > "$WORK/stack/.env"
 # An address the operator set by hand.

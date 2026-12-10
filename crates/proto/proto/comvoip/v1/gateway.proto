@@ -42,6 +42,8 @@ message ClientFrame {
     GetPresence get_presence = 26;
     OpenSpace open_space = 27;
     CreateSpace create_space = 28;
+    JoinVoice join_voice = 29;
+    GetVoice get_voice = 30;
   }
 }
 
@@ -323,6 +325,8 @@ message Response {
     Attestations attestations = 22;
     Online online = 23;
     SpaceCreated space_created = 24;
+    VoiceToken voice_token = 25;
+    Voice voice = 26;
   }
 }
 
@@ -353,6 +357,7 @@ enum ErrorCode {
   ERROR_CODE_GROUP_BEHIND = 15;
   ERROR_CODE_ALREADY_DONE = 16;
   ERROR_CODE_TOO_LARGE = 17;
+  ERROR_CODE_UNAVAILABLE = 18; // a service this server relies on (calls) isn't set up or answering
 }
 
 message Event {
@@ -365,6 +370,7 @@ message Event {
     StoredMessage message = 6;
     Presence presence = 7;
     InboxChanged inbox_changed = 8;
+    VoiceChanged voice_changed = 9;
   }
 }
 
@@ -406,4 +412,37 @@ message Presence {
 message AttestationEvent {
   bytes signer = 1;
   Signed attestation = 2;
+}
+
+// A token for the call of `channel` in this space: a voice channel, or a
+// conversation's text channel. Needs View Channel and Connect there; what
+// the token may publish follows Speak, Video and Share Screen. UNAVAILABLE
+// when this server has no call service.
+message JoinVoice {
+  uint64 channel = 1;
+}
+
+message VoiceToken {
+  string livekit_url = 1; // where the app connects (wss://)
+  string token = 2;       // LiveKit access token, valid 10 minutes, for `room` only
+  string room = 3;        // "{space}.{channel}"
+}
+
+// Who is in each call of this space whose channel the device may view.
+message GetVoice {}
+
+message Voice {
+  repeated VoiceChanged rooms = 1;
+}
+
+message VoiceParticipant {
+  bytes identity = 1;
+  bytes device = 2;
+}
+
+// To the devices that may view `channel`: who is in its call now (empty
+// once it ends).
+message VoiceChanged {
+  uint64 channel = 1;
+  repeated VoiceParticipant participants = 2;
 }

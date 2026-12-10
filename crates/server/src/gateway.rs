@@ -616,6 +616,8 @@ async fn handle(
                     if !was_member && community.is_member(&session.identity).await {
                         community.announce(presence(session.identity, true)).await;
                     }
+                    // The entry may take away someone's right to a call.
+                    app.calls.recheck(community.space(), None);
                     to.reply(id, Reply::EntryAccepted(accepted))
                 }
                 Err(f) => to.failure(id, f),
@@ -693,6 +695,31 @@ async fn handle(
             match community.attestations().await {
                 Ok(a) => to.reply(id, Reply::Attestations(a)),
                 Err(f) => to.failure(id, f),
+            }
+        }
+        Request::JoinVoice(j) => {
+            match app
+                .calls
+                .join(
+                    community,
+                    &session.identity,
+                    &session.device,
+                    j.channel,
+                    now_seconds(),
+                )
+                .await
+            {
+                Ok(token) => to.reply(id, Reply::VoiceToken(token)),
+                Err(e) => to.error(id, &e, "join voice refused"),
+            }
+        }
+        Request::GetVoice(_) => {
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "voice by non-member");
+            }
+            match app.calls.voice(app, community, &session.device).await {
+                Ok(voice) => to.reply(id, Reply::Voice(voice)),
+                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
             }
         }
         Request::GetPresence(_) => {

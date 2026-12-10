@@ -7,6 +7,7 @@
 
 pub mod account;
 pub mod bus;
+pub mod calls;
 pub mod community;
 pub mod config;
 pub mod db;
@@ -164,6 +165,8 @@ pub struct App {
     pub auth_limits: Limiter<String>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
+    /// Calls, when LiveKit is set up.
+    pub calls: calls::Calls,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -221,6 +224,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let spaces = crate::spaces::Spaces::load(pool.clone(), events.clone()).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
+    let calls = calls::Calls::new(config.livekit.clone());
     let app = Arc::new(App {
         config,
         pool,
@@ -235,6 +239,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         accounts,
         inbox: inbox::Limits::default(),
+        calls,
     });
     Ok(Started { app, claim_token })
 }
@@ -311,6 +316,9 @@ pub fn router(app: Arc<App>) -> Router {
                 .options(account::invite_preflight)
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
+        // From LiveKit inside the deployment only; the proxy answers 404
+        // for it from outside, and only LiveKit's signature admits it.
+        .route("/v1/livekit/webhook", post(calls::webhook))
         // Any other API path is a JSON 404, never the web app's page.
         .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
         .with_state(app);
@@ -342,6 +350,7 @@ pub async fn serve(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let bus = bus::spawn(app.clone());
+    let calls = calls::Calls::spawn(app.clone());
     let app_for_leave = app.clone();
     let expiring = app.clone();
     let expiry = tokio::spawn(async move {
@@ -378,7 +387,7 @@ pub async fn serve(
     .await;
     bus::leave(&app_for_leave).await;
     expiry.abort();
-    for task in bus {
+    for task in bus.into_iter().chain(calls) {
         task.abort();
     }
     result

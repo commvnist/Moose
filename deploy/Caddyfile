@@ -18,6 +18,10 @@
 		Referrer-Policy no-referrer
 		-Server
 	}
+	# LiveKit's webhook reaches the server inside the deployment only.
+	handle /v1/livekit/* {
+		respond 404
+	}
 	# LiveKit's signalling; call media goes to it directly, on 7881 and 7882.
 	handle_path /livekit/* {
 		reverse_proxy livekit:7880

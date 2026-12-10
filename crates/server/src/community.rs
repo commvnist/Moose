@@ -232,6 +232,7 @@ impl CommunityService {
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM ban_prefixes WHERE space = $1",
             "DELETE FROM governance_log WHERE space = $1",
             "DELETE FROM spaces WHERE id = $1",
@@ -474,6 +475,29 @@ impl CommunityService {
             .as_ref()
             .map(|c| c.channel_permissions(member, channel, now))
             .unwrap_or(comvoip_core::permissions::Permissions::NONE)
+    }
+
+    /// Whether `channel` has a call: a voice channel, or in a
+    /// conversation its text channel.
+    pub async fn is_call_channel(&self, channel: Id) -> bool {
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| {
+            c.channels.get(&channel).is_some_and(|ch| {
+                ch.kind == comvoip_core::community::ChannelKind::Voice || c.is_conversation()
+            })
+        })
+    }
+
+    /// Whether `device` is an unrevoked device of member `identity` now.
+    pub async fn is_member_device_of(&self, identity: &PublicKey, device: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        guard
+            .as_ref()
+            .and_then(|c| c.members.get(identity))
+            .is_some_and(|m| {
+                let d = m.identity.document();
+                d.devices.iter().any(|x| x.device_key == *device) && !d.revoked.contains(device)
+            })
     }
 
     /// Whether `device` belongs to a member now.

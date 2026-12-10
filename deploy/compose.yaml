@@ -52,7 +52,8 @@ services:
       # Where clients reach LiveKit, and the key the server signs call
       # tokens with.
       COMVOIP_LIVEKIT_URL: wss://${COMVOIP_DOMAIN}/livekit
-      COMVOIP_LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?run install.sh --update, which sets it}
+      COMVOIP_LIVEKIT_API_URL: http://livekit:7880
+      COMVOIP_LIVEKIT_API_KEY: comvoip
       COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}
       RUST_LOG: info,sqlx=warn
 
@@ -64,7 +65,7 @@ services:
         condition: service_healthy
     command: ["--config", "/etc/livekit.yaml"]
     environment:
-      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      LIVEKIT_KEYS: "comvoip: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}"
       # The address clients send call media to.
       NODE_IP: ${COMVOIP_PUBLIC_IP:?run install.sh --update, which sets it}
     ports:
@@ -72,6 +73,12 @@ services:
       - "7882:7882/udp"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
+    # LiveKit's own log: bounded, as it may name calls.
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "7"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7880/"]
       interval: 5s

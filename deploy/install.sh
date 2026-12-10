@@ -64,7 +64,6 @@ ensure_env() {
         has COMVOIP_DOMAIN || printf 'COMVOIP_DOMAIN=%s\n' "$1"
         has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
         has COMVOIP_TLS || printf 'COMVOIP_TLS=%s\n' "$TLS"
-        has LIVEKIT_API_KEY || printf 'LIVEKIT_API_KEY=comvoip%s\n' "$(random_hex | cut -c1-12)"
         has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
         if [ -n "${COMVOIP_IMAGE:-}" ] && ! has COMVOIP_IMAGE; then
             printf 'COMVOIP_IMAGE=%s\n' "$COMVOIP_IMAGE"
