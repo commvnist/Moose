@@ -85,6 +85,11 @@ struct Double {
     call_commits: usize,
     /// Reads of call commits the device sent to the server.
     call_syncs: usize,
+    /// Channel key packages the device published on their own, outside an
+    /// entry.
+    publishes: usize,
+    /// Entries the device submitted.
+    submits: usize,
 }
 
 impl Double {
@@ -160,6 +165,12 @@ fn document_listing(person: &Person, devices: &[&SigningKey], version: u64) -> S
 
 impl Peer {
     async fn connect(server: &TestServer, keys: Keys, intent: Intent) -> Self {
+        Self::connect_with(server, keys, intent, Double::default()).await
+    }
+
+    /// Connects with the double already set, so it acts from the first
+    /// frame.
+    async fn connect_with(server: &TestServer, keys: Keys, intent: Intent, double: Double) -> Self {
         let (socket, _) =
             tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
                 .await
@@ -170,7 +181,7 @@ impl Peer {
             socket,
             events: Vec::new(),
             claims: 0,
-            double: Double::default(),
+            double,
             clock_ahead_ms: 0,
             spaces: Vec::new(),
             space_events: Vec::new(),
@@ -218,8 +229,12 @@ impl Peer {
                 })),
                 space: decoded.space,
             };
+            if matches!(decoded.request, Some(Request::SubmitEntry(_))) {
+                self.double.submits += 1;
+            }
             match &decoded.request {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
                 Some(Request::GetEntries(_)) if !self.double.fail_entries => {
                     self.double.entries_asked += 1;
@@ -760,6 +775,202 @@ async fn a_document_one_device_changes_reaches_the_log_and_the_other_devices() {
         );
         alongside(&mut laptop, owner_peer.run_for(Duration::from_millis(200))).await;
     }
+    let _ = owner;
+}
+
+#[tokio::test]
+async fn a_document_the_log_took_from_another_device_is_not_sent_again() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let alone = document_listing(&alice, &[&alice.device], 1);
+    let mut laptop =
+        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+
+    // The phone signs in and lists itself, while the laptop isn't
+    // listening; the laptop then learns of the same document from the home
+    // before it reads the phone's entry.
+    let phone_key = SigningKey::generate();
+    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let mut phone = Peer::connect(
+        &server,
+        keys_for(&alice, &phone_key, both.clone()),
+        Intent::SignIn,
+    )
+    .await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    // A second later, so its entry differs from the phone's.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    laptop.engine.set_document(both, now_ms());
+    alongside(
+        &mut owner_peer,
+        alongside(&mut phone, laptop.run_for(Duration::from_secs(3))),
+    )
+    .await;
+
+    let failed: Vec<_> = laptop
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Failed { .. }))
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "the laptop's own update is dropped, not refused: {failed:?}"
+    );
+    let logged = &laptop.engine.community().unwrap().members[&alice.id()];
+    assert_eq!(logged.identity.document().version, 2);
+    let _ = owner;
+}
+
+#[tokio::test]
+async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let alone = document_listing(&alice, &[&alice.device], 1);
+    let mut laptop =
+        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+
+    // The laptop lists the phone first; the phone, not yet seeing that
+    // entry, sends its own and is told STALE_HEAD each time.
+    let phone_key = SigningKey::generate();
+    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    laptop.engine.set_document(both.clone(), now_ms());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while laptop.engine.community().unwrap().members[&alice.id()]
+        .identity
+        .document()
+        .version
+        < 2
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the laptop's entry never landed"
+        );
+        alongside(&mut owner_peer, laptop.run_for(Duration::from_millis(200))).await;
+    }
+    let listing = laptop.engine.community().unwrap().head_sequence;
+    // A second later, so the phone's entry differs from the laptop's.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let mut phone = Peer::connect_with(
+        &server,
+        keys_for(&alice, &phone_key, both.clone()),
+        Intent::SignIn,
+        Double {
+            hide_from: Some(listing),
+            ..Double::default()
+        },
+    )
+    .await;
+    // Refused, caught up to what it can see, and refused again.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while phone.double.submits < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the phone stopped sending its entry: {} {:?}",
+            phone.double.submits,
+            phone.events
+        );
+        alongside(
+            &mut owner_peer,
+            alongside(&mut laptop, phone.run_for(Duration::from_millis(50))),
+        )
+        .await;
+    }
+    phone.double.hide_from = None;
+
+    // The phone drops its own entry and publishes its key packages alone,
+    // so members can add it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while phone.double.publishes == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the phone never published its key packages"
+        );
+        alongside(
+            &mut owner_peer,
+            alongside(&mut laptop, phone.run_for(Duration::from_millis(200))),
+        )
+        .await;
+    }
+    let mut admin = Client::login(&server, &owner).await.0;
+    let claimed = admin
+        .request(Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+            device_key: phone_key.public().to_vec(),
+            call: false,
+        }))
+        .await;
+    assert!(matches!(claimed, Ok(Reply::KeyPackage(_))), "{claimed:?}");
+    assert!(
+        !phone
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Failed { .. })),
+        "nothing refused: {:?}",
+        phone.events
+    );
+    let _ = owner;
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_an_entry_from_a_device_stops_its_retries() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let alone = document_listing(&alice, &[&alice.device], 1);
+    let mut laptop =
+        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_key = SigningKey::generate();
+    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    laptop.engine.set_document(both.clone(), now_ms());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while laptop.engine.community().unwrap().members[&alice.id()]
+        .identity
+        .document()
+        .version
+        < 2
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the laptop's entry never landed"
+        );
+        alongside(&mut owner_peer, laptop.run_for(Duration::from_millis(200))).await;
+    }
+    let listing = laptop.engine.community().unwrap().head_sequence;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    // The server says STALE_HEAD to the phone's entry but never shows it
+    // the entry that landed first.
+    let mut phone = Peer::connect_with(
+        &server,
+        keys_for(&alice, &phone_key, both),
+        Intent::SignIn,
+        Double {
+            hide_from: Some(listing),
+            ..Double::default()
+        },
+    )
+    .await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.run_for(Duration::from_secs(4))),
+    )
+    .await;
+    let sent = phone.double.submits;
+    assert!(
+        (2..=12).contains(&sent),
+        "sent again a bounded number of times, not {sent}"
+    );
+    assert!(
+        phone
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Failed { .. })),
+        "and then says so: {:?}",
+        phone.events
+    );
+    phone.run_for(Duration::from_secs(1)).await;
+    assert_eq!(phone.double.submits, sent, "and stops");
     let _ = owner;
 }
 

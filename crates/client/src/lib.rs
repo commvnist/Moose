@@ -49,6 +49,10 @@ const REQUESTS_PER_SECOND: f64 = 15.0;
 const REQUEST_BURST: f64 = 40.0;
 /// How long a request the server refused as too fast waits to go again.
 const RATE_LIMITED_WAIT_MS: u64 = 1_000;
+/// An identity update is caught up and sent again this many times in a
+/// row when other entries land first; a server that keeps saying so while
+/// supplying none is past that.
+const IDENTITY_RACES: u32 = 10;
 /// How long a device whose key package request found none (one listed in
 /// a document but never connected to this server) is left out of the
 /// devices to add, so each sync doesn't ask for it again.
@@ -474,6 +478,8 @@ pub struct Engine {
     submitting: bool,
     /// The change at the front was refused once and is being signed again.
     retried: bool,
+    /// Identity updates told STALE_HEAD in a row (see `failed`).
+    identity_races: u32,
     fetching_entries: bool,
     /// Whether this connection has published key packages.
     published: bool,
@@ -533,6 +539,7 @@ impl Engine {
             changes: VecDeque::new(),
             submitting: false,
             retried: false,
+            identity_races: 0,
             fetching_entries: false,
             published: false,
             offered_version: 0,
@@ -1065,6 +1072,7 @@ impl Engine {
             (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
                 self.submitting = false;
                 self.retried = false;
+                self.identity_races = 0;
                 let changed = self.take_entry(&entry);
                 self.after_entry(changed);
             }
@@ -1172,7 +1180,24 @@ impl Engine {
             }
             Pending::Submit(entry) => {
                 self.submitting = false;
-                let change = open_change(&entry).filter(|_| self.member && !self.retried);
+                if matches!(
+                    open_change(&entry),
+                    Some(Change::Found(_) | Change::Join(_) | Change::UpdateIdentity(_))
+                ) {
+                    // The key packages it carried were never stored.
+                    self.published = false;
+                }
+                // An identity update meeting another entry is caught up
+                // and tried again for as long as entries keep landing first
+                // (devices of one identity race to list each other); once
+                // the log holds its document, it is dropped (submit_next).
+                let racing = code == ErrorCode::StaleHead
+                    && self.member
+                    && self.identity_races < IDENTITY_RACES
+                    && matches!(open_change(&entry), Some(Change::UpdateIdentity(_)));
+                self.identity_races = if racing { self.identity_races + 1 } else { 0 };
+                let change =
+                    open_change(&entry).filter(|_| self.member && (!self.retried || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
                 {
@@ -1467,6 +1492,14 @@ impl Engine {
         let Some(change) = self.changes.pop_front() else {
             return;
         };
+        if matches!(change, Change::UpdateIdentity(_)) && !self.log_needs_document() {
+            // Another of this identity's devices carried the document into
+            // the log first: sent again, it would be refused as changing
+            // nothing. Its key packages, which that entry would have
+            // carried, go on their own.
+            self.publish_once_listed();
+            return self.submit_next();
+        }
         let Some(c) = &self.community else {
             self.changes.push_front(change);
             return;
@@ -1539,14 +1572,8 @@ impl Engine {
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
             self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
         }
-        let Some(c) = &self.community else { return };
-        let logged = c.members[&me].identity.document();
-        let listed = logged
-            .devices
-            .iter()
-            .any(|d| d.device_key == self.keys.device.public());
-        let behind = logged.version < self.document_version();
-        if (!listed || behind) && !self.queued_identity_update() {
+        let listed = self.log_lists_this_device();
+        if self.log_needs_document() && !self.queued_identity_update() {
             // Only devices the log lists can read channels, and a change
             // another device made (a new or removed device) reaches this
             // log from whichever of the identity's devices connects.
@@ -1554,11 +1581,8 @@ impl Engine {
                 .push_front(Change::UpdateIdentity(pb::UpdateIdentity {
                     document: Some(self.keys.document.clone()),
                 }));
-        } else if listed && !self.published {
-            self.published = true;
-            if let Some(p) = self.key_packages() {
-                self.request(Pending::Publish, Request::PublishKeyPackages(p));
-            }
+        } else {
+            self.publish_once_listed();
         }
         self.submit_next();
         // An unlisted device is refused every channel until its entry lands.
@@ -1568,6 +1592,44 @@ impl Engine {
             }
             self.sync_calls();
             self.attest_if_due();
+        }
+    }
+
+    /// Publishes this device's key packages, once, when the log lists it.
+    fn publish_once_listed(&mut self) {
+        if self.log_lists_this_device() && !self.published {
+            self.published = true;
+            if let Some(p) = self.key_packages() {
+                self.request(Pending::Publish, Request::PublishKeyPackages(p));
+            }
+        }
+    }
+
+    /// The log's document of this identity lists this device.
+    fn log_lists_this_device(&self) -> bool {
+        self.community
+            .as_ref()
+            .and_then(|c| c.members.get(&self.identity()))
+            .is_some_and(|m| {
+                m.identity
+                    .document()
+                    .devices
+                    .iter()
+                    .any(|d| d.device_key == self.keys.device.public())
+            })
+    }
+
+    /// The log should take this device's document: it doesn't list this
+    /// device, or holds an older document of this identity.
+    fn log_needs_document(&self) -> bool {
+        let logged = self
+            .community
+            .as_ref()
+            .and_then(|c| c.members.get(&self.identity()))
+            .map(|m| m.identity.document().version);
+        match logged {
+            Some(version) => !self.log_lists_this_device() || version < self.document_version(),
+            None => false,
         }
     }
 
