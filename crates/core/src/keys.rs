@@ -20,6 +20,7 @@ pub enum Purpose {
     Attestation,
     Vouch,
     Message,
+    InboxItem,
 }
 
 impl Purpose {
@@ -34,6 +35,7 @@ impl Purpose {
             Purpose::Attestation => b"comvoip.v1 attestation",
             Purpose::Vouch => b"comvoip.v1 vouch",
             Purpose::Message => b"comvoip.v1 message",
+            Purpose::InboxItem => b"comvoip.v1 inbox-item",
         }
     }
 

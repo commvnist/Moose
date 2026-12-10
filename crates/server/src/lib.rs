@@ -13,6 +13,7 @@ pub mod delivery;
 pub mod error;
 pub mod gateway;
 pub mod identity;
+pub mod inbox;
 pub mod limits;
 pub mod spaces;
 pub mod web;
@@ -24,7 +25,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use comvoip_proto::Message as _;
 use comvoip_proto::v1 as pb;
 use sqlx::PgPool;
@@ -94,6 +95,14 @@ impl Outgoing {
         )
     }
 
+    /// To one identity's signed-in devices, on space 0.
+    pub fn to_identity(
+        identity: comvoip_core::keys::PublicKey,
+        event: pb::event::Event,
+    ) -> Arc<Self> {
+        Self::new(0, event, Audience::Members([identity].into()))
+    }
+
     fn new(space: u64, event: pb::event::Event, audience: Audience) -> Arc<Self> {
         let event = pb::Event { event: Some(event) };
         let frame = pb::ServerFrame {
@@ -149,6 +158,7 @@ pub struct App {
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
     pub accounts: Accounts,
+    pub inbox: inbox::Limits,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -205,6 +215,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         events,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         accounts,
+        inbox: inbox::Limits::default(),
     });
     Ok(Started { app, claim_token })
 }
@@ -250,6 +261,25 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/vault", get(account::vault_list))
         .route("/v1/account/vault/{*item}", put(account::vault_put))
+        .route(
+            "/v1/account/settings",
+            get(inbox::settings).put(inbox::put_settings),
+        )
+        .route("/v1/inbox", get(inbox::list))
+        // Anyone's app posts to an inbox; only its owner deletes from it.
+        .route(
+            "/v1/inbox/{key}",
+            delete(inbox::delete).merge(
+                post(inbox::post)
+                    .layer(axum::extract::DefaultBodyLimit::max(inbox::MAX_POST_BYTES))
+                    .options(account::invite_preflight)
+                    .layer(axum::middleware::map_response(account::any_origin)),
+            ),
+        )
+        .route(
+            "/v1/inbox/contacts/{identity}",
+            put(inbox::put_contact).delete(inbox::delete_contact),
+        )
         .route(
             "/.well-known/comvoip/id/{name}",
             get(account::identity_document)
@@ -298,6 +328,9 @@ pub async fn serve(
             }
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
+            }
+            if let Err(e) = inbox::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring inbox items failed; retrying in an hour");
             }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");

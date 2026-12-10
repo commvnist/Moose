@@ -364,8 +364,13 @@ message Event {
     CommitOrdered commit = 5;
     StoredMessage message = 6;
     Presence presence = 7;
+    InboxChanged inbox_changed = 8;
   }
 }
+
+// Space 0, to the recipient's signed-in devices: their home inbox
+// changed; fetch it (GET /v1/inbox).
+message InboxChanged {}
 
 // Members only: who has a device connected now. Presence events keep the
 // answer current.
