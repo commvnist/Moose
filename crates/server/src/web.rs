@@ -61,8 +61,8 @@ async fn cache_found_assets(mut response: Response) -> Response {
 /// inline or foreign scripts and no framing. Connections may reach other
 /// servers, since the app joins communities hosted anywhere, but only over
 /// TLS when the page itself came over TLS. desktop/src/main.js
-/// `appHeaders` sends the same headers on the desktop app's pages; change
-/// both together.
+/// `appHeaders` and the Android app's `AppWebViewClient.HEADERS` send the
+/// same headers on the apps' pages; change all three together.
 fn security_headers(config: &Config) -> Vec<(HeaderName, HeaderValue)> {
     let connect = if config.web_origin.scheme() == "https" {
         "wss: https:"

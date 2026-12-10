@@ -3,6 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="color-scheme" content="light dark" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'" />
     <title>ComVOIP</title>
     <link rel="stylesheet" href="setup.css" />
     <script type="module" src="setup.js"></script>
@@ -21,6 +23,10 @@
         <p id="error" role="alert" hidden></p>
         <button type="submit">Continue</button>
       </form>
+      <section id="servers" hidden>
+        <h2>Your servers</h2>
+        <ul></ul>
+      </section>
     </main>
   </body>
 </html>

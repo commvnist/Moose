@@ -1,6 +1,7 @@
 // @ts-check
 // Which addresses the desktop app opens as its own pages. Shared by the
-// main process and the setup page.
+// main process and the setup page (of the Android app too, whose native
+// side has a Java twin: android/native/.../Routes.java; change both).
 
 /// The paths the web app answers itself (App.tsx `route()`).
 const APP_PATHS = new Set(["/", "/invite", "/claim", "/join"]);

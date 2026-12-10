@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The ComVOIP logo's speech bubble (web/src/App.tsx `Logo`), centred in
+     the adaptive icon's safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <group android:translateY="-4.5">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M14,18h20a4,4 0,0 1,4 4v8a4,4 0,0 1,-4 4H22l-6,5v-5h-2a4,4 0,0 1,-4 -4v-8a4,4 0,0 1,4 -4z" />
+    </group>
+</vector>

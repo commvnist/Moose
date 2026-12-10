@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="servers"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_servers">
+        <intent
+            android:action="io.github.commvnist.comvoip.SERVERS"
+            android:targetPackage="io.github.commvnist.comvoip"
+            android:targetClass="io.github.commvnist.comvoip.MainActivity" />
+    </shortcut>
+</shortcuts>

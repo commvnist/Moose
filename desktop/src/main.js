@@ -27,8 +27,9 @@ const TYPES = {
 };
 
 /// The server's own headers for the app (crates/server/src/web.rs
-/// `security_headers`): only the app's files run, and connections may
-/// reach other servers, over TLS when the page came over TLS.
+/// `security_headers`, also in the Android app's AppWebViewClient): only
+/// the app's files run, and connections may reach other servers, over TLS
+/// when the page came over TLS.
 function appHeaders(/** @type {URL} */ url) {
   const connect = url.protocol === "https:" ? "wss: https:" : "ws: wss: http: https:";
   return {

@@ -1,0 +1,132 @@
+package io.github.commvnist.comvoip;
+
+import android.content.ActivityNotFoundException;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.AssetManager;
+import android.net.Uri;
+import android.util.Log;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
+import com.getcapacitor.Bridge;
+import com.getcapacitor.BridgeWebViewClient;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Shows the web app from the app's own files under the address of the server
+ * it talks to, as the desktop app does (desktop/README.md): the page works as
+ * on the website while its code comes from this signed package, never from a
+ * server. Everything else goes to the network unchanged.
+ */
+final class AppWebViewClient extends BridgeWebViewClient {
+    /** The web app's build, under the assets Capacitor copies from www/. */
+    private static final String APP_ASSETS = "public/app/";
+
+    /**
+     * The server's own headers for the app (crates/server/src/web.rs
+     * `security_headers`, also sent by desktop/src/main.js `appHeaders`).
+     */
+    private static final Map<String, String> HEADERS = Map.of(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; "
+            + "connect-src 'self' wss: https:; img-src 'self' data: blob:; style-src 'self'; "
+            + "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "X-Content-Type-Options", "nosniff",
+        "Referrer-Policy", "no-referrer",
+        "Permissions-Policy",
+        "publickey-credentials-create=(self), publickey-credentials-get=(self), microphone=(self), camera=(), geolocation=()",
+        "Cache-Control", "no-cache"
+    );
+
+    private static final Map<String, String> TYPES = Map.of(
+        "html", "text/html",
+        "js", "text/javascript",
+        "css", "text/css",
+        "wasm", "application/wasm",
+        "svg", "image/svg+xml",
+        "json", "application/json",
+        "png", "image/png",
+        "woff2", "font/woff2"
+    );
+
+    private final Context context;
+    private final AssetManager assets;
+    private final Servers servers;
+    /** The origins the view opened app pages on; only these get the app's files. */
+    private final Set<String> appOrigins = ConcurrentHashMap.newKeySet();
+
+    AppWebViewClient(Bridge bridge, Context context, Servers servers) {
+        super(bridge);
+        this.context = context;
+        this.assets = context.getAssets();
+        this.servers = servers;
+        appOrigins.addAll(servers.list());
+    }
+
+    /** Lets the view show app pages on `url`'s server: a page the app itself opens. */
+    void allow(String url) {
+        String origin = Routes.appOrigin(url);
+        if (origin != null) appOrigins.add(origin);
+    }
+
+    @Override
+    public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+        String url = request.getUrl().toString();
+        String origin = Routes.appOrigin(url);
+        if ("GET".equals(request.getMethod()) && origin != null && appOrigins.contains(origin)) {
+            String path = request.getUrl().getPath();
+            String asset = Routes.isAppPage(url) ? "index.html" : path != null && !path.contains("..") ? path.substring(1) : null;
+            WebResourceResponse found = asset == null || asset.isEmpty() ? null : open(asset);
+            if (found != null) return found;
+        }
+        return super.shouldInterceptRequest(view, request);
+    }
+
+    /** The app's file `asset`, or null when the build has no such file. */
+    private WebResourceResponse open(String asset) {
+        InputStream stream;
+        try {
+            stream = assets.open(APP_ASSETS + asset);
+        } catch (IOException e) {
+            return null;
+        }
+        String extension = asset.substring(asset.lastIndexOf('.') + 1);
+        String type = TYPES.getOrDefault(extension, "application/octet-stream");
+        String encoding = type.startsWith("text/") || type.equals("application/json") ? "utf-8" : null;
+        return new WebResourceResponse(type, encoding, 200, "OK", HEADERS, stream);
+    }
+
+    @Override
+    public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+        String to = request.getUrl().toString();
+        if (request.isForMainFrame() && Routes.mayNavigate(view.getUrl(), to, servers.list())) {
+            allow(to);
+            return false;
+        }
+        if (request.isForMainFrame()) openOutside(request.getUrl());
+        return true;
+    }
+
+    /** Remembers a server once a link has done its job there (the app moves to "/"). */
+    @Override
+    public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+        super.doUpdateVisitedHistory(view, url, isReload);
+        if (Routes.isAppRoot(url)) servers.remember(Routes.appOrigin(url));
+    }
+
+    /** Opens a web link in the person's browser instead. */
+    private void openOutside(Uri url) {
+        String scheme = url.getScheme();
+        if (!"https".equals(scheme) && !"http".equals(scheme) && !"mailto".equals(scheme)) return;
+        try {
+            context.startActivity(new Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (ActivityNotFoundException e) {
+            Log.w("ComVOIP", "no app opens " + scheme + " links", e);
+        }
+    }
+}
