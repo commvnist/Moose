@@ -117,6 +117,7 @@ impl Delivery {
         packages: &[Vec<u8>],
         last_resort: &[u8],
     ) -> Result<(), Failure> {
+        let _gate = community.write_gate().await?;
         if !community.is_member(&session.identity).await {
             return Err(ApiError::not_a_member().into());
         }
@@ -202,6 +203,7 @@ impl Delivery {
         c: &pb::SubmitCommit,
         now: u64,
     ) -> Result<pb::CommitAccepted, Failure> {
+        let _gate = community.write_gate().await?;
         if c.commit.is_empty() || c.commit.len() + c.welcome.len() > MAX_COMMIT_BYTES {
             return Err(if c.commit.is_empty() {
                 ApiError::malformed()
@@ -463,6 +465,7 @@ impl Delivery {
             }
             .into());
         }
+        let _gate = community.write_gate().await?;
         // Control messages carry keys, never text, so reading is enough.
         let allowed = if m.control {
             community.is_reader(m.channel, &session.device)

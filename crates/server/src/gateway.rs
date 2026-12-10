@@ -165,14 +165,9 @@ impl Drop for Connected {
 /// Tells the members of the community and of every conversation the
 /// identity belongs to that it came online or went offline.
 async fn announce_presence(app: &App, identity: PublicKey, online: bool) {
-    // Announced in the community even before its identity is a member
-    // there, so a joiner is shown online from the moment it joins.
-    app.community.announce(presence(identity, online)).await;
-    for space in app.spaces.all().await {
-        if space.is_member(&identity).await {
-            space.announce(presence(identity, online)).await;
-        }
-    }
+    // Only to spaces where the identity is a member: the community's
+    // members learn nothing of who uses the server's conversations.
+    announce_where_member(app, identity, presence(identity, online)).await;
 }
 
 /// Sends `event` about `identity` to the members of each space it belongs
@@ -561,7 +556,8 @@ async fn handle(
             let Some(entry) = s.entry else {
                 return to.error(id, &ApiError::malformed(), "no entry");
             };
-            match community
+            let was_member = community.is_member(&session.identity).await;
+            let result = community
                 .submit(
                     &session.identity,
                     &session.device,
@@ -572,9 +568,16 @@ async fn handle(
                     ip,
                     now_seconds(),
                 )
-                .await
-            {
-                Ok(accepted) => to.reply(id, Reply::EntryAccepted(accepted)),
+                .await;
+            match result {
+                Ok(accepted) => {
+                    // Presence goes only to a space's members, so one who
+                    // joins on this connection is shown online from now.
+                    if !was_member && community.is_member(&session.identity).await {
+                        community.announce(presence(session.identity, true)).await;
+                    }
+                    to.reply(id, Reply::EntryAccepted(accepted))
+                }
                 Err(f) => to.failure(id, f),
             }
         }

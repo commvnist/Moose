@@ -48,6 +48,11 @@ pub struct CommunityService {
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
     deleted: std::sync::atomic::AtomicBool,
+    /// Held shared by each write outside the log (key packages, commits,
+    /// messages) from its access check to its insert, and exclusively by
+    /// the sweep's delete, so no such write lands in a deleted space.
+    /// Taken before the state lock wherever both are held.
+    writes: RwLock<()>,
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -140,6 +145,7 @@ impl CommunityService {
             views: std::sync::RwLock::new(tracker),
             events,
             deleted: std::sync::atomic::AtomicBool::new(false),
+            writes: RwLock::new(()),
         })
     }
 
@@ -161,16 +167,31 @@ impl CommunityService {
             .is_none_or(|c| c.members.is_empty())
     }
 
+    /// Holds off the sweep's delete until dropped: take it before a
+    /// write's access check and keep it through the insert. Refused once
+    /// the space is deleted.
+    pub async fn write_gate(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ApiError> {
+        let gate = self.writes.read().await;
+        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                "This conversation no longer exists.",
+            ));
+        }
+        Ok(gate)
+    }
+
     pub async fn is_founded(&self) -> bool {
         self.state.read().await.is_some()
     }
 
     /// Deletes this conversation's space and everything stored for it, if
     /// everyone has left it, or it was never founded and `stale` (made
-    /// over a day ago). Judged and done under the state's write lock, so
-    /// no entry lands between; reads and writes outside the log need a
-    /// member, and there is none. True if deleted.
+    /// over a day ago). Judged and done under the state's write lock and
+    /// the write gate ([`CommunityService::write_gate`]), so neither an
+    /// entry nor any other write lands between. True if deleted.
     pub async fn delete_if_unused(&self, stale: bool) -> Result<bool, ServerError> {
+        let _writes = self.writes.write().await;
         let guard = self.state.write().await;
         let unused = match guard.as_ref() {
             None => stale,

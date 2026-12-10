@@ -311,3 +311,55 @@ async fn a_conversation_members_new_document_reaches_the_conversation() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_community_hears_nothing_of_who_signs_in_for_conversations() {
+    let (server, _alice, mut a, bob, b, space) = group_with_bob().await;
+    drop(b);
+    let (_b, ready) = Client::login(&server, &bob).await;
+    assert!(!ready.member);
+    let stranger = Person::new();
+    let (_s, _) = Client::login(&server, &stranger).await;
+    a.events.clear();
+    // Bob's presence may come in the conversation; none comes in the
+    // community, of Bob or the stranger.
+    let quiet = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    while let Ok(frame) = tokio::time::timeout_at(quiet, a.frame()).await {
+        if let Frame::Event(e) = frame
+            && let Some(pb::event::Event::Presence(p)) = e.event
+        {
+            let about = [bob.id().to_vec(), stranger.id().to_vec()];
+            assert!(
+                a.frame_spaces.last() == Some(&space) || !about.contains(&p.identity),
+                "presence of a non-member in the community"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_waits_for_a_write_under_way_and_later_writes_find_the_space_gone() {
+    let (server, alice, mut a, bob, mut b, space) = group_with_bob().await;
+    for (client, person) in [(&mut a, &alice), (&mut b, &bob)] {
+        let leave = client
+            .entry(&person.identity, Change::Leave(pb::Leave {}))
+            .await;
+        client.submit(leave).await.unwrap();
+    }
+    let service = server.app.spaces.get(space).await.unwrap();
+    // A write that passed its access check before the last member left.
+    let gate = service.write_gate().await.unwrap();
+    let app = server.app.clone();
+    let sweep = tokio::spawn(async move { app.spaces.sweep().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces WHERE id = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "deleted while a write was under way");
+    drop(gate);
+    sweep.await.unwrap();
+    assert!(server.app.spaces.get(space).await.is_none());
+    assert!(service.write_gate().await.is_err());
+}
