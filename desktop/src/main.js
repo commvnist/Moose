@@ -1,0 +1,296 @@
+// @ts-check
+// The ComVOIP desktop app. It shows the web app from its own files under
+// the address of the server it talks to, so the page works exactly as on
+// the website while its code comes from this signed package, never from a
+// server (docs/adr/0001-technology-stack.md, "the end-to-end guarantee").
+// Everything else (the API, other servers, the WebSocket) goes to the
+// network unchanged.
+
+import { app, BrowserWindow, dialog, Menu, protocol, session, shell } from "electron";
+import { readdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { isAppOrigin, isAppPage, mayNavigate } from "./setup/routes.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const SETUP_URL = "comvoip://setup/index.html";
+
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+  ".png": "image/png",
+  ".woff2": "font/woff2",
+};
+
+/// The server's own headers for the app (crates/server/src/web.rs
+/// `security_headers`): only the app's files run, and connections may
+/// reach other servers, over TLS when the page came over TLS.
+function appHeaders(/** @type {URL} */ url) {
+  const connect = url.protocol === "https:" ? "wss: https:" : "ws: wss: http: https:";
+  return {
+    "content-security-policy":
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; " +
+      `connect-src 'self' ${connect}; img-src 'self' data: blob:; style-src 'self'; ` +
+      "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "permissions-policy":
+      "publickey-credentials-create=(self), publickey-credentials-get=(self), microphone=(self), camera=(), geolocation=()",
+  };
+}
+
+const SETUP_HEADERS = {
+  "content-security-policy":
+    "default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
+
+/// The files under `dir`, by the path they are served at ("/assets/x.js").
+/** @returns {Promise<Map<string, string>>} */
+async function filesOf(/** @type {string} */ dir, prefix = "") {
+  const files = new Map();
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      for (const [served, file] of await filesOf(full, `${prefix}/${entry.name}`)) files.set(served, file);
+    } else if (entry.isFile()) {
+      files.set(`${prefix}/${entry.name}`, full);
+    }
+  }
+  return files;
+}
+
+async function respond(/** @type {string} */ file, /** @type {Record<string, string>} */ headers) {
+  const type = TYPES[/** @type {keyof typeof TYPES} */ (path.extname(file))] ?? "application/octet-stream";
+  return new Response(await readFile(file), { headers: { "content-type": type, "cache-control": "no-cache", ...headers } });
+}
+
+/// The servers the app finished opening a link on, latest first: each
+/// holds an account of this person's (its keys live under its origin).
+/// The latest opens at start; File lists them all.
+/** @type {string[]} */
+let servers = [];
+const statePath = () => path.join(app.getPath("userData"), "state.json");
+
+async function loadServers() {
+  let saved;
+  try {
+    saved = JSON.parse(await readFile(statePath(), "utf8")).servers;
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") {
+      console.error(`couldn't read the saved servers (${statePath()}), starting without them: ${error}`);
+    }
+    return;
+  }
+  servers = (Array.isArray(saved) ? saved : []).flatMap((origin) => {
+    try {
+      const url = new URL(origin);
+      return isAppOrigin(url) && url.origin === origin ? [origin] : [];
+    } catch {
+      return [];
+    }
+  });
+  for (const origin of servers) appOrigins.add(origin);
+}
+
+/// Saves run one after another, each written whole beside the file and
+/// then renamed over it, so a crash mid-write keeps the previous list.
+let saving = Promise.resolve();
+
+function rememberServer(/** @type {string} */ origin) {
+  if (servers[0] === origin) return;
+  servers = [origin, ...servers.filter((o) => o !== origin)];
+  const text = JSON.stringify({ servers });
+  saving = saving
+    .then(() => writeFile(`${statePath()}.tmp`, text))
+    .then(() => rename(`${statePath()}.tmp`, statePath()))
+    .catch((error) => console.error(`couldn't save the servers to open next time (${statePath()}): ${error}`));
+  menu();
+}
+
+/// Opens an address in the person's browser instead: web links in chat.
+function openOutside(/** @type {string} */ href) {
+  let url;
+  try {
+    url = new URL(href);
+  } catch {
+    return;
+  }
+  if (url.protocol === "https:" || url.protocol === "http:" || url.protocol === "mailto:") {
+    shell.openExternal(url.href).catch((error) => console.error(`couldn't open ${url.origin} in the browser: ${error}`));
+  }
+}
+
+function guard(/** @type {Electron.WebContents} */ contents) {
+  contents.setWindowOpenHandler(({ url }) => {
+    openOutside(url);
+    return { action: "deny" };
+  });
+  contents.on("will-attach-webview", (event) => event.preventDefault());
+  const check = (/** @type {Electron.Event<Electron.WebContentsWillNavigateEventParams>} */ event, outside = true) => {
+    let allowed = false;
+    try {
+      allowed = mayNavigate(new URL(contents.getURL()), new URL(event.url));
+    } catch {
+      allowed = false;
+    }
+    if (allowed) {
+      appOrigins.add(new URL(event.url).origin);
+    } else {
+      event.preventDefault();
+      if (outside) openOutside(event.url);
+    }
+  };
+  contents.on("will-navigate", (event) => check(event));
+  contents.on("will-redirect", (event) => check(event, false));
+  contents.on("did-navigate-in-page", (_event, href) => {
+    const url = new URL(href);
+    // The app moves to "/" once a link has done its job (App.tsx `forgetLink`).
+    if (isAppPage(url) && url.pathname === "/") rememberServer(url.origin);
+  });
+}
+
+/// The origins the window has opened app pages on. Only these get the
+/// app's files; a request anywhere else goes to the network untouched.
+const appOrigins = new Set();
+
+async function serveApp(/** @type {Electron.Session} */ ses) {
+  const webDir = path.join(here, "..", "web");
+  const web = await filesOf(webDir).catch((error) => {
+    throw new Error(`The app's pages are missing from ${webDir} (${error.code ?? error}). Build them with \`npm run web\`.`);
+  });
+  const setup = await filesOf(path.join(here, "setup"));
+
+  /** @param {Request} request */
+  const handle = (request) => {
+    const url = new URL(request.url);
+    if (request.method === "GET" && appOrigins.has(url.origin)) {
+      const file = isAppPage(url) ? web.get("/index.html") : web.get(url.pathname);
+      if (file) return respond(file, appHeaders(url));
+    }
+    return ses.fetch(request, { bypassCustomProtocolHandlers: true });
+  };
+  ses.protocol.handle("https", handle);
+  ses.protocol.handle("http", handle);
+  ses.protocol.handle("comvoip", (request) => {
+    const url = new URL(request.url);
+    const file = url.host === "setup" ? setup.get(url.pathname) : undefined;
+    return file ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
+  });
+
+  // Copying an invite link or recovery key is the only permission the app uses.
+  ses.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write"));
+  ses.setPermissionCheckHandler((_contents, permission) => permission === "clipboard-sanitized-write");
+}
+
+/// Shows `url` in the window, opening one if there is none (macOS keeps
+/// running without windows).
+/** @type {(url: string) => void} */
+let show = () => {};
+
+function menu() {
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const serverItems = servers.map((origin) => ({ label: `Open ${new URL(origin).host}`, click: () => show(`${origin}/`) }));
+  /** @type {Electron.MenuItemConstructorOptions[]} */
+  const template = [
+    ...(process.platform === "darwin" ? [{ role: /** @type {const} */ ("appMenu") }] : []),
+    {
+      label: "File",
+      submenu: [
+        { label: "Open Invite Link…", accelerator: "CmdOrCtrl+O", click: () => show(SETUP_URL) },
+        ...(serverItems.length ? [{ type: /** @type {const} */ ("separator") }, ...serverItems] : []),
+        { type: "separator" },
+        process.platform === "darwin" ? { role: "close" } : { role: "quit" },
+      ],
+    },
+    { role: "editMenu" },
+    {
+      label: "View",
+      submenu: [
+        { role: "reload" },
+        ...(app.isPackaged ? [] : [{ role: /** @type {const} */ ("toggleDevTools") }]),
+        { type: "separator" },
+        { role: "resetZoom" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+      ],
+    },
+    { role: "windowMenu" },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+protocol.registerSchemesAsPrivileged([{ scheme: "comvoip", privileges: { standard: true, secure: true } }]);
+app.enableSandbox();
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  /** @type {BrowserWindow | null} */
+  let win = null;
+  const open = (/** @type {string} */ url) => {
+    win = new BrowserWindow({
+      width: 1200,
+      height: 800,
+      minWidth: 420,
+      minHeight: 520,
+      title: "ComVOIP",
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        nodeIntegrationInWorker: false,
+        webviewTag: false,
+        navigateOnDragDrop: false,
+        safeDialogs: true,
+      },
+    });
+    win.once("ready-to-show", () => win?.show());
+    win.on("closed", () => (win = null));
+    win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`));
+  };
+  show = (url) => (win ? win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`)) : open(url));
+  const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
+
+  app.on("web-contents-created", (_event, contents) => guard(contents));
+  // Spell checking can download its dictionaries from Google on Linux and
+  // Windows, which would tell a third party who runs the app; macOS checks
+  // spelling on the device. Off before the session's first download.
+  app.on("session-created", (ses) => {
+    if (process.platform !== "darwin") {
+      ses.setSpellCheckerEnabled(false);
+      ses.setSpellCheckerLanguages([]);
+    }
+  });
+  app.on("second-instance", () => {
+    if (win?.isMinimized()) win.restore();
+    win?.focus();
+  });
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit();
+  });
+  app.on("activate", () => {
+    if (!win) open(start());
+  });
+  app
+    .whenReady()
+    .then(async () => {
+      await serveApp(session.defaultSession);
+      await loadServers();
+      menu();
+      open(start());
+    })
+    .catch((error) => {
+      console.error(error);
+      dialog.showErrorBox("ComVOIP couldn't start", String(error.message ?? error));
+      app.exit(1);
+    });
+}

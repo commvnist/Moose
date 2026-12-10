@@ -1,0 +1,182 @@
+// The desktop app from its first start to people chatting, driven as
+// people use it, against a real server.
+
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
+
+const ORIGIN = `http://localhost:${PORT}`;
+const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
+const DB = process.env.E2E_DB ?? "comvoip_desktop";
+/// The entry script of the app's own build; the server's website build has another.
+const PACKAGED_ENTRY = readFileSync(path.resolve(import.meta.dirname, "../web/index.html"), "utf8").match(
+  /<script type="module"[^>]* src="([^"]+)"/,
+)![1];
+
+/// The entry script the page runs.
+function entry(page: Page) {
+  return page.locator('script[type="module"]').getAttribute("src");
+}
+
+/// The app as one person's computer runs it: its own settings folder,
+/// kept across restarts.
+async function launch(home: string): Promise<{ app: ElectronApplication; page: Page }> {
+  const app = await electron.launch({
+    args: ["."],
+    cwd: path.resolve(import.meta.dirname, ".."),
+    env: { ...process.env, XDG_CONFIG_HOME: home },
+  });
+  // Links the app opens in the browser are recorded instead.
+  await app.evaluate(({ shell }) => {
+    const opened: string[] = [];
+    Object.assign(globalThis, { opened });
+    shell.openExternal = async (url: string) => void opened.push(url);
+  });
+  return { app, page: await app.firstWindow() };
+}
+
+function opened(app: ElectronApplication): Promise<string[]> {
+  return app.evaluate(() => (globalThis as unknown as { opened: string[] }).opened);
+}
+
+/// The setup link of the server at `origin`, named `domain`, on `db`.
+function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
+  const out = execFileSync("../target/debug/comvoipd", ["claim-link"], {
+    env: {
+      ...process.env,
+      COMVOIP_DATABASE_URL: `${process.env.COMVOIP_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`,
+      COMVOIP_DOMAIN: domain,
+    },
+  }).toString();
+  const token = out.match(/claim#(\S+)/)?.[1];
+  if (!token) throw new Error(`no setup link in: ${out}`);
+  return `${origin}/claim#${token}`;
+}
+
+/// Clicks File › `label`, as the person would.
+async function fileMenu(app: ElectronApplication, label: string) {
+  const found = await app.evaluate(({ Menu }, label) => {
+    const item = Menu.getApplicationMenu()
+      ?.items.find((i) => i.label === "File")
+      ?.submenu?.items.find((i) => i.label === label);
+    item?.click();
+    return Boolean(item);
+  }, label);
+  expect(found, `File › ${label}`).toBe(true);
+}
+
+function log(page: Page) {
+  return page.getByRole("log", { name: "Messages in general" });
+}
+
+async function send(page: Page, text: string) {
+  const box = page.getByRole("textbox", { name: "Message #general" });
+  await box.fill(text);
+  await box.press("Enter");
+}
+
+test.describe.serial("the desktop app", () => {
+  const ownerHome = mkdtempSync(path.join(tmpdir(), "comvoip-owner-"));
+  let owner: { app: ElectronApplication; page: Page };
+  let erin: { app: ElectronApplication; page: Page };
+  let invite: string;
+
+  test.afterAll(async () => {
+    await owner?.app.close();
+    await erin?.app.close();
+  });
+
+  test("first start asks for a link and founds the community from the setup link, with a password", async () => {
+    owner = await launch(ownerHome);
+    const { page } = owner;
+    await expect(page.getByRole("heading", { name: "Welcome to ComVOIP" })).toBeVisible();
+    await page.getByLabel("Invite or setup link").fill("chat.example");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("alert")).toContainText("isn't an invite link");
+
+    await page.getByLabel("Invite or setup link").fill(setupLink());
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByLabel("Community name").fill("Book club");
+    await page.getByLabel("What should people call you?").fill("Ada");
+    // The app's own build asks for a password straight away: these pages
+    // came from the app's files, not the server's.
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    expect(page.url()).toBe(`${ORIGIN}/`);
+
+    await page.getByRole("button", { name: "Invite people" }).click();
+    invite = await page.getByLabel("Community invite link").inputValue();
+    expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#`));
+    await page.getByRole("button", { name: "Close" }).click();
+    await send(page, "the club starts here");
+    await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
+  });
+
+  test("the page has no reach into the computer and runs under the app's policy", async () => {
+    const { page } = owner;
+    expect(await page.evaluate(() => [typeof (globalThis as { require?: unknown }).require, typeof (globalThis as { process?: unknown }).process])).toEqual([
+      "undefined",
+      "undefined",
+    ]);
+    const policy = await page.evaluate(() => fetch("/").then((r) => r.headers.get("content-security-policy")));
+    expect(policy).toContain("script-src 'self' 'wasm-unsafe-eval'");
+    expect(policy).toContain("frame-ancestors 'none'");
+  });
+
+  test("web links open in the browser and the app stays put", async () => {
+    const { app, page } = owner;
+    await page.evaluate(() => window.open("https://news.example/story"));
+    await page.evaluate(() => location.assign("https://news.example/"));
+    await expect.poll(() => opened(app)).toEqual(["https://news.example/story", "https://news.example/"]);
+    expect(await page.evaluate(() => location.href)).toBe(`${ORIGIN}/`);
+    // Playwright keeps waiting on the navigation the app refused; a reload
+    // settles it, and shows the app still signed in.
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+  });
+
+  test("a second person joins from the invite link and they chat", async () => {
+    erin = await launch(mkdtempSync(path.join(tmpdir(), "comvoip-erin-")));
+    const { page } = erin;
+    await page.getByLabel("Invite or setup link").fill(invite);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByLabel("What should people call you?").fill("Erin");
+    await page.getByLabel("Choose a password").fill("battery staple horse");
+    await page.getByRole("button", { name: "Join Book club" }).click();
+    await send(page, "hello from the desktop");
+    await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 60_000 });
+    await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
+  });
+
+  test("after a restart the app opens straight into the community", async () => {
+    await owner.app.close();
+    owner = await launch(ownerHome);
+    await expect(owner.page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 30_000 });
+    expect(await entry(owner.page)).toBe(PACKAGED_ENTRY);
+  });
+
+  test("an account on a second server leaves the first one a menu item away", async () => {
+    const { app, page } = owner;
+    await fileMenu(app, "Open Invite Link…");
+    await page.getByLabel("Invite or setup link").fill(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByLabel("Community name").fill("Chess club");
+    await page.getByLabel("What should people call you?").fill("Ada");
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+
+    await app.close();
+    owner = await launch(ownerHome);
+    await expect(owner.page.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+    await fileMenu(owner.app, `Open localhost:${PORT}`);
+    await expect(owner.page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 30_000 });
+    expect(await entry(owner.page)).toBe(PACKAGED_ENTRY);
+  });
+});
