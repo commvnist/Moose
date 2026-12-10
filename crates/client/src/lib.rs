@@ -151,8 +151,9 @@ pub enum Event {
         channel: Id,
         id: u64,
     },
-    /// The server refused this identity's join or founding: it is not a
-    /// member, and the same intent will be refused again.
+    /// The server answered this identity's join or founding with an error
+    /// while it is not a member (a join beaten by another entry is signed
+    /// again once first): nothing of the join is kept.
     AdmissionRefused {
         message: String,
     },
@@ -905,6 +906,15 @@ impl Engine {
                     self.retried = true;
                     self.changes.push_front(change);
                     self.fetch_entries();
+                } else if matches!(open_change(&entry), Some(Change::Join(_)))
+                    && !self.member
+                    && !self.retried
+                    && code == ErrorCode::StaleHead
+                {
+                    // Another entry landed between the head and the join:
+                    // sign it once more on the new head.
+                    self.retried = true;
+                    self.request(Pending::Head, Request::GetHead(pb::GetHead {}));
                 } else {
                     self.retried = false;
                     self.changes.clear();

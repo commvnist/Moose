@@ -349,6 +349,12 @@ function handle(c: Conn, events: EngineEvent[]) {
         changed = true;
         break;
       case "failed":
+        if (c.joining && !c.reached) {
+          // The server refused the sign-in itself (a limit, a ban): say
+          // what it said, and keep nothing.
+          fail(c, event.message);
+          return;
+        }
         screen.notice = event.message;
         screen.failures += 1;
         if (event.channel !== null) {

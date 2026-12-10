@@ -50,15 +50,35 @@ function setupLink(db = DB, domain = "localhost", origin = ORIGIN): string {
   return `${origin}/claim#${token}`;
 }
 
+function sql(statement: string): string {
+  return execFileSync("psql", [databaseUrl(DB), "-tAc", statement]).toString();
+}
+
+/// Uses up this machine's sign-in allowance on the second server, as a
+/// flood of bare sign-in requests would.
+async function exhaustSignIns() {
+  const url = `ws://127.0.0.1:${PORT_B}/v1/gateway`;
+  await Promise.all(
+    Array.from(
+      { length: 25 },
+      () =>
+        new Promise<void>((done) => {
+          const ws = new WebSocket(url);
+          ws.binaryType = "arraybuffer";
+          // ClientFrame { request_id: 1, auth: {} }
+          ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
+          ws.onmessage = () => ws.close();
+          ws.onclose = () => done();
+          ws.onerror = () => done();
+        }),
+    ),
+  );
+}
+
 /// The version of an account's sealed server list on the first server:
 /// the server sees only that it changed.
 function serverListVersion(name: string): number {
-  const out = execFileSync("psql", [
-    databaseUrl(DB),
-    "-tAc",
-    `SELECT version FROM vault_items WHERE name = '${name}' AND item = 'servers'`,
-  ]).toString();
-  return Number(out.trim());
+  return Number(sql(`SELECT version FROM vault_items WHERE name = '${name}' AND item = 'servers'`).trim());
 }
 
 async function send(page: Page, text: string) {
@@ -83,6 +103,7 @@ test.describe.serial("a community from its setup link", () => {
   let erin: Page;
   let sam: Page;
   let invite: string;
+  let goInvite: string;
 
   test("the setup link founds the community with one passkey prompt", async ({ browser }) => {
     owner = (await person(browser)).page;
@@ -309,7 +330,7 @@ test.describe.serial("a community from its setup link", () => {
     await bea.getByRole("button", { name: "Create community" }).click();
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await bea.getByRole("button", { name: "Invite people" }).click();
-    const goInvite = await bea.getByLabel("Community invite link").inputValue();
+    goInvite = await bea.getByLabel("Community invite link").inputValue();
     expect(goInvite).toMatch(new RegExp(`^${ORIGIN_B}/invite#`));
     await bea.getByRole("button", { name: "Close" }).click();
     await expect(log(bea).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
@@ -373,6 +394,14 @@ test.describe.serial("a community from its setup link", () => {
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+
+    // A session unused for 30 days lapses; the list then can't be saved,
+    // and the app says so instead of failing quietly.
+    sql(`UPDATE account_sessions SET expires_at = now() - interval '1 day' WHERE name = 'ada'`);
+    await owner.reload();
+    await expect(owner.getByRole("status").filter({ hasText: "can't be saved to your account" })).toBeVisible({
+      timeout: 30_000,
+    });
   });
 
   test("an invite to a server that can't be reached says so and adds nothing", async () => {
@@ -387,6 +416,20 @@ test.describe.serial("a community from its setup link", () => {
     const join = owner.getByRole("dialog", { name: "Join a server" });
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
+    await join.getByRole("button", { name: "Not now" }).click();
+    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+  });
+
+  test("a server that refuses the sign-in says why, and nothing is kept", async () => {
+    const rail = owner.getByRole("navigation", { name: "Servers" });
+    await rail.getByRole("button", { name: "Add a server" }).click();
+    await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(goInvite);
+    await owner.getByRole("button", { name: "Continue" }).click();
+    const join = owner.getByRole("dialog", { name: "Join Go club" });
+    await expect(join).toContainText("has 1 member");
+    await exhaustSignIns();
+    await join.getByRole("button", { name: "Join Go club" }).click();
+    await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
     await join.getByRole("button", { name: "Not now" }).click();
     await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
   });

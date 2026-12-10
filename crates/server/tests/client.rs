@@ -60,6 +60,9 @@ struct Double {
     drop_control: bool,
     /// Entries the device gave back, with a vouch.
     relays: usize,
+    /// This many submits that make the device a reader (a join) are
+    /// answered as if another entry had landed first.
+    stale_joins: usize,
 }
 
 impl Double {
@@ -182,6 +185,15 @@ impl Peer {
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
                     self.engine
                         .receive(&refuse(ErrorCode::Internal).encode_to_vec(), self.clock())
+                        .unwrap();
+                    continue;
+                }
+                Some(Request::SubmitEntry(s))
+                    if s.key_packages.is_some() && self.double.stale_joins > 0 =>
+                {
+                    self.double.stale_joins -= 1;
+                    self.engine
+                        .receive(&refuse(ErrorCode::StaleHead).encode_to_vec(), self.clock())
                         .unwrap();
                     continue;
                 }
@@ -406,6 +418,33 @@ async fn a_wrong_invite_is_refused_and_leaves_no_member() {
         },
     )
     .await;
+    peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await;
+    assert!(!peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn a_join_beaten_by_another_entry_is_signed_again_on_the_new_head() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.double.stale_joins = 1;
+    alongside(&mut owner_peer, peer.ready(general)).await;
+    assert!(peer.engine.is_member());
+    assert!(
+        !peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::AdmissionRefused { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_join_beaten_twice_is_refused_rather_than_retried_forever() {
+    let (server, _owner, _owner_peer, _) = set_up().await;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.double.stale_joins = 2;
     peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await;
     assert!(!peer.engine.is_member());
