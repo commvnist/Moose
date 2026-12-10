@@ -165,7 +165,7 @@ impl Calls {
         self.livekit.is_some()
     }
 
-    fn unavailable() -> ApiError {
+    pub fn unavailable() -> ApiError {
         ApiError::new(
             ErrorCode::Unavailable,
             "Voice isn't available on this server right now. Text keeps working.",

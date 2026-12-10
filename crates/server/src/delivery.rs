@@ -362,7 +362,18 @@ impl Delivery {
         .bind(sp(community))
         .execute(&mut *tx)
         .await
-        .map_err(ServerError::from)?;
+        .map_err(|e| {
+            // Two processes ordering a group's first commit at once both
+            // find no row to lock; the second meets the first's commit
+            // here, and has lost the race as at any other epoch.
+            if e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation())
+            {
+                Failure::from(stale_epoch(epoch + 1))
+            } else {
+                ServerError::from(e).into()
+            }
+        })?;
         tx.commit().await.map_err(ServerError::from)?;
         let event = pb::CommitOrdered {
             channel: c.channel,
@@ -739,6 +750,14 @@ impl Delivery {
     pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
         sqlx::query(
             "DELETE FROM group_commits WHERE created_at < now() - make_interval(days => $1)",
+        )
+        .bind(COMMIT_DAYS)
+        .execute(&self.pool)
+        .await?;
+        // A call's commits go when it ends; these are of calls never read
+        // as ended (LiveKit down for a month).
+        sqlx::query(
+            "DELETE FROM call_commits WHERE created_at < now() - make_interval(days => $1)",
         )
         .bind(COMMIT_DAYS)
         .execute(&self.pool)

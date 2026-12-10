@@ -646,6 +646,11 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
+        // A call group's commits are deleted when LiveKit reads its call
+        // ended; without LiveKit there is no call to end.
+        Request::SubmitCommit(c) if c.call && !app.calls.available() => {
+            to.failure(id, crate::calls::Calls::unavailable().into())
+        }
         Request::SubmitCommit(c) => {
             match app
                 .delivery

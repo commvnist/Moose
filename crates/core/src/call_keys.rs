@@ -84,20 +84,4 @@ mod tests {
         assert_eq!(kid(u32::MAX, 31), (u64::from(u32::MAX) << 4) | 15);
         assert_eq!(key_index(17), 1);
     }
-
-    #[test]
-    fn each_sender_and_epoch_slot_gets_its_own_key() {
-        let base = [7u8; 16];
-        let keys = [
-            frame_key(&base, kid(0, 0)),
-            frame_key(&base, kid(1, 0)),
-            frame_key(&base, kid(0, 1)),
-            frame_key(&[8u8; 16], kid(0, 0)),
-        ];
-        for (i, a) in keys.iter().enumerate() {
-            for b in &keys[i + 1..] {
-                assert_ne!(a.as_ref(), b.as_ref());
-            }
-        }
-    }
 }

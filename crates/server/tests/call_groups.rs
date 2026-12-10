@@ -163,7 +163,8 @@ async fn hears_call_commit(client: &mut Client, wait: Duration) -> Option<pb::Co
 
 #[tokio::test]
 async fn a_call_groups_commits_are_ordered_from_and_told_to_only_members_who_may_connect() {
-    let (server, owner, mut owner_client) = founded().await;
+    let rooms = empty_room_service().await;
+    let (server, owner, mut owner_client) = founded_with_rooms(&rooms).await;
     let lounge = create_channel(&mut owner_client, &owner, pb::ChannelKind::Voice, "Lounge").await;
     let (bob, mut bob_client) = member_joins(&server, &owner, &mut owner_client, b"bob").await;
     let (carol, mut carol_client) =
@@ -252,7 +253,8 @@ async fn a_call_groups_commits_are_ordered_from_and_told_to_only_members_who_may
 
 #[tokio::test]
 async fn a_channel_without_calls_has_no_call_group() {
-    let (_server, owner, mut owner_client) = founded().await;
+    let rooms = empty_room_service().await;
+    let (_server, owner, mut owner_client) = founded_with_rooms(&rooms).await;
     let general = create_channel(&mut owner_client, &owner, pb::ChannelKind::Text, "general").await;
     let entries = owner_client.entries().await.unwrap();
     let state = Community::replay(&entries).unwrap();
@@ -280,24 +282,32 @@ async fn a_channel_without_calls_has_no_call_group() {
 }
 
 /// A stand-in for LiveKit's room service with no rooms, whose
-/// ListParticipants answers an empty room once `release` is notified (at
-/// once when `hold` is false). Counts the ListParticipants asked.
-async fn empty_room_service(hold: bool) -> (u16, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
+/// ListParticipants answers an empty room, while `holding` is set only
+/// once `release` is notified. Counts the ListParticipants asked.
+struct RoomService {
+    port: u16,
+    asked: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+    holding: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn empty_room_service() -> RoomService {
     use axum::routing::post;
     let asked = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(tokio::sync::Notify::new());
-    let (counter, released) = (asked.clone(), release.clone());
+    let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (counter, released, held) = (asked.clone(), release.clone(), holding.clone());
     let app = axum::Router::new().route(
         "/twirp/livekit.RoomService/{method}",
         post(
             move |axum::extract::Path(method): axum::extract::Path<String>| {
-                let (counter, released) = (counter.clone(), released.clone());
+                let (counter, released, held) = (counter.clone(), released.clone(), held.clone());
                 async move {
                     match method.as_str() {
                         "ListRooms" => axum::Json(json!({ "rooms": [] })),
                         "ListParticipants" => {
                             counter.fetch_add(1, Ordering::SeqCst);
-                            if hold {
+                            if held.load(Ordering::SeqCst) {
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(10),
                                     released.notified(),
@@ -315,7 +325,18 @@ async fn empty_room_service(hold: bool) -> (u16, Arc<AtomicUsize>, Arc<tokio::sy
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (port, asked, release)
+    RoomService {
+        port,
+        asked,
+        release,
+        holding,
+    }
+}
+
+/// A community whose server reaches `rooms` as its LiveKit.
+async fn founded_with_rooms(rooms: &RoomService) -> (TestServer, Person, Client) {
+    let port = rooms.port;
+    founded_with(|config| config.livekit = Some(stand_in(port))).await
 }
 
 fn stand_in(port: u16) -> LiveKitConfig {
@@ -350,9 +371,8 @@ async fn call_with_bob(
 
 #[tokio::test]
 async fn an_ended_call_takes_only_a_new_group_never_more_of_the_old() {
-    let (port, _asked, _release) = empty_room_service(false).await;
-    let (server, owner, mut owner_client) =
-        founded_with(|config| config.livekit = Some(stand_in(port))).await;
+    let rooms = empty_room_service().await;
+    let (server, owner, mut owner_client) = founded_with_rooms(&rooms).await;
     let lounge = create_channel(&mut owner_client, &owner, pb::ChannelKind::Voice, "Lounge").await;
     let (me, mut old, readers) = call_with_bob(&server, &owner, &mut owner_client, lounge).await;
 
@@ -403,43 +423,119 @@ async fn an_ended_call_takes_only_a_new_group_never_more_of_the_old() {
     );
 }
 
+/// Reads `lounge`'s call from the stand-in now.
+async fn read_room(server: &TestServer, lounge: u64) {
+    server
+        .app
+        .calls
+        .refresh_room(&server.app, &server.app.community, lounge)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_call_read_as_empty_before_its_group_moved_keeps_the_group() {
-    let (port, asked, release) = empty_room_service(true).await;
-    let (server, owner, mut owner_client) =
-        founded_with(|config| config.livekit = Some(stand_in(port))).await;
+    let rooms = empty_room_service().await;
+    let (server, owner, mut owner_client) = founded_with_rooms(&rooms).await;
     let lounge = create_channel(&mut owner_client, &owner, pb::ChannelKind::Voice, "Lounge").await;
-    let (bob, _bob_client) = member_joins(&server, &owner, &mut owner_client, b"bob").await;
-    let readers = call_readers(&mut owner_client, lounge).await;
+    let (me, _first_call, readers) =
+        call_with_bob(&server, &owner, &mut owner_client, lounge).await;
+    // That call ends, so the channel's row stays for the next one.
+    read_room(&server, lounge).await;
 
-    // LiveKit is read (an empty room) before the call's first commit, but
-    // the reading is stored only after it.
+    // LiveKit is read (an empty room) before the next call's first
+    // commit, but the reading is stored only after it.
+    rooms.holding.store(true, Ordering::SeqCst);
+    rooms.asked.store(0, Ordering::SeqCst);
     let reading = {
         let app = server.app.clone();
         tokio::spawn(async move { app.calls.refresh_room(&app, &app.community, lounge).await })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        while asked.load(Ordering::SeqCst) == 0 {
+        while rooms.asked.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("the room is being read");
-    let me = device(&owner);
-    let mut group = me.create_call_group(lounge, 0, readers.head).unwrap();
-    let add = reconcile(&me, &mut group, &readers, &[&device(&bob)]);
+    let mut second = me.create_call_group(lounge, 1, readers.head).unwrap();
+    let first = me
+        .reconcile(&mut second, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
     accepted(
         owner_client
-            .request(submit(lounge, 0, &add, readers.head.sequence, true))
+            .request(submit(lounge, 1, &first, readers.head.sequence, true))
             .await,
     );
-    release.notify_one();
+    rooms.release.notify_one();
     reading.await.unwrap().unwrap();
 
     let page = commits(&mut owner_client, lounge, true).await.unwrap();
     assert_eq!(
         (page.commits.len(), page.epoch, page.start),
-        (1, 1, 0),
-        "a call that began after the reading keeps its group"
+        (1, 2, 1),
+        "a call that began again after the reading keeps its group"
+    );
+}
+
+#[tokio::test]
+async fn a_first_commit_that_loses_a_race_between_processes_is_told_it_is_stale() {
+    let rooms = empty_room_service().await;
+    let (server, owner, mut owner_client) = founded_with_rooms(&rooms).await;
+    let lounge = create_channel(&mut owner_client, &owner, pb::ChannelKind::Voice, "Lounge").await;
+    let readers = call_readers(&mut owner_client, lounge).await;
+    // What another process leaves when both read no row before either
+    // wrote: its commit at epoch 0 stored, while this one still takes the
+    // group to be at epoch 0.
+    sqlx::query(
+        "INSERT INTO call_groups (space, channel, epoch, head_sequence, start_epoch) VALUES (0, $1, 0, 0, 0)",
+    )
+    .bind(lounge as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO call_commits (space, channel, epoch, commit, head_sequence) VALUES (0, $1, 0, $2, 0)",
+    )
+    .bind(lounge as i64)
+    .bind(vec![0u8])
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let me = device(&owner);
+    let mut group = me.create_call_group(lounge, 0, readers.head).unwrap();
+    let first = me
+        .reconcile(&mut group, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        refused(
+            owner_client
+                .request(submit(lounge, 0, &first, readers.head.sequence, true))
+                .await
+        ),
+        ErrorCode::StaleEpoch
+    );
+}
+
+#[tokio::test]
+async fn a_server_without_livekit_orders_no_call_group() {
+    let (_server, owner, mut owner_client) = founded().await;
+    let lounge = create_channel(&mut owner_client, &owner, pb::ChannelKind::Voice, "Lounge").await;
+    let readers = call_readers(&mut owner_client, lounge).await;
+    let me = device(&owner);
+    let mut group = me.create_call_group(lounge, 0, readers.head).unwrap();
+    let first = me
+        .reconcile(&mut group, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        refused(
+            owner_client
+                .request(submit(lounge, 0, &first, readers.head.sequence, true))
+                .await
+        ),
+        ErrorCode::Unavailable
     );
 }
