@@ -406,7 +406,7 @@ async fn a_wrong_invite_is_refused_and_leaves_no_member() {
         },
     )
     .await;
-    peer.until(|e| matches!(e, Event::Failed { channel: None, .. }))
+    peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await;
     assert!(!peer.engine.is_member());
 }
@@ -421,7 +421,7 @@ async fn the_setup_link_cannot_found_a_community_twice() {
         invite_code: b"x".to_vec(),
     };
     let mut peer = Peer::of(&server, &other, intent).await;
-    peer.until(|e| matches!(e, Event::Failed { channel: None, .. }))
+    peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await;
     assert!(!peer.engine.is_member());
 }

@@ -151,6 +151,11 @@ pub enum Event {
         channel: Id,
         id: u64,
     },
+    /// The server refused this identity's join or founding: it is not a
+    /// member, and the same intent will be refused again.
+    AdmissionRefused {
+        message: String,
+    },
     /// Something failed that the person should know of, with what to do.
     Failed {
         channel: Option<Id>,
@@ -903,7 +908,16 @@ impl Engine {
                 } else {
                     self.retried = false;
                     self.changes.clear();
-                    self.fail(None, e.message);
+                    let admission = matches!(
+                        open_change(&entry),
+                        Some(Change::Join(_) | Change::Found(_))
+                    );
+                    if admission && !self.member {
+                        self.events
+                            .push(Event::AdmissionRefused { message: e.message });
+                    } else {
+                        self.fail(None, e.message);
+                    }
                 }
             }
             Pending::Commits { channel, .. } | Pending::History { channel } => {
@@ -1022,12 +1036,9 @@ impl Engine {
                 ]);
                 self.submit(found, claim_token);
             }
-            Intent::Found { .. } => {
-                self.fail(
-                    None,
-                    "This server is already set up. Ask its owner for an invite.",
-                );
-            }
+            Intent::Found { .. } => self.events.push(Event::AdmissionRefused {
+                message: "This server is already set up. Ask its owner for an invite.".into(),
+            }),
             Intent::Join { .. } => self.request(Pending::Head, Request::GetHead(pb::GetHead {})),
             Intent::SignIn => {}
         }

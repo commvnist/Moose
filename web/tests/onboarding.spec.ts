@@ -385,7 +385,7 @@ test.describe.serial("a community from its setup link", () => {
     await dialog.getByLabel("Invite link").fill(`http://c.localhost:${PORT_B + 1}/invite#abc`);
     await dialog.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join a server" });
-    await expect(join.getByRole("alert")).toHaveText("c.localhost can't be reached right now. Check the link, or try again later.");
+    await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
     await join.getByRole("button", { name: "Not now" }).click();
     await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);

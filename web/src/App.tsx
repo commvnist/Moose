@@ -700,6 +700,11 @@ function Chat({ screen }: { screen: Screen }) {
           </div>
         )}
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.warning && (
+          <div className="banner" role="status">
+            {screen.warning}
+          </div>
+        )}
         {channel ? (
           <Conversation
             key={channel.id}

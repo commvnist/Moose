@@ -179,6 +179,9 @@ export interface Screen {
   ready: number[];
   inviteLink: string | null;
   recovery: string | null;
+  /// A standing problem with the account (not the server), shown until it
+  /// clears.
+  warning: string | null;
   notice: string | null;
   /// A standing warning about the server, shown until it clears.
   banner: string | null;

@@ -146,6 +146,14 @@ pub fn vault_open(vault_key: &str, item: &str, sealed: &str) -> Result<Vec<u8>, 
     Ok(key.open(item, &unb64(sealed)?).map_err(err)?.to_vec())
 }
 
+/// A saved server list (JSON) with `server` added or removed at `now`
+/// (milliseconds), as JSON: see [`servers::mark`].
+#[wasm_bindgen]
+pub fn mark_server(list: &str, server: &str, present: bool, now: f64) -> Result<String, JsError> {
+    let list = serde_json::from_str::<Value>(list).map_err(err)?;
+    Ok(servers::mark(&list, server, present, now as u64).to_string())
+}
+
 /// Two saved server lists (JSON) merged, as JSON: see [`servers::merge`].
 #[wasm_bindgen]
 pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
@@ -527,6 +535,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Failed { channel, message } => {
             json!({"type": "failed", "channel": channel, "message": message})
+        }
+        Event::AdmissionRefused { message } => {
+            json!({"type": "admissionRefused", "message": message})
         }
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})

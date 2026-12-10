@@ -7,6 +7,7 @@
 import init, {
   PasswordRegistration,
   Session,
+  mark_server,
   merge_servers,
   new_identity,
   suggest_name,
@@ -118,6 +119,7 @@ function emptyScreen(host: string): Screen {
     ready: [],
     inviteLink: null,
     recovery: null,
+    warning: null,
     notice: null,
     banner: null,
     failures: 0,
@@ -142,6 +144,9 @@ interface Conn {
   leaving: boolean;
   /// A join waiting to settle: answered once a member, or on failure.
   joining: { resolve: () => void; reject: (e: Problem) => void } | null;
+  /// Signed in at least once: the server may hold this device's join, so
+  /// a lost connection no longer means the join never started.
+  reached: boolean;
 }
 
 const conns = new Map<string, Conn>();
@@ -184,6 +189,7 @@ function push() {
       servers: tabs(),
       inviteLink: saved?.servers[active]?.inviteLink ?? null,
       recovery: saved?.recovery ?? null,
+      warning: listWarning,
     },
   });
 }
@@ -219,7 +225,7 @@ function connect(c: Conn) {
     if (c.socket !== ws) return;
     c.socket = null;
     c.session?.disconnected();
-    if (c.joining && c.screen.connection !== "online") {
+    if (c.joining && !c.reached) {
       // Never reached: nothing is kept of a join that didn't start.
       fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
       return;
@@ -290,6 +296,7 @@ type EngineEvent =
   | { type: "ready"; channel: number }
   | ({ type: "message"; history: boolean } & ChatMessage)
   | { type: "failed"; channel: number | null; message: string }
+  | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
@@ -304,6 +311,7 @@ function handle(c: Conn, events: EngineEvent[]) {
     switch (event.type) {
       case "signedIn":
         screen.connection = "online";
+        c.reached = true;
         if (!event.member && c.restored && kept?.intent) {
           // A restored session only signs in; join again with the intent
           // that brought this device here.
@@ -330,11 +338,17 @@ function handle(c: Conn, events: EngineEvent[]) {
         changed = true;
         break;
       }
-      case "failed":
-        if (c.joining) {
+      case "admissionRefused":
+        if (c.host !== saved?.home) {
+          // Refused outright: nothing of this server is kept.
           fail(c, event.message);
           return;
         }
+        screen.notice = event.message;
+        screen.failures += 1;
+        changed = true;
+        break;
+      case "failed":
         screen.notice = event.message;
         screen.failures += 1;
         if (event.channel !== null) {
@@ -431,6 +445,7 @@ function open(host: string): Conn {
     closed: false,
     leaving: false,
     joining: null,
+    reached: false,
   };
   conns.set(host, c);
   const kept = saved!.servers[host];
@@ -494,9 +509,7 @@ function forget(host: string) {
   const c = conns.get(host);
   if (c) close(c);
   delete saved.servers[host];
-  saved.list = JSON.parse(
-    merge_servers(JSON.stringify(saved.list), JSON.stringify([{ server: host, removedAt: Date.now() }])),
-  ) as ListEntry[];
+  saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now())) as ListEntry[];
   void persist();
   void syncList();
   push();
@@ -504,9 +517,7 @@ function forget(host: string) {
 
 function addToList(host: string) {
   if (!saved) return;
-  saved.list = JSON.parse(
-    merge_servers(JSON.stringify(saved.list), JSON.stringify([{ server: host, addedAt: Date.now() }])),
-  ) as ListEntry[];
+  saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, true, Date.now())) as ListEntry[];
   void persist();
   void syncList();
 }
@@ -521,6 +532,12 @@ async function persist() {
 // -- The shared server list ---------------------------------------------------
 
 let syncing: Promise<void> = Promise.resolve();
+/// Why the list isn't reaching the account: this device holds no session
+/// for the account API, or it lapsed. Signing in on a device (S11's
+/// device sign-in) gives a new one.
+let listWarning: string | null = null;
+const LIST_UNSAVED =
+  "Your server list can't be saved to your account from this device right now, so your other devices won't see changes to it.";
 
 /// Merges this device's server list with the vault's, saves the merge to
 /// both, and starts or stops servers another device added or left. Runs
@@ -533,7 +550,12 @@ function syncList(): Promise<void> {
 }
 
 async function syncOnce() {
-  if (!saved?.vaultKey || !saved.token) return;
+  if (!saved) return;
+  if (!saved.vaultKey || !saved.token) {
+    listWarning = LIST_UNSAVED;
+    push();
+    return;
+  }
   const { vaultKey, token } = saved;
   const call = (method: string, path: string, body?: unknown) =>
     fetch(path, {
@@ -543,7 +565,14 @@ async function syncOnce() {
     });
   type Item = { item: string; ciphertext: string; version: number };
   const listed = await call("GET", "/v1/account/vault");
+  if (listed.status === 401) {
+    // The session lapsed after 30 days unused: only signing in renews it.
+    listWarning = LIST_UNSAVED;
+    push();
+    return;
+  }
   if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
+  listWarning = null;
   let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === "servers") ?? null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const remote = current

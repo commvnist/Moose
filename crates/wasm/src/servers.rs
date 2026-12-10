@@ -3,17 +3,28 @@
 //! times in milliseconds. A server is in the list while its latest adding
 //! is later than its latest removal; a removal is kept as a tombstone, so a
 //! device that comes back from offline learns of it instead of adding the
-//! server back.
+//! server back. Other fields an entry carries (a later version's) are kept
+//! from the latest entry that has any, so a device that doesn't know them
+//! never drops them.
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-/// One server's latest adding and removal (0: never).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One server's latest adding and removal (0: never), and the other
+/// fields of the latest entry that has any, changed at `extra_at`.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Times {
     added: u64,
     removed: u64,
+    extra: Map<String, Value>,
+    extra_at: u64,
+}
+
+impl Times {
+    fn latest(&self) -> u64 {
+        self.added.max(self.removed)
+    }
 }
 
 fn times_of(list: &Value, into: &mut BTreeMap<String, Times>) {
@@ -22,10 +33,31 @@ fn times_of(list: &Value, into: &mut BTreeMap<String, Times>) {
             continue;
         };
         let at = |field| entry.get(field).and_then(Value::as_u64).unwrap_or(0);
+        let (added, removed) = (at("addedAt"), at("removedAt"));
         let times = into.entry(server.to_owned()).or_default();
-        times.added = times.added.max(at("addedAt"));
-        times.removed = times.removed.max(at("removedAt"));
+        let mut extra = entry.as_object().cloned().unwrap_or_default();
+        for known in ["server", "addedAt", "removedAt"] {
+            extra.remove(known);
+        }
+        if !extra.is_empty() && added.max(removed) >= times.extra_at {
+            times.extra = extra;
+            times.extra_at = added.max(removed);
+        }
+        times.added = times.added.max(added);
+        times.removed = times.removed.max(removed);
     }
+}
+
+/// `list` with `server` added (`present`) or removed at `now`, stamped
+/// past the server's last change so the newest choice wins even when this
+/// clock reads earlier than the device that made the last one.
+pub fn mark(list: &Value, server: &str, present: bool, now: u64) -> Value {
+    let mut all = BTreeMap::new();
+    times_of(list, &mut all);
+    let times = all.get(server).cloned().unwrap_or_default();
+    let at = now.max(times.latest() + 1);
+    let field = if present { "addedAt" } else { "removedAt" };
+    merge(list, &json!([{ "server": server, field: at }]))
 }
 
 /// Both lists in one: each server with the later adding and the later
@@ -42,11 +74,13 @@ pub fn merge(a: &Value, b: &Value) -> Value {
         entries
             .into_iter()
             .map(|(server, t)| {
-                let mut entry = json!({ "server": server, "addedAt": t.added });
+                let mut entry = t.extra;
+                entry.insert("server".into(), json!(server));
+                entry.insert("addedAt".into(), json!(t.added));
                 if t.removed > 0 {
-                    entry["removedAt"] = json!(t.removed);
+                    entry.insert("removedAt".into(), json!(t.removed));
                 }
-                entry
+                Value::Object(entry)
             })
             .collect(),
     )
@@ -114,5 +148,30 @@ mod tests {
             merge(&damaged, &json!(null)),
             json!([{ "server": "a.example", "addedAt": 1 }])
         );
+    }
+
+    #[test]
+    fn a_choice_made_on_a_clock_behind_the_last_one_still_wins() {
+        let left = json!([{ "server": "b.example", "addedAt": 20, "removedAt": 40 }]);
+        let rejoined = mark(&left, "b.example", true, 30);
+        assert_eq!(present(&rejoined), ["b.example"]);
+        let left_again = mark(&rejoined, "b.example", false, 10);
+        assert_eq!(present(&left_again), Vec::<&str>::new());
+        let first = mark(&json!([]), "c.example", true, 5);
+        assert_eq!(first, json!([{ "server": "c.example", "addedAt": 5 }]));
+    }
+
+    #[test]
+    fn fields_a_later_version_adds_are_kept_from_the_latest_entry_with_them() {
+        let old = json!([{ "server": "b.example", "addedAt": 20, "root": "aa" }]);
+        let newer = json!([{ "server": "b.example", "addedAt": 50, "root": "bb" }]);
+        let plain = json!([{ "server": "b.example", "addedAt": 60 }]);
+        for merged in [merge(&old, &newer), merge(&newer, &old)] {
+            assert_eq!(
+                merged,
+                json!([{ "server": "b.example", "addedAt": 50, "root": "bb" }])
+            );
+        }
+        assert_eq!(merge(&plain, &newer)[0]["root"], "bb");
     }
 }
