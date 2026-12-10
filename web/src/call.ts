@@ -248,7 +248,7 @@ export class Calls {
     const room = new Room({
       e2ee: {
         keyProvider: live.provider,
-        worker: new Worker(new URL("livekit-client/e2ee-worker", import.meta.url), { type: "module" }),
+        worker: new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" }),
       },
     });
     live.room = room;

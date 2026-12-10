@@ -140,7 +140,19 @@ test.describe.serial("a community from its setup link", () => {
     // Stands between Erin and the call server's signalling, so the voice
     // test can play a call server that marks other members' tracks
     // unencrypted. Set before the page loads, which is when Playwright
-    // takes over its WebSockets.
+    // takes over its WebSockets. Erin's peer connections are kept, so the
+    // test can read what her browser decodes.
+    await erin.addInitScript(() => {
+      const kept: RTCPeerConnection[] = [];
+      (globalThis as { __peers?: RTCPeerConnection[] }).__peers = kept;
+      const Original = RTCPeerConnection;
+      globalThis.RTCPeerConnection = class extends Original {
+        constructor(config?: RTCConfiguration) {
+          super(config);
+          kept.push(this);
+        }
+      };
+    });
     await erin.routeWebSocket(/\/rtc/, (page) => {
       const server = page.connectToServer();
       page.onMessage((message) => server.send(message));
@@ -896,6 +908,21 @@ test.describe.serial("a community from its setup link", () => {
     const audible = () =>
       erin.evaluate(() => [...document.querySelectorAll("audio")].filter((audio) => !audio.muted).length);
     await expect.poll(audible, { timeout: 5_000 }).toBe(0);
+    // Erin's browser still decrypts Ada's camera with the call's keys, so
+    // a frame the server makes up, not sealed with them, would be dropped:
+    // the frames go on decoding, which frames passed on undecrypted don't.
+    const decoded = () =>
+      erin.evaluate(async () => {
+        let frames = 0;
+        for (const peer of (globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? []) {
+          (await peer.getStats()).forEach((entry: { type: string; kind?: string; framesDecoded?: number }) => {
+            if (entry.type === "inbound-rtp" && entry.kind === "video") frames += entry.framesDecoded ?? 0;
+          });
+        }
+        return frames;
+      });
+    const before = await decoded();
+    await expect.poll(async () => (await decoded()) - before, { timeout: 15_000 }).toBeGreaterThan(30);
     for (let i = 0; i < 10; i++) {
       await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0);
       await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toHaveCount(0);
