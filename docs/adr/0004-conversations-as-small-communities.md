@@ -21,7 +21,7 @@ Every server today holds exactly one signed community log, and the client engine
 
 ## Considered Options
 
-1. **Spaces.** A server hosts several signed logs ("spaces"). Space 0 is the server's community, as now. Each conversation is another space: a log founded by the participant who starts it, with a member limit (2 for a direct conversation, 10 for a group), one text channel, and invites bound to the invited identity. Everything else (MLS groups per channel, keyrings, gossip, leaving, kicks, root pinning) is the existing code, run once per space over one shared connection.
+1. **Spaces.** A server hosts several signed logs ("spaces"). Space 0 is the server's community, as now. Each conversation is another space: a log founded by the participant who starts it, with a member limit (2 for a direct conversation, 10 for a group), one text channel, and invites bound to the invited identity. Everything else (MLS groups per channel, keyrings, gossip, kicks, root pinning) is the existing code, with two rules that differ for conversations (the owner may leave, passing ownership on; every member's attestation counts), run once per space over one shared connection.
 2. **A separate conversation subsystem.** A small conversation log of its own (start, add, leave, remove) with its own MLS group handling in the server and the engine.
 3. **Conversations as private channels of the host's community.** Each conversation is a channel in the host server's community, visible only to its participants.
 
@@ -36,7 +36,7 @@ Chosen option: **1, spaces**, because it delivers R3, R8 and R11 by running code
 
 - Good: group conversations get history for new members and devices, leave, kick (by the starter), the audit log and later calls with no new encryption code.
 - Good: a conversation invite names the invitee's identity, so its code is useless to anyone else, including the home server that relays it.
-- Bad: each stored table that a log or its groups own gains a `space` column, and every service query names it. This is a one-time change before any release; migrations stay additive (space defaults to 0), so the previous image still runs on the new schema.
+- Bad: each stored table that a log or its groups own gains a `space` column in its key, and every service query names it. An image from before this change cannot run on the migrated schema, so this lands before the first release, and rolling it back means a forward fix or restoring the database from before the migration.
 - Bad: conversations carry the community log's machinery (head gossip, attestations) that a 2-person log hardly needs. It costs a few small entries and an hourly attestation per member.
 
 ### Confirmation
