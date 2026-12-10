@@ -29,7 +29,8 @@ const SECRET: &str = "a-test-secret-of-at-least-32-chars";
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU16, Ordering};
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 20_000 + (std::process::id() % 2_000) as u16 * 10;
+    // Below the range the system hands out (32768 and up on Linux).
+    let base = 20_000 + (std::process::id() % 1_200) as u16 * 10;
     loop {
         let port = base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
         if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
@@ -440,7 +441,7 @@ async fn only_members_who_may_view_a_channel_hear_who_is_in_its_call() {
 }
 
 #[tokio::test]
-async fn a_member_who_loses_the_right_leaves_the_call_and_a_rejoin_is_removed_again() {
+async fn a_member_who_loses_the_right_leaves_the_call_and_a_rejoin_is_removed_by_the_next_sweep() {
     let (server, owner, mut owner_client, livekit) = with_livekit().await;
     let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
     let (bob, mut bob_client) = bob_joins(&server, &owner, &mut owner_client).await;
@@ -472,8 +473,8 @@ async fn a_member_who_loses_the_right_leaves_the_call_and_a_rejoin_is_removed_ag
     .await;
     livekit.wait_for(&room, |p| p.is_empty()).await;
 
-    // His token is still unexpired; a rejoin with it is taken out again
-    // when the server next reads the room.
+    // His token is still unexpired; a rejoin with it, whose webhook never
+    // comes (none does until media flows), is taken out by the next sweep.
     let _again = connect(&token).await;
     livekit.wait_for(&room, |p| p.len() == 1).await;
     server.app.calls.sweep(&server.app).await.unwrap();
@@ -522,5 +523,235 @@ async fn livekit_at_the_deployed_log_level_logs_no_participant_address() {
     assert!(
         !logged.contains(&device_name(&owner)),
         "LiveKit logged a participant:\n{logged}"
+    );
+}
+
+/// Posts the webhook LiveKit would send for `event` in `room`, signed as
+/// LiveKit signs.
+async fn livekit_webhook(server: &TestServer, event: &str, room: &str, identity: &str) -> u16 {
+    let body = json!({
+        "event": event,
+        "room": { "name": room },
+        "participant": { "identity": identity },
+    })
+    .to_string();
+    let digest = STANDARD.encode(sha2::Sha256::digest(body.as_bytes()));
+    let signed = calls::sign(
+        SECRET,
+        &json!({ "iss": KEY, "exp": now() + 300, "sha256": digest }),
+    );
+    post_webhook(server, &body, Some(signed)).await
+}
+
+#[tokio::test]
+async fn a_kicked_members_rejoin_is_removed_on_livekits_webhook() {
+    let (server, owner, mut owner_client, livekit) = with_livekit().await;
+    let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
+    let (bob, mut bob_client) = bob_joins(&server, &owner, &mut owner_client).await;
+    let token = join_voice(&mut bob_client, lounge).await.unwrap();
+    let _socket = connect(&token).await;
+    livekit.wait_for(&token.room, |p| p.len() == 1).await;
+    change(
+        &mut owner_client,
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    )
+    .await;
+    livekit.wait_for(&token.room, |p| p.is_empty()).await;
+    // A rejoin with the unexpired token, then the participant_joined
+    // LiveKit sends once media flows (signalling alone sends none).
+    let _again = connect(&token).await;
+    livekit.wait_for(&token.room, |p| p.len() == 1).await;
+    assert_eq!(
+        livekit_webhook(
+            &server,
+            "participant_joined",
+            &token.room,
+            &device_name(&bob)
+        )
+        .await,
+        200
+    );
+    livekit.wait_for(&token.room, |p| p.is_empty()).await;
+}
+
+#[tokio::test]
+async fn an_entry_rechecks_a_room_livekit_has_but_the_server_never_stored() {
+    let port = free_port();
+    let (server, owner, mut owner_client) =
+        founded_with(|config| config.livekit = Some(LiveKit::config(port))).await;
+    // Webhooks lost: LiveKit posts them where nothing listens.
+    let livekit = LiveKit::start(port, "127.0.0.1:9".parse().unwrap()).await;
+    let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
+    let (_bob, mut bob_client) = bob_joins(&server, &owner, &mut owner_client).await;
+    let token = join_voice(&mut bob_client, lounge).await.unwrap();
+    // JoinVoice's own reading finds the room not there yet.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let _socket = connect(&token).await;
+    livekit
+        .wait_for(&token.room, |p| {
+            p.len() == 1 && p[0].1.contains(&"MICROPHONE".into())
+        })
+        .await;
+    assert!(
+        voice(&mut owner_client).await.rooms.is_empty(),
+        "nothing stored yet"
+    );
+    change(&mut owner_client, &owner, deny(lounge, Permissions::SPEAK)).await;
+    livekit
+        .wait_for(&token.room, |p| {
+            p.len() == 1 && !p[0].1.contains(&"MICROPHONE".into())
+        })
+        .await;
+}
+
+/// A stand-in for LiveKit's room service that answers the first
+/// ListParticipants (an empty room) only after a second one (Bob in it)
+/// has been answered, or after 1.5 seconds: two readings overlapping, the
+/// older finishing last.
+async fn overlapping_room_service(
+    bob: &Person,
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::routing::post;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let second_answered = Arc::new(tokio::sync::Notify::new());
+    let participant = json!({
+        "identity": device_name(bob),
+        "name": URL_SAFE_NO_PAD.encode(bob.id().as_bytes()),
+        "permission": { "can_publish_sources": ["MICROPHONE", "CAMERA", "SCREEN_SHARE", "SCREEN_SHARE_AUDIO"] },
+    });
+    let counter = asked.clone();
+    let app = axum::Router::new().route(
+        "/twirp/livekit.RoomService/{method}",
+        post(
+            move |axum::extract::Path(method): axum::extract::Path<String>| {
+                let counter = counter.clone();
+                let second_answered = second_answered.clone();
+                let participant = participant.clone();
+                async move {
+                    match method.as_str() {
+                        "ListRooms" => axum::Json(json!({ "rooms": [] })),
+                        "ListParticipants" => {
+                            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(1_500),
+                                    second_answered.notified(),
+                                )
+                                .await;
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                axum::Json(json!({ "participants": [] }))
+                            } else {
+                                second_answered.notify_one();
+                                axum::Json(json!({ "participants": [participant] }))
+                            }
+                        }
+                        _ => axum::Json(json!({})),
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, asked)
+}
+
+#[tokio::test]
+async fn an_older_reading_of_a_room_never_replaces_a_newer_one() {
+    let bob = Person::new();
+    let (port, asked) = overlapping_room_service(&bob).await;
+    let (server, owner, mut owner_client) =
+        founded_with(|config| config.livekit = Some(LiveKit::config(port))).await;
+    let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
+    change(&mut owner_client, &owner, invite(b"bob-code")).await;
+    let (mut bob_client, _) = Client::login(&server, &bob).await;
+    let entry = bob_client
+        .entry(&bob.identity, join(&bob, b"bob-code"))
+        .await;
+    bob_client.submit(entry).await.unwrap();
+    // Readings the server made of its own accord (entries, JoinVoice)
+    // are over: the stand-in counts from here.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    asked.store(0, std::sync::atomic::Ordering::SeqCst);
+    let community = &server.app.community;
+    let first = server
+        .app
+        .calls
+        .refresh_room(&server.app, community, lounge);
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        server
+            .app
+            .calls
+            .refresh_room(&server.app, community, lounge)
+            .await
+    };
+    let (a, b) = tokio::join!(first, second);
+    a.unwrap();
+    b.unwrap();
+    let rooms = voice(&mut owner_client).await.rooms;
+    assert_eq!(rooms.len(), 1, "the newer reading, with Bob, is kept");
+    assert_eq!(rooms[0].participants[0].identity, bob.id().to_vec());
+}
+
+#[tokio::test]
+async fn a_room_service_that_answers_a_bare_404_is_a_failure_not_an_empty_room() {
+    let port = free_port();
+    let (server, _owner, _client) = founded_with(|config| {
+        let mut wrong = LiveKit::config(port);
+        wrong.api_url = format!("http://127.0.0.1:{port}/nowhere");
+        config.livekit = Some(wrong);
+    })
+    .await;
+    let _livekit = LiveKit::start(port, server.addr).await;
+    let swept = server.app.calls.sweep(&server.app).await;
+    assert!(
+        swept.is_err(),
+        "a wrong address read as no calls: {swept:?}"
+    );
+}
+
+#[tokio::test]
+async fn forgetting_another_spaces_call_tells_this_community_nothing() {
+    let (server, owner, mut owner_client, livekit) = with_livekit().await;
+    let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
+    let token = join_voice(&mut owner_client, lounge).await.unwrap();
+    let _socket = connect(&token).await;
+    livekit.wait_for(&token.room, |p| p.len() == 1).await;
+    server.app.calls.sweep(&server.app).await.unwrap();
+    // A stored call of a space that doesn't load (gone a moment ago), on
+    // the same channel number as this community's live call.
+    sqlx::query(
+        "INSERT INTO call_rooms (room, space, channel, participants) VALUES ($1, 999, $2, $3)",
+    )
+    .bind(format!("999.{lounge}"))
+    .bind(lounge as i64)
+    .bind(json!([{ "identity": "x", "device": "y" }]))
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    while tokio::time::timeout(Duration::from_millis(300), owner_client.event())
+        .await
+        .is_ok()
+    {}
+    server.app.calls.sweep(&server.app).await.unwrap();
+    while let Ok(event) =
+        tokio::time::timeout(Duration::from_millis(500), owner_client.event()).await
+    {
+        if let pb::event::Event::VoiceChanged(v) = event {
+            assert!(
+                !v.participants.is_empty(),
+                "this community was told its live call ended: {v:?}"
+            );
+        }
+    }
+    assert_eq!(
+        voice(&mut owner_client).await.rooms[0].participants.len(),
+        1
     );
 }

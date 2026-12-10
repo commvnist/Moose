@@ -305,8 +305,12 @@ impl Calls {
                 Ok(response) => {
                     let status = response.status();
                     let text = response.text().await.unwrap_or_default();
-                    // A room that no longer exists has no participants.
-                    if status == reqwest::StatusCode::NOT_FOUND {
+                    // A participant already gone needs nothing done. Any
+                    // other 404 (a wrong address or method) is a failure.
+                    if status == reqwest::StatusCode::NOT_FOUND
+                        && serde_json::from_str::<Value>(&text)
+                            .is_ok_and(|v| v["code"] == "not_found")
+                    {
                         return Ok(json!({}));
                     }
                     last = format!("{method} answered {status}: {text}");
@@ -465,7 +469,11 @@ impl Calls {
                 0 => None,
                 s => match app.spaces.get(s).await {
                     Ok(Some(service)) => Some(service),
-                    _ => continue,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, space = s, "loading a space to read its call failed; the next sweep retries");
+                        continue;
+                    }
                 },
             };
             let community: &CommunityService = service.as_deref().unwrap_or(&app.community);
@@ -482,7 +490,16 @@ impl Calls {
             }
             let service = match space {
                 0 => None,
-                s => app.spaces.get(s as u64).await.ok().flatten(),
+                // A space that doesn't load has no one to tell; its row
+                // goes once it does, or with the space.
+                s => match app.spaces.get(s as u64).await {
+                    Ok(Some(service)) => Some(service),
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!(error = %e, space = s, "loading a space to forget its call failed; the next sweep retries");
+                        continue;
+                    }
+                },
             };
             let community: &CommunityService = service.as_deref().unwrap_or(&app.community);
             let db = |e: sqlx::Error| CallError(format!("forgetting room {room}: {e}"));
@@ -675,22 +692,10 @@ pub async fn webhook(
         // Not one of this server's rooms, or no room: nothing to do.
         return StatusCode::OK;
     };
-    let service = match space {
-        0 => None,
-        s => match app.spaces.get(s).await {
-            Ok(Some(service)) => Some(service),
-            _ => return StatusCode::OK,
-        },
-    };
-    let community: &CommunityService = service.as_deref().unwrap_or(&app.community);
-    match app.calls.refresh_room(&app, community, channel).await {
-        Ok(()) => StatusCode::OK,
-        Err(e) => {
-            // LiveKit retries a failed webhook; the sweep covers the rest.
-            tracing::warn!(error = %e, space, channel, "reading a call after its webhook failed");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    }
+    // Read by the one worker that reads rooms, so a burst of webhooks
+    // holds no more database connections than one.
+    app.calls.recheck(space, Some(channel));
+    StatusCode::OK
 }
 
 #[cfg(test)]
