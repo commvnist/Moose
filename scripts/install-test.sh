@@ -152,5 +152,10 @@ check "update keeps the last line of .env" "grep -qx 'POSTGRES_PASSWORD=$pw' '$W
 check "update adds livekit keys a server installed before calls lacks" "grep -q '^LIVEKIT_API_SECRET=' '$WORK/stack/.env'"
 check "update keeps two server processes" "[ \"\$(cd '$WORK/stack' && docker compose ps -q comvoipd | wc -l)\" = 2 ]"
 check "update keeps a call address set in .env" "grep -qx 'COMVOIP_PUBLIC_IP=198.51.100.7' '$WORK/stack/.env'"
+
+# A call address given again (as the install's warning about DNS proxies
+# says to) replaces the one kept.
+COMVOIP_DIR="$WORK/stack" COMVOIP_PUBLIC_IP=203.0.113.9 sh "$WORK/stack/install.sh" --update > "$WORK/out6" 2>&1 || { cat "$WORK/out6"; exit 1; }
+check "a given call address replaces the kept one" "grep -qx 'COMVOIP_PUBLIC_IP=203.0.113.9' '$WORK/stack/.env'"
 check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 echo "install test passed"

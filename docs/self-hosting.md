@@ -13,9 +13,12 @@ with HTTPS, and prints a link. Open the link to become the server's owner.
 If something is missing (Docker, DNS, a free port), it says what and stops
 before starting anything.
 
-Calls go to the address the domain points at. If the domain's DNS goes
-through a proxy (such as Cloudflare's), set `COMVOIP_PUBLIC_IP` to the
-server's own public address: `curl … | sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh -s chat.example.org`.
+Calls go to the address the domain points at when the server is installed,
+kept as `COMVOIP_PUBLIC_IP` in `/opt/comvoip/.env`. If the domain's DNS goes
+through a proxy (such as Cloudflare's), or the server's address changes,
+give its own public address: `curl … | sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh -s chat.example.org`
+when installing, or `sudo COMVOIP_PUBLIC_IP=203.0.113.7 sh /opt/comvoip/install.sh --update`
+afterwards.
 
 The link works once. Until someone opens it, running the same command again
 prints a new one.

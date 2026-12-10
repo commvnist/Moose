@@ -49,8 +49,11 @@ need_docker() {
 # Adds any setting .env lacks (a first install, or one a newer version
 # needs), keeping the rest; the file is readable only by its owner.
 ensure_env() {
+    # Kept once found, unless given again.
     ip="$(sed -n 's/^COMVOIP_PUBLIC_IP=//p' "$DIR/.env" 2>/dev/null || true)"
-    [ -n "$ip" ] || ip="$(public_ip "$1")" || exit 1
+    if [ -n "${COMVOIP_PUBLIC_IP:-}" ] || [ -z "$ip" ]; then
+        ip="$(public_ip "$1")" || exit 1
+    fi
     umask 077
     touch "$DIR/.env"
     has() { grep -q "^$1=" "$DIR/.env"; }
@@ -76,15 +79,17 @@ ensure_env() {
 # (a hosts file naming this machine, say) would reach no one outside.
 public_ip() {
     ip="${COMVOIP_PUBLIC_IP:-}"
+    why="COMVOIP_PUBLIC_IP is $ip"
     if [ -z "$ip" ]; then
         ip="$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
         [ -n "$ip" ] || ip="$(getent hosts "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
         [ -n "$ip" ] || fail "$1 doesn't resolve. Point an A record for $1 at this machine, then run this again."
+        why="$1 resolves to $ip here (this machine's hosts file may name it)"
     fi
     if [ "$TLS" != internal ]; then
         case "$ip" in
             127.* | 10.* | 192.168.* | 169.254.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | ::1 | [fF][cCdD]* | [fF][eE]80:*)
-                fail "$1 resolves to $ip here, which callers outside can't reach (this machine's hosts file may name it). Run this again with COMVOIP_PUBLIC_IP set to this machine's public address." ;;
+                fail "$why, which callers outside can't reach. Run this again with COMVOIP_PUBLIC_IP set to this machine's public address." ;;
         esac
     fi
     printf '%s' "$ip"
