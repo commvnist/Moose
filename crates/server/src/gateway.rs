@@ -110,6 +110,63 @@ impl Drop for LargeReply {
     }
 }
 
+/// One signed-in connection, counted toward its identity's presence:
+/// members hear when an identity's first connection opens and its last
+/// one closes.
+struct Connected {
+    app: Arc<App>,
+    identity: PublicKey,
+}
+
+impl Connected {
+    async fn new(app: &Arc<App>, identity: PublicKey) -> Self {
+        let first = {
+            let mut counts = app.presence.lock().expect("presence lock");
+            let count = counts.entry(identity).or_insert(0);
+            *count += 1;
+            *count == 1
+        };
+        if first {
+            app.community.announce(presence(identity, true)).await;
+        }
+        Self {
+            app: app.clone(),
+            identity,
+        }
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        let last = {
+            let mut counts = self.app.presence.lock().expect("presence lock");
+            match counts.get_mut(&self.identity) {
+                Some(1) => {
+                    counts.remove(&self.identity);
+                    true
+                }
+                Some(count) => {
+                    *count -= 1;
+                    false
+                }
+                None => false,
+            }
+        };
+        if last {
+            let app = self.app.clone();
+            let identity = self.identity;
+            tokio::spawn(async move { app.community.announce(presence(identity, false)).await });
+        }
+    }
+}
+
+fn presence(identity: PublicKey, online: bool) -> pb::event::Event {
+    pb::event::Event::Presence(pb::Presence {
+        identity: identity.as_bytes().to_vec(),
+        online,
+    })
+}
+
 fn reply_len(message: &WsMessage) -> usize {
     match message {
         WsMessage::Binary(bytes) => bytes.len(),
@@ -216,6 +273,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     // Subscribed before the head is read, so no entry falls between them; an
     // entry seen both in the head and as an event is harmless.
     let mut events = app.events.subscribe();
+    let _connected = Connected::new(&app, session.identity).await;
     let ready = pb::Ready {
         session: session_id.to_vec(),
         member: app.community.is_member(&session.identity).await,
@@ -486,6 +544,26 @@ async fn handle(
                 Ok(a) => reply(id, Reply::Attestations(a)),
                 Err(f) => failure_reply(id, f),
             }
+        }
+        Request::GetPresence(_) => {
+            if !app.community.is_member(&session.identity).await {
+                return error_reply(id, &ApiError::not_a_member(), "presence by non-member");
+            }
+            let connected: Vec<PublicKey> = app
+                .presence
+                .lock()
+                .expect("presence lock")
+                .keys()
+                .copied()
+                .collect();
+            let identities = app
+                .community
+                .members_of(&connected)
+                .await
+                .into_iter()
+                .map(|k| k.as_bytes().to_vec())
+                .collect();
+            reply(id, Reply::Online(pb::Online { identities }))
         }
         Request::Attest(a) => {
             let Some(attestation) = a.attestation else {

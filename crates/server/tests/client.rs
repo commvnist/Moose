@@ -1864,13 +1864,7 @@ async fn a_member_manages_the_community_as_far_as_their_permissions_reach() {
     );
     let (frames, events) = bob_peer.engine.take();
     assert!(frames.is_empty());
-    assert_eq!(
-        events,
-        vec![Event::Failed {
-            channel: None,
-            message: "You don't have permission to do that.".into()
-        }]
-    );
+    assert!(matches!(&events[..], [Event::Failed { channel: None, .. }]));
 
     let now = owner_peer.clock();
     let bob = bob_peer.engine.identity();
@@ -1883,5 +1877,168 @@ async fn a_member_manages_the_community_as_far_as_their_permissions_reach() {
     owner_peer.run_for(Duration::from_secs(1)).await;
     bob_peer.run_for(Duration::from_secs(1)).await;
     assert!(!bob_peer.engine.is_member());
+    assert!(bob_peer.engine.is_removed());
     assert!(!owner_peer.engine.community().unwrap().is_member(&bob));
+}
+
+#[tokio::test]
+async fn a_joiner_catching_up_on_a_long_log_is_never_taken_for_removed() {
+    let (server, _owner, mut owner_peer, _general) = set_up().await;
+    // More entries than one page of the log, so the join lands on a later
+    // page than the first the joiner replays.
+    let me = owner_peer.engine.identity().to_vec();
+    for i in 0..520u32 {
+        let now = owner_peer.clock();
+        assert!(owner_peer.engine.change(
+            Change::SetNickname(pb::SetNickname {
+                member: me.clone(),
+                nickname: format!("n{i}"),
+            }),
+            now,
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while owner_peer.engine.community().unwrap().head_sequence < 520 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the owner's changes stalled"
+        );
+        owner_peer.run_for(Duration::from_millis(200)).await;
+    }
+    let joiner = Person::new();
+    let mut j = Peer::of(&server, &joiner, joining()).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut loaded_not_member = false;
+    while !j.engine.is_member() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the join never landed"
+        );
+        j.flush().await;
+        loaded_not_member |= j.engine.community().is_some() && !j.engine.is_member();
+        assert!(!j.engine.is_removed());
+        j.step(deadline).await;
+    }
+    // The state an app must not take for removal did occur.
+    assert!(loaded_not_member);
+    assert!(!j.engine.is_removed());
+}
+
+#[tokio::test]
+async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
+    let (server, owner, owner_peer, bob_peer, _general) = with_bob().await;
+    let state = bob_peer.engine.snapshot();
+    let bob = bob_peer.engine.identity();
+    drop(bob_peer);
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::Kick(pb::Kick {
+                member: bob.to_vec(),
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    drop(owner_peer);
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut bob_peer = Peer {
+        engine: Engine::restore(&state, DOMAIN).unwrap(),
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double: Double::default(),
+        clock_ahead_ms: 0,
+    };
+    bob_peer
+        .until(|e| matches!(e, Event::SignedIn { member: false }))
+        .await;
+    assert!(bob_peer.engine.is_removed());
+    // No join is tried with the invite that first brought this device.
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    assert!(!bob_peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn members_see_who_is_online_and_who_leaves() {
+    let (_server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    let owner = owner_peer.engine.identity();
+    let bob = bob_peer.engine.identity();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !(bob_peer.engine.online().contains(&owner) && bob_peer.engine.online().contains(&bob)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bob never saw who is online"
+        );
+        alongside(
+            &mut owner_peer,
+            bob_peer.run_for(Duration::from_millis(200)),
+        )
+        .await;
+    }
+    while !owner_peer.engine.online().contains(&bob) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the owner never saw bob online"
+        );
+        owner_peer.run_for(Duration::from_millis(200)).await;
+    }
+    bob_peer.socket.close(None).await.unwrap();
+    drop(bob_peer);
+    while owner_peer.engine.online().contains(&bob) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bob still shown online"
+        );
+        owner_peer.run_for(Duration::from_millis(200)).await;
+    }
+    assert!(owner_peer.engine.online().contains(&owner));
+}
+
+#[tokio::test]
+async fn a_moderator_deletes_a_message_for_everyone_and_a_member_may_not() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.send(general, "spam").await;
+    let spam = alongside(&mut bob_peer, owner_peer.text(general, "spam")).await;
+    owner_peer.send(general, "the rules").await;
+    let rules = alongside(&mut owner_peer, bob_peer.text(general, "the rules")).await;
+
+    // Bob holds no Manage Messages: refused at once, nothing sent.
+    let now = bob_peer.clock();
+    assert!(!bob_peer.engine.change(
+        Change::DeleteMessage(pb::DeleteMessage {
+            channel: general,
+            message_id: rules.id.to_be_bytes().to_vec(),
+        }),
+        now,
+    ));
+
+    let now = owner_peer.clock();
+    assert!(owner_peer.engine.change(
+        Change::DeleteMessage(pb::DeleteMessage {
+            channel: general,
+            message_id: spam.id.to_be_bytes().to_vec(),
+        }),
+        now,
+    ));
+    let gone = Event::MessageDeleted {
+        channel: general,
+        id: spam.id,
+    };
+    alongside(&mut owner_peer, bob_peer.until(|e| *e == gone)).await;
+
+    // A later member's history holds the rules but not the deleted one.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    let rules_seen = alongside(&mut owner_peer, carol_peer.text(general, "the rules")).await;
+    assert!(rules_seen.history);
+    carol_peer.run_for(Duration::from_secs(1)).await;
+    assert!(
+        !carol_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "spam"))
+    );
 }

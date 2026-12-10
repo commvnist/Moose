@@ -14,6 +14,7 @@ export type Request =
   | { op: "send"; channel: number; text: string }
   | { op: "act"; action: Action }
   | { op: "createInvite"; hours: number; maxUses: number }
+  | { op: "audit" }
   | { op: "recoverySaved" };
 
 /// A change to the community the member asks for; members are hex
@@ -21,11 +22,13 @@ export type Request =
 export type Action =
   | { kind: "createCategory"; name: string }
   | { kind: "createChannel"; name: string; voice?: boolean; category?: number }
-  | { kind: "editChannel"; channel: number; name?: string; topic?: string; category?: number }
+  | { kind: "editChannel"; channel: number; name?: string; topic?: string; category?: number; position?: number; synced?: boolean }
+  | { kind: "editCategory"; category: number; name?: string; position?: number }
+  | { kind: "deleteMessage"; channel: number; id: number }
   | { kind: "deleteChannel"; channel: number }
   | { kind: "deleteCategory"; category: number }
   | { kind: "createRole"; name: string; color?: number; permissions?: number }
-  | { kind: "editRole"; role: number; name?: string; color?: number; permissions?: number }
+  | { kind: "editRole"; role: number; name?: string; color?: number; permissions?: number; hoist?: boolean }
   | { kind: "deleteRole"; role: number }
   | { kind: "setMemberRoles"; member: string; roles: number[] }
   | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
@@ -49,7 +52,12 @@ export interface Channel {
   position: number;
   canView: boolean;
   canSend: boolean;
+  canManageMessages: boolean;
+  /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
+  synced: boolean;
+  /// Members who may view the channel; null: every member.
+  viewers: string[] | null;
 }
 
 export interface Overwrite {
@@ -65,14 +73,18 @@ export interface Role {
   color: number;
   permissions: number;
   everyone: boolean;
+  /// Its members are listed under it.
+  hoist: boolean;
 }
 
 export interface AuditEntry {
   sequence: number;
   author: string;
+  authorName?: string | null;
   time: number;
   kind: string;
   target?: string;
+  targetName?: string | null;
 }
 
 export interface Category {
@@ -89,11 +101,14 @@ export interface Member {
   owner: boolean;
   roles: number[];
   timeoutUntil: number;
+  online: boolean;
 }
 
 export interface View {
   me: string;
   member: boolean;
+  /// Was a member and was removed (or left).
+  removed: boolean;
   community: {
     name: string;
     channels: Channel[];
@@ -101,12 +116,11 @@ export interface View {
     members: Member[];
     /// Highest first; @everyone last.
     roles: Role[];
-    bans: { id: string; reason: string }[];
+    bans: { id: string; name?: string | null; reason: string }[];
     /// This member's permissions across the community.
     permissions: number;
-    permissionNames: { value: number; name: string }[];
-    /// Newest first.
-    audit: AuditEntry[];
+    /// `channel`: one overwrites can change.
+    permissionNames: { value: number; name: string; channel: boolean }[];
   } | null;
 }
 
@@ -143,6 +157,9 @@ export interface Screen {
   notice: string | null;
   /// A standing warning about the server, shown until it clears.
   banner: string | null;
+  /// How many failures were reported, so screens showing a change before
+  /// it lands can drop it when one is refused.
+  failures: number;
 }
 
 export type Push = { type: "screen"; screen: Screen };

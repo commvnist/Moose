@@ -517,8 +517,16 @@ textarea {
   background: var(--bg-sunken);
 }
 
-.members .member-name {
-  color: var(--role, inherit);
+.members .member.offline {
+  opacity: 0.55;
+}
+
+.member .swatch {
+  margin-left: auto;
+}
+
+.member .swatch + .badge {
+  margin-left: 0;
 }
 
 .member-name {
@@ -931,5 +939,97 @@ label.toggle span {
   .role-list {
     border-right: none;
     padding-right: 0;
+  }
+}
+
+.channel-row {
+  display: flex;
+  align-items: center;
+}
+
+.channel-row .channel {
+  flex: 1;
+  min-width: 0;
+}
+
+.channel-row .edit,
+.message .message-action {
+  opacity: 0;
+}
+
+.channel-row:hover .edit,
+.channel-row:focus-within .edit,
+.message:hover .message-action,
+.message:focus-within .message-action {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .channel-row .edit,
+  .message .message-action {
+    opacity: 1;
+  }
+}
+
+.row-actions {
+  display: inline-flex;
+  gap: 0.1rem;
+}
+
+.message {
+  position: relative;
+}
+
+.message .message-action {
+  position: absolute;
+  top: 0.25rem;
+  right: 0.5rem;
+}
+
+label.inline {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.narrow-only {
+  display: none;
+  font-size: 0.85rem;
+  padding: 0.3rem 0.7rem;
+}
+
+.members-dialog ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.members-dialog h3 {
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+  padding: 0.6rem 0.2rem 0.3rem;
+}
+
+.members-dialog .member {
+  width: 100%;
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  border: none;
+  background: none;
+  text-align: left;
+  padding: 0.35rem 0.4rem;
+}
+
+.members-dialog .member.offline {
+  opacity: 0.55;
+}
+
+@media (max-width: 900px) {
+  .narrow-only {
+    display: inline-flex;
+    align-self: center;
   }
 }

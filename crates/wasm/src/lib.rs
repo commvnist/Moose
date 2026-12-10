@@ -204,6 +204,9 @@ impl PasswordRegistration {
 #[wasm_bindgen]
 pub struct Session {
     engine: Engine,
+    /// Display names from the log (see [`manage::add_names`]), and how
+    /// many entries they cover, read on from there as the log grows.
+    names: std::cell::RefCell<(usize, std::collections::HashMap<Vec<u8>, String>)>,
 }
 
 #[wasm_bindgen]
@@ -247,6 +250,7 @@ impl Session {
         };
         Ok(Self {
             engine: Engine::new(keys, server, intent).map_err(err)?,
+            names: Default::default(),
         })
     }
 
@@ -254,7 +258,23 @@ impl Session {
     pub fn restore(state: &[u8], server: &str) -> Result<Session, JsError> {
         Ok(Self {
             engine: Engine::restore(state, server).map_err(err)?,
+            names: Default::default(),
         })
+    }
+
+    /// Display names from the log, read on from where the last call
+    /// stopped.
+    fn names(&self) -> std::cell::Ref<'_, std::collections::HashMap<Vec<u8>, String>> {
+        {
+            let log = self.engine.log();
+            let mut names = self.names.borrow_mut();
+            let (seen, map) = &mut *names;
+            if *seen < log.len() {
+                manage::add_names(map, &log[*seen..]);
+                *seen = log.len();
+            }
+        }
+        std::cell::Ref::map(self.names.borrow(), |(_, map)| map)
     }
 
     /// Takes a frame from the WebSocket. After an error, reconnect.
@@ -293,7 +313,14 @@ impl Session {
     /// Creates an invite that lapses after `hours` (0: never) and allows
     /// `max_uses` joins (0: any number); returns its secret code, which
     /// the invite link carries after `#`.
-    pub fn create_invite(&mut self, hours: f64, max_uses: f64, now_ms: f64) -> String {
+    /// Errs when the change is refused at once (the reason also comes as a
+    /// `failed` event).
+    pub fn create_invite(
+        &mut self,
+        hours: f64,
+        max_uses: f64,
+        now_ms: f64,
+    ) -> Result<String, JsError> {
         let mut code = [0u8; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
         let expires_at = if hours > 0.0 {
@@ -308,8 +335,17 @@ impl Session {
                 max_uses: max_uses as u32,
             },
         );
-        self.engine.change(change, now_ms as u64);
-        b64(&code)
+        if !self.engine.change(change, now_ms as u64) {
+            return Err(JsError::new("The invite couldn't be made."));
+        }
+        Ok(b64(&code))
+    }
+
+    /// The audit log, newest first, as JSON (see [`manage::audit`]); built
+    /// only when asked for, since it reads up to 200 entries.
+    pub fn audit(&self) -> String {
+        let names = self.names();
+        Value::Array(manage::audit(self.engine.log(), &names)).to_string()
     }
 
     /// What the engine has for the app since the last call: an object
@@ -334,13 +370,15 @@ impl Session {
         self.engine.snapshot()
     }
 
-    /// What the screen shows, as JSON: `{me, member, community: {name,
-    /// channels: [{id, name, topic, kind, category, position, canView,
-    /// canSend, overwrites}], categories: [{id, name, position}], members:
-    /// [{id, name, address, nickname, owner, roles, timeoutUntil}], roles,
-    /// bans: [{id, reason}], permissions (this member's, across the
-    /// community), permissionNames, audit}}`; `community` is null before
-    /// the log loads. See [`manage`] for roles, overwrites and audit.
+    /// What the screen shows, as JSON: `{me, member, removed, community:
+    /// {name, channels: [{id, name, topic, kind, category, position,
+    /// canView, canSend, canManageMessages, overwrites, synced, viewers}],
+    /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
+    /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
+    /// permissions (this member's, across the community),
+    /// permissionNames}}`; `community` is null before the log loads.
+    /// `viewers` are the members who may view the channel. See [`manage`]
+    /// for roles, overwrites and permission names.
     pub fn view(&self, now_ms: f64) -> String {
         let me = self.engine.identity();
         let community = self.engine.community().map(|c| {
@@ -362,7 +400,10 @@ impl Session {
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
                         "canSend": p.contains(Permissions::SEND_MESSAGES),
+                        "canManageMessages": p.contains(Permissions::MANAGE_MESSAGES),
                         "overwrites": manage::overwrites(c, *id),
+                        "synced": ch.synced && ch.category.is_some(),
+                        "viewers": viewers(c, *id, now),
                     })
                 })
                 .collect();
@@ -384,13 +425,21 @@ impl Session {
                         "owner": c.acts_as_owner(id),
                         "roles": m.roles,
                         "timeoutUntil": m.timeout_until,
+                        "online": self.engine.online().contains(id),
                     })
                 })
                 .collect();
+            let names = self.names();
             let bans: Vec<Value> = c
                 .bans
                 .iter()
-                .map(|(id, reason)| json!({"id": hex(id), "reason": reason}))
+                .map(|(id, reason)| {
+                    json!({
+                        "id": hex(id),
+                        "name": names.get(id.as_bytes().as_slice()),
+                        "reason": reason,
+                    })
+                })
                 .collect();
             json!({
                 "name": c.name,
@@ -401,16 +450,40 @@ impl Session {
                 "bans": bans,
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
-                "audit": manage::audit(self.engine.log()),
             })
         });
         json!({
             "me": hex(&me),
             "member": self.engine.is_member(),
+            "removed": self.engine.is_removed(),
             "community": community,
         })
         .to_string()
     }
+}
+
+/// The members who may view a channel, as hex keys; null when every
+/// member may (nothing in the channel's overwrites hides it from anyone),
+/// which spares checking each member in most channels.
+fn viewers(c: &comvoip_core::community::Community, channel: u64, now: u64) -> Value {
+    let restricted = !c.everyone_may_view(channel)
+        || c.channels.get(&channel).is_some_and(|ch| {
+            c.overwrites_of(ch).iter().any(|(s, o)| {
+                matches!(s, comvoip_core::community::Subject::Member(_))
+                    && o.deny.contains(Permissions::VIEW_CHANNEL)
+            })
+        });
+    if !restricted {
+        return Value::Null;
+    }
+    c.members
+        .keys()
+        .filter(|m| {
+            c.channel_permissions(m, channel, now)
+                .contains(Permissions::VIEW_CHANNEL)
+        })
+        .map(|m| Value::String(hex(m)))
+        .collect()
 }
 
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
@@ -434,6 +507,9 @@ fn event_json(event: &Event) -> Value {
             "text": m.text,
             "history": m.history,
         }),
+        Event::MessageDeleted { channel, id } => {
+            json!({"type": "deleted", "channel": channel, "id": id})
+        }
         Event::Failed { channel, message } => {
             json!({"type": "failed", "channel": channel, "message": message})
         }

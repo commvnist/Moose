@@ -314,6 +314,19 @@ impl CommunityService {
         self.state.read().await.as_ref().map(head_of)
     }
 
+    /// Those of `identities` who are members now.
+    pub async fn members_of(&self, identities: &[PublicKey]) -> Vec<PublicKey> {
+        let guard = self.state.read().await;
+        let Some(c) = guard.as_ref() else {
+            return Vec::new();
+        };
+        identities
+            .iter()
+            .filter(|k| c.is_member(k))
+            .copied()
+            .collect()
+    }
+
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
         self.state
             .read()
@@ -596,6 +609,20 @@ impl CommunityService {
             }
             Effect::MemberJoined(member) if member == author => {
                 record_presence(&mut tx, member, ip).await?;
+            }
+            Effect::MessageDeleted {
+                channel,
+                message_id,
+            } => {
+                // Ids are the server's message ids, 8 bytes big-endian; any
+                // other id names no message stored here.
+                if let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice()) {
+                    sqlx::query("DELETE FROM messages WHERE channel = $1 AND id = $2")
+                        .bind(*channel as i64)
+                        .bind(u64::from_be_bytes(id) as i64)
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
             _ => {}
         }

@@ -146,6 +146,11 @@ pub enum Event {
         channel: Id,
     },
     Message(Message),
+    /// A moderator deleted a message: it is no longer shown or kept.
+    MessageDeleted {
+        channel: Id,
+        id: u64,
+    },
     /// Something failed that the person should know of, with what to do.
     Failed {
         channel: Option<Id>,
@@ -213,6 +218,7 @@ enum Pending {
     Relay(Signed),
     Attestations,
     Attest(Signed),
+    Presence,
     Publish,
     Commits {
         channel: Id,
@@ -304,6 +310,12 @@ pub struct Engine {
     intent: Intent,
     signed_in: bool,
     member: bool,
+    /// Was a member and no longer is: kicked, banned or left.
+    removed: bool,
+    /// Members with a device connected, as the server last said.
+    online: BTreeSet<PublicKey>,
+    /// Who is online was asked on this connection.
+    presence_asked: bool,
     /// The log, entry `i` at sequence `i`, and its replay.
     log: Vec<Signed>,
     community: Option<Community>,
@@ -355,6 +367,9 @@ impl Engine {
             intent,
             signed_in: false,
             member: false,
+            removed: false,
+            online: BTreeSet::new(),
+            presence_asked: false,
             log: Vec::new(),
             community: None,
             tracker: ReaderTracker::default(),
@@ -527,6 +542,17 @@ impl Engine {
         self.member
     }
 
+    /// Whether this identity was a member here and has been removed (or
+    /// left): unlike [`Engine::is_member`], false while a join catches up.
+    pub fn is_removed(&self) -> bool {
+        self.removed
+    }
+
+    /// Members with a device connected now.
+    pub fn online(&self) -> &BTreeSet<PublicKey> {
+        &self.online
+    }
+
     /// The text channels this identity may view, by position then id.
     pub fn text_channels(&self) -> Vec<(Id, String)> {
         let Some(c) = &self.community else {
@@ -555,6 +581,8 @@ impl Engine {
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.signed_in = false;
+        self.online.clear();
+        self.presence_asked = false;
         self.submitting = false;
         self.fetching_entries = false;
         self.published = false;
@@ -602,10 +630,12 @@ impl Engine {
     /// queued before it land. A change the log's rules refuse at the
     /// current head gets [`Event::Failed`] at once, saying why; one the
     /// server refuses later gets it then.
-    pub fn change(&mut self, change: Change, now_ms: u64) {
+    /// Returns whether the change was queued.
+    pub fn change(&mut self, change: Change, now_ms: u64) -> bool {
         self.set_time(now_ms);
         let Some(mut c) = self.community.clone().filter(|_| self.member) else {
-            return self.fail(None, "Join the community first.");
+            self.fail(None, "Join the community first.");
+            return false;
         };
         let entry = sign_entry(
             &self.keys.identity,
@@ -615,11 +645,13 @@ impl Engine {
             change.clone(),
         );
         if let Err(e) = c.apply(&entry) {
-            return self.fail(None, change_refused(&e));
+            self.fail(None, change_refused(&e));
+            return false;
         }
         self.changes.push_back(change);
         self.submit_next();
         self.pump();
+        true
     }
 
     /// When [`Engine::tick`] should next be called (Unix ms): requests
@@ -772,6 +804,16 @@ impl Engine {
             }
             (Pending::Relay(entry), Reply::EntryAccepted(_)) => self.relayed(&entry),
             (Pending::Attestations, Reply::Attestations(a)) => self.stored_attestations(a),
+            (Pending::Presence, Reply::Online(o)) => {
+                // The server answers between events on this connection:
+                // those before the answer are in it, later ones follow it.
+                self.online = o
+                    .identities
+                    .iter()
+                    .filter_map(|k| PublicKey::from_bytes(k).ok())
+                    .collect();
+                self.events.push(Event::CommunityChanged);
+            }
             (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
             (Pending::Publish, Reply::Ok(_)) => {}
             (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
@@ -874,6 +916,8 @@ impl Engine {
             // made again at the next hourly one or on reconnecting.
             Pending::Attestations => self.attestations_failed(),
             Pending::Attest(_) => self.attest_failed(),
+            // Shown as offline until the next connection asks again.
+            Pending::Presence => {}
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
@@ -929,6 +973,11 @@ impl Engine {
 
     fn ready(&mut self, ready: pb::Ready) {
         self.signed_in = true;
+        // Signing in where this device last read the community as a
+        // member, with no join under way, means it was removed meanwhile.
+        if !ready.member && self.community.is_some() && matches!(self.intent, Intent::SignIn) {
+            self.removed = true;
+        }
         self.member = ready.member;
         self.events.push(Event::SignedIn {
             member: ready.member,
@@ -1112,6 +1161,14 @@ impl Engine {
         if !self.member {
             return;
         }
+        self.removed = false;
+        // The join or founding is done; a later sign-in only signs in.
+        self.intent = Intent::SignIn;
+        if !self.presence_asked && self.signed_in {
+            self.presence_asked = true;
+            self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
+        }
+        let Some(c) = &self.community else { return };
         let listed = c.members[&me]
             .identity
             .document()
@@ -1176,6 +1233,17 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        if let Effect::MessageDeleted {
+            channel,
+            message_id,
+        } = &effect
+            && let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice())
+        {
+            self.events.push(Event::MessageDeleted {
+                channel: *channel,
+                id: u64::from_be_bytes(id),
+            });
+        }
         let c = self.community.as_ref().expect("applied above");
         let changed = self.tracker.observe(c, &effect, &|_| None);
         for channel in &changed {
@@ -1197,6 +1265,7 @@ impl Engine {
         if self.member && !member {
             // Kicked, banned or left: nothing more is sent here.
             self.member = false;
+            self.removed = true;
             self.changes.clear();
             for ch in self.channels.values_mut() {
                 ch.outbox.clear();
@@ -1271,6 +1340,18 @@ impl Engine {
                 self.sync_channel(b.channel);
             }
             Some(E::Commit(c)) => self.sync_channel(c.channel),
+            Some(E::Presence(p)) => {
+                if let Ok(who) = PublicKey::from_bytes(&p.identity) {
+                    let changed = if p.online {
+                        self.online.insert(who)
+                    } else {
+                        self.online.remove(&who)
+                    };
+                    if changed {
+                        self.events.push(Event::CommunityChanged);
+                    }
+                }
+            }
             Some(E::Message(m)) => self.arrived(m, true),
             Some(E::Attestation(a)) => {
                 if let (Ok(signer), Some(signed)) =

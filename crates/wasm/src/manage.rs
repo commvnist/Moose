@@ -1,10 +1,13 @@
 //! Managing a community from the app: the changes it can ask for, as
 //! JSON, and the community's roles, bans and audit log for its screens.
 
-use comvoip_core::community::{Community, Subject, open_entry};
+use std::collections::HashMap;
+
+use comvoip_core::community::{Community, Subject};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
-use comvoip_proto::v1::{self as pb, Signed, community_entry::Change};
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
 use serde_json::{Value, json};
 use wasm_bindgen::JsError;
 
@@ -31,7 +34,7 @@ fn optional_text(v: &Value, key: &str) -> Option<String> {
 
 fn member(v: &Value) -> Result<Vec<u8>, JsError> {
     let hex = text(v, "member")?;
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.is_ascii() {
         return Err(bad("member"));
     }
     (0..32)
@@ -73,11 +76,20 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             name: optional_text(action, "name"),
             topic: optional_text(action, "topic"),
             category: action["category"].as_u64(),
-            position: None,
-            synced_with_category: None,
+            position: action["position"].as_i64(),
+            synced_with_category: action["synced"].as_bool(),
         }),
         "deleteChannel" => Change::DeleteChannel(pb::DeleteChannel {
             channel: number(action, "channel")?,
+        }),
+        "editCategory" => Change::EditCategory(pb::EditCategory {
+            category: number(action, "category")?,
+            name: optional_text(action, "name"),
+            position: action["position"].as_i64(),
+        }),
+        "deleteMessage" => Change::DeleteMessage(pb::DeleteMessage {
+            channel: number(action, "channel")?,
+            message_id: number(action, "id")?.to_be_bytes().to_vec(),
         }),
         "deleteCategory" => Change::DeleteCategory(pb::DeleteCategory {
             category: number(action, "category")?,
@@ -159,17 +171,19 @@ pub fn roles(c: &Community) -> Vec<Value> {
                 "color": role.color,
                 "permissions": role.permissions.0,
                 "everyone": *id == comvoip_core::community::EVERYONE,
+                "hoist": role.hoist,
             }))
         })
         .collect()
 }
 
-/// A channel's overwrites: `[{role?, member?, allow, deny}]`.
+/// The overwrites that apply in a channel (its category's while it is
+/// synced with it): `[{role?, member?, allow, deny}]`.
 pub fn overwrites(c: &Community, channel: u64) -> Vec<Value> {
     let Some(ch) = c.channels.get(&channel) else {
         return vec![];
     };
-    ch.overwrites
+    c.overwrites_of(ch)
         .iter()
         .map(|(subject, o)| {
             let mut v = json!({"allow": o.allow.0, "deny": o.deny.0});
@@ -182,22 +196,50 @@ pub fn overwrites(c: &Community, channel: u64) -> Vec<Value> {
         .collect()
 }
 
-/// Every permission with the name the app shows: `[{bit, name}]`.
+/// Every permission with the name the app shows: `[{value, name,
+/// channel}]`, `channel` true for those overwrites can change.
 pub fn permission_names() -> Vec<Value> {
     Permissions::NAMED
         .iter()
-        .map(|(p, name)| json!({"value": p.0, "name": name}))
+        .map(|(p, name)| {
+            json!({"value": p.0, "name": name, "channel": Permissions::CHANNEL.contains(*p)})
+        })
         .collect()
 }
 
-/// The newest log entries, newest first: `[{sequence, author, time, kind,
-/// target?}]`, `kind` the change's name and `target` the member it acts on.
-pub fn audit(log: &[Signed]) -> Vec<Value> {
+/// Adds to `names` the display name each identity has in `entries`,
+/// later entries winning, so members who left are still named. The log
+/// was verified as it was applied, so entries are only decoded here.
+pub fn add_names(names: &mut HashMap<Vec<u8>, String>, entries: &[Signed]) {
+    for signed in entries {
+        let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
+            continue;
+        };
+        let document = match entry.change {
+            Some(Change::Found(f)) => f.owner_document,
+            Some(Change::Join(j)) => j.identity_document,
+            Some(Change::UpdateIdentity(u)) => u.document,
+            Some(Change::RotateIdentity(r)) => r.new_document,
+            _ => None,
+        };
+        if let Some(d) = document.and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
+        {
+            names.insert(d.identity_key, d.display_name);
+        }
+    }
+}
+
+/// The newest log entries, newest first: `[{sequence, author, authorName,
+/// time, kind, target?, targetName?}]`, `kind` the change's name and
+/// `target` the member it acts on, named by `names` (see [`names`]).
+/// The log was verified as it was applied, so entries are only decoded.
+pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
     log.iter()
         .rev()
         .take(AUDIT_ENTRIES)
         .filter_map(|signed| {
-            let (entry, author) = open_entry(signed).ok()?;
+            let entry = CommunityEntry::decode(signed.body.as_slice()).ok()?;
+            let author = PublicKey::from_bytes(&entry.author).ok()?;
             let (kind, target): (&str, Option<&[u8]>) = match entry.change.as_ref()? {
                 Change::Found(_) => ("founded the community", None),
                 Change::SetCommunity(_) => ("changed the community", None),
@@ -230,11 +272,13 @@ pub fn audit(log: &[Signed]) -> Vec<Value> {
             let mut v = json!({
                 "sequence": entry.sequence,
                 "author": hex(&author),
+                "authorName": names.get(author.as_bytes().as_slice()),
                 "time": entry.created_at,
                 "kind": kind,
             });
             if let Some(target) = target.and_then(|t| PublicKey::from_bytes(t).ok()) {
                 v["target"] = json!(hex(&target));
+                v["targetName"] = json!(names.get(target.as_bytes().as_slice()));
             }
             Some(v)
         })

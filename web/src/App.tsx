@@ -2,15 +2,20 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { Client, WorkerError } from "./client";
 import { Cancelled, NoPrf, makePasskey, passkeysLikely } from "./passkey";
 import {
+  CategorySettings,
   ChannelSettings,
   CommunitySettings,
   CreateCategory,
   CreateChannel,
+  Dialog,
   InviteDialog,
   MemberCard,
   P,
+  act,
   can,
+  colorOf,
   mayManage,
+  type Community,
 } from "./Manage";
 import type { Admission, Channel, ChatMessage, Member, Screen } from "./protocol";
 
@@ -313,19 +318,20 @@ type Open =
   | { dialog: "invite" }
   | { dialog: "createChannel"; category: number | null }
   | { dialog: "createCategory" }
+  | { dialog: "category"; id: number }
   | { dialog: "channel"; id: number }
   | { dialog: "member"; id: string }
+  | { dialog: "members" }
   | null;
 
 function Chat({ screen }: { screen: Screen }) {
   const [open, setOpen] = useState<Open>(null);
   const community = screen.view?.community ?? null;
+  const manageChannels = community ? can(community.permissions, P.manageChannels) : false;
+  const editChannels = community ? manageChannels || can(community.permissions, P.manageRoles) : false;
   const groups = useMemo(
-    () =>
-      community
-        ? sortedChannels(community.channels, community.categories, can(community.permissions, P.manageChannels))
-        : [],
-    [community],
+    () => (community ? sortedChannels(community.channels, community.categories, manageChannels) : []),
+    [community, manageChannels],
   );
   const firstText = groups.flatMap((g) => g.channels).find((c) => c.kind === "text");
   const [selected, setSelected] = useState<number | null>(null);
@@ -343,17 +349,18 @@ function Chat({ screen }: { screen: Screen }) {
       </Centered>
     );
   }
-  if (!screen.view?.member && screen.connection === "online") {
+  if (screen.view?.removed) {
     return (
       <Centered>
         <Logo />
         <h1>You're no longer in {community.name}</h1>
         <p className="muted">
-          A moderator removed you from this community. To come back, ask someone in it for a new invite link.
+          You were removed from this community. To come back, ask someone in it for a new invite link.
         </p>
       </Centered>
     );
   }
+  const close = () => setOpen(null);
   return (
     <div className="app">
       <aside className="sidebar">
@@ -365,14 +372,14 @@ function Chat({ screen }: { screen: Screen }) {
             </button>
           )}
         </header>
-        {(can(community.permissions, P.createInvite) || can(community.permissions, P.manageChannels)) && (
+        {(can(community.permissions, P.createInvite) || manageChannels) && (
           <div className="sidebar-actions">
             {can(community.permissions, P.createInvite) && (
               <button className="invite" onClick={() => setOpen({ dialog: "invite" })}>
                 Invite people
               </button>
             )}
-            {can(community.permissions, P.manageChannels) && (
+            {manageChannels && (
               <>
                 <button className="icon-button" onClick={() => setOpen({ dialog: "createChannel", category: null })} aria-label="Create channel" title="Create channel">
                   +
@@ -387,24 +394,34 @@ function Chat({ screen }: { screen: Screen }) {
         <nav aria-label="Channels">
           {groups.map((g) => (
             <section key={g.id ?? "loose"}>
-              {g.name && (
+              {g.name && g.id !== null && (
                 <h3 className="category">
-                  {g.name}
-                  {can(community.permissions, P.manageChannels) && g.id !== null && (
-                    <button
-                      className="icon-button small"
-                      onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
-                      aria-label={`Create channel in ${g.name}`}
-                      title="Create channel"
-                    >
-                      +
-                    </button>
+                  <span>{g.name}</span>
+                  {manageChannels && (
+                    <span className="row-actions">
+                      <button
+                        className="icon-button small"
+                        onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
+                        aria-label={`Create channel in ${g.name}`}
+                        title="Create channel"
+                      >
+                        +
+                      </button>
+                      <button
+                        className="icon-button small"
+                        onClick={() => setOpen({ dialog: "category", id: g.id! })}
+                        aria-label={`Edit category ${g.name}`}
+                        title="Edit category"
+                      >
+                        <GearIcon />
+                      </button>
+                    </span>
                   )}
                 </h3>
               )}
               <ul>
                 {g.channels.map((c) => (
-                  <li key={c.id}>
+                  <li key={c.id} className="channel-row">
                     {c.kind === "text" ? (
                       <button
                         className={c.id === channel?.id ? "channel active" : "channel"}
@@ -422,6 +439,16 @@ function Chat({ screen }: { screen: Screen }) {
                           <SpeakerIcon />
                         </span>
                         {c.name}
+                      </button>
+                    )}
+                    {editChannels && (
+                      <button
+                        className="icon-button small edit"
+                        onClick={() => setOpen({ dialog: "channel", id: c.id })}
+                        aria-label={`Edit ${c.kind === "text" ? "#" : ""}${c.name}`}
+                        title="Edit channel"
+                      >
+                        <GearIcon />
                       </button>
                     )}
                   </li>
@@ -445,11 +472,7 @@ function Chat({ screen }: { screen: Screen }) {
             channel={channel}
             screen={screen}
             members={members}
-            onEdit={
-              can(community.permissions, P.manageChannels) || can(community.permissions, P.manageRoles)
-                ? () => setOpen({ dialog: "channel", id: channel.id })
-                : undefined
-            }
+            onMembers={() => setOpen({ dialog: "members" })}
           />
         ) : (
           <div className="empty">
@@ -463,57 +486,118 @@ function Chat({ screen }: { screen: Screen }) {
         )}
       </main>
       <aside className="members" aria-label="Members">
-        <h3>Members — {community.members.length}</h3>
-        <ul>
-          {[...community.members]
-            .sort((a, b) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b)))
-            .map((m) => (
-              <li key={m.id}>
-                <button className="member" title={m.address} onClick={() => setOpen({ dialog: "member", id: m.id })}>
-                  <Avatar name={label(m)} />
-                  <span className="member-name" ref={(el) => el?.style.setProperty("--role", roleColor(community.roles, m.roles))}>
-                    {label(m)}
-                  </span>
-                  {m.owner && (
-                    <span className="badge" title="Owner">
-                      owner
-                    </span>
-                  )}
-                </button>
-              </li>
-            ))}
-        </ul>
+        <MemberList community={community} channel={channel} onPick={(id) => setOpen({ dialog: "member", id })} />
       </aside>
-      {open?.dialog === "settings" && (
-        <CommunitySettings client={client} screen={screen} community={community} onClose={() => setOpen(null)} />
+      {open?.dialog === "members" && (
+        <Dialog title="Members" onClose={close}>
+          <div className="members-dialog">
+            <MemberList community={community} channel={channel} onPick={(id) => setOpen({ dialog: "member", id })} />
+          </div>
+        </Dialog>
       )}
-      {open?.dialog === "invite" && (
-        <InviteDialog client={client} standing={screen.inviteLink} onClose={() => setOpen(null)} />
-      )}
+      {open?.dialog === "settings" && <CommunitySettings client={client} screen={screen} community={community} onClose={close} />}
+      {open?.dialog === "invite" && <InviteDialog client={client} standing={screen.inviteLink} onClose={close} />}
       {open?.dialog === "createChannel" && (
-        <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={() => setOpen(null)} />
+        <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
       )}
-      {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={() => setOpen(null)} />}
+      {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={close} />}
+      {open?.dialog === "category" &&
+        (() => {
+          const k = community.categories.find((x) => x.id === open.id);
+          return k ? <CategorySettings client={client} screen={screen} community={community} category={k} onClose={close} /> : null;
+        })()}
       {open?.dialog === "channel" &&
         (() => {
           const c = community.channels.find((x) => x.id === open.id);
-          return c ? (
-            <ChannelSettings client={client} screen={screen} community={community} channel={c} onClose={() => setOpen(null)} />
-          ) : null;
+          return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} onClose={close} /> : null;
         })()}
       {open?.dialog === "member" &&
         (() => {
           const m = members.get(open.id);
-          return m ? <MemberCard client={client} screen={screen} community={community} member={m} onClose={() => setOpen(null)} /> : null;
+          return m ? <MemberCard client={client} screen={screen} community={community} member={m} onClose={close} /> : null;
         })()}
     </div>
   );
 }
 
-/// The colour of a member's highest coloured role, for their name.
-function roleColor(roles: { id: number; color: number }[], held: number[]): string {
+/// Who can see `channel`, as the member list shows them: online members
+/// under their highest hoisted role, then the other online members, then
+/// those offline.
+function memberGroups(community: Community, channel: Channel | null) {
+  const listed = community.members.filter((m) => !channel?.viewers || channel.viewers.includes(m.id));
+  const hoisted = community.roles.filter((r) => r.hoist && !r.everyone);
+  const groups: { key: string; title: string; members: Member[] }[] = hoisted.map((r) => ({
+    key: `r${r.id}`,
+    title: r.name,
+    members: [],
+  }));
+  const online: Member[] = [];
+  const offline: Member[] = [];
+  for (const m of listed) {
+    if (!m.online) {
+      offline.push(m);
+      continue;
+    }
+    const top = hoisted.findIndex((r) => m.roles.includes(r.id));
+    (top >= 0 ? groups[top].members : online).push(m);
+  }
+  groups.push({ key: "online", title: "Online", members: online }, { key: "offline", title: "Offline", members: offline });
+  const byName = (a: Member, b: Member) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b));
+  return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
+}
+
+function MemberList({
+  community,
+  channel,
+  onPick,
+}: {
+  community: Community;
+  channel: Channel | null;
+  onPick: (id: string) => void;
+}) {
+  const groups = memberGroups(community, channel);
+  return (
+    <>
+      {groups.map((g) => (
+        <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
+          <h3>
+            {g.title} — {g.members.length}
+          </h3>
+          <ul>
+            {g.members.map((m) => {
+              const color = roleColor(community.roles, m.roles);
+              return (
+                <li key={m.id}>
+                  <button
+                    className={m.online ? "member" : "member offline"}
+                    title={m.address}
+                    onClick={() => onPick(m.id)}
+                  >
+                    <Avatar name={label(m)} />
+                    <span className="member-name">{label(m)}</span>
+                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
+                    {m.owner && (
+                      <span className="badge" title="Owner">
+                        owner
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+    </>
+  );
+}
+
+/// The colour of a member's highest coloured role, shown as a dot beside
+/// their name rather than as the name's colour, which a chosen colour
+/// could make unreadable.
+function roleColor(roles: { id: number; color: number }[], held: number[]): string | null {
   const top = roles.find((r) => r.color && held.includes(r.id));
-  return top ? `#${top.color.toString(16).padStart(6, "0")}` : "inherit";
+  return top ? colorOf(top.color) : null;
 }
 
 function GearIcon() {
@@ -523,6 +607,14 @@ function GearIcon() {
         d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM6.9 1h2.2l.4 1.9 1.3.6 1.7-1 1.5 1.5-1 1.7.6 1.3 1.9.4v2.2l-1.9.4-.6 1.3 1 1.7-1.5 1.5-1.7-1-1.3.6-.4 1.9H6.9l-.4-1.9-1.3-.6-1.7 1-1.5-1.5 1-1.7-.6-1.3L1 9.1V6.9l1.9-.4.6-1.3-1-1.7 1.5-1.5 1.7 1 1.3-.6z"
         fillRule="evenodd"
       />
+    </svg>
+  );
+}
+
+function TrashIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" className="icon" aria-hidden="true">
+      <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9" className="icon-line" />
     </svg>
   );
 }
@@ -618,12 +710,12 @@ function Conversation({
   channel,
   screen,
   members,
-  onEdit,
+  onMembers,
 }: {
   channel: Channel;
   screen: Screen;
   members: Map<string, Member>;
-  onEdit?: () => void;
+  onMembers: () => void;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -662,11 +754,9 @@ function Conversation({
         <span className="lock" title="End-to-end encrypted">
           Encrypted
         </span>
-        {onEdit && (
-          <button className="icon-button" onClick={onEdit} aria-label={`Edit #${channel.name}`} title="Edit channel">
-            <GearIcon />
-          </button>
-        )}
+        <button className="narrow-only" onClick={onMembers}>
+          Members
+        </button>
       </header>
       <div className="messages" role="log" aria-label={`Messages in ${channel.name}`}>
         {messages.length === 0 && pending.length === 0 && (
@@ -675,7 +765,13 @@ function Conversation({
           </div>
         )}
         {messages.map((m, i) => (
-          <MessageRow key={m.id} message={m} previous={messages[i - 1]} members={members} />
+          <MessageRow
+            key={m.id}
+            message={m}
+            previous={messages[i - 1]}
+            members={members}
+            onDelete={channel.canManageMessages ? () => deleteMessage(m, label(members.get(m.sender))) : undefined}
+          />
         ))}
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
@@ -722,14 +818,21 @@ function Conversation({
   );
 }
 
+function deleteMessage(m: ChatMessage, sender: string) {
+  if (!confirm(`Delete this message from ${sender} for everyone?`)) return;
+  void act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
+}
+
 function MessageRow({
   message,
   previous,
   members,
+  onDelete,
 }: {
   message: ChatMessage;
   previous: ChatMessage | undefined;
   members: Map<string, Member>;
+  onDelete?: () => void;
 }) {
   const sender = members.get(message.sender);
   const grouped =
@@ -749,6 +852,11 @@ function MessageRow({
           <small className="warning">Sent with an invalid community state</small>
         )}
       </div>
+      {onDelete && (
+        <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
+          <TrashIcon />
+        </button>
+      )}
     </div>
   );
 }

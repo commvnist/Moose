@@ -108,6 +108,7 @@ const screen: Screen = {
   recovery: null,
   notice: null,
   banner: null,
+  failures: 0,
 };
 
 /// An account being made with a passkey, between the two halves.
@@ -220,6 +221,7 @@ type EngineEvent =
   | { type: "ready"; channel: number }
   | ({ type: "message"; history: boolean } & ChatMessage)
   | { type: "failed"; channel: number | null; message: string }
+  | { type: "deleted"; channel: number; id: number }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
@@ -254,8 +256,15 @@ function handle(events: EngineEvent[]) {
         addMessage(event);
         changed = true;
         break;
+      case "deleted": {
+        const list = screen.messages[event.channel];
+        if (list) screen.messages[event.channel] = list.filter((m) => m.id !== event.id);
+        changed = true;
+        break;
+      }
       case "failed":
         screen.notice = event.message;
+        screen.failures += 1;
         if (event.channel !== null) {
           for (const p of screen.pending) if (p.channel === event.channel) p.failed = true;
         }
@@ -552,10 +561,20 @@ async function serve(request: Request): Promise<unknown> {
     case "createInvite": {
       if (!session) throw new Problem("Not connected yet.");
       screen.notice = null;
-      const code = session.create_invite(request.hours, request.maxUses, Date.now());
+      let code: string | null = null;
+      try {
+        code = session.create_invite(request.hours, request.maxUses, Date.now());
+      } catch {
+        // Refused: the engine says why in a failed event, handled below.
+      }
       after();
       push();
+      if (code === null) throw new Problem(screen.notice ?? "The invite couldn't be made.");
       return `${location.origin}/invite#${code}`;
+    }
+    case "audit": {
+      if (!session) throw new Problem("Not connected yet.");
+      return JSON.parse(session.audit()) as unknown;
     }
     case "recoverySaved": {
       if (saved) {

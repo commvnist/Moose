@@ -132,6 +132,8 @@ pub struct App {
     pub large_by_member:
         std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
     pub events: broadcast::Sender<Arc<Outgoing>>,
+    /// Signed-in connections per identity, for presence.
+    pub presence: std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
@@ -186,6 +188,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         delivery,
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
+        presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         events,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         accounts,

@@ -435,7 +435,8 @@ impl Community {
         )
     }
 
-    fn overwrites_of<'a>(&'a self, channel: &'a Channel) -> &'a BTreeMap<Subject, Overwrite> {
+    /// The overwrites that apply to a channel: its category's while synced.
+    pub fn overwrites_of<'a>(&'a self, channel: &'a Channel) -> &'a BTreeMap<Subject, Overwrite> {
         match channel.category.and_then(|c| self.categories.get(&c)) {
             Some(category) if channel.synced => &category.overwrites,
             _ => &channel.overwrites,

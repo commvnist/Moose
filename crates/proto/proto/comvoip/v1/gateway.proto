@@ -34,6 +34,7 @@ message ClientFrame {
     ClaimKeyringRequest claim_keyring_request = 23;
     GetWelcome get_welcome = 24;
     GetAttestations get_attestations = 25;
+    GetPresence get_presence = 26;
   }
 }
 
@@ -312,6 +313,7 @@ message Response {
     Messages messages = 20;
     Welcome welcome = 21;
     Attestations attestations = 22;
+    Online online = 23;
   }
 }
 
@@ -352,7 +354,23 @@ message Event {
     GroupBehind group_behind = 4;
     CommitOrdered commit = 5;
     StoredMessage message = 6;
+    Presence presence = 7;
   }
+}
+
+// Members only: who has a device connected now. Presence events keep the
+// answer current.
+message GetPresence {}
+
+message Online {
+  repeated bytes identities = 1;
+}
+
+// Sent to members when an identity's first device connects or its last
+// one leaves.
+message Presence {
+  bytes identity = 1;
+  bool online = 2;
 }
 
 message AttestationEvent {

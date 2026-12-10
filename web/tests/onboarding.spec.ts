@@ -84,7 +84,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByText("Save your recovery key")).toBeVisible();
 
     await owner.getByRole("button", { name: "Invite people" }).click();
-    invite = await owner.getByLabel("Invite link").inputValue();
+    invite = await owner.getByLabel("Community invite link").inputValue();
     expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#`));
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(log(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
@@ -175,8 +175,41 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Create channel" }).last().click();
     const nav = owner.getByRole("navigation", { name: "Channels" });
     await expect(nav.getByRole("heading", { name: "Projects" })).toBeVisible({ timeout: 30_000 });
-    await expect(nav.getByRole("button", { name: "road-map" })).toBeVisible({ timeout: 30_000 });
-    await expect(erin.getByRole("button", { name: "road-map" })).toBeVisible({ timeout: 30_000 });
+    await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(erin.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
+
+    // A channel made outside the category is moved into it, and the voice
+    // channel is renamed.
+    await owner.getByRole("button", { name: "Create channel", exact: true }).click();
+    await owner.getByLabel("Channel name").fill("chess");
+    await owner.getByRole("button", { name: "Create channel" }).last().click();
+    await owner.getByRole("button", { name: "Edit #chess" }).click();
+    await owner.getByRole("combobox", { name: "Category" }).selectOption({ label: "Projects" });
+    await owner.getByRole("button", { name: "Close" }).click();
+    const projects = (page: Page) =>
+      page.getByRole("navigation", { name: "Channels" }).locator("section", { has: page.getByRole("heading", { name: "Projects" }) });
+    await expect(projects(erin).getByRole("button", { name: "chess", exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "Edit General" }).click();
+    await owner.getByLabel("Channel name").fill("Lounge");
+    await owner.getByRole("button", { name: "Save changes" }).click();
+    await owner.getByRole("button", { name: "Close" }).click();
+    await expect(erin.getByRole("button", { name: "Lounge", exact: true })).toBeVisible({ timeout: 30_000 });
+
+    // An invite that lapses after a day and admits one person.
+    await owner.getByRole("button", { name: "Invite people" }).click();
+    await owner.getByLabel("Expires after").selectOption({ label: "1 day" });
+    await owner.getByLabel("Can be used").selectOption({ label: "1 use" });
+    await owner.getByRole("button", { name: "Create link" }).click();
+    await expect(owner.getByLabel("Invite link", { exact: true })).toHaveValue(new RegExp(`^${ORIGIN}/invite#`));
+    await owner.getByRole("button", { name: "Close" }).click();
+
+    // A moderator's deletion reaches everyone.
+    await send(erin, "delete me");
+    await expect(log(owner).getByText("delete me")).toBeVisible({ timeout: 30_000 });
+    owner.once("dialog", (d) => d.accept());
+    await log(owner).locator(".message", { hasText: "delete me" }).getByRole("button", { name: "Delete message" }).click();
+    await expect(log(erin).getByText("delete me")).toHaveCount(0, { timeout: 30_000 });
+    await expect(log(erin).getByText("hello from Erin")).toBeVisible();
 
     // A role that may kick, given to Erin.
     await owner.getByRole("button", { name: "Community settings" }).click();
@@ -188,23 +221,28 @@ test.describe.serial("a community from its setup link", () => {
     await shot(owner, "5-roles");
     await owner.getByRole("button", { name: "Close" }).click();
     const members = owner.getByRole("complementary", { name: "Members" });
+    await expect(members.getByRole("heading", { name: /^Online/ })).toBeVisible();
     // Two members go by Erin; the first has the address erin@localhost.
     await members.locator('button[title="erin@localhost"]').click();
     await owner.getByRole("checkbox", { name: "Moderator" }).check();
     await owner.getByRole("button", { name: "Close" }).click();
 
     // Private: Erin loses the channel, then gets it back through her role.
-    await nav.getByRole("button", { name: "road-map" }).click();
     await owner.getByRole("button", { name: "Edit #road-map" }).click();
     await owner.getByRole("tab", { name: "Permissions" }).click();
     await owner.getByRole("checkbox", { name: /Private channel/ }).check();
-    await expect(erin.getByRole("button", { name: "road-map" })).toHaveCount(0, { timeout: 30_000 });
+    await expect(erin.getByRole("button", { name: "road-map", exact: true })).toHaveCount(0, { timeout: 30_000 });
     await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
     await owner.getByRole("button", { name: "Add", exact: true }).click();
     await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Allow").click();
     await shot(owner, "6-channel-permissions");
     await owner.getByRole("button", { name: "Close" }).click();
-    await expect(erin.getByRole("button", { name: "road-map" })).toBeVisible({ timeout: 30_000 });
+    await expect(erin.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
+    // The member list shows who can see the channel open.
+    await nav.getByRole("button", { name: "road-map", exact: true }).click();
+    await expect(members.locator("button.member")).toHaveCount(2);
+    await nav.getByRole("button", { name: "general", exact: true }).click();
+    await expect(members.locator("button.member")).toHaveCount(3);
 
     // Erin may kick now, but not the owner.
     await erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ada/ }).click();
@@ -215,7 +253,7 @@ test.describe.serial("a community from its setup link", () => {
     await members.locator('button[title^="erin"]:not([title="erin@localhost"])').click();
     owner.once("dialog", (d) => d.accept());
     await owner.getByRole("button", { name: "Kick" }).click();
-    await expect(members.getByRole("button")).toHaveCount(2, { timeout: 30_000 });
+    await expect(members.locator("button.member")).toHaveCount(2, { timeout: 30_000 });
     await expect(sam.getByRole("heading", { name: "You're no longer in Book club" })).toBeVisible({ timeout: 30_000 });
 
     // Each change is in the audit log, by whom it was made.
@@ -226,7 +264,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(audit).toContainText("Ada created a role");
     await expect(audit).toContainText("Ada changed the roles of Erin");
     await expect(audit).toContainText("Ada changed a channel's permissions");
-    await expect(audit).toContainText("Ada kicked");
+    await expect(audit).toContainText("Ada kicked Erin");
+    await expect(audit).toContainText("Ada deleted a message");
     await shot(owner, "7-audit");
     await owner.getByRole("button", { name: "Close" }).click();
   });
