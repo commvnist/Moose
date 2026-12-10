@@ -2376,7 +2376,10 @@ async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64)
 async fn a_group_conversation_carries_texts_apart_from_the_community() {
     let (_server, _owner, mut owner_peer, general, mut bob_peer, space, chat) =
         group_conversation().await;
-    assert_eq!(chat, general, "one channel id in both: only the space tells them apart");
+    assert_eq!(
+        chat, general,
+        "one channel id in both: only the space tells them apart"
+    );
     let c = owner_peer.in_space(space).community().unwrap();
     assert_eq!(c.kind, pb::SpaceKind::Group);
 

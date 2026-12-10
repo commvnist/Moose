@@ -2429,6 +2429,34 @@ mod tests {
         Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
     }
 
+    #[test]
+    fn a_conversations_engine_takes_only_its_own_spaces_frames() {
+        let mut e = engine();
+        e.space = 5;
+        e.open_space(T0);
+        let (frames, _) = e.take();
+        let open = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        assert_eq!(open.space, 5);
+        let ready = |space| {
+            pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id: open.request_id,
+                    result: Some(Reply::Ready(pb::Ready {
+                        member: true,
+                        ..Default::default()
+                    })),
+                })),
+                space,
+            }
+            .encode_to_vec()
+        };
+        // The community's answer to a request of the same number.
+        e.receive(&ready(0), T0).unwrap();
+        assert!(!e.take().1.contains(&Event::SignedIn { member: true }));
+        e.receive(&ready(5), T0).unwrap();
+        assert!(e.take().1.contains(&Event::SignedIn { member: true }));
+    }
+
     fn head_requests(engine: &mut Engine, n: usize) {
         for _ in 0..n {
             engine.request(Pending::Head, Request::GetHead(pb::GetHead {}));

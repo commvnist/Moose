@@ -209,3 +209,51 @@ async fn founding_a_conversation_leaves_the_setup_link_working() {
     let token = server.claim_token.clone().unwrap();
     c.submit_with_token(found(&owner), &token).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_spaces_history_holds_only_its_own_messages() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let space = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    a.open_space(space).await.unwrap();
+    a.submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "chat".into(),
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, create).await;
+    let channel = a.submit(entry).await.unwrap().sequence;
+    // The same channel number holds a message in the community too.
+    for (in_space, envelope) in [
+        (0i64, b"community".as_slice()),
+        (space as i64, b"conversation"),
+    ] {
+        sqlx::query(
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time)
+             VALUES ($1, $2, $3, 1, $4, 1)",
+        )
+        .bind(in_space)
+        .bind(channel as i64)
+        .bind(alice.device.public().as_bytes().as_slice())
+        .bind(envelope)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    let reply = a
+        .request(Request::GetHistory(pb::GetHistory {
+            channel,
+            before: 0,
+            limit: 0,
+        }))
+        .await
+        .unwrap();
+    let Reply::Messages(m) = reply else {
+        panic!("unexpected reply {reply:?}")
+    };
+    let envelopes: Vec<&[u8]> = m.messages.iter().map(|m| m.envelope.as_slice()).collect();
+    assert_eq!(envelopes, vec![b"conversation".as_slice()]);
+}
