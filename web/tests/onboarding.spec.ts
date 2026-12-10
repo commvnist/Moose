@@ -500,11 +500,22 @@ test.describe.serial("a community from its setup link", () => {
     const asks = bea.getByRole("region", { name: "Friend requests" });
     await expect(asks).toContainText("erin@localhost");
     await shot(bea, "10-friend-request");
+    // Erin's home turns away Bea's answer once; the conversation invite
+    // queued after it waits for it rather than arriving first.
+    let answers = 0;
+    await bea.context().route(
+      (url) => url.host === "localhost" && url.pathname.startsWith("/v1/inbox/"),
+      (route) =>
+        answers++ === 0
+          ? route.fulfill({ status: 503 })
+          : route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+    );
     await asks.getByRole("button", { name: "Accept" }).click();
     await expect(bea.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
     await expect(sent).toHaveCount(0, { timeout: 30_000 });
     const erinFriends = erin.getByRole("region", { name: "Your friends" });
     await expect(erinFriends.getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
+    expect(answers).toBeGreaterThan(2);
     await erinFriends.getByRole("button", { name: "Message" }).click();
 
     const erinBox = erin.getByRole("textbox", { name: "Message Bea" });
@@ -558,6 +569,26 @@ test.describe.serial("a community from its setup link", () => {
     });
     expect(refused).toBeGreaterThan(1);
 
+    // A refused join to the server hosting a conversation leaves the
+    // conversation going.
+    const forged = goInvite.replace(/\.[\w-]+$/, `.${"A".repeat(43)}`);
+    await erinRail.getByRole("button", { name: "Add a server" }).click();
+    await erin.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(forged);
+    await erin.getByRole("button", { name: "Continue" }).click();
+    const join = erin.getByRole("dialog", { name: "Join Go club" });
+    await join.getByRole("button", { name: "Join Go club" }).click();
+    await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
+    await join.getByRole("button", { name: "Not now" }).click();
+    await beaChats.getByRole("button", { name: /^Erin/ }).click();
+    await beaBox.fill("still talking after your refused join");
+    await beaBox.press("Enter");
+    await erinRail.getByRole("button", { name: /^Home/ }).click();
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea/ }).click();
+    await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("still talking after your refused join")).toBeVisible({
+      timeout: 30_000,
+    });
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Weekend plans/ }).click();
+
     // Both find their conversations again after a reload.
     await bea.reload();
     await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
@@ -571,9 +602,10 @@ test.describe.serial("a community from its setup link", () => {
     await shot(bea, "12-group");
 
     // A request whose sender's home doesn't confirm the address it claims
-    // isn't shown; once the home confirms it, it is.
+    // isn't shown, and a home that never answers holds nothing else up;
+    // once the home confirms it, it is shown.
     const unconfirmed = (url: URL) => /^\/\.well-known\/comvoip\/id\/erin\d{4}$/.test(url.pathname);
-    await bea.context().route(unconfirmed, (route) => route.fulfill({ status: 404 }));
+    await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
     await sam.context().route(
       (url) => url.host === DOMAIN_B,
       (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
@@ -588,6 +620,12 @@ test.describe.serial("a community from its setup link", () => {
           .trim(),
       );
     await expect.poll(inboxB, { timeout: 30_000 }).toBe(1);
+    await erin.getByRole("button", { name: "Start a group" }).click();
+    const second = erin.getByRole("dialog", { name: "Start a group" });
+    await second.getByLabel("Group name").fill("Second group");
+    await second.getByLabel("Bea").check();
+    await second.getByRole("button", { name: "Start group" }).click();
+    await expect(beaChats.getByRole("button", { name: /^Second group/ })).toBeVisible({ timeout: 60_000 });
     await bea.reload();
     await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
     await beaChats.getByRole("button", { name: "Friends" }).click();

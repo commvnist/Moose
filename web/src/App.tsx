@@ -1348,6 +1348,13 @@ function Friends({ home }: { home: HomeScreen }) {
                     <small className="muted">{a.address}</small>
                   </span>
                   <small className="muted">{a.waiting ? "Waiting to deliver" : "Waiting for them to accept"}</small>
+                  <button
+                    disabled={busy}
+                    aria-label={`Cancel the request to ${a.name}`}
+                    onClick={() => void run(() => client.request({ op: "cancelRequest", identity: a.identity }))}
+                  >
+                    Cancel
+                  </button>
                 </li>
               ))}
             </ul>

@@ -34,6 +34,8 @@ export type Request =
   /// Accepts or declines a friend request waiting in the inbox.
   | { op: "answerRequest"; id: number; accept: boolean }
   | { op: "removeFriend"; identity: string }
+  /// Withdraws a friend request not yet answered.
+  | { op: "cancelRequest"; identity: string }
   /// Starts a group conversation with up to 9 friends.
   | { op: "startGroup"; identities: string[]; name: string }
   | { op: "settings"; dmsAtHome: boolean };

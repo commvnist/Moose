@@ -655,6 +655,7 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "admissionRefused", "message": message})
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
+        Event::SpaceRefused { message } => json!({"type": "spaceRefused", "message": message}),
         Event::SpaceCreated { space } => {
             json!({"type": "spaceCreated", "space": space.to_string()})
         }

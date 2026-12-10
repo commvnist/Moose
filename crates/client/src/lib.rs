@@ -158,6 +158,10 @@ pub enum Event {
     SpaceCreated {
         space: u64,
     },
+    /// The server refused [`Engine::create_space`]: the person sees why.
+    SpaceRefused {
+        message: String,
+    },
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.
@@ -992,7 +996,8 @@ impl Engine {
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
             }
-            Pending::Auth | Pending::Head | Pending::Publish | Pending::CreateSpace => {
+            Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
+            Pending::Auth | Pending::Head | Pending::Publish => {
                 self.fetching_entries = false;
                 self.fail(None, e.message);
             }
@@ -2461,6 +2466,32 @@ mod tests {
         assert!(!e.take().1.contains(&Event::SignedIn { member: true }));
         e.receive(&ready(5), T0).unwrap();
         assert!(e.take().1.contains(&Event::SignedIn { member: true }));
+    }
+
+    #[test]
+    fn a_refused_space_says_so_apart_from_other_failures() {
+        let mut e = engine();
+        e.create_space(pb::SpaceKind::Direct, T0);
+        let (frames, _) = e.take();
+        let asked = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        let refusal = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: asked.request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::NotPermitted.into(),
+                    message: "Too many conversations.".into(),
+                    ..Default::default()
+                })),
+            })),
+            space: 0,
+        };
+        e.receive(&refusal.encode_to_vec(), T0).unwrap();
+        assert_eq!(
+            e.take().1,
+            vec![Event::SpaceRefused {
+                message: "Too many conversations.".into()
+            }]
+        );
     }
 
     #[test]

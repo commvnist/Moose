@@ -52,6 +52,9 @@ export interface ConversationEntry {
   space: string;
   kind: "direct" | "group";
   name: string;
+  /// The founding entry's hash, base64url, once known: the only
+  /// conversation a device opening this one may take.
+  root?: string;
   addedAt: number;
   removedAt?: number;
 }
@@ -101,6 +104,8 @@ export interface Saved {
   /// People this account sent a friend request to, by identity key.
   asked: Record<string, { address: string; name: string; at: number }>;
   outbox: OutboxItem[];
+  /// Friends whose direct conversation this side is to start and hasn't.
+  dmsToStart: string[];
   /// Whether direct conversations with new friends should be hosted on
   /// this account's server.
   dmsAtHome: boolean;
@@ -114,6 +119,7 @@ export function socialDefaults() {
     spaces: {} as Record<string, SavedSpace>,
     asked: {} as Saved["asked"],
     outbox: [] as OutboxItem[],
+    dmsToStart: [] as string[],
     dmsAtHome: false,
   };
 }
