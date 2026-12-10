@@ -949,7 +949,11 @@ function homeScreen(): HomeScreen | null {
       waiting: waiting.has(f.identity),
     })),
     requests,
-    asked: Object.entries(saved.asked).map(([identity, a]) => ({
+    // An ask kept after a friend's group invite waits only for their
+    // answer: they are listed as a friend, not as a request to cancel.
+    asked: Object.entries(saved.asked)
+      .filter(([identity]) => !present(saved!.friends).some((f) => f.identity === identity))
+      .map(([identity, a]) => ({
       identity,
       address: a.address,
       name: a.name,
@@ -1048,18 +1052,20 @@ const HOME_TIMEOUT_MS = 10_000;
 /// Lets `identity` send this account answers and invites: for good as a
 /// friend, else for a while as someone asked.
 async function allow(identity: string, friend: boolean) {
-  const response = await account("PUT", `/v1/inbox/contacts/${identity}`, { friend });
-  if (!response.ok) {
-    const error = (await response.json().catch(() => null)) as { message?: string } | null;
-    throw new Problem(error?.message ?? `Your server answered ${response.status}.`);
-  }
+  await refusal(await account("PUT", `/v1/inbox/contacts/${identity}`, { friend }));
+}
+
+/// Throws what the server said when it didn't take a change.
+async function refusal(response: Response) {
+  if (response.ok) return;
+  const error = (await response.json().catch(() => null)) as { message?: string } | null;
+  throw new Problem(error?.message ?? `Your server answered ${response.status}. Try again in a moment.`);
 }
 
 /// Stops `identity` sending this account answers and invites; refused
 /// changes nothing here, so the person can try again.
 async function forgetContact(identity: string) {
-  const response = await account("DELETE", `/v1/inbox/contacts/${identity}`);
-  if (!response.ok) throw new Problem(`Your server answered ${response.status}. Try again in a moment.`);
+  await refusal(await account("DELETE", `/v1/inbox/contacts/${identity}`));
 }
 
 function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity" | "addedAt" | "removedAt">>) {
@@ -1119,6 +1125,7 @@ function startDms(): Promise<void> {
       if (friend && !friend.dm) {
         try {
           await startConversation("direct", [friend], "chat");
+          if (homeNotice?.startsWith(`Messages with ${friend.name} `)) homeNotice = null;
         } catch (e) {
           // Tried again each time the home server is reached.
           homeNotice = `Messages with ${friend.name} couldn't be set up yet: ${
@@ -1814,6 +1821,8 @@ async function serve(request: Request): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       const request_ = requests.find((r) => r.id === request.id);
       if (!request_) throw new Problem("That request was already answered.");
+      // Read now: a pass during the lookups below may swap the map.
+      const theyHost = requestHosts.get(request_.id) ?? false;
       if (request.accept) {
         if (!(await verified(request_.address, request_.identity))) {
           throw new Problem(`${request_.address} doesn't confirm this request came from them, so it can't be accepted.`);
@@ -1821,7 +1830,7 @@ async function serve(request: Request): Promise<unknown> {
         const who = { ...request_, hex: (await lookUp(request_.address)).hex };
         await befriend(
           who,
-          { hex: who.hex, dmsAtHome: requestHosts.get(request_.id) ?? false },
+          { hex: who.hex, dmsAtHome: theyHost },
           { dmsAtHome: saved.dmsAtHome },
         );
         enqueue(who.address, who.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome });

@@ -471,7 +471,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
   });
 
-  test("two people on different servers become friends, then talk directly and in a group", async () => {
+  test("two people on different servers become friends, then talk directly and in a group", async ({ browser }) => {
     // Each home answers at its domain alone; here each has a port.
     await erin.context().route(
       (url) => url.host === DOMAIN_B,
@@ -613,13 +613,27 @@ test.describe.serial("a community from its setup link", () => {
     await sam.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await sam.getByLabel("Add a friend by their address").fill("bea@b.localhost");
     await sam.getByRole("button", { name: "Send request" }).click();
+    // Finn's home confirms him, so his request showing marks the end of
+    // the pass that also looked at Sam's.
+    const finn = (await person(browser)).page;
+    await finn.goto(invite);
+    await finn.getByLabel("What should people call you?").fill("Finn");
+    await finn.getByRole("button", { name: "Join Book club" }).click();
+    await expect(finn.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await finn.context().route(
+      (url) => url.host === DOMAIN_B,
+      (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
+    );
+    await finn.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await finn.getByLabel("Add a friend by their address").fill("bea@b.localhost");
+    await finn.getByRole("button", { name: "Send request" }).click();
     const inboxB = () =>
       Number(
         execFileSync("psql", [databaseUrl(`${DB}_b`), "-tAc", "SELECT count(*) FROM inbox_items WHERE recipient = 'bea' AND NOT deleted"])
           .toString()
           .trim(),
       );
-    await expect.poll(inboxB, { timeout: 30_000 }).toBe(1);
+    await expect.poll(inboxB, { timeout: 30_000 }).toBe(2);
     await erin.getByRole("button", { name: "Start a group" }).click();
     const second = erin.getByRole("dialog", { name: "Start a group" });
     await second.getByLabel("Group name").fill("Second group");
@@ -630,7 +644,9 @@ test.describe.serial("a community from its setup link", () => {
     await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
     await beaChats.getByRole("button", { name: "Friends" }).click();
     await expect(bea.getByRole("region", { name: "Your friends" })).toContainText("Erin");
-    await expect(bea.getByRole("region", { name: "Friend requests" })).toHaveCount(0);
+    const pending = bea.getByRole("region", { name: "Friend requests" });
+    await expect(pending).toContainText("Finn", { timeout: 30_000 });
+    await expect(pending).not.toContainText(/erin\d{4}@localhost/);
     await bea.context().unroute(unconfirmed);
     await bea.reload();
     await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
