@@ -156,8 +156,9 @@ pub enum Event {
     /// This identity's home inbox changed (an item arrived or another
     /// device cleared one): fetch it again.
     InboxChanged,
-    /// A server pushed a document of this device's own identity, which
-    /// another device may have changed: the app keeps the highest version
+    /// A server pushed a document of this device's own identity, or the
+    /// log holds a newer one than this device's, which another device
+    /// changed (a device added, say): the app keeps the highest version
     /// and gives it to every engine with [`Engine::set_document`].
     OwnDocument {
         document: Signed,
@@ -466,6 +467,9 @@ pub struct Engine {
     fetching_entries: bool,
     /// Whether this connection has published key packages.
     published: bool,
+    /// The highest version of this identity's document read from the log
+    /// and raised as [`Event::OwnDocument`].
+    offered_version: u64,
     gossip: Gossip,
     attestations: Attestations,
     /// Unix seconds and milliseconds, as last given.
@@ -518,6 +522,7 @@ impl Engine {
             retried: false,
             fetching_entries: false,
             published: false,
+            offered_version: 0,
             gossip: Gossip::default(),
             attestations: Attestations::default(),
             now: 0,
@@ -1585,6 +1590,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        self.offer_logged_document(entry);
         if let Effect::MessageDeleted {
             channel,
             message_id,
@@ -1604,6 +1610,33 @@ impl Engine {
         }
         self.events.push(Event::CommunityChanged);
         changed
+    }
+
+    /// Raises [`Event::OwnDocument`] for an applied entry carrying a newer
+    /// document of this identity than this device's, which another of its
+    /// devices put in the log (a device added, say), once per version.
+    fn offer_logged_document(&mut self, entry: &Signed) {
+        let Ok((
+            pb::CommunityEntry {
+                change: Some(Change::UpdateIdentity(u)),
+                ..
+            },
+            _,
+        )) = comvoip_core::community::open_entry(entry)
+        else {
+            return;
+        };
+        let Some(document) = u.document else { return };
+        let Ok(d) = comvoip_core::identity::verify_document(&document) else {
+            return;
+        };
+        if d.identity_key == self.keys.identity.public()
+            && d.version > self.document_version()
+            && d.version > self.offered_version
+        {
+            self.offered_version = d.version;
+            self.events.push(Event::OwnDocument { document });
+        }
     }
 
     /// After one entry: becoming a member starts everything; otherwise the

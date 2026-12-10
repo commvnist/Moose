@@ -18,6 +18,17 @@ export type Request =
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
   | { op: "recoverySaved" }
+  /** Signs this browser in to an existing account by passkey (the page
+   * runs the passkey prompt between start and finish) or by password. */
+  | { op: "signInPasskeyStart" }
+  | {
+      op: "signInPasskeyFinish";
+      credential: unknown;
+      prfOutput: string | null;
+      credentialId: string;
+      inviteCode?: string;
+    }
+  | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
   /// Joins the community on `host` with an invite; settles once a member.
   | { op: "join"; host: string; inviteCode: string }
   /// Shows another server's community.
@@ -260,6 +271,8 @@ export interface HomeScreen {
   conversations: ConversationTab[];
   conversation: ConversationScreen | null;
   dmsAtHome: boolean;
+  /// The devices this account's identity document lists, oldest first.
+  devices: { device: string; label: string; issuedAt: number; current: boolean }[];
   notice: string | null;
 }
 

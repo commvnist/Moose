@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Client, WorkerError } from "./client";
-import { Cancelled, NoPrf, makePasskey, passkeysLikely } from "./passkey";
+import { Cancelled, NoPrf, makePasskey, passkeysLikely, usePasskey } from "./passkey";
 import {
   CategorySettings,
   ChannelSettings,
@@ -81,10 +81,9 @@ export function App() {
     return (
       <Centered>
         <Logo />
-        <h1>Your account isn't on this browser</h1>
-        <p className="muted">
-          Open the invite link on the device where you use ComVOIP, and join from there.
-        </p>
+        <h1>Sign in to join</h1>
+        <p className="muted">Your account isn't on this browser yet. Sign in, and the join continues.</p>
+        <SignIn onDone={() => setAccount(true)} />
       </Centered>
     );
   }
@@ -106,7 +105,115 @@ export function App() {
       <p className="muted">
         Private chat and calls for your community. To join, open the invite link someone sent you.
       </p>
+      <h2>Already have an account here?</h2>
+      <SignIn onDone={() => setAccount(true)} />
     </Centered>
+  );
+}
+
+/// Signs this browser in to an account whose home is this server, by
+/// passkey or by name and password. From an invite page, `inviteCode`
+/// joins that invite's community once signed in.
+function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: string }) {
+  // Null until it is known whether this browser is likely to sign in by
+  // passkey, so the form shown first doesn't change under the person.
+  const [password, setPassword] = useState<boolean | null>(null);
+  const [name, setName] = useState("");
+  const [secret, setSecret] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    passkeysLikely().then((likely) => setPassword((chosen) => chosen ?? !likely));
+  }, []);
+
+  async function withPasskey() {
+    setError(null);
+    try {
+      setBusy("Waiting for your passkey…");
+      const options = await client.request<Parameters<typeof usePasskey>[0]>({ op: "signInPasskeyStart" });
+      const used = await usePasskey(options);
+      setBusy("Signing in…");
+      await client.request({ op: "signInPasskeyFinish", ...used, inviteCode });
+      onDone();
+    } catch (e) {
+      setBusy(null);
+      if (e instanceof Cancelled) {
+        setError("The passkey prompt was closed. Try again, or use your password.");
+      } else if (e instanceof WorkerError && e.code === "NO_PRF") {
+        setPassword(true);
+        setError(e.message);
+      } else {
+        setError((e as Error).message);
+      }
+    }
+  }
+
+  async function withPassword(event: FormEvent) {
+    event.preventDefault();
+    if (!name.trim() || !secret) return;
+    setError(null);
+    setBusy("Signing in…");
+    try {
+      await client.request({ op: "signInPassword", name: name.trim(), password: secret, inviteCode });
+      onDone();
+    } catch (e) {
+      setBusy(null);
+      setError((e as Error).message);
+    }
+  }
+
+  if (password === null) return null;
+  if (!password) {
+    return (
+      <div className="stack sign-in">
+        <button className="primary" onClick={() => void withPasskey()} disabled={busy !== null}>
+          {busy ?? "Sign in with your passkey"}
+        </button>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        {busy === null && (
+          <button type="button" className="link" onClick={() => setPassword(true)}>
+            Use your password instead
+          </button>
+        )}
+      </div>
+    );
+  }
+  return (
+    <form onSubmit={withPassword} className="stack sign-in">
+      <label>
+        <span>Your name here</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder={`you@${location.hostname}`}
+          autoComplete="username"
+          disabled={busy !== null}
+        />
+      </label>
+      <label>
+        <span>Password</span>
+        <input
+          type="password"
+          value={secret}
+          onChange={(e) => setSecret(e.target.value)}
+          autoComplete="current-password"
+          disabled={busy !== null}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      <button className="primary" type="submit" disabled={busy !== null || !name.trim() || !secret}>
+        {busy ?? "Sign in"}
+      </button>
+    </form>
   );
 }
 
@@ -308,15 +415,16 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
       <p className="fine">
         Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
       </p>
-      {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} />}
+      {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} onSignedIn={onDone} />}
     </Centered>
   );
 }
 
 /// For people with an account on another server: their own app, which
 /// holds their keys, does the joining.
-function ElsewhereAccount({ code }: { code: string }) {
+function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () => void }) {
   const [open, setOpen] = useState(false);
+  const [here, setHere] = useState(false);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
   if (!open) {
@@ -324,6 +432,14 @@ function ElsewhereAccount({ code }: { code: string }) {
       <button type="button" className="link" onClick={() => setOpen(true)}>
         Already have a ComVOIP account?
       </button>
+    );
+  }
+  if (here) {
+    return (
+      <div className="stack elsewhere">
+        <p className="muted">Your account is on this server. Sign in, and you'll join right after.</p>
+        <SignIn inviteCode={code} onDone={onSignedIn} />
+      </div>
     );
   }
   function go(event: FormEvent) {
@@ -334,7 +450,7 @@ function ElsewhereAccount({ code }: { code: string }) {
       return;
     }
     if (domain === location.hostname) {
-      setError("Your account is on this server, but not on this browser. Open the invite where you use ComVOIP.");
+      setHere(true);
       return;
     }
     location.assign(joinLink(domain, location.host, code));
@@ -1411,6 +1527,23 @@ function Friends({ home }: { home: HomeScreen }) {
             <small className="muted">New direct conversations go on your server instead of your friend's.</small>
           </span>
         </label>
+        <section aria-label="Your devices">
+          <h3>Your devices</h3>
+          <p className="muted">To use this account on another device, open this site there and sign in.</p>
+          <ul className="people">
+            {home.devices.map((d) => (
+              <li key={d.device}>
+                <span className="who">
+                  <strong>{d.label || "Unnamed device"}</strong>
+                  <small className="muted">
+                    Added {new Date(d.issuedAt * 1000).toLocaleDateString()}
+                    {d.current ? " · This device" : ""}
+                  </small>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
       </div>
     </div>
   );

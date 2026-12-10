@@ -25,7 +25,10 @@ use comvoip_core::keys::{PublicKey, SigningKey};
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::Signed;
-use opaque_ke::{ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse};
+use opaque_ke::{
+    ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+    ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
+};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
@@ -117,19 +120,40 @@ fn signed(encoded: &str) -> Result<Signed, JsError> {
     Signed::decode(unb64(encoded)?.as_slice()).map_err(err)
 }
 
-/// This browser as a new device of the identity whose seed is
-/// `identity_seed`: a device key, its certificate labelled `label`, and
-/// `document`'s next version listing it. Returns JSON: `deviceSeed`,
-/// `certificate` and `document` (encoded, signed).
+/// A new device key for this browser, made before signing in so the
+/// session can name it. Returns JSON: `deviceSeed` and `deviceKey` (the
+/// public key), unpadded base64url.
+#[wasm_bindgen]
+pub fn new_device() -> String {
+    let device = SigningKey::generate();
+    json!({
+        "deviceSeed": b64(&device.to_seed()),
+        "deviceKey": b64(device.public().as_bytes()),
+    })
+    .to_string()
+}
+
+/// The public key of the signing key whose seed is `seed`, unpadded
+/// base64url.
+#[wasm_bindgen]
+pub fn public_key_of(seed: &str) -> Result<String, JsError> {
+    Ok(b64(signing_key(seed)?.public().as_bytes()))
+}
+
+/// This browser's device `device_seed` added to the identity whose seed
+/// is `identity_seed`: its certificate labelled `label`, and `document`'s
+/// next version listing it. Returns JSON: `certificate` and `document`
+/// (encoded, signed).
 #[wasm_bindgen]
 pub fn add_this_device(
     identity_seed: &str,
+    device_seed: &str,
     document: &str,
     label: &str,
     now_ms: f64,
 ) -> Result<String, JsError> {
     let identity = signing_key(identity_seed)?;
-    let device = SigningKey::generate();
+    let device = signing_key(device_seed)?;
     let certificate =
         issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
     let next = next_document(&identity, &signed(document)?, |c| {
@@ -137,7 +161,6 @@ pub fn add_this_device(
     })
     .map_err(err)?;
     Ok(json!({
-        "deviceSeed": b64(&device.to_seed()),
         "certificate": b64(&certificate.encode_to_vec()),
         "document": b64(&next.encode_to_vec()),
     })
@@ -200,6 +223,29 @@ pub fn wrap_for_passkey(
         &unb64(prf_output)?,
         &unb64(credential_id)?,
     )))
+}
+
+/// The vault key from its passkey wrap; fails for another passkey.
+#[wasm_bindgen]
+pub fn unwrap_for_passkey(
+    wrapped: &str,
+    prf_output: &str,
+    credential_id: &str,
+) -> Result<String, JsError> {
+    let key = VaultKey::unwrap_with_passkey(
+        &unb64(prf_output)?,
+        &unb64(credential_id)?,
+        &unb64(wrapped)?,
+    )
+    .map_err(err)?;
+    Ok(b64(key.as_bytes()))
+}
+
+/// The vault key from its password wrap, with a sign-in's export key.
+#[wasm_bindgen]
+pub fn unwrap_for_password(wrapped: &str, export_key: &str) -> Result<String, JsError> {
+    let key = VaultKey::unwrap_with_password(&unb64(export_key)?, &unb64(wrapped)?).map_err(err)?;
+    Ok(b64(key.as_bytes()))
 }
 
 /// The vault key wrapped under OPAQUE's export key.
@@ -277,6 +323,55 @@ pub fn merge_entries(a: &str, b: &str, key: &str) -> Result<String, JsError> {
 // -- Passwords (OPAQUE) ---------------------------------------------------------
 
 /// One OPAQUE registration in progress.
+/// A password sign-in (OPAQUE): send [`PasswordLogin::request`] to
+/// `/v1/account/password/login/start`, then finish with the response.
+#[wasm_bindgen]
+pub struct PasswordLogin {
+    state: Option<ClientLogin<Suite>>,
+    request: String,
+}
+
+#[wasm_bindgen]
+impl PasswordLogin {
+    #[wasm_bindgen(constructor)]
+    pub fn new(password: &str) -> Result<PasswordLogin, JsError> {
+        let started =
+            ClientLogin::<Suite>::start(&mut rand_core::OsRng, password.as_bytes()).map_err(err)?;
+        Ok(Self {
+            request: b64(&started.message.serialize()),
+            state: Some(started.state),
+        })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn request(&self) -> String {
+        self.request.clone()
+    }
+
+    /// Finishes with the server's response; returns JSON `{finalization,
+    /// exportKey}`, or fails for a wrong password (the server counts the attempt when the ceremony lapses). Usable once.
+    pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
+        let state = self
+            .state
+            .take()
+            .ok_or_else(|| JsError::new("already finished"))?;
+        let response = CredentialResponse::<Suite>::deserialize(&unb64(response)?).map_err(err)?;
+        let finished = state
+            .finish(
+                &mut rand_core::OsRng,
+                password.as_bytes(),
+                response,
+                ClientLoginFinishParameters::default(),
+            )
+            .map_err(err)?;
+        Ok(json!({
+            "finalization": b64(&finished.message.serialize()),
+            "exportKey": b64(&finished.export_key),
+        })
+        .to_string())
+    }
+}
+
 #[wasm_bindgen]
 pub struct PasswordRegistration {
     state: Option<ClientRegistration<Suite>>,

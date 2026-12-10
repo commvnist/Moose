@@ -127,3 +127,59 @@ async function prfFromAssertion(rawId: ArrayBuffer): Promise<ArrayBuffer | undef
     return undefined;
   }
 }
+
+export interface UsedPasskey {
+  credential: unknown;
+  /// Null when this browser gives no PRF output for the passkey.
+  prfOutput: string | null;
+  credentialId: string;
+}
+
+/// Signs in with whichever passkey the person picks (the server asked
+/// for a discoverable one), reading its PRF output in the same prompt.
+export async function usePasskey(options: { publicKey: Record<string, unknown> }): Promise<UsedPasskey> {
+  const pk = options.publicKey as {
+    challenge: string;
+    allowCredentials?: { id: string; type: string; transports?: string[] }[];
+    extensions?: AuthenticationExtensionsClientInputs;
+    [key: string]: unknown;
+  };
+  const publicKey: PublicKeyCredentialRequestOptions = {
+    ...(pk as unknown as PublicKeyCredentialRequestOptions),
+    challenge: unb64(pk.challenge),
+    allowCredentials: (pk.allowCredentials ?? []).map((c) => ({
+      type: "public-key" as const,
+      id: unb64(c.id),
+      transports: c.transports as AuthenticatorTransport[] | undefined,
+    })),
+    extensions: {
+      ...(pk.extensions ?? {}),
+      prf: { eval: { first: PRF_SALT } },
+    } as AuthenticationExtensionsClientInputs,
+  };
+  let used: PublicKeyCredential;
+  try {
+    used = (await navigator.credentials.get({ publicKey })) as PublicKeyCredential;
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "AbortError")) {
+      throw new Cancelled("No passkey was used.");
+    }
+    throw error;
+  }
+  const response = used.response as AuthenticatorAssertionResponse;
+  const credential = {
+    id: used.id,
+    rawId: b64(used.rawId),
+    type: used.type,
+    response: {
+      authenticatorData: b64(response.authenticatorData),
+      clientDataJSON: b64(response.clientDataJSON),
+      signature: b64(response.signature),
+      userHandle: response.userHandle ? b64(response.userHandle) : null,
+    },
+    extensions: {},
+  };
+  const results = used.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer } } };
+  const output = results.prf?.results?.first;
+  return { credential, prfOutput: output ? b64(output) : null, credentialId: b64(used.rawId) };
+}

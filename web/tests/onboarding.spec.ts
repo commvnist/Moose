@@ -656,4 +656,119 @@ test.describe.serial("a community from its setup link", () => {
     await beaChats.getByRole("button", { name: /^Friends/ }).click();
     await expect(bea.getByRole("region", { name: "Friend requests" })).toContainText(/erin\d{4}@localhost/, { timeout: 30_000 });
   });
+
+  test("an account signs in on another device by password or passkey, and finds its servers, friends and history there", async ({
+    browser,
+  }) => {
+    // Bea, whose home is the second server, opens it on a new browser.
+    const laptop = await browser.newContext();
+    await laptop.route(
+      (url) => url.host === "localhost",
+      (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+    );
+    const bea2 = await laptop.newPage();
+    await bea2.goto(ORIGIN_B);
+    await expect(bea2.getByRole("heading", { name: "Already have an account here?" })).toBeVisible();
+    const either = bea2.getByRole("button", { name: "Use your password instead" }).or(bea2.getByLabel("Your name here"));
+    await expect(either).toBeVisible();
+    const switcher = bea2.getByRole("button", { name: "Use your password instead" });
+    if (await switcher.isVisible()) await switcher.click();
+    await bea2.getByLabel("Your name here").fill("bea");
+    await bea2.getByLabel("Password").fill("wrong horse battery");
+    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await expect(bea2.getByRole("alert")).toContainText("That name and password don't match an account here.");
+    // Another device changes the account while this one signs in: the home
+    // turns away the first document, and the device adds itself to the
+    // one the home holds.
+    const stored = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT_B}/.well-known/comvoip/id/bea`)).arrayBuffer())
+      .toString("base64url");
+    let puts = 0;
+    await laptop.route(
+      (url) => url.pathname === "/v1/account/identity",
+      (route) =>
+        puts++ === 0
+          ? route.fulfill({
+              status: 409,
+              contentType: "application/json",
+              body: JSON.stringify({ code: "STALE_HEAD", message: "changed meanwhile", current: stored }),
+            })
+          : route.continue(),
+    );
+    await bea2.getByLabel("Password").fill("correct horse battery");
+    await bea2.getByRole("button", { name: "Sign in" }).click();
+
+    // Her home keeps the document that lists the new device.
+    const homeVersion = () =>
+      execFileSync("psql", [
+        databaseUrl(`${DB}_b`),
+        "-tAc",
+        "SELECT i.version FROM identities i JOIN home_accounts a ON a.identity_key = i.identity_key WHERE a.name = 'bea'",
+      ])
+        .toString()
+        .trim();
+    await expect.poll(homeVersion, { timeout: 30_000 }).toBe("2");
+    expect(puts).toBe(2);
+
+    // Her community, history and direct conversation are there.
+    await expect(bea2.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(bea2).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+    const rail = bea2.getByRole("navigation", { name: "Servers" });
+    await rail.getByRole("button", { name: /^Home/ }).click();
+    await expect(bea2.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
+    const devices = bea2.getByRole("region", { name: "Your devices" });
+    await expect(devices.getByRole("listitem")).toHaveCount(2);
+    await expect(devices.getByRole("listitem").nth(1)).toContainText("This device");
+    await bea2.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Erin/ }).click({ timeout: 30_000 });
+    const chat = bea2.getByRole("log", { name: "Messages in Erin" });
+    await expect(chat.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 60_000 });
+    const box = bea2.getByRole("textbox", { name: "Message Erin" });
+    await box.fill("Bea here, on my laptop");
+    await box.press("Enter");
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Bea, new messages" }).click({
+      timeout: 60_000,
+    });
+    await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("Bea here, on my laptop")).toBeVisible({
+      timeout: 60_000,
+    });
+    await shot(bea2, "13-second-device");
+
+    // Her first browser learns of the new device without a reload.
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    const first = bea.getByRole("region", { name: "Your devices" });
+    await expect(first.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await expect(first.getByRole("listitem").first()).toContainText("This device");
+    await laptop.close();
+
+    // Gil joins with a passkey, then opens the app where nothing of his is
+    // kept yet, as a new device with a synced passkey would.
+    // The page keeps its passkey authenticator, so it is reused: leaving
+    // the app stops its worker, and its saved state is then deleted.
+    const { context, page: gil } = await person(browser);
+    await gil.goto(invite);
+    await gil.getByLabel("What should people call you?").fill("Gil");
+    await gil.getByRole("button", { name: "Join Book club" }).click();
+    await expect(log(gil).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
+    await send(gil, "Gil on the first device");
+    await expect(log(owner).getByText("Gil on the first device")).toBeVisible({ timeout: 30_000 });
+    const fresh = gil;
+    await fresh.goto(`${ORIGIN}/healthz`);
+    await fresh.evaluate(
+      () =>
+        new Promise<void>((done, fail) => {
+          const request = indexedDB.deleteDatabase("comvoip");
+          request.onsuccess = () => done();
+          request.onerror = () => fail(request.error);
+          request.onblocked = () => fail(new Error("blocked"));
+        }),
+    );
+    await fresh.goto(ORIGIN);
+    await fresh.getByRole("button", { name: "Sign in with your passkey" }).click();
+    await expect(fresh.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(fresh).getByText("Gil on the first device")).toBeVisible({ timeout: 60_000 });
+    await send(fresh, "Gil on the second device");
+    await expect(log(owner).getByText("Gil on the second device")).toBeVisible({ timeout: 60_000 });
+    await expect(log(fresh).getByText("Gil on the second device")).toBeVisible();
+    await context.close();
+  });
 });

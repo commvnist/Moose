@@ -764,6 +764,38 @@ async fn a_document_one_device_changes_reaches_the_log_and_the_other_devices() {
 }
 
 #[tokio::test]
+async fn a_device_learns_of_a_new_device_from_the_entry_that_lists_it() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let alone = document_listing(&alice, &[&alice.device], 1);
+    let mut laptop =
+        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+
+    // A new device signs in with the document it stored at the home and
+    // publishes nothing: its entry in the log is all the laptop sees.
+    let phone_key = SigningKey::generate();
+    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let mut phone = Peer::connect(
+        &server,
+        keys_for(&alice, &phone_key, both.clone()),
+        Intent::SignIn,
+    )
+    .await;
+    let told = alongside(
+        &mut owner_peer,
+        alongside(&mut phone, async {
+            laptop
+                .until(|e| matches!(e, Event::OwnDocument { .. }))
+                .await
+        }),
+    )
+    .await;
+    assert_eq!(told, Event::OwnDocument { document: both });
+    let _ = owner;
+}
+
+#[tokio::test]
 async fn devices_racing_to_start_a_group_end_in_one() {
     let (server, owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();

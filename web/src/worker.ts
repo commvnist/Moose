@@ -5,20 +5,28 @@
 // state never leave it, except encrypted into the browser's storage.
 
 import init, {
+  PasswordLogin,
   PasswordRegistration,
   Session,
+  add_this_device,
+  document_info,
   identity_of,
   inbox_item,
   mark_entry,
   mark_server,
   merge_entries,
   merge_servers,
+  new_device,
   new_identity,
   open_inbox_item,
+  public_key_of,
   suggest_name,
   vault_key,
   vault_open,
   vault_seal,
+  with_device,
+  unwrap_for_passkey,
+  unwrap_for_password,
   wrap_for_passkey,
   wrap_for_password,
 } from "./wasm/comvoip_wasm.js";
@@ -361,7 +369,8 @@ type EngineEvent =
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
-  | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" };
+  | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
+  | { type: "ownDocument"; document: string };
 
 function handle(c: Conn, events: EngineEvent[]) {
   const screen = c.screen;
@@ -369,6 +378,9 @@ function handle(c: Conn, events: EngineEvent[]) {
   let changed = false;
   for (const event of events) {
     switch (event.type) {
+      case "ownDocument":
+        void adopt(event.document);
+        break;
       case "signedIn":
         screen.connection = "online";
         c.reached = true;
@@ -771,6 +783,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   let changed = false;
   for (const event of events) {
     switch (event.type) {
+      case "ownDocument":
+        void adopt(event.document);
+        break;
       case "signedIn":
         if (!event.member && s.restored && kept?.intent) {
           // Saved before the join landed: join again.
@@ -965,6 +980,7 @@ function homeScreen(): HomeScreen | null {
     }),
     conversation,
     dmsAtHome: saved.dmsAtHome,
+    devices: devices(saved),
     notice: homeNotice,
   };
 }
@@ -1465,7 +1481,10 @@ async function vaultOnce(item: "friends" | "conversations") {
           delete saved.asked[f.identity];
         }
       }
-    } else saved.conversations = JSON.parse(merged) as ConversationEntry[];
+    } else {
+      saved.conversations = JSON.parse(merged) as ConversationEntry[];
+      openListed();
+    }
     await persist();
     push();
     if (merged === merge_entries(remote, "[]", key)) return;
@@ -1500,6 +1519,219 @@ function apply(list: ListEntry[]) {
   }
   void persist();
   push();
+}
+
+/// Opens each conversation the shared list holds and this device doesn't
+/// yet, as a device signed in afresh finds them: signed in only, and only
+/// to the conversation the list names.
+function openListed() {
+  if (!saved) return;
+  for (const e of present(saved.conversations)) {
+    const key = spaceKey(e.host, e.space);
+    if (saved.spaces[key] || parseHost(e.host) !== e.host) continue;
+    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(e.root ? { root: e.root } : {}), invites: [] };
+    openSpace(key);
+  }
+}
+
+// -- This identity's document ------------------------------------------------
+
+interface Keys {
+  identitySeed: string;
+  deviceSeed: string;
+  document: string;
+  certificate: string;
+}
+
+function devices(state: Saved): HomeScreen["devices"] {
+  const keys = keysOf(state);
+  const mine = public_key_of(keys.deviceSeed);
+  return info(keys.document)
+    .devices.map((d) => ({ ...d, current: d.device === mine }))
+    .sort((a, b) => a.issuedAt - b.issuedAt);
+}
+
+function keysOf(state: Saved): Keys {
+  return JSON.parse(state.identity) as Keys;
+}
+
+interface DocumentInfo {
+  identity: string;
+  version: number;
+  address: string;
+  displayName: string;
+  devices: { device: string; label: string; issuedAt: number }[];
+  revoked: string[];
+}
+
+function info(document: string): DocumentInfo {
+  return JSON.parse(document_info(document)) as DocumentInfo;
+}
+
+/// The home's current document of the account `name`, or null when it
+/// can't be read.
+async function homeDocument(name: string): Promise<string | null> {
+  try {
+    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`);
+    if (!response.ok) return null;
+    return b64(new Uint8Array(await response.arrayBuffer()));
+  } catch {
+    return null;
+  }
+}
+
+/// Takes a newer document of this identity, which another device stored
+/// at the home (a device added, say): every engine carries it to its
+/// server and log. An older one, another identity's, or one that no
+/// longer lists this device is ignored.
+async function adopt(document: string) {
+  if (!saved) return;
+  const keys = keysOf(saved);
+  let next: DocumentInfo;
+  try {
+    next = info(document);
+  } catch {
+    return;
+  }
+  const mine = info(keys.document);
+  const device = public_key_of(keys.deviceSeed);
+  if (next.identity !== mine.identity || next.version <= mine.version) return;
+  if (!next.devices.some((d) => d.device === device)) return;
+  keys.document = document;
+  saved.identity = JSON.stringify(keys);
+  for (const c of conns.values()) {
+    if (c.session) {
+      c.session.set_document(document, Date.now());
+      after(c);
+    }
+    for (const s of c.spaces.values()) {
+      if (s.session) {
+        s.session.set_document(document, Date.now());
+        afterSpace(c, s);
+      }
+    }
+  }
+  await persist();
+  push();
+}
+
+/// The account's name at its home, from this device's document.
+function homeName(state: Saved): string {
+  const address = info(keysOf(state).document).address;
+  return address.slice(0, address.lastIndexOf("@"));
+}
+
+/// This browser's name in the device list, such as "Chrome on Linux".
+function deviceLabel(): string {
+  const agent = navigator.userAgent;
+  const browser = /Edg\//.test(agent)
+    ? "Edge"
+    : /Firefox\//.test(agent)
+      ? "Firefox"
+      : /Chrome\//.test(agent)
+        ? "Chrome"
+        : /Safari\//.test(agent)
+          ? "Safari"
+          : "Browser";
+  const system = /Android/.test(agent)
+    ? "Android"
+    : /iPhone|iPad/.test(agent)
+      ? "iOS"
+      : /Windows/.test(agent)
+        ? "Windows"
+        : /Mac OS X/.test(agent)
+          ? "macOS"
+          : /Linux/.test(agent)
+            ? "Linux"
+            : "";
+  return system ? `${browser} on ${system}` : browser;
+}
+
+// -- Signing in on another device -------------------------------------------
+
+/// A passkey sign-in in progress: its ceremony and this device's new key.
+let signInCeremony: string | null = null;
+
+/// Finishes signing this browser in to an account, once its session and
+/// vault key are at hand: reads the identity from the vault, adds this
+/// device to the home's newest document (applying it again on top of
+/// another device's change), and starts from the saved list.
+async function signInWith(
+  session: { token: string; name: string },
+  device: { deviceSeed: string; deviceKey: string },
+  vaultKey: string,
+  items: { item: string; ciphertext: string }[],
+  inviteCode?: string,
+) {
+  const sealed = items.find((i) => i.item === "identity");
+  if (!sealed) throw new Problem("This account has no identity saved. Sign in on the device that made it.");
+  const kept = JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", sealed.ciphertext))) as {
+    identitySeed: string;
+    document: string;
+  };
+  let current = (await homeDocument(session.name)) ?? kept.document;
+  const added = JSON.parse(
+    add_this_device(kept.identitySeed, device.deviceSeed, current, deviceLabel(), Date.now()),
+  ) as { certificate: string; document: string };
+  let document = added.document;
+  const call = (method: string, path: string, body?: unknown) =>
+    fetch(path, {
+      method,
+      headers: { authorization: `Bearer ${session.token}`, ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  for (let attempt = 0; ; attempt++) {
+    const put = await call("PUT", "/v1/account/identity", { document });
+    if (put.ok) break;
+    const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
+    if (put.status !== 409 || !answer?.current || attempt >= 3) {
+      throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try signing in again.`);
+    }
+    // Another device changed the account meanwhile: add this one to that.
+    current = answer.current;
+    document = with_device(kept.identitySeed, current, added.certificate);
+  }
+  const host = location.host;
+  const list = items.find((i) => i.item === "servers");
+  const entries = list
+    ? (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "servers", list.ciphertext))) as ListEntry[])
+    : [];
+  const root = entries.find((e) => e.server === host)?.root;
+  const state: Saved = {
+    home: host,
+    identity: JSON.stringify({
+      identitySeed: kept.identitySeed,
+      deviceSeed: device.deviceSeed,
+      document,
+      certificate: added.certificate,
+    }),
+    servers: {
+      [host]: {
+        snapshot: null,
+        // Signed in only, to the community the list names; or, from this
+        // server's invite page, joining with that invite.
+        intent: JSON.stringify(inviteCode ? joinIntent(inviteCode) : root ? { root } : {}),
+        inviteLink: null,
+      },
+    },
+    list: [],
+    vaultKey,
+    token: session.token,
+    recovery: null,
+    recoveryMadeAt: 0,
+    ...socialDefaults(),
+  };
+  await finishAccount(state, session);
+  void syncList();
+  void syncVault("friends");
+  void syncVault("conversations");
+}
+
+/// The account's vault items, read with a new session.
+async function vaultItems(token: string): Promise<{ item: string; ciphertext: string }[]> {
+  const listed = await fetch("/v1/account/vault", { headers: { authorization: `Bearer ${token}` } });
+  if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try signing in again.`);
+  return ((await listed.json()) as { items: { item: string; ciphertext: string }[] }).items;
 }
 
 // -- Making an account ------------------------------------------------------
@@ -1653,6 +1885,7 @@ async function serve(request: Request): Promise<unknown> {
       void syncVault("friends");
       void syncVault("conversations");
       void flushOutbox();
+      void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
       return { account: true };
     }
     case "preview": {
@@ -1920,6 +2153,79 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "audit":
       return JSON.parse(shown().session!.audit()) as unknown;
+    case "signInPasskeyStart": {
+      const started = await api<{ ceremony: string; options: unknown }>("/v1/account/passkey/login/start", {});
+      signInCeremony = started.ceremony;
+      return started.options;
+    }
+    case "signInPasskeyFinish": {
+      const ceremony = signInCeremony;
+      if (!ceremony) throw new Problem("Start again: the sign-in was interrupted.");
+      signInCeremony = null;
+      const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
+      const session = await api<{ token: string; name: string }>(
+        "/v1/account/passkey/login/finish",
+        { ceremony, credential: request.credential, device_key: device.deviceKey },
+        "Can't reach your server. Check your connection and try again.",
+      );
+      const items = await vaultItems(session.token);
+      const name = `wrap/passkey/${(await hexDigest(unb64(request.credentialId))).slice(0, 32)}`;
+      const wrapped = items.find((i) => i.item === name);
+      let vaultKey: string | null = null;
+      if (wrapped && request.prfOutput) {
+        try {
+          vaultKey = unwrap_for_passkey(wrapped.ciphertext, request.prfOutput, request.credentialId);
+        } catch {
+          vaultKey = null;
+        }
+      }
+      if (!vaultKey) {
+        const hasPassword = items.some((i) => i.item === "wrap/password");
+        throw new Problem(
+          hasPassword
+            ? "This browser can't unlock your account with this passkey. Use your password instead."
+            : "This browser can't unlock your account with this passkey. Sign in on a browser that can, such as Chrome.",
+          "NO_PRF",
+        );
+      }
+      await signInWith(session, device, vaultKey, items, request.inviteCode);
+      return null;
+    }
+    case "signInPassword": {
+      const typed = request.name.trim().toLowerCase();
+      const at = typed.lastIndexOf("@");
+      if (at >= 0 && typed.slice(at + 1) !== location.hostname) {
+        throw new Problem(`That account is on ${typed.slice(at + 1)}. Sign in there.`);
+      }
+      const name = at >= 0 ? typed.slice(0, at) : typed;
+      const login = new PasswordLogin(request.password);
+      try {
+        const started = await api<{ ceremony: string; response: string }>("/v1/account/password/login/start", {
+          name,
+          request: login.request,
+        });
+        let finished: { finalization: string; exportKey: string };
+        try {
+          finished = JSON.parse(login.finish(request.password, started.response)) as typeof finished;
+        } catch {
+          throw new Problem("That name and password don't match an account here.");
+        }
+        const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
+        const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
+          ceremony: started.ceremony,
+          finalization: finished.finalization,
+          device_key: device.deviceKey,
+        });
+        const items = await vaultItems(session.token);
+        const wrapped = items.find((i) => i.item === "wrap/password");
+        if (!wrapped) throw new Problem("This account has no password set. Sign in with its passkey.");
+        const vaultKey = unwrap_for_password(wrapped.ciphertext, finished.exportKey);
+        await signInWith(session, device, vaultKey, items, request.inviteCode);
+      } finally {
+        login.free();
+      }
+      return null;
+    }
     case "recoverySaved": {
       if (saved) {
         saved.recovery = null;
