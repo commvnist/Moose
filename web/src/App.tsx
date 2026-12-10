@@ -1125,7 +1125,8 @@ function ActiveCall({ call, error }: { call: CallState; error: string | null }) 
           className="icon-button"
           aria-pressed={call.muted}
           onClick={() => void calls.setMuted(!call.muted)}
-          disabled={call.status !== "connected"}
+          disabled={call.status !== "connected" || !call.canSpeak}
+          title={call.canSpeak ? undefined : "You can't speak in this channel"}
         >
           Mute
         </button>

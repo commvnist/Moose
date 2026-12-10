@@ -3,8 +3,7 @@
 // derives from the call's MLS group.
 //
 // Each member's frames are encrypted under its own key, set per device in
-// LiveKit's keyring at slot `epoch mod 16`. LiveKit can't delete a key, so
-// keys this device should no longer hold are overwritten with random ones.
+// LiveKit's keyring at slot `epoch mod 16`; see callKeys.ts for when.
 
 import {
   BaseKeyProvider,
@@ -15,15 +14,9 @@ import {
   type RemoteTrack,
   type RemoteParticipant,
 } from "livekit-client";
+import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import type { Client } from "./client";
 import type { CallEvent } from "./protocol";
-
-const SLOTS = 16;
-/// A sender moves to a new epoch's key this long after a commit that
-/// removes no one, so receivers that apply it a moment later still hear it.
-const OWN_KEY_DELAY_MS = 1_000;
-/// Receivers keep the previous epoch's keys this long after a commit.
-const OLD_KEYS_KEPT_MS = 5_000;
 /// Decoded audio louder than this (RMS of samples in -1..1) shows a
 /// participant as speaking.
 const SPEAKING_LEVEL = 0.01;
@@ -45,6 +38,8 @@ export interface CallState {
   channel: number;
   title: string;
   status: "connecting" | "connected";
+  /// The channel lets this member speak.
+  canSpeak: boolean;
   muted: boolean;
   deafened: boolean;
   /// Every track in the room, this device's own included, is published
@@ -53,7 +48,7 @@ export interface CallState {
   participants: CallParticipant[];
 }
 
-class FrameKeys extends BaseKeyProvider {
+class FrameKeys extends BaseKeyProvider implements Keyring {
   constructor() {
     // No ratcheting: keys come only from the call's group.
     super({ sharedKey: false, ratchetWindowSize: 0, keyringSize: SLOTS });
@@ -63,31 +58,16 @@ class FrameKeys extends BaseKeyProvider {
     const copy = new Uint8Array(key);
     this.onSetEncryptionKey(await createKeyMaterialFromBuffer(copy.buffer), device, slot);
   }
-
-  /// Overwrites `device`'s slots, all but `keep`, with random keys.
-  async scrub(device: string, keep: number | null = null) {
-    for (let slot = 0; slot < SLOTS; slot++) {
-      if (slot !== keep) await this.put(device, slot, crypto.getRandomValues(new Uint8Array(16)));
-    }
-  }
-}
-
-function unb64(text: string): Uint8Array {
-  const plain = text.replace(/-/g, "+").replace(/_/g, "/");
-  return Uint8Array.from(atob(plain + "=".repeat((4 - (plain.length % 4)) % 4)), (c) => c.charCodeAt(0));
 }
 
 interface Live {
   state: CallState;
   room: Room | null;
-  keys: FrameKeys;
-  /// The latest epoch's keys by device, and its number.
-  current: Map<string, { slot: number; key: Uint8Array; identity: string }>;
-  epoch: number;
+  provider: FrameKeys;
+  keys: KeySchedule;
   audio: AudioContext;
   meters: Map<string, { analyser: AnalyserNode; element: HTMLMediaElement }>;
   meterTimer: ReturnType<typeof setInterval> | null;
-  timers: ReturnType<typeof setTimeout>[];
 }
 
 export class Calls {
@@ -119,17 +99,27 @@ export class Calls {
   async join(where: string, channel: number, title: string, canSpeak: boolean) {
     await this.leave();
     this.error = null;
-    this.live = {
-      state: { where, channel, title, status: "connecting", muted: !canSpeak, deafened: false, encrypted: null, participants: [] },
+    const provider = new FrameKeys();
+    const live: Live = {
+      state: {
+        where,
+        channel,
+        title,
+        status: "connecting",
+        canSpeak,
+        muted: !canSpeak,
+        deafened: false,
+        encrypted: null,
+        participants: [],
+      },
       room: null,
-      keys: new FrameKeys(),
-      current: new Map(),
-      epoch: 0,
+      provider,
+      keys: new KeySchedule(provider, () => live.room?.localParticipant.identity ?? null),
       audio: new AudioContext(),
       meters: new Map(),
       meterTimer: null,
-      timers: [],
     };
+    this.live = live;
     this.changed();
     try {
       await this.client.request({ op: "joinCall", where, channel });
@@ -139,17 +129,18 @@ export class Calls {
   }
 
   async leave() {
-    const live = this.live;
-    if (!live) return;
     await this.end(null);
-    await this.client.request({ op: "leaveCall", where: live.state.where, channel: live.state.channel }).catch(() => {});
   }
 
   async setMuted(muted: boolean) {
     const live = this.live;
-    if (!live?.room) return;
-    await live.room.localParticipant.setMicrophoneEnabled(!muted);
-    live.state.muted = muted;
+    if (!live?.room || (!muted && !live.state.canSpeak)) return;
+    try {
+      await live.room.localParticipant.setMicrophoneEnabled(!muted);
+      live.state.muted = muted;
+    } catch {
+      this.error = "Your microphone isn't available.";
+    }
     this.changed();
   }
 
@@ -162,12 +153,19 @@ export class Calls {
     if (deafened && !live.state.muted) void this.setMuted(true);
   }
 
-  private async end(message: string | null) {
+  /// Ends the call here. The engine leaves its call too, unless it was the
+  /// engine that left (`byEngine`).
+  private async end(message: string | null, byEngine = false) {
     const live = this.live;
     if (!live) return;
     this.live = null;
     this.error = message;
-    for (const t of live.timers) clearTimeout(t);
+    live.keys.stop();
+    if (!byEngine) {
+      void this.client
+        .request({ op: "leaveCall", where: live.state.where, channel: live.state.channel })
+        .catch(() => undefined);
+    }
     if (live.meterTimer) clearInterval(live.meterTimer);
     for (const { element } of live.meters.values()) element.remove();
     await live.room?.disconnect().catch(() => {});
@@ -183,16 +181,13 @@ export class Calls {
         await this.connect(live, event.url, event.token);
         break;
       case "callKeys":
-        await this.keysChanged(live, event);
+        void live.keys.keys(event).then(() => this.roster(live));
         break;
       case "callUnentitled":
-        // Hear nothing more from them, and send nothing anyone can read
-        // under the current key, until the group drops them.
-        for (const device of event.devices) await live.keys.scrub(device);
-        if (live.room) await live.keys.scrub(live.room.localParticipant.identity);
+        void live.keys.unentitledDevices(event.devices);
         break;
       case "callLeft":
-        await this.end(event.message);
+        await this.end(event.message, true);
         break;
     }
   }
@@ -200,7 +195,7 @@ export class Calls {
   private async connect(live: Live, url: string, token: string) {
     const room = new Room({
       e2ee: {
-        keyProvider: live.keys,
+        keyProvider: live.provider,
         worker: new Worker(new URL("livekit-client/e2ee-worker", import.meta.url), { type: "module" }),
       },
     });
@@ -240,8 +235,7 @@ export class Calls {
       return;
     }
     live.state.status = "connected";
-    // Keys that came before the room: this device's own among them.
-    for (const [device, k] of live.current) await live.keys.put(device, k.slot, k.key);
+    await live.keys.connected();
     report();
     if (!live.state.muted) {
       await room.localParticipant.setMicrophoneEnabled(true).catch(() => {
@@ -289,43 +283,6 @@ export class Calls {
     if (changed) this.changed();
   }
 
-  private async keysChanged(live: Live, event: Extract<CallEvent, { type: "callKeys" }>) {
-    const me = live.room?.localParticipant.identity ?? null;
-    const epoch = ++live.epoch;
-    const previous = live.current;
-    live.current = new Map(event.keys.map((k) => [k.device, { slot: k.keyIndex, key: unb64(k.key), identity: k.identity }]));
-    for (const device of event.removed) await live.keys.scrub(device);
-    if (event.keys.length === 0) {
-      // No group here now: hold no one's key, own included.
-      for (const device of previous.keys()) await live.keys.scrub(device);
-    }
-    for (const [device, k] of live.current) {
-      if (device !== me) await live.keys.put(device, k.slot, k.key);
-    }
-    const own = me ? live.current.get(me) : undefined;
-    if (me && own) {
-      const now = event.removed.length > 0 || !previous.has(me);
-      const setOwn = () => {
-        if (this.live === live && live.epoch === epoch) void live.keys.put(me, own.slot, own.key);
-      };
-      if (now) setOwn();
-      else live.timers.push(setTimeout(setOwn, OWN_KEY_DELAY_MS));
-    }
-    live.timers.push(
-      setTimeout(() => {
-        if (this.live !== live || live.epoch !== epoch) return;
-        void (async () => {
-          for (const [device, k] of live.current) {
-            if (device === me) continue;
-            await live.keys.scrub(device, k.slot);
-            await live.keys.put(device, k.slot, k.key);
-          }
-        })();
-      }, OLD_KEYS_KEPT_MS),
-    );
-    this.roster(live);
-  }
-
   /// The call's group says who is in the call; LiveKit's room adds who
   /// is still joining.
   private roster(live: Live) {
@@ -333,15 +290,15 @@ export class Calls {
     const me = room?.localParticipant.identity ?? null;
     const inRoom = new Set(room ? [room.localParticipant.identity, ...room.remoteParticipants.keys()] : []);
     const was = new Map(live.state.participants.map((p) => [p.device, p]));
-    const devices = new Set([...live.current.keys(), ...inRoom]);
+    const devices = new Set([...live.keys.current.keys(), ...inRoom]);
     const publishing = room
       ? [room.localParticipant, ...room.remoteParticipants.values()].filter((p) => p.trackPublications.size > 0)
       : [];
     live.state.encrypted = publishing.length === 0 ? null : publishing.every((p) => p.isEncrypted);
     live.state.participants = [...devices].map((device) => ({
       device,
-      identity: live.current.get(device)?.identity ?? null,
-      joining: !live.current.has(device),
+      identity: live.keys.current.get(device)?.identity ?? null,
+      joining: !live.keys.current.has(device),
       speaking: was.get(device)?.speaking ?? false,
       me: device === me,
     }));

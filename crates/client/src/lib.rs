@@ -751,7 +751,6 @@ impl Engine {
         self.removed
     }
 
-    /// Members with a device connected now.
     /// Who is in each channel's call now, as (identity, device) pairs, by
     /// the server's word: the call's group says who can hear it.
     pub fn voice(&self) -> &BTreeMap<Id, Vec<(PublicKey, PublicKey)>> {
@@ -776,6 +775,7 @@ impl Engine {
         }
     }
 
+    /// Members with a device connected now.
     pub fn online(&self) -> &BTreeSet<PublicKey> {
         &self.online
     }
