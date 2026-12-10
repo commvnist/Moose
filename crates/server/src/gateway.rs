@@ -165,7 +165,14 @@ impl Drop for Connected {
 /// Tells the members of the community and of every conversation the
 /// identity belongs to that it came online or went offline.
 async fn announce_presence(app: &App, identity: PublicKey, online: bool) {
-    announce_where_member(app, identity, presence(identity, online)).await;
+    // Announced in the community even before its identity is a member
+    // there, so a joiner is shown online from the moment it joins.
+    app.community.announce(presence(identity, online)).await;
+    for space in app.spaces.all().await {
+        if space.is_member(&identity).await {
+            space.announce(presence(identity, online)).await;
+        }
+    }
 }
 
 /// Sends `event` about `identity` to the members of each space it belongs
