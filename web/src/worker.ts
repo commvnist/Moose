@@ -199,7 +199,7 @@ let me: { identity: string; hex: string } | null = null;
 /// Friend requests waiting in the inbox.
 let requests: FriendRequest[] = [];
 /// Whether each waiting request's sender asked to host direct messages.
-const requestHosts = new Map<number, boolean>();
+let requestHosts = new Map<number, boolean>();
 let homeNotice: string | null = null;
 
 /// An account being made with a passkey, between the two halves.
@@ -632,8 +632,6 @@ function fail(c: Conn, message: string) {
   push();
 }
 
-/// Drops `host` here and, through the shared list, on every device. The
-/// home server stays: the account lives there.
 /// Stops `c`'s community. Conversations hosted on the same server go on:
 /// its community session gives way to one that only signs in.
 function dropCommunity(c: Conn) {
@@ -651,6 +649,8 @@ function dropCommunity(c: Conn) {
   if (active === c.host) active = saved.home;
 }
 
+/// Drops `host` here and, through the shared list, on every device. The
+/// home server stays: the account lives there.
 function forget(host: string) {
   if (!saved || host === saved.home) return;
   const c = conns.get(host);
@@ -995,7 +995,7 @@ async function lookUp(address: string): Promise<{ identity: string; hex: string;
       signal: AbortSignal.timeout(HOME_TIMEOUT_MS),
     });
   } catch {
-    throw new Problem(`${domain} can't be reached right now. Check the address, or try again later.`);
+    throw new Problem(`${domain} can't be reached right now. Check the address, or try again later.`, "UNREACHABLE");
   }
   if (response.status === 404) throw new Problem(`No one has the address ${text}.`);
   if (!response.ok) throw new Problem(`${domain} answered ${response.status}. Try again later.`);
@@ -1013,6 +1013,7 @@ async function lookUp(address: string): Promise<{ identity: string; hex: string;
 /// whose homes didn't, with when to ask again.
 const confirmed = new Set<string>();
 const unconfirmed = new Map<string, number>();
+const unreachable = new Map<string, number>();
 const ASK_AGAIN_MS = 5 * 60 * 1000;
 
 function confirmedNow(address: string, identity: string): boolean {
@@ -1026,12 +1027,15 @@ function confirmedNow(address: string, identity: string): boolean {
 async function verified(address: string, identity: string): Promise<boolean> {
   const key = `${identity} ${address}`;
   if (confirmed.has(key)) return true;
-  if ((unconfirmed.get(key) ?? 0) > Date.now()) return false;
+  // A home that couldn't be reached is asked about no one for a while.
+  const domain = domainOf(address) ?? "";
+  if ((unconfirmed.get(key) ?? 0) > Date.now() || (unreachable.get(domain) ?? 0) > Date.now()) return false;
   let ok = false;
   try {
     ok = (await lookUp(address)).identity === identity;
-  } catch {
+  } catch (e) {
     // Unreachable or unknown: not confirmed.
+    if (e instanceof Problem && e.code === "UNREACHABLE") unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
   }
   if (ok) confirmed.add(key);
   else unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
@@ -1049,6 +1053,13 @@ async function allow(identity: string, friend: boolean) {
     const error = (await response.json().catch(() => null)) as { message?: string } | null;
     throw new Problem(error?.message ?? `Your server answered ${response.status}.`);
   }
+}
+
+/// Stops `identity` sending this account answers and invites; refused
+/// changes nothing here, so the person can try again.
+async function forgetContact(identity: string) {
+  const response = await account("DELETE", `/v1/inbox/contacts/${identity}`);
+  if (!response.ok) throw new Problem(`Your server answered ${response.status}. Try again in a moment.`);
 }
 
 function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity" | "addedAt" | "removedAt">>) {
@@ -1109,7 +1120,11 @@ function startDms(): Promise<void> {
         try {
           await startConversation("direct", [friend], "chat");
         } catch (e) {
-          console.warn("comvoip: a direct conversation didn't start; trying again later:", e);
+          // Tried again each time the home server is reached.
+          homeNotice = `Messages with ${friend.name} couldn't be set up yet: ${
+            e instanceof Problem ? e.message : "your server didn't answer."
+          }`;
+          push();
           continue;
         }
       }
@@ -1138,7 +1153,11 @@ async function inboxOnce() {
   if (!response.ok) return;
   const { items } = (await response.json()) as { items: { id: number; item: string }[] };
   pruneAsked();
-  const drop = (id: number) => account("DELETE", `/v1/inbox/${id}`);
+  let handled = 0;
+  const drop = (id: number) => {
+    handled += 1;
+    return account("DELETE", `/v1/inbox/${id}`);
+  };
   type Opened = {
     sender: string;
     senderHex: string;
@@ -1203,7 +1222,9 @@ async function inboxOnce() {
           if (await verified(who.address, who.identity)) {
             await allow(who.identity, true);
             setFriend(who.identity, { address: who.address, name: who.name });
-            delete saved.asked[who.identity];
+            // A direct invite settles who hosts; after a group invite the
+            // answer still decides it, so the ask is kept for it.
+            if (opened.kind.kind !== "group") delete saved.asked[who.identity];
             await persist();
             joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind);
             await drop(id);
@@ -1217,18 +1238,33 @@ async function inboxOnce() {
         await drop(id);
     }
   }
+  // Shown only once the sender's home confirms the address it claims;
+  // until then it waits, unseen. The homes are asked all at once, so
+  // slow ones cost one lookup's bound however many there are.
+  const shown = await Promise.all(strangers.map(({ opened }) => verified(opened.address, opened.sender)));
   const waiting: FriendRequest[] = [];
-  requestHosts.clear();
-  for (const { id, opened } of strangers) {
-    // Shown only once the sender's home confirms the address it claims;
-    // until then it waits, unseen.
-    if (!(await verified(opened.address, opened.sender))) continue;
+  const hosts = new Map<number, boolean>();
+  strangers.forEach(({ id, opened }, i) => {
+    if (!shown[i]) return;
     waiting.push({ id, identity: opened.sender, address: opened.address, name: opened.name, sentAt: opened.sentAt });
-    requestHosts.set(id, opened.kind.dmsAtHome === true);
-  }
+    hosts.set(id, opened.kind.dmsAtHome === true);
+  });
+  // Swapped in together, so an answer never reads one without the other.
   requests = waiting;
+  requestHosts = hosts;
+  // Items left for a home that didn't confirm are looked at again once
+  // it may be asked again.
+  const left = items.length - handled - waiting.length;
+  if (inboxTimer) clearTimeout(inboxTimer);
+  inboxTimer = null;
+  const again = Math.min(...[...unconfirmed.values()].filter((t) => t > Date.now()));
+  if (left > 0 && Number.isFinite(again)) {
+    inboxTimer = setTimeout(() => void syncInbox(), again - Date.now() + 100);
+  }
   push();
 }
+
+let inboxTimer: ReturnType<typeof setTimeout> | null = null;
 
 // -- The outbox -----------------------------------------------------------------
 
@@ -1797,19 +1833,19 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "cancelRequest": {
       if (!saved) return null;
+      await forgetContact(request.identity);
       delete saved.asked[request.identity];
       saved.outbox = saved.outbox.filter((o) => !(o.recipient === request.identity && o.kind.type === "friendRequest"));
-      await account("DELETE", `/v1/inbox/contacts/${request.identity}`).catch(() => undefined);
       await persist();
       push();
       return null;
     }
     case "removeFriend": {
       if (!saved) return null;
+      await forgetContact(request.identity);
       saved.friends = JSON.parse(
         mark_entry(JSON.stringify(saved.friends), "identity", request.identity, false, Date.now(), "{}"),
       ) as FriendEntry[];
-      await account("DELETE", `/v1/inbox/contacts/${request.identity}`).catch(() => undefined);
       await persist();
       void syncVault("friends");
       push();
