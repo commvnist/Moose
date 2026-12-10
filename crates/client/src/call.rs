@@ -97,14 +97,18 @@ pub(crate) struct Call {
 
 impl Call {
     /// When this call next has something to do on its own (Unix ms): no
-    /// sooner than a refused commit's retry time.
+    /// sooner than a refused commit's retry time. Without a group only the
+    /// wait to be added counts: the other deadlines belong to a group and
+    /// are cleared only once there is one again.
     fn wakeup(&self) -> Option<u64> {
-        let in_group = self.group.is_some();
+        if self.group.is_none() {
+            return self.waiting_since.map(|t| t + ADD_WAIT_MS);
+        }
         let due = [
             self.waiting_since.map(|t| t + ADD_WAIT_MS),
             self.need_since.map(|t| t + COMMIT_WAIT_MS),
             self.removal_since.map(|t| t + COMMIT_WAIT_MS),
-            in_group.then_some(self.epoch_ms + UPDATE_EVERY_MS),
+            Some(self.epoch_ms + UPDATE_EVERY_MS),
         ]
         .into_iter()
         .flatten()

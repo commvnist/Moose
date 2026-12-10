@@ -83,6 +83,8 @@ struct Double {
     withhold_call_updates: bool,
     /// Commits to call groups the device sent to the server.
     call_commits: usize,
+    /// Reads of call commits the device sent to the server.
+    call_syncs: usize,
 }
 
 impl Double {
@@ -218,6 +220,7 @@ impl Peer {
             };
             match &decoded.request {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
                 Some(Request::GetEntries(_)) if !self.double.fail_entries => {
                     self.double.entries_asked += 1;
                 }
@@ -2838,4 +2841,46 @@ async fn a_refused_call_commit_is_tried_again_only_after_a_pause() {
             "{refused} refused commits in 10 s"
         );
     }
+}
+
+#[tokio::test]
+async fn a_device_left_without_a_call_group_does_not_poll_for_one() {
+    let (server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    let general = owner_peer.channel("general");
+    alongside(
+        &mut owner_peer,
+        alongside(&mut bob_peer, carol_peer.ready(general)),
+    )
+    .await;
+    both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+    let (owner_device, bob_device, carol_device) = (
+        owner_peer.device_key(),
+        bob_peer.device_key(),
+        carol_peer.device_key(),
+    );
+    // Carol has no call packages, so the owner's claim for her fails and
+    // leaves a retry pending.
+    owner_peer.room(voice, &[owner_device, bob_device, carol_device]);
+    alongside(&mut bob_peer, owner_peer.run_for(Duration::from_secs(1))).await;
+    // LiveKit drops the owner from both rooms: bob removes the owner once
+    // the grace has passed.
+    owner_peer.room(voice, &[bob_device, carol_device]);
+    bob_peer.room(voice, &[bob_device]);
+    alongside(&mut bob_peer, async {
+        owner_peer
+            .until(|e| matches!(e, Event::CallKeys { keys, .. } if keys.is_empty()))
+            .await
+    })
+    .await;
+    // Without a group and outside the room, the owner waits for a commit
+    // to be announced instead of reading commits on every tick.
+    let syncs = owner_peer.double.call_syncs;
+    alongside(&mut bob_peer, owner_peer.run_for(Duration::from_secs(5))).await;
+    let read = owner_peer.double.call_syncs - syncs;
+    assert!(
+        read <= 1,
+        "{read} reads of call commits in 5 s without a group"
+    );
 }
