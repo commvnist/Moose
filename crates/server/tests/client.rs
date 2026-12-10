@@ -66,6 +66,8 @@ struct Double {
     short_heads: std::cell::Cell<usize>,
     /// Log heads name this root instead of the server's own.
     head_root: Option<Vec<u8>>,
+    /// Sign-in answers say the device is a member, whatever the log says.
+    claim_member: bool,
     /// Requests for entries the device made.
     entries_asked: usize,
     /// This many submits that make the device a reader (a join) are
@@ -98,6 +100,7 @@ impl Double {
                         head.sequence = head.sequence.min(from - 1);
                     }
                 }
+                Reply::Ready(r) if self.claim_member => r.member = true,
                 Reply::Head(h) if self.head_root.is_some() => {
                     h.root_hash = self.head_root.clone().unwrap();
                 }
@@ -571,6 +574,30 @@ async fn a_pin_outlasts_a_reload_before_the_log_arrives() {
     peer.events.clear();
     peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await;
+    assert!(peer.engine.community().is_none());
+    assert!(!peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn a_server_claiming_membership_at_sign_in_is_not_believed_before_the_log() {
+    let (server, _owner, _owner_peer, _) = set_up().await;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.engine.pin_root([7; 32]);
+    let snapshot = peer.engine.snapshot();
+    // On the next connection the server says she is a member already, and
+    // never gives the log that would show it.
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    peer.socket = socket;
+    peer.double.claim_member = true;
+    peer.double.fail_entries = true;
+    peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
+    peer.events.clear();
+    peer.until(|e| matches!(e, Event::SignedIn { member: true }))
+        .await;
+    peer.run_for(Duration::from_millis(1500)).await;
     assert!(peer.engine.community().is_none());
     assert!(!peer.engine.is_member());
 }

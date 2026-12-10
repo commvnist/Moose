@@ -565,9 +565,13 @@ impl Engine {
     }
 
     pub fn is_member(&self) -> bool {
-        // A server whose log starts elsewhere may list this identity, but
-        // its community isn't the one joined.
-        self.member && !self.wrong_community
+        // Membership is what the replayed log says, not the server's word
+        // at sign-in; and a log that starts elsewhere may list this
+        // identity, but its community isn't the one joined.
+        let me = self.identity();
+        self.member
+            && !self.wrong_community
+            && self.community.as_ref().is_some_and(|c| c.is_member(&me))
     }
 
     /// Whether this identity was a member here and has been removed (or

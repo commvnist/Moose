@@ -437,8 +437,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
   });
 
-  test("an invite link cut short says so, and the app still starts", async () => {
-    const cut = goInvite.replace(/\.[\w-]+$/, ".abc");
+  for (const [what, root] of [
+    ["cut short", "abc"],
+    // 43 characters, but the last one sets bits past the root's 32 bytes.
+    ["with a mangled root", `${"A".repeat(42)}B`],
+  ]) test(`an invite link ${what} says so, and the app still starts`, async () => {
+    const cut = goInvite.replace(/\.[\w-]+$/, `.${root}`);
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
     await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(cut);

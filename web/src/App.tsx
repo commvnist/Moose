@@ -554,6 +554,21 @@ function Chat({ screen }: { screen: Screen }) {
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
 
+  if (!community && screen.halted) {
+    const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
+    return (
+      <Centered>
+        <Logo />
+        <h1>This server can't be opened</h1>
+        <p className="error">{screen.halted}</p>
+        {!home && (
+          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
+            Remove it from your servers
+          </button>
+        )}
+      </Centered>
+    );
+  }
   if (!community) {
     return (
       <Centered>

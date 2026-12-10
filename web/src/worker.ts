@@ -121,6 +121,7 @@ function emptyScreen(host: string): Screen {
     recovery: null,
     warning: null,
     notice: null,
+    halted: null,
     banner: null,
     failures: 0,
   };
@@ -350,9 +351,11 @@ function handle(c: Conn, events: EngineEvent[]) {
           // Opened from the saved list, and not the community it names:
           // say so here, and stop rather than reconnect to it.
           c.halted = true;
+          c.screen.halted = event.message;
           const ws = c.socket;
           c.socket = null;
           ws?.close();
+          setConnection(c, "offline");
         }
         screen.notice = event.message;
         screen.failures += 1;
@@ -642,10 +645,11 @@ function apply(list: ListEntry[]) {
 
 /// An invite link's secret: its code, then after a dot the community's
 /// root (its founding entry's hash), which links made before roots were
-/// pinned don't carry.
+/// pinned don't carry. A root is 32 bytes in unpadded base64url: 43
+/// characters, the last of which leaves its two spare bits zero.
 function splitInvite(secret: string): { code: string; root: string | null } {
   const [code, root, ...rest] = secret.split(".");
-  if (!code || rest.length > 0 || (root !== undefined && !/^[\w-]{43}$/.test(root))) {
+  if (!code || rest.length > 0 || (root !== undefined && !/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(root))) {
     throw new Problem("That invite link is incomplete. Copy the whole link and try again.");
   }
   return { code, root: root ?? null };
