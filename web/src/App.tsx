@@ -957,36 +957,36 @@ function MemberList({
   const groups = memberGroups(community, channel);
   return (
     <>
-        {groups.map((g) => (
-          <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
-            <h3>
-              {g.title} — {g.members.length}
-            </h3>
-            <ul>
-              {g.members.map((m) => {
-                const color = roleColor(community.roles, m.roles);
-                return (
-                  <li key={m.id}>
-                    <button
-                      className={m.online ? "member" : "member offline"}
-                      title={m.address}
-                      onClick={() => onPick(m.id)}
-                    >
-                      <Avatar name={label(m)} />
-                      <span className="member-name">{label(m)}</span>
-                      {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
-                      {m.owner && (
-                        <span className="badge" title="Owner">
-                          owner
-                        </span>
-                      )}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        ))}
+      {groups.map((g) => (
+        <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
+          <h3>
+            {g.title} — {g.members.length}
+          </h3>
+          <ul>
+            {g.members.map((m) => {
+              const color = roleColor(community.roles, m.roles);
+              return (
+                <li key={m.id}>
+                  <button
+                    className={m.online ? "member" : "member offline"}
+                    title={m.address}
+                    onClick={() => onPick(m.id)}
+                  >
+                    <Avatar name={label(m)} />
+                    <span className="member-name">{label(m)}</span>
+                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
+                    {m.owner && (
+                      <span className="badge" title="Owner">
+                        owner
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
     </>
   );
 }
@@ -1200,31 +1200,31 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
   return (
     // Not a modal dialog: it takes no focus from what the person is typing.
     <>
-    {announce}
-    <section className="ringing" role="region" aria-label="Incoming call">
-      <Avatar name={c.kind === "group" ? c.name : caller} />
-      <div>
-        <strong>{text}</strong>
-        <small className="muted">End-to-end encrypted</small>
-      </div>
-      <div className="row">
-        <button
-          className="danger"
-          onClick={() => setDeclined((d) => new Set(d).add(`${c.key} ${call.startedAt}`))}
-        >
-          Decline
-        </button>
-        <button
-          className="primary accept"
-          onClick={() => {
-            void client.request({ op: "home", conversation: c.key });
-            void calls.join(c.key, call.channel, c.name, call.canSpeak);
-          }}
-        >
-          Join
-        </button>
-      </div>
-    </section>
+      {announce}
+      <section className="ringing" role="region" aria-label="Incoming call">
+        <Avatar name={c.kind === "group" ? c.name : caller} />
+        <div>
+          <strong>{text}</strong>
+          <small className="muted">End-to-end encrypted</small>
+        </div>
+        <div className="row">
+          <button
+            className="danger"
+            onClick={() => setDeclined((d) => new Set(d).add(`${c.key} ${call.startedAt}`))}
+          >
+            Decline
+          </button>
+          <button
+            className="primary accept"
+            onClick={() => {
+              void client.request({ op: "home", conversation: c.key });
+              void calls.join(c.key, call.channel, c.name, call.canSpeak);
+            }}
+          >
+            Join
+          </button>
+        </div>
+      </section>
     </>
   );
 }
