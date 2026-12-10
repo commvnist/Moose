@@ -283,6 +283,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/account/me", get(account::me))
         .route("/v1/account/sign-out", post(account::sign_out))
+        .route("/v1/account/identity", put(account::identity_put))
         .route("/v1/account/vault", get(account::vault_list))
         .route("/v1/account/vault/{*item}", put(account::vault_put))
         .route(

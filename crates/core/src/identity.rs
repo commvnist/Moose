@@ -295,6 +295,42 @@ pub fn sign_document(identity: &SigningKey, content: &DocumentContent) -> Signed
     identity.sign(Purpose::IdentityDocument, document.encode_to_vec())
 }
 
+/// The next version of `identity`'s document `current`, changed by
+/// `change`: the same recovery key, address and certificates unless
+/// `change` alters them. Fails when `current` doesn't verify or isn't
+/// `identity`'s, or when the result would be too large.
+pub fn next_document(
+    identity: &SigningKey,
+    current: &Signed,
+    change: impl FnOnce(&mut DocumentContent),
+) -> Result<Signed, IdentityError> {
+    let document = verify_document(current)?;
+    if document.identity_key != identity.public() {
+        return Err(IdentityError::NotCurrentIdentity);
+    }
+    let body: IdentityDocument = decode(&current.body)?;
+    let mut content = DocumentContent {
+        recovery: body.recovery.unwrap_or_default(),
+        address: document.address,
+        display_name: document.display_name,
+        devices: body.devices,
+        revoked: document.revoked.into_iter().collect(),
+        version: document.version + 1,
+    };
+    change(&mut content);
+    let next = sign_document(identity, &content);
+    verify_document(&next)?;
+    Ok(next)
+}
+
+/// Lists the device `certificate` certifies, unless the document already
+/// does.
+pub fn add_device(content: &mut DocumentContent, certificate: &Signed) {
+    if !content.devices.contains(certificate) {
+        content.devices.push(certificate.clone());
+    }
+}
+
 /// The largest identity document body: about 40 devices and 100 revoked
 /// keys. Small enough that a community entry carrying one (a Join, an
 /// UpdateIdentity) stays under the 16 KiB entry limit.

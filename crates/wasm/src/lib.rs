@@ -18,7 +18,8 @@ use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, suggest_name as suggest};
 use comvoip_core::community::Id;
 use comvoip_core::identity::{
-    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+    DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
+    sign_document, verify_document,
 };
 use comvoip_core::keys::{PublicKey, SigningKey};
 use comvoip_core::permissions::Permissions;
@@ -101,6 +102,82 @@ pub fn new_identity(
         "recovery": recovery.to_display(),
         "document": b64(&document.encode_to_vec()),
         "certificate": b64(&certificate.encode_to_vec()),
+    })
+    .to_string())
+}
+
+fn signing_key(seed: &str) -> Result<SigningKey, JsError> {
+    let seed: [u8; 32] = unb64(seed)?
+        .try_into()
+        .map_err(|_| JsError::new("a key seed is 32 bytes"))?;
+    Ok(SigningKey::from_seed(&seed))
+}
+
+fn signed(encoded: &str) -> Result<Signed, JsError> {
+    Signed::decode(unb64(encoded)?.as_slice()).map_err(err)
+}
+
+/// This browser as a new device of the identity whose seed is
+/// `identity_seed`: a device key, its certificate labelled `label`, and
+/// `document`'s next version listing it. Returns JSON: `deviceSeed`,
+/// `certificate` and `document` (encoded, signed).
+#[wasm_bindgen]
+pub fn add_this_device(
+    identity_seed: &str,
+    document: &str,
+    label: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let identity = signing_key(identity_seed)?;
+    let device = SigningKey::generate();
+    let certificate =
+        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
+    let next = next_document(&identity, &signed(document)?, |c| {
+        add_device(c, &certificate)
+    })
+    .map_err(err)?;
+    Ok(json!({
+        "deviceSeed": b64(&device.to_seed()),
+        "certificate": b64(&certificate.encode_to_vec()),
+        "document": b64(&next.encode_to_vec()),
+    })
+    .to_string())
+}
+
+/// `document`'s next version, also listing the device `certificate`
+/// certifies: the same change applied again on top of a document another
+/// device stored first.
+#[wasm_bindgen]
+pub fn with_device(
+    identity_seed: &str,
+    document: &str,
+    certificate: &str,
+) -> Result<String, JsError> {
+    let certificate = signed(certificate)?;
+    let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
+        add_device(c, &certificate)
+    })
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
+/// What a signed identity document says, as JSON: `identity`, `version`,
+/// `address`, `displayName`, `devices` ([{device, label, issuedAt}]) and
+/// `revoked` (device keys); keys unpadded base64url.
+#[wasm_bindgen]
+pub fn document_info(document: &str) -> Result<String, JsError> {
+    let d = verify_document(&signed(document)?).map_err(err)?;
+    Ok(json!({
+        "identity": b64(d.identity_key.as_bytes()),
+        "version": d.version,
+        "address": d.address.to_string(),
+        "displayName": d.display_name,
+        "devices": d.devices.iter().filter(|x| !d.revoked.contains(&x.device_key)).map(|x| json!({
+            "device": b64(x.device_key.as_bytes()),
+            "label": x.label,
+            "issuedAt": x.issued_at,
+        })).collect::<Vec<_>>(),
+        "revoked": d.revoked.iter().map(|k| b64(k.as_bytes())).collect::<Vec<_>>(),
     })
     .to_string())
 }
@@ -432,6 +509,14 @@ impl Session {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
 
+    /// A newer document of this identity (encoded, signed), stored at the
+    /// home or read from it: pushed to this server and carried into its
+    /// log. An older one, or one no longer listing this device, is ignored.
+    pub fn set_document(&mut self, document: &str, now_ms: f64) -> Result<(), JsError> {
+        self.engine.set_document(signed(document)?, now_ms as u64);
+        Ok(())
+    }
+
     /// Joins `channel`'s call: a `callToken` event follows, then
     /// `callKeys` events as its group moves.
     pub fn join_call(&mut self, channel: f64, now_ms: f64) {
@@ -684,6 +769,9 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "admissionRefused", "message": message})
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
+        Event::OwnDocument { document } => {
+            json!({"type": "ownDocument", "document": b64(&document.encode_to_vec())})
+        }
         Event::SpaceRefused { message } => json!({"type": "spaceRefused", "message": message}),
         Event::SpaceCreated { space } => {
             json!({"type": "spaceCreated", "space": space.to_string()})

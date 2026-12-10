@@ -195,11 +195,16 @@ async fn passkey_register(
 
 async fn passkey_login(http: &Http, passkey: &mut Passkey) -> HttpReply {
     let user_handle = passkey.user_handle.clone();
-    passkey_login_as(http, passkey, user_handle).await
+    passkey_login_as(http, passkey, user_handle, None).await
 }
 
 /// Signs in, with the authenticator claiming `user_handle`.
-async fn passkey_login_as(http: &Http, passkey: &mut Passkey, user_handle: Vec<u8>) -> HttpReply {
+async fn passkey_login_as(
+    http: &Http,
+    passkey: &mut Passkey,
+    user_handle: Vec<u8>,
+    device_key: Option<String>,
+) -> HttpReply {
     let started = http
         .post("/v1/account/passkey/login/start", json!({}))
         .await;
@@ -221,7 +226,7 @@ async fn passkey_login_as(http: &Http, passkey: &mut Passkey, user_handle: Vec<u
     credential.response.user_handle = Some(user_handle);
     http.post(
         "/v1/account/passkey/login/finish",
-        json!({ "ceremony": started.body["ceremony"], "credential": credential }),
+        json!({ "ceremony": started.body["ceremony"], "credential": credential, "device_key": device_key }),
     )
     .await
 }
@@ -275,6 +280,16 @@ async fn password_register(
 /// OPAQUE does, before anything is sent: the device then sends a random
 /// finalization so the server sees a failed attempt.
 async fn password_login(http: &Http, name: &str, password: &str) -> HttpReply {
+    password_login_naming(http, name, password, None).await
+}
+
+/// As [`password_login`], naming the signing-in device's key.
+async fn password_login_naming(
+    http: &Http,
+    name: &str,
+    password: &str,
+    device_key: Option<String>,
+) -> HttpReply {
     let mut rng = rand_core::OsRng;
     let client = ClientLogin::<Suite>::start(&mut rng, password.as_bytes()).unwrap();
     let started = http
@@ -304,7 +319,11 @@ async fn password_login(http: &Http, name: &str, password: &str) -> HttpReply {
     };
     http.post(
         "/v1/account/password/login/finish",
-        json!({ "ceremony": started.body["ceremony"], "finalization": B64.encode(finalization) }),
+        json!({
+            "ceremony": started.body["ceremony"],
+            "finalization": B64.encode(finalization),
+            "device_key": device_key,
+        }),
     )
     .await
 }
@@ -365,7 +384,7 @@ async fn the_setup_link_makes_a_passkey_account_that_signs_in_and_out() {
     assert_eq!(me.body["identity_key"], B64.encode(alice.id().to_vec()));
 
     // The credential presented under a user handle not its own fails.
-    let wrong = passkey_login_as(&http, &mut passkey, vec![7; 16]).await;
+    let wrong = passkey_login_as(&http, &mut passkey, vec![7; 16], None).await;
     assert_eq!((wrong.status, wrong.code()), (401, "BAD_SIGNATURE"));
 
     let signed_in = passkey_login(&http, &mut passkey).await;
@@ -1098,4 +1117,168 @@ async fn a_community_invite_naming_someone_makes_no_account() {
     // Not even by the one it names: a new account is a new identity.
     let made = password_register(&http, "bob", "pw", &bob, invite_admission(b"bound")).await;
     assert_eq!((made.status, made.code()), (403, "NOT_PERMITTED"));
+}
+
+/// `person`'s document at `version`, naming `address`, listing their
+/// device and `more` devices, under `recovery`.
+fn document_listing(
+    person: &Person,
+    address: &str,
+    version: u64,
+    more: &[PublicKey],
+    recovery: &RecoveryKey,
+) -> pb::Signed {
+    let mut devices = vec![issue_device_certificate(
+        &person.identity,
+        person.device.public(),
+        "Laptop",
+        1,
+    )];
+    for (i, device) in more.iter().enumerate() {
+        devices.push(issue_device_certificate(
+            &person.identity,
+            *device,
+            "Phone",
+            2 + i as u64,
+        ));
+    }
+    sign_document(
+        &person.identity,
+        &DocumentContent {
+            recovery: recovery.public(),
+            address: Address::parse(address).unwrap(),
+            display_name: "Someone".into(),
+            devices,
+            revoked: vec![],
+            version,
+        },
+    )
+}
+
+async fn put_identity(http: &Http, token: &str, document: &pb::Signed) -> HttpReply {
+    http.put_as(
+        "/v1/account/identity",
+        token,
+        json!({ "document": B64.encode(document.encode_to_vec()) }),
+    )
+    .await
+}
+
+async fn served_document(http: &Http, name: &str) -> comvoip_core::identity::Document {
+    let bytes = http
+        .client
+        .get(format!("{}/.well-known/comvoip/id/{name}", http.base))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    comvoip_core::identity::verify_document(&pb::Signed::decode(bytes.as_ref()).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn the_home_stores_its_identity_document_one_version_at_a_time() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    let address = format!("owner@{DOMAIN}");
+    let phone = SigningKey::generate().public();
+
+    let second = document_listing(&owner, &address, 2, &[phone], &owner.recovery);
+    assert_eq!(put_identity(&http, &token, &second).await.status, 204);
+    let served = served_document(&http, "owner").await;
+    assert_eq!(served.version, 2);
+    assert!(served.device(&phone).is_ok(), "the new device is listed");
+
+    // Another device that also made a version 2 gets the stored one back,
+    // to apply its change to.
+    let tablet = SigningKey::generate().public();
+    let rival = document_listing(&owner, &address, 2, &[tablet], &owner.recovery);
+    let stale = put_identity(&http, &token, &rival).await;
+    assert_eq!((stale.status, stale.code()), (409, "STALE_HEAD"));
+    let current = pb::Signed::decode(
+        B64.decode(stale.body["current"].as_str().unwrap())
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(current, second);
+    // Skipping a version is refused the same way.
+    let skipped = document_listing(&owner, &address, 4, &[tablet], &owner.recovery);
+    assert_eq!(put_identity(&http, &token, &skipped).await.status, 409);
+
+    // Nothing but this identity's own next document, keeping its recovery
+    // key and address, is stored.
+    let stranger = Person::new();
+    let foreign = document_listing(&stranger, &address, 3, &[], &stranger.recovery);
+    let refused = put_identity(&http, &token, &foreign).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+    let new_recovery = document_listing(&owner, &address, 3, &[], &RecoveryKey::generate());
+    let refused = put_identity(&http, &token, &new_recovery).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+    let moved = document_listing(&owner, "owner@elsewhere.example", 3, &[], &owner.recovery);
+    assert_eq!(put_identity(&http, &token, &moved).await.status, 400);
+    let third = document_listing(&owner, &address, 3, &[], &owner.recovery);
+    assert_eq!(put_identity(&http, "AAAA", &third).await.status, 401);
+
+    assert_eq!(served_document(&http, "owner").await.version, 2);
+    assert_eq!(put_identity(&http, &token, &third).await.status, 204);
+    assert_eq!(served_document(&http, "owner").await.version, 3);
+}
+
+#[tokio::test]
+async fn a_session_names_the_device_that_signed_in() {
+    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await;
+    let laptop = made.body["token"].as_str().unwrap().to_string();
+    let phone = SigningKey::generate().public();
+    let named =
+        password_login_naming(&http, "owner", "pw", Some(B64.encode(phone.as_bytes()))).await;
+    let phone_token = named.body["token"].as_str().unwrap().to_string();
+    let unnamed = password_login(&http, "owner", "pw").await.body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let device_of = |token: String| {
+        let pool = server.pool.clone();
+        async move {
+            let hash = <sha2::Sha256 as sha2::Digest>::digest(B64.decode(&token).unwrap());
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT device_key FROM account_sessions WHERE token_hash = $1",
+            )
+            .bind(hash.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Registration names the device its document lists.
+    assert_eq!(
+        device_of(laptop).await,
+        Some(owner.device.public().to_vec())
+    );
+    assert_eq!(device_of(phone_token).await, Some(phone.to_vec()));
+    assert_eq!(device_of(unnamed).await, None);
+    // A passkey sign-in names its device the same way.
+    let (mut passkey, _) = passkey_register(&http, "bea", &Person::new(), invite_admission(b"x"))
+        .await
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let user_handle = passkey.user_handle.clone();
+    let tablet = SigningKey::generate().public();
+    let by_passkey = passkey_login_as(
+        &http,
+        &mut passkey,
+        user_handle,
+        Some(B64.encode(tablet.as_bytes())),
+    )
+    .await;
+    let token = by_passkey.body["token"].as_str().unwrap().to_string();
+    assert_eq!(device_of(token).await, Some(tablet.to_vec()));
+    let malformed = password_login_naming(&http, "owner", "pw", Some("AAAA".into())).await;
+    assert_eq!(malformed.status, 400);
 }

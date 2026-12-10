@@ -703,6 +703,67 @@ async fn a_second_device_lists_itself_and_reads_what_follows() {
 }
 
 #[tokio::test]
+async fn a_document_one_device_changes_reaches_the_log_and_the_other_devices() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let phone_key = SigningKey::generate();
+    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let mut laptop = Peer::connect(
+        &server,
+        keys_for(&alice, &alice.device, both.clone()),
+        joining(),
+    )
+    .await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let mut phone =
+        Peer::connect(&server, keys_for(&alice, &phone_key, both), Intent::SignIn).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.ready(general)),
+    )
+    .await;
+
+    // The laptop learns of a third device, stored at the home: an older
+    // document, or one leaving the laptop out, changes nothing.
+    let tablet_key = SigningKey::generate();
+    let older = document_listing(&alice, &[&alice.device], 1);
+    laptop.engine.set_document(older, now_ms());
+    let without_laptop = document_listing(&alice, &[&phone_key, &tablet_key], 3);
+    laptop.engine.set_document(without_laptop, now_ms());
+    let three = document_listing(&alice, &[&alice.device, &phone_key, &tablet_key], 3);
+    laptop.engine.set_document(three.clone(), now_ms());
+
+    // The phone, connected throughout, is told at once.
+    let told = alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, async {
+            phone
+                .until(|e| matches!(e, Event::OwnDocument { .. }))
+                .await
+        }),
+    )
+    .await;
+    assert_eq!(told, Event::OwnDocument { document: three });
+    // Every member's log takes it, so the tablet can read once it signs in.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let version = owner_peer.engine.community().unwrap().members[&alice.id()]
+            .identity
+            .document()
+            .version;
+        if version == 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the log still holds version {version}"
+        );
+        alongside(&mut laptop, owner_peer.run_for(Duration::from_millis(200))).await;
+    }
+    let _ = owner;
+}
+
+#[tokio::test]
 async fn devices_racing_to_start_a_group_end_in_one() {
     let (server, owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();

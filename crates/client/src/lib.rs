@@ -156,6 +156,12 @@ pub enum Event {
     /// This identity's home inbox changed (an item arrived or another
     /// device cleared one): fetch it again.
     InboxChanged,
+    /// A server pushed a document of this device's own identity, which
+    /// another device may have changed: the app keeps the highest version
+    /// and gives it to every engine with [`Engine::set_document`].
+    OwnDocument {
+        document: Signed,
+    },
     /// The server made an empty space for a conversation; found it with
     /// [`Engine::in_space`] and [`Intent::Start`].
     SpaceCreated {
@@ -284,6 +290,8 @@ enum Pending {
     Attest(Signed),
     Presence,
     Publish,
+    /// This identity's newest document, sent for the server to push.
+    PublishIdentity,
     Commits {
         channel: Id,
         searching: bool,
@@ -1017,7 +1025,7 @@ impl Engine {
                 self.events.push(Event::CommunityChanged);
             }
             (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
-            (Pending::Publish, Reply::Ok(_)) => {}
+            (Pending::Publish | Pending::PublishIdentity, Reply::Ok(_)) => {}
             (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
                 self.commits(channel, searching, c)?;
             }
@@ -1144,6 +1152,9 @@ impl Engine {
             Pending::Attest(_) => self.attest_failed(),
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
+            // Each server also takes the document at sign-in and from the
+            // log's entries; a refused push loses nothing.
+            Pending::PublishIdentity => {}
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
@@ -1456,14 +1467,16 @@ impl Engine {
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
         }
         let Some(c) = &self.community else { return };
-        let listed = c.members[&me]
-            .identity
-            .document()
+        let logged = c.members[&me].identity.document();
+        let listed = logged
             .devices
             .iter()
             .any(|d| d.device_key == self.keys.device.public());
-        if !listed && !self.queued_identity_update() {
-            // Only devices the log lists can read channels.
+        let behind = logged.version < self.document_version();
+        if (!listed || behind) && !self.queued_identity_update() {
+            // Only devices the log lists can read channels, and a change
+            // another device made (a new or removed device) reaches this
+            // log from whichever of the identity's devices connects.
             self.changes
                 .push_front(Change::UpdateIdentity(pb::UpdateIdentity {
                     document: Some(self.keys.document.clone()),
@@ -1483,6 +1496,41 @@ impl Engine {
             self.sync_calls();
             self.attest_if_due();
         }
+    }
+
+    /// The version of this device's own document.
+    fn document_version(&self) -> u64 {
+        comvoip_core::identity::verify_document(&self.keys.document).map_or(0, |d| d.version)
+    }
+
+    /// Takes a newer document of this identity, one the app stored at the
+    /// home or read from it: sends it for the server to push to everyone
+    /// who shares a space with this identity, and carries it into the log
+    /// once caught up. An older or foreign document, or one that no longer
+    /// lists this device, is ignored.
+    pub fn set_document(&mut self, document: Signed, now_ms: u64) {
+        self.set_time(now_ms);
+        let newer = comvoip_core::identity::verify_document(&document).is_ok_and(|d| {
+            d.identity_key == self.keys.identity.public()
+                && d.version > self.document_version()
+                && d.device(&self.keys.device.public()).is_ok()
+        });
+        if !newer {
+            return;
+        }
+        self.keys.document = document.clone();
+        if self.signed_in {
+            self.request(
+                Pending::PublishIdentity,
+                Request::PublishIdentity(pb::PublishIdentity {
+                    identity_document: Some(document),
+                }),
+            );
+            if self.member {
+                self.caught_up();
+            }
+        }
+        self.pump();
     }
 
     fn queued_identity_update(&self) -> bool {
@@ -1654,6 +1702,13 @@ impl Engine {
             }
             Some(E::Message(m)) => self.arrived(m, true),
             Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
+            Some(E::IdentityUpdated(document)) => {
+                let own = comvoip_core::identity::verify_document(&document)
+                    .is_ok_and(|d| d.identity_key == self.keys.identity.public());
+                if own {
+                    self.events.push(Event::OwnDocument { document });
+                }
+            }
             Some(E::Attestation(a)) => {
                 if let (Ok(signer), Some(signed)) =
                     (PublicKey::from_bytes(&a.signer), a.attestation)

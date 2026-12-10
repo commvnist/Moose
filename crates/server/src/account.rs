@@ -21,7 +21,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_core::account::Suite;
 use comvoip_core::address;
 use comvoip_core::community::invite_code_hash;
-use comvoip_core::identity;
+use comvoip_core::identity::{self, IdentityError, KnownIdentity};
+use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message;
 use comvoip_proto::v1::{ErrorCode, Signed};
 use opaque_ke::{
@@ -283,6 +284,10 @@ pub struct PasskeyLoginStarted {
 pub struct PasskeyLoginFinish {
     pub ceremony: String,
     pub credential: PublicKeyCredential,
+    /// The signing-in device's public key (unpadded base64url), so the
+    /// session names it.
+    #[serde(default)]
+    pub device_key: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -316,6 +321,24 @@ pub struct PasswordLoginStart {
 pub struct PasswordLoginFinish {
     pub ceremony: String,
     pub finalization: String,
+    /// As for a passkey sign-in.
+    #[serde(default)]
+    pub device_key: Option<String>,
+}
+
+/// A new version of the account's own identity document.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct IdentityPut {
+    /// The signed document's protobuf bytes, unpadded base64url.
+    pub document: String,
+}
+
+/// The stored document a refused `PUT /v1/account/identity` was behind.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct IdentityConflict {
+    pub code: String,
+    pub message: String,
+    pub current: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -637,7 +660,9 @@ async fn create_account(
         .execute(&mut *tx)
         .await?;
     }
-    let token = new_session(&mut tx, name).await?;
+    // A new account's document lists the one device making it.
+    let device = document.devices.first().map(|d| d.device_key);
+    let token = new_session(&mut tx, name, device).await?;
     tx.commit().await?;
     Ok(SessionBody {
         token,
@@ -650,15 +675,22 @@ enum WayIn<'a> {
     Password(Vec<u8>),
 }
 
-async fn new_session(conn: &mut sqlx::PgConnection, name: &str) -> Result<String, Failure> {
+/// Makes a session for `name`, naming the device that signed in when the
+/// client said which.
+async fn new_session(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    device: Option<PublicKey>,
+) -> Result<String, Failure> {
     let token: [u8; 32] = random_bytes();
     sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at)
-         VALUES ($1, $2, now() + make_interval(days => $3))",
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+         VALUES ($1, $2, now() + make_interval(days => $3), $4)",
     )
     .bind(Sha256::digest(token).as_slice())
     .bind(name)
     .bind(SESSION_DAYS)
+    .bind(device.map(|d| d.to_vec()))
     .execute(conn)
     .await?;
     Ok(B64.encode(token))
@@ -681,6 +713,12 @@ pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<Stri
     .fetch_optional(pool)
     .await?;
     name.ok_or_else(Failure::not_signed_in)
+}
+
+/// Parses a sign-in's optional device key.
+fn device_key(text: Option<&str>) -> Result<Option<PublicKey>, Failure> {
+    text.map(|t| PublicKey::from_bytes(&decode_b64(t)?).map_err(|_| Failure::malformed()))
+        .transpose()
 }
 
 fn check_item(item: &str) -> Result<String, Failure> {
@@ -786,6 +824,7 @@ pub async fn passkey_login_finish(
     State(app): State<Arc<App>>,
     Json(body): Json<PasskeyLoginFinish>,
 ) -> Result<Json<SessionBody>, Failure> {
+    let device = device_key(body.device_key.as_deref())?;
     let (_, state) = take_ceremony(&app.pool, "passkey-login", &body.ceremony).await?;
     let state: DiscoverableAuthentication =
         serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
@@ -818,7 +857,7 @@ pub async fn passkey_login_finish(
             .execute(&mut *tx)
             .await?;
     }
-    let token = new_session(&mut tx, &name).await?;
+    let token = new_session(&mut tx, &name, device).await?;
     tx.commit().await?;
     Ok(Json(SessionBody { token, name }))
 }
@@ -934,6 +973,7 @@ pub async fn password_login_finish(
     State(app): State<Arc<App>>,
     Json(body): Json<PasswordLoginFinish>,
 ) -> Result<Json<SessionBody>, Failure> {
+    let device = device_key(body.device_key.as_deref())?;
     let (name, state) = take_ceremony(&app.pool, "password-login", &body.ceremony).await?;
     let name =
         name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
@@ -950,7 +990,7 @@ pub async fn password_login_finish(
         return Err(Failure::sign_in_failed());
     }
     let mut conn = app.pool.acquire().await?;
-    let token = new_session(&mut conn, &name).await?;
+    let token = new_session(&mut conn, &name, device).await?;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -1134,6 +1174,77 @@ pub async fn vault_put(
         }),
     };
     Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
+}
+
+/// `PUT /v1/account/identity`: stores a new version of the account's own
+/// identity document. It must verify, keep the stored identity key,
+/// recovery key and address, and be exactly one version above the stored
+/// document; otherwise 409 returns the stored one, for the device to apply
+/// its change to and send again.
+pub async fn identity_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<IdentityPut>,
+) -> Result<Response, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let presented =
+        Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
+    let mut tx = app.pool.begin().await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1 FOR UPDATE OF i",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored_signed =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let mut known = KnownIdentity::first_seen(&stored_signed)
+        .map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let current = known.document().clone();
+    match known.offer_document(&presented) {
+        Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
+        Err(
+            IdentityError::NotCurrentIdentity
+            | IdentityError::RecoveryMismatch
+            | IdentityError::Disputed,
+        ) => {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotPermitted,
+                "This document isn't this account's identity, or changes its recovery key.",
+            ));
+        }
+        Err(_) => return Err(Failure::malformed()),
+    }
+    let document = identity::verify_document(&presented).map_err(|_| Failure::malformed())?;
+    if document.address != current.address {
+        return Err(Failure::bad_request(&format!(
+            "The identity document must name {}.",
+            current.address
+        )));
+    }
+    if document.version != current.version + 1 {
+        let conflict = IdentityConflict {
+            code: code_name(ErrorCode::StaleHead),
+            message:
+                "Your account changed on another device. The app will apply this change again."
+                    .into(),
+            current: B64.encode(&stored),
+        };
+        return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
+    }
+    sqlx::query(
+        "UPDATE identities SET document = $2, version = $3, updated_at = now()
+         WHERE identity_key = $1",
+    )
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(presented.encode_to_vec())
+    .bind(document.version as i64)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // -- Public identity documents --------------------------------------------

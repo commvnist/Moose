@@ -356,3 +356,45 @@ fn a_certificate_naming_another_identity_in_its_body_is_refused() {
         Err(IdentityError::ForeignDevice)
     );
 }
+
+#[test]
+fn the_next_document_adds_a_device_and_keeps_everything_else() {
+    let f = Fixture::new();
+    let gone = SigningKey::generate().public();
+    let current = f.document(&f.identity, 4, vec![gone]);
+    let phone = SigningKey::generate();
+    let certificate = issue_device_certificate(&f.identity, phone.public(), "Phone", 200);
+    let next = next_document(&f.identity, &current, |c| {
+        add_device(c, &certificate);
+        // Adding it twice lists it once.
+        add_device(c, &certificate);
+    })
+    .unwrap();
+    let before = verify_document(&current).unwrap();
+    let after = verify_document(&next).unwrap();
+    assert_eq!(after.version, 5);
+    assert_eq!(after.recovery, before.recovery);
+    assert_eq!(after.address, before.address);
+    assert_eq!(after.display_name, before.display_name);
+    assert_eq!(after.revoked, before.revoked);
+    assert_eq!(after.devices.len(), 2);
+    assert_eq!(after.device(&phone.public()).unwrap().label, "Phone");
+    assert!(after.device(&f.device.public()).is_ok());
+    // A holder of the old document accepts it as the newer one.
+    let mut known = KnownIdentity::first_seen(&current).unwrap();
+    assert_eq!(known.offer_document(&next).unwrap(), Change::Updated);
+}
+
+#[test]
+fn only_the_identity_that_signed_a_document_makes_its_next_version() {
+    let f = Fixture::new();
+    let current = f.document(&f.identity, 1, vec![]);
+    let other = SigningKey::generate();
+    assert!(matches!(
+        next_document(&other, &current, |_| {}),
+        Err(IdentityError::NotCurrentIdentity)
+    ));
+    let mut forged = current.clone();
+    forged.signature[0] ^= 1;
+    assert!(next_document(&f.identity, &forged, |_| {}).is_err());
+}
