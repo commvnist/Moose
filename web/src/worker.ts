@@ -140,6 +140,8 @@ interface Conn {
   unread: boolean;
   /// Dropped: nothing reconnects it.
   closed: boolean;
+  /// Kept in the rail with its reason shown, but not reconnected.
+  halted: boolean;
   /// A Leave was sent; once it lands the server is forgotten.
   leaving: boolean;
   /// A join waiting to settle: answered once a member, or on failure.
@@ -231,7 +233,7 @@ function connect(c: Conn) {
       return;
     }
     setConnection(c, "offline");
-    if (c.closed) return;
+    if (c.closed || c.halted) return;
     // Back off, with jitter, so a restarted server isn't met by every
     // client at once.
     const wait = c.backoff * (0.5 + Math.random());
@@ -339,10 +341,18 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       }
       case "admissionRefused":
-        if (c.host !== saved?.home) {
-          // Refused outright: nothing of this server is kept.
+        if (c.host !== saved?.home && (c.joining || kept?.intent?.includes('"join"'))) {
+          // A join refused outright: nothing of this server is kept.
           fail(c, event.message);
           return;
+        }
+        if (c.host !== saved?.home) {
+          // Opened from the saved list, and not the community it names:
+          // say so here, and stop rather than reconnect to it.
+          c.halted = true;
+          const ws = c.socket;
+          c.socket = null;
+          ws?.close();
         }
         screen.notice = event.message;
         screen.failures += 1;
@@ -455,6 +465,7 @@ function open(host: string): Conn {
     screen: emptyScreen(host),
     unread: false,
     closed: false,
+    halted: false,
     leaving: false,
     joining: null,
     reached: false,
@@ -633,8 +644,11 @@ function apply(list: ListEntry[]) {
 /// root (its founding entry's hash), which links made before roots were
 /// pinned don't carry.
 function splitInvite(secret: string): { code: string; root: string | null } {
-  const [code, root] = secret.split(".", 2);
-  return { code, root: root || null };
+  const [code, root, ...rest] = secret.split(".");
+  if (!code || rest.length > 0 || (root !== undefined && !/^[\w-]{43}$/.test(root))) {
+    throw new Problem("That invite link is incomplete. Copy the whole link and try again.");
+  }
+  return { code, root: root ?? null };
 }
 
 /// The intent that joins with `secret`, pinned to its root when it names

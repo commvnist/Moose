@@ -550,6 +550,32 @@ async fn a_server_naming_the_invites_root_over_another_log_is_caught_at_its_firs
 }
 
 #[tokio::test]
+async fn a_pin_outlasts_a_reload_before_the_log_arrives() {
+    let (server, _owner, _owner_peer, _) = set_up().await;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.engine.pin_root([7; 32]);
+    // The server names the invite's root, takes the join, and holds the
+    // log back until the app reloads.
+    peer.double.head_root = Some(vec![7; 32]);
+    peer.double.fail_entries = true;
+    peer.run_for(Duration::from_millis(1500)).await;
+    let snapshot = peer.engine.snapshot();
+
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    peer.socket = socket;
+    peer.double = Double::default();
+    peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
+    peer.events.clear();
+    peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await;
+    assert!(peer.engine.community().is_none());
+    assert!(!peer.engine.is_member());
+}
+
+#[tokio::test]
 async fn the_setup_link_cannot_found_a_community_twice() {
     let (server, _owner, _peer, _) = set_up().await;
     let other = Person::new();

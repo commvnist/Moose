@@ -467,6 +467,7 @@ impl Engine {
                 .map(|(key, value)| pb::StoreEntry { key, value })
                 .collect(),
             groups,
+            pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
         }
         .encode_to_vec()
     }
@@ -487,6 +488,13 @@ impl Engine {
             certificate: state.certificate.ok_or(ClientError::Malformed)?,
         };
         let mut engine = Self::new(keys, server_name, Intent::SignIn)?;
+        if !state.pinned_root.is_empty() {
+            let root = state
+                .pinned_root
+                .try_into()
+                .map_err(|_| ClientError::Malformed)?;
+            engine.pin_root(root);
+        }
         engine
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
@@ -557,7 +565,9 @@ impl Engine {
     }
 
     pub fn is_member(&self) -> bool {
-        self.member
+        // A server whose log starts elsewhere may list this identity, but
+        // its community isn't the one joined.
+        self.member && !self.wrong_community
     }
 
     /// Whether this identity was a member here and has been removed (or

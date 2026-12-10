@@ -19,6 +19,9 @@ message ClientState {
   // secrets.
   repeated StoreEntry store = 6;
   repeated ChannelGroup groups = 7;
+  // The founding entry's hash the community must have (empty: none
+  // pinned), so a reload before the log arrives keeps the invite's pin.
+  bytes pinned_root = 8;
 }
 
 message StoreEntry {

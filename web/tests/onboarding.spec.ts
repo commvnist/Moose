@@ -437,6 +437,21 @@ test.describe.serial("a community from its setup link", () => {
     await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
   });
 
+  test("an invite link cut short says so, and the app still starts", async () => {
+    const cut = goInvite.replace(/\.[\w-]+$/, ".abc");
+    const rail = owner.getByRole("navigation", { name: "Servers" });
+    await rail.getByRole("button", { name: "Add a server" }).click();
+    await owner.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(cut);
+    await owner.getByRole("button", { name: "Continue" }).click();
+    const join = owner.getByRole("dialog", { name: "Join a server" });
+    await expect(join.getByRole("alert")).toContainText("That invite link is incomplete");
+    await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
+    await join.getByRole("button", { name: "Not now" }).click();
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+  });
+
   test("a server that refuses the sign-in says why, and nothing is kept", async () => {
     const rail = owner.getByRole("navigation", { name: "Servers" });
     await rail.getByRole("button", { name: "Add a server" }).click();
