@@ -254,11 +254,14 @@ impl Calls {
 
     /// Asks for `space`'s rooms (or only `channel`'s) to be read again and
     /// checked against its log: asked after an entry is ordered there, and
-    /// on joining a call. Never waits; a full queue drops the ask, which
-    /// the next sweep covers.
+    /// on joining a call, and on LiveKit's webhook. Never waits; a full queue
+    /// drops the ask with a warning, and the next sweep covers it.
     pub fn recheck(&self, space: u64, channel: Option<Id>) {
-        if self.livekit.is_some() {
-            let _ = self.rechecks.try_send((space, channel));
+        if self.livekit.is_some()
+            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
+                self.rechecks.try_send((space, channel))
+        {
+            tracing::warn!(space, channel = ?channel, "call rechecks are backed up; this one waits for the next sweep");
         }
     }
 
@@ -533,7 +536,7 @@ impl Calls {
                     .recheck_space(&rechecking, space, channel)
                     .await
                 {
-                    tracing::warn!(error = %e, space, "checking calls against the log failed; the next sweep retries");
+                    tracing::warn!(error = %e, space, channel = ?channel, "checking calls against the log failed; the next sweep retries");
                 }
             }
         });
