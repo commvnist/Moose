@@ -95,7 +95,7 @@ Confirmed by the owner (2026-12-09); each is measured by a load test before the 
 * Bad, because the website's code is delivered by the server it is meant to be protected from: a compromised server can send a modified web client that reads passwords and keys. The end-to-end guarantee holds against the server only for the Electron and Android apps, which ship their code in a signed package rather than loading it from the server; they must never load app code remotely.
 * Bad, because an Electron app ships its own copy of Chromium, so the desktop download is far larger than a native or Tauri app, and Chromium security updates must be shipped promptly.
 * Bad, because a Capacitor app's call reliability with the screen off depends on the Kotlin plugin; that is the riskiest part of the Android client.
-* Bad, because LiveKit requires a public UDP port range (50000–60000) and a trusted TLS certificate; self-hosters behind NAT need port forwarding or a small VPS.
+* Bad, because LiveKit needs TCP port 7881 and UDP port 7882 open to the internet, and a trusted TLS certificate; self-hosters behind NAT need port forwarding or a small VPS.
 * Reversing it: the E2EE protocol is the hardest to change, needing every client updated and every conversation re-established; the server language means a server rewrite; the Electron and Capacitor shells can each be replaced without touching the web app; LiveKit can be replaced behind the call-key interface with client changes; PostgreSQL only with a data migration.
 
 ### Confirmation

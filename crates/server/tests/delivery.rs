@@ -1252,3 +1252,32 @@ async fn a_group_is_replaced_only_by_a_new_group_starting_at_the_channels_epoch(
     let sealed = me.seal(&replacing, text("after"), None, 1).unwrap();
     client.send(channel, at + 2, sealed).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_message_waits_for_a_commit_another_process_is_storing_and_then_is_stale() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _me, group, _head) = channel_with_group(&owner, &mut owner_client).await;
+    let epoch = group.epoch();
+    // Another process storing a commit holds the group's row until it
+    // has moved the epoch on.
+    let mut commit = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT epoch FROM groups WHERE channel = $1 FOR UPDATE")
+        .bind(channel as i64)
+        .execute(&mut *commit)
+        .await
+        .unwrap();
+    let other_process = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query("UPDATE groups SET epoch = epoch + 1 WHERE channel = $1")
+            .bind(channel as i64)
+            .execute(&mut *commit)
+            .await
+            .unwrap();
+        commit.commit().await.unwrap();
+    };
+    let (sent, ()) = tokio::join!(
+        owner_client.send(channel, epoch, vec![0xAB; 64]),
+        other_process
+    );
+    assert_eq!(code(&sent.unwrap_err()), ErrorCode::StaleEpoch);
+}

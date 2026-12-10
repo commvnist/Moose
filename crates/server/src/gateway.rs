@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request, response::Result as Reply};
 use futures_util::{SinkExt, StreamExt};
@@ -60,6 +60,16 @@ pub async fn upgrade(
     headers: HeaderMap,
 ) -> Response {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    // Cut off from Valkey while another process reaches it, this one would
+    // hide its clients' events from theirs: they reconnect, through a proxy
+    // that checks /healthz, to another process.
+    if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "This server process is reconnecting. Try again in a moment.",
+        )
+            .into_response();
+    }
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
@@ -129,7 +139,7 @@ impl Connected {
             *count == 1
         };
         if first {
-            announce_presence(app, identity, true).await;
+            crate::bus::connection_opened(app, identity).await;
         }
         Self {
             app: app.clone(),
@@ -157,28 +167,47 @@ impl Drop for Connected {
         if last {
             let app = self.app.clone();
             let identity = self.identity;
-            tokio::spawn(async move { announce_presence(&app, identity, false).await });
+            tokio::spawn(async move { crate::bus::connection_closed(&app, identity).await });
         }
     }
 }
 
 /// Tells the members of the community and of every conversation the
 /// identity belongs to that it came online or went offline.
-async fn announce_presence(app: &App, identity: PublicKey, online: bool) {
+/// `here` sends only to connections to this process: for presence that
+/// Valkey announced to every process.
+pub(crate) async fn announce_presence(app: &App, identity: PublicKey, online: bool, here: bool) {
     // Only to spaces where the identity is a member: the community's
     // members learn nothing of who uses the server's conversations.
-    announce_where_member(app, identity, presence(identity, online)).await;
+    let event = presence(identity, online);
+    if here {
+        announce_here_where_member(app, identity, event).await;
+    } else {
+        announce_where_member(app, identity, event).await;
+    }
 }
 
 /// Sends `event` about `identity` to the members of each space it belongs
-/// to: the community and every conversation.
+/// to: the community and every conversation, on every process. Each
+/// process works out the audience from the spaces it has loaded, since it
+/// loads a conversation another made only once a client there opens it.
 async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
+    app.events.send_where_member(identity, &event);
+    announce_here_where_member(app, identity, event).await;
+}
+
+/// As [`announce_where_member`], to connections to this process only.
+pub(crate) async fn announce_here_where_member(
+    app: &App,
+    identity: PublicKey,
+    event: pb::event::Event,
+) {
     if app.community.is_member(&identity).await {
-        app.community.announce(event.clone()).await;
+        app.community.announce_here(event.clone()).await;
     }
     for space in app.spaces.all().await {
         if space.is_member(&identity).await {
-            space.announce(event.clone()).await;
+            space.announce_here(event.clone()).await;
         }
     }
 }
@@ -313,6 +342,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     // Subscribed before the head is read, so no entry falls between them; an
     // entry seen both in the head and as an event is harmless.
     let mut events = app.events.subscribe();
+    let mut resets = app.events.resets();
     let _connected = Connected::new(&app, session.identity).await;
     let ready = pb::Ready {
         session: session_id.to_vec(),
@@ -362,9 +392,13 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     None
                 } else if opening || opened.contains(&request.space) {
                     match app.spaces.get(request.space).await {
-                        Some(space) => Some(space),
-                        None => {
+                        Ok(Some(space)) => Some(space),
+                        Ok(None) => {
                             tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
+                            continue;
+                        }
+                        Err(e) => {
+                            tx.send(to.error(request.request_id, &ApiError::internal(), &e.to_string())).await.map_err(|_| "send failed")?;
                             continue;
                         }
                     }
@@ -446,6 +480,12 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     Err(broadcast::error::RecvError::Lagged(_)) => return Err("fell behind"),
                     Err(broadcast::error::RecvError::Closed) => return Err("server stopping"),
                 }
+            }
+            // Events from other processes were lost: the client reconnects
+            // and catches up, as when it falls behind.
+            _ = resets.changed() => {
+                let _ = tx.send(WsMessage::Close(None)).await;
+                return Err("fan-out interrupted");
             }
             () = &mut idle => {
                 let _ = tx.send(WsMessage::Close(None)).await;
@@ -659,13 +699,7 @@ async fn handle(
             if !community.is_member(&session.identity).await {
                 return to.error(id, &ApiError::not_a_member(), "presence by non-member");
             }
-            let connected: Vec<PublicKey> = app
-                .presence
-                .lock()
-                .expect("presence lock")
-                .keys()
-                .copied()
-                .collect();
+            let connected = crate::bus::connected(app).await;
             let identities = community
                 .members_of(&connected)
                 .await

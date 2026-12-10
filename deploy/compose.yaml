@@ -1,5 +1,10 @@
-# The ComVOIP stack: the server, its database and Caddy for HTTPS.
+# The ComVOIP stack: the server, its database, Valkey (which the server's
+# processes and LiveKit share), LiveKit for calls, and Caddy for HTTPS.
 # install.sh writes .env beside this file; see it for the settings.
+#
+# More server processes, to spread the load, are configuration only: set
+# COMVOIP_PROCESSES=2 in .env, then run install.sh --update (or
+# docker compose up -d). Updates keep the count.
 name: comvoip
 
 services:
@@ -18,23 +23,67 @@ services:
       timeout: 5s
       retries: 20
 
+  # Events between server processes, their presence, and LiveKit's call
+  # routing: nothing it holds outlives a restart, so nothing is saved.
+  valkey:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   comvoipd:
     image: ${COMVOIP_IMAGE:-ghcr.io/commvnist/comvoip:latest}
     restart: unless-stopped
+    scale: ${COMVOIP_PROCESSES:-1}
     depends_on:
       postgres:
+        condition: service_healthy
+      valkey:
         condition: service_healthy
     environment:
       COMVOIP_DOMAIN: ${COMVOIP_DOMAIN:?run install.sh, which sets it}
       COMVOIP_DATABASE_URL: postgres://comvoip:${POSTGRES_PASSWORD}@postgres:5432/comvoip
+      COMVOIP_VALKEY_URL: redis://valkey:6379
       COMVOIP_BEHIND_PROXY: "true"
+      # Where clients reach LiveKit, and the key the server signs call
+      # tokens with.
+      COMVOIP_LIVEKIT_URL: wss://${COMVOIP_DOMAIN}/livekit
+      COMVOIP_LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?run install.sh --update, which sets it}
+      COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}
       RUST_LOG: info,sqlx=warn
+
+  livekit:
+    image: livekit/livekit-server:v1.13
+    restart: unless-stopped
+    depends_on:
+      valkey:
+        condition: service_healthy
+    command: ["--config", "/etc/livekit.yaml"]
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      # The address clients send call media to.
+      NODE_IP: ${COMVOIP_PUBLIC_IP:?run install.sh --update, which sets it}
+    ports:
+      - "7881:7881"
+      - "7882:7882/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7880/"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   caddy:
     image: caddy:2
     restart: unless-stopped
     depends_on:
       - comvoipd
+      - livekit
     ports:
       - "80:80"
       - "443:443"

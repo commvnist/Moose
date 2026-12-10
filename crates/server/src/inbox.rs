@@ -259,7 +259,7 @@ pub async fn post(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    let _ = app.events.send(Outgoing::to_identity(
+    app.events.send(Outgoing::to_identity(
         item.recipient,
         pb::event::Event::InboxChanged(pb::InboxChanged {}),
     ));
@@ -309,7 +309,7 @@ pub async fn delete(
     .fetch_optional(&app.pool)
     .await?;
     if let Some(identity) = changed.and_then(|k| PublicKey::from_bytes(&k).ok()) {
-        let _ = app.events.send(Outgoing::to_identity(
+        app.events.send(Outgoing::to_identity(
             identity,
             pb::event::Event::InboxChanged(pb::InboxChanged {}),
         ));

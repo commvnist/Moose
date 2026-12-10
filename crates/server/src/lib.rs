@@ -6,6 +6,7 @@
 //! serves the gateway every device connects to.
 
 pub mod account;
+pub mod bus;
 pub mod community;
 pub mod config;
 pub mod db;
@@ -29,7 +30,6 @@ use axum::routing::{delete, get, post, put};
 use comvoip_proto::Message as _;
 use comvoip_proto::v1 as pb;
 use sqlx::PgPool;
-use tokio::sync::broadcast;
 
 use crate::account::Accounts;
 use crate::community::CommunityService;
@@ -131,6 +131,9 @@ impl Outgoing {
     }
 }
 
+/// Events a connection may fall behind by before it is closed to catch up.
+const EVENTS: usize = 1024;
+
 /// Large replies at once: 16 of up to 16 MiB each.
 const LARGE_REPLIES: usize = 16;
 /// Large replies one member may have waiting or in flight, so no member
@@ -151,8 +154,10 @@ pub struct App {
     /// Large replies each identity has waiting or in flight.
     pub large_by_member:
         std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
-    pub events: broadcast::Sender<Arc<Outgoing>>,
-    /// Signed-in connections per identity, for presence.
+    pub events: Arc<bus::Events>,
+    /// Valkey, when several processes serve the community.
+    pub bus: Option<Arc<bus::Bus>>,
+    /// Signed-in connections to this process per identity, for presence.
     pub presence: std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
@@ -181,8 +186,7 @@ impl Started {
 /// earlier one; `None` once the server is set up.
 pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
     let pool = db::connect(&config.database_url).await?;
-    let (events, _) = broadcast::channel(1);
-    let community = CommunityService::load(pool, events).await?;
+    let community = CommunityService::load(pool, bus::Events::local(1)).await?;
     let token = community.new_claim_token().await?;
     Ok(token.map(|token| format!("https://{}/claim#{token}", config.domain)))
 }
@@ -193,7 +197,21 @@ pub async fn start(config: Config) -> Result<Started, ServerError> {
 }
 
 pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, ServerError> {
-    let (events, _) = broadcast::channel(1024);
+    let (bus, events) = match &config.valkey_url {
+        Some(url) => {
+            // Processes that serve one community share its database, and
+            // its name keeps communities sharing one Valkey apart.
+            let database: String = sqlx::query_scalar("SELECT current_database()")
+                .fetch_one(&pool)
+                .await?;
+            let prefix = format!("comvoip:{}:{database}:", config.domain);
+            let (bus, events) = bus::Bus::connect(url, prefix, EVENTS)
+                .await
+                .map_err(|e| ServerError::Valkey(e.to_string()))?;
+            (Some(bus), events)
+        }
+        None => (None, bus::Events::local(EVENTS)),
+    };
     let community = CommunityService::load(pool.clone(), events.clone()).await?;
     let claim_token = if community.is_founded().await {
         None
@@ -213,6 +231,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         events,
+        bus,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         accounts,
         inbox: inbox::Limits::default(),
@@ -302,6 +321,10 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
+    if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
+        tracing::warn!("health check: cut off from the other processes through Valkey");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
     match sqlx::query("SELECT 1").execute(&app.pool).await {
         Ok(_) => StatusCode::OK,
         Err(e) => {
@@ -318,6 +341,8 @@ pub async fn serve(
     app: Arc<App>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let bus = bus::spawn(app.clone());
+    let app_for_leave = app.clone();
     let expiring = app.clone();
     let expiry = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3600));
@@ -351,6 +376,10 @@ pub async fn serve(
     )
     .with_graceful_shutdown(shutdown)
     .await;
+    bus::leave(&app_for_leave).await;
     expiry.abort();
+    for task in bus {
+        task.abort();
+    }
     result
 }

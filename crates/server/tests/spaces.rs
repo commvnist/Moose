@@ -126,11 +126,27 @@ async fn the_owner_may_leave_a_conversation_and_the_sweep_deletes_it_once_empty(
     // Bob, now its owner, keeps reading it: Found, invite, join, leave.
     assert_eq!(b.entries().await.unwrap().len(), 4);
     server.app.spaces.sweep().await.unwrap();
-    assert!(server.app.spaces.get(space).await.is_some());
+    assert!(
+        server
+            .app
+            .spaces
+            .get(space)
+            .await
+            .expect("spaces readable")
+            .is_some()
+    );
     let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
     b.submit(leave).await.unwrap();
     server.app.spaces.sweep().await.unwrap();
-    assert!(server.app.spaces.get(space).await.is_none());
+    assert!(
+        server
+            .app
+            .spaces
+            .get(space)
+            .await
+            .expect("spaces readable")
+            .is_none()
+    );
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_log WHERE space = $1")
         .bind(space as i64)
         .fetch_one(&server.pool)
@@ -158,8 +174,24 @@ async fn a_space_never_founded_is_swept_after_a_day() {
         .await
         .unwrap();
     server.app.spaces.sweep().await.unwrap();
-    assert!(server.app.spaces.get(fresh).await.is_some());
-    assert!(server.app.spaces.get(old).await.is_none());
+    assert!(
+        server
+            .app
+            .spaces
+            .get(fresh)
+            .await
+            .expect("spaces readable")
+            .is_some()
+    );
+    assert!(
+        server
+            .app
+            .spaces
+            .get(old)
+            .await
+            .expect("spaces readable")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -346,7 +378,7 @@ async fn the_sweep_waits_for_a_write_under_way_and_later_writes_find_the_space_g
             .await;
         client.submit(leave).await.unwrap();
     }
-    let service = server.app.spaces.get(space).await.unwrap();
+    let service = server.app.spaces.get(space).await.unwrap().unwrap();
     // A write that passed its access check before the last member left.
     let gate = service.write_gate().await.unwrap();
     let app = server.app.clone();
@@ -360,6 +392,14 @@ async fn the_sweep_waits_for_a_write_under_way_and_later_writes_find_the_space_g
     assert_eq!(kept, 1, "deleted while a write was under way");
     drop(gate);
     sweep.await.unwrap();
-    assert!(server.app.spaces.get(space).await.is_none());
+    assert!(
+        server
+            .app
+            .spaces
+            .get(space)
+            .await
+            .expect("spaces readable")
+            .is_none()
+    );
     assert!(service.write_gate().await.is_err());
 }

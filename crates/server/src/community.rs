@@ -2,9 +2,11 @@
 //! shared core's replay before it is stored, and the replayed state is kept
 //! in memory.
 //!
-//! One process writes the log. Appends are serialised by the state lock and
-//! the table's primary key, so two writers can never store two entries at
-//! one sequence.
+//! Appends are serialised by the state lock within a process and by the
+//! table's primary key across processes, so two writers can never store two
+//! entries at one sequence. When several processes serve the server, each
+//! catches up from the table before appending, when another process says it
+//! appended, and after any fan-out it may have missed.
 
 use std::net::IpAddr;
 
@@ -18,9 +20,10 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::RwLock;
 
 use crate::Outgoing;
+use crate::bus::Events;
 use crate::db;
 use crate::delivery::{check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
@@ -44,7 +47,7 @@ pub struct CommunityService {
     /// Written only under the state's write lock, so it never runs ahead
     /// of or behind the state for long.
     views: std::sync::RwLock<ReaderTracker>,
-    events: broadcast::Sender<Arc<Outgoing>>,
+    events: Arc<Events>,
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
     deleted: std::sync::atomic::AtomicBool,
@@ -53,6 +56,9 @@ pub struct CommunityService {
     /// the sweep's delete, so no such write lands in a deleted space.
     /// Taken before the state lock wherever both are held.
     writes: RwLock<()>,
+    /// Set once what writes here stored for a space another process
+    /// deleted is gone too.
+    purged: std::sync::atomic::AtomicBool,
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -121,10 +127,7 @@ fn head_of(c: &Community) -> pb::Head {
 
 impl CommunityService {
     /// Replays the community's stored log (space 0).
-    pub async fn load(
-        pool: PgPool,
-        events: broadcast::Sender<Arc<Outgoing>>,
-    ) -> Result<Self, ServerError> {
+    pub async fn load(pool: PgPool, events: Arc<Events>) -> Result<Self, ServerError> {
         Self::load_space(pool, events, 0, None).await
     }
 
@@ -132,7 +135,7 @@ impl CommunityService {
     /// conversation's space and for which kind.
     pub async fn load_space(
         pool: PgPool,
-        events: broadcast::Sender<Arc<Outgoing>>,
+        events: Arc<Events>,
         space: u64,
         creator: Option<(PublicKey, pb::SpaceKind)>,
     ) -> Result<Self, ServerError> {
@@ -145,6 +148,7 @@ impl CommunityService {
             views: std::sync::RwLock::new(tracker),
             events,
             deleted: std::sync::atomic::AtomicBool::new(false),
+            purged: std::sync::atomic::AtomicBool::new(false),
             writes: RwLock::new(()),
         })
     }
@@ -173,10 +177,7 @@ impl CommunityService {
     pub async fn write_gate(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ApiError> {
         let gate = self.writes.read().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(ApiError::new(
-                ErrorCode::NotFound,
-                "This conversation no longer exists.",
-            ));
+            return Err(gone());
         }
         Ok(gate)
     }
@@ -192,7 +193,11 @@ impl CommunityService {
     /// entry nor any other write lands between. True if deleted.
     pub async fn delete_if_unused(&self, stale: bool) -> Result<bool, ServerError> {
         let _writes = self.writes.write().await;
-        let guard = self.state.write().await;
+        let mut guard = self.state.write().await;
+        if self.space != 0 && self.events.is_shared() {
+            // Another process may have stored entries (a join) since.
+            self.sync_locked(&mut guard).await?;
+        }
         let unused = match guard.as_ref() {
             None => stale,
             Some(c) => c.members.is_empty(),
@@ -202,6 +207,25 @@ impl CommunityService {
         }
         let space = self.sql_space();
         let mut tx = self.pool.begin().await?;
+        // Every entry insert holds this row shared (store_entry, found), so
+        // none lands between the check below and the deletes, on any
+        // process.
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM spaces WHERE id = $1 FOR UPDATE")
+                .bind(space)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_some() {
+            let stored: Option<i64> =
+                sqlx::query_scalar("SELECT max(sequence) FROM governance_log WHERE space = $1")
+                    .bind(space)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if stored.map(|s| s as u64) != guard.as_ref().map(|c| c.head_sequence) {
+                // An entry landed since the sync: judged again next sweep.
+                return Ok(false);
+            }
+        }
         for delete in [
             "DELETE FROM messages WHERE space = $1",
             "DELETE FROM groups WHERE space = $1",
@@ -215,8 +239,12 @@ impl CommunityService {
             sqlx::query(delete).bind(space).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        self.purged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.deleted
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Other processes drop it at once rather than at their next beat.
+        self.events.log_advanced(self.space);
         Ok(true)
     }
 
@@ -229,7 +257,8 @@ impl CommunityService {
             let Some(readers) = views.readers.get(&channel) else {
                 continue;
             };
-            let _ = self.events.send(Outgoing::to_readers(
+            // Every process derives this from the log itself.
+            self.events.send_here(Outgoing::to_readers(
                 self.space,
                 readers,
                 pb::event::Event::GroupBehind(pb::GroupBehind {
@@ -237,24 +266,6 @@ impl CommunityService {
                     head_sequence: state.head_sequence,
                 }),
             ));
-        }
-    }
-
-    /// Announces `GroupBehind` for each channel whose readers the entry at
-    /// `sequence` changed, from the tracker as replayed.
-    fn announce_behind(&self, sequence: u64) {
-        let views = self.views.read().expect("views lock");
-        for (&channel, readers) in &views.readers {
-            if views.newest(channel) == Some(sequence) {
-                let _ = self.events.send(Outgoing::to_readers(
-                    self.space,
-                    readers,
-                    pb::event::Event::GroupBehind(pb::GroupBehind {
-                        channel,
-                        head_sequence: sequence,
-                    }),
-                ));
-            }
         }
     }
 
@@ -266,7 +277,7 @@ impl CommunityService {
         let views = self.views.read().expect("views lock");
         for (&channel, readers) in &views.readers {
             if readers.devices.contains_key(device) {
-                let _ = self.events.send(Outgoing::to_readers(
+                self.events.send(Outgoing::to_readers(
                     self.space,
                     readers,
                     pb::event::Event::GroupBehind(pb::GroupBehind {
@@ -278,12 +289,150 @@ impl CommunityService {
         }
     }
 
-    /// Sends `event` to every member now.
+    /// Sends `event` to every member now, wherever they are connected.
     pub async fn announce(&self, event: pb::event::Event) {
         let guard = self.state.read().await;
-        let _ = self
-            .events
+        self.events
             .send(Outgoing::to_members(self.space, guard.iter(), event));
+    }
+
+    /// Sends `event` to every member connected to this process: for events
+    /// each process makes itself, such as presence that Valkey announced.
+    pub async fn announce_here(&self, event: pb::event::Event) {
+        let guard = self.state.read().await;
+        self.events
+            .send_here(Outgoing::to_members(self.space, guard.iter(), event));
+    }
+
+    /// Takes in the entries other processes stored since this one's head,
+    /// announcing each to the connections here as if submitted here.
+    /// A conversation another process deleted is marked deleted here.
+    pub async fn sync(&self) -> Result<(), ServerError> {
+        let (stored, exists): (Option<i64>, bool) = sqlx::query_as(
+            "SELECT (SELECT max(sequence) FROM governance_log WHERE space = $1),
+                    $1 = 0 OR EXISTS (SELECT 1 FROM spaces WHERE id = $1)",
+        )
+        .bind(self.sql_space())
+        .fetch_one(&self.pool)
+        .await?;
+        self.sync_to(stored.map(|s| s as u64), exists).await
+    }
+
+    /// As [`Self::sync`], given the stored head and whether the space
+    /// still exists, as read for many spaces at once.
+    pub async fn sync_to(&self, stored: Option<u64>, exists: bool) -> Result<(), ServerError> {
+        if !exists {
+            let _guard = self.state.write().await;
+            self.deleted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        let head = self.state.read().await.as_ref().map(|c| c.head_sequence);
+        if stored == head {
+            return Ok(());
+        }
+        let mut guard = self.state.write().await;
+        self.sync_locked(&mut guard).await
+    }
+
+    /// Once another process deleted this space, deletes what writes here
+    /// that passed their checks just before stored for it. Waits for
+    /// those writes, so never call it holding the write gate.
+    pub async fn purge_if_deleted_elsewhere(&self) -> Result<(), ServerError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.is_deleted() || self.purged.load(Relaxed) {
+            return Ok(());
+        }
+        let _writes = self.writes.write().await;
+        let mut tx = self.pool.begin().await?;
+        for delete in [
+            "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM key_packages WHERE space = $1",
+            "DELETE FROM attestations WHERE space = $1",
+            "DELETE FROM member_presence WHERE space = $1",
+        ] {
+            sqlx::query(delete)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        self.purged.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Whether what writes here stored for this deleted space is gone.
+    pub fn is_purged(&self) -> bool {
+        self.purged.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the sweep, here or on another process, deleted this space.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Catches up with entries other processes stored, when there are
+    /// others: before a write whose check rests on who may read. Refused
+    /// once another process deleted the space.
+    pub async fn catch_up(&self) -> Result<(), Failure> {
+        if self.events.is_shared() {
+            self.sync().await?;
+            if self.is_deleted() {
+                return Err(gone().into());
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`Self::sync`], under the state's write lock.
+    async fn sync_locked(&self, guard: &mut Option<Community>) -> Result<(), ServerError> {
+        let after = guard.as_ref().map_or(-1, |c| c.head_sequence as i64);
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT sequence, entry FROM governance_log WHERE space = $2 AND sequence > $1
+             ORDER BY sequence",
+        )
+        .bind(after)
+        .bind(self.sql_space())
+        .fetch_all(&self.pool)
+        .await?;
+        for (sequence, row) in rows {
+            let corrupt = |e: EntryError| {
+                ServerError::Corrupt(format!(
+                    "stored entry {sequence} of space {} does not replay: {e}",
+                    self.space
+                ))
+            };
+            let signed =
+                Signed::decode(row.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+            let event = match guard {
+                None => {
+                    let (community, _) = Community::found(&signed).map_err(corrupt)?;
+                    self.track(&community, &Effect::AccessChanged);
+                    let event = Outgoing::to_members(
+                        self.space,
+                        [&community],
+                        pb::event::Event::EntryAppended(signed),
+                    );
+                    *guard = Some(community);
+                    event
+                }
+                Some(c) => {
+                    let mut next = c.clone();
+                    let applied = next.apply(&signed).map_err(corrupt)?;
+                    let event = Outgoing::to_members(
+                        self.space,
+                        [&*c, &next],
+                        pb::event::Event::EntryAppended(signed),
+                    );
+                    *c = next;
+                    self.track(c, &applied.effect);
+                    event
+                }
+            };
+            self.events.send_here(event);
+        }
+        Ok(())
     }
 
     /// The devices that may read a channel now, if it exists.
@@ -599,9 +748,10 @@ impl CommunityService {
 
         let mut guard = self.state.write().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(
-                ApiError::new(ErrorCode::NotFound, "This conversation no longer exists.").into(),
-            );
+            return Err(gone().into());
+        }
+        if self.events.is_shared() {
+            self.sync_locked(&mut guard).await?;
         }
         let Some(c) = guard.as_mut() else {
             let packages = packages.filter(|_| own).map(|p| (device, p));
@@ -651,6 +801,7 @@ impl CommunityService {
             .store_entry(signed, &applied, author, packages, ip)
             .await
         {
+            Err(Failure::Refused(e)) => Err(e.into()),
             Ok(()) => {
                 // Sent under the lock, so members receive entries in order.
                 let event = Outgoing::to_members(
@@ -660,31 +811,33 @@ impl CommunityService {
                 );
                 *c = next;
                 self.track(c, &applied.effect);
-                let _ = self.events.send(event);
+                self.events.send_here(event);
+                self.events.log_advanced(self.space);
                 Ok(accepted)
             }
-            Err(e) => {
-                // The commit may have landed with its acknowledgement lost:
-                // re-read the table if it can be read, else keep the old state.
-                let Ok((state, tracker)) = replay(&self.pool, self.space).await else {
+            Err(Failure::Server(e)) => {
+                // The commit may have landed with its acknowledgement lost,
+                // or another process may have stored an entry at this
+                // sequence first: catch up from the table if it can be read
+                // (announcing what it holds), else keep the old state.
+                if self.sync_locked(&mut guard).await.is_err() {
                     return Err(e.into());
-                };
-                *self.views.write().expect("views lock") = tracker;
-                let landed = state.as_ref().is_some_and(|c| {
-                    c.head_sequence == applied.sequence && c.head_hash == applied.hash
-                });
-                let event = Outgoing::to_members(
-                    self.space,
-                    guard.iter().chain(state.iter()),
-                    pb::event::Event::EntryAppended(signed.clone()),
-                );
-                *guard = state;
-                if landed {
-                    self.announce_behind(applied.sequence);
-                    let _ = self.events.send(event);
-                    return Ok(accepted);
                 }
-                Err(e.into())
+                let stored: Result<Option<Vec<u8>>, _> = sqlx::query_scalar(
+                    "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
+                )
+                .bind(applied.sequence as i64)
+                .bind(self.sql_space())
+                .fetch_optional(&self.pool)
+                .await;
+                match stored {
+                    Ok(Some(h)) if h == applied.hash => {
+                        self.events.log_advanced(self.space);
+                        Ok(accepted)
+                    }
+                    Ok(Some(_)) => Err(refused(&EntryError::WrongPrevious).into()),
+                    _ => Err(e.into()),
+                }
             }
         }
     }
@@ -699,8 +852,9 @@ impl CommunityService {
         author: &PublicKey,
         packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
         ip: IpAddr,
-    ) -> Result<(), ServerError> {
-        let mut tx = self.pool.begin().await?;
+    ) -> Result<(), Failure> {
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        self.hold_space(&mut tx).await?;
         sqlx::query(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)",
         )
@@ -802,6 +956,7 @@ impl CommunityService {
             }
         }
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        self.hold_space(&mut tx).await?;
         sqlx::query(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($3, 0, $1, $2)",
         )
@@ -831,8 +986,29 @@ impl CommunityService {
             pb::event::Event::EntryAppended(signed.clone()),
         );
         *guard = Some(community);
-        let _ = self.events.send(event);
+        self.events.send_here(event);
+        self.events.log_advanced(self.space);
         Ok(accepted)
+    }
+
+    /// Holds a conversation's row shared until `tx` ends, so the sweep on
+    /// any process can't delete the space under an entry being stored.
+    /// Refused, and marked deleted here, once the space is gone.
+    async fn hold_space(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {
+        if self.space == 0 {
+            return Ok(());
+        }
+        let held: Option<i64> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = $1 FOR SHARE")
+            .bind(self.sql_space())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        if held.is_none() {
+            self.deleted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(gone().into());
+        }
+        Ok(())
     }
 
     /// A join from a network a ban extends to needs an invite created after
@@ -965,7 +1141,7 @@ impl CommunityService {
             signer: signer.to_vec(),
             attestation: Some(signed.clone()),
         };
-        let _ = self.events.send(Outgoing::to_members(
+        self.events.send(Outgoing::to_members(
             self.space,
             guard.iter(),
             pb::event::Event::Attestation(event),
@@ -1039,6 +1215,10 @@ async fn replay(
     Ok((Some(community), tracker))
 }
 
+fn gone() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "This conversation no longer exists.")
+}
+
 /// Why a request failed: refused for the client's reasons, or broken on the
 /// server's side.
 #[derive(Debug)]
@@ -1050,6 +1230,12 @@ pub enum Failure {
 impl From<ApiError> for Failure {
     fn from(e: ApiError) -> Self {
         Failure::Refused(e)
+    }
+}
+
+impl From<sqlx::Error> for Failure {
+    fn from(e: sqlx::Error) -> Self {
+        Failure::Server(e.into())
     }
 }
 
