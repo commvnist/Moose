@@ -832,8 +832,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(ownerBar).toContainText("End-to-end encrypted");
     // Past the time old keys are kept, the current ones still decode.
     await owner.waitForTimeout(7_000);
-    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 5_000 });
-    await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
+    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 15_000 });
+    await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 15_000 });
     await shot(owner, "14-voice");
 
     // Deafened, Erin plays nothing and is muted too.

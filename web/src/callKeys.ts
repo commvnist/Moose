@@ -43,9 +43,13 @@ export class KeySchedule {
   private stopped = false;
 
   /// `me` is this device's LiveKit identity, once the room is joined.
+  /// `failed` hears of a key change that couldn't be made: the schedule
+  /// stops, since a key it couldn't overwrite may still be held, and the
+  /// call should end.
   constructor(
     private ring: Keyring,
     private me: () => string | null,
+    private failed: (error: unknown) => void = () => undefined,
     private timer: Timer = (job, ms) => {
       const t = setTimeout(job, ms);
       return () => clearTimeout(t);
@@ -65,7 +69,13 @@ export class KeySchedule {
 
   private run(job: () => Promise<void>): Promise<void> {
     this.queue = this.queue.then(async () => {
-      if (!this.stopped) await job();
+      if (this.stopped) return;
+      try {
+        await job();
+      } catch (error) {
+        this.stop();
+        this.failed(error);
+      }
     });
     return this.queue;
   }

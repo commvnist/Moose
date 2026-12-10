@@ -62,8 +62,9 @@ function epoch(slot: number, devices: Record<string, number>, removed: string[] 
 function setUp() {
   const ring = new Ring();
   const clock = new Clock();
-  const schedule = new KeySchedule(ring, () => "me", clock.timer);
-  return { ring, clock, schedule };
+  const failures: unknown[] = [];
+  const schedule = new KeySchedule(ring, () => "me", (e) => failures.push(e), clock.timer);
+  return { ring, clock, schedule, failures };
 }
 
 test("a remote key is set at once, this device's own a second after a commit that removes no one, and old slots are overwritten after five seconds", async () => {
@@ -138,4 +139,36 @@ test("with no group, no key is held", async () => {
   await schedule.keys({ keys: [], removed: [] });
   expect(ring.holding("a", key(2))).toEqual([]);
   expect(ring.holding("me", key(1))).toEqual([]);
+});
+
+test("a commit that still holds a device the log no longer entitles puts neither its key nor this device's own", async () => {
+  const { ring, clock, schedule } = setUp();
+  await schedule.keys(epoch(1, { me: 1, a: 2, r: 3 }));
+  await schedule.unentitledDevices(["r"]);
+  // Another commit lands before the one that drops it.
+  clock.advance(1_000);
+  await schedule.keys(epoch(2, { me: 4, a: 5, r: 6 }));
+  clock.advance(1_000 + OLD_KEYS_KEPT_MS);
+  await schedule.idle();
+  expect(ring.holding("r", key(6))).toEqual([]);
+  expect(ring.holding("me", key(4))).toEqual([]);
+  expect(ring.holding("a", key(5))).toEqual([2]);
+});
+
+test("a key that can't be set stops the schedule and is reported, rather than stalling later changes unseen", async () => {
+  const { ring, schedule, failures } = setUp();
+  const put = ring.put.bind(ring);
+  let refuse = true;
+  ring.put = async (device, slot, k) => {
+    if (refuse && device === "a") {
+      refuse = false;
+      throw new Error("import failed");
+    }
+    await put(device, slot, k);
+  };
+  await schedule.keys(epoch(1, { me: 1, a: 2 }));
+  expect(failures).toHaveLength(1);
+  // Nothing more is done: the call ends.
+  await schedule.keys(epoch(2, { me: 3, a: 4 }));
+  expect(ring.holding("a", key(4))).toEqual([]);
 });

@@ -114,7 +114,14 @@ export class Calls {
       },
       room: null,
       provider,
-      keys: new KeySchedule(provider, () => live.room?.localParticipant.identity ?? null),
+      keys: new KeySchedule(
+        provider,
+        () => live.room?.localParticipant.identity ?? null,
+        (error) => {
+          console.error("a call key couldn't be set or overwritten; leaving the call", error);
+          if (this.live === live) void this.end("The call ended: this device couldn't update the call's encryption keys.");
+        },
+      ),
       audio: new AudioContext(),
       meters: new Map(),
       meterTimer: null,
