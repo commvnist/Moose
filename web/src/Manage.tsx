@@ -1018,17 +1018,31 @@ const USES: [string, number][] = [
 /// `standing` is the link the community was founded with, which doesn't
 /// lapse; anyone may also make a link that lapses or allows a set number
 /// of joins.
-export function InviteDialog({ client, standing, onClose }: { client: Client; standing: string | null; onClose: () => void }) {
+export function InviteDialog({
+  client,
+  screen,
+  standing,
+  onClose,
+}: {
+  client: Client;
+  screen: Screen;
+  standing: string | null;
+  onClose: () => void;
+}) {
   const [hours, setHours] = useState(7 * 24);
   const [uses, setUses] = useState(0);
-  const [made, setMade] = useState<string | null>(null);
+  // The link, and the failures counted when it was made: a later failure
+  // may be the server refusing it, so the link is no longer offered.
+  const [made, setMade] = useState<{ link: string; failures: number } | null>(null);
+  const shown = made && made.failures === screen.failures ? made.link : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   async function make() {
     setBusy(true);
     setError(null);
     try {
-      setMade(await client.request<string>({ op: "createInvite", hours, maxUses: uses }));
+      const link = await client.request<string>({ op: "createInvite", hours, maxUses: uses });
+      setMade({ link, failures: screen.failures });
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -1076,7 +1090,8 @@ export function InviteDialog({ client, standing, onClose }: { client: Client; st
               {error}
             </p>
           )}
-          {made && <CopyLink link={made} label="Invite link" />}
+          <Notice screen={screen} />
+          {shown && <CopyLink link={shown} label="Invite link" />}
         </fieldset>
       </div>
     </Dialog>

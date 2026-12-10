@@ -496,7 +496,7 @@ function Chat({ screen }: { screen: Screen }) {
         </Dialog>
       )}
       {open?.dialog === "settings" && <CommunitySettings client={client} screen={screen} community={community} onClose={close} />}
-      {open?.dialog === "invite" && <InviteDialog client={client} standing={screen.inviteLink} onClose={close} />}
+      {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
       {open?.dialog === "createChannel" && (
         <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
       )}

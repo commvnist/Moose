@@ -243,6 +243,18 @@ test.describe.serial("a community from its setup link", () => {
     await expect(members.locator("button.member")).toHaveCount(2);
     await nav.getByRole("button", { name: "general", exact: true }).click();
     await expect(members.locator("button.member")).toHaveCount(3);
+    // A role's own deny hides the channel from its members, and the list
+    // leaves them out.
+    await owner.getByRole("button", { name: "Edit #chess" }).click();
+    await owner.getByRole("tab", { name: "Permissions" }).click();
+    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
+    await owner.getByRole("button", { name: "Add", exact: true }).click();
+    await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Deny").click();
+    await owner.getByRole("button", { name: "Close" }).click();
+    await expect(erin.getByRole("button", { name: "chess", exact: true })).toHaveCount(0, { timeout: 30_000 });
+    await nav.getByRole("button", { name: "chess", exact: true }).click();
+    await expect(members.locator("button.member")).toHaveCount(2);
+    await nav.getByRole("button", { name: "general", exact: true }).click();
 
     // Erin may kick now, but not the owner.
     await erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ada/ }).click();

@@ -462,16 +462,15 @@ impl Session {
     }
 }
 
-/// The members who may view a channel, as hex keys; null when every
-/// member may (nothing in the channel's overwrites hides it from anyone),
-/// which spares checking each member in most channels.
+/// The members who may view a channel, as hex keys; null when @everyone
+/// may view it and no overwrite denies View Channel to anyone, which spares
+/// checking each member in most channels.
 fn viewers(c: &comvoip_core::community::Community, channel: u64, now: u64) -> Value {
     let restricted = !c.everyone_may_view(channel)
         || c.channels.get(&channel).is_some_and(|ch| {
-            c.overwrites_of(ch).iter().any(|(s, o)| {
-                matches!(s, comvoip_core::community::Subject::Member(_))
-                    && o.deny.contains(Permissions::VIEW_CHANNEL)
-            })
+            c.overwrites_of(ch)
+                .values()
+                .any(|o| o.deny.contains(Permissions::VIEW_CHANNEL))
         });
     if !restricted {
         return Value::Null;
