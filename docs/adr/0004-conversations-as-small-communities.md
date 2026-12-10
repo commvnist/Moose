@@ -1,0 +1,48 @@
+---
+status: proposed
+date: 2026-12-10
+decision-makers: Nick (project owner; delegated open questions to the recommended answer on 2026-12-09)
+---
+
+# Direct and group conversations as small communities hosted on a server
+
+## Context and Problem Statement
+
+Friends text and call each other end-to-end encrypted, whether or not they share a server (R3), in direct messages and group conversations of up to 10 people (R11). A conversation is hosted on one participant's home server (the design's DM-host rule). The server must not be able to add a reader, as for community channels (R8), and history should reach a member's new device as it does in channels.
+
+Every server today holds exactly one signed community log, and the client engine keeps one community's MLS groups, keyrings, head gossip and attestations in step with that log. A conversation needs nearly all of that: a member list that only members can change, an MLS group whose readers follow it, history for new devices, leaving and removal, and (in S10) a call.
+
+## Decision Drivers
+
+- R3, R8, R11: encrypted conversations across servers, no server-made readers, up to 10 people.
+- Reuse what already exists and is reviewed, rather than build a second membership and encryption path (owner's rule: reuse when well supported and not weakening security).
+- One connection per server from each device, however many conversations it hosts.
+- Stored data and the wire protocol stay additive: older clients and the previous server image keep working.
+
+## Considered Options
+
+1. **Spaces.** A server hosts several signed logs ("spaces"). Space 0 is the server's community, as now. Each conversation is another space: a log founded by the participant who starts it, with a member limit (2 for a direct conversation, 10 for a group), one text channel, and invites bound to the invited identity. Everything else (MLS groups per channel, keyrings, gossip, leaving, kicks, root pinning) is the existing code, run once per space over one shared connection.
+2. **A separate conversation subsystem.** A small conversation log of its own (start, add, leave, remove) with its own MLS group handling in the server and the engine.
+3. **Conversations as private channels of the host's community.** Each conversation is a channel in the host server's community, visible only to its participants.
+
+## Decision Outcome
+
+Chosen option: **1, spaces**, because it delivers R3, R8 and R11 by running code that already replays, encrypts and shares history under review, and adds only the parts conversations need: space routing, a member limit, identity-bound invites and an inbox.
+
+- Option 2 would duplicate the engine's group, keyring and catch-up machinery (about 2,400 lines of the engine and the delivery module's checks), and each copy needs its own reviews and tests. Its smaller log is not simpler for the user or for security.
+- Option 3 makes every participant a member of the host's community, which shows them its member list and channels and subjects them to its moderators; a direct conversation must not depend on someone else's community. It is refused.
+
+### Consequences
+
+- Good: group conversations get history for new members and devices, leave, kick (by the starter), the audit log and later calls with no new encryption code.
+- Good: a conversation invite names the invitee's identity, so its code is useless to anyone else, including the home server that relays it.
+- Bad: each stored table that a log or its groups own gains a `space` column, and every service query names it. This is a one-time change before any release; migrations stay additive (space defaults to 0), so the previous image still runs on the new schema.
+- Bad: conversations carry the community log's machinery (head gossip, attestations) that a 2-person log hardly needs. It costs a few small entries and an hourly attestation per member.
+
+### Confirmation
+
+Server integration tests show two spaces' isolation (a reader of one space reads nothing of another), the member limit, an invite refused for another identity, a conversation invite that can't register a home account, and that only home accounts create spaces. A three-server browser test shows a friend request, a direct conversation and a group conversation across homes.
+
+## More Information
+
+Design: docs/design/0001-architecture-services-and-ux.md, "Conversations and friends" and steps S9a to S9c.
