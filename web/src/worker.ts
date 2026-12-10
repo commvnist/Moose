@@ -541,6 +541,22 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "act": {
+      if (!session) throw new Problem("Not connected yet.");
+      screen.notice = null;
+      session.act(JSON.stringify(request.action), Date.now());
+      after();
+      push();
+      return null;
+    }
+    case "createInvite": {
+      if (!session) throw new Problem("Not connected yet.");
+      screen.notice = null;
+      const code = session.create_invite(request.hours, request.maxUses, Date.now());
+      after();
+      push();
+      return `${location.origin}/invite#${code}`;
+    }
     case "recoverySaved": {
       if (saved) {
         saved.recovery = null;

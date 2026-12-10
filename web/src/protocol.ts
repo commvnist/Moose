@@ -12,7 +12,29 @@ export type Request =
   | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
   | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
   | { op: "send"; channel: number; text: string }
+  | { op: "act"; action: Action }
+  | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "recoverySaved" };
+
+/// A change to the community the member asks for; members are hex
+/// identity keys and permissions bit sets.
+export type Action =
+  | { kind: "createCategory"; name: string }
+  | { kind: "createChannel"; name: string; voice?: boolean; category?: number }
+  | { kind: "editChannel"; channel: number; name?: string; topic?: string; category?: number }
+  | { kind: "deleteChannel"; channel: number }
+  | { kind: "deleteCategory"; category: number }
+  | { kind: "createRole"; name: string; color?: number; permissions?: number }
+  | { kind: "editRole"; role: number; name?: string; color?: number; permissions?: number }
+  | { kind: "deleteRole"; role: number }
+  | { kind: "setMemberRoles"; member: string; roles: number[] }
+  | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
+  | { kind: "kick"; member: string }
+  | { kind: "ban"; member: string; reason?: string }
+  | { kind: "unban"; member: string }
+  | { kind: "timeout"; member: string; until: number }
+  | { kind: "setNickname"; member: string; nickname: string }
+  | { kind: "rename"; name: string };
 
 export type Reply =
   | { ok: true; value?: unknown }
@@ -27,6 +49,30 @@ export interface Channel {
   position: number;
   canView: boolean;
   canSend: boolean;
+  overwrites: Overwrite[];
+}
+
+export interface Overwrite {
+  role?: number;
+  member?: string;
+  allow: number;
+  deny: number;
+}
+
+export interface Role {
+  id: number;
+  name: string;
+  color: number;
+  permissions: number;
+  everyone: boolean;
+}
+
+export interface AuditEntry {
+  sequence: number;
+  author: string;
+  time: number;
+  kind: string;
+  target?: string;
 }
 
 export interface Category {
@@ -41,6 +87,8 @@ export interface Member {
   address: string;
   nickname: string;
   owner: boolean;
+  roles: number[];
+  timeoutUntil: number;
 }
 
 export interface View {
@@ -51,6 +99,14 @@ export interface View {
     channels: Channel[];
     categories: Category[];
     members: Member[];
+    /// Highest first; @everyone last.
+    roles: Role[];
+    bans: { id: string; reason: string }[];
+    /// This member's permissions across the community.
+    permissions: number;
+    permissionNames: { value: number; name: string }[];
+    /// Newest first.
+    audit: AuditEntry[];
   } | null;
 }
 

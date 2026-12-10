@@ -28,6 +28,8 @@ use opaque_ke::{ClientRegistration, ClientRegistrationFinishParameters, Registra
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
+mod manage;
+
 fn b64(bytes: &[u8]) -> String {
     B64.encode(bytes)
 }
@@ -278,6 +280,38 @@ impl Session {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
 
+    /// Asks for a change to the community, as JSON (see
+    /// [`manage::change_of`]). A change refused at once comes back as a
+    /// `failed` event.
+    pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
+        let action: Value = serde_json::from_str(action).map_err(err)?;
+        let change = manage::change_of(&action)?;
+        self.engine.change(change, now_ms as u64);
+        Ok(())
+    }
+
+    /// Creates an invite that lapses after `hours` (0: never) and allows
+    /// `max_uses` joins (0: any number); returns its secret code, which
+    /// the invite link carries after `#`.
+    pub fn create_invite(&mut self, hours: f64, max_uses: f64, now_ms: f64) -> String {
+        let mut code = [0u8; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
+        let expires_at = if hours > 0.0 {
+            (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
+        } else {
+            0
+        };
+        let change = comvoip_proto::v1::community_entry::Change::CreateInvite(
+            comvoip_proto::v1::CreateInvite {
+                code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
+                expires_at,
+                max_uses: max_uses as u32,
+            },
+        );
+        self.engine.change(change, now_ms as u64);
+        b64(&code)
+    }
+
     /// What the engine has for the app since the last call: an object
     /// `{frames, events}`, `frames` an array of `Uint8Array` to send in
     /// order and `events` a JSON string (see [`event_json`]).
@@ -301,9 +335,12 @@ impl Session {
     }
 
     /// What the screen shows, as JSON: `{me, member, community: {name,
-    /// channels: [{id, name, kind, category, position, canView, canSend}],
-    /// categories: [{id, name, position}], members: [{id, name, address,
-    /// nickname, owner}]}}`; `community` is null before the log loads.
+    /// channels: [{id, name, topic, kind, category, position, canView,
+    /// canSend, overwrites}], categories: [{id, name, position}], members:
+    /// [{id, name, address, nickname, owner, roles, timeoutUntil}], roles,
+    /// bans: [{id, reason}], permissions (this member's, across the
+    /// community), permissionNames, audit}}`; `community` is null before
+    /// the log loads. See [`manage`] for roles, overwrites and audit.
     pub fn view(&self, now_ms: f64) -> String {
         let me = self.engine.identity();
         let community = self.engine.community().map(|c| {
@@ -325,6 +362,7 @@ impl Session {
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
                         "canSend": p.contains(Permissions::SEND_MESSAGES),
+                        "overwrites": manage::overwrites(c, *id),
                     })
                 })
                 .collect();
@@ -344,14 +382,26 @@ impl Session {
                         "address": document.address.to_string(),
                         "nickname": m.nickname,
                         "owner": c.acts_as_owner(id),
+                        "roles": m.roles,
+                        "timeoutUntil": m.timeout_until,
                     })
                 })
+                .collect();
+            let bans: Vec<Value> = c
+                .bans
+                .iter()
+                .map(|(id, reason)| json!({"id": hex(id), "reason": reason}))
                 .collect();
             json!({
                 "name": c.name,
                 "channels": channels,
                 "categories": categories,
                 "members": members,
+                "roles": manage::roles(c),
+                "bans": bans,
+                "permissions": c.base_permissions(&me).0,
+                "permissionNames": manage::permission_names(),
+                "audit": manage::audit(self.engine.log()),
             })
         });
         json!({

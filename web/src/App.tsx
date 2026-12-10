@@ -1,6 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Client, WorkerError } from "./client";
 import { Cancelled, NoPrf, makePasskey, passkeysLikely } from "./passkey";
+import {
+  ChannelSettings,
+  CommunitySettings,
+  CreateCategory,
+  CreateChannel,
+  InviteDialog,
+  MemberCard,
+  P,
+  can,
+  mayManage,
+} from "./Manage";
 import type { Admission, Channel, ChatMessage, Member, Screen } from "./protocol";
 
 const client = new Client();
@@ -279,22 +290,41 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
 
 // -- Chat ---------------------------------------------------------------------
 
-function sortedChannels(channels: Channel[], categories: { id: number; name: string; position: number }[]) {
+/// Channels the member can see, grouped by category; a category with
+/// nothing visible in it shows only to those who can add channels to it.
+function sortedChannels(
+  channels: Channel[],
+  categories: { id: number; name: string; position: number }[],
+  showEmpty: boolean,
+) {
   const groups: { id: number | null; name: string | null; channels: Channel[] }[] = [];
   const visible = channels.filter((c) => c.canView).sort((a, b) => a.position - b.position || a.id - b.id);
   const loose = visible.filter((c) => c.category === null || !categories.some((k) => k.id === c.category));
   if (loose.length) groups.push({ id: null, name: null, channels: loose });
   for (const k of [...categories].sort((a, b) => a.position - b.position || a.id - b.id)) {
     const inside = visible.filter((c) => c.category === k.id);
-    if (inside.length) groups.push({ id: k.id, name: k.name, channels: inside });
+    if (inside.length || showEmpty) groups.push({ id: k.id, name: k.name, channels: inside });
   }
   return groups;
 }
 
+type Open =
+  | { dialog: "settings" }
+  | { dialog: "invite" }
+  | { dialog: "createChannel"; category: number | null }
+  | { dialog: "createCategory" }
+  | { dialog: "channel"; id: number }
+  | { dialog: "member"; id: string }
+  | null;
+
 function Chat({ screen }: { screen: Screen }) {
+  const [open, setOpen] = useState<Open>(null);
   const community = screen.view?.community ?? null;
   const groups = useMemo(
-    () => (community ? sortedChannels(community.channels, community.categories) : []),
+    () =>
+      community
+        ? sortedChannels(community.channels, community.categories, can(community.permissions, P.manageChannels))
+        : [],
     [community],
   );
   const firstText = groups.flatMap((g) => g.channels).find((c) => c.kind === "text");
@@ -313,17 +343,65 @@ function Chat({ screen }: { screen: Screen }) {
       </Centered>
     );
   }
+  if (!screen.view?.member && screen.connection === "online") {
+    return (
+      <Centered>
+        <Logo />
+        <h1>You're no longer in {community.name}</h1>
+        <p className="muted">
+          A moderator removed you from this community. To come back, ask someone in it for a new invite link.
+        </p>
+      </Centered>
+    );
+  }
   return (
     <div className="app">
       <aside className="sidebar">
         <header className="community">
           <h2>{community.name}</h2>
-          {screen.inviteLink && <InviteButton link={screen.inviteLink} />}
+          {mayManage(community.permissions) && (
+            <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
+              <GearIcon />
+            </button>
+          )}
         </header>
+        {(can(community.permissions, P.createInvite) || can(community.permissions, P.manageChannels)) && (
+          <div className="sidebar-actions">
+            {can(community.permissions, P.createInvite) && (
+              <button className="invite" onClick={() => setOpen({ dialog: "invite" })}>
+                Invite people
+              </button>
+            )}
+            {can(community.permissions, P.manageChannels) && (
+              <>
+                <button className="icon-button" onClick={() => setOpen({ dialog: "createChannel", category: null })} aria-label="Create channel" title="Create channel">
+                  +
+                </button>
+                <button className="icon-button" onClick={() => setOpen({ dialog: "createCategory" })} aria-label="Create category" title="Create category">
+                  <FolderIcon />
+                </button>
+              </>
+            )}
+          </div>
+        )}
         <nav aria-label="Channels">
           {groups.map((g) => (
             <section key={g.id ?? "loose"}>
-              {g.name && <h3>{g.name}</h3>}
+              {g.name && (
+                <h3 className="category">
+                  {g.name}
+                  {can(community.permissions, P.manageChannels) && g.id !== null && (
+                    <button
+                      className="icon-button small"
+                      onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
+                      aria-label={`Create channel in ${g.name}`}
+                      title="Create channel"
+                    >
+                      +
+                    </button>
+                  )}
+                </h3>
+              )}
               <ul>
                 {g.channels.map((c) => (
                   <li key={c.id}>
@@ -367,9 +445,21 @@ function Chat({ screen }: { screen: Screen }) {
             channel={channel}
             screen={screen}
             members={members}
+            onEdit={
+              can(community.permissions, P.manageChannels) || can(community.permissions, P.manageRoles)
+                ? () => setOpen({ dialog: "channel", id: channel.id })
+                : undefined
+            }
           />
         ) : (
-          <div className="empty">No text channels you can see yet.</div>
+          <div className="empty">
+            No text channels you can see yet.
+            {screen.notice && (
+              <p className="notice" role="alert">
+                {screen.notice}
+              </p>
+            )}
+          </div>
         )}
       </main>
       <aside className="members" aria-label="Members">
@@ -378,19 +468,70 @@ function Chat({ screen }: { screen: Screen }) {
           {[...community.members]
             .sort((a, b) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b)))
             .map((m) => (
-              <li key={m.id} title={m.address}>
-                <Avatar name={label(m)} />
-                <span className="member-name">{label(m)}</span>
-                {m.owner && (
-                  <span className="badge" title="Owner">
-                    owner
+              <li key={m.id}>
+                <button className="member" title={m.address} onClick={() => setOpen({ dialog: "member", id: m.id })}>
+                  <Avatar name={label(m)} />
+                  <span className="member-name" ref={(el) => el?.style.setProperty("--role", roleColor(community.roles, m.roles))}>
+                    {label(m)}
                   </span>
-                )}
+                  {m.owner && (
+                    <span className="badge" title="Owner">
+                      owner
+                    </span>
+                  )}
+                </button>
               </li>
             ))}
         </ul>
       </aside>
+      {open?.dialog === "settings" && (
+        <CommunitySettings client={client} screen={screen} community={community} onClose={() => setOpen(null)} />
+      )}
+      {open?.dialog === "invite" && (
+        <InviteDialog client={client} standing={screen.inviteLink} onClose={() => setOpen(null)} />
+      )}
+      {open?.dialog === "createChannel" && (
+        <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={() => setOpen(null)} />
+      )}
+      {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={() => setOpen(null)} />}
+      {open?.dialog === "channel" &&
+        (() => {
+          const c = community.channels.find((x) => x.id === open.id);
+          return c ? (
+            <ChannelSettings client={client} screen={screen} community={community} channel={c} onClose={() => setOpen(null)} />
+          ) : null;
+        })()}
+      {open?.dialog === "member" &&
+        (() => {
+          const m = members.get(open.id);
+          return m ? <MemberCard client={client} screen={screen} community={community} member={m} onClose={() => setOpen(null)} /> : null;
+        })()}
     </div>
+  );
+}
+
+/// The colour of a member's highest coloured role, for their name.
+function roleColor(roles: { id: number; color: number }[], held: number[]): string {
+  const top = roles.find((r) => r.color && held.includes(r.id));
+  return top ? `#${top.color.toString(16).padStart(6, "0")}` : "inherit";
+}
+
+function GearIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
+      <path
+        d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM6.9 1h2.2l.4 1.9 1.3.6 1.7-1 1.5 1.5-1 1.7.6 1.3 1.9.4v2.2l-1.9.4-.6 1.3 1 1.7-1.5 1.5-1.7-1-1.3.6-.4 1.9H6.9l-.4-1.9-1.3-.6-1.7 1-1.5-1.5 1-1.7-.6-1.3L1 9.1V6.9l1.9-.4.6-1.3-1-1.7 1.5-1.5 1.7 1 1.3-.6z"
+        fillRule="evenodd"
+      />
+    </svg>
+  );
+}
+
+function FolderIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
+      <path d="M1.5 3.5h5l1.5 1.5h6.5v8h-13z" className="icon-line" />
+    </svg>
   );
 }
 
@@ -429,23 +570,6 @@ function Me({ screen, members }: { screen: Screen; members: Map<string, Member> 
         <div className="fine">{me.address}</div>
       </div>
     </footer>
-  );
-}
-
-function InviteButton({ link }: { link: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      className="invite"
-      onClick={async () => {
-        await navigator.clipboard?.writeText(link).catch(() => undefined);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
-      }}
-      title={link}
-    >
-      {copied ? "Link copied" : "Invite people"}
-    </button>
   );
 }
 
@@ -494,10 +618,12 @@ function Conversation({
   channel,
   screen,
   members,
+  onEdit,
 }: {
   channel: Channel;
   screen: Screen;
   members: Map<string, Member>;
+  onEdit?: () => void;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -536,6 +662,11 @@ function Conversation({
         <span className="lock" title="End-to-end encrypted">
           Encrypted
         </span>
+        {onEdit && (
+          <button className="icon-button" onClick={onEdit} aria-label={`Edit #${channel.name}`} title="Edit channel">
+            <GearIcon />
+          </button>
+        )}
       </header>
       <div className="messages" role="log" aria-label={`Messages in ${channel.name}`}>
         {messages.length === 0 && pending.length === 0 && (

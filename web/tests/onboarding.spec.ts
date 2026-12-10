@@ -64,6 +64,8 @@ function log(page: Page) {
 
 test.describe.serial("a community from its setup link", () => {
   let owner: Page;
+  let erin: Page;
+  let sam: Page;
   let invite: string;
 
   test("the setup link founds the community with one passkey prompt", async ({ browser }) => {
@@ -81,15 +83,17 @@ test.describe.serial("a community from its setup link", () => {
     expect(new URL(owner.url()).pathname).toBe("/");
     await expect(owner.getByText("Save your recovery key")).toBeVisible();
 
-    invite = (await owner.getByRole("button", { name: "Invite people" }).getAttribute("title"))!;
+    await owner.getByRole("button", { name: "Invite people" }).click();
+    invite = await owner.getByLabel("Invite link").inputValue();
     expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#`));
+    await owner.getByRole("button", { name: "Close" }).click();
     await expect(log(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
     await send(owner, "the club starts here");
     await expect(log(owner).getByText("the club starts here")).toBeVisible();
   });
 
   test("a new person goes from the invite link to chatting with one decision", async ({ browser }) => {
-    const { page: erin } = await person(browser);
+    erin = (await person(browser)).page;
     const started = Date.now();
     await erin.goto(invite);
     await expect(erin.getByRole("heading", { name: "Book club" })).toBeVisible();
@@ -129,7 +133,7 @@ test.describe.serial("a community from its setup link", () => {
   test("a browser whose passkeys can't unlock a vault is asked for a password on the same screen, and a taken name is made unique", async ({
     browser,
   }) => {
-    const { page: sam } = await person(browser, false);
+    sam = (await person(browser, false)).page;
     await sam.goto(invite);
     // Erin's user name is taken, so this account gets another one.
     await sam.getByLabel("What should people call you?").fill("Erin");
@@ -159,5 +163,71 @@ test.describe.serial("a community from its setup link", () => {
     await page.getByRole("button", { name: "Create community" }).click();
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Book club" })).toHaveCount(0);
+  });
+
+  test("the owner arranges channels and roles, makes a channel private and removes a member, all from the app", async () => {
+    // A category with a channel in it.
+    await owner.getByRole("button", { name: "Create category" }).click();
+    await owner.getByLabel("Category name").fill("Projects");
+    await owner.getByRole("button", { name: "Create category" }).last().click();
+    await owner.getByRole("button", { name: "Create channel in Projects" }).click();
+    await owner.getByLabel("Channel name").fill("Road Map");
+    await owner.getByRole("button", { name: "Create channel" }).last().click();
+    const nav = owner.getByRole("navigation", { name: "Channels" });
+    await expect(nav.getByRole("heading", { name: "Projects" })).toBeVisible({ timeout: 30_000 });
+    await expect(nav.getByRole("button", { name: "road-map" })).toBeVisible({ timeout: 30_000 });
+    await expect(erin.getByRole("button", { name: "road-map" })).toBeVisible({ timeout: 30_000 });
+
+    // A role that may kick, given to Erin.
+    await owner.getByRole("button", { name: "Community settings" }).click();
+    await owner.getByRole("tab", { name: "Roles" }).click();
+    await owner.getByLabel("New role name").fill("Moderator");
+    await owner.getByRole("button", { name: "Create", exact: true }).click();
+    await owner.getByRole("button", { name: "Moderator" }).click();
+    await owner.getByRole("checkbox", { name: "Kick Members" }).check();
+    await shot(owner, "5-roles");
+    await owner.getByRole("button", { name: "Close" }).click();
+    const members = owner.getByRole("complementary", { name: "Members" });
+    // Two members go by Erin; the first has the address erin@localhost.
+    await members.locator('button[title="erin@localhost"]').click();
+    await owner.getByRole("checkbox", { name: "Moderator" }).check();
+    await owner.getByRole("button", { name: "Close" }).click();
+
+    // Private: Erin loses the channel, then gets it back through her role.
+    await nav.getByRole("button", { name: "road-map" }).click();
+    await owner.getByRole("button", { name: "Edit #road-map" }).click();
+    await owner.getByRole("tab", { name: "Permissions" }).click();
+    await owner.getByRole("checkbox", { name: /Private channel/ }).check();
+    await expect(erin.getByRole("button", { name: "road-map" })).toHaveCount(0, { timeout: 30_000 });
+    await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
+    await owner.getByRole("button", { name: "Add", exact: true }).click();
+    await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Allow").click();
+    await shot(owner, "6-channel-permissions");
+    await owner.getByRole("button", { name: "Close" }).click();
+    await expect(erin.getByRole("button", { name: "road-map" })).toBeVisible({ timeout: 30_000 });
+
+    // Erin may kick now, but not the owner.
+    await erin.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ada/ }).click();
+    await expect(erin.getByRole("button", { name: "Kick" })).toHaveCount(0);
+    await erin.getByRole("button", { name: "Close" }).click();
+
+    // The owner removes the second Erin.
+    await members.locator('button[title^="erin"]:not([title="erin@localhost"])').click();
+    owner.once("dialog", (d) => d.accept());
+    await owner.getByRole("button", { name: "Kick" }).click();
+    await expect(members.getByRole("button")).toHaveCount(2, { timeout: 30_000 });
+    await expect(sam.getByRole("heading", { name: "You're no longer in Book club" })).toBeVisible({ timeout: 30_000 });
+
+    // Each change is in the audit log, by whom it was made.
+    await owner.getByRole("button", { name: "Community settings" }).click();
+    await owner.getByRole("tab", { name: "Audit log" }).click();
+    const audit = owner.getByRole("list", { name: "Audit log" });
+    await expect(audit).toContainText("Ada created a category");
+    await expect(audit).toContainText("Ada created a role");
+    await expect(audit).toContainText("Ada changed the roles of Erin");
+    await expect(audit).toContainText("Ada changed a channel's permissions");
+    await expect(audit).toContainText("Ada kicked");
+    await shot(owner, "7-audit");
+    await owner.getByRole("button", { name: "Close" }).click();
   });
 });

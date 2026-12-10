@@ -64,6 +64,19 @@ const KEYRING_REQUEST_FRESH: u64 = 3_600;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
+/// What a person is told when the log's rules refuse their change.
+fn change_refused(e: &EntryError) -> String {
+    match e {
+        EntryError::NotPermitted => "You don't have permission to do that.".into(),
+        EntryError::Hierarchy => {
+            "Your highest role has to be above theirs (and above any role you give or take).".into()
+        }
+        EntryError::NotFound(what) => format!("That {what} no longer exists."),
+        EntryError::Limit(what) => format!("A limit was reached: {what}."),
+        e => format!("That change can't be made: {e}."),
+    }
+}
+
 /// An ordered commit whose welcome may add this device: its epoch, and
 /// the group its framing names, which a joined group must be.
 #[derive(Debug)]
@@ -501,6 +514,11 @@ impl Engine {
         self.community.as_ref()
     }
 
+    /// The community's log as replayed so far, oldest first.
+    pub fn log(&self) -> &[Signed] {
+        &self.log
+    }
+
     pub fn identity(&self) -> PublicKey {
         self.keys.identity.public()
     }
@@ -577,6 +595,30 @@ impl Engine {
             .outbox
             .push_back(Outgoing::Text(text.to_owned()));
         self.sync_channel(channel);
+        self.pump();
+    }
+
+    /// Signs `change` as this member and submits it once the changes
+    /// queued before it land. A change the log's rules refuse at the
+    /// current head gets [`Event::Failed`] at once, saying why; one the
+    /// server refuses later gets it then.
+    pub fn change(&mut self, change: Change, now_ms: u64) {
+        self.set_time(now_ms);
+        let Some(mut c) = self.community.clone().filter(|_| self.member) else {
+            return self.fail(None, "Join the community first.");
+        };
+        let entry = sign_entry(
+            &self.keys.identity,
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            self.now,
+            change.clone(),
+        );
+        if let Err(e) = c.apply(&entry) {
+            return self.fail(None, change_refused(&e));
+        }
+        self.changes.push_back(change);
+        self.submit_next();
         self.pump();
     }
 
@@ -1148,8 +1190,18 @@ impl Engine {
     /// channels whose readers changed follow, and queued changes go on.
     fn after_entry(&mut self, changed: Vec<Id>) {
         let me = self.identity();
-        if !self.member && self.community.as_ref().is_some_and(|c| c.is_member(&me)) {
+        let member = self.community.as_ref().is_some_and(|c| c.is_member(&me));
+        if !self.member && member {
             return self.caught_up();
+        }
+        if self.member && !member {
+            // Kicked, banned or left: nothing more is sent here.
+            self.member = false;
+            self.changes.clear();
+            for ch in self.channels.values_mut() {
+                ch.outbox.clear();
+            }
+            return self.fail(None, "You're no longer a member of this community.");
         }
         for channel in changed {
             self.sync_channel(channel);

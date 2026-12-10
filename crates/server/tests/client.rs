@@ -1839,3 +1839,49 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
     bob_peer.send(general, "hello carol").await;
     alongside(&mut bob_peer, carol_peer.text(general, "hello carol")).await;
 }
+
+#[tokio::test]
+async fn a_member_manages_the_community_as_far_as_their_permissions_reach() {
+    let (_server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    let now = owner_peer.clock();
+    owner_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "plans".into(),
+            ..Default::default()
+        }),
+        now,
+    );
+    alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
+
+    // Bob may not: he is told at once, and nothing is sent.
+    let now = bob_peer.clock();
+    bob_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "mine".into(),
+            ..Default::default()
+        }),
+        now,
+    );
+    let (frames, events) = bob_peer.engine.take();
+    assert!(frames.is_empty());
+    assert_eq!(
+        events,
+        vec![Event::Failed {
+            channel: None,
+            message: "You don't have permission to do that.".into()
+        }]
+    );
+
+    let now = owner_peer.clock();
+    let bob = bob_peer.engine.identity();
+    owner_peer.engine.change(
+        Change::Kick(pb::Kick {
+            member: bob.to_vec(),
+        }),
+        now,
+    );
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    assert!(!bob_peer.engine.is_member());
+    assert!(!owner_peer.engine.community().unwrap().is_member(&bob));
+}
