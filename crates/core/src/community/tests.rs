@@ -49,9 +49,14 @@ struct Log {
 
 impl Log {
     fn found(owner: &Person) -> Self {
+        Self::found_kind(owner, pb::SpaceKind::Community)
+    }
+
+    fn found_kind(owner: &Person, kind: pb::SpaceKind) -> Self {
         let change = PbChange::Found(pb::Found {
             name: "Friends".into(),
             owner_document: Some(owner.document()),
+            kind: kind as i32,
         });
         let first = sign_entry(&owner.key, 0, None, 1000, change);
         let (state, _) = Community::found(&first).unwrap();
@@ -101,6 +106,7 @@ fn invite(code: &[u8], expires_at: u64, max_uses: u32) -> PbChange {
         code_hash: invite_code_hash(code).to_vec(),
         expires_at,
         max_uses,
+        ..Default::default()
     })
 }
 
@@ -261,6 +267,7 @@ fn only_the_first_entry_founds_a_community() {
     let again = PbChange::Found(pb::Found {
         name: "Again".into(),
         owner_document: Some(owner.document()),
+        ..Default::default()
     });
     assert_eq!(
         log.try_by(&owner, again).unwrap_err(),
@@ -277,6 +284,7 @@ fn only_the_first_entry_founds_a_community() {
     let foreign = PbChange::Found(pb::Found {
         name: "Mine".into(),
         owner_document: Some(other.document()),
+        ..Default::default()
     });
     let first = sign_entry(&owner.key, 0, None, 1, foreign);
     assert!(matches!(
@@ -1438,4 +1446,96 @@ fn a_join_carrying_the_largest_identity_document_fits_an_entry_and_a_larger_one_
 
 fn largest_revoked(document: &Signed) -> usize {
     identity::verify_document(document).unwrap().revoked.len()
+}
+
+fn invite_for(code: &[u8], invitee: &Person) -> PbChange {
+    PbChange::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        invitee: invitee.id().to_vec(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_conversation_holds_at_most_its_kinds_members() {
+    for (kind, limit) in [(pb::SpaceKind::Direct, 2), (pb::SpaceKind::Group, 10)] {
+        let owner = Person::new();
+        let mut log = Log::found_kind(&owner, kind);
+        assert!(log.state.is_conversation());
+        for _ in 1..limit {
+            log.admit(&owner, &Person::new());
+        }
+        assert_eq!(log.state.members.len(), limit);
+        let late = Person::new();
+        log.by(&owner, invite(b"late", 0, 0));
+        assert_eq!(
+            log.try_by(&late, join(&late, b"late")).unwrap_err(),
+            EntryError::Limit("members")
+        );
+    }
+}
+
+#[test]
+fn an_invite_naming_an_identity_admits_only_that_identity() {
+    let owner = Person::new();
+    let (bob, eve) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.by(&owner, invite_for(b"for-bob", &bob));
+    assert_eq!(
+        log.try_by(&eve, join(&eve, b"for-bob")).unwrap_err(),
+        EntryError::Invalid("the invite is for someone else")
+    );
+    log.by(&bob, join(&bob, b"for-bob"));
+    assert!(log.state.is_member(&bob.id()));
+}
+
+#[test]
+fn a_conversations_owner_may_leave_and_the_earliest_member_left_owns_it() {
+    let owner = Person::new();
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    log.by(&owner, PbChange::Leave(pb::Leave {}));
+    assert!(!log.state.is_member(&owner.id()));
+    assert_eq!(log.state.owner, bob.id());
+    // The new owner holds the owner's powers.
+    log.by(&bob, kick(&carol));
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+    assert!(log.state.members.is_empty());
+}
+
+#[test]
+fn a_later_joiner_dated_as_the_earlier_one_does_not_take_ownership() {
+    let owner = Person::new();
+    let carol = Person::new();
+    // Dave's key sorts before Carol's, so a tie on time would favour him.
+    let dave = std::iter::repeat_with(Person::new)
+        .find(|p| p.id() < carol.id())
+        .unwrap();
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    for person in [&carol, &dave] {
+        log.by(&owner, invite(&person.id().to_vec(), 0, 0));
+    }
+    log.by(&carol, join(&carol, &carol.id().to_vec()));
+    // Dave dates his Join with the time of Carol's, the entry before it.
+    log.time -= 10;
+    log.by(&dave, join(&dave, &dave.id().to_vec()));
+    assert_eq!(
+        log.state.members[&dave.id()].joined_at,
+        log.state.members[&carol.id()].joined_at
+    );
+    log.by(&owner, PbChange::Leave(pb::Leave {}));
+    assert_eq!(log.state.owner, carol.id(), "Carol joined first");
+}
+
+#[test]
+fn a_communitys_owner_still_cannot_leave() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    assert_eq!(
+        log.try_by(&owner, PbChange::Leave(pb::Leave {}))
+            .unwrap_err(),
+        EntryError::Invalid("the owner cannot leave")
+    );
 }

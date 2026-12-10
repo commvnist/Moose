@@ -3,9 +3,11 @@
 //!
 //! Every process publishes the events it creates and delivers those that
 //! other processes publish to its own connections. Events every process
-//! derives from the log itself (entries, `GroupBehind`) are not carried:
-//! a process told that the log advanced reads the new entries from the
-//! database and announces them as if they were submitted to it.
+//! derives from a log itself (entries, `GroupBehind`) are not carried:
+//! a process told that a space's log advanced reads the new entries from
+//! the database and announces them as if they were submitted to it. A
+//! conversation another process made is loaded from the database when a
+//! client here first opens it.
 //!
 //! Each process numbers what it publishes. A process that sees a gap in a
 //! publisher's numbers, or loses its subscription, closes its connections;
@@ -124,10 +126,11 @@ impl Events {
         let _ = self.local.send(out);
     }
 
-    /// Tells the other processes that this one stored log entries.
-    pub fn log_advanced(&self) {
+    /// Tells the other processes that this one stored entries in a
+    /// space's log, or deleted the space.
+    pub fn log_advanced(&self, space: u64) {
         if let Some(shared) = &self.shared {
-            shared.publish(KIND_LOG, &[]);
+            shared.publish(KIND_LOG, &space.to_be_bytes());
         }
     }
 
@@ -205,11 +208,13 @@ fn decode_event(body: &[u8]) -> Option<Arc<Outgoing>> {
         1 => Audience::Devices(keys),
         _ => return None,
     };
-    let event = match pb::ServerFrame::decode(frame).ok()?.frame? {
+    let decoded = pb::ServerFrame::decode(frame).ok()?;
+    let event = match decoded.frame? {
         pb::server_frame::Frame::Event(event) => event,
         _ => return None,
     };
     Some(Arc::new(Outgoing {
+        space: decoded.space,
         event,
         audience,
         frame: axum::body::Bytes::copy_from_slice(frame),
@@ -530,7 +535,7 @@ impl Bus {
 pub async fn connection_opened(app: &Arc<App>, identity: PublicKey) {
     match &app.bus {
         Some(bus) => bus.presence(PresenceOp::Open, identity),
-        None => app.community.announce(presence(identity, true)).await,
+        None => crate::gateway::announce_presence(app, identity, true, false).await,
     }
 }
 
@@ -538,7 +543,7 @@ pub async fn connection_opened(app: &Arc<App>, identity: PublicKey) {
 pub async fn connection_closed(app: &Arc<App>, identity: PublicKey) {
     match &app.bus {
         Some(bus) => bus.presence(PresenceOp::Close, identity),
-        None => app.community.announce(presence(identity, false)).await,
+        None => crate::gateway::announce_presence(app, identity, false, false).await,
     }
 }
 
@@ -563,13 +568,6 @@ pub async fn connected(app: &App) -> Vec<PublicKey> {
         },
         None => here(),
     }
-}
-
-fn presence(identity: PublicKey, online: bool) -> pb::event::Event {
-    pb::event::Event::Presence(pb::Presence {
-        identity: identity.as_bytes().to_vec(),
-        online,
-    })
 }
 
 /// Runs the bus until aborted: publishes this process's events, delivers
@@ -793,7 +791,10 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
             Some(out) => app.events.send_here(out),
             None => tracing::warn!("undecodable event from another process ignored"),
         },
-        KIND_LOG => catch_up(app).await,
+        KIND_LOG => match received.body.try_into().map(u64::from_be_bytes) {
+            Ok(space) => sync_space(app, space).await,
+            Err(_) => tracing::warn!("unreadable log notice from another process ignored"),
+        },
         KIND_BEAT => {}
         KIND_LEAVE => {
             publishers.remove(&received.publisher);
@@ -801,9 +802,7 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
         KIND_PRESENCE => match received.body {
             [identity @ .., online] if identity.len() == 32 => {
                 if let Ok(identity) = PublicKey::from_bytes(identity) {
-                    app.community
-                        .announce(presence(identity, *online == 1))
-                        .await;
+                    crate::gateway::announce_presence(app, identity, *online == 1, true).await;
                 }
             }
             _ => tracing::warn!("unreadable presence from Valkey ignored"),
@@ -812,9 +811,30 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
     }
 }
 
+/// Catches up with every log loaded here.
 async fn catch_up(app: &App) {
     if let Err(e) = app.community.sync().await {
         tracing::warn!(error = %e, "catching up with the log failed; retrying within 5 seconds");
+    }
+    if let Err(e) = app.spaces.sync_all().await {
+        tracing::warn!(error = %e, "catching up with conversations failed; retrying within 5 seconds");
+    }
+}
+
+/// Catches up with one space's log, if loaded here: one not loaded is
+/// read whole when a client here opens it.
+async fn sync_space(app: &App, space: u64) {
+    let service = if space == 0 {
+        None
+    } else {
+        match app.spaces.loaded(space).await {
+            Some(service) => Some(service),
+            None => return,
+        }
+    };
+    let community = service.as_deref().unwrap_or(&app.community);
+    if let Err(e) = community.sync().await {
+        tracing::warn!(error = %e, space, "catching up with a log failed; retrying within 5 seconds");
     }
 }
 

@@ -109,7 +109,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(status: StatusCode, code: ErrorCode, message: &str) -> Self {
+    pub(crate) fn new(status: StatusCode, code: ErrorCode, message: &str) -> Self {
         Self {
             status,
             error: ApiError::new(code, message),
@@ -117,7 +117,7 @@ impl Failure {
         }
     }
 
-    fn bad_request(message: &str) -> Self {
+    pub(crate) fn bad_request(message: &str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, ErrorCode::Malformed, message)
     }
 
@@ -145,7 +145,7 @@ impl Failure {
         )
     }
 
-    fn limited(wait: u64) -> Self {
+    pub(crate) fn limited(wait: u64) -> Self {
         Self::new(
             StatusCode::TOO_MANY_REQUESTS,
             ErrorCode::RateLimited,
@@ -214,7 +214,7 @@ fn code_name(code: ErrorCode) -> String {
     name.strip_prefix("ERROR_CODE_").unwrap_or(name).into()
 }
 
-fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
+pub(crate) fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
     B64.decode(text).map_err(|_| Failure::malformed())
 }
 
@@ -665,7 +665,7 @@ async fn new_session(conn: &mut sqlx::PgConnection, name: &str) -> Result<String
 }
 
 /// The account a bearer token signs in, renewing it for another 30 days.
-async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
+pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

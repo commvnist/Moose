@@ -56,6 +56,11 @@ async fn member(
     owner_client
         .event_where(|e| appended(e).filter(|s| *s == entry))
         .await;
+    // A member who joins on a connection is shown online from then.
+    let id = person.id().to_vec();
+    owner_client
+        .event_where(|e| presence(e).filter(|(p, online)| *p == id && *online))
+        .await;
     (person, client)
 }
 
@@ -192,9 +197,17 @@ async fn presence_spans_processes() {
 
 #[tokio::test]
 async fn identities_only_a_stopped_process_held_go_offline() {
-    let (a, _b, _owner, mut owner_on_a) = two_processes().await;
-    let gone = Person::new();
+    let (a, _b, owner, mut owner_on_a) = two_processes().await;
+    // Presence goes only to fellow members: one who signed off here.
+    let (gone, gone_client) = member(&a, &owner, &mut owner_on_a).await;
     let gone_id = gone.id().to_vec();
+    drop(gone_client);
+    assert_eq!(
+        owner_on_a
+            .event_where(|e| presence(e).filter(|(id, online)| *id == gone_id && !online))
+            .await,
+        (gone_id.clone(), false)
+    );
     // A process that stopped without closing its connections.
     let prefix = format!("comvoip:{DOMAIN}:{}:", database_name(&a.pool).await);
     let valkey = redis::Client::open(valkey_url()).unwrap();
@@ -228,7 +241,13 @@ async fn each_beat_repairs_presence_sets_and_members_hear_what_changed() {
     let (a, b, owner, mut owner_on_a) = two_processes().await;
     let (alice, _alice_on_b) = member(&b, &owner, &mut owner_on_a).await;
     let alice_id = alice.id().to_vec();
-    let ghost = Person::new().id().to_vec();
+    // Presence goes only to fellow members: one who signed off.
+    let (bob, bob_client) = member(&a, &owner, &mut owner_on_a).await;
+    let ghost = bob.id().to_vec();
+    drop(bob_client);
+    owner_on_a
+        .event_where(|e| presence(e).filter(|(id, online)| *id == ghost && !online))
+        .await;
     let prefix = format!("comvoip:{DOMAIN}:{}:", database_name(&a.pool).await);
     let valkey = redis::Client::open(valkey_url()).unwrap();
     let mut conn = valkey.get_multiplexed_async_connection().await.unwrap();
@@ -285,6 +304,8 @@ async fn a_gap_in_another_process_s_events_makes_clients_here_reconnect() {
         let mut m = vec![2u8];
         m.extend_from_slice(&[7; 16]);
         m.extend_from_slice(&number.to_be_bytes());
+        // About the community's log.
+        m.extend_from_slice(&0u64.to_be_bytes());
         m
     };
     for number in [1, 2] {
@@ -551,4 +572,85 @@ async fn a_process_starting_cut_off_while_another_reaches_valkey_turns_connectio
     .await;
     // Events made on b would reach no one on a, and a would never know.
     assert_eq!(healthz(&b).await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_conversation_made_through_one_process_is_used_through_the_other() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    make_home_account(&a, &owner, "owner").await;
+    let space = owner_on_a.create_space(pb::SpaceKind::Group).await.unwrap();
+    owner_on_a.open_space(space).await.unwrap();
+    owner_on_a
+        .submit(found_conversation(&owner, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let bob = Person::new();
+    let entry = owner_on_a
+        .entry(&owner.identity, invite_for(b"for-bob", &bob))
+        .await;
+    owner_on_a.submit(entry).await.unwrap();
+
+    // Process b never loaded the conversation: it does when Bob opens it.
+    let (mut bob_on_b, _) = Client::login(&b, &bob).await;
+    let ready = bob_on_b.open_space(space).await.unwrap();
+    assert!(!ready.member && !ready.needs_founding);
+    let joined = bob_on_b.entry(&bob.identity, join(&bob, b"for-bob")).await;
+    bob_on_b.submit(joined.clone()).await.unwrap();
+    // The join reaches the owner on a, in the conversation.
+    let heard = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        owner_on_a.event_where(|e| appended(e).filter(|s| *s == joined)),
+    )
+    .await
+    .expect("the join within 2 s");
+    assert_eq!(heard, joined);
+
+    // An entry stored through a reaches Bob on b, in the conversation.
+    let left = owner_on_a
+        .entry(&owner.identity, Change::Leave(pb::Leave {}))
+        .await;
+    owner_on_a.submit(left.clone()).await.unwrap();
+    let heard = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        bob_on_b.event_where(|e| appended(e).filter(|s| *s == left)),
+    )
+    .await
+    .expect("the owner's leave within 2 s");
+    assert_eq!(heard, left);
+}
+
+#[tokio::test]
+async fn a_conversation_deleted_through_one_process_is_gone_through_the_other() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    make_home_account(&a, &owner, "owner").await;
+    let space = owner_on_a
+        .create_space(pb::SpaceKind::Direct)
+        .await
+        .unwrap();
+    // Loaded on b too, by the owner opening it there.
+    let (mut owner_on_b, _) = Client::login(&b, &owner).await;
+    owner_on_b.open_space(space).await.unwrap();
+    sqlx::query("UPDATE spaces SET created_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    a.app.spaces.sweep().await.unwrap();
+
+    // Founding through b, which still holds it, is refused as gone.
+    let refused = owner_on_b
+        .submit(found_conversation(&owner, pb::SpaceKind::Direct))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotFound);
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_log WHERE space = $1")
+        .bind(space as i64)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+    assert_eq!(
+        code(&owner_on_b.open_space(space).await.unwrap_err()),
+        ErrorCode::NotFound
+    );
 }

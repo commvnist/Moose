@@ -30,6 +30,10 @@ struct Peer {
     double: Double,
     /// How far this device's clock runs ahead of the server's (ms).
     clock_ahead_ms: u64,
+    /// Engines for conversations opened on the same connection.
+    spaces: Vec<Engine>,
+    /// Their events not yet looked for, oldest first, by space.
+    space_events: Vec<(u64, Event)>,
 }
 
 /// A server that hides log entries from one device: it stands between
@@ -160,6 +164,8 @@ impl Peer {
             claims: 0,
             double: Double::default(),
             clock_ahead_ms: 0,
+            spaces: Vec::new(),
+            space_events: Vec::new(),
         };
         peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
         peer
@@ -174,8 +180,15 @@ impl Peer {
     /// the double.
     async fn flush(&mut self) {
         loop {
-            let (frames, events) = self.engine.take();
+            let (mut frames, events) = self.engine.take();
             self.events.extend(events);
+            for engine in &mut self.spaces {
+                let (more, events) = engine.take();
+                frames.extend(more);
+                let space = engine.space();
+                self.space_events
+                    .extend(events.into_iter().map(|e| (space, e)));
+            }
             if frames.is_empty() {
                 return;
             }
@@ -195,6 +208,7 @@ impl Peer {
                         reference: String::new(),
                     })),
                 })),
+                space: decoded.space,
             };
             match &decoded.request {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
@@ -275,7 +289,13 @@ impl Peer {
     /// Takes one frame, or lets the engine's next wake-up pass, whichever
     /// comes first, by `deadline` at the latest.
     async fn step(&mut self, deadline: tokio::time::Instant) {
-        let until = match self.engine.next_wakeup() {
+        let wakeup = self
+            .spaces
+            .iter()
+            .filter_map(Engine::next_wakeup)
+            .chain(self.engine.next_wakeup())
+            .min();
+        let until = match wakeup {
             Some(at) => deadline.min(
                 tokio::time::Instant::now()
                     + Duration::from_millis(at.saturating_sub(self.clock())),
@@ -288,10 +308,20 @@ impl Peer {
                     message.expect("the connection stays open").unwrap()
                     && let Some(bytes) = self.double.incoming(&bytes)
                 {
-                    self.engine.receive(&bytes, self.clock()).unwrap();
+                    let now = self.clock();
+                    self.engine.receive(&bytes, now).unwrap();
+                    for engine in &mut self.spaces {
+                        engine.receive(&bytes, now).unwrap();
+                    }
                 }
             }
-            Err(_) => self.engine.tick(self.clock()),
+            Err(_) => {
+                let now = self.clock();
+                self.engine.tick(now);
+                for engine in &mut self.spaces {
+                    engine.tick(now);
+                }
+            }
         }
     }
 
@@ -940,6 +970,8 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         claims: 0,
         double: Double::default(),
         clock_ahead_ms: 0,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     assert!(alice_peer.engine.is_member());
     let missed = alongside(&mut owner_peer, alice_peer.text(general, "while away")).await;
@@ -1008,6 +1040,8 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         claims: 0,
         double: Double::default(),
         clock_ahead_ms: 0,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
     assert!(got.history);
@@ -1166,6 +1200,7 @@ fn announce(peer: &mut Peer, entry: &Signed) {
         frame: Some(Frame::Event(pb::Event {
             event: Some(pb::event::Event::EntryAppended(entry.clone())),
         })),
+        space: 0,
     };
     peer.engine
         .receive(&frame.encode_to_vec(), now_ms())
@@ -1468,6 +1503,8 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
             ..Double::default()
         },
         clock_ahead_ms: 0,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     owner_peer.send(general, "second").await;
     alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
@@ -1505,6 +1542,8 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         claims: 0,
         double: Double::default(),
         clock_ahead_ms: 25 * HOUR_MS,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     alongside(
         &mut owner_peer,
@@ -1530,6 +1569,8 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         claims: 0,
         double: Double::default(),
         clock_ahead_ms: 25 * HOUR_MS,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     // Bob hears it before his own clock moves on.
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -1555,6 +1596,8 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         claims: 0,
         double: Double::default(),
         clock_ahead_ms: 26 * HOUR_MS,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
     assert!(
@@ -1637,6 +1680,8 @@ async fn reconnect(server: &TestServer, peer: Peer, ahead_ms: u64, double: Doubl
         claims: 0,
         double,
         clock_ahead_ms: ahead_ms,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     }
 }
 
@@ -1957,6 +2002,8 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         claims: 0,
         double: Double::default(),
         clock_ahead_ms: 0,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
 }
@@ -2142,6 +2189,8 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         claims: 0,
         double: Double::default(),
         clock_ahead_ms: 0,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
     };
     bob_peer
         .until(|e| matches!(e, Event::SignedIn { member: false }))
@@ -2232,4 +2281,153 @@ async fn a_moderator_deletes_a_message_for_everyone_and_a_member_may_not() {
             .iter()
             .any(|e| matches!(e, Event::Message(m) if m.text == "spam"))
     );
+}
+
+impl Peer {
+    /// Opens `space` on this connection, with an engine for `person` set
+    /// to `intent`.
+    fn open(&mut self, person: &Person, space: u64, intent: Intent) {
+        let keys = keys_for(person, &person.device, person.document(1, vec![]));
+        let mut engine = Engine::in_space(keys, DOMAIN, space, intent).unwrap();
+        engine.open_space(self.clock());
+        self.spaces.push(engine);
+    }
+
+    fn in_space(&mut self, space: u64) -> &mut Engine {
+        self.spaces
+            .iter_mut()
+            .find(|e| e.space() == space)
+            .unwrap_or_else(|| panic!("space {space} not opened"))
+    }
+
+    /// As [`Peer::until`], for an event of `space`'s engine.
+    async fn until_in(&mut self, space: u64, pick: impl Fn(&Event) -> bool) -> Event {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            self.flush().await;
+            if let Some(i) = self
+                .space_events
+                .iter()
+                .position(|(s, e)| *s == space && pick(e))
+            {
+                return self.space_events.remove(i).1;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no matching event in space {space} within 20 s; seen {:?}",
+                self.space_events
+            );
+            self.step(deadline).await;
+        }
+    }
+
+    async fn text_in(&mut self, space: u64, channel: u64, body: &str) -> Text {
+        let Event::Message(m) = self
+            .until_in(
+                space,
+                |e| matches!(e, Event::Message(m) if m.channel == channel && m.text == body),
+            )
+            .await
+        else {
+            unreachable!()
+        };
+        m
+    }
+}
+
+/// The owner of a set-up server, a home account there, starts a group
+/// conversation inviting Bob, who is no member of the community; both
+/// reach its channel. Returns the space and the channel.
+async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64) {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    make_home_account(&server, &owner, "owner").await;
+    let now = owner_peer.clock();
+    owner_peer.engine.create_space(pb::SpaceKind::Group, now);
+    let Event::SpaceCreated { space } = owner_peer
+        .until(|e| matches!(e, Event::SpaceCreated { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let bob = Person::new();
+    let start = Intent::Start {
+        kind: pb::SpaceKind::Group,
+        name: "chat".into(),
+        invitees: vec![(bob.id(), b"for-bob".to_vec())],
+    };
+    owner_peer.open(&owner, space, start);
+    let Event::ChannelReady { channel: chat } = owner_peer
+        .until_in(space, |e| matches!(e, Event::ChannelReady { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    let join = Intent::Join {
+        invite_code: b"for-bob".to_vec(),
+    };
+    bob_peer.open(&bob, space, join);
+    let ready = Event::ChannelReady { channel: chat };
+    alongside(&mut owner_peer, bob_peer.until_in(space, |e| *e == ready)).await;
+    (server, owner, owner_peer, general, bob_peer, space, chat)
+}
+
+#[tokio::test]
+async fn a_group_conversation_carries_texts_apart_from_the_community() {
+    let (_server, _owner, mut owner_peer, general, mut bob_peer, space, chat) =
+        group_conversation().await;
+    assert_eq!(
+        chat, general,
+        "one channel id in both: only the space tells them apart"
+    );
+    let c = owner_peer.in_space(space).community().unwrap();
+    assert_eq!(c.kind, pb::SpaceKind::Group);
+
+    let now = owner_peer.clock();
+    owner_peer.engine.send_text(general, "community only", now);
+    owner_peer.text(general, "community only").await;
+    let now = owner_peer.clock();
+    owner_peer.in_space(space).send_text(chat, "hello Bob", now);
+    owner_peer.text_in(space, chat, "hello Bob").await;
+    alongside(&mut owner_peer, bob_peer.text_in(space, chat, "hello Bob")).await;
+    let now = bob_peer.clock();
+    bob_peer.in_space(space).send_text(chat, "hi", now);
+    alongside(&mut bob_peer, owner_peer.text_in(space, chat, "hi")).await;
+
+    // Neither engine shows the other's texts, even under the same channel id.
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    bob_peer.run_for(Duration::from_millis(500)).await;
+    let shown = |events: &[Event], body: &str| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == body))
+    };
+    let space_events: Vec<Event> = owner_peer
+        .space_events
+        .iter()
+        .chain(&bob_peer.space_events)
+        .map(|(_, e)| e.clone())
+        .collect();
+    assert!(!shown(&space_events, "community only"));
+    assert!(!shown(&owner_peer.events, "hi") && !shown(&owner_peer.events, "hello Bob"));
+    assert!(!shown(&bob_peer.events, "community only"));
+    assert!(!bob_peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn a_conversation_invite_admits_only_the_invitee() {
+    let (server, _owner, mut owner_peer, _general, _bob_peer, space, _chat) =
+        group_conversation().await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, Intent::SignIn).await;
+    let join = Intent::Join {
+        invite_code: b"for-bob".to_vec(),
+    };
+    carol_peer.open(&carol, space, join);
+    alongside(
+        &mut owner_peer,
+        carol_peer.until_in(space, |e| matches!(e, Event::AdmissionRefused { .. })),
+    )
+    .await;
+    assert!(!carol_peer.in_space(space).is_member());
 }

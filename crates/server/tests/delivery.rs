@@ -773,6 +773,7 @@ async fn channel_with_group(owner: &Person, client: &mut Client) -> (u64, Device
 async fn send_only(client: &mut Client, request: Request) {
     let frame = pb::ClientFrame {
         request_id: 9_999,
+        space: 0,
         request: Some(request),
     };
     client

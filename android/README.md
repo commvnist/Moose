@@ -1,0 +1,48 @@
+# ComVOIP for Android
+
+ComVOIP for Android, built with Capacitor from the web app in `web/`.
+
+## How it works
+
+As in the desktop app (`desktop/README.md`), the app shows the web app from
+its own files under the address of the server it talks to, so the page
+works exactly as on the website while its code comes from this signed
+package, never from a server. `AppWebViewClient` answers the app's pages
+and files on those servers; the API, other servers and the WebSocket go to
+the network unchanged. Web links open in the browser.
+
+On first start the app shows a setup page (shared with the desktop app):
+paste an invite link or your server's setup link, or share an invite link
+to ComVOIP from another app. Once a link has done its job, the app opens
+that server at each start. Long-press the app icon for "Servers and
+invites" to open another link or switch to another server you have an
+account on.
+
+The app signs in with a password (OPAQUE: the server never learns it).
+Passkeys in an Android app need each server to publish a Digital Asset
+Links file naming the app and the server to accept the app's origin, so
+the packaged build (`VITE_COMVOIP_PACKAGED=1`) doesn't offer them yet.
+
+Saved data: the account is kept as the website keeps it, encrypted under a
+non-extractable key in the app's private storage, and excluded from
+backups and device transfers. Wrapping that key with the Android Keystore
+(record 0001) needs a bridge from the app to the page this build doesn't
+have.
+
+## Build
+
+Needs Node 24 (the Capacitor command line), Java 21, the Android SDK, and
+what the web app needs to build (see `web/README.md`).
+
+```sh
+(cd ../web && npm ci --ignore-scripts)
+npm ci --ignore-scripts
+npm run apk      # builds the web app, copies it in, and builds native/app/build/outputs/apk/debug/
+```
+
+Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
+Every push that changes the app builds a debug APK in GitHub Actions
+(the `apps` workflow's `comvoip-android-debug` artifact).
+
+`native/app/src/test` holds unit tests for which addresses run as the app
+(`./gradlew testDebugUnitTest`).

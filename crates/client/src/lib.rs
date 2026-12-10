@@ -133,6 +133,14 @@ pub enum Intent {
     },
     /// Join with an invite's secret code.
     Join { invite_code: Vec<u8> },
+    /// Found a conversation in a space this identity made (see
+    /// [`Engine::create_space`]): one text channel named `name`, and an
+    /// invite for each `(identity, code)` that only that identity may use.
+    Start {
+        kind: pb::SpaceKind,
+        name: String,
+        invitees: Vec<(PublicKey, Vec<u8>)>,
+    },
 }
 
 /// What the person should see.
@@ -141,6 +149,11 @@ pub enum Event {
     /// Signed in; `member` is false until a join or founding lands.
     SignedIn {
         member: bool,
+    },
+    /// The server made an empty space for a conversation; found it with
+    /// [`Engine::in_space`] and [`Intent::Start`].
+    SpaceCreated {
+        space: u64,
     },
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
@@ -221,6 +234,7 @@ pub enum ClientError {
 #[derive(Debug)]
 enum Pending {
     Auth,
+    CreateSpace,
     Head,
     Entries,
     Submit(Signed),
@@ -317,6 +331,10 @@ pub struct Engine {
     keys: Keys,
     device: Device,
     server_name: String,
+    /// The log this engine follows: 0 is the server's community, any
+    /// other a conversation hosted beside it. Only space 0's engine signs
+    /// in; the others open their space on the signed-in connection.
+    space: u64,
     intent: Intent,
     signed_in: bool,
     member: bool,
@@ -380,6 +398,7 @@ impl Engine {
             keys,
             device,
             server_name: server_name.to_owned(),
+            space: 0,
             intent,
             signed_in: false,
             member: false,
@@ -411,6 +430,46 @@ impl Engine {
             out: Vec::new(),
             events: Vec::new(),
         })
+    }
+
+    /// An engine for a space other than the community (a conversation),
+    /// which [`Engine::open_space`] opens once space 0's engine has
+    /// signed in on the same connection.
+    pub fn in_space(
+        keys: Keys,
+        server_name: &str,
+        space: u64,
+        intent: Intent,
+    ) -> Result<Self, ClientError> {
+        let mut engine = Self::new(keys, server_name, intent)?;
+        engine.space = space;
+        Ok(engine)
+    }
+
+    pub fn space(&self) -> u64 {
+        self.space
+    }
+
+    /// Opens this engine's space on a connection space 0's engine has
+    /// signed in on; its answer signs this engine in.
+    pub fn open_space(&mut self, now_ms: u64) {
+        self.set_time(now_ms);
+        if self.space != 0 {
+            self.request(Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
+            self.pump();
+        }
+    }
+
+    /// Asks the server for an empty space to found a conversation of
+    /// `kind` in; [`Event::SpaceCreated`] names it. Only home accounts of
+    /// the server may.
+    pub fn create_space(&mut self, kind: pb::SpaceKind, now_ms: u64) {
+        self.set_time(now_ms);
+        self.request(
+            Pending::CreateSpace,
+            Request::CreateSpace(pb::CreateSpace { kind: kind.into() }),
+        );
+        self.pump();
     }
 
     /// This engine's state, to restore with [`Engine::restore`] after a
@@ -729,6 +788,10 @@ impl Engine {
 
     fn receive_frame(&mut self, frame: &[u8]) -> Result<(), ClientError> {
         let frame = pb::ServerFrame::decode(frame).map_err(|_| ClientError::Malformed)?;
+        if frame.space != self.space {
+            // Another space's engine on the same connection takes it.
+            return Ok(());
+        }
         match frame.frame {
             Some(Frame::Challenge(c)) => self.challenged(c),
             Some(Frame::Response(r)) => {
@@ -782,6 +845,7 @@ impl Engine {
             self.out.push(
                 pb::ClientFrame {
                     request_id: id,
+                    space: self.space,
                     request: Some(request.clone()),
                 }
                 .encode_to_vec(),
@@ -827,6 +891,11 @@ impl Engine {
     fn answered(&mut self, pending: Pending, reply: Reply) -> Result<(), ClientError> {
         match (pending, reply) {
             (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
+            (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
+                self.events.push(Event::SpaceCreated {
+                    space: created.space,
+                })
+            }
             (Pending::Head, Reply::Head(head)) => self.join_at(head),
             (Pending::Entries, Reply::Entries(e)) => self.entries(e),
             (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
@@ -918,7 +987,7 @@ impl Engine {
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
             }
-            Pending::Auth | Pending::Head | Pending::Publish => {
+            Pending::Auth | Pending::Head | Pending::Publish | Pending::CreateSpace => {
                 self.fetching_entries = false;
                 self.fail(None, e.message);
             }
@@ -1056,6 +1125,7 @@ impl Engine {
                     Change::Found(pb::Found {
                         name,
                         owner_document: Some(self.keys.document.clone()),
+                        ..Default::default()
                     }),
                 );
                 self.changes.extend([
@@ -1074,12 +1144,48 @@ impl Engine {
                         code_hash: comvoip_core::community::invite_code_hash(&invite_code).to_vec(),
                         expires_at: 0,
                         max_uses: 0,
+                        ..Default::default()
                     }),
                 ]);
                 self.submit(found, claim_token);
             }
+            Intent::Start {
+                kind,
+                name,
+                invitees,
+            } if ready.needs_founding => {
+                let found = sign_entry(
+                    &self.keys.identity,
+                    0,
+                    None,
+                    self.now,
+                    Change::Found(pb::Found {
+                        name: name.clone(),
+                        owner_document: Some(self.keys.document.clone()),
+                        kind: kind.into(),
+                    }),
+                );
+                self.changes
+                    .push_back(Change::CreateChannel(pb::CreateChannel {
+                        kind: pb::ChannelKind::Text.into(),
+                        name,
+                        ..Default::default()
+                    }));
+                for (identity, code) in invitees {
+                    self.changes
+                        .push_back(Change::CreateInvite(pb::CreateInvite {
+                            code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
+                            invitee: identity.to_vec(),
+                            ..Default::default()
+                        }));
+                }
+                self.submit(found, String::new());
+            }
             Intent::Found { .. } => self.events.push(Event::AdmissionRefused {
                 message: "This server is already set up. Ask its owner for an invite.".into(),
+            }),
+            Intent::Start { .. } => self.events.push(Event::AdmissionRefused {
+                message: "This conversation was already set up.".into(),
             }),
             Intent::Join { .. } => self.request(Pending::Head, Request::GetHead(pb::GetHead {})),
             Intent::SignIn => {}
@@ -2323,6 +2429,34 @@ mod tests {
         Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
     }
 
+    #[test]
+    fn a_conversations_engine_takes_only_its_own_spaces_frames() {
+        let mut e = engine();
+        e.space = 5;
+        e.open_space(T0);
+        let (frames, _) = e.take();
+        let open = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+        assert_eq!(open.space, 5);
+        let ready = |space| {
+            pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id: open.request_id,
+                    result: Some(Reply::Ready(pb::Ready {
+                        member: true,
+                        ..Default::default()
+                    })),
+                })),
+                space,
+            }
+            .encode_to_vec()
+        };
+        // The community's answer to a request of the same number.
+        e.receive(&ready(0), T0).unwrap();
+        assert!(!e.take().1.contains(&Event::SignedIn { member: true }));
+        e.receive(&ready(5), T0).unwrap();
+        assert!(e.take().1.contains(&Event::SignedIn { member: true }));
+    }
+
     fn head_requests(engine: &mut Engine, n: usize) {
         for _ in 0..n {
             engine.request(Pending::Head, Request::GetHead(pb::GetHead {}));
@@ -2407,6 +2541,7 @@ mod tests {
                     reference: String::new(),
                 })),
             })),
+            space: 0,
         };
         e.receive(&refusal.encode_to_vec(), T0 + 10).unwrap();
         let (frames, events) = e.take();

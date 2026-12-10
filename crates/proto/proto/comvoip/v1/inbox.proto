@@ -1,0 +1,47 @@
+syntax = "proto3";
+
+// A person's home inbox: friend requests, their answers and invitations
+// to conversations, posted by other people's apps to the recipient's
+// home server (POST /v1/inbox/{name}) and fetched by the recipient's
+// devices.
+package comvoip.v1;
+
+import "comvoip/v1/community.proto";
+import "comvoip/v1/identity.proto";
+
+// Signed by the sender's identity key (context "comvoip.v1 inbox-item").
+message InboxItem {
+  // 16 random bytes, kept across retries so the server stores one item.
+  bytes id = 1;
+  // The sender's identity document; its identity key signs this item.
+  Signed sender_document = 2;
+  // The recipient's identity key, 32 bytes.
+  bytes recipient = 3;
+  // Unix seconds; the server refuses an item over 5 minutes from its clock.
+  uint64 sent_at = 4;
+  oneof kind {
+    FriendRequest friend_request = 5;
+    FriendAccept friend_accept = 6;
+    ConversationInvite conversation_invite = 7;
+  }
+}
+
+message FriendRequest {
+  // Whether the sender wants direct conversations hosted on its home.
+  bool dms_at_home = 1;
+}
+
+message FriendAccept {
+  bool dms_at_home = 1;
+}
+
+// An invite, bound to the recipient, to a conversation hosted on `host`.
+message ConversationInvite {
+  string host = 1;
+  uint64 space = 2;
+  // The hash of the conversation's founding entry, which the joiner pins.
+  bytes root = 3;
+  bytes invite_code = 4;
+  SpaceKind kind = 5;
+  string name = 6;
+}

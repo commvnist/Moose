@@ -19,7 +19,11 @@ function unb64(text: string): Uint8Array<ArrayBuffer> {
 
 /// Whether this browser could make a passkey that unlocks a vault: false
 /// when it says it can't, true when it says it can or doesn't say.
+/// The desktop and Android apps (built with VITE_COMVOIP_PACKAGED=1) use
+/// passwords: their platforms tie passkeys to domains an app must declare
+/// ahead, which self-hosted servers can't be (desktop/README.md).
 export async function passkeysLikely(): Promise<boolean> {
+  if (import.meta.env.VITE_COMVOIP_PACKAGED === "1") return false;
   if (typeof PublicKeyCredential === "undefined" || !navigator.credentials) return false;
   const withCapabilities = PublicKeyCredential as unknown as {
     getClientCapabilities?: () => Promise<Record<string, boolean>>;

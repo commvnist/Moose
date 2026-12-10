@@ -8,9 +8,14 @@
 //! permissions, and none of them trusts another's account of it.
 //!
 //! Limits: names 1 to 100 characters, topics up to 1,024, nicknames up to
-//! 32, 250 roles, 500 categories and channels together, 10,000 members (each
-//! refused with [`EntryError::Limit`]); entries up to 16 KiB (refused with
+//! 32, 250 roles, 500 categories and channels together, 10,000 members (2
+//! in a direct conversation, 10 in a group; each refused with
+//! [`EntryError::Limit`]); entries up to 16 KiB (refused with
 //! [`EntryError::TooLarge`]).
+//!
+//! A log is a community or a conversation ([`pb::SpaceKind`], set by its
+//! founding entry). A conversation caps its members, and its owner may
+//! leave: ownership passes to the remaining member who joined first.
 //!
 //! The log is never pruned, so the entries a client sends repeatedly by
 //! mistake are refused when they would change nothing: revoking a revoked
@@ -132,6 +137,10 @@ pub struct Member {
     pub roles: BTreeSet<Id>,
     pub nickname: String,
     pub joined_at: u64,
+    /// The log sequence of the entry that made this member: its Found or
+    /// Join. Unlike `joined_at`, which a joiner may set equal to the entry
+    /// before, it orders members by when they joined.
+    pub joined_sequence: u64,
     pub timeout_until: u64,
     pub identity: KnownIdentity,
 }
@@ -145,6 +154,8 @@ pub struct Invite {
     pub revoked: bool,
     /// The sequence of the entry that created it.
     pub created: u64,
+    /// The only identity that may join with it, when it names one.
+    pub invitee: Option<PublicKey>,
 }
 
 /// What applying an entry changed that callers act on beyond reading state
@@ -183,6 +194,7 @@ pub struct Applied {
 /// The state a community's log replays to.
 #[derive(Clone, Debug)]
 pub struct Community {
+    pub kind: pb::SpaceKind,
     pub root_hash: Hash,
     pub head_sequence: u64,
     pub head_hash: Hash,
@@ -267,6 +279,20 @@ pub fn sign_entry(
 }
 
 impl Community {
+    /// Whether this log is a direct or group conversation.
+    pub fn is_conversation(&self) -> bool {
+        self.kind != pb::SpaceKind::Community
+    }
+
+    /// The most members this log may have.
+    pub fn member_limit(&self) -> usize {
+        match self.kind {
+            pb::SpaceKind::Community => MAX_MEMBERS,
+            pb::SpaceKind::Direct => 2,
+            pb::SpaceKind::Group => 10,
+        }
+    }
+
     /// Starts a community from its founding entry.
     pub fn found(signed: &Signed) -> Result<(Self, Applied), EntryError> {
         let (entry, author) = open_entry(signed)?;
@@ -277,6 +303,7 @@ impl Community {
             return Err(EntryError::NotFounding);
         }
         check_text(&found.name, 1, MAX_NAME, "name")?;
+        let kind = pb::SpaceKind::try_from(found.kind).map_err(|_| EntryError::Malformed)?;
         let document = found.owner_document.as_ref().ok_or(EntryError::Malformed)?;
         let identity = KnownIdentity::first_seen(document)?;
         if identity.current_key() != author {
@@ -303,11 +330,13 @@ impl Community {
                 roles: BTreeSet::new(),
                 nickname: String::new(),
                 joined_at: entry.created_at,
+                joined_sequence: 0,
                 timeout_until: 0,
                 identity,
             },
         );
         let community = Community {
+            kind,
             root_hash: hash,
             head_sequence: 0,
             head_hash: hash,
@@ -947,6 +976,9 @@ impl Community {
                         uses: 0,
                         revoked: false,
                         created: cx.sequence,
+                        invitee: (!c.invitee.is_empty())
+                            .then(|| key(&c.invitee))
+                            .transpose()?,
                     },
                 );
                 Ok(Effect::None)
@@ -981,7 +1013,7 @@ impl Community {
                 if self.retired.contains(&author) {
                     return Err(EntryError::Invalid("this key was rotated away from"));
                 }
-                if self.members.len() >= MAX_MEMBERS {
+                if self.members.len() >= self.member_limit() {
                     return Err(EntryError::Limit("members"));
                 }
                 let document = c.identity_document.as_ref().ok_or(EntryError::Malformed)?;
@@ -1013,6 +1045,9 @@ impl Community {
                     if disputed_at.is_some_and(|at| invite.created <= at) {
                         return Err(EntryError::Identity(IdentityError::Disputed));
                     }
+                    if invite.invitee.is_some_and(|invitee| invitee != author) {
+                        return Err(EntryError::Invalid("the invite is for someone else"));
+                    }
                     Some(hash)
                 };
                 if let Some(hash) = invite {
@@ -1024,6 +1059,7 @@ impl Community {
                         roles: BTreeSet::new(),
                         nickname: String::new(),
                         joined_at: cx.time,
+                        joined_sequence: cx.sequence,
                         timeout_until: 0,
                         identity,
                     },
@@ -1032,10 +1068,19 @@ impl Community {
             }
             PbChange::Leave(_) => {
                 self.require_member(&author)?;
-                if author == self.owner {
+                if author == self.owner && !self.is_conversation() {
                     return Err(EntryError::Invalid("the owner cannot leave"));
                 }
                 self.members.remove(&author);
+                if author == self.owner {
+                    // Ownership passes to the member who joined first; with
+                    // nobody left, the space is empty and awaits deletion.
+                    if let Some((&next, _)) =
+                        self.members.iter().min_by_key(|(_, m)| m.joined_sequence)
+                    {
+                        self.owner = next;
+                    }
+                }
                 Ok(Effect::MemberRemoved {
                     member: author,
                     banned: false,

@@ -10,6 +10,7 @@ pub mod community;
 pub mod encryption;
 pub mod gossip;
 pub mod identity;
+pub mod inbox;
 pub mod keys;
 pub mod permissions;
 mod sealed_box;

@@ -175,6 +175,10 @@ pub struct Client {
     pub socket: Socket,
     pub next_id: u64,
     pub events: Vec<pb::Event>,
+    /// The space requests name (0: the community).
+    pub space: u64,
+    /// The space of every frame received, in order.
+    pub frame_spaces: Vec<u64>,
 }
 
 impl Client {
@@ -201,6 +205,8 @@ impl Client {
             socket,
             next_id: 1,
             events: Vec::new(),
+            space: 0,
+            frame_spaces: Vec::new(),
         };
         let Frame::Challenge(challenge) = client.frame().await else {
             panic!("expected a challenge first")
@@ -264,10 +270,9 @@ impl Client {
                 other => panic!("expected a binary frame, got {other:?}"),
             }
         };
-        pb::ServerFrame::decode(bytes.as_ref())
-            .unwrap()
-            .frame
-            .unwrap()
+        let frame = pb::ServerFrame::decode(bytes.as_ref()).unwrap();
+        self.frame_spaces.push(frame.space);
+        frame.frame.unwrap()
     }
 
     /// Sends a request and returns its reply, keeping events that arrive
@@ -277,6 +282,7 @@ impl Client {
         self.next_id += 1;
         let frame = pb::ClientFrame {
             request_id: id,
+            space: self.space,
             request: Some(request),
         };
         self.socket
@@ -402,6 +408,7 @@ pub fn found(owner: &Person) -> Signed {
     let change = Change::Found(pb::Found {
         name: "Friends".into(),
         owner_document: Some(owner.document(1, vec![])),
+        ..Default::default()
     });
     sign_entry(&owner.identity, 0, None, now(), change)
 }
@@ -411,6 +418,7 @@ pub fn invite(code: &[u8]) -> Change {
         code_hash: invite_code_hash(code).to_vec(),
         expires_at: 0,
         max_uses: 0,
+        ..Default::default()
     })
 }
 
@@ -438,4 +446,62 @@ pub async fn founded_with(configure: impl FnOnce(&mut Config)) -> (TestServer, P
         .await
         .unwrap();
     (server, owner, client)
+}
+
+/// Makes `person`, signed in here at least once, a home account of
+/// `server`, as registering would.
+pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
+    sqlx::query("INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ($1, $2, $3)")
+        .bind(name)
+        .bind(person.id().as_bytes().as_slice())
+        .bind(name.as_bytes())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+impl Client {
+    /// Asks for an empty space of `kind`, on space 0.
+    pub async fn create_space(&mut self, kind: pb::SpaceKind) -> Result<u64, pb::Error> {
+        let at = self.space;
+        self.space = 0;
+        let reply = self
+            .request(Request::CreateSpace(pb::CreateSpace { kind: kind.into() }))
+            .await;
+        self.space = at;
+        reply.map(|r| match r {
+            Reply::SpaceCreated(c) => c.space,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    /// Opens `space` and directs requests there from now on.
+    pub async fn open_space(&mut self, space: u64) -> Result<pb::Ready, pb::Error> {
+        self.space = space;
+        self.request(Request::OpenSpace(pb::OpenSpace {}))
+            .await
+            .map(|r| match r {
+                Reply::Ready(ready) => ready,
+                other => panic!("unexpected reply {other:?}"),
+            })
+    }
+}
+
+/// The founding entry of a conversation of `kind`.
+pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
+    let change = Change::Found(pb::Found {
+        name: "Chat".into(),
+        owner_document: Some(owner.document(1, vec![])),
+        kind: kind.into(),
+    });
+    sign_entry(&owner.identity, 0, None, now(), change)
+}
+
+/// An invite only `invitee` may use.
+pub fn invite_for(code: &[u8], invitee: &Person) -> Change {
+    Change::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        invitee: invitee.id().to_vec(),
+        ..Default::default()
+    })
 }

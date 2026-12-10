@@ -50,6 +50,14 @@ enum JoinPolicy {
   JOIN_POLICY_OPEN = 1;
 }
 
+// What a log is: the server's community (space 0), or a conversation
+// hosted beside it, which caps its members and lets its owner leave.
+enum SpaceKind {
+  SPACE_KIND_COMMUNITY = 0;
+  SPACE_KIND_DIRECT = 1; // at most 2 members
+  SPACE_KIND_GROUP = 2;  // at most 10 members
+}
+
 enum ChannelKind {
   CHANNEL_KIND_TEXT = 0;
   CHANNEL_KIND_VOICE = 1;
@@ -59,6 +67,7 @@ enum ChannelKind {
 message Found {
   string name = 1;
   Signed owner_document = 2; // the owner's identity document
+  SpaceKind kind = 3;
 }
 
 message SetCommunity {
@@ -157,6 +166,7 @@ message CreateInvite {
   bytes code_hash = 1; // SHA-256 of the secret code
   uint64 expires_at = 2; // 0: never
   uint32 max_uses = 3;   // 0: unlimited
+  bytes invitee = 4;     // an identity key: only it may join with this invite; empty: anyone
 }
 
 message RevokeInvite {

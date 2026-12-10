@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'" />
+    <title>ComVOIP</title>
+    <link rel="stylesheet" href="setup.css" />
+    <script type="module" src="setup.js"></script>
+  </head>
+  <body>
+    <main>
+      <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
+        <rect x="2" y="2" width="44" height="44" rx="14" class="logo-bg" />
+        <path d="M14 18h20a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4H22l-6 5v-5h-2a4 4 0 0 1-4-4v-8a4 4 0 0 1 4-4z" class="logo-fg" />
+      </svg>
+      <h1>Welcome to ComVOIP</h1>
+      <p class="muted">Paste the invite link someone sent you, or the setup link of your own server.</p>
+      <form>
+        <label for="link">Invite or setup link</label>
+        <input id="link" name="link" placeholder="https://chat.example/invite#…" autocomplete="off" spellcheck="false" autofocus />
+        <p id="error" role="alert" hidden></p>
+        <button type="submit">Continue</button>
+      </form>
+      <section id="servers" hidden>
+        <h2>Your servers</h2>
+        <ul></ul>
+      </section>
+    </main>
+  </body>
+</html>
