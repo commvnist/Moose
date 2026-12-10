@@ -8,8 +8,8 @@
 //! Connect), removes at once any device the log no longer entitles, and
 //! after 10 seconds any device that left the room. The device at the
 //! lowest leaf commits; another commits only once a needed change has
-//! waited 3 seconds. A device not added within 10 seconds of finding a
-//! live group, or that refuses a commit, or whose removal of a device the
+//! waited 3 seconds. A device in the room but not added within 10 seconds
+//! of finding a live group, or that refuses a commit, or whose removal of a device the
 //! log no longer entitles isn't ordered within 3 seconds, starts a group
 //! replacing it. The lowest leaf also commits an empty update every 5
 //! minutes.
@@ -36,6 +36,9 @@ pub const COMMIT_WAIT_MS: u64 = 3_000;
 pub const UPDATE_EVERY_MS: u64 = 300_000;
 /// Call key packages published at a time.
 const CALL_KEY_PACKAGES: usize = 5;
+/// How long a device whose call package couldn't be claimed waits before
+/// it is tried again, and how long a refused commit waits before the next.
+const CALL_RETRY_MS: u64 = COMMIT_WAIT_MS;
 
 /// One member's frame key in a call's current epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,8 +60,12 @@ pub(crate) struct Call {
     /// The group starts a replacement: its first commit is sent even with
     /// nothing to add, so the server orders it.
     replacing: bool,
-    /// Devices LiveKit lists in the room, as the app last said.
+    /// Devices LiveKit lists in the room, as the app last said, this one
+    /// left out.
     room: BTreeSet<PublicKey>,
+    /// LiveKit lists this device in the room: only then does its wait to
+    /// be added count, since members add only devices in the room.
+    in_room: bool,
     /// Devices that left the room, with when (ms).
     left: BTreeMap<PublicKey, u64>,
     /// Since when (ms) this device has had no group while the call has a
@@ -77,10 +84,35 @@ pub(crate) struct Call {
     again: bool,
     sent_commit: Option<Vec<u8>>,
     claims: BTreeMap<PublicKey, Option<Vec<u8>>>,
+    /// Devices whose call package couldn't be claimed, with when (ms).
+    unclaimable: BTreeMap<PublicKey, u64>,
+    /// No commit is sent before this time (ms): the server refused the
+    /// last one.
+    retry_at: Option<u64>,
     /// The members whose keys were last given out, for telling who left.
     keyed: BTreeSet<PublicKey>,
     /// Devices the log no longer entitles were reported held.
     told_unentitled: BTreeSet<PublicKey>,
+}
+
+impl Call {
+    /// When this call next has something to do on its own (Unix ms): no
+    /// sooner than a refused commit's retry time.
+    fn wakeup(&self) -> Option<u64> {
+        let in_group = self.group.is_some();
+        let due = [
+            self.waiting_since.map(|t| t + ADD_WAIT_MS),
+            self.need_since.map(|t| t + COMMIT_WAIT_MS),
+            self.removal_since.map(|t| t + COMMIT_WAIT_MS),
+            in_group.then_some(self.epoch_ms + UPDATE_EVERY_MS),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.left.values().map(|t| t + LEFT_GRACE_MS))
+        .chain(self.unclaimable.values().map(|t| t + CALL_RETRY_MS))
+        .min()?;
+        Some(self.retry_at.map_or(due, |r| due.max(r)))
+    }
 }
 
 impl Engine {
@@ -124,6 +156,10 @@ impl Engine {
             call.left.remove(back);
         }
         call.room = room;
+        call.in_room = devices.contains(&me);
+        if !call.in_room {
+            call.waiting_since = None;
+        }
         self.sync_call(channel);
         self.pump();
     }
@@ -242,21 +278,7 @@ impl Engine {
 
     /// When a call next has something to do on its own (Unix ms).
     pub(crate) fn calls_wakeup(&self) -> Option<u64> {
-        self.calls
-            .values()
-            .flat_map(|call| {
-                let in_group = call.group.is_some();
-                [
-                    call.waiting_since.map(|t| t + ADD_WAIT_MS),
-                    call.need_since.map(|t| t + COMMIT_WAIT_MS),
-                    call.removal_since.map(|t| t + COMMIT_WAIT_MS),
-                    in_group.then_some(call.epoch_ms + UPDATE_EVERY_MS),
-                ]
-                .into_iter()
-                .flatten()
-                .chain(call.left.values().map(|t| t + LEFT_GRACE_MS))
-            })
-            .min()
+        self.calls.values().filter_map(Call::wakeup).min()
     }
 
     /// Lets time pass for calls: those with something due go on.
@@ -265,16 +287,7 @@ impl Engine {
         let due: Vec<Id> = self
             .calls
             .iter()
-            .filter(|(_, call)| {
-                let in_group = call.group.is_some();
-                call.waiting_since.is_some_and(|t| t + ADD_WAIT_MS <= now)
-                    || call.need_since.is_some_and(|t| t + COMMIT_WAIT_MS <= now)
-                    || call
-                        .removal_since
-                        .is_some_and(|t| t + COMMIT_WAIT_MS <= now)
-                    || (in_group && call.epoch_ms + UPDATE_EVERY_MS <= now)
-                    || call.left.values().any(|t| t + LEFT_GRACE_MS <= now)
-            })
+            .filter(|(_, call)| call.wakeup().is_some_and(|t| t <= now))
             .map(|(id, _)| *id)
             .collect();
         for channel in due {
@@ -361,6 +374,7 @@ impl Engine {
                 call.unordered = false;
                 call.replacing = false;
                 call.need_since = None;
+                call.retry_at = None;
                 call.epoch_ms = now;
                 call.busy = false;
                 self.give_keys(channel)?;
@@ -415,7 +429,14 @@ impl Engine {
                         self.sync_call(channel);
                     }
                     ErrorCode::NotPermitted => self.leave_with(channel, &e.message),
-                    _ => self.fail(Some(channel), e.message),
+                    _ => {
+                        // Tried again after a pause, not at once.
+                        let now = self.now_ms;
+                        if let Some(call) = self.calls.get_mut(&channel) {
+                            call.retry_at = Some(now + CALL_RETRY_MS);
+                        }
+                        self.fail(Some(channel), e.message)
+                    }
                 }
             }
             _ => return Err(ClientError::Malformed),
@@ -436,6 +457,7 @@ impl Engine {
         let mut refused = false;
         let mut lost = false;
         let mut behind = false;
+        let mut merged_own = false;
         for commit in &page.commits {
             let Some(g) = group.as_mut() else { break };
             if commit.epoch < g.epoch() {
@@ -448,10 +470,11 @@ impl Engine {
                 // This device's own commit, whose answer was lost.
                 g.merge_own_commit(&self.call_device)?;
                 moved = true;
+                merged_own = true;
                 continue;
             }
             let same_group = commit_frame(&commit.commit).is_some_and(|(id, _)| id == g.group_id());
-            if !same_group || unordered {
+            if !same_group || (unordered && !merged_own) {
                 // Another device's group (or its own start of one at the
                 // same id) was ordered first: this one is over.
                 lost = true;
@@ -477,10 +500,14 @@ impl Engine {
         }
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
-        if lost {
+        if lost || merged_own {
             call.unordered = false;
             call.replacing = false;
             call.sent_commit = None;
+        }
+        if merged_own {
+            call.need_since = None;
+            call.retry_at = None;
         }
         // Removed from the group: wait for the next welcome, or start
         // again if none comes.
@@ -512,8 +539,11 @@ impl Engine {
                 // someone to add.
                 return self.start_call_group(channel, page.epoch, &readers, false);
             }
-            let waited = *call.waiting_since.get_or_insert(now);
-            if now >= waited + ADD_WAIT_MS {
+            if !call.in_room {
+                call.waiting_since = None;
+            }
+            let waited = call.in_room.then(|| *call.waiting_since.get_or_insert(now));
+            if waited.is_some_and(|t| now >= t + ADD_WAIT_MS) {
                 return self.replace_call_group(channel, page.epoch, &readers);
             }
             let mut candidates: Vec<u64> = page
@@ -662,9 +692,9 @@ impl Engine {
     fn plan_call_commit(&mut self, channel: Id, readers: &Readers) -> Result<(), ClientError> {
         let target = self.call_target(channel, readers);
         let now = self.now_ms;
-        let unclaimable = &self.unclaimable;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         call.left.retain(|_, t| now < *t + LEFT_GRACE_MS);
+        call.unclaimable.retain(|_, t| now < *t + CALL_RETRY_MS);
         let Some(group) = call.group.as_ref() else {
             {
                 self.call_idle(channel);
@@ -684,7 +714,7 @@ impl Engine {
         let to_add: Vec<PublicKey> = target
             .devices
             .keys()
-            .filter(|d| !members.contains(*d) && !unclaimable.contains_key(*d))
+            .filter(|d| !members.contains(*d) && !call.unclaimable.contains_key(*d))
             .copied()
             .collect();
         let update_due = !call.unordered && now >= call.epoch_ms + UPDATE_EVERY_MS;
@@ -707,7 +737,10 @@ impl Engine {
                     devices: unentitled.iter().copied().collect(),
                 });
             }
-            if now >= since + COMMIT_WAIT_MS && !call.unordered {
+            if now >= since + COMMIT_WAIT_MS
+                && !call.unordered
+                && call.retry_at.is_none_or(|t| now >= t)
+            {
                 let epoch = group.epoch();
                 return self.replace_call_group(channel, epoch, readers);
             }
@@ -721,7 +754,8 @@ impl Engine {
             }
         }
         let since = *call.need_since.get_or_insert(now);
-        if lowest != Some(mine) && now < since + COMMIT_WAIT_MS {
+        let paused = call.retry_at.is_some_and(|t| now < t);
+        if paused || (lowest != Some(mine) && now < since + COMMIT_WAIT_MS) {
             {
                 self.call_idle(channel);
                 return Ok(());
@@ -753,7 +787,11 @@ impl Engine {
             return Ok(());
         };
         if let Some(slot) = call.claims.get_mut(&device) {
-            // A device with no call package yet is added once it has one.
+            // A device with no call package yet is tried again after a
+            // pause, and added once it has one.
+            if package.is_none() {
+                call.unclaimable.insert(device, self.now_ms);
+            }
             *slot = Some(package.unwrap_or_default());
         }
         if call.claims.values().any(Option::is_none) {

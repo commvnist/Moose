@@ -2582,8 +2582,14 @@ async fn a_device_the_room_does_not_list_is_never_added() {
     .await;
     both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
     let carol_device = carol_peer.device_key();
-    let run = Duration::from_secs(4);
-    alongside(&mut owner_peer, bob_peer.run_for(run)).await;
+    // Past the wait to be added: carol, whom LiveKit doesn't list, never
+    // replaces the group the others share.
+    let run = Duration::from_millis(comvoip_client::ADD_WAIT_MS + 5_000);
+    alongside(
+        &mut owner_peer,
+        alongside(&mut bob_peer, carol_peer.run_for(run)),
+    )
+    .await;
     for peer in [&owner_peer, &bob_peer] {
         assert!(
             !peer
@@ -2592,6 +2598,13 @@ async fn a_device_the_room_does_not_list_is_never_added() {
                 .any(|e| matches!(e, Event::CallKeys { keys, .. }
                 if keys.iter().any(|k| k.device == carol_device))),
             "no key is ever given for a device outside the room"
+        );
+        assert!(
+            !peer
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::CallKeys { keys, .. } if keys.is_empty())),
+            "the call's group was never replaced from under its members"
         );
     }
 }
@@ -2729,6 +2742,100 @@ async fn no_call_group_reaches_saved_state() {
                 .iter()
                 .any(|e| e.key.windows(call_id.len()).any(|w| w == call_id)),
             "a call group's state was saved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_call_group_started_by_a_commit_whose_answer_was_lost_is_kept() {
+    let (server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;
+    owner_peer.join_call(voice).await;
+    alongside(&mut owner_peer, bob_peer.join_call(voice)).await;
+    let room = [owner_peer.device_key(), bob_peer.device_key()];
+    // Only the owner hears of the room, so its commit starts the group;
+    // the connection drops before that commit's answer.
+    owner_peer.room(voice, &room);
+    'sent: loop {
+        let (frames, events) = owner_peer.engine.take();
+        owner_peer.events.extend(events);
+        for frame in frames {
+            let commit = matches!(
+                pb::ClientFrame::decode(frame.as_slice()).unwrap().request,
+                Some(Request::SubmitCommit(ref c)) if c.call
+            );
+            owner_peer
+                .socket
+                .send(WsMessage::Binary(frame.into()))
+                .await
+                .unwrap();
+            if commit {
+                break 'sent;
+            }
+        }
+        let message = owner_peer.socket.next().await.unwrap().unwrap();
+        if let WsMessage::Binary(bytes) = message {
+            owner_peer
+                .engine
+                .receive(&bytes, owner_peer.clock())
+                .unwrap();
+        }
+    }
+    owner_peer.socket.close(None).await.unwrap();
+    // The server orders it all the same.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    owner_peer.engine.disconnected();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    owner_peer.socket = socket;
+    bob_peer.room(voice, &room);
+    let (shared, _) = alongside(&mut bob_peer, owner_peer.keys_for(voice, &room)).await;
+    alongside(&mut owner_peer, bob_peer.keys_for(voice, &room)).await;
+    // Five minutes on, the group moves by an empty update; the owner
+    // follows it rather than taking it for a rival group.
+    owner_peer.clock_ahead_ms = comvoip_client::UPDATE_EVERY_MS + 1_000;
+    bob_peer.clock_ahead_ms = comvoip_client::UPDATE_EVERY_MS + 1_000;
+    let next = alongside(&mut bob_peer, async {
+        owner_peer
+            .until(|e| {
+                matches!(e, Event::CallKeys { epoch, keys, .. }
+                    if *epoch > shared || keys.is_empty())
+            })
+            .await
+    })
+    .await;
+    let Event::CallKeys { epoch, keys, .. } = next else {
+        unreachable!()
+    };
+    assert_eq!(
+        (epoch, keys.len()),
+        (shared + 1, 2),
+        "the owner moved with the group, keeping both members"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_call_commit_is_tried_again_only_after_a_pause() {
+    let (_server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;
+    both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
+    // Every later commit is refused, and the 5-minute update is due.
+    for peer in [&mut owner_peer, &mut bob_peer] {
+        peer.double.withhold_call_updates = true;
+        peer.clock_ahead_ms = comvoip_client::UPDATE_EVERY_MS + 1_000;
+        peer.events.clear();
+    }
+    let run = Duration::from_secs(10);
+    alongside(&mut owner_peer, bob_peer.run_for(run)).await;
+    for peer in [&owner_peer, &bob_peer] {
+        let refused = peer
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == voice))
+            .count();
+        // One try, then at most one every 3 s.
+        assert!(
+            (1..=1 + 10_000 / comvoip_client::COMMIT_WAIT_MS as usize).contains(&refused),
+            "{refused} refused commits in 10 s"
         );
     }
 }
