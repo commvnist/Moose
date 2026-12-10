@@ -1855,6 +1855,9 @@ async function serve(request: Request): Promise<unknown> {
       saved.friends = JSON.parse(
         mark_entry(JSON.stringify(saved.friends), "identity", request.identity, false, Date.now(), "{}"),
       ) as FriendEntry[];
+      // An ask kept after their group invite would otherwise accept their
+      // next request on its own.
+      delete saved.asked[request.identity];
       await persist();
       void syncVault("friends");
       push();

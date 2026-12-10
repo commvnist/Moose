@@ -610,6 +610,15 @@ test.describe.serial("a community from its setup link", () => {
       (url) => url.host === DOMAIN_B,
       (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
     );
+    const inboxB = () =>
+      Number(
+        execFileSync("psql", [databaseUrl(`${DB}_b`), "-tAc", "SELECT count(*) FROM inbox_items WHERE recipient = 'bea' AND NOT deleted"])
+          .toString()
+          .trim(),
+      );
+    // Bea's inbox starts empty, so the two items waited for below can only
+    // be Sam's and Finn's requests.
+    await expect.poll(inboxB, { timeout: 30_000 }).toBe(0);
     await sam.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await sam.getByLabel("Add a friend by their address").fill("bea@b.localhost");
     await sam.getByRole("button", { name: "Send request" }).click();
@@ -627,12 +636,6 @@ test.describe.serial("a community from its setup link", () => {
     await finn.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await finn.getByLabel("Add a friend by their address").fill("bea@b.localhost");
     await finn.getByRole("button", { name: "Send request" }).click();
-    const inboxB = () =>
-      Number(
-        execFileSync("psql", [databaseUrl(`${DB}_b`), "-tAc", "SELECT count(*) FROM inbox_items WHERE recipient = 'bea' AND NOT deleted"])
-          .toString()
-          .trim(),
-      );
     await expect.poll(inboxB, { timeout: 30_000 }).toBe(2);
     await erin.getByRole("button", { name: "Start a group" }).click();
     const second = erin.getByRole("dialog", { name: "Start a group" });
