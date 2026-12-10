@@ -1,10 +1,10 @@
 // Which members' sound and pictures this device plays during a call.
 //
-// LiveKit decrypts a remote track's frames only when the track's
-// published info marks it end-to-end encrypted; a track marked
-// unencrypted passes through untouched. That mark comes from the call
-// server, so a call server could otherwise play any sound or picture it
-// likes under a member's name.
+// The call worker (callWorker.ts) decrypts every received track with
+// the call's keys, whatever the call server marks. A track the call
+// server marks unencrypted still stays muted and unshown, so what plays
+// matches the warning; and only devices the call's group holds and the
+// log still entitles play.
 
 /// Whether media another device sends may play here: only a track
 /// marked encrypted, from a device the call's group holds and the log

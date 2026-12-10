@@ -5,7 +5,10 @@
 // as it arrives. The call server could therefore flip a member's mark and
 // have its own frames play under that member's name until the app next
 // notices. Every member of a ComVOIP call encrypts what it sends, so here
-// each received frame must decrypt with the call's keys or it is dropped.
+// each received frame must decrypt with the call's keys or it is dropped;
+// LiveKit still passes on empty frames and its fixed blank frames (an 8x8
+// black VP8 keyframe, 2x2 H.264, Opus silence) carrying the trailer the
+// call server names at join, which show nothing of anyone's.
 //
 // The worker's messages and transform options are LiveKit's internal
 // protocol between its page code and its worker, read from
