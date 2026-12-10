@@ -56,6 +56,9 @@ pub struct CommunityService {
     /// the sweep's delete, so no such write lands in a deleted space.
     /// Taken before the state lock wherever both are held.
     writes: RwLock<()>,
+    /// Set once what writes here stored for a space another process
+    /// deleted is gone too.
+    purged: std::sync::atomic::AtomicBool,
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -145,6 +148,7 @@ impl CommunityService {
             views: std::sync::RwLock::new(tracker),
             events,
             deleted: std::sync::atomic::AtomicBool::new(false),
+            purged: std::sync::atomic::AtomicBool::new(false),
             writes: RwLock::new(()),
         })
     }
@@ -235,6 +239,8 @@ impl CommunityService {
             sqlx::query(delete).bind(space).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        self.purged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.deleted
             .store(true, std::sync::atomic::Ordering::Relaxed);
         // Other processes drop it at once rather than at their next beat.
@@ -327,6 +333,33 @@ impl CommunityService {
         }
         let mut guard = self.state.write().await;
         self.sync_locked(&mut guard).await
+    }
+
+    /// Once another process deleted this space, deletes what writes here
+    /// that passed their checks just before stored for it. Waits for
+    /// those writes, so never call it holding the write gate.
+    pub async fn purge_if_deleted_elsewhere(&self) -> Result<(), ServerError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.is_deleted() || self.purged.load(Relaxed) {
+            return Ok(());
+        }
+        let _writes = self.writes.write().await;
+        let mut tx = self.pool.begin().await?;
+        for delete in [
+            "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM key_packages WHERE space = $1",
+            "DELETE FROM attestations WHERE space = $1",
+            "DELETE FROM member_presence WHERE space = $1",
+        ] {
+            sqlx::query(delete)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        self.purged.store(true, Relaxed);
+        Ok(())
     }
 
     /// Whether the sweep, here or on another process, deleted this space.

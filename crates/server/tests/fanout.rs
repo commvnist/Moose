@@ -654,3 +654,46 @@ async fn a_conversation_deleted_through_one_process_is_gone_through_the_other() 
         ErrorCode::NotFound
     );
 }
+
+#[tokio::test]
+async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is_cleared() {
+    let (a, b, owner, mut owner_on_a) = two_processes().await;
+    make_home_account(&a, &owner, "owner").await;
+    let space = owner_on_a
+        .create_space(pb::SpaceKind::Direct)
+        .await
+        .unwrap();
+    let (mut owner_on_b, _) = Client::login(&b, &owner).await;
+    owner_on_b.open_space(space).await.unwrap();
+    sqlx::query("UPDATE spaces SET created_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    a.app.spaces.sweep().await.unwrap();
+    // A write on b that passed its checks before b learned of the delete.
+    sqlx::query("INSERT INTO key_packages (space, device_key, package) VALUES ($1, $2, $3)")
+        .bind(space as i64)
+        .bind([7u8; 32].as_slice())
+        .bind([1u8].as_slice())
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    // b hears of the delete and clears it.
+    let cleared = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let left: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM key_packages WHERE space = $1")
+                    .bind(space as i64)
+                    .fetch_one(&a.pool)
+                    .await
+                    .unwrap();
+            if left == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(cleared.is_ok(), "the stray write is cleared within 2 s");
+}

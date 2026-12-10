@@ -70,20 +70,16 @@ impl Spaces {
     /// The space, if it exists: one another process made is loaded from
     /// the database on first use; one deleted anywhere is dropped.
     pub async fn get(&self, space: u64) -> Result<Option<Arc<CommunityService>>, ServerError> {
-        if let Some(service) = self.map.read().await.get(&space)
-            && !service.is_deleted()
-        {
-            return Ok(Some(service.clone()));
+        if let Some(service) = self.map.read().await.get(&space) {
+            return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
         }
         if space == 0 || i64::try_from(space).is_err() {
             return Ok(None);
         }
         let mut map = self.map.write().await;
         if let Some(service) = map.get(&space) {
-            if !service.is_deleted() {
-                return Ok(Some(service.clone()));
-            }
-            map.remove(&space);
+            // One deleted stays until the catch-up purges and drops it.
+            return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
         }
         if !self.events.is_shared() {
             return Ok(None);
@@ -125,6 +121,7 @@ impl Spaces {
             service
                 .sync_to(found.copied().flatten(), found.is_some())
                 .await?;
+            service.purge_if_deleted_elsewhere().await?;
         }
         self.map.write().await.retain(|_, s| !s.is_deleted());
         Ok(())
@@ -204,6 +201,17 @@ impl Spaces {
     /// made more than a day ago and never founded, with everything stored
     /// for it.
     pub async fn sweep(&self) -> Result<(), ServerError> {
+        if self.events.is_shared() {
+            // Spaces other processes made since this one started, which
+            // no client here opened, are judged here too: the process that
+            // made one may have stopped for good.
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces")
+                .fetch_all(&self.pool)
+                .await?;
+            for id in ids {
+                self.get(id as u64).await?;
+            }
+        }
         let stale: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM spaces WHERE created_at < now() - make_interval(hours => $1)",
         )

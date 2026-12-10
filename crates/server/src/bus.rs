@@ -836,6 +836,9 @@ async fn sync_space(app: &App, space: u64) {
     if let Err(e) = community.sync().await {
         tracing::warn!(error = %e, space, "catching up with a log failed; retrying within 5 seconds");
     }
+    if let Err(e) = community.purge_if_deleted_elsewhere().await {
+        tracing::warn!(error = %e, space, "clearing a conversation deleted elsewhere failed; retrying within 5 seconds");
+    }
 }
 
 /// Publishes this process's beat and catches up with the log.
