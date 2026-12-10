@@ -660,44 +660,29 @@ test.describe.serial("a community from its setup link", () => {
   test("an account signs in on another device by password or passkey, and finds its servers, friends and history there", async ({
     browser,
   }) => {
-    // Bea, whose home is the second server, opens it on a new browser.
-    const laptop = await browser.newContext();
-    await laptop.route(
-      (url) => url.host === "localhost",
-      (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
-    );
-    const bea2 = await laptop.newPage();
-    await bea2.goto(ORIGIN_B);
-    await expect(bea2.getByRole("heading", { name: "Already have an account here?" })).toBeVisible();
-    const either = bea2.getByRole("button", { name: "Use your password instead" }).or(bea2.getByLabel("Your name here"));
-    await expect(either).toBeVisible();
-    const switcher = bea2.getByRole("button", { name: "Use your password instead" });
-    if (await switcher.isVisible()) await switcher.click();
-    await bea2.getByLabel("Your name here").fill("bea");
+    // Bea, whose home is the second server, opens it on two new browsers
+    // at once.
+    const browserOfBea = async () => {
+      const context = await browser.newContext();
+      await context.route(
+        (url) => url.host === "localhost",
+        (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+      );
+      const page = await context.newPage();
+      await page.goto(ORIGIN_B);
+      await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible();
+      const switcher = page.getByRole("button", { name: "Use your password instead" });
+      await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
+      if (await switcher.isVisible()) await switcher.click();
+      await page.getByLabel("Your name here").fill("bea");
+      return { context, page };
+    };
+    const { context: laptop, page: bea2 } = await browserOfBea();
+    const { context: tablet, page: bea3 } = await browserOfBea();
     await bea2.getByLabel("Password").fill("wrong horse battery");
     await bea2.getByRole("button", { name: "Sign in" }).click();
     await expect(bea2.getByRole("alert")).toContainText("That name and password don't match an account here.");
-    // Another device changes the account while this one signs in: the home
-    // turns away the first document, and the device adds itself to the
-    // one the home holds.
-    const stored = Buffer.from(await (await fetch(`http://127.0.0.1:${PORT_B}/.well-known/comvoip/id/bea`)).arrayBuffer())
-      .toString("base64url");
-    let puts = 0;
-    await laptop.route(
-      (url) => url.pathname === "/v1/account/identity",
-      (route) =>
-        puts++ === 0
-          ? route.fulfill({
-              status: 409,
-              contentType: "application/json",
-              body: JSON.stringify({ code: "STALE_HEAD", message: "changed meanwhile", current: stored }),
-            })
-          : route.continue(),
-    );
-    await bea2.getByLabel("Password").fill("correct horse battery");
-    await bea2.getByRole("button", { name: "Sign in" }).click();
 
-    // Her home keeps the document that lists the new device.
     const homeVersion = () =>
       execFileSync("psql", [
         databaseUrl(`${DB}_b`),
@@ -706,8 +691,49 @@ test.describe.serial("a community from its setup link", () => {
       ])
         .toString()
         .trim();
-    await expect.poll(homeVersion, { timeout: 30_000 }).toBe("2");
-    expect(puts).toBe(2);
+    const identityPut = (url: URL) => url.pathname === "/v1/account/identity";
+
+    // The tablet reads the home's document, then stores its own only after
+    // the laptop has: the home turns it away, and the tablet adds itself
+    // to the laptop's document at the next version.
+    let release!: () => void;
+    const released = new Promise<void>((done) => (release = done));
+    let tabletWaits!: () => void;
+    const tabletWaiting = new Promise<void>((done) => (tabletWaits = done));
+    let tabletPuts = 0;
+    await tablet.route(identityPut, async (route) => {
+      if (tabletPuts++ === 0) {
+        tabletWaits();
+        await released;
+      }
+      await route.continue();
+    });
+    await bea3.getByLabel("Password").fill("correct horse battery");
+    await bea3.getByRole("button", { name: "Sign in" }).click();
+    await tabletWaiting;
+
+    // The home stores the laptop's document, but the answer is lost: the
+    // laptop says so, and signing in again lists no second new device.
+    let laptopPuts = 0;
+    await laptop.route(identityPut, async (route) => {
+      if (laptopPuts++ > 0) return route.continue();
+      const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+      expect(landed.status()).toBe(204);
+      await route.abort("connectionreset");
+    });
+    await bea2.getByLabel("Password").fill("correct horse battery");
+    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await expect(bea2.getByRole("alert")).toContainText("Can't reach your server", { timeout: 30_000 });
+    expect(homeVersion()).toBe("2");
+    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await expect(bea2.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    expect(laptopPuts).toBe(1);
+    expect(homeVersion()).toBe("2");
+    release();
+    await expect(bea3.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    expect(tabletPuts).toBe(2);
+    expect(homeVersion()).toBe("3");
+    await tablet.close();
 
     // Her community, history and direct conversation are there.
     await expect(bea2.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
@@ -716,8 +742,9 @@ test.describe.serial("a community from its setup link", () => {
     await rail.getByRole("button", { name: /^Home/ }).click();
     await expect(bea2.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
     const devices = bea2.getByRole("region", { name: "Your devices" });
-    await expect(devices.getByRole("listitem")).toHaveCount(2);
-    await expect(devices.getByRole("listitem").nth(1)).toContainText("This device");
+    await expect(devices.getByRole("listitem")).toHaveCount(3, { timeout: 30_000 });
+    await expect(devices.getByRole("listitem").filter({ hasText: "This device" })).toHaveCount(1);
+    await expect(devices.getByRole("listitem").first()).not.toContainText("This device");
     await bea2.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Erin/ }).click({ timeout: 30_000 });
     const chat = bea2.getByRole("log", { name: "Messages in Erin" });
     await expect(chat.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 60_000 });
@@ -732,11 +759,11 @@ test.describe.serial("a community from its setup link", () => {
     });
     await shot(bea2, "13-second-device");
 
-    // Her first browser learns of the new device without a reload.
+    // Her first browser learns of the new devices without a reload.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
     const first = bea.getByRole("region", { name: "Your devices" });
-    await expect(first.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await expect(first.getByRole("listitem")).toHaveCount(3, { timeout: 30_000 });
     await expect(first.getByRole("listitem").first()).toContainText("This device");
     await laptop.close();
 

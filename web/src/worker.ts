@@ -1413,12 +1413,7 @@ async function syncOnce() {
     return;
   }
   const { vaultKey, token } = saved;
-  const call = (method: string, path: string, body?: unknown) =>
-    fetch(path, {
-      method,
-      headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+  const call = (method: string, path: string, body?: unknown) => authed(token, method, path, body);
   type Item = { item: string; ciphertext: string; version: number };
   const listed = await call("GET", "/v1/account/vault");
   if (listed.status === 401) {
@@ -1649,8 +1644,48 @@ function deviceLabel(): string {
 
 // -- Signing in on another device -------------------------------------------
 
-/// A passkey sign-in in progress: its ceremony and this device's new key.
+/// A passkey sign-in in progress: its ceremony.
 let signInCeremony: string | null = null;
+
+/// This browser's device while signing in, kept until a sign-in succeeds:
+/// a home that stored it but whose answer was lost already lists it, so a
+/// second attempt reuses it rather than listing a device no one holds.
+/// `certified` names the account it was certified for.
+interface PendingDevice {
+  deviceSeed: string;
+  deviceKey: string;
+  certificate: string | null;
+  certified: string | null;
+}
+let signInDevice: PendingDevice | null = null;
+
+function pendingDevice(): PendingDevice {
+  if (!signInDevice) {
+    const made = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
+    signInDevice = { ...made, certificate: null, certified: null };
+  }
+  return signInDevice;
+}
+
+/// A request to this account's home with `token`; a network failure is
+/// a Problem the person can act on.
+async function authed(token: string, method: string, path: string, body?: unknown): Promise<Response> {
+  try {
+    return await fetch(path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Problem("Can't reach your server. Check your connection and try again.");
+  }
+}
+
+/// Ends a session that unlocked nothing, so the home keeps no session for
+/// a device it never lists.
+function signOut(token: string) {
+  void authed(token, "POST", "/v1/account/sign-out").catch(() => undefined);
+}
 
 /// Finishes signing this browser in to an account, once its session and
 /// vault key are at hand: reads the identity from the vault, adds this
@@ -1658,7 +1693,7 @@ let signInCeremony: string | null = null;
 /// another device's change), and starts from the saved list.
 async function signInWith(
   session: { token: string; name: string },
-  device: { deviceSeed: string; deviceKey: string },
+  device: PendingDevice,
   vaultKey: string,
   items: { item: string; ciphertext: string }[],
   inviteCode?: string,
@@ -1669,28 +1704,44 @@ async function signInWith(
     identitySeed: string;
     document: string;
   };
-  let current = (await homeDocument(session.name)) ?? kept.document;
-  const added = JSON.parse(
-    add_this_device(kept.identitySeed, device.deviceSeed, current, deviceLabel(), Date.now()),
-  ) as { certificate: string; document: string };
-  let document = added.document;
-  const call = (method: string, path: string, body?: unknown) =>
-    fetch(path, {
-      method,
-      headers: { authorization: `Bearer ${session.token}`, ...(body ? { "content-type": "application/json" } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-  for (let attempt = 0; ; attempt++) {
-    const put = await call("PUT", "/v1/account/identity", { document });
-    if (put.ok) break;
-    const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
-    if (put.status !== 409 || !answer?.current || attempt >= 3) {
-      throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try signing in again.`);
-    }
-    // Another device changed the account meanwhile: add this one to that.
-    current = answer.current;
-    document = with_device(kept.identitySeed, current, added.certificate);
+  const current = (await homeDocument(session.name)) ?? kept.document;
+  const pending = device;
+  if (pending.certified !== session.name) {
+    pending.certificate = null;
+    pending.certified = null;
   }
+  const listed = (d: string) => info(d).devices.some((x) => x.device === device.deviceKey);
+  let document: string;
+  if (pending.certificate && listed(current)) {
+    // An earlier attempt was stored, though its answer was lost.
+    document = current;
+  } else {
+    if (pending.certificate) {
+      document = with_device(kept.identitySeed, current, pending.certificate);
+    } else {
+      const added = JSON.parse(
+        add_this_device(kept.identitySeed, device.deviceSeed, current, deviceLabel(), Date.now()),
+      ) as { certificate: string; document: string };
+      pending.certificate = added.certificate;
+      pending.certified = session.name;
+      document = added.document;
+    }
+    for (let attempt = 0; ; attempt++) {
+      const put = await authed(session.token, "PUT", "/v1/account/identity", { document });
+      if (put.ok) break;
+      const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
+      if (put.status !== 409 || !answer?.current || attempt >= 3) {
+        throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try signing in again.`);
+      }
+      // Another device changed the account meanwhile: add this one to that.
+      if (listed(answer.current)) {
+        document = answer.current;
+        break;
+      }
+      document = with_device(kept.identitySeed, answer.current, pending.certificate);
+    }
+  }
+  const certificate = pending.certificate;
   const host = location.host;
   const list = items.find((i) => i.item === "servers");
   const entries = list
@@ -1703,7 +1754,7 @@ async function signInWith(
       identitySeed: kept.identitySeed,
       deviceSeed: device.deviceSeed,
       document,
-      certificate: added.certificate,
+      certificate,
     }),
     servers: {
       [host]: {
@@ -1722,6 +1773,7 @@ async function signInWith(
     ...socialDefaults(),
   };
   await finishAccount(state, session);
+  signInDevice = null;
   void syncList();
   void syncVault("friends");
   void syncVault("conversations");
@@ -1729,7 +1781,7 @@ async function signInWith(
 
 /// The account's vault items, read with a new session.
 async function vaultItems(token: string): Promise<{ item: string; ciphertext: string }[]> {
-  const listed = await fetch("/v1/account/vault", { headers: { authorization: `Bearer ${token}` } });
+  const listed = await authed(token, "GET", "/v1/account/vault");
   if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try signing in again.`);
   return ((await listed.json()) as { items: { item: string; ciphertext: string }[] }).items;
 }
@@ -2162,7 +2214,7 @@ async function serve(request: Request): Promise<unknown> {
       const ceremony = signInCeremony;
       if (!ceremony) throw new Problem("Start again: the sign-in was interrupted.");
       signInCeremony = null;
-      const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
+      const device = pendingDevice();
       const session = await api<{ token: string; name: string }>(
         "/v1/account/passkey/login/finish",
         { ceremony, credential: request.credential, device_key: device.deviceKey },
@@ -2180,6 +2232,7 @@ async function serve(request: Request): Promise<unknown> {
         }
       }
       if (!vaultKey) {
+        signOut(session.token);
         const hasPassword = items.some((i) => i.item === "wrap/password");
         throw new Problem(
           hasPassword
@@ -2210,7 +2263,7 @@ async function serve(request: Request): Promise<unknown> {
         } catch {
           throw new Problem("That name and password don't match an account here.");
         }
-        const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
+        const device = pendingDevice();
         const session = await api<{ token: string; name: string }>("/v1/account/password/login/finish", {
           ceremony: started.ceremony,
           finalization: finished.finalization,
@@ -2218,7 +2271,10 @@ async function serve(request: Request): Promise<unknown> {
         });
         const items = await vaultItems(session.token);
         const wrapped = items.find((i) => i.item === "wrap/password");
-        if (!wrapped) throw new Problem("This account has no password set. Sign in with its passkey.");
+        if (!wrapped) {
+          signOut(session.token);
+          throw new Problem("This account has no password set. Sign in with its passkey.");
+        }
         const vaultKey = unwrap_for_password(wrapped.ciphertext, finished.exportKey);
         await signInWith(session, device, vaultKey, items, request.inviteCode);
       } finally {

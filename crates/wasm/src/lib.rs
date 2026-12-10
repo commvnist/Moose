@@ -322,7 +322,6 @@ pub fn merge_entries(a: &str, b: &str, key: &str) -> Result<String, JsError> {
 
 // -- Passwords (OPAQUE) ---------------------------------------------------------
 
-/// One OPAQUE registration in progress.
 /// A password sign-in (OPAQUE): send [`PasswordLogin::request`] to
 /// `/v1/account/password/login/start`, then finish with the response.
 #[wasm_bindgen]
@@ -349,7 +348,7 @@ impl PasswordLogin {
     }
 
     /// Finishes with the server's response; returns JSON `{finalization,
-    /// exportKey}`, or fails for a wrong password (the server counts the attempt when the ceremony lapses). Usable once.
+    /// exportKey}`, or fails for a wrong password. Usable once.
     pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
         let state = self
             .state
@@ -372,6 +371,7 @@ impl PasswordLogin {
     }
 }
 
+/// One OPAQUE registration in progress.
 #[wasm_bindgen]
 pub struct PasswordRegistration {
     state: Option<ClientRegistration<Suite>>,
