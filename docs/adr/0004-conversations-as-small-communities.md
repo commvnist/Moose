@@ -17,11 +17,11 @@ Every server today holds exactly one signed community log, and the client engine
 - R3, R8, R11: encrypted conversations across servers, no server-made readers, up to 10 people.
 - Reuse what already exists and is reviewed, rather than build a second membership and encryption path (owner's rule: reuse when well supported and not weakening security).
 - One connection per server from each device, however many conversations it hosts.
-- Stored data and the wire protocol stay additive: older clients and the previous server image keep working.
+- After the first release, stored data and the wire protocol stay additive: older clients and the previous server image keep working. Option 1's migration lands before that release (see Consequences).
 
 ## Considered Options
 
-1. **Spaces.** A server hosts several signed logs ("spaces"). Space 0 is the server's community, as now. Each conversation is another space: a log founded by the participant who starts it, with a member limit (2 for a direct conversation, 10 for a group), one text channel, and invites bound to the invited identity. Everything else (MLS groups per channel, keyrings, gossip, kicks, root pinning) is the existing code, with two rules that differ for conversations (the owner may leave, passing ownership on; every member's attestation counts), run once per space over one shared connection.
+1. **Spaces.** A server hosts several signed logs ("spaces"). Space 0 is the server's community, as now. Each conversation is another space: a log founded by the participant who starts it, with a member limit (2 for a direct conversation, 10 for a group), one text channel, and invites bound to the invited identity. Everything else (MLS groups per channel, keyrings, gossip, kicks, root pinning) is the existing code, with two rules that differ for conversations (the owner may leave, passing ownership on; the moderator-absence warning shows in the conversation's details after 7 days and never pauses sending), run once per space over one shared connection.
 2. **A separate conversation subsystem.** A small conversation log of its own (start, add, leave, remove) with its own MLS group handling in the server and the engine.
 3. **Conversations as private channels of the host's community.** Each conversation is a channel in the host server's community, visible only to its participants.
 
@@ -34,14 +34,14 @@ Chosen option: **1, spaces**, because it delivers R3, R8 and R11 by running code
 
 ### Consequences
 
-- Good: group conversations get history for new members and devices, leave, kick (by the starter), the audit log and later calls with no new encryption code.
+- Good: group conversations get history for new members and devices, leave, kick (by the owner), the audit log and later calls with no new encryption code.
 - Good: a conversation invite names the invitee's identity, so its code is useless to anyone else, including the home server that relays it.
 - Bad: each stored table that a log or its groups own gains a `space` column in its key, and every service query names it. An image from before this change cannot run on the migrated schema, so this lands before the first release, and rolling it back means a forward fix or restoring the database from before the migration.
 - Bad: conversations carry the community log's machinery (head gossip, attestations) that a 2-person log hardly needs. It costs a few small entries and an hourly attestation per member.
 
 ### Confirmation
 
-Server integration tests show two spaces' isolation (a reader of one space reads nothing of another), the member limit, an invite refused for another identity, a conversation invite that can't register a home account, and that only home accounts create spaces. A three-server browser test shows a friend request, a direct conversation and a group conversation across homes.
+Server integration tests show two spaces' isolation (a reader of one space reads nothing of another), the member limit, an invite refused for another identity, a conversation invite that can't register a home account, and that only home accounts create spaces, and that the owner may leave, ownership passing to the earliest-joined remaining member, and that an emptied space is swept. A three-server browser test shows a friend request, a direct conversation and a group conversation across homes.
 
 ## More Information
 
