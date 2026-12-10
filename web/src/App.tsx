@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from "react";
+import { Calls, type CallState } from "./call";
 import { Client, WorkerError } from "./client";
 import { Cancelled, NoPrf, makePasskey, passkeysLikely, usePasskey } from "./passkey";
 import {
@@ -21,6 +22,11 @@ import { domainOf, joinLink, parseHost, parseInvite, serverName } from "./links"
 import type { Admission, Channel, ChatMessage, HomeScreen, Member, Screen, ServerTab } from "./protocol";
 
 const client = new Client();
+const calls = new Calls(client);
+
+function useCall() {
+  return useSyncExternalStore(calls.subscribe, calls.snapshot);
+}
 
 type Route =
   | { page: "claim"; token: string }
@@ -815,12 +821,7 @@ function Chat({ screen }: { screen: Screen }) {
                         {c.name}
                       </button>
                     ) : (
-                      <button className="channel" disabled title="Voice calls are coming soon">
-                        <span className="sigil" aria-hidden="true">
-                          <SpeakerIcon />
-                        </span>
-                        {c.name}
-                      </button>
+                      <VoiceChannel channel={c} host={screen.host} members={members} />
                     )}
                     {editChannels && (
                       <button
@@ -838,6 +839,7 @@ function Chat({ screen }: { screen: Screen }) {
             </section>
           ))}
         </nav>
+        <CallBar />
         <Me screen={screen} members={members} />
       </aside>
       <main className="conversation">
@@ -1042,6 +1044,99 @@ function Avatar({ name }: { name: string }) {
     <span className="avatar" data-hue={hue} aria-hidden="true" ref={(el) => el?.style.setProperty("--hue", String(hue))}>
       {[...name][0]?.toUpperCase() ?? "?"}
     </span>
+  );
+}
+
+/// A voice channel: joins its call, and lists who is in it. While this
+/// device is in the call, the list is the call's group, which says who
+/// can hear; otherwise it is the server's word.
+function VoiceChannel({ channel, host, members }: { channel: Channel; host: string; members: Map<string, Member> }) {
+  const { call } = useCall();
+  const here = call?.where === host && call.channel === channel.id ? call : null;
+  const people: { key: string; name: string; speaking: boolean; joining: boolean }[] = here
+    ? here.participants.map((p) => ({
+        key: p.device,
+        name: p.identity ? label(members.get(p.identity)) : "Joining…",
+        speaking: p.speaking,
+        joining: p.joining,
+      }))
+    : channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)), speaking: false, joining: false }));
+  return (
+    <div className="voice-channel">
+      <button
+        className={here ? "channel active" : "channel"}
+        disabled={!channel.canConnect}
+        title={channel.canConnect ? undefined : "You can't join this channel's calls"}
+        aria-label={here ? `${channel.name}, you're in this call` : `Join ${channel.name}`}
+        onClick={() => {
+          if (!here) void calls.join(host, channel.id, channel.name, channel.canSpeak);
+        }}
+      >
+        <span className="sigil" aria-hidden="true">
+          <SpeakerIcon />
+        </span>
+        {channel.name}
+      </button>
+      {people.length > 0 && (
+        <ul className="voice-people" aria-label={`In ${channel.name}`}>
+          {people.map((p) => (
+            <li key={p.key} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
+              <Avatar name={p.name} />
+              <span>{p.name}</span>
+              {p.speaking && <span className="sr-only">, speaking</span>}
+              {p.joining && <small className="muted"> joining</small>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/// The call this device is in, wherever it is: mute, deafen and leave.
+function CallBar() {
+  const { call, error } = useCall();
+  if (!call) {
+    return error ? (
+      <div className="call-bar" role="alert">
+        {error}
+      </div>
+    ) : null;
+  }
+  return <ActiveCall call={call} error={error} />;
+}
+
+function ActiveCall({ call, error }: { call: CallState; error: string | null }) {
+  return (
+    <section className="call-bar" aria-label="Call">
+      <div>
+        <strong className={call.status === "connected" ? "connected" : undefined}>
+          {call.status === "connected" ? "Voice connected" : "Connecting…"}
+        </strong>
+        <small className="muted">
+          {call.title}
+          {call.encrypted === true && " · End-to-end encrypted"}
+        </small>
+        {call.encrypted === false && <small className="error">Someone in this call isn't encrypting their audio.</small>}
+        {error && <small className="error">{error}</small>}
+      </div>
+      <div className="row">
+        <button
+          className="icon-button"
+          aria-pressed={call.muted}
+          onClick={() => void calls.setMuted(!call.muted)}
+          disabled={call.status !== "connected"}
+        >
+          Mute
+        </button>
+        <button className="icon-button" aria-pressed={call.deafened} onClick={() => calls.setDeafened(!call.deafened)}>
+          Deafen
+        </button>
+        <button className="danger" aria-label="Leave call" onClick={() => void calls.leave()}>
+          Leave
+        </button>
+      </div>
+    </section>
   );
 }
 
@@ -1330,6 +1425,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             ))}
           </ul>
         </nav>
+        <CallBar />
       </aside>
       <main className="conversation">
         {open && open.connection !== "online" && (

@@ -233,7 +233,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByLabel("Channel name").fill("Lounge");
     await owner.getByRole("button", { name: "Save changes" }).click();
     await owner.getByRole("button", { name: "Close" }).click();
-    await expect(erin.getByRole("button", { name: "Lounge", exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(erin.getByRole("button", { name: "Join Lounge", exact: true })).toBeVisible({ timeout: 30_000 });
 
     // An invite that lapses after a day and admits one person.
     await owner.getByRole("button", { name: "Invite people" }).click();
@@ -804,5 +804,47 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(owner).getByText("Gil on the second device")).toBeVisible({ timeout: 60_000 });
     await expect(log(fresh).getByText("Gil on the second device")).toBeVisible();
     await context.close();
+  });
+
+  test("two members talk in a voice channel, each hearing only what the call's keys decrypt", async () => {
+    const enter = async (page: Page) => {
+      await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
+      await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText("Offline. Reconnecting…")).toHaveCount(0, { timeout: 30_000 });
+    };
+    await enter(owner);
+    await enter(erin);
+    const inLounge = (page: Page) => page.getByRole("list", { name: "In Lounge" });
+
+    await owner.getByRole("button", { name: "Join Lounge" }).click();
+    const ownerBar = owner.getByRole("region", { name: "Call" });
+    await expect(ownerBar).toContainText("Voice connected", { timeout: 30_000 });
+    // Erin, not in the call, sees who is, by the server's word.
+    await expect(inLounge(erin)).toContainText("Ada", { timeout: 30_000 });
+
+    await erin.getByRole("button", { name: "Join Lounge" }).click();
+    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    // Each hears the other: audio shows as speaking only where this
+    // browser decrypted it with the key the call's group gave.
+    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
+    await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 30_000 });
+    await expect(inLounge(owner).locator("li.joining")).toHaveCount(0);
+    await expect(ownerBar).toContainText("End-to-end encrypted");
+    // Past the time old keys are kept, the current ones still decode.
+    await owner.waitForTimeout(7_000);
+    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 5_000 });
+    await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
+    await shot(owner, "14-voice");
+
+    // Deafened, Erin plays nothing and is muted too.
+    await erin.getByRole("button", { name: "Deafen" }).click();
+    await expect(erin.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-pressed", "true");
+
+    // Erin leaves: the call's group drops her once her grace is over.
+    await erin.getByRole("button", { name: "Leave call" }).click();
+    await expect(erin.getByRole("region", { name: "Call" })).toHaveCount(0);
+    await expect(inLounge(owner).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+    await owner.getByRole("button", { name: "Leave call" }).click();
+    await expect(inLounge(erin)).toHaveCount(0, { timeout: 30_000 });
   });
 });

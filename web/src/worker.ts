@@ -2,7 +2,9 @@
 //
 // The page asks it to make an account and to send messages; it answers
 // with a description of the screen. Keys, the vault key and the engine's
-// state never leave it, except encrypted into the browser's storage.
+// state never leave it, except encrypted into the browser's storage, and
+// a call's frame keys, which go to the page: LiveKit's room needs WebRTC,
+// which workers lack.
 
 import init, {
   PasswordLogin,
@@ -33,6 +35,8 @@ import init, {
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
 import type {
   Admission,
+  CallEvent,
+  Push,
   ChatMessage,
   Connection,
   ConversationScreen,
@@ -370,13 +374,24 @@ type EngineEvent =
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
-  | { type: "ownDocument"; document: string };
+  | { type: "ownDocument"; document: string }
+  | CallEvent;
+
+/// Hands a call's event to the page, which holds LiveKit's room.
+function callEvent(where: string, event: EngineEvent): boolean {
+  if (event.type === "callToken" || event.type === "callKeys" || event.type === "callUnentitled" || event.type === "callLeft") {
+    postMessage({ type: "call", where, event } satisfies Push);
+    return true;
+  }
+  return false;
+}
 
 function handle(c: Conn, events: EngineEvent[]) {
   const screen = c.screen;
   const kept = saved?.servers[c.host];
   let changed = false;
   for (const event of events) {
+    if (callEvent(c.host, event)) continue;
     switch (event.type) {
       case "ownDocument":
         void adopt(event.document);
@@ -782,6 +797,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   const kept = saved?.spaces[s.key];
   let changed = false;
   for (const event of events) {
+    if (callEvent(s.key, event)) continue;
     switch (event.type) {
       case "ownDocument":
         void adopt(event.document);
@@ -1941,6 +1957,20 @@ function shown(): Conn {
 async function serve(request: Request): Promise<unknown> {
   await ready;
   switch (request.op) {
+    case "joinCall":
+    case "callRoom":
+    case "leaveCall": {
+      const c = conns.get(request.where);
+      const s = c ? null : findSpace(request.where);
+      const session = c ? c.session : s?.session;
+      if (!session) throw new Problem("Not connected yet. Try again in a moment.");
+      if (request.op === "joinCall") session.join_call(request.channel, Date.now());
+      else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
+      else session.leave_call(request.channel, Date.now());
+      if (c) after(c);
+      else if (s) afterSpace(conns.get(request.where.slice(0, request.where.lastIndexOf("/")))!, s);
+      return null;
+    }
     case "init": {
       store = await Store.open();
       const raw = await store.load();

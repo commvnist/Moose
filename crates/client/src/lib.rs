@@ -290,6 +290,7 @@ enum Pending {
     Attestations,
     Attest(Signed),
     Presence,
+    Voice,
     Publish,
     /// This identity's newest document, sent for the server to push.
     PublishIdentity,
@@ -438,6 +439,9 @@ pub struct Engine {
     wrong_community: bool,
     /// Members with a device connected, as the server last said.
     online: BTreeSet<PublicKey>,
+    /// Who LiveKit lists in each channel's call, as the server last said:
+    /// (identity, device) pairs.
+    voice: BTreeMap<Id, Vec<(PublicKey, PublicKey)>>,
     /// Who is online was asked on this connection.
     presence_asked: bool,
     /// The log, entry `i` at sequence `i`, and its replay.
@@ -505,6 +509,7 @@ impl Engine {
             pinned_root: None,
             wrong_community: false,
             online: BTreeSet::new(),
+            voice: BTreeMap::new(),
             presence_asked: false,
             log: Vec::new(),
             community: None,
@@ -747,6 +752,30 @@ impl Engine {
     }
 
     /// Members with a device connected now.
+    /// Who is in each channel's call now, as (identity, device) pairs, by
+    /// the server's word: the call's group says who can hear it.
+    pub fn voice(&self) -> &BTreeMap<Id, Vec<(PublicKey, PublicKey)>> {
+        &self.voice
+    }
+
+    fn voice_changed(&mut self, v: pb::VoiceChanged) {
+        let participants: Vec<_> = v
+            .participants
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    PublicKey::from_bytes(&p.identity).ok()?,
+                    PublicKey::from_bytes(&p.device).ok()?,
+                ))
+            })
+            .collect();
+        if participants.is_empty() {
+            self.voice.remove(&v.channel);
+        } else {
+            self.voice.insert(v.channel, participants);
+        }
+    }
+
     pub fn online(&self) -> &BTreeSet<PublicKey> {
         &self.online
     }
@@ -780,6 +809,7 @@ impl Engine {
         self.unclaimable.clear();
         self.signed_in = false;
         self.online.clear();
+        self.voice.clear();
         self.presence_asked = false;
         self.submitting = false;
         self.retried = false;
@@ -1029,6 +1059,14 @@ impl Engine {
                     .collect();
                 self.events.push(Event::CommunityChanged);
             }
+            (Pending::Voice, Reply::Voice(v)) => {
+                // As for presence: events before the answer are in it.
+                self.voice.clear();
+                for room in v.rooms {
+                    self.voice_changed(room);
+                }
+                self.events.push(Event::CommunityChanged);
+            }
             (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
             (Pending::Publish | Pending::PublishIdentity, Reply::Ok(_)) => {}
             (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
@@ -1157,6 +1195,8 @@ impl Engine {
             Pending::Attest(_) => self.attest_failed(),
             // Shown as offline until the next connection asks again.
             Pending::Presence => {}
+            // Shown as empty until the next connection asks again.
+            Pending::Voice => {}
             // Each server also takes the document at sign-in and from the
             // log's entries; a refused push loses nothing.
             Pending::PublishIdentity => {}
@@ -1470,6 +1510,7 @@ impl Engine {
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
+            self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
         }
         let Some(c) = &self.community else { return };
         let logged = c.members[&me].identity.document();
@@ -1739,6 +1780,10 @@ impl Engine {
                         self.events.push(Event::CommunityChanged);
                     }
                 }
+            }
+            Some(E::VoiceChanged(v)) => {
+                self.voice_changed(v);
+                self.events.push(Event::CommunityChanged);
             }
             Some(E::Message(m)) => self.arrived(m, true),
             Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),

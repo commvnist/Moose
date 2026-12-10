@@ -1229,3 +1229,93 @@ label.inline {
   min-width: 0;
 }
 
+
+/* Calls */
+
+.voice-channel {
+  flex: 1;
+  min-width: 0;
+}
+
+.voice-channel > .channel {
+  width: 100%;
+}
+
+.voice-people {
+  list-style: none;
+  margin: 0 0 0.25rem 1.6rem;
+  padding: 0;
+}
+
+.voice-people li {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.15rem 0.25rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.voice-people .avatar {
+  width: 22px;
+  height: 22px;
+  font-size: 0.7rem;
+  outline: 2px solid transparent;
+  outline-offset: 1px;
+  transition: outline-color 0.1s;
+}
+
+.voice-people li.speaking {
+  color: var(--text);
+}
+
+.voice-people li.speaking .avatar {
+  outline-color: #23784a;
+}
+
+.voice-people li.joining {
+  opacity: 0.6;
+}
+
+.call-bar {
+  border-top: 1px solid var(--line);
+  padding: 0.6rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  font-size: 0.9rem;
+}
+
+.call-bar > div:first-child {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.call-bar strong.connected {
+  color: #23784a;
+}
+
+@media (prefers-color-scheme: dark) {
+  .call-bar strong.connected {
+    color: #5fd08d;
+  }
+}
+
+.call-bar .row {
+  gap: 0.4rem;
+}
+
+.call-bar button[aria-pressed="true"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}

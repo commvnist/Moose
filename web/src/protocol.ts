@@ -7,6 +7,11 @@ export type Admission = { claimToken: string } | { inviteCode: string };
 
 export type Request =
   | { op: "init" }
+  /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
+  /// participants (device keys), this device's own included.
+  | { op: "joinCall"; where: string; channel: number }
+  | { op: "callRoom"; where: string; channel: number; devices: string[] }
+  | { op: "leaveCall"; where: string; channel: number }
   /// An invite's community; `host` names another server than this one.
   | { op: "preview"; inviteCode: string; host?: string }
   | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
@@ -87,6 +92,11 @@ export interface Channel {
   canView: boolean;
   canSend: boolean;
   canManageMessages: boolean;
+  canConnect: boolean;
+  canSpeak: boolean;
+  canVideo: boolean;
+  /// Who the server says is in the channel's call.
+  voice: { identity: string; device: string }[];
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;
@@ -276,7 +286,23 @@ export interface HomeScreen {
   notice: string | null;
 }
 
-export type Push = { type: "screen"; screen: Screen };
+/// What a call's engine says, for the page that holds LiveKit's room.
+/// `where` is the server's host for a community channel, or the
+/// conversation's key. Devices and keys are unpadded base64url; members
+/// are hex identities.
+export type CallEvent =
+  | { type: "callToken"; channel: number; url: string; token: string; room: string }
+  | {
+      type: "callKeys";
+      channel: number;
+      epoch: number;
+      keys: { identity: string; device: string; keyIndex: number; key: string }[];
+      removed: string[];
+    }
+  | { type: "callUnentitled"; channel: number; devices: string[] }
+  | { type: "callLeft"; channel: number; message: string };
+
+export type Push = { type: "screen"; screen: Screen } | { type: "call"; where: string; event: CallEvent };
 
 export interface Envelope {
   id: number;

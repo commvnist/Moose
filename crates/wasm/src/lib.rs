@@ -714,7 +714,8 @@ impl Session {
 
     /// What the screen shows, as JSON: `{me, member, removed, community:
     /// {name, kind ("community", "direct" or "group"), root, channels: [{id, name, topic, kind, category, position,
-    /// canView, canSend, canManageMessages, overwrites, synced, viewers}],
+    /// canView, canSend, canManageMessages, canConnect, canSpeak, canVideo,
+    /// overwrites, synced, viewers, voice: [{identity, device}]}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
     /// permissions (this member's, across the community),
@@ -743,6 +744,13 @@ impl Session {
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
                         "canSend": p.contains(Permissions::SEND_MESSAGES),
                         "canManageMessages": p.contains(Permissions::MANAGE_MESSAGES),
+                        "canConnect": p.contains(Permissions::CONNECT),
+                        "canSpeak": p.contains(Permissions::SPEAK),
+                        "canVideo": p.contains(Permissions::VIDEO),
+                        "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
+                            "identity": hex(identity),
+                            "device": b64(device.as_bytes()),
+                        })).collect::<Vec<_>>(),
                         "overwrites": manage::overwrites(c, *id),
                         "synced": ch.synced && ch.category.is_some(),
                         "viewers": viewers(c, *id, now),

@@ -1,6 +1,6 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
-import type { Envelope, Push, ReplyEnvelope, Request, Screen } from "./protocol";
+import type { CallEvent, Envelope, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 
 export class WorkerError extends Error {
   constructor(
@@ -16,12 +16,17 @@ export class Client {
   private next = 1;
   private waiting = new Map<number, (reply: ReplyEnvelope["reply"]) => void>();
   private listeners = new Set<(screen: Screen) => void>();
+  private callListeners = new Set<(where: string, event: CallEvent) => void>();
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
       const data = event.data;
       if ("type" in data) {
-        for (const listener of this.listeners) listener(data.screen);
+        if (data.type === "call") {
+          for (const listener of this.callListeners) listener(data.where, data.event);
+        } else {
+          for (const listener of this.listeners) listener(data.screen);
+        }
         return;
       }
       this.waiting.get(data.id)?.(data.reply);
@@ -52,5 +57,10 @@ export class Client {
   onScreen(listener: (screen: Screen) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  onCall(listener: (where: string, event: CallEvent) => void): () => void {
+    this.callListeners.add(listener);
+    return () => this.callListeners.delete(listener);
   }
 }
