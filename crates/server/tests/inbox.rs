@@ -471,6 +471,110 @@ async fn waiting_items_are_capped_per_sender_and_per_recipient() {
     );
     let reply = http.post_item("bob", &request(&carol, &bob, 2)).await;
     assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
+    // Strangers filling the inbox don't hold back the answer of someone
+    // bob asked.
+    let dave = Person::new();
+    http.put(&contact_path(&dave), &bob_token, json!({ "friend": false }))
+        .await;
+    let reply = http.post_item("bob", &accept(&dave, &bob, 1)).await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+}
+
+#[tokio::test]
+async fn posts_at_once_keep_to_the_caps_and_store_a_retry_once() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let (alice, carol, bob) = (Person::new(), Person::new(), Person::new());
+    let (_b, bob_token) = home(&server, &bob, "bob").await;
+    let http = Http::new(&server);
+
+    let distinct = futures_util::future::join_all((1..=20).map(|id| {
+        let item = request(&alice, &bob, id);
+        let http = &http;
+        async move { http.post_item("bob", &item).await.status }
+    }))
+    .await;
+    assert_eq!(distinct.iter().filter(|s| **s == 204).count(), 5);
+    assert_eq!(distinct.iter().filter(|s| **s == 429).count(), 15);
+
+    let item = request(&carol, &bob, 1);
+    let copies =
+        futures_util::future::join_all((0..10).map(|_| http.post_item("bob", &item))).await;
+    assert!(copies.iter().all(|r| r.status == 204), "{copies:?}");
+
+    let waiting = http.inbox(&bob_token).await;
+    let from = |p: &Person| {
+        waiting
+            .iter()
+            .filter(|(_, i)| i.sender_key() == p.id())
+            .count()
+    };
+    assert_eq!((from(&alice), from(&carol)), (5, 1));
+}
+
+#[tokio::test]
+async fn clearing_an_item_tells_each_of_the_owners_devices() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let (alice, bob) = (Person::new(), Person::new());
+    let (mut laptop, bob_token) = home(&server, &bob, "bob").await;
+    let (mut phone, _) = Client::login(&server, &bob).await;
+    let http = Http::new(&server);
+    let changed =
+        |e: pb::event::Event| matches!(e, pb::event::Event::InboxChanged(_)).then_some(());
+
+    http.post_item("bob", &request(&alice, &bob, 1)).await;
+    laptop.event_where(changed).await;
+    phone.event_where(changed).await;
+    let id = http.inbox(&bob_token).await[0].0;
+    assert_eq!(
+        http.delete(&format!("/v1/inbox/{id}"), &bob_token)
+            .await
+            .status,
+        204
+    );
+    laptop.event_where(changed).await;
+    phone.event_where(changed).await;
+}
+
+#[tokio::test]
+async fn an_account_keeps_10000_live_contacts_and_may_still_change_one() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let (alice, carol, bob) = (Person::new(), Person::new(), Person::new());
+    let (_b, bob_token) = home(&server, &bob, "bob").await;
+    let http = Http::new(&server);
+    http.put(
+        &contact_path(&alice),
+        &bob_token,
+        json!({ "friend": false }),
+    )
+    .await;
+    // Stand-ins, with alice's ask, make 10,000 live contacts, beside one
+    // lapsed ask that doesn't count.
+    sqlx::query(
+        "INSERT INTO inbox_contacts (name, identity, until)
+         SELECT 'bob', sha256(g::text::bytea), CASE WHEN g = 0 THEN now() - interval '1 second' END
+         FROM generate_series(0, 9999) g",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+
+    let reply = http
+        .put(&contact_path(&alice), &bob_token, json!({ "friend": true }))
+        .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
+    let reply = http
+        .put(&contact_path(&carol), &bob_token, json!({ "friend": true }))
+        .await;
+    assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
+
+    sqlx::query("UPDATE inbox_contacts SET until = now() - interval '1 second' WHERE identity = sha256('1'::bytea)")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let reply = http
+        .put(&contact_path(&carol), &bob_token, json!({ "friend": true }))
+        .await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
 }
 
 #[tokio::test]
@@ -494,6 +598,26 @@ async fn a_sender_and_a_network_post_only_so_often() {
     }
     let reply = http.post_item("bob", &request(&carol, &bob, 29)).await;
     assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
+}
+
+#[tokio::test]
+async fn a_senders_allowance_is_kept_per_recipient() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let (alice, bob, carol) = (Person::new(), Person::new(), Person::new());
+    home(&server, &bob, "bob").await;
+    home(&server, &carol, "carol").await;
+    let http = Http::new(&server);
+    // Someone replaying alice's items at bob's name spends her allowance
+    // for bob alone. Items refused as someone else's still count.
+    let stranger = Person::new();
+    for id in 0..30 {
+        let reply = http.post_item("bob", &request(&alice, &stranger, id)).await;
+        assert_eq!(reply.status, 403);
+    }
+    let reply = http.post_item("bob", &request(&alice, &bob, 30)).await;
+    assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
+    let reply = http.post_item("carol", &request(&alice, &carol, 1)).await;
+    assert_eq!(reply.status, 204, "{:?}", reply.body);
 }
 
 #[tokio::test]

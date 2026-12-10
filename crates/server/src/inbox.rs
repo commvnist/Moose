@@ -34,7 +34,8 @@ use crate::{App, Outgoing, community};
 const CLOCK_SKEW_SECONDS: u64 = 300;
 /// Items waiting for one recipient from one sender.
 pub const WAITING_PER_SENDER: i64 = 5;
-/// Items waiting for one recipient.
+/// Items waiting for one recipient from senders outside its contacts, so
+/// strangers can't fill an inbox against friends' answers and invites.
 pub const WAITING_PER_RECIPIENT: i64 = 500;
 /// How long an item is kept, read or not, so a retry is stored once.
 const KEEP_DAYS: i32 = 30;
@@ -48,8 +49,10 @@ const MAX_CONTACTS: i64 = 10_000;
 
 /// Posting limits, kept in memory per process.
 pub struct Limits {
-    /// Items per sender identity: 30 an hour.
-    by_sender: Limiter<PublicKey>,
+    /// Items per sender identity and recipient name: 30 an hour. Keyed on
+    /// both, so someone replaying a sender's signed item elsewhere spends
+    /// only that sender's allowance for a name it never posts to.
+    by_sender: Limiter<(PublicKey, String)>,
     /// Items per client network: 60 an hour.
     by_network: Limiter<String>,
 }
@@ -158,7 +161,7 @@ pub async fn post(
     let sender = item.sender_key();
     app.inbox
         .by_sender
-        .take(&sender, Instant::now())
+        .take(&(sender, name.clone()), Instant::now())
         .map_err(Failure::limited)?;
 
     let mut tx = app.pool.begin().await?;
@@ -220,9 +223,12 @@ pub async fn post(
         }
         _ => {}
     }
-    let (from_sender, all): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE sender = $2), count(*)
-         FROM inbox_items WHERE recipient = $1 AND NOT deleted",
+    let (from_sender, from_strangers): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE i.sender = $2),
+                count(*) FILTER (WHERE NOT EXISTS (
+                    SELECT 1 FROM inbox_contacts c WHERE c.name = $1 AND c.identity = i.sender
+                    AND (c.until IS NULL OR c.until > now())))
+         FROM inbox_items i WHERE i.recipient = $1 AND NOT i.deleted",
     )
     .bind(&name)
     .bind(sender.as_bytes().as_slice())
@@ -234,7 +240,7 @@ pub async fn post(
             "They have several of your messages waiting already. Try again once they've seen them.",
         ));
     }
-    if all >= WAITING_PER_RECIPIENT {
+    if !contact && from_strangers >= WAITING_PER_RECIPIENT {
         return Err(refused(
             ErrorCode::RateLimited,
             "Their inbox is full. Try again later.",
@@ -288,13 +294,23 @@ pub async fn delete(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    sqlx::query(
-        "UPDATE inbox_items SET deleted = true, item = NULL WHERE id = $1 AND recipient = $2",
+    // The account's identity, if an item was taken away: its other
+    // devices are told, so none shows or answers it again.
+    let changed: Option<Vec<u8>> = sqlx::query_scalar(
+        "UPDATE inbox_items i SET deleted = true, item = NULL FROM home_accounts a
+         WHERE i.id = $1 AND i.recipient = $2 AND NOT i.deleted AND a.name = i.recipient
+         RETURNING a.identity_key",
     )
     .bind(id)
     .bind(&name)
-    .execute(&app.pool)
+    .fetch_optional(&app.pool)
     .await?;
+    if let Some(identity) = changed.and_then(|k| PublicKey::from_bytes(&k).ok()) {
+        let _ = app.events.send(Outgoing::to_identity(
+            identity,
+            pb::event::Event::InboxChanged(pb::InboxChanged {}),
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -320,11 +336,17 @@ pub async fn put_contact(
         .bind(&name)
         .execute(&mut *tx)
         .await?;
-    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM inbox_contacts WHERE name = $1")
-        .bind(&name)
-        .fetch_one(&mut *tx)
-        .await?;
-    if kept >= MAX_CONTACTS {
+    // Live contacts, and whether this one is among them: changing a
+    // contact already kept adds none.
+    let (kept, present): (i64, bool) = sqlx::query_as(
+        "SELECT count(*), coalesce(bool_or(identity = $2), false) FROM inbox_contacts
+         WHERE name = $1 AND (until IS NULL OR until > now())",
+    )
+    .bind(&name)
+    .bind(&key)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !present && kept >= MAX_CONTACTS {
         return Err(refused(
             ErrorCode::RateLimited,
             "You've reached the most friends and requests an account keeps. Remove some, then try again.",
