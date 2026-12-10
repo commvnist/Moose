@@ -1454,8 +1454,18 @@ async function vaultOnce(item: "friends" | "conversations") {
   for (let attempt = 0; attempt < 3; attempt++) {
     const remote = current ? new TextDecoder().decode(vault_open(vaultKey, item, current.ciphertext)) : "[]";
     const merged = merge_entries(JSON.stringify(saved[item]), remote, key);
-    if (item === "friends") saved.friends = JSON.parse(merged) as FriendEntry[];
-    else saved.conversations = JSON.parse(merged) as ConversationEntry[];
+    if (item === "friends") {
+      saved.friends = JSON.parse(merged) as FriendEntry[];
+      // A removal made on another device also drops an ask kept here from
+      // before it, so the removed person's next request is shown, not
+      // accepted on its own.
+      for (const f of saved.friends) {
+        const ask = saved.asked[f.identity];
+        if (ask && f.removedAt !== undefined && f.removedAt >= f.addedAt && ask.at <= f.removedAt) {
+          delete saved.asked[f.identity];
+        }
+      }
+    } else saved.conversations = JSON.parse(merged) as ConversationEntry[];
     await persist();
     push();
     if (merged === merge_entries(remote, "[]", key)) return;
