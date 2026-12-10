@@ -31,6 +31,10 @@ nsis:
 mac:
   target: dmg
   category: public.app-category.social-networking
+  # What macOS shows when a call first asks for the microphone or camera.
+  extendInfo:
+    NSMicrophoneUsageDescription: ComVOIP uses the microphone in calls.
+    NSCameraUsageDescription: ComVOIP uses the camera in calls when you turn it on.
 linux:
   target: [AppImage, deb]
   category: Network;Chat

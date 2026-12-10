@@ -23,7 +23,8 @@ them. Web links open in the browser.
 Hardening: context isolation, the Chromium sandbox for every page, no Node
 in pages, no preload, no `<webview>`, the server's own content security
 policy on every app page, all permissions refused except writing to the
-clipboard, and Electron fuses that stop the program from running as plain
+clipboard and, on the app's own pages only, the microphone and camera for
+calls (`src/permissions.js`), and Electron fuses that stop the program from running as plain
 Node, taking Node options or an inspector from its environment, or loading
 the app from anywhere but its archive, which on Windows and macOS is also
 checked against a hash built into the program (electron-builder embeds no

@@ -22,7 +22,7 @@ public class MainActivity extends BridgeActivity {
         servers = new Servers(this);
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
-        bridge.getWebView().setWebChromeClient(new RefusingChromeClient(bridge));
+        bridge.getWebView().setWebChromeClient(new AppChromeClient(bridge, client));
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script.
         WebSettings settings = bridge.getWebView().getSettings();

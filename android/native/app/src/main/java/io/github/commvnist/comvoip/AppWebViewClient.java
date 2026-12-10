@@ -68,6 +68,11 @@ final class AppWebViewClient extends BridgeWebViewClient {
         appOrigins.addAll(servers.list());
     }
 
+    /** Whether a page at `origin` may use `resources`, the microphone and camera only (MediaRequests). */
+    boolean mayCapture(String origin, String[] resources) {
+        return MediaRequests.mayCapture(origin, appOrigins, resources);
+    }
+
     /** Lets the view show app pages on `url`'s server: a page the app itself opens. */
     void allow(String url) {
         String origin = Routes.appOrigin(url);

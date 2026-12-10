@@ -39,4 +39,10 @@
     </application>
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Calls: Android asks the person the first time a call needs them. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 </manifest>

@@ -25,7 +25,8 @@ function entry(page: Page) {
 /// kept across restarts.
 async function launch(home: string): Promise<{ app: ElectronApplication; page: Page }> {
   const app = await electron.launch({
-    args: ["."],
+    // Stand-in microphone and camera, for the call check.
+    args: [".", "--use-fake-device-for-media-stream"],
     cwd: path.resolve(import.meta.dirname, ".."),
     env: { ...process.env, XDG_CONFIG_HOME: home },
   });
@@ -125,6 +126,17 @@ test.describe.serial("the desktop app", () => {
     const policy = await page.evaluate(() => fetch("/").then((r) => r.headers.get("content-security-policy")));
     expect(policy).toContain("script-src 'self' 'wasm-unsafe-eval'");
     expect(policy).toContain("frame-ancestors 'none'");
+  });
+
+  test("calls get the microphone and camera on the app's page", async () => {
+    const { page } = owner;
+    const kinds = await page.evaluate(async () => {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      const kinds = stream.getTracks().map((track) => track.kind).sort();
+      for (const track of stream.getTracks()) track.stop();
+      return kinds;
+    });
+    expect(kinds).toEqual(["audio", "video"]);
   });
 
   test("web links open in the browser and the app stays put", async () => {

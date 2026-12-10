@@ -11,6 +11,7 @@ import { readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isAppOrigin, isAppPage, mayNavigate } from "./setup/routes.js";
+import { mayCheck, mayRequest } from "./permissions.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SETUP_URL = "comvoip://setup/index.html";
@@ -184,9 +185,11 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
     return file ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
   });
 
-  // Copying an invite link or recovery key is the only permission the app uses.
-  ses.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write"));
-  ses.setPermissionCheckHandler((_contents, permission) => permission === "clipboard-sanitized-write");
+  // The clipboard, and the microphone and camera on the app's own pages (permissions.js).
+  ses.setPermissionRequestHandler((_contents, permission, callback, details) =>
+    callback(mayRequest(permission, details, appOrigins)),
+  );
+  ses.setPermissionCheckHandler((_contents, permission, origin, details) => mayCheck(permission, origin, details, appOrigins));
 }
 
 /// Shows `url` in the window, opening one if there is none (macOS keeps
