@@ -1,0 +1,71 @@
+package io.github.commvnist.comvoip;
+
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.webkit.WebSettings;
+import androidx.activity.EdgeToEdge;
+import com.getcapacitor.BridgeActivity;
+import java.util.List;
+
+public class MainActivity extends BridgeActivity {
+    /** The launcher shortcut that shows the setup page and the saved servers. */
+    static final String ACTION_SERVERS = "io.github.commvnist.comvoip.SERVERS";
+
+    private Servers servers;
+    private AppWebViewClient client;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        EdgeToEdge.enable(this);
+        servers = new Servers(this);
+        client = new AppWebViewClient(bridge, this, servers);
+        bridge.setWebViewClient(client);
+        bridge.getWebView().setWebChromeClient(new RefusingChromeClient(bridge));
+        // The page needs none of these: no files, no content providers, no
+        // location, no windows opened by script.
+        WebSettings settings = bridge.getWebView().getSettings();
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setGeolocationEnabled(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        // Capacitor loads the bare setup page whenever the activity is made,
+        // also when Android recreates it; a restored activity reopens the
+        // latest server rather than replaying the intent's shared link.
+        open(savedInstanceState == null ? getIntent() : new Intent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        open(intent);
+    }
+
+    /** Shows what `intent` asks for: a shared invite link, the servers, else the latest server. */
+    private void open(Intent intent) {
+        String link = null;
+        if (Intent.ACTION_SEND.equals(intent.getAction())) link = sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT));
+        List<String> saved = servers.list();
+        String url;
+        if (link != null) {
+            url = link;
+        } else if (!ACTION_SERVERS.equals(intent.getAction()) && !saved.isEmpty()) {
+            url = saved.get(0) + "/";
+        } else {
+            url = Routes.SETUP_ORIGIN + "/" + (saved.isEmpty() ? "" : "?servers=" + Uri.encode(String.join(",", saved)));
+        }
+        client.allow(url);
+        bridge.getWebView().loadUrl(url);
+    }
+
+    /** The first invite or setup link in shared text, or null. */
+    private static String sharedLink(String text) {
+        if (text == null) return null;
+        for (String word : text.split("\\s+")) {
+            String link = Routes.linkToOpen(word);
+            if (link != null) return link;
+        }
+        return null;
+    }
+}

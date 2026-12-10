@@ -1,0 +1,24 @@
+{
+  "name": "comvoip-desktop",
+  "productName": "ComVOIP",
+  "desktopName": "comvoip.desktop",
+  "version": "0.1.0",
+  "description": "ComVOIP for Windows, macOS and Linux",
+  "private": true,
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "web": "cd ../web && npm run wasm && VITE_COMVOIP_PACKAGED=1 npx --no-install vite build --outDir ../desktop/web --emptyOutDir",
+    "start": "electron .",
+    "check": "tsc -p .",
+    "test": "node --test tests/*.test.js && playwright test --trace off",
+    "dist": "npm run web && electron-builder"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/node": "22.20.7",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "typescript": "7.0.2"
+  }
+}

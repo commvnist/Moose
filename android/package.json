@@ -1,0 +1,16 @@
+{
+  "name": "comvoip-android",
+  "private": true,
+  "scripts": {
+    "web": "sh scripts/web.sh",
+    "sync": "cap sync android",
+    "apk": "npm run web && cap sync android && cd native && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/android": "9.1.1",
+    "@capacitor/core": "9.1.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "9.1.1"
+  }
+}
