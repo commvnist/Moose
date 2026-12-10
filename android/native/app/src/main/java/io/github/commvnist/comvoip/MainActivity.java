@@ -22,6 +22,7 @@ public class MainActivity extends BridgeActivity {
         servers = new Servers(this);
         client = new AppWebViewClient(bridge, this, servers);
         bridge.setWebViewClient(client);
+        bridge.getWebView().setWebChromeClient(new RefusingChromeClient(bridge));
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script.
         WebSettings settings = bridge.getWebView().getSettings();
@@ -29,7 +30,10 @@ public class MainActivity extends BridgeActivity {
         settings.setAllowContentAccess(false);
         settings.setGeolocationEnabled(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
-        if (savedInstanceState == null) open(getIntent());
+        // Capacitor loads the bare setup page whenever the activity is made,
+        // also when Android recreates it; a restored activity reopens the
+        // latest server rather than replaying the intent's shared link.
+        open(savedInstanceState == null ? getIntent() : new Intent());
     }
 
     @Override

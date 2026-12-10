@@ -31,6 +31,7 @@ public class RoutesTest {
     public void originsAreHttpsServersOtherThanTheSetupPage() {
         assertEquals("https://chat.example", Routes.appOrigin("https://CHAT.example/invite#x"));
         assertEquals("https://chat.example:8443", Routes.appOrigin("https://chat.example:8443/"));
+        assertEquals("https://chat.example", Routes.appOrigin("https://chat.example:443/invite#x"));
         assertNull(Routes.appOrigin("http://chat.example/"));
         assertNull(Routes.appOrigin("https://localhost/"));
         assertNull(Routes.appOrigin(null));

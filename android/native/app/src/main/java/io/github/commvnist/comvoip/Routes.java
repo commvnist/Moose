@@ -36,7 +36,10 @@ final class Routes {
         if (uri == null || !"https".equals(uri.getScheme()) || uri.getRawUserInfo() != null) return null;
         String host = uri.getHost();
         if (host == null || host.isEmpty() || host.equalsIgnoreCase("localhost")) return null;
-        return "https://" + host.toLowerCase(java.util.Locale.ROOT) + (uri.getPort() == -1 ? "" : ":" + uri.getPort());
+        // Written as WebView's URL parser writes it, without the default
+        // port, so the origin matches the requests the view makes.
+        int port = uri.getPort();
+        return "https://" + host.toLowerCase(java.util.Locale.ROOT) + (port == -1 || port == 443 ? "" : ":" + port);
     }
 
     /** Whether `url` is one of the app's pages, shown from the app's own files. */
