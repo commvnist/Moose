@@ -35,6 +35,9 @@ export interface CallParticipant {
   /// Audio decoded from it is audible now.
   speaking: boolean;
   me: boolean;
+  /// Its camera, while it shows one this device can play: for another
+  /// device, decrypted with the call's keys.
+  video: MediaStreamTrack | null;
 }
 
 export interface CallState {
@@ -44,6 +47,10 @@ export interface CallState {
   status: "connecting" | "connected";
   /// The channel lets this member speak.
   canSpeak: boolean;
+  /// The channel lets this member show video.
+  canVideo: boolean;
+  /// This device's camera is on.
+  camera: boolean;
   muted: boolean;
   deafened: boolean;
   /// Every track in the room, this device's own included, is published
@@ -114,7 +121,7 @@ export class Calls {
   /// Joins `channel`'s call at `where` (a server's host or a
   /// conversation's key), leaving any other call first. Call from a click:
   /// audio playback needs the person's gesture.
-  async join(where: string, channel: number, title: string, canSpeak: boolean) {
+  async join(where: string, channel: number, title: string, canSpeak: boolean, canVideo: boolean) {
     await this.leave();
     this.error = null;
     const provider = new FrameKeys();
@@ -125,6 +132,8 @@ export class Calls {
         title,
         status: "connecting",
         canSpeak,
+        canVideo,
+        camera: false,
         muted: !canSpeak,
         deafened: false,
         encrypted: null,
@@ -167,6 +176,18 @@ export class Calls {
       this.error = "Your microphone isn't available.";
     }
     this.changed();
+  }
+
+  async setCamera(on: boolean) {
+    const live = this.live;
+    if (!live?.room || (on && !live.state.canVideo)) return;
+    try {
+      await live.room.localParticipant.setCameraEnabled(on);
+      live.state.camera = on;
+    } catch {
+      this.error = "Your camera isn't available.";
+    }
+    this.roster(live);
   }
 
   setDeafened(deafened: boolean) {
@@ -243,6 +264,10 @@ export class Calls {
       })
       .on(RoomEvent.ParticipantEncryptionStatusChanged, () => this.roster(live))
       .on(RoomEvent.LocalTrackPublished, () => this.roster(live))
+      .on(RoomEvent.LocalTrackUnpublished, () => this.roster(live))
+      .on(RoomEvent.TrackUnsubscribed, () => this.roster(live))
+      .on(RoomEvent.TrackMuted, () => this.roster(live))
+      .on(RoomEvent.TrackUnmuted, () => this.roster(live))
       .on(RoomEvent.TrackPublished, () => this.roster(live))
       .on(RoomEvent.Disconnected, () => {
         if (this.live === live) void this.end("The call ended: the connection to the call server was lost.");
@@ -334,12 +359,20 @@ export class Calls {
       ? [room.localParticipant, ...room.remoteParticipants.values()].filter((p) => p.trackPublications.size > 0)
       : [];
     live.state.encrypted = publishing.length === 0 ? null : publishing.every((p) => p.isEncrypted);
+    const camera = (device: string): MediaStreamTrack | null => {
+      const p = device === me ? room?.localParticipant : room?.remoteParticipants.get(device);
+      const publication = p?.getTrackPublication(Track.Source.Camera);
+      if (!publication || publication.isMuted || !publication.track) return null;
+      return publication.track.mediaStreamTrack;
+    };
     live.state.participants = [...devices].map((device) => ({
       device,
       identity: live.keys.current.get(device)?.identity ?? null,
       joining: !live.keys.current.has(device),
       speaking: was.get(device)?.speaking ?? false,
       me: device === me,
+      // Until the call's group holds a device, nothing it sends is shown.
+      video: live.keys.current.has(device) ? camera(device) : null,
     }));
     this.changed();
   }

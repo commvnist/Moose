@@ -88,7 +88,7 @@ fn security_headers(config: &Config) -> Vec<(HeaderName, HeaderValue)> {
             HeaderName::from_static("permissions-policy"),
             HeaderValue::from_static(
                 "publickey-credentials-create=(self), publickey-credentials-get=(self), \
-                 microphone=(self), camera=(), geolocation=()",
+                 microphone=(self), camera=(self), geolocation=()",
             ),
         ),
     ];

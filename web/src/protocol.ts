@@ -276,6 +276,7 @@ export interface ConversationCall {
   /// This member may join it.
   canConnect: boolean;
   canSpeak: boolean;
+  canVideo: boolean;
 }
 
 /// A conversation as shown: one text channel among a few people.

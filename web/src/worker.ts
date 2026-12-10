@@ -971,6 +971,7 @@ function conversationCall(view: View | null): ConversationCall | null {
     startedAt: channel.callStarted,
     canConnect: channel.canConnect,
     canSpeak: channel.canSpeak,
+    canVideo: channel.canVideo,
   };
 }
 

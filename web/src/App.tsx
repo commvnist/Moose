@@ -854,6 +854,7 @@ function Chat({ screen }: { screen: Screen }) {
         <Me screen={screen} members={members} />
       </aside>
       <main className="conversation">
+        <CallVideos where={screen.host} members={members} />
         {screen.connection !== "online" && (
           <div className="banner" role="status">
             {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
@@ -1080,7 +1081,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         title={channel.canConnect ? undefined : "You can't join this channel's calls"}
         aria-label={here ? `${channel.name}, you're in this call` : `Join ${channel.name}`}
         onClick={() => {
-          if (!here) void calls.join(host, channel.id, channel.name, channel.canSpeak);
+          if (!here) void calls.join(host, channel.id, channel.name, channel.canSpeak, channel.canVideo);
         }}
       >
         <span className="sigil" aria-hidden="true">
@@ -1127,7 +1128,7 @@ function CallButton({
         disabled={!channel.canConnect}
         title={channel.canConnect ? undefined : "You can't call in this conversation"}
         aria-label={joining ? "Join the call" : undefined}
-        onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak)}
+        onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak, channel.canVideo)}
       >
         <SpeakerIcon />
         {joining ? "Join" : "Call"}
@@ -1218,7 +1219,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
             className="primary accept"
             onClick={() => {
               void client.request({ op: "home", conversation: c.key });
-              void calls.join(c.key, call.channel, c.name, call.canSpeak);
+              void calls.join(c.key, call.channel, c.name, call.canSpeak, call.canVideo);
             }}
           >
             Join
@@ -1260,6 +1261,39 @@ function useRingTone(on: boolean) {
   }, [on]);
 }
 
+/// The cameras shown in the call this device is in, this device's own
+/// included, above whatever is open.
+function CallVideos({ where, members }: { where: string | null; members: Map<string, Member> }) {
+  const { call } = useCall();
+  const shown = call?.participants.filter((p) => p.video) ?? [];
+  if (!call || shown.length === 0) return null;
+  // Names are known where the call's members are shown.
+  const names = call.where === where ? members : new Map<string, Member>();
+  return (
+    <section className="call-videos" aria-label="Video">
+      {shown.map((p) => (
+        <figure key={p.device} className={p.speaking ? "speaking" : undefined}>
+          <VideoTrack track={p.video!} mirrored={p.me} />
+          <figcaption>{p.me ? "You" : p.identity && names.has(p.identity) ? label(names.get(p.identity)) : "Someone"}</figcaption>
+        </figure>
+      ))}
+    </section>
+  );
+}
+
+function VideoTrack({ track, mirrored }: { track: MediaStreamTrack; mirrored: boolean }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return;
+    video.srcObject = new MediaStream([track]);
+    return () => {
+      video.srcObject = null;
+    };
+  }, [track]);
+  return <video ref={ref} autoPlay playsInline muted className={mirrored ? "mirrored" : undefined} />;
+}
+
 /// The call this device is in, wherever it is: mute, deafen and leave.
 function CallBar() {
   const { call, error } = useCall();
@@ -1299,6 +1333,15 @@ function ActiveCall({ call, error }: { call: CallState; error: string | null }) 
         </button>
         <button className="icon-button" aria-pressed={call.deafened} onClick={() => calls.setDeafened(!call.deafened)}>
           Deafen
+        </button>
+        <button
+          className="icon-button"
+          aria-pressed={call.camera}
+          onClick={() => void calls.setCamera(!call.camera)}
+          disabled={call.status !== "connected" || !call.canVideo}
+          title={call.canVideo ? undefined : "You can't show video here"}
+        >
+          Camera
         </button>
         <button className="danger" aria-label="Leave call" onClick={() => void calls.leave()}>
           Leave
@@ -1606,6 +1649,10 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         <CallBar />
       </aside>
       <main className="conversation">
+        <CallVideos
+          where={open?.key ?? null}
+          members={new Map((open?.view?.community?.members ?? []).map((m) => [m.id, m]))}
+        />
         {open && open.connection !== "online" && (
           <div className="banner" role="status">
             {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}

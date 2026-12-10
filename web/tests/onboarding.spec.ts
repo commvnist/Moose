@@ -845,6 +845,24 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await shot(owner, "14-voice");
 
+    // Ada shows her camera: Erin's browser plays it only once it has
+    // decrypted frames with Ada's key, and Ada sees her own picture.
+    await owner.getByRole("button", { name: "Camera" }).click();
+    await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "true");
+    await expect(owner.getByRole("region", { name: "Video" }).getByText("You")).toBeVisible({ timeout: 30_000 });
+    const adaOnCamera = erin.getByRole("region", { name: "Video" }).locator("figure", { hasText: "Ada" }).locator("video");
+    await expect(adaOnCamera).toBeVisible({ timeout: 30_000 });
+    const playing = () =>
+      adaOnCamera.evaluate(async (video: HTMLVideoElement) => {
+        const before = video.currentTime;
+        await new Promise((done) => setTimeout(done, 500));
+        return video.videoWidth > 0 && video.currentTime > before;
+      });
+    await expect.poll(playing, { timeout: 30_000 }).toBe(true);
+    await shot(erin, "15-video");
+    await owner.getByRole("button", { name: "Camera" }).click();
+    await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
+
     // Deafened, Erin plays nothing and is muted too.
     await erin.getByRole("button", { name: "Deafen" }).click();
     await expect(erin.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-pressed", "true");
@@ -878,7 +896,7 @@ test.describe.serial("a community from its setup link", () => {
 
     const ring = (page: Page) => page.getByRole("region", { name: "Incoming call" });
     await expect(ring(bea)).toContainText("Erin is calling Weekend plans", { timeout: 30_000 });
-    await shot(bea, "15-ringing");
+    await shot(bea, "16-ringing");
     await ring(bea).getByRole("button", { name: "Join" }).click();
     await expect(ring(bea)).toHaveCount(0);
     await expect(bea.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
@@ -888,7 +906,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(people(erin).locator("li.speaking", { hasText: "Bea" })).toBeVisible({ timeout: 30_000 });
     await expect(people(bea).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
     await expect(bea.getByRole("region", { name: "Call" })).toContainText("End-to-end encrypted");
-    await shot(bea, "16-group-call");
+    await shot(bea, "17-group-call");
     await bea.getByRole("button", { name: "Leave call" }).click();
     await expect(people(erin).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
 
