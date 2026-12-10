@@ -6,6 +6,7 @@
 
 pub mod account;
 pub mod address;
+pub mod call_keys;
 pub mod community;
 pub mod encryption;
 pub mod gossip;
