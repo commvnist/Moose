@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs ComVOIP on this machine as a self-hoster would, from this
 # checkout, and removes it again. Needs root (Docker, /etc/hosts) and
-# free ports 80 and 443.
+# free ports 80, 443, 7881 and UDP 7882.
 set -eu
 cd "$(dirname "$0")/.."
 DOMAIN=chat.comvoip.test
@@ -10,12 +10,12 @@ cleanup() {
     for stack in none away stack; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
-    docker rm -f comvoip-dns-check comvoip-test-port >/dev/null 2>&1 || true
+    docker rm -f comvoip-dns-check comvoip-port-check comvoip-test-port >/dev/null 2>&1 || true
     sed -i "/ $DOMAIN\$/d; / away.comvoip.test\$/d" /etc/hosts
     rm -rf "$WORK"
 }
 trap cleanup EXIT
-check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; exit 1; fi; }
+check() { if (eval "$2"); then echo "ok   $1"; else echo "FAIL $1"; exit 1; fi; }
 
 # COMVOIP_TEST_IMAGE names an image to test (the release build, say);
 # without it, the host's release binary is put in one.
@@ -52,8 +52,16 @@ if COMVOIP_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outp" 2>&1; 
     echo "FAIL a taken port accepted"; exit 1
 fi
 docker rm -f comvoip-test-port >/dev/null
-check "a taken port is explained" "grep -q 'already uses port 80 or 443' '$WORK/outp' && grep -q 'Docker said: ' '$WORK/outp'"
+check "a taken port is explained" "grep -q 'already uses port 80, 443, 7881 or UDP port 7882' '$WORK/outp' && grep -q 'Docker said: ' '$WORK/outp'"
 check "nothing started for it either" "[ -z \"\$(docker ps -q --filter name=comvoip)\" ] && [ ! -e '$WORK/none/.env' ]"
+
+# The call port (UDP 7882) taken: told so too.
+docker run -d --rm --name comvoip-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+if COMVOIP_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/outu" 2>&1; then
+    echo "FAIL a taken call port accepted"; exit 1
+fi
+docker rm -f comvoip-test-port >/dev/null
+check "a taken call port is explained" "grep -q 'UDP port 7882' '$WORK/outu' && [ ! -e '$WORK/none/.env' ]"
 
 # A responder left running by an interrupted install doesn't block the next.
 docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 caddy:2 caddy respond --listen :80 stale >/dev/null
@@ -65,6 +73,10 @@ check "the script is kept for updates" "[ -f '$WORK/stack/install.sh' ]"
 check "secrets file is private" "[ \"\$(stat -c %a '$WORK/stack/.env')\" = 600 ]"
 check "healthz over https" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "websocket upgrade through caddy" "curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://$DOMAIN/v1/gateway | grep -q 101"
+check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$WORK/out2'"
+check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
+check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'COMVOIP_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
+check "the server is told where calls are" "(cd '$WORK/stack' && docker compose exec -T comvoipd env) | grep -qx 'COMVOIP_LIVEKIT_URL=wss://$DOMAIN/livekit'"
 first="$(grep -Eo 'claim#[a-z2-9]+' "$WORK/out2")"
 
 # Running it again shows a fresh link while the server isn't set up, and
@@ -92,14 +104,42 @@ fi
 check "a failed download is explained" "grep -q \"Couldn't download the update\" '$WORK/out5a'"
 check "healthz after a failed update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
+# A second server process is configuration only: both join the fan-out,
+# and Caddy serves through them.
+(cd "$WORK/stack" && docker compose up -d --wait --wait-timeout 180 --scale comvoipd=2 >/dev/null 2>&1) \
+    || { (cd "$WORK/stack" && docker compose logs comvoipd | tail -40); exit 1; }
+check "two server processes run" "[ \"\$(cd '$WORK/stack' && docker compose ps -q comvoipd | wc -l)\" = 2 ]"
+processes() {
+    (cd "$WORK/stack" && docker compose exec -T valkey sh -c \
+        'valkey-cli zcard "$(valkey-cli --scan --pattern "comvoip:*:processes" | head -n 1)"')
+}
+# Each process registers at its first beat, within 5 seconds.
+check "both share events through valkey" "for i in \$(seq 20); do [ \"\$(processes)\" = 2 ] && exit 0; sleep 1; done; processes; exit 1"
+check "healthz through either" "for i in 1 2 3 4 5 6; do curl -fsSk https://$DOMAIN/healthz >/dev/null || exit 1; done"
+check "websocket through either" "for i in 1 2 3 4; do curl -sk -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 https://$DOMAIN/v1/gateway | grep -q 101 || exit 1; done"
+(cd "$WORK/stack" && docker compose up -d --wait --scale comvoipd=1 >/dev/null 2>&1)
+
+# An update to a server whose call ports are taken (as one installed
+# before calls may find them) says so before changing anything.
+(cd "$WORK/stack" && docker compose stop livekit >/dev/null 2>&1)
+docker run -d --rm --name comvoip-test-port -p 7882:80/udp caddy:2 caddy respond --listen :80 busy >/dev/null
+if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/outq" 2>&1; then
+    echo "FAIL an update onto taken call ports reported success"; exit 1
+fi
+docker rm -f comvoip-test-port >/dev/null
+check "taken call ports stop an update" "grep -q 'UDP port 7882' '$WORK/outq'"
+check "healthz after the refused update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
 # Updating keeps the server running, and adds a missing setting to a
 # .env edited without a final newline without joining its last line.
 pw="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$WORK/stack/.env")"
-grep -v -e '^COMVOIP_TLS=' -e '^POSTGRES_PASSWORD=' "$WORK/stack/.env" > "$WORK/env"
+grep -v -e '^COMVOIP_TLS=' -e '^POSTGRES_PASSWORD=' -e '^LIVEKIT_API_KEY=' -e '^LIVEKIT_API_SECRET=' "$WORK/stack/.env" > "$WORK/env"
 printf 'POSTGRES_PASSWORD=%s' "$pw" >> "$WORK/env"
 cat "$WORK/env" > "$WORK/stack/.env"
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out5" 2>&1 || { cat "$WORK/out5"; exit 1; }
 check "update reports the server" "grep -q 'Updated' '$WORK/out5'"
 check "healthz after update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "update keeps the last line of .env" "grep -qx 'POSTGRES_PASSWORD=$pw' '$WORK/stack/.env' && grep -qx 'COMVOIP_TLS=internal' '$WORK/stack/.env'"
+check "update adds livekit keys a server installed before calls lacks" "grep -q '^LIVEKIT_API_SECRET=' '$WORK/stack/.env'"
+check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 echo "install test passed"

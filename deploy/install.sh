@@ -4,13 +4,14 @@
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 #   sudo sh /opt/comvoip/install.sh --update
 #
-# Needs Docker with Compose, and DNS for the domain pointing at this machine.
+# Needs Docker with Compose, DNS for the domain pointing at this machine,
+# and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
 # Prints the link that makes whoever opens it the server's owner.
 #
 # Settings, all optional:
 #   COMVOIP_DIR     where the stack lives (default /opt/comvoip)
 #   COMVOIP_IMAGE   the server image (default ghcr.io/commvnist/comvoip:latest)
-#   COMVOIP_SOURCE  where compose.yaml and Caddyfile come from: a URL or a
+#   COMVOIP_SOURCE  where compose.yaml, Caddyfile and livekit.yaml come from: a URL or a
 #                   folder (default this repository's deploy folder on GitHub)
 #   COMVOIP_TLS     public (default) or internal, Caddy's own CA, for tests
 #   COMVOIP_PULL    never: use images already on this machine (for tests)
@@ -42,6 +43,7 @@ need_docker() {
 # Adds any setting .env lacks (a first install, or one a newer version
 # needs), keeping the rest; the file is readable only by its owner.
 ensure_env() {
+    ip="$(public_ip "$1")" || exit 1
     umask 077
     touch "$DIR/.env"
     has() { grep -q "^$1=" "$DIR/.env"; }
@@ -52,14 +54,41 @@ ensure_env() {
         has COMVOIP_DOMAIN || printf 'COMVOIP_DOMAIN=%s\n' "$1"
         has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
         has COMVOIP_TLS || printf 'COMVOIP_TLS=%s\n' "$TLS"
+        has LIVEKIT_API_KEY || printf 'LIVEKIT_API_KEY=comvoip%s\n' "$(random_hex | cut -c1-12)"
+        has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
         if [ -n "${COMVOIP_IMAGE:-}" ] && ! has COMVOIP_IMAGE; then
             printf 'COMVOIP_IMAGE=%s\n' "$COMVOIP_IMAGE"
         fi
-    } > "$DIR/.env.new"
+    } | grep -v '^COMVOIP_PUBLIC_IP=' > "$DIR/.env.new"
+    # Where clients reach calls: the address the domain points at, looked
+    # up again on every run, so an update follows a moved DNS record.
+    printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip" >> "$DIR/.env.new"
     mv "$DIR/.env.new" "$DIR/.env"
 }
 
-fetch() { # fetch <name>: copies compose.yaml, Caddyfile or install.sh into $DIR
+# The domain's address, IPv4 if it has one: LiveKit offers it to clients.
+public_ip() {
+    ip="$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+    [ -n "$ip" ] || ip="$(getent hosts "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')"
+    [ -n "$ip" ] || fail "$1 doesn't resolve. Point an A record for $1 at this machine, then run this again."
+    printf '%s' "$ip"
+}
+
+PORTS_NEEDED="ComVOIP needs ports 80 and 443 for HTTPS, and 7881 and UDP 7882 for calls"
+
+# Calls need 7881 and UDP 7882 free: checked by holding them, as an
+# update that adds calls to a server installed without them does.
+check_call_ports() {
+    docker rm -f comvoip-port-check >/dev/null 2>&1 || true
+    if ! err="$(docker run -d --rm --name comvoip-port-check -p 7881:7881 -p 7882:7882/udp caddy:2 \
+        caddy respond --listen :80 ok 2>&1 >/dev/null)"; then
+        docker rm -f comvoip-port-check >/dev/null 2>&1 || true
+        fail "Something on this machine already uses port 7881 or UDP port 7882. Stop it ($PORTS_NEEDED), then run this again. Docker said: $(printf '%s\n' "$err" | head -n 1)"
+    fi
+    docker rm -f comvoip-port-check >/dev/null 2>&1 || true
+}
+
+fetch() { # fetch <name>: copies compose.yaml, Caddyfile, livekit.yaml or install.sh into $DIR
     if [ -d "$SOURCE" ]; then
         cp "$SOURCE/$1" "$DIR/$1.new"
     else
@@ -78,14 +107,15 @@ check_dns() {
         || fail "$domain doesn't resolve yet. Point an A record (and AAAA, if this machine has IPv6) for $domain at this machine, wait a few minutes, then run this again."
     docker image inspect caddy:2 >/dev/null 2>&1 || docker pull -q caddy:2 >/dev/null 2>&1 \
         || fail "Couldn't download Caddy from Docker Hub. Check this machine's internet connection, then run this again."
-    # Holding both ports also shows they're free.
+    # Holding every port also shows they're free.
     token="$(random_hex)"
     # A responder left by an interrupted run would hold the ports.
     docker rm -f comvoip-dns-check >/dev/null 2>&1 || true
-    if ! err="$(docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 caddy:2 \
+    if ! err="$(docker run -d --rm --name comvoip-dns-check -p 80:80 -p 443:443 \
+        -p 7881:7881 -p 7882:7882/udp caddy:2 \
         caddy respond --listen :80 "$token" 2>&1 >/dev/null)"; then
         docker rm -f comvoip-dns-check >/dev/null 2>&1 || true
-        fail "Something on this machine already uses port 80 or 443. Stop it (ComVOIP's HTTPS needs both), then run this again. Docker said: $(printf '%s\n' "$err" | head -n 1)"
+        fail "Something on this machine already uses port 80, 443, 7881 or UDP port 7882. Stop it ($PORTS_NEEDED), then run this again. Docker said: $(printf '%s\n' "$err" | head -n 1)"
     fi
     seen=""
     i=0
@@ -97,7 +127,7 @@ check_dns() {
     done
     docker rm -f comvoip-dns-check >/dev/null 2>&1 || true
     [ "$seen" = "$token" ] \
-        || fail "$domain doesn't reach this machine on port 80. Check that its DNS record points here and that a firewall allows ports 80 and 443, then run this again."
+        || fail "$domain doesn't reach this machine on port 80. Check that its DNS record points here and that a firewall allows ports 80 and 443 (and 7881 and UDP 7882 for calls), then run this again."
 }
 
 wait_https() {
@@ -124,6 +154,10 @@ show_claim_link() {
             say "    $link"
             say ""
             say "The link works once. For a new one, run the same install command again."
+            say ""
+            say "Calls need TCP port 7881 and UDP port 7882 open to this machine. If a"
+            say "firewall sits in front of it (a cloud provider's security group, a"
+            say "router), allow both there."
             ;;
         3) say "Your server is running at https://$1 and is already set up." ;;
         *) fail "The server is running but couldn't make a setup link. See 'cd $DIR && docker compose logs comvoipd'." ;;
@@ -149,8 +183,11 @@ case "${1:-}" in
     --update)
         need_docker
         [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
+        # A server installed before calls holds nothing on their ports yet.
+        [ -n "$(compose ps -q livekit 2>/dev/null)" ] || check_call_ports
         fetch compose.yaml
         fetch Caddyfile
+        fetch livekit.yaml
         fetch install.sh
         domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
         ensure_env "$domain"
@@ -189,6 +226,7 @@ check_dns "$domain"
 mkdir -p "$DIR"
 fetch compose.yaml
 fetch Caddyfile
+fetch livekit.yaml
 fetch install.sh
 ensure_env "$domain"
 
