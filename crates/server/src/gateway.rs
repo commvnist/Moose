@@ -14,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 
 use crate::App;
-use crate::community::{Failure, prefix};
+use crate::community::{CommunityService, Failure, prefix};
 use crate::error::ApiError;
 use crate::identity::{self, LoginError, Session};
 use crate::limits::Bucket;
@@ -25,6 +25,8 @@ use comvoip_core::keys::PublicKey;
 /// clients accept by default, which holds a commit with its welcome.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Spaces one connection may have open.
+const MAX_OPEN_SPACES: usize = 1_000;
 
 pub fn now_seconds() -> u64 {
     SystemTime::now()
@@ -127,7 +129,7 @@ impl Connected {
             *count == 1
         };
         if first {
-            app.community.announce(presence(identity, true)).await;
+            announce_presence(app, identity, true).await;
         }
         Self {
             app: app.clone(),
@@ -155,7 +157,18 @@ impl Drop for Connected {
         if last {
             let app = self.app.clone();
             let identity = self.identity;
-            tokio::spawn(async move { app.community.announce(presence(identity, false)).await });
+            tokio::spawn(async move { announce_presence(&app, identity, false).await });
+        }
+    }
+}
+
+/// Tells the members of the community and of every conversation the
+/// identity belongs to that it came online or went offline.
+async fn announce_presence(app: &App, identity: PublicKey, online: bool) {
+    app.community.announce(presence(identity, online)).await;
+    for space in app.spaces.all().await {
+        if space.is_member(&identity).await {
+            space.announce(presence(identity, online)).await;
         }
     }
 }
@@ -174,26 +187,51 @@ fn reply_len(message: &WsMessage) -> usize {
     }
 }
 
-fn frame(f: pb::server_frame::Frame) -> WsMessage {
-    WsMessage::Binary(pb::ServerFrame { frame: Some(f) }.encode_to_vec().into())
+fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
+    WsMessage::Binary(
+        pb::ServerFrame {
+            frame: Some(f),
+            space,
+        }
+        .encode_to_vec()
+        .into(),
+    )
 }
 
-fn reply(request_id: u64, result: Reply) -> WsMessage {
-    frame(pb::server_frame::Frame::Response(pb::Response {
-        request_id,
-        result: Some(result),
-    }))
-}
+/// Replies to requests in one space.
+#[derive(Clone, Copy)]
+struct To(u64);
 
-fn error_reply(request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
-    reply(request_id, Reply::Error(error.to_proto(cause)))
-}
-
-fn failure_reply(request_id: u64, failure: Failure) -> WsMessage {
-    match failure {
-        Failure::Refused(e) => error_reply(request_id, &e, "refused"),
-        Failure::Server(e) => error_reply(request_id, &ApiError::internal(), &e.to_string()),
+impl To {
+    fn reply(self, request_id: u64, result: Reply) -> WsMessage {
+        frame(
+            self.0,
+            pb::server_frame::Frame::Response(pb::Response {
+                request_id,
+                result: Some(result),
+            }),
+        )
     }
+
+    fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
+        self.reply(request_id, Reply::Error(error.to_proto(cause)))
+    }
+
+    fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
+        match failure {
+            Failure::Refused(e) => self.error(request_id, &e, "refused"),
+            Failure::Server(e) => self.error(request_id, &ApiError::internal(), &e.to_string()),
+        }
+    }
+}
+
+const COMMUNITY: To = To(0);
+
+fn not_open() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        "That conversation isn't open on this connection, or no longer exists.",
+    )
 }
 
 async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'static str> {
@@ -203,7 +241,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
         nonce: nonce.to_vec(),
         server_name: app.config.domain.to_string(),
     };
-    tx.send(frame(pb::server_frame::Frame::Challenge(challenge)))
+    tx.send(frame(0, pb::server_frame::Frame::Challenge(challenge)))
         .await
         .map_err(|_| "send failed")?;
 
@@ -215,7 +253,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     let Some(Request::Auth(auth)) = first.request else {
         let e = ApiError::new(ErrorCode::NotAuthenticated, "Sign in first.");
         let _ = tx
-            .send(error_reply(request_id, &e, "request before auth"))
+            .send(COMMUNITY.error(request_id, &e, "request before auth"))
             .await;
         return Err("request before auth");
     };
@@ -224,7 +262,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
             ErrorCode::RateLimited,
             format!("Slow down. Try again in {wait} seconds."),
         );
-        let _ = tx.send(error_reply(request_id, &e, "auth rate")).await;
+        let _ = tx.send(COMMUNITY.error(request_id, &e, "auth rate")).await;
         return Err("auth rate limited");
     }
     let known = match auth
@@ -246,23 +284,21 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     {
         Ok(session) => session,
         Err(LoginError::Api(e)) => {
-            let _ = tx.send(error_reply(request_id, &e, "login refused")).await;
+            let _ = tx
+                .send(COMMUNITY.error(request_id, &e, "login refused"))
+                .await;
             return Err("login refused");
         }
         Err(LoginError::Server(e)) => {
             let _ = tx
-                .send(error_reply(
-                    request_id,
-                    &ApiError::internal(),
-                    &e.to_string(),
-                ))
+                .send(COMMUNITY.error(request_id, &ApiError::internal(), &e.to_string()))
                 .await;
             return Err("login failed");
         }
     };
     if app.community.is_banned(&session.identity).await {
         let _ = tx
-            .send(error_reply(request_id, &ApiError::banned(), "banned login"))
+            .send(COMMUNITY.error(request_id, &ApiError::banned(), "banned login"))
             .await;
         return Err("banned");
     }
@@ -280,7 +316,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
         head: app.community.head().await,
         needs_founding: !app.community.is_founded().await,
     };
-    tx.send(reply(request_id, Reply::Ready(ready)))
+    tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
         .map_err(|_| "send failed")?;
 
@@ -291,11 +327,50 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     let mut limit = Bucket::new(20.0, 60.0);
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
+    // The spaces whose events this connection gets: the community, and
+    // each conversation opened since.
+    let mut opened = std::collections::HashSet::from([0u64]);
     loop {
         tokio::select! {
             incoming = next_message(&mut rx) => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                 let Some(request) = incoming? else { continue };
+                let to = To(request.space);
+                let opening = matches!(request.request, Some(Request::OpenSpace(_)));
+                let space = if request.space == 0 {
+                    None
+                } else if opening || opened.contains(&request.space) {
+                    match app.spaces.get(request.space).await {
+                        Some(space) => Some(space),
+                        None => {
+                            tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
+                            continue;
+                        }
+                    }
+                } else {
+                    tx.send(to.error(request.request_id, &not_open(), "space not opened")).await.map_err(|_| "send failed")?;
+                    continue;
+                };
+                let community: &CommunityService = space.as_deref().unwrap_or(&app.community);
+                if opening {
+                    let response = if request.space == 0 {
+                        to.error(request.request_id, &ApiError::malformed(), "open space 0")
+                    } else if opened.len() >= MAX_OPEN_SPACES {
+                        let e = ApiError::new(ErrorCode::RateLimited, "Too many conversations open at once on this connection.");
+                        to.error(request.request_id, &e, "open spaces")
+                    } else {
+                        opened.insert(request.space);
+                        let ready = pb::Ready {
+                            session: session_id.to_vec(),
+                            member: community.is_member(&session.identity).await,
+                            head: community.head().await,
+                            needs_founding: !community.is_founded().await,
+                        };
+                        to.reply(request.request_id, Reply::Ready(ready))
+                    };
+                    tx.send(response).await.map_err(|_| "send failed")?;
+                    continue;
+                }
                 // Replies that can reach the frame limit wait their turn, so
                 // the server holds at most a bounded number at once however
                 // many readers ask together.
@@ -303,7 +378,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     // Only members reach the large-reply path; anyone else
                     // is refused below without holding any of it.
                     Some(Request::GetCommits(_) | Request::GetWelcome(_))
-                        if app.community.is_member(&session.identity).await =>
+                        if community.is_member(&session.identity).await =>
                     {
                         match LargeReply::reserve(&app, session.identity) {
                             Some(slot) => Some(slot.acquire().await?),
@@ -312,7 +387,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                                     ErrorCode::RateLimited,
                                     "Too many downloads at once. The app will try again in a moment.",
                                 );
-                                let reply = error_reply(request.request_id, &busy, "large replies per member");
+                                let reply = to.error(request.request_id, &busy, "large replies per member");
                                 tx.send(reply).await.map_err(|_| "send failed")?;
                                 continue;
                             }
@@ -320,7 +395,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     }
                     _ => None,
                 };
-                let response = respond(&app, &session, ip, &mut limit, request).await;
+                let response = respond(&app, community, &session, ip, &mut limit, request).await;
                 if large.is_some() {
                     // A connection that stops reading gives back its share
                     // of the allowance by being closed.
@@ -342,7 +417,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
             event = events.recv() => {
                 match event {
                     Ok(out) => {
-                        if out.reaches(&session.identity, &session.device) {
+                        if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
                             tx.send(WsMessage::Binary(out.frame.clone())).await.map_err(|_| "send failed")?;
                         }
                     }
@@ -361,22 +436,24 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
 
 async fn respond(
     app: &App,
+    community: &CommunityService,
     session: &Session,
     ip: IpAddr,
     limit: &mut Bucket,
     request: pb::ClientFrame,
 ) -> WsMessage {
     let id = request.request_id;
+    let to = To(request.space);
     match limit.take(Instant::now()) {
         Err(wait) => {
             let message = format!("Slow down. Try again in {wait} seconds.");
-            error_reply(
+            to.error(
                 id,
                 &ApiError::new(ErrorCode::RateLimited, message),
                 "request rate",
             )
         }
-        Ok(()) => handle(app, session, ip, id, request.request).await,
+        Ok(()) => handle(app, community, to, session, ip, id, request.request).await,
     }
 }
 
@@ -408,18 +485,35 @@ async fn next_frame(
     }
 }
 
+/// Answers one request about `community`'s space (the community, or a
+/// conversation the connection opened).
 async fn handle(
     app: &App,
+    community: &CommunityService,
+    to: To,
     session: &Session,
     ip: IpAddr,
     id: u64,
     request: Option<Request>,
 ) -> WsMessage {
     let Some(request) = request else {
-        return error_reply(id, &ApiError::malformed(), "empty request");
+        return to.error(id, &ApiError::malformed(), "empty request");
     };
     match request {
-        Request::Auth(_) => error_reply(
+        Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
+        Request::CreateSpace(c) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "create space outside space 0");
+            }
+            let Ok(kind) = pb::SpaceKind::try_from(c.kind) else {
+                return to.error(id, &ApiError::malformed(), "unknown space kind");
+            };
+            match app.spaces.create(&session.identity, kind).await {
+                Ok(space) => to.reply(id, Reply::SpaceCreated(pb::SpaceCreated { space })),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::Auth(_) => to.error(
             id,
             &ApiError::new(
                 ErrorCode::Malformed,
@@ -427,34 +521,32 @@ async fn handle(
             ),
             "second auth",
         ),
-        Request::GetHead(_) => match app.community.head().await {
-            Some(head) => reply(id, Reply::Head(head)),
-            None => reply(id, Reply::Head(pb::Head::default())),
+        Request::GetHead(_) => match community.head().await {
+            Some(head) => to.reply(id, Reply::Head(head)),
+            None => to.reply(id, Reply::Head(pb::Head::default())),
         },
         Request::PreviewInvite(p) => match app
             .community
             .preview_invite(&p.code_hash, now_seconds())
             .await
         {
-            Ok(preview) => reply(id, Reply::InvitePreview(preview)),
-            Err(e) => error_reply(id, &e, "preview"),
+            Ok(preview) => to.reply(id, Reply::InvitePreview(preview)),
+            Err(e) => to.error(id, &e, "preview"),
         },
         Request::GetEntries(g) => {
-            match app
-                .community
+            match community
                 .entries(&session.identity, g.after, g.from_start, g.limit)
                 .await
             {
-                Ok(entries) => reply(id, Reply::Entries(entries)),
-                Err(f) => failure_reply(id, f),
+                Ok(entries) => to.reply(id, Reply::Entries(entries)),
+                Err(f) => to.failure(id, f),
             }
         }
         Request::SubmitEntry(s) => {
             let Some(entry) = s.entry else {
-                return error_reply(id, &ApiError::malformed(), "no entry");
+                return to.error(id, &ApiError::malformed(), "no entry");
             };
-            match app
-                .community
+            match community
                 .submit(
                     &session.identity,
                     &session.device,
@@ -467,87 +559,87 @@ async fn handle(
                 )
                 .await
             {
-                Ok(accepted) => reply(id, Reply::EntryAccepted(accepted)),
-                Err(f) => failure_reply(id, f),
+                Ok(accepted) => to.reply(id, Reply::EntryAccepted(accepted)),
+                Err(f) => to.failure(id, f),
             }
         }
         Request::PublishKeyPackages(p) => {
             match app
                 .delivery
-                .publish_key_packages(&app.community, session, &p.packages, &p.last_resort)
+                .publish_key_packages(community, session, &p.packages, &p.last_resort)
                 .await
             {
-                Ok(()) => reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => failure_reply(id, f),
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
             }
         }
         Request::ClaimKeyPackage(c) => {
             let Ok(device) = PublicKey::from_bytes(&c.device_key) else {
-                return error_reply(id, &ApiError::malformed(), "bad device key");
+                return to.error(id, &ApiError::malformed(), "bad device key");
             };
             match app
                 .delivery
-                .claim_key_package(&app.community, session, &device)
+                .claim_key_package(community, session, &device)
                 .await
             {
-                Ok(package) => reply(id, Reply::KeyPackage(package)),
-                Err(f) => failure_reply(id, f),
+                Ok(package) => to.reply(id, Reply::KeyPackage(package)),
+                Err(f) => to.failure(id, f),
             }
         }
         Request::SubmitCommit(c) => {
             match app
                 .delivery
-                .submit_commit(&app.community, session, &c, now_seconds())
+                .submit_commit(community, session, &c, now_seconds())
                 .await
             {
-                Ok(accepted) => reply(id, Reply::CommitAccepted(accepted)),
-                Err(f) => failure_reply(id, f),
+                Ok(accepted) => to.reply(id, Reply::CommitAccepted(accepted)),
+                Err(f) => to.failure(id, f),
             }
         }
-        Request::GetCommits(g) => match app.delivery.commits(&app.community, session, &g).await {
-            Ok(commits) => reply(id, Reply::Commits(commits)),
-            Err(f) => failure_reply(id, f),
+        Request::GetCommits(g) => match app.delivery.commits(community, session, &g).await {
+            Ok(commits) => to.reply(id, Reply::Commits(commits)),
+            Err(f) => to.failure(id, f),
         },
         Request::SendMessage(m) => {
             match app
                 .delivery
-                .send(&app.community, session, &m, now_seconds())
+                .send(community, session, &m, now_seconds())
                 .await
             {
-                Ok(accepted) => reply(id, Reply::MessageAccepted(accepted)),
-                Err(f) => failure_reply(id, f),
+                Ok(accepted) => to.reply(id, Reply::MessageAccepted(accepted)),
+                Err(f) => to.failure(id, f),
             }
         }
-        Request::GetWelcome(w) => match app.delivery.welcome(&app.community, session, &w).await {
-            Ok(welcome) => reply(id, Reply::Welcome(welcome)),
-            Err(f) => failure_reply(id, f),
+        Request::GetWelcome(w) => match app.delivery.welcome(community, session, &w).await {
+            Ok(welcome) => to.reply(id, Reply::Welcome(welcome)),
+            Err(f) => to.failure(id, f),
         },
-        Request::GetHistory(h) => match app.delivery.history(&app.community, session, &h).await {
-            Ok(messages) => reply(id, Reply::Messages(messages)),
-            Err(f) => failure_reply(id, f),
+        Request::GetHistory(h) => match app.delivery.history(community, session, &h).await {
+            Ok(messages) => to.reply(id, Reply::Messages(messages)),
+            Err(f) => to.failure(id, f),
         },
         Request::ClaimKeyringRequest(k) => {
             match app
                 .delivery
-                .claim_keyring_request(&app.community, session, &k)
+                .claim_keyring_request(community, session, &k)
                 .await
             {
-                Ok(()) => reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => failure_reply(id, f),
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
             }
         }
         Request::GetAttestations(_) => {
-            if !app.community.is_member(&session.identity).await {
-                return error_reply(id, &ApiError::not_a_member(), "attestations by non-member");
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "attestations by non-member");
             }
-            match app.community.attestations().await {
-                Ok(a) => reply(id, Reply::Attestations(a)),
-                Err(f) => failure_reply(id, f),
+            match community.attestations().await {
+                Ok(a) => to.reply(id, Reply::Attestations(a)),
+                Err(f) => to.failure(id, f),
             }
         }
         Request::GetPresence(_) => {
-            if !app.community.is_member(&session.identity).await {
-                return error_reply(id, &ApiError::not_a_member(), "presence by non-member");
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "presence by non-member");
             }
             let connected: Vec<PublicKey> = app
                 .presence
@@ -556,44 +648,41 @@ async fn handle(
                 .keys()
                 .copied()
                 .collect();
-            let identities = app
-                .community
+            let identities = community
                 .members_of(&connected)
                 .await
                 .into_iter()
                 .map(|k| k.as_bytes().to_vec())
                 .collect();
-            reply(id, Reply::Online(pb::Online { identities }))
+            to.reply(id, Reply::Online(pb::Online { identities }))
         }
         Request::Attest(a) => {
             let Some(attestation) = a.attestation else {
-                return error_reply(id, &ApiError::malformed(), "no attestation");
+                return to.error(id, &ApiError::malformed(), "no attestation");
             };
-            match app.community.attest(&session.identity, &attestation).await {
-                Ok(()) => reply(id, Reply::Ok(pb::Empty {})),
-                Err(f) => failure_reply(id, f),
+            match community.attest(&session.identity, &attestation).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
             }
         }
         Request::PublishIdentity(u) => {
             let Some(document) = u.identity_document else {
-                return error_reply(id, &ApiError::malformed(), "no document");
+                return to.error(id, &ApiError::malformed(), "no document");
             };
             // Only a member's document reaches other members.
-            let Some(known) = app.community.member_identity(&session.identity).await else {
-                return error_reply(id, &ApiError::not_a_member(), "publish by non-member");
+            let Some(known) = community.member_identity(&session.identity).await else {
+                return to.error(id, &ApiError::not_a_member(), "publish by non-member");
             };
             match identity::publish(&app.pool, &session.identity, &document, known).await {
                 Ok(Some(newest)) => {
                     app.community
                         .announce(pb::event::Event::IdentityUpdated(newest))
                         .await;
-                    reply(id, Reply::Ok(pb::Empty {}))
+                    to.reply(id, Reply::Ok(pb::Empty {}))
                 }
-                Ok(None) => reply(id, Reply::Ok(pb::Empty {})),
-                Err(LoginError::Api(e)) => error_reply(id, &e, "document refused"),
-                Err(LoginError::Server(e)) => {
-                    error_reply(id, &ApiError::internal(), &e.to_string())
-                }
+                Ok(None) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(LoginError::Api(e)) => to.error(id, &e, "document refused"),
+                Err(LoginError::Server(e)) => to.error(id, &ApiError::internal(), &e.to_string()),
             }
         }
     }

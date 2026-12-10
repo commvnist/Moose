@@ -14,9 +14,14 @@ syntax = "proto3";
 package comvoip.v1;
 
 import "comvoip/v1/identity.proto";
+import "comvoip/v1/community.proto";
 
+// Every frame names the space it is about: 0 is the server's community,
+// any other a conversation hosted beside it. A connection signs in once
+// (space 0) and opens other spaces with OpenSpace.
 message ClientFrame {
   uint64 request_id = 1;
+  uint64 space = 2;
   oneof request {
     Auth auth = 10;
     GetHead get_head = 11;
@@ -35,6 +40,8 @@ message ClientFrame {
     GetWelcome get_welcome = 24;
     GetAttestations get_attestations = 25;
     GetPresence get_presence = 26;
+    OpenSpace open_space = 27;
+    CreateSpace create_space = 28;
   }
 }
 
@@ -44,6 +51,7 @@ message ServerFrame {
     Response response = 2;
     Event event = 3;
   }
+  uint64 space = 4; // the space the reply or event is about
 }
 
 message Challenge {
@@ -314,6 +322,7 @@ message Response {
     Welcome welcome = 21;
     Attestations attestations = 22;
     Online online = 23;
+    SpaceCreated space_created = 24;
   }
 }
 
@@ -361,6 +370,22 @@ message Event {
 // Members only: who has a device connected now. Presence events keep the
 // answer current.
 message GetPresence {}
+
+// On a frame naming another space than 0, after signing in: answers that
+// space's Ready and sends its events on this connection from then on. A
+// request in a space not opened is refused NOT_FOUND.
+message OpenSpace {}
+
+// Space 0, home accounts of this server only: makes an empty space for a
+// conversation, which only this identity may found (with a Found entry of
+// `kind`, submitted in the new space).
+message CreateSpace {
+  SpaceKind kind = 1;
+}
+
+message SpaceCreated {
+  uint64 space = 1;
+}
 
 message Online {
   repeated bytes identities = 1;

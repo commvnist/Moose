@@ -86,6 +86,11 @@ fn page_limit(asked: u32) -> u32 {
     }
 }
 
+/// The space a service keeps, as stored.
+fn sp(community: &CommunityService) -> i64 {
+    i(community.space())
+}
+
 fn i(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
@@ -118,15 +123,22 @@ impl Delivery {
         check_key_packages(packages, last_resort)?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let had: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE device_key = $1 AND last_resort)",
+            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort)",
         )
         .bind(session.device.as_bytes().as_slice())
+        .bind(sp(community))
         .fetch_one(&mut *tx)
         .await
         .map_err(ServerError::from)?;
-        store_key_packages(&mut tx, &session.device, packages, last_resort)
-            .await
-            .map_err(ServerError::from)?;
+        store_key_packages(
+            &mut tx,
+            community.space(),
+            &session.device,
+            packages,
+            last_resort,
+        )
+        .await
+        .map_err(ServerError::from)?;
         tx.commit().await.map_err(ServerError::from)?;
         // Only a device's first last-resort package is news, since claims
         // never remove it: announcing every publish, or one after its
@@ -156,19 +168,21 @@ impl Delivery {
         let key = device.as_bytes().as_slice();
         let mut package: Option<Vec<u8>> = sqlx::query_scalar(
             "DELETE FROM key_packages WHERE id =
-               (SELECT id FROM key_packages WHERE device_key = $1 AND NOT last_resort
+               (SELECT id FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort
                 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING package",
         )
         .bind(key)
+        .bind(sp(community))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
         if package.is_none() {
             package = sqlx::query_scalar(
-                "SELECT package FROM key_packages WHERE device_key = $1 AND last_resort",
+                "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort",
             )
             .bind(key)
+            .bind(sp(community))
             .fetch_optional(&self.pool)
             .await
             .map_err(ServerError::from)?;
@@ -229,9 +243,10 @@ impl Delivery {
         let _order = self.order.lock().await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let row = sqlx::query(
-            "SELECT epoch, head_sequence, start_epoch FROM groups WHERE channel = $1 FOR UPDATE",
+            "SELECT epoch, head_sequence, start_epoch FROM groups WHERE space = $2 AND channel = $1 FOR UPDATE",
         )
         .bind(i(c.channel))
+        .bind(sp(community))
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -261,26 +276,28 @@ impl Delivery {
         // a race cost nothing.
         self.charge(session, c.commit.len() + c.welcome.len())?;
         sqlx::query(
-            "INSERT INTO groups (channel, epoch, head_sequence, start_epoch) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (channel) DO UPDATE SET epoch = EXCLUDED.epoch,
+            "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
+             ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
                  head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch",
         )
         .bind(i(c.channel))
         .bind(i(epoch + 1))
         .bind(i(c.head_sequence))
         .bind(i(frame_start))
+        .bind(sp(community))
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
         let welcome = (!c.welcome.is_empty()).then_some(c.welcome.as_slice());
         sqlx::query(
-            "INSERT INTO group_commits (channel, epoch, commit, welcome, head_sequence) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO group_commits (space, channel, epoch, commit, welcome, head_sequence) VALUES ($6, $1, $2, $3, $4, $5)",
         )
         .bind(i(c.channel))
         .bind(i(epoch))
         .bind(&c.commit)
         .bind(welcome)
         .bind(i(c.head_sequence))
+        .bind(sp(community))
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -293,6 +310,7 @@ impl Delivery {
         };
         if let Some(readers) = community.readers(c.channel) {
             let _ = self.events.send(Outgoing::to_readers(
+                community.space(),
                 &readers,
                 pb::event::Event::Commit(event),
             ));
@@ -315,11 +333,12 @@ impl Delivery {
         // never holds more than its 4 MiB (or its one commit) in memory.
         let sizes: Vec<(i64, i32)> = sqlx::query_as(
             "SELECT epoch, octet_length(commit) FROM group_commits
-             WHERE channel = $1 AND epoch >= $2 ORDER BY epoch LIMIT $3",
+             WHERE space = $4 AND channel = $1 AND epoch >= $2 ORDER BY epoch LIMIT $3",
         )
         .bind(i(g.channel))
         .bind(i(g.from_epoch))
         .bind(i64::from(limit))
+        .bind(sp(community))
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -335,21 +354,25 @@ impl Delivery {
         let rows = match (sizes.first(), last) {
             (Some(&(first, _)), Some(last)) => sqlx::query(
                 "SELECT epoch, commit, welcome IS NOT NULL, head_sequence FROM group_commits
-                 WHERE channel = $1 AND epoch BETWEEN $2 AND $3 ORDER BY epoch",
+                 WHERE space = $4 AND channel = $1 AND epoch BETWEEN $2 AND $3 ORDER BY epoch",
             )
             .bind(i(g.channel))
             .bind(first)
             .bind(last)
+            .bind(sp(community))
             .fetch_all(&self.pool)
             .await
             .map_err(ServerError::from)?,
             _ => Vec::new(),
         };
-        let state = sqlx::query("SELECT epoch, head_sequence FROM groups WHERE channel = $1")
-            .bind(i(g.channel))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
+        let state = sqlx::query(
+            "SELECT epoch, head_sequence FROM groups WHERE space = $2 AND channel = $1",
+        )
+        .bind(i(g.channel))
+        .bind(sp(community))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
         let (epoch, head_sequence) = state.map_or((0, 0), |r| (u(r.get(0)), u(r.get(1))));
         let commits = rows
             .iter()
@@ -381,10 +404,11 @@ impl Delivery {
             return Err(ApiError::not_permitted().into());
         }
         let welcome: Option<Option<Vec<u8>>> = sqlx::query_scalar(
-            "SELECT welcome FROM group_commits WHERE channel = $1 AND epoch = $2",
+            "SELECT welcome FROM group_commits WHERE space = $3 AND channel = $1 AND epoch = $2",
         )
         .bind(i(w.channel))
         .bind(i(w.epoch))
+        .bind(sp(community))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -449,11 +473,14 @@ impl Delivery {
             return Err(ApiError::not_permitted().into());
         }
         let _order = self.order.lock().await;
-        let row = sqlx::query("SELECT epoch, head_sequence FROM groups WHERE channel = $1")
-            .bind(i(m.channel))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
+        let row = sqlx::query(
+            "SELECT epoch, head_sequence FROM groups WHERE space = $2 AND channel = $1",
+        )
+        .bind(i(m.channel))
+        .bind(sp(community))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
         let Some(row) = row else {
             return Err(group_behind().into());
         };
@@ -469,8 +496,8 @@ impl Delivery {
         }
         self.charge(session, m.envelope.len())?;
         let id: i64 = sqlx::query_scalar(
-            "INSERT INTO messages (channel, sender_device, epoch, envelope, server_time, control)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+             VALUES ($7, $1, $2, $3, $4, $5, $6) RETURNING id",
         )
         .bind(i(m.channel))
         .bind(session.device.as_bytes().as_slice())
@@ -478,6 +505,7 @@ impl Delivery {
         .bind(&m.envelope)
         .bind(i(now))
         .bind(m.control)
+        .bind(sp(community))
         .fetch_one(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -492,6 +520,7 @@ impl Delivery {
         };
         if let Some(readers) = community.readers(m.channel) {
             let _ = self.events.send(Outgoing::to_readers(
+                community.space(),
                 &readers,
                 pb::event::Event::Message(stored),
             ));
@@ -515,11 +544,12 @@ impl Delivery {
         let before = if h.before == 0 { i64::MAX } else { i(h.before) };
         let rows = sqlx::query(
             "SELECT id, sender_device, epoch, envelope, server_time, control FROM messages
-             WHERE channel = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+             WHERE space = $4 AND channel = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
         )
         .bind(i(h.channel))
         .bind(before)
         .bind(i64::from(page_limit(h.limit)))
+        .bind(sp(community))
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -550,10 +580,11 @@ impl Delivery {
             return Err(ApiError::not_permitted().into());
         }
         let in_channel: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM messages WHERE id = $1 AND channel = $2 AND control",
+            "SELECT id FROM messages WHERE id = $1 AND space = $3 AND channel = $2 AND control",
         )
         .bind(i(k.message_id))
         .bind(i(k.channel))
+        .bind(sp(community))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -599,8 +630,9 @@ impl Delivery {
         let days = community.retention_days().await;
         if days > 0 {
             let cutoff = crate::gateway::now_seconds().saturating_sub(u64::from(days) * 86_400);
-            sqlx::query("DELETE FROM messages WHERE server_time < $1")
+            sqlx::query("DELETE FROM messages WHERE space = $2 AND server_time < $1")
                 .bind(i(cutoff))
+                .bind(sp(community))
                 .execute(&self.pool)
                 .await?;
         }
@@ -610,19 +642,22 @@ impl Delivery {
         let (channels, head) = community.channel_ids().await;
         let channels: Vec<i64> = channels.into_iter().map(i).collect();
         let gone: Vec<i64> = sqlx::query_scalar(
-            "SELECT channel FROM groups WHERE channel <> ALL($1) AND channel <= $2",
+            "SELECT channel FROM groups WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
         )
         .bind(&channels)
         .bind(i(head))
+        .bind(sp(community))
         .fetch_all(&self.pool)
         .await?;
         if !gone.is_empty() {
-            sqlx::query("DELETE FROM messages WHERE channel = ANY($1)")
+            sqlx::query("DELETE FROM messages WHERE space = $2 AND channel = ANY($1)")
                 .bind(&gone)
+                .bind(sp(community))
                 .execute(&self.pool)
                 .await?;
-            sqlx::query("DELETE FROM groups WHERE channel = ANY($1)")
+            sqlx::query("DELETE FROM groups WHERE space = $2 AND channel = ANY($1)")
                 .bind(&gone)
+                .bind(sp(community))
                 .execute(&self.pool)
                 .await?;
         }
@@ -630,8 +665,9 @@ impl Delivery {
         // meanwhile keeps the packages it publishes.
         community
             .with_member_devices(|devices| async move {
-                sqlx::query("DELETE FROM key_packages WHERE device_key <> ALL($1)")
+                sqlx::query("DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)")
                     .bind(devices)
+                    .bind(sp(community))
                     .execute(&self.pool)
                     .await
                     .map(|_| ())
@@ -661,35 +697,40 @@ pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<()
 /// one is given.
 pub async fn store_key_packages(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space: u64,
     device: &PublicKey,
     packages: &[Vec<u8>],
     last_resort: &[u8],
 ) -> Result<(), sqlx::Error> {
     let device = device.as_bytes().as_slice();
+    let space = i(space);
     for package in packages {
-        sqlx::query("INSERT INTO key_packages (device_key, package) VALUES ($1, $2)")
+        sqlx::query("INSERT INTO key_packages (space, device_key, package) VALUES ($3, $1, $2)")
             .bind(device)
             .bind(package)
+            .bind(space)
             .execute(&mut **tx)
             .await?;
     }
     if !last_resort.is_empty() {
         sqlx::query(
-            "INSERT INTO key_packages (device_key, package, last_resort) VALUES ($1, $2, true)
-             ON CONFLICT (device_key) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
+            "INSERT INTO key_packages (space, device_key, package, last_resort) VALUES ($3, $1, $2, true)
+             ON CONFLICT (space, device_key) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
         )
         .bind(device)
         .bind(last_resort)
+        .bind(space)
         .execute(&mut **tx)
         .await?;
     }
     sqlx::query(
-        "DELETE FROM key_packages WHERE device_key = $1 AND NOT last_resort AND id NOT IN
-           (SELECT id FROM key_packages WHERE device_key = $1 AND NOT last_resort
+        "DELETE FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort AND id NOT IN
+           (SELECT id FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort
             ORDER BY id DESC LIMIT $2)",
     )
     .bind(device)
     .bind(MAX_KEY_PACKAGES)
+    .bind(space)
     .execute(&mut **tx)
     .await?;
     Ok(())

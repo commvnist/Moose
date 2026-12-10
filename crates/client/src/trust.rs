@@ -189,7 +189,7 @@ impl Engine {
             .map(|(k, a)| (*k, a.clone()))
             .collect();
         let last = moderator_last_seen(c, &self.log, &heard);
-        Some(gossip::trust(self.now, last, joined))
+        Some(gossip::trust(c.kind, self.now, last, joined))
     }
 
     /// Shows the trust when it changes.

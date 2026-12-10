@@ -1,0 +1,211 @@
+//! Conversations hosted beside the community: spaces, end to end against
+//! a real PostgreSQL (COMVOIP_TEST_DATABASE_URL, as for the gateway tests).
+
+mod common;
+
+use common::*;
+
+/// A founded server whose owner, Alice, is a home account with a group
+/// conversation she founded, and Bob, invited to it, signed in.
+async fn group_with_bob() -> (TestServer, Person, Client, Person, Client, u64) {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let space = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    let ready = a.open_space(space).await.unwrap();
+    assert!(ready.needs_founding && !ready.member);
+    a.submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let bob = Person::new();
+    let entry = a.entry(&alice.identity, invite_for(b"for-bob", &bob)).await;
+    a.submit(entry).await.unwrap();
+    let (mut b, ready) = Client::login(&server, &bob).await;
+    assert!(!ready.member, "Bob is no member of the community");
+    let ready = b.open_space(space).await.unwrap();
+    assert!(!ready.member && !ready.needs_founding);
+    let entry = b.entry(&bob.identity, join(&bob, b"for-bob")).await;
+    b.submit(entry).await.unwrap();
+    (server, alice, a, bob, b, space)
+}
+
+#[tokio::test]
+async fn only_home_accounts_start_conversations() {
+    let (server, owner, mut client) = founded().await;
+    let refused = client
+        .create_space(pb::SpaceKind::Direct)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    make_home_account(&server, &owner, "owner").await;
+    let space = client.create_space(pb::SpaceKind::Direct).await.unwrap();
+    assert_ne!(space, 0);
+    // The community is no conversation to make.
+    let refused = client
+        .create_space(pb::SpaceKind::Community)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Malformed);
+}
+
+#[tokio::test]
+async fn a_conversation_is_founded_only_by_its_maker_as_the_kind_it_was_made_for() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    let mallory = Person::new();
+    let (mut m, _) = Client::login(&server, &mallory).await;
+    m.open_space(space).await.unwrap();
+    let refused = m
+        .submit(found_conversation(&mallory, pb::SpaceKind::Direct))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    a.open_space(space).await.unwrap();
+    let refused = a
+        .submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    let refused = a.submit(found(&alice)).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    a.submit(found_conversation(&alice, pb::SpaceKind::Direct))
+        .await
+        .unwrap();
+    assert!(a.open_space(space).await.unwrap().member);
+}
+
+#[tokio::test]
+async fn a_space_is_reached_only_once_opened_and_keeps_its_log_and_events_apart() {
+    let (server, _alice, mut a, bob, mut b, space) = group_with_bob().await;
+    // Bob's requests reach the space, not the community, whose log he
+    // can't read.
+    assert_eq!(b.entries().await.unwrap().len(), 3);
+    b.space = 0;
+    assert_eq!(code(&b.entries().await.unwrap_err()), ErrorCode::NotAMember);
+    // The community's head and the conversation's differ.
+    a.space = 0;
+    let community = a.head().await;
+    a.space = space;
+    let conversation = a.head().await;
+    assert_ne!(community.root_hash, conversation.root_hash);
+    // A connection that hasn't opened the space can't use it.
+    let carol = Person::new();
+    let (mut c, _) = Client::login(&server, &carol).await;
+    c.space = space;
+    assert_eq!(
+        code(
+            &c.request(Request::GetHead(pb::GetHead {}))
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::NotFound
+    );
+    // Nor does it hear the space's events: Alice's second connection,
+    // which opened only the community, hears nothing of Bob leaving.
+    let (mut a2, _) = Client::login(&server, &_alice).await;
+    b.space = space;
+    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    b.submit(leave).await.unwrap();
+    a.event_where(|e| matches!(e, pb::event::Event::EntryAppended(_)).then_some(()))
+        .await;
+    assert!(a.frame_spaces.contains(&space));
+    a2.space = 0;
+    a2.head().await;
+    assert!(
+        a2.frame_spaces.iter().all(|s| *s == 0),
+        "{:?}",
+        a2.frame_spaces
+    );
+}
+
+#[tokio::test]
+async fn the_owner_may_leave_a_conversation_and_the_sweep_deletes_it_once_empty() {
+    let (server, alice, mut a, bob, mut b, space) = group_with_bob().await;
+    let leave = a.entry(&alice.identity, Change::Leave(pb::Leave {})).await;
+    a.submit(leave).await.unwrap();
+    // Bob, now its owner, keeps reading it: Found, invite, join, leave.
+    assert_eq!(b.entries().await.unwrap().len(), 4);
+    server.app.spaces.sweep().await.unwrap();
+    assert!(server.app.spaces.get(space).await.is_some());
+    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    b.submit(leave).await.unwrap();
+    server.app.spaces.sweep().await.unwrap();
+    assert!(server.app.spaces.get(space).await.is_none());
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_log WHERE space = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(
+        code(&b.open_space(space).await.unwrap_err()),
+        ErrorCode::NotFound
+    );
+    // The community is untouched.
+    a.space = 0;
+    assert_eq!(a.entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_space_never_founded_is_swept_after_a_day() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let fresh = a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    let old = a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    sqlx::query("UPDATE spaces SET created_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(old as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.app.spaces.sweep().await.unwrap();
+    assert!(server.app.spaces.get(fresh).await.is_some());
+    assert!(server.app.spaces.get(old).await.is_none());
+}
+
+#[tokio::test]
+async fn spaces_survive_a_restart() {
+    let (server, _alice, _a, bob, _b, space) = group_with_bob().await;
+    let server = server.restart().await;
+    let (mut b, _) = Client::login(&server, &bob).await;
+    assert!(b.open_space(space).await.unwrap().member);
+    assert_eq!(b.entries().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_person_keeps_at_most_500_conversations_on_a_server() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    // Stand-ins for 499 made earlier.
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind) SELECT g, $1, 1 FROM generate_series(1, 499) g",
+    )
+    .bind(alice.id().as_bytes().as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    let refused = a.create_space(pb::SpaceKind::Direct).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited);
+    // Someone else still may.
+    let bob = Person::new();
+    let (mut b, _) = Client::login(&server, &bob).await;
+    make_home_account(&server, &bob, "bob").await;
+    b.create_space(pb::SpaceKind::Direct).await.unwrap();
+}
+
+#[tokio::test]
+async fn founding_a_conversation_leaves_the_setup_link_working() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let owner = Person::new();
+    let (mut c, ready) = Client::login(&server, &owner).await;
+    assert!(ready.needs_founding);
+    make_home_account(&server, &owner, "owner").await;
+    let space = c.create_space(pb::SpaceKind::Direct).await.unwrap();
+    c.open_space(space).await.unwrap();
+    c.submit(found_conversation(&owner, pb::SpaceKind::Direct))
+        .await
+        .unwrap();
+    c.space = 0;
+    let token = server.claim_token.clone().unwrap();
+    c.submit_with_token(found(&owner), &token).await.unwrap();
+}

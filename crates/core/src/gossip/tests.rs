@@ -52,6 +52,7 @@ impl Log {
         let change = Change::Found(pb::Found {
             name: "Friends".into(),
             owner_document: Some(owner.document()),
+            ..Default::default()
         });
         let first = sign_entry(&owner.key, 0, None, 1000, change);
         let (state, _) = Community::found(&first).unwrap();
@@ -93,6 +94,7 @@ impl Log {
                 code_hash: invite_code_hash(&code).to_vec(),
                 expires_at: 0,
                 max_uses: 0,
+                ..Default::default()
             }),
         );
         self.by(
@@ -365,29 +367,59 @@ fn only_a_moderators_attestation_of_a_held_head_counts() {
 fn trust_warns_after_a_day_and_pauses_after_a_week_counted_from_joining_at_the_earliest() {
     let joined = 1_000_000;
     assert_eq!(
-        trust(joined + WARN_AFTER_SECONDS, None, joined),
+        trust(
+            SpaceKind::Community,
+            joined + WARN_AFTER_SECONDS,
+            None,
+            joined
+        ),
         Trust::Fine
     );
     assert_eq!(
-        trust(joined + WARN_AFTER_SECONDS + 1, None, joined),
+        trust(
+            SpaceKind::Community,
+            joined + WARN_AFTER_SECONDS + 1,
+            None,
+            joined
+        ),
         Trust::Warn
     );
     assert_eq!(
-        trust(joined + PAUSE_AFTER_SECONDS, None, joined),
+        trust(
+            SpaceKind::Community,
+            joined + PAUSE_AFTER_SECONDS,
+            None,
+            joined
+        ),
         Trust::Warn
     );
     assert_eq!(
-        trust(joined + PAUSE_AFTER_SECONDS + 1, None, joined),
+        trust(
+            SpaceKind::Community,
+            joined + PAUSE_AFTER_SECONDS + 1,
+            None,
+            joined
+        ),
         Trust::Paused
     );
     // An attestation older than joining does not shorten the clock.
     assert_eq!(
-        trust(joined + WARN_AFTER_SECONDS, Some(joined - 10), joined),
+        trust(
+            SpaceKind::Community,
+            joined + WARN_AFTER_SECONDS,
+            Some(joined - 10),
+            joined
+        ),
         Trust::Fine
     );
     let seen = joined + 50;
     assert_eq!(
-        trust(seen + WARN_AFTER_SECONDS + 1, Some(seen), joined),
+        trust(
+            SpaceKind::Community,
+            seen + WARN_AFTER_SECONDS + 1,
+            Some(seen),
+            joined
+        ),
         Trust::Warn
     );
 }
@@ -520,4 +552,43 @@ fn an_attestation_counts_from_a_member_holding_only_one_moderation_permission() 
         moderator_last_seen(&log.state, &log.entries, &[(bob.id(), bobs)]),
         Some(6000)
     );
+}
+
+#[test]
+fn a_direct_conversation_only_warns_after_a_week_and_never_pauses() {
+    let joined = 1_000_000;
+    let direct = |age| trust(SpaceKind::Direct, joined + age, None, joined);
+    assert_eq!(direct(WARN_AFTER_SECONDS + 1), Trust::Fine);
+    assert_eq!(direct(PAUSE_AFTER_SECONDS), Trust::Fine);
+    assert_eq!(direct(PAUSE_AFTER_SECONDS + 1), Trust::Warn);
+    assert_eq!(direct(10 * PAUSE_AFTER_SECONDS), Trust::Warn);
+    assert_eq!(
+        trust(
+            SpaceKind::Group,
+            joined + PAUSE_AFTER_SECONDS + 1,
+            None,
+            joined
+        ),
+        Trust::Paused
+    );
+}
+
+#[test]
+fn a_group_conversation_pauses_even_where_everyone_may_view() {
+    let (owner, _, mut log) = community();
+    log.by(
+        &owner,
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: "chat".into(),
+            category: 0,
+            topic: String::new(),
+            position: 0,
+        }),
+    );
+    let chat = *log.state.channels.keys().next().unwrap();
+    assert!(!sending_paused(&log.state, chat, Trust::Paused));
+    log.state.kind = SpaceKind::Group;
+    assert!(sending_paused(&log.state, chat, Trust::Paused));
+    assert!(!sending_paused(&log.state, chat, Trust::Warn));
 }

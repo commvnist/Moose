@@ -1,8 +1,9 @@
 //! comvoipd: the ComVOIP server.
 //!
 //! Every server runs the same binary. It hosts one community, whose signed
-//! log it checks with the shared core before storing, and serves the
-//! gateway every device connects to.
+//! log it checks with the shared core before storing, the conversations
+//! its home accounts start (each a signed log of its own, a space), and
+//! serves the gateway every device connects to.
 
 pub mod account;
 pub mod community;
@@ -13,6 +14,7 @@ pub mod error;
 pub mod gateway;
 pub mod identity;
 pub mod limits;
+pub mod spaces;
 pub mod web;
 
 use std::net::SocketAddr;
@@ -44,6 +46,8 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 /// An event and who receives it.
 #[derive(Debug)]
 pub struct Outgoing {
+    /// The space the event is about; only connections that opened it get it.
+    pub space: u64,
     pub event: pb::Event,
     pub audience: Audience,
     /// The event as one encoded server frame, shared by every connection
@@ -66,6 +70,7 @@ impl Outgoing {
     /// To each member of every community state given: an entry goes to
     /// the members before and after it, so a member it removes hears of it.
     pub fn to_members<'a>(
+        space: u64,
         states: impl IntoIterator<Item = &'a comvoip_core::community::Community>,
         event: pb::event::Event,
     ) -> Arc<Self> {
@@ -73,28 +78,32 @@ impl Outgoing {
             .into_iter()
             .flat_map(|c| c.members.keys().copied())
             .collect();
-        Self::new(event, Audience::Members(members))
+        Self::new(space, event, Audience::Members(members))
     }
 
     /// To the devices `readers` entitles.
     pub fn to_readers(
+        space: u64,
         readers: &comvoip_core::encryption::Readers,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(
+            space,
             event,
             Audience::Devices(readers.devices.keys().copied().collect()),
         )
     }
 
-    fn new(event: pb::event::Event, audience: Audience) -> Arc<Self> {
+    fn new(space: u64, event: pb::event::Event, audience: Audience) -> Arc<Self> {
         let event = pb::Event { event: Some(event) };
         let frame = pb::ServerFrame {
             frame: Some(pb::server_frame::Frame::Event(event.clone())),
+            space,
         }
         .encode_to_vec()
         .into();
         Arc::new(Self {
+            space,
             event,
             audience,
             frame,
@@ -124,6 +133,8 @@ pub struct App {
     pub config: Config,
     pub pool: PgPool,
     pub community: CommunityService,
+    /// Conversations hosted here, each a space beside the community.
+    pub spaces: crate::spaces::Spaces,
     pub delivery: crate::delivery::Delivery,
     /// Replies that may each approach the 16 MiB frame limit (commits,
     /// welcomes) being built or sent at once, server-wide.
@@ -180,11 +191,13 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         community.new_claim_token().await?
     };
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
+    let spaces = crate::spaces::Spaces::load(pool.clone(), events.clone()).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
     let app = Arc::new(App {
         config,
         pool,
         community,
+        spaces,
         delivery,
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -288,6 +301,14 @@ pub async fn serve(
             }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");
+            }
+            if let Err(e) = expiring.spaces.sweep().await {
+                tracing::warn!(error = %e, "deleting emptied conversations failed; retrying in an hour");
+            }
+            for space in expiring.spaces.all().await {
+                if let Err(e) = expiring.delivery.expire(&space).await {
+                    tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
+                }
             }
         }
     });

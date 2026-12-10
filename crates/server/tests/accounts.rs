@@ -44,6 +44,7 @@ async fn founded_with_invite(code: &[u8], max_uses: u32) -> (TestServer, Person,
         code_hash: invite_code_hash(code).to_vec(),
         expires_at: 0,
         max_uses,
+        ..Default::default()
     });
     let entry = client.entry(&owner.identity, change).await;
     client.submit(entry).await.unwrap();
@@ -1046,4 +1047,32 @@ async fn an_app_on_another_server_may_preview_an_invite_and_read_a_refusal() {
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()["access-control-allow-origin"], "*");
     }
+}
+
+#[tokio::test]
+async fn a_conversation_invite_neither_makes_an_account_nor_shows_the_conversation() {
+    let (server, owner, mut client) = founded_with_invite(b"welcome", 0).await;
+    make_home_account(&server, &owner, "owner").await;
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    client
+        .submit(found_conversation(&owner, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let bob = Person::new();
+    let entry = client
+        .entry(&owner.identity, invite_for(b"for-bob", &bob))
+        .await;
+    client.submit(entry).await.unwrap();
+
+    let http = Http::new(&server);
+    let preview = http
+        .post(
+            "/v1/invite",
+            json!({ "invite_code": B64.encode(b"for-bob") }),
+        )
+        .await;
+    assert_eq!(preview.status, 403, "{:?}", preview.body);
+    let made = password_register(&http, "bob", "pw", &bob, invite_admission(b"for-bob")).await;
+    assert_eq!((made.status, made.code()), (403, "NOT_FOUND"));
 }

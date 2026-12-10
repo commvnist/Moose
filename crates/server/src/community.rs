@@ -33,6 +33,12 @@ const CLAIM_TOKEN: &str = "claim_token_sha256";
 
 pub struct CommunityService {
     pool: PgPool,
+    /// The log this service keeps: 0 is the server's community, any other
+    /// a conversation hosted beside it.
+    space: u64,
+    /// For a conversation, the home account's identity that made the
+    /// space, the only one that may found it, and the kind it was made for.
+    creator: Option<(PublicKey, pb::SpaceKind)>,
     state: RwLock<Option<Community>>,
     /// Who may read each channel, and the newest entry that changed it.
     /// Written only under the state's write lock, so it never runs ahead
@@ -106,18 +112,49 @@ fn head_of(c: &Community) -> pb::Head {
 }
 
 impl CommunityService {
-    /// Replays the stored log.
+    /// Replays the community's stored log (space 0).
     pub async fn load(
         pool: PgPool,
         events: broadcast::Sender<Arc<Outgoing>>,
     ) -> Result<Self, ServerError> {
-        let (state, tracker) = replay(&pool).await?;
+        Self::load_space(pool, events, 0, None).await
+    }
+
+    /// Replays a space's stored log; `creator` names who made a
+    /// conversation's space and for which kind.
+    pub async fn load_space(
+        pool: PgPool,
+        events: broadcast::Sender<Arc<Outgoing>>,
+        space: u64,
+        creator: Option<(PublicKey, pb::SpaceKind)>,
+    ) -> Result<Self, ServerError> {
+        let (state, tracker) = replay(&pool, space).await?;
         Ok(Self {
             pool,
+            space,
+            creator,
             state: RwLock::new(state),
             views: std::sync::RwLock::new(tracker),
             events,
         })
+    }
+
+    pub fn space(&self) -> u64 {
+        self.space
+    }
+
+    fn sql_space(&self) -> i64 {
+        self.space as i64
+    }
+
+    /// Whether this space's log has no members left (a conversation
+    /// everyone left, or one never founded).
+    pub async fn is_empty(&self) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_none_or(|c| c.members.is_empty())
     }
 
     pub async fn is_founded(&self) -> bool {
@@ -134,6 +171,7 @@ impl CommunityService {
                 continue;
             };
             let _ = self.events.send(Outgoing::to_readers(
+                self.space,
                 readers,
                 pb::event::Event::GroupBehind(pb::GroupBehind {
                     channel,
@@ -150,6 +188,7 @@ impl CommunityService {
         for (&channel, readers) in &views.readers {
             if views.newest(channel) == Some(sequence) {
                 let _ = self.events.send(Outgoing::to_readers(
+                    self.space,
                     readers,
                     pb::event::Event::GroupBehind(pb::GroupBehind {
                         channel,
@@ -169,6 +208,7 @@ impl CommunityService {
         for (&channel, readers) in &views.readers {
             if readers.devices.contains_key(device) {
                 let _ = self.events.send(Outgoing::to_readers(
+                    self.space,
                     readers,
                     pb::event::Event::GroupBehind(pb::GroupBehind {
                         channel,
@@ -182,7 +222,9 @@ impl CommunityService {
     /// Sends `event` to every member now.
     pub async fn announce(&self, event: pb::event::Event) {
         let guard = self.state.read().await;
-        let _ = self.events.send(Outgoing::to_members(guard.iter(), event));
+        let _ = self
+            .events
+            .send(Outgoing::to_members(self.space, guard.iter(), event));
     }
 
     /// The devices that may read a channel now, if it exists.
@@ -299,9 +341,9 @@ impl CommunityService {
             .collect();
         let stored = sqlx::query(
             "INSERT INTO server_settings (name, value)
-               SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM governance_log)
+               SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM governance_log WHERE space = 0)
              ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value
-               WHERE NOT EXISTS (SELECT 1 FROM governance_log)",
+               WHERE NOT EXISTS (SELECT 1 FROM governance_log WHERE space = 0)",
         )
         .bind(CLAIM_TOKEN)
         .bind(Sha256::digest(token.as_bytes()).as_slice())
@@ -413,10 +455,11 @@ impl CommunityService {
             after.saturating_add(1).min(i64::MAX as u64) as i64
         };
         let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT entry FROM governance_log WHERE sequence >= $1 ORDER BY sequence LIMIT $2",
+            "SELECT entry FROM governance_log WHERE space = $3 AND sequence >= $1 ORDER BY sequence LIMIT $2",
         )
         .bind(first)
         .bind(limit as i64)
+        .bind(self.sql_space())
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -496,12 +539,14 @@ impl CommunityService {
         if entry.sequence <= c.head_sequence {
             // A repeat of an entry already stored is accepted again, and not
             // announced again.
-            let stored: Option<Vec<u8>> =
-                sqlx::query_scalar("SELECT hash FROM governance_log WHERE sequence = $1")
-                    .bind(entry.sequence as i64)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(ServerError::from)?;
+            let stored: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
+            )
+            .bind(entry.sequence as i64)
+            .bind(self.sql_space())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
             return match stored {
                 Some(h) if h == hash => Ok(accepted),
                 _ => Err(refused(&EntryError::WrongSequence {
@@ -536,6 +581,7 @@ impl CommunityService {
             Ok(()) => {
                 // Sent under the lock, so members receive entries in order.
                 let event = Outgoing::to_members(
+                    self.space,
                     [&*c, &next],
                     pb::event::Event::EntryAppended(signed.clone()),
                 );
@@ -547,7 +593,7 @@ impl CommunityService {
             Err(e) => {
                 // The commit may have landed with its acknowledgement lost:
                 // re-read the table if it can be read, else keep the old state.
-                let Ok((state, tracker)) = replay(&self.pool).await else {
+                let Ok((state, tracker)) = replay(&self.pool, self.space).await else {
                     return Err(e.into());
                 };
                 *self.views.write().expect("views lock") = tracker;
@@ -555,6 +601,7 @@ impl CommunityService {
                     c.head_sequence == applied.sequence && c.head_hash == applied.hash
                 });
                 let event = Outgoing::to_members(
+                    self.space,
                     guard.iter().chain(state.iter()),
                     pb::event::Event::EntryAppended(signed.clone()),
                 );
@@ -581,34 +628,40 @@ impl CommunityService {
         ip: IpAddr,
     ) -> Result<(), ServerError> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES ($1, $2, $3)")
-            .bind(applied.sequence as i64)
-            .bind(applied.hash.as_slice())
-            .bind(signed.encode_to_vec())
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)",
+        )
+        .bind(applied.sequence as i64)
+        .bind(applied.hash.as_slice())
+        .bind(signed.encode_to_vec())
+        .bind(self.sql_space())
+        .execute(&mut *tx)
+        .await?;
         match &applied.effect {
             Effect::MemberRemoved { member, banned } => {
                 let key = member.as_bytes().as_slice();
                 if *banned {
                     sqlx::query(
-                        "INSERT INTO ban_prefixes (prefix, ban_sequence, expires_at)
-                         SELECT prefix, $2, now() + make_interval(days => $3)
-                         FROM member_presence WHERE identity_key = $1 AND prefix IS NOT NULL",
+                        "INSERT INTO ban_prefixes (space, prefix, ban_sequence, expires_at)
+                         SELECT $4, prefix, $2, now() + make_interval(days => $3)
+                         FROM member_presence
+                         WHERE space = $4 AND identity_key = $1 AND prefix IS NOT NULL",
                     )
                     .bind(key)
                     .bind(applied.sequence as i64)
                     .bind(BAN_PREFIX_DAYS)
+                    .bind(self.sql_space())
                     .execute(&mut *tx)
                     .await?;
                 }
-                sqlx::query("DELETE FROM attestations WHERE signer = $1")
+                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
                     .bind(key)
+                    .bind(self.sql_space())
                     .execute(&mut *tx)
                     .await?;
             }
             Effect::MemberJoined(member) if member == author => {
-                record_presence(&mut tx, member, ip).await?;
+                record_presence(&mut tx, self.space, member, ip).await?;
             }
             Effect::MessageDeleted {
                 channel,
@@ -617,17 +670,20 @@ impl CommunityService {
                 // Ids are the server's message ids, 8 bytes big-endian; any
                 // other id names no message stored here.
                 if let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice()) {
-                    sqlx::query("DELETE FROM messages WHERE channel = $1 AND id = $2")
-                        .bind(*channel as i64)
-                        .bind(u64::from_be_bytes(id) as i64)
-                        .execute(&mut *tx)
-                        .await?;
+                    sqlx::query(
+                        "DELETE FROM messages WHERE space = $3 AND channel = $1 AND id = $2",
+                    )
+                    .bind(*channel as i64)
+                    .bind(u64::from_be_bytes(id) as i64)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
                 }
             }
             _ => {}
         }
         if let Some((device, p)) = packages {
-            store_key_packages(&mut tx, device, &p.packages, &p.last_resort).await?;
+            store_key_packages(&mut tx, self.space, device, &p.packages, &p.last_resort).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -641,39 +697,63 @@ impl CommunityService {
         packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
         accepted: pb::EntryAccepted,
     ) -> Result<pb::EntryAccepted, Failure> {
-        let expected = db::setting(&self.pool, CLAIM_TOKEN)
-            .await
-            .map_err(ServerError::from)?;
-        let presented: Vec<u8> = Sha256::digest(claim_token.as_bytes()).to_vec();
-        if claim_token.is_empty() || expected.as_deref() != Some(presented.as_slice()) {
-            return Err(ApiError::new(
-                ErrorCode::NotPermitted,
-                "This server hasn't been set up yet. Open the setup link from the server's install output.",
-            )
-            .into());
-        }
         let (community, applied) =
             Community::found(signed).map_err(|e| Failure::from(refused(&e)))?;
+        match self.creator {
+            // A conversation is founded by the home account that made its
+            // space, as the kind it was made for.
+            Some((creator, kind)) => {
+                if applied.author != creator || community.kind != kind {
+                    return Err(ApiError::new(
+                        ErrorCode::NotPermitted,
+                        "Only the person who started this conversation can set it up.",
+                    )
+                    .into());
+                }
+            }
+            None => {
+                let expected = db::setting(&self.pool, CLAIM_TOKEN)
+                    .await
+                    .map_err(ServerError::from)?;
+                let presented: Vec<u8> = Sha256::digest(claim_token.as_bytes()).to_vec();
+                if claim_token.is_empty() || expected.as_deref() != Some(presented.as_slice()) {
+                    return Err(ApiError::new(
+                        ErrorCode::NotPermitted,
+                        "This server hasn't been set up yet. Open the setup link from the server's install output.",
+                    )
+                    .into());
+                }
+                if community.is_conversation() {
+                    return Err(ApiError::malformed().into());
+                }
+            }
+        }
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (0, $1, $2)")
-            .bind(applied.hash.as_slice())
-            .bind(signed.encode_to_vec())
-            .execute(&mut *tx)
-            .await
-            .map_err(ServerError::from)?;
-        sqlx::query("DELETE FROM server_settings WHERE name = $1")
-            .bind(CLAIM_TOKEN)
-            .execute(&mut *tx)
-            .await
-            .map_err(ServerError::from)?;
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($3, 0, $1, $2)",
+        )
+        .bind(applied.hash.as_slice())
+        .bind(signed.encode_to_vec())
+        .bind(self.sql_space())
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        if self.space == 0 {
+            sqlx::query("DELETE FROM server_settings WHERE name = $1")
+                .bind(CLAIM_TOKEN)
+                .execute(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
+        }
         if let Some((device, p)) = packages {
-            store_key_packages(&mut tx, device, &p.packages, &p.last_resort)
+            store_key_packages(&mut tx, self.space, device, &p.packages, &p.last_resort)
                 .await
                 .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
         self.track(&community, &Effect::AccessChanged);
         let event = Outgoing::to_members(
+            self.space,
             [&community],
             pb::event::Event::EntryAppended(signed.clone()),
         );
@@ -691,9 +771,10 @@ impl CommunityService {
         ip: IpAddr,
     ) -> Result<(), Failure> {
         let newest_ban: Option<i64> = sqlx::query_scalar(
-            "SELECT max(ban_sequence) FROM ban_prefixes WHERE prefix = $1 AND expires_at > now()",
+            "SELECT max(ban_sequence) FROM ban_prefixes WHERE space = $2 AND prefix = $1 AND expires_at > now()",
         )
         .bind(prefix(ip))
+        .bind(self.sql_space())
         .fetch_one(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -722,7 +803,7 @@ impl CommunityService {
             return Ok(());
         }
         let mut conn = self.pool.acquire().await?;
-        record_presence(&mut conn, identity, ip).await
+        record_presence(&mut conn, self.space, identity, ip).await
     }
 
     /// The latest attestation of each current moderator (a member holding
@@ -742,12 +823,14 @@ impl CommunityService {
                 .map(|m| m.to_vec())
                 .collect()
         };
-        let rows: Vec<(Vec<u8>, Vec<u8>)> =
-            sqlx::query_as("SELECT signer, attestation FROM attestations WHERE signer = ANY($1)")
-                .bind(&moderators)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(ServerError::from)?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT signer, attestation FROM attestations WHERE space = $2 AND signer = ANY($1)",
+        )
+        .bind(&moderators)
+        .bind(self.sql_space())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
         let attestations = rows
             .into_iter()
             .filter_map(|(signer, encoded)| {
@@ -776,12 +859,14 @@ impl CommunityService {
                 _ => ApiError::malformed(),
             })?
         };
-        let stored: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT hash FROM governance_log WHERE sequence = $1")
-                .bind(attested.head_sequence.min(i64::MAX as u64) as i64)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(ServerError::from)?;
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
+        )
+        .bind(attested.head_sequence.min(i64::MAX as u64) as i64)
+        .bind(self.sql_space())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
         if stored.as_deref() != Some(attested.head_hash.as_slice()) {
             return Err(ApiError::new(
                 ErrorCode::StaleHead,
@@ -790,8 +875,8 @@ impl CommunityService {
             .into());
         }
         sqlx::query(
-            "INSERT INTO attestations (signer, head_sequence, created_at, attestation) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (signer) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
+            "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation) VALUES ($5, $1, $2, $3, $4)
+             ON CONFLICT (space, signer) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
                created_at = EXCLUDED.created_at, attestation = EXCLUDED.attestation
              WHERE attestations.created_at < EXCLUDED.created_at",
         )
@@ -799,6 +884,7 @@ impl CommunityService {
         .bind(attested.head_sequence as i64)
         .bind(attested.created_at.min(i64::MAX as u64) as i64)
         .bind(signed.encode_to_vec())
+        .bind(self.sql_space())
         .execute(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -807,6 +893,7 @@ impl CommunityService {
             attestation: Some(signed.clone()),
         };
         let _ = self.events.send(Outgoing::to_members(
+            self.space,
             guard.iter(),
             pb::event::Event::Attestation(event),
         ));
@@ -834,23 +921,29 @@ fn not_founded() -> ApiError {
 
 async fn record_presence(
     conn: &mut sqlx::PgConnection,
+    space: u64,
     identity: &PublicKey,
     ip: IpAddr,
 ) -> Result<(), ServerError> {
     sqlx::query(
-        "INSERT INTO member_presence (identity_key, prefix, last_seen) VALUES ($1, $2, now())
-         ON CONFLICT (identity_key) DO UPDATE SET prefix = EXCLUDED.prefix, last_seen = now()",
+        "INSERT INTO member_presence (space, identity_key, prefix, last_seen) VALUES ($3, $1, $2, now())
+         ON CONFLICT (space, identity_key) DO UPDATE SET prefix = EXCLUDED.prefix, last_seen = now()",
     )
     .bind(identity.as_bytes().as_slice())
     .bind(prefix(ip))
+    .bind(space as i64)
     .execute(conn)
     .await?;
     Ok(())
 }
 
-async fn replay(pool: &PgPool) -> Result<(Option<Community>, ReaderTracker), ServerError> {
+async fn replay(
+    pool: &PgPool,
+    space: u64,
+) -> Result<(Option<Community>, ReaderTracker), ServerError> {
     let rows: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT entry FROM governance_log ORDER BY sequence")
+        sqlx::query_scalar("SELECT entry FROM governance_log WHERE space = $1 ORDER BY sequence")
+            .bind(space as i64)
             .fetch_all(pool)
             .await?;
     let mut tracker = ReaderTracker::default();

@@ -12,7 +12,7 @@
 //! that does not replay is ignored, and one that conflicts with the
 //! server's is the server's word against an author who signed two.
 
-use comvoip_proto::v1::Signed;
+use comvoip_proto::v1::{Signed, SpaceKind};
 
 use crate::community::{Attested, Community, EntryError, Hash, Id, entry_hash, equivocation};
 use crate::keys::PublicKey;
@@ -276,22 +276,29 @@ pub fn moderator_last_seen(
         .max()
 }
 
-/// The trust to show at `now`, given the last moderator attestation and
-/// when this client joined (a new member is not warned before it could
-/// have heard one).
-pub fn trust(now: u64, last_seen: Option<u64>, joined_at: u64) -> Trust {
+/// The trust to show at `now` in a log of `kind`, given the last moderator
+/// attestation and when this client joined (a new member is not warned
+/// before it could have heard one). A direct conversation, where a kick
+/// leaves no one to hide it from, only warns, after a week.
+pub fn trust(kind: SpaceKind, now: u64, last_seen: Option<u64>, joined_at: u64) -> Trust {
     let since = last_seen.unwrap_or(joined_at).max(joined_at);
-    match now.saturating_sub(since) {
-        age if age > PAUSE_AFTER_SECONDS => Trust::Paused,
-        age if age > WARN_AFTER_SECONDS => Trust::Warn,
+    let age = now.saturating_sub(since);
+    match kind {
+        SpaceKind::Direct if age > PAUSE_AFTER_SECONDS => Trust::Warn,
+        SpaceKind::Direct => Trust::Fine,
+        _ if age > PAUSE_AFTER_SECONDS => Trust::Paused,
+        _ if age > WARN_AFTER_SECONDS => Trust::Warn,
         _ => Trust::Fine,
     }
 }
 
-/// Whether sending in `channel` pauses at this trust: only in channels
-/// @everyone cannot view, where a hidden kick would leak something.
+/// Whether sending in `channel` pauses at this trust: only where a hidden
+/// kick would leak something, in community channels @everyone cannot view
+/// and in group conversations, whose channels are closed to everyone not
+/// invited.
 pub fn sending_paused(community: &Community, channel: Id, trust: Trust) -> bool {
-    trust == Trust::Paused && !community.everyone_may_view(channel)
+    trust == Trust::Paused
+        && (community.kind == SpaceKind::Group || !community.everyone_may_view(channel))
 }
 
 #[cfg(test)]

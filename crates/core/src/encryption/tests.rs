@@ -66,6 +66,7 @@ impl Log {
         let change = Change::Found(pb::Found {
             name: "Friends".into(),
             owner_document: Some(owner.document()),
+            ..Default::default()
         });
         let first = sign_entry(&owner.identity, 0, None, 1000, change);
         let (state, _) = Community::found(&first).unwrap();
@@ -92,6 +93,7 @@ impl Log {
                 code_hash: crate::community::invite_code_hash(&code).to_vec(),
                 expires_at: 0,
                 max_uses: 0,
+                ..Default::default()
             }),
         );
         self.by(
@@ -1445,6 +1447,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
                 code_hash: crate::community::invite_code_hash(&code(p)).to_vec(),
                 expires_at: 0,
                 max_uses: 0,
+                ..Default::default()
             }),
         );
         track(

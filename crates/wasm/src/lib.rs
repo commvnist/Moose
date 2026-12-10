@@ -373,6 +373,7 @@ impl Session {
                 code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
+                ..Default::default()
             },
         );
         if !self.engine.change(change, now_ms as u64) {
@@ -556,6 +557,7 @@ fn event_json(event: &Event) -> Value {
         Event::AdmissionRefused { message } => {
             json!({"type": "admissionRefused", "message": message})
         }
+        Event::SpaceCreated { space } => json!({"type": "spaceCreated", "space": space}),
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})
         }
