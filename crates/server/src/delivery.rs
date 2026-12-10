@@ -9,17 +9,22 @@
 //! has no commit after it, so it never reaches a device the log removed.
 //!
 //! Writes that order a group (a commit, a message) take one lock and send
-//! their event under it, so every device receives a channel's commits and
-//! messages in the order they were stored.
+//! their event under it, so every device connected to one process receives
+//! a channel's commits and messages in the order they were stored. Across
+//! processes the group's row lock keeps them stored in order, while their
+//! events may arrive out of it: a device waits for a commit before opening
+//! a message sealed past its epoch, and opens one sealed before a commit
+//! it has already taken in.
 
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 
 use crate::Outgoing;
+use crate::bus::Events;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
@@ -48,7 +53,7 @@ pub const KEYRING_CLAIM_MINUTES: i32 = 5;
 
 pub struct Delivery {
     pool: PgPool,
-    events: broadcast::Sender<Arc<Outgoing>>,
+    events: Arc<Events>,
     /// Serialises the writes that order groups, and the events they send.
     order: Mutex<()>,
     /// Bytes (commits and messages) each member may still store.
@@ -95,7 +100,7 @@ fn u(v: i64) -> u64 {
 }
 
 impl Delivery {
-    pub fn new(pool: PgPool, events: broadcast::Sender<Arc<Outgoing>>) -> Self {
+    pub fn new(pool: PgPool, events: Arc<Events>) -> Self {
         Self {
             pool,
             events,
@@ -213,6 +218,7 @@ impl Delivery {
         if frame_channel != c.channel || frame_start.checked_add(frame_epoch) != Some(c.epoch) {
             return Err(wrong_frame());
         }
+        community.catch_up().await?;
         // A member who may not send (timed out, or read-only) can't move
         // the group either.
         if !self.may_send(community, session, c.channel, now).await {
@@ -292,7 +298,7 @@ impl Delivery {
             has_welcome: welcome.is_some(),
         };
         if let Some(readers) = community.readers(c.channel) {
-            let _ = self.events.send(Outgoing::to_readers(
+            self.events.send(Outgoing::to_readers(
                 &readers,
                 pb::event::Event::Commit(event),
             ));
@@ -439,6 +445,7 @@ impl Delivery {
             }
             .into());
         }
+        community.catch_up().await?;
         // Control messages carry keys, never text, so reading is enough.
         let allowed = if m.control {
             community.is_reader(m.channel, &session.device)
@@ -449,11 +456,15 @@ impl Delivery {
             return Err(ApiError::not_permitted().into());
         }
         let _order = self.order.lock().await;
-        let row = sqlx::query("SELECT epoch, head_sequence FROM groups WHERE channel = $1")
-            .bind(i(m.channel))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
+        // Shared with other senders, exclusive of a commit to the group in
+        // any process, until the message is stored.
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let row =
+            sqlx::query("SELECT epoch, head_sequence FROM groups WHERE channel = $1 FOR SHARE")
+                .bind(i(m.channel))
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
         let Some(row) = row else {
             return Err(group_behind().into());
         };
@@ -478,9 +489,10 @@ impl Delivery {
         .bind(&m.envelope)
         .bind(i(now))
         .bind(m.control)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(ServerError::from)?;
+        tx.commit().await.map_err(ServerError::from)?;
         let stored = pb::StoredMessage {
             id: u(id),
             channel: m.channel,
@@ -490,8 +502,15 @@ impl Delivery {
             server_time: now,
             control: m.control,
         };
+        // A removal stored through another process meanwhile leaves the
+        // removed device out of the audience. The message is stored, so a
+        // failure here is logged rather than refused, which would make the
+        // client send it again.
+        if let Err(e) = community.catch_up().await {
+            tracing::warn!(error = %e, "catching up before announcing a message failed");
+        }
         if let Some(readers) = community.readers(m.channel) {
-            let _ = self.events.send(Outgoing::to_readers(
+            self.events.send(Outgoing::to_readers(
                 &readers,
                 pb::event::Event::Message(stored),
             ));

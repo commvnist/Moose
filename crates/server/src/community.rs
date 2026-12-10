@@ -2,9 +2,11 @@
 //! shared core's replay before it is stored, and the replayed state is kept
 //! in memory.
 //!
-//! One process writes the log. Appends are serialised by the state lock and
-//! the table's primary key, so two writers can never store two entries at
-//! one sequence.
+//! Appends are serialised by the state lock within a process and by the
+//! table's primary key across processes, so two writers can never store two
+//! entries at one sequence. When several processes serve the community,
+//! each catches up from the table before appending, when another process
+//! says it appended, and every 5 seconds.
 
 use std::net::IpAddr;
 
@@ -18,9 +20,10 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
 
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::RwLock;
 
 use crate::Outgoing;
+use crate::bus::Events;
 use crate::db;
 use crate::delivery::{check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
@@ -38,7 +41,7 @@ pub struct CommunityService {
     /// Written only under the state's write lock, so it never runs ahead
     /// of or behind the state for long.
     views: std::sync::RwLock<ReaderTracker>,
-    events: broadcast::Sender<Arc<Outgoing>>,
+    events: Arc<Events>,
 }
 
 /// The invite a code hash names, if it can still be used at `now`.
@@ -107,10 +110,7 @@ fn head_of(c: &Community) -> pb::Head {
 
 impl CommunityService {
     /// Replays the stored log.
-    pub async fn load(
-        pool: PgPool,
-        events: broadcast::Sender<Arc<Outgoing>>,
-    ) -> Result<Self, ServerError> {
+    pub async fn load(pool: PgPool, events: Arc<Events>) -> Result<Self, ServerError> {
         let (state, tracker) = replay(&pool).await?;
         Ok(Self {
             pool,
@@ -133,30 +133,14 @@ impl CommunityService {
             let Some(readers) = views.readers.get(&channel) else {
                 continue;
             };
-            let _ = self.events.send(Outgoing::to_readers(
+            // Every process derives this from the log itself.
+            self.events.send_here(Outgoing::to_readers(
                 readers,
                 pb::event::Event::GroupBehind(pb::GroupBehind {
                     channel,
                     head_sequence: state.head_sequence,
                 }),
             ));
-        }
-    }
-
-    /// Announces `GroupBehind` for each channel whose readers the entry at
-    /// `sequence` changed, from the tracker as replayed.
-    fn announce_behind(&self, sequence: u64) {
-        let views = self.views.read().expect("views lock");
-        for (&channel, readers) in &views.readers {
-            if views.newest(channel) == Some(sequence) {
-                let _ = self.events.send(Outgoing::to_readers(
-                    readers,
-                    pb::event::Event::GroupBehind(pb::GroupBehind {
-                        channel,
-                        head_sequence: sequence,
-                    }),
-                ));
-            }
         }
     }
 
@@ -168,7 +152,7 @@ impl CommunityService {
         let views = self.views.read().expect("views lock");
         for (&channel, readers) in &views.readers {
             if readers.devices.contains_key(device) {
-                let _ = self.events.send(Outgoing::to_readers(
+                self.events.send(Outgoing::to_readers(
                     readers,
                     pb::event::Event::GroupBehind(pb::GroupBehind {
                         channel,
@@ -179,10 +163,74 @@ impl CommunityService {
         }
     }
 
-    /// Sends `event` to every member now.
+    /// Sends `event` to every member now, through this process's
+    /// connections only.
     pub async fn announce(&self, event: pb::event::Event) {
         let guard = self.state.read().await;
-        let _ = self.events.send(Outgoing::to_members(guard.iter(), event));
+        self.events
+            .send_here(Outgoing::to_members(guard.iter(), event));
+    }
+
+    /// Takes in the entries other processes stored since this one's head,
+    /// announcing each to the connections here as if submitted here.
+    pub async fn sync(&self) -> Result<(), ServerError> {
+        let head = self.state.read().await.as_ref().map(|c| c.head_sequence);
+        let stored: Option<i64> = sqlx::query_scalar("SELECT max(sequence) FROM governance_log")
+            .fetch_one(&self.pool)
+            .await?;
+        if stored.map(|s| s as u64) == head {
+            return Ok(());
+        }
+        let mut guard = self.state.write().await;
+        self.sync_locked(&mut guard).await
+    }
+
+    /// Catches up with entries other processes stored, when there are
+    /// others: before a write whose check rests on who may read.
+    pub async fn catch_up(&self) -> Result<(), ServerError> {
+        if self.events.is_shared() {
+            self.sync().await?;
+        }
+        Ok(())
+    }
+
+    /// As [`Self::sync`], under the state's write lock.
+    async fn sync_locked(&self, guard: &mut Option<Community>) -> Result<(), ServerError> {
+        let after = guard.as_ref().map_or(-1, |c| c.head_sequence as i64);
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT sequence, entry FROM governance_log WHERE sequence > $1 ORDER BY sequence",
+        )
+        .bind(after)
+        .fetch_all(&self.pool)
+        .await?;
+        for (sequence, row) in rows {
+            let corrupt = |e: EntryError| {
+                ServerError::Corrupt(format!("stored entry {sequence} does not replay: {e}"))
+            };
+            let signed =
+                Signed::decode(row.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+            let event = match guard {
+                None => {
+                    let (community, _) = Community::found(&signed).map_err(corrupt)?;
+                    self.track(&community, &Effect::AccessChanged);
+                    let event =
+                        Outgoing::to_members([&community], pb::event::Event::EntryAppended(signed));
+                    *guard = Some(community);
+                    event
+                }
+                Some(c) => {
+                    let mut next = c.clone();
+                    let applied = next.apply(&signed).map_err(corrupt)?;
+                    let event =
+                        Outgoing::to_members([&*c, &next], pb::event::Event::EntryAppended(signed));
+                    *c = next;
+                    self.track(c, &applied.effect);
+                    event
+                }
+            };
+            self.events.send_here(event);
+        }
+        Ok(())
     }
 
     /// The devices that may read a channel now, if it exists.
@@ -487,6 +535,9 @@ impl CommunityService {
         };
 
         let mut guard = self.state.write().await;
+        if self.events.is_shared() {
+            self.sync_locked(&mut guard).await?;
+        }
         let Some(c) = guard.as_mut() else {
             let packages = packages.filter(|_| own).map(|p| (device, p));
             return self
@@ -541,30 +592,31 @@ impl CommunityService {
                 );
                 *c = next;
                 self.track(c, &applied.effect);
-                let _ = self.events.send(event);
+                self.events.send_here(event);
+                self.events.log_advanced();
                 Ok(accepted)
             }
             Err(e) => {
-                // The commit may have landed with its acknowledgement lost:
-                // re-read the table if it can be read, else keep the old state.
-                let Ok((state, tracker)) = replay(&self.pool).await else {
+                // The commit may have landed with its acknowledgement lost,
+                // or another process may have stored an entry at this
+                // sequence first: catch up from the table if it can be read
+                // (announcing what it holds), else keep the old state.
+                if self.sync_locked(&mut guard).await.is_err() {
                     return Err(e.into());
-                };
-                *self.views.write().expect("views lock") = tracker;
-                let landed = state.as_ref().is_some_and(|c| {
-                    c.head_sequence == applied.sequence && c.head_hash == applied.hash
-                });
-                let event = Outgoing::to_members(
-                    guard.iter().chain(state.iter()),
-                    pb::event::Event::EntryAppended(signed.clone()),
-                );
-                *guard = state;
-                if landed {
-                    self.announce_behind(applied.sequence);
-                    let _ = self.events.send(event);
-                    return Ok(accepted);
                 }
-                Err(e.into())
+                let stored: Result<Option<Vec<u8>>, _> =
+                    sqlx::query_scalar("SELECT hash FROM governance_log WHERE sequence = $1")
+                        .bind(applied.sequence as i64)
+                        .fetch_optional(&self.pool)
+                        .await;
+                match stored {
+                    Ok(Some(h)) if h == applied.hash => {
+                        self.events.log_advanced();
+                        Ok(accepted)
+                    }
+                    Ok(Some(_)) => Err(refused(&EntryError::WrongPrevious).into()),
+                    _ => Err(e.into()),
+                }
             }
         }
     }
@@ -678,7 +730,8 @@ impl CommunityService {
             pb::event::Event::EntryAppended(signed.clone()),
         );
         *guard = Some(community);
-        let _ = self.events.send(event);
+        self.events.send_here(event);
+        self.events.log_advanced();
         Ok(accepted)
     }
 
@@ -806,7 +859,7 @@ impl CommunityService {
             signer: signer.to_vec(),
             attestation: Some(signed.clone()),
         };
-        let _ = self.events.send(Outgoing::to_members(
+        self.events.send(Outgoing::to_members(
             guard.iter(),
             pb::event::Event::Attestation(event),
         ));

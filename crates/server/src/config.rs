@@ -32,6 +32,9 @@ pub struct Config {
     /// Defaults to `/usr/share/comvoip/web`, where the image puts it; a
     /// missing folder serves no app.
     pub web_dir: std::path::PathBuf,
+    /// Valkey, through which several processes serve one community
+    /// (`redis://host:6379`). Unset, one process serves it alone.
+    pub valkey_url: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,7 +93,9 @@ impl Config {
         let web_dir = lookup("COMVOIP_WEB_DIR")
             .unwrap_or_else(|| "/usr/share/comvoip/web".into())
             .into();
+        let valkey_url = lookup("COMVOIP_VALKEY_URL").filter(|url| !url.is_empty());
         Ok(Config {
+            valkey_url,
             web_origin,
             web_dir,
             domain,
