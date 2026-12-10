@@ -442,6 +442,12 @@ pub struct Engine {
     /// Who LiveKit lists in each channel's call, as the server last said:
     /// (identity, device) pairs.
     voice: BTreeMap<Id, Vec<(PublicKey, PublicKey)>>,
+    /// When (Unix ms) each call in `voice` was seen to start: only a call
+    /// an event showed beginning on a connection whose calls were already
+    /// known, so one found on connecting is never taken as new.
+    call_started: BTreeMap<Id, u64>,
+    /// The server answered `GetVoice` on this connection.
+    voice_known: bool,
     /// Who is online was asked on this connection.
     presence_asked: bool,
     /// The log, entry `i` at sequence `i`, and its replay.
@@ -510,6 +516,8 @@ impl Engine {
             wrong_community: false,
             online: BTreeSet::new(),
             voice: BTreeMap::new(),
+            call_started: BTreeMap::new(),
+            voice_known: false,
             presence_asked: false,
             log: Vec::new(),
             community: None,
@@ -757,7 +765,15 @@ impl Engine {
         &self.voice
     }
 
-    fn voice_changed(&mut self, v: pb::VoiceChanged) {
+    /// When (Unix ms) each channel's call began, for calls seen starting
+    /// while this engine was connected and already knew the calls under
+    /// way. A call found on connecting has no entry.
+    pub fn call_started(&self) -> &BTreeMap<Id, u64> {
+        &self.call_started
+    }
+
+    /// `live`: an event, rather than the answer listing every call.
+    fn voice_changed(&mut self, v: pb::VoiceChanged, live: bool) {
         let participants: Vec<_> = v
             .participants
             .iter()
@@ -770,7 +786,11 @@ impl Engine {
             .collect();
         if participants.is_empty() {
             self.voice.remove(&v.channel);
+            self.call_started.remove(&v.channel);
         } else {
+            if live && self.voice_known && !self.voice.contains_key(&v.channel) {
+                self.call_started.insert(v.channel, self.now_ms);
+            }
             self.voice.insert(v.channel, participants);
         }
     }
@@ -810,6 +830,7 @@ impl Engine {
         self.signed_in = false;
         self.online.clear();
         self.voice.clear();
+        self.voice_known = false;
         self.presence_asked = false;
         self.submitting = false;
         self.retried = false;
@@ -1062,9 +1083,15 @@ impl Engine {
             (Pending::Voice, Reply::Voice(v)) => {
                 // As for presence: events before the answer are in it.
                 self.voice.clear();
+                // A call that went on while away keeps its start; one that
+                // ended is forgotten, and one begun meanwhile isn't dated.
+                let mut started = std::mem::take(&mut self.call_started);
                 for room in v.rooms {
-                    self.voice_changed(room);
+                    self.voice_changed(room, false);
                 }
+                started.retain(|channel, _| self.voice.contains_key(channel));
+                self.call_started = started;
+                self.voice_known = true;
                 self.events.push(Event::CommunityChanged);
             }
             (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
@@ -1782,7 +1809,7 @@ impl Engine {
                 }
             }
             Some(E::VoiceChanged(v)) => {
-                self.voice_changed(v);
+                self.voice_changed(v, true);
                 self.events.push(Event::CommunityChanged);
             }
             Some(E::Message(m)) => self.arrived(m, true),
@@ -2744,6 +2771,139 @@ mod tests {
                 message: "Too many conversations.".into()
             }]
         );
+    }
+
+    fn voice_frame(
+        event: Option<pb::VoiceChanged>,
+        answer: Option<(u64, Vec<pb::VoiceChanged>)>,
+    ) -> Vec<u8> {
+        let frame = match (event, answer) {
+            (Some(v), _) => Frame::Event(pb::Event {
+                event: Some(pb::event::Event::VoiceChanged(v)),
+            }),
+            (None, Some((request_id, rooms))) => Frame::Response(pb::Response {
+                request_id,
+                result: Some(Reply::Voice(pb::Voice { rooms })),
+            }),
+            _ => unreachable!(),
+        };
+        pb::ServerFrame {
+            frame: Some(frame),
+            space: 0,
+        }
+        .encode_to_vec()
+    }
+
+    fn in_call(channel: Id, who: &[&SigningKey]) -> pb::VoiceChanged {
+        pb::VoiceChanged {
+            channel,
+            participants: who
+                .iter()
+                .map(|k| pb::VoiceParticipant {
+                    identity: k.public().as_bytes().to_vec(),
+                    device: k.public().as_bytes().to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    fn ask_voice(e: &mut Engine, request_id: u64) {
+        e.requests.insert(
+            request_id,
+            (Pending::Voice, Request::GetVoice(pb::GetVoice {})),
+        );
+    }
+
+    #[test]
+    fn only_a_call_seen_starting_after_the_calls_were_listed_is_dated() {
+        let mut e = engine();
+        let bea = SigningKey::generate();
+        let gil = SigningKey::generate();
+        // Before the listing, an event can't tell a new call from one
+        // under way.
+        e.receive(&voice_frame(Some(in_call(1, &[&bea])), None), T0)
+            .unwrap();
+        ask_voice(&mut e, 7);
+        e.receive(
+            &voice_frame(None, Some((7, vec![in_call(1, &[&bea])]))),
+            T0 + 1,
+        )
+        .unwrap();
+        assert!(
+            e.call_started().is_empty(),
+            "a call found on connecting rang"
+        );
+        // A call beginning in another channel is dated; a second person
+        // joining doesn't move its start.
+        e.receive(&voice_frame(Some(in_call(2, &[&gil])), None), T0 + 5)
+            .unwrap();
+        e.receive(&voice_frame(Some(in_call(2, &[&gil, &bea])), None), T0 + 9)
+            .unwrap();
+        assert_eq!(e.call_started().get(&2), Some(&(T0 + 5)));
+        assert_eq!(e.call_started().get(&1), None);
+        // An ended call is forgotten, and the next one dated anew.
+        e.receive(&voice_frame(Some(in_call(2, &[])), None), T0 + 20)
+            .unwrap();
+        assert_eq!(e.call_started().get(&2), None);
+        e.receive(&voice_frame(Some(in_call(2, &[&bea])), None), T0 + 30)
+            .unwrap();
+        assert_eq!(e.call_started().get(&2), Some(&(T0 + 30)));
+    }
+
+    #[test]
+    fn a_reconnect_keeps_the_start_of_a_call_still_going_and_dates_none_found() {
+        let mut e = engine();
+        let bea = SigningKey::generate();
+        ask_voice(&mut e, 7);
+        e.receive(&voice_frame(None, Some((7, vec![]))), T0)
+            .unwrap();
+        e.receive(&voice_frame(Some(in_call(1, &[&bea])), None), T0 + 5)
+            .unwrap();
+        e.receive(&voice_frame(Some(in_call(2, &[&bea])), None), T0 + 6)
+            .unwrap();
+        e.disconnected();
+        // Events after reconnecting and before the listing date nothing.
+        e.receive(&voice_frame(Some(in_call(3, &[&bea])), None), T0 + 8)
+            .unwrap();
+        ask_voice(&mut e, 8);
+        e.receive(
+            &voice_frame(
+                None,
+                Some((8, vec![in_call(1, &[&bea]), in_call(3, &[&bea])])),
+            ),
+            T0 + 9,
+        )
+        .unwrap();
+        assert_eq!(
+            e.call_started()
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect::<Vec<_>>(),
+            vec![(1, T0 + 5)],
+        );
+    }
+
+    #[test]
+    fn a_calls_commits_answered_after_the_call_was_left_are_ignored() {
+        // A server without a call service gives the commits but refuses the
+        // token; the call is left before the commits arrive.
+        let mut e = engine();
+        e.requests.insert(
+            9,
+            (
+                Pending::CallCommits { channel: 1 },
+                Request::GetCommits(pb::GetCommits::default()),
+            ),
+        );
+        let frame = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: 9,
+                result: Some(Reply::Commits(pb::Commits::default())),
+            })),
+            space: 0,
+        };
+        e.receive(&frame.encode_to_vec(), T0).unwrap();
+        assert!(e.take().1.is_empty());
     }
 
     #[test]

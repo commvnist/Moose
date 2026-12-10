@@ -1319,3 +1319,76 @@ label.inline {
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
+.call-start {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-left: auto;
+}
+
+.call-start svg,
+.in-call svg {
+  width: 16px;
+  height: 16px;
+}
+
+.in-call {
+  margin-left: auto;
+  color: #23784a;
+  display: inline-flex;
+}
+
+.call-people {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin: 0;
+  padding: 0.5rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+
+.ringing {
+  position: fixed;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-width: min(26rem, calc(100vw - 2.5rem));
+  padding: 0.9rem 1rem;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.ringing > div:nth-child(2) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.ringing .row {
+  gap: 0.4rem;
+}
+
+.ringing .accept {
+  background: #23784a;
+  border-color: #23784a;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ringing .avatar {
+    animation: ring-pulse 1.5s ease-in-out infinite;
+  }
+}
+
+@keyframes ring-pulse {
+  50% {
+    box-shadow: 0 0 0 6px rgb(35 120 74 / 0.25);
+  }
+}

@@ -19,7 +19,17 @@ import {
   type Community,
 } from "./Manage";
 import { domainOf, joinLink, parseHost, parseInvite, serverName } from "./links";
-import type { Admission, Channel, ChatMessage, HomeScreen, Member, Screen, ServerTab } from "./protocol";
+import type {
+  Admission,
+  Channel,
+  ChatMessage,
+  ConversationCall,
+  ConversationTab,
+  HomeScreen,
+  Member,
+  Screen,
+  ServerTab,
+} from "./protocol";
 
 const client = new Client();
 const calls = new Calls(client);
@@ -511,6 +521,7 @@ function Shell({ screen, join }: { screen: Screen; join: { host: string; code: s
         />
       )}
       {adding && <AddServer onClose={() => setAdding(false)} />}
+      {screen.home && <Ringing conversations={screen.home.conversations} />}
     </div>
   );
 }
@@ -1093,6 +1104,144 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
   );
 }
 
+/// Starts or joins a conversation's call.
+function CallButton({
+  conversation,
+  title,
+  channel,
+  call,
+}: {
+  conversation: string;
+  title: string;
+  channel: Channel;
+  call: ConversationCall | null;
+}) {
+  const { call: live } = useCall();
+  if (live?.where === conversation && live.channel === channel.id) return null;
+  return (
+    <button
+      className="call-start"
+      disabled={!channel.canConnect}
+      title={channel.canConnect ? undefined : "You can't call in this conversation"}
+      onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak)}
+    >
+      <SpeakerIcon />
+      {call ? "Join call" : "Call"}
+    </button>
+  );
+}
+
+/// Who is in the conversation's call, while this device is in it.
+function CallPeople({ where, channel, members }: { where: string; channel: number; members: Map<string, Member> }) {
+  const { call } = useCall();
+  if (call?.where !== where || call.channel !== channel) return null;
+  return (
+    <ul className="call-people voice-people" aria-label="In this call">
+      {call.participants.map((p) => {
+        const name = p.identity ? label(members.get(p.identity)) : "Joining…";
+        return (
+          <li key={p.device} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
+            <Avatar name={name} />
+            <span>{name}</span>
+            {p.speaking && <span className="sr-only">, speaking</span>}
+            {p.joining && <small className="muted"> joining</small>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/// How long a conversation's call rings for those not in it.
+const RING_MS = 60_000;
+
+/// A conversation's call rings for a minute after it starts, wherever the
+/// app is, until this account joins it on any device or declines it here.
+function Ringing({ conversations }: { conversations: ConversationTab[] }) {
+  const { call: live } = useCall();
+  const [declined, setDeclined] = useState<Set<string>>(new Set());
+  const [now, setNow] = useState(Date.now());
+  const ringing = conversations.filter(
+    (c) =>
+      c.call &&
+      !c.call.mine &&
+      c.call.startedAt !== null &&
+      now - c.call.startedAt < RING_MS &&
+      !declined.has(`${c.key} ${c.call.startedAt}`) &&
+      live?.where !== c.key,
+  );
+  const next = Math.min(...ringing.map((c) => c.call!.startedAt! + RING_MS));
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const t = setTimeout(() => setNow(Date.now()), Math.max(0, next - Date.now()) + 50);
+    return () => clearTimeout(t);
+  }, [next]);
+  // Screens arrive often; take the time afresh with each.
+  useEffect(() => setNow(Date.now()), [conversations]);
+  useRingTone(ringing.length > 0);
+  if (ringing.length === 0) return null;
+  const c = ringing[0];
+  const call = c.call!;
+  const caller = call.names[0] ?? "Someone";
+  return (
+    <section className="ringing" role="alertdialog" aria-label="Incoming call" aria-live="assertive">
+      <Avatar name={c.kind === "group" ? c.name : caller} />
+      <div>
+        <strong>{c.kind === "group" ? `${caller} is calling ${c.name}` : `${caller} is calling`}</strong>
+        <small className="muted">End-to-end encrypted</small>
+      </div>
+      <div className="row">
+        <button
+          className="danger"
+          onClick={() => setDeclined((d) => new Set(d).add(`${c.key} ${call.startedAt}`))}
+        >
+          Decline
+        </button>
+        <button
+          className="primary accept"
+          onClick={() => {
+            void client.request({ op: "home", conversation: c.key });
+            void calls.join(c.key, call.channel, c.name, call.canSpeak);
+          }}
+        >
+          Join
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/// A soft two-tone ring while `on`: two seconds of tone, four of quiet.
+/// A browser that hasn't yet heard from the person here may keep it
+/// silent; the ring shows either way.
+function useRingTone(on: boolean) {
+  useEffect(() => {
+    if (!on || typeof AudioContext === "undefined") return;
+    const audio = new AudioContext();
+    const gain = audio.createGain();
+    gain.gain.value = 0;
+    gain.connect(audio.destination);
+    for (const frequency of [440, 480]) {
+      const tone = audio.createOscillator();
+      tone.frequency.value = frequency;
+      tone.connect(gain);
+      tone.start();
+    }
+    const ring = () => {
+      const t = audio.currentTime;
+      gain.gain.setValueAtTime(0.06, t);
+      gain.gain.setValueAtTime(0, t + 2);
+    };
+    ring();
+    const timer = setInterval(ring, 6000);
+    void audio.resume().catch(() => undefined);
+    return () => {
+      clearInterval(timer);
+      void audio.close().catch(() => undefined);
+    };
+  }, [on]);
+}
+
 /// The call this device is in, wherever it is: mute, deafen and leave.
 function CallBar() {
   const { call, error } = useCall();
@@ -1203,6 +1352,7 @@ function Conversation({
   onMembers,
   conversation,
   title,
+  call,
 }: {
   channel: Channel;
   screen: Pick<Screen, "messages" | "pending" | "ready" | "banner" | "notice">;
@@ -1212,6 +1362,8 @@ function Conversation({
   conversation?: string;
   /// Shown in place of the channel's name.
   title?: string;
+  /// A conversation's call under way.
+  call?: ConversationCall | null;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -1252,12 +1404,14 @@ function Conversation({
         <span className="lock" title="End-to-end encrypted">
           Encrypted
         </span>
+        {conversation && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
         {onMembers && (
           <button className="narrow-only" onClick={onMembers}>
             Members
           </button>
         )}
       </header>
+      {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
       <div className="messages" role="log" aria-label={`Messages in ${title ?? channel.name}`}>
         {messages.length === 0 && pending.length === 0 && (
           <div className="empty">
@@ -1415,11 +1569,16 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 <button
                   className={open?.key === c.key ? "channel active" : "channel"}
                   aria-current={open?.key === c.key ? "page" : undefined}
-                  aria-label={`${c.name}${c.unread ? ", new messages" : ""}`}
+                  aria-label={`${c.name}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
                   onClick={() => void client.request({ op: "home", conversation: c.key })}
                 >
                   <Avatar name={c.name} />
                   <span className="channel-name">{c.name}</span>
+                  {c.call && (
+                    <span className="in-call" aria-hidden="true" title="Call in progress">
+                      <SpeakerIcon />
+                    </span>
+                  )}
                   {c.unread && <span className="dot inline" aria-hidden="true" />}
                 </button>
               </li>
@@ -1435,14 +1594,27 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           </div>
         )}
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
-        {open ? <ConversationPane conversation={open} /> : <Friends home={home} />}
+        {open ? (
+          <ConversationPane
+            conversation={open}
+            call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
+          />
+        ) : (
+          <Friends home={home} />
+        )}
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
     </div>
   );
 }
 
-function ConversationPane({ conversation }: { conversation: NonNullable<HomeScreen["conversation"]> }) {
+function ConversationPane({
+  conversation,
+  call,
+}: {
+  conversation: NonNullable<HomeScreen["conversation"]>;
+  call: ConversationCall | null;
+}) {
   const community = conversation.view?.community ?? null;
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
@@ -1464,6 +1636,7 @@ function ConversationPane({ conversation }: { conversation: NonNullable<HomeScre
       members={members}
       conversation={conversation.key}
       title={conversation.name}
+      call={call}
     />
   );
 }

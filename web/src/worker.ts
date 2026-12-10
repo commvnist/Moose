@@ -34,6 +34,7 @@ import init, {
 } from "./wasm/comvoip_wasm.js";
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
 import type {
+  ConversationCall,
   Admission,
   CallEvent,
   Push,
@@ -955,6 +956,23 @@ function title(entry: ConversationEntry, s: Space | null): string {
   return others.length > 0 ? others.join(", ") : "Conversation";
 }
 
+/// A conversation's call, from its view: the server's word on who is in
+/// its text channel's call.
+function conversationCall(view: View | null): ConversationCall | null {
+  const community = view?.community;
+  const channel = community?.channels.find((c) => c.kind === "text" && c.canView);
+  if (!view || !community || !channel || channel.voice.length === 0) return null;
+  const names = new Map(community.members.map((m) => [m.id, m.nickname || m.name]));
+  const others = [...new Set(channel.voice.map((p) => p.identity))].filter((id) => id !== view.me);
+  return {
+    channel: channel.id,
+    names: others.map((id) => names.get(id) ?? "Someone"),
+    mine: channel.voice.some((p) => p.identity === view.me),
+    startedAt: channel.callStarted,
+    canSpeak: channel.canSpeak,
+  };
+}
+
 function homeScreen(): HomeScreen | null {
   if (!saved) return null;
   const waiting = new Set(saved.outbox.map((o) => o.recipient));
@@ -992,7 +1010,13 @@ function homeScreen(): HomeScreen | null {
     })),
     conversations: conversations.map((e) => {
       const space = findSpace(e.conversation);
-      return { key: e.conversation, name: title(e, space), kind: e.kind, unread: space?.unread ?? false };
+      return {
+        key: e.conversation,
+        name: title(e, space),
+        kind: e.kind,
+        unread: space?.unread ?? false,
+        call: conversationCall(space?.screen.view ?? null),
+      };
     }),
     conversation,
     dmsAtHome: saved.dmsAtHome,

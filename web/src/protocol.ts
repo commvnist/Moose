@@ -97,6 +97,9 @@ export interface Channel {
   canVideo: boolean;
   /// Who the server says is in the channel's call.
   voice: { identity: string; device: string }[];
+  /// When (Unix ms) its call was seen to begin, for a call that began
+  /// while this device was connected; null otherwise.
+  callStarted: number | null;
   /// The overwrites that apply here: the category's while synced.
   overwrites: Overwrite[];
   synced: boolean;
@@ -257,6 +260,20 @@ export interface ConversationTab {
   name: string;
   kind: "direct" | "group";
   unread: boolean;
+  /// Its call, while one is under way.
+  call: ConversationCall | null;
+}
+
+export interface ConversationCall {
+  /// The text channel the call belongs to.
+  channel: number;
+  /// Who is in it, other than this account, by name.
+  names: string[];
+  /// This account is in it, on any device.
+  mine: boolean;
+  /// As Channel.callStarted.
+  startedAt: number | null;
+  canSpeak: boolean;
 }
 
 /// A conversation as shown: one text channel among a few people.

@@ -449,6 +449,10 @@ impl Engine {
     }
 
     fn call_commits(&mut self, channel: Id, page: pb::Commits) -> Result<(), ClientError> {
+        if !self.calls.contains_key(&channel) {
+            // Asked before the call was left: nothing to sync now.
+            return Ok(());
+        }
         let Some(readers) = self.call_readers_with_me(channel) else {
             self.leave_with(channel, "You can no longer be in this call.");
             return Ok(());

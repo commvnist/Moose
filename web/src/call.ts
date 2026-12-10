@@ -20,6 +20,9 @@ import type { CallEvent } from "./protocol";
 /// Decoded audio louder than this (RMS of samples in -1..1) shows a
 /// participant as speaking.
 const SPEAKING_LEVEL = 0.01;
+/// A participant shows as speaking this long after the last loud sample,
+/// so the sign doesn't flicker between words.
+export const SPEAKING_HOLD_MS = 800;
 
 export interface CallParticipant {
   device: string;
@@ -66,7 +69,7 @@ interface Live {
   provider: FrameKeys;
   keys: KeySchedule;
   audio: AudioContext;
-  meters: Map<string, { analyser: AnalyserNode; element: HTMLMediaElement }>;
+  meters: Map<string, { analyser: AnalyserNode; element: HTMLMediaElement; loudAt: number }>;
   meterTimer: ReturnType<typeof setInterval> | null;
 }
 
@@ -266,7 +269,7 @@ export class Calls {
     const analyser = live.audio.createAnalyser();
     analyser.fftSize = 512;
     source.connect(analyser);
-    live.meters.set(device, { analyser, element });
+    live.meters.set(device, { analyser, element, loudAt: -Infinity });
     void live.audio.resume();
   }
 
@@ -280,7 +283,9 @@ export class Calls {
       if (meter) {
         meter.analyser.getFloatTimeDomainData(samples);
         const rms = Math.sqrt(samples.reduce((sum, x) => sum + x * x, 0) / samples.length);
-        speaking = rms > SPEAKING_LEVEL;
+        const now = performance.now();
+        if (rms > SPEAKING_LEVEL) meter.loudAt = now;
+        speaking = now - meter.loudAt < SPEAKING_HOLD_MS;
       }
       if (p.speaking !== speaking && !p.me) {
         p.speaking = speaking;

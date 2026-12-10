@@ -832,8 +832,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(ownerBar).toContainText("End-to-end encrypted");
     // Past the time old keys are kept, the current ones still decode.
     await owner.waitForTimeout(7_000);
-    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 15_000 });
-    await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 15_000 });
+    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 5_000 });
+    await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await shot(owner, "14-voice");
 
     // Deafened, Erin plays nothing and is muted too.
@@ -846,5 +846,72 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(owner).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
     await owner.getByRole("button", { name: "Leave call" }).click();
     await expect(inLounge(erin)).toHaveCount(0, { timeout: 30_000 });
+  });
+
+  test("a call in a group rings friends on another server, who join it from wherever they are", async () => {
+    const home = async (page: Page) => {
+      await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    };
+    const open = async (page: Page, name: RegExp) => {
+      await home(page);
+      await page.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name }).click({ timeout: 30_000 });
+    };
+    // Bea is looking at her community, not at the group, when Erin calls.
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await open(erin, /^Weekend plans/);
+    await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Saturday?")).toBeVisible({
+      timeout: 30_000,
+    });
+    await erin.getByRole("button", { name: "Call", exact: true }).click();
+    const erinBar = erin.getByRole("region", { name: "Call" });
+    await expect(erinBar).toContainText("Voice connected", { timeout: 30_000 });
+
+    const ring = (page: Page) => page.getByRole("alertdialog", { name: "Incoming call" });
+    await expect(ring(bea)).toContainText("Erin is calling Weekend plans", { timeout: 30_000 });
+    await shot(bea, "15-ringing");
+    await ring(bea).getByRole("button", { name: "Join" }).click();
+    await expect(ring(bea)).toHaveCount(0);
+    await expect(bea.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+
+    // Each hears the other through Erin's server, which hosts the group.
+    const people = (page: Page) => page.getByRole("list", { name: "In this call" });
+    await expect(people(erin).locator("li.speaking", { hasText: "Bea" })).toBeVisible({ timeout: 30_000 });
+    await expect(people(bea).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
+    await expect(bea.getByRole("region", { name: "Call" })).toContainText("End-to-end encrypted");
+    await shot(bea, "16-group-call");
+    await bea.getByRole("button", { name: "Leave call" }).click();
+    await expect(people(erin).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+
+    // A declined ring goes quiet; the call still shows as under way, to
+    // join later.
+    await erin.getByRole("button", { name: "Leave call" }).click();
+    await expect(bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /call in progress/ })).toHaveCount(0, {
+      timeout: 30_000,
+    });
+    await erin.getByRole("button", { name: "Call", exact: true }).click();
+    await expect(erinBar).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(ring(bea)).toBeVisible({ timeout: 30_000 });
+    await ring(bea).getByRole("button", { name: "Decline" }).click();
+    await expect(ring(bea)).toHaveCount(0);
+    await open(bea, /^Weekend plans, call in progress/);
+    await expect(bea.getByRole("button", { name: "Join call" })).toBeVisible();
+    await erin.getByRole("button", { name: "Leave call" }).click();
+    await expect(bea.getByRole("button", { name: "Call", exact: true })).toBeVisible({ timeout: 30_000 });
+
+    // Their direct conversation lives on Bea's server, which has no call
+    // service here: calling there says so, and the connection carries on.
+    const broken: string[] = [];
+    bea.on("console", (m) => {
+      if (m.text().includes("after a bad frame")) broken.push(m.text());
+    });
+    await open(bea, /^Erin/);
+    await bea.getByRole("button", { name: "Call", exact: true }).click();
+    await expect(bea.getByRole("alert").filter({ hasText: "Voice isn't available on this server right now." })).toBeVisible({
+      timeout: 30_000,
+    });
+    // The call's commits, asked for before the refusal, arrive after it.
+    await bea.waitForTimeout(2_000);
+    expect(broken).toEqual([]);
   });
 });
