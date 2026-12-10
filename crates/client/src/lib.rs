@@ -151,9 +151,10 @@ pub enum Event {
         channel: Id,
         id: u64,
     },
-    /// The server answered this identity's join or founding with an error
-    /// while it is not a member (a join beaten by another entry is signed
-    /// again once first): nothing of the join is kept.
+    /// This identity's join or founding won't happen while it is not a
+    /// member: the server refused the entry (a join beaten by another
+    /// entry is first signed once more on the new head), or a founding
+    /// found the server already set up.
     AdmissionRefused {
         message: String,
     },
@@ -590,6 +591,7 @@ impl Engine {
         self.online.clear();
         self.presence_asked = false;
         self.submitting = false;
+        self.retried = false;
         self.fetching_entries = false;
         self.published = false;
         // Heads are heard again from the next messages.
@@ -923,8 +925,13 @@ impl Engine {
                         Some(Change::Join(_) | Change::Found(_))
                     );
                     if admission && !self.member {
-                        self.events
-                            .push(Event::AdmissionRefused { message: e.message });
+                        let message = if code == ErrorCode::StaleHead {
+                            // The server's own text promises a retry.
+                            "Many changes reached this server at once. Try joining again.".into()
+                        } else {
+                            e.message
+                        };
+                        self.events.push(Event::AdmissionRefused { message });
                     } else {
                         self.fail(None, e.message);
                     }

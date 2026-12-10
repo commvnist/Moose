@@ -60,8 +60,12 @@ struct Double {
     drop_control: bool,
     /// Entries the device gave back, with a vouch.
     relays: usize,
+    /// This many log heads the device asks for are reported one entry
+    /// short, so the server finds the entry signed on it out of place, as
+    /// when another entry lands first.
+    short_heads: std::cell::Cell<usize>,
     /// This many submits that make the device a reader (a join) are
-    /// answered as if another entry had landed first.
+    /// answered STALE_HEAD without reaching the server.
     stale_joins: usize,
 }
 
@@ -89,6 +93,10 @@ impl Double {
                     if let (Some(from), Some(head)) = (self.hide_from, &mut e.head) {
                         head.sequence = head.sequence.min(from - 1);
                     }
+                }
+                Reply::Head(h) if self.short_heads.get() > 0 => {
+                    self.short_heads.set(self.short_heads.get() - 1);
+                    h.sequence -= 1;
                 }
                 Reply::Messages(page) if self.drop_control => {
                     page.messages.retain(|m| !m.control);
@@ -428,7 +436,7 @@ async fn a_join_beaten_by_another_entry_is_signed_again_on_the_new_head() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
     let mut peer = Peer::of(&server, &alice, joining()).await;
-    peer.double.stale_joins = 1;
+    peer.double.short_heads.set(1);
     alongside(&mut owner_peer, peer.ready(general)).await;
     assert!(peer.engine.is_member());
     assert!(
@@ -444,10 +452,38 @@ async fn a_join_beaten_twice_is_refused_rather_than_retried_forever() {
     let (server, _owner, _owner_peer, _) = set_up().await;
     let alice = Person::new();
     let mut peer = Peer::of(&server, &alice, joining()).await;
-    peer.double.stale_joins = 2;
-    peer.until(|e| matches!(e, Event::AdmissionRefused { .. }))
-        .await;
+    peer.double.short_heads.set(2);
+    let Event::AdmissionRefused { message } = peer
+        .until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(message.contains("Try joining again"), "{message}");
     assert!(!peer.engine.is_member());
+}
+
+#[tokio::test]
+async fn a_join_retry_cut_by_a_lost_connection_is_retried_on_the_next() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut peer = Peer::of(&server, &alice, joining()).await;
+    peer.double.stale_joins = 1;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while peer.double.stale_joins > 0 {
+        peer.step(deadline).await;
+        peer.flush().await;
+    }
+    // The join was answered STALE_HEAD and the head asked for again; the
+    // connection drops before the answer.
+    peer.engine.disconnected();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    peer.socket = socket;
+    peer.double.stale_joins = 1;
+    alongside(&mut owner_peer, peer.ready(general)).await;
+    assert!(peer.engine.is_member());
 }
 
 #[tokio::test]
