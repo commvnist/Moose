@@ -7,9 +7,14 @@
 import init, {
   PasswordRegistration,
   Session,
+  identity_of,
+  inbox_item,
+  mark_entry,
   mark_server,
+  merge_entries,
   merge_servers,
   new_identity,
+  open_inbox_item,
   suggest_name,
   vault_key,
   vault_open,
@@ -22,7 +27,10 @@ import type {
   Admission,
   ChatMessage,
   Connection,
+  ConversationScreen,
   Envelope,
+  FriendRequest,
+  HomeScreen,
   PendingMessage,
   ReplyEnvelope,
   Request,
@@ -30,8 +38,16 @@ import type {
   ServerTab,
   View,
 } from "./protocol";
-import { originOf, parseHost, serverName } from "./links";
-import { Store, upgrade, type ListEntry, type Saved } from "./store";
+import { domainOf, originOf, parseHost, serverName } from "./links";
+import {
+  Store,
+  socialDefaults,
+  upgrade,
+  type ConversationEntry,
+  type FriendEntry,
+  type ListEntry,
+  type Saved,
+} from "./store";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
 const ready = init({ module_or_path: wasmUrl });
@@ -124,6 +140,8 @@ function emptyScreen(host: string): Screen {
     halted: null,
     banner: null,
     failures: 0,
+    atHome: false,
+    home: null,
   };
 }
 
@@ -150,11 +168,39 @@ interface Conn {
   /// Signed in at least once: the server may hold this device's join, so
   /// a lost connection no longer means the join never started.
   reached: boolean;
+  /// Signed in on the current connection, so conversations can open.
+  signedIn: boolean;
+  /// Conversations hosted on this server, by key.
+  spaces: Map<string, Space>;
+  /// Spaces asked for, answered in order.
+  creating: { resolve: (space: string) => void; reject: (e: Problem) => void }[];
+}
+
+/// A conversation's session, on its host's connection.
+interface Space {
+  key: string;
+  host: string;
+  space: string;
+  session: Session | null;
+  restored: boolean;
+  wakeTimer: ReturnType<typeof setTimeout> | null;
+  screen: Omit<ConversationScreen, "name" | "kind" | "connection"> & { failures: number };
+  unread: boolean;
 }
 
 const conns = new Map<string, Conn>();
 /// The server shown.
 let active = location.host;
+/// Home is shown, with this conversation open in it.
+let atHome = false;
+let selected: string | null = null;
+/// This account's identity key, base64url and hex.
+let me: { identity: string; hex: string } | null = null;
+/// Friend requests waiting in the inbox.
+let requests: FriendRequest[] = [];
+/// Whether each waiting request's sender asked to host direct messages.
+const requestHosts = new Map<number, boolean>();
+let homeNotice: string | null = null;
 
 /// An account being made with a passkey, between the two halves.
 let passkeyCeremony: {
@@ -170,7 +216,7 @@ function tabs(): ServerTab[] {
   const listed = new Map(saved.list.map((e, i) => [e.server, i]));
   const order = (host: string) => (host === saved!.home ? -1 : (listed.get(host) ?? Infinity));
   return [...conns.values()]
-    .filter((c) => !c.closed)
+    .filter((c) => !c.closed && saved!.servers[c.host])
     .sort((a, b) => order(a.host) - order(b.host))
     .map((c) => ({
       host: c.host,
@@ -193,6 +239,8 @@ function push() {
       inviteLink: saved?.servers[active]?.inviteLink ?? null,
       recovery: saved?.recovery ?? null,
       warning: listWarning,
+      atHome,
+      home: homeScreen(),
     },
   });
 }
@@ -216,7 +264,10 @@ function connect(c: Conn) {
   ws.onmessage = (event) => {
     if (!c.session || c.socket !== ws) return;
     try {
-      c.session.receive(new Uint8Array(event.data as ArrayBuffer), Date.now());
+      const frame = new Uint8Array(event.data as ArrayBuffer);
+      c.session.receive(frame, Date.now());
+      // Each conversation's session takes only its own space's frames.
+      for (const s of c.spaces.values()) s.session?.receive(frame, Date.now());
     } catch (error) {
       console.warn(`comvoip: closing the connection to ${c.host} after a bad frame:`, error);
       ws.close();
@@ -227,7 +278,9 @@ function connect(c: Conn) {
   ws.onclose = () => {
     if (c.socket !== ws) return;
     c.socket = null;
+    c.signedIn = false;
     c.session?.disconnected();
+    for (const s of c.spaces.values()) s.session?.disconnected();
     if (c.joining && !c.reached) {
       // Never reached: nothing is kept of a join that didn't start.
       fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
@@ -277,6 +330,7 @@ function after(c: Conn) {
   }
   handle(c, JSON.parse(events) as EngineEvent[]);
   schedule(c);
+  for (const s of [...c.spaces.values()]) afterSpace(c, s);
 }
 
 function schedule(c: Conn) {
@@ -295,6 +349,8 @@ function schedule(c: Conn) {
 
 type EngineEvent =
   | { type: "signedIn"; member: boolean }
+  | { type: "spaceCreated"; space: string }
+  | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
   | ({ type: "message"; history: boolean } & ChatMessage)
@@ -321,7 +377,16 @@ function handle(c: Conn, events: EngineEvent[]) {
           restart(c, kept.intent);
           return;
         }
+        c.signedIn = true;
+        for (const s of c.spaces.values()) s.session?.open_space(Date.now());
+        if (c.host === saved?.home) void syncInbox();
         changed = true;
+        break;
+      case "spaceCreated":
+        c.creating.shift()?.resolve(event.space);
+        break;
+      case "inboxChanged":
+        void syncInbox();
         break;
       case "changed":
         changed = true;
@@ -363,6 +428,10 @@ function handle(c: Conn, events: EngineEvent[]) {
         changed = true;
         break;
       case "failed":
+        if (event.channel === null && c.creating.length > 0) {
+          // A space refused: this account's request is the one waiting.
+          c.creating.shift()!.reject(new Problem(event.message));
+        }
         if (c.joining && !c.reached) {
           // The server refused the sign-in itself (a limit, a ban): say
           // what it said, and keep nothing.
@@ -407,7 +476,10 @@ function handle(c: Conn, events: EngineEvent[]) {
   push();
 }
 
-function notice(screen: Screen, event: Extract<EngineEvent, { type: "notice" }>) {
+function notice(
+  screen: Pick<Screen, "notice" | "banner" | "pending" | "messages"> & { view: View | null },
+  event: Extract<EngineEvent, { type: "notice" }>,
+) {
   switch (event.notice) {
     case "hidingChanges":
       screen.notice =
@@ -435,7 +507,7 @@ function notice(screen: Screen, event: Extract<EngineEvent, { type: "notice" }>)
   }
 }
 
-function addMessage(screen: Screen, m: ChatMessage) {
+function addMessage(screen: Pick<Screen, "messages" | "pending"> & { view: View | null }, m: ChatMessage) {
   const list = (screen.messages[m.channel] ??= []);
   if (list.some((x) => x.id === m.id)) return;
   const message: ChatMessage = {
@@ -456,8 +528,7 @@ function addMessage(screen: Screen, m: ChatMessage) {
   }
 }
 
-/// A connection to `host`, started from its saved state.
-function open(host: string): Conn {
+function newConn(host: string): Conn {
   const c: Conn = {
     host,
     session: null,
@@ -473,8 +544,20 @@ function open(host: string): Conn {
     leaving: false,
     joining: null,
     reached: false,
+    signedIn: false,
+    spaces: new Map(),
+    creating: [],
   };
   conns.set(host, c);
+  return c;
+}
+
+/// A connection to `host`, started from its saved state. One already
+/// open for conversations there takes the community's session instead.
+function open(host: string): Conn {
+  const c = conns.get(host) ?? newConn(host);
+  c.session?.free();
+  c.session = null;
   const kept = saved!.servers[host];
   if (kept.snapshot) {
     start(c, Session.restore(unb64(kept.snapshot), serverName(host)), true);
@@ -486,6 +569,8 @@ function open(host: string): Conn {
 
 function start(c: Conn, session: Session, fromSnapshot = false) {
   c.session = session;
+  c.signedIn = false;
+  for (const s of c.spaces.values()) s.session?.disconnected();
   c.restored = fromSnapshot;
   c.screen.messages = {};
   c.screen.ready = [];
@@ -504,9 +589,24 @@ function restart(c: Conn, intent: string) {
   start(c, new Session(saved.identity, serverName(c.host), intent));
 }
 
+/// A connection to `host` for the conversations it hosts: signed in only,
+/// whether or not this account is in its community.
+function connFor(host: string): Conn {
+  const existing = conns.get(host);
+  if (existing) return existing;
+  const c = newConn(host);
+  start(c, new Session(saved!.identity, serverName(host), "{}"));
+  return c;
+}
+
 /// Stops `c` for good.
 function close(c: Conn) {
   c.closed = true;
+  for (const s of c.spaces.values()) {
+    if (s.wakeTimer) clearTimeout(s.wakeTimer);
+    s.session?.free();
+  }
+  c.spaces.clear();
   if (c.wakeTimer) clearTimeout(c.wakeTimer);
   if (c.retryTimer) clearTimeout(c.retryTimer);
   const ws = c.socket;
@@ -534,7 +634,8 @@ function fail(c: Conn, message: string) {
 function forget(host: string) {
   if (!saved || host === saved.home) return;
   const c = conns.get(host);
-  if (c) close(c);
+  // Conversations hosted there go on; only the community is dropped.
+  if (c && c.spaces.size === 0) close(c);
   delete saved.servers[host];
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
   void persist();
@@ -554,6 +655,567 @@ async function persist() {
     if (saved && store) await store.save(saved);
   });
   await saving;
+}
+
+// -- Conversations --------------------------------------------------------------
+
+function spaceKey(host: string, space: string): string {
+  return `${host}/${space}`;
+}
+
+function findSpace(key: string): Space | null {
+  const host = key.slice(0, key.lastIndexOf("/"));
+  return conns.get(host)?.spaces.get(key) ?? null;
+}
+
+/// Starts the session of conversation `key` from what this device keeps.
+function openSpace(key: string) {
+  if (!saved || findSpace(key)) return;
+  const kept = saved.spaces[key];
+  if (!kept) return;
+  const cut = key.lastIndexOf("/");
+  const host = key.slice(0, cut);
+  const space = key.slice(cut + 1);
+  const c = connFor(host);
+  const s: Space = {
+    key,
+    host,
+    space,
+    session: null,
+    restored: false,
+    wakeTimer: null,
+    screen: { key, view: null, messages: {}, pending: [], ready: [], notice: null, banner: null, failures: 0 },
+    unread: false,
+  };
+  c.spaces.set(key, s);
+  startSpace(c, s, kept.snapshot ? Session.restore(unb64(kept.snapshot), serverName(host)) : null, kept.intent);
+}
+
+function startSpace(c: Conn, s: Space, restored: Session | null, intent: string | null) {
+  s.session?.free();
+  s.session = restored ?? Session.in_space(saved!.identity, serverName(c.host), s.space, intent ?? "{}");
+  s.restored = restored !== null;
+  s.screen.messages = {};
+  s.screen.ready = [];
+  s.screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  if (c.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(c, s);
+  }
+}
+
+/// As `after`, for a conversation's session.
+function afterSpace(c: Conn, s: Space) {
+  const session = s.session;
+  if (!session) return;
+  const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
+  const ws = c.socket;
+  if (frames.length > 0) {
+    const snapshot = b64(session.snapshot());
+    saving = saving
+      .then(async () => {
+        const kept = saved?.spaces[s.key];
+        if (!saved || !store || !kept) return;
+        kept.snapshot = snapshot;
+        await store.save(saved);
+      })
+      .then(
+        () => {
+          if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
+            for (const frame of frames) ws.send(frame);
+          }
+        },
+        (error) => {
+          console.error("comvoip: couldn't save; reconnecting instead of sending:", error);
+          ws?.close();
+        },
+      );
+  }
+  handleSpace(c, s, JSON.parse(events) as EngineEvent[]);
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  const at = s.session?.next_wakeup();
+  if (at !== undefined && at !== null && !c.closed) {
+    s.wakeTimer = setTimeout(
+      () => {
+        s.session?.tick(Date.now());
+        afterSpace(c, s);
+      },
+      Math.max(0, at - Date.now()),
+    );
+  }
+}
+
+function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
+  const screen = s.screen;
+  const kept = saved?.spaces[s.key];
+  let changed = false;
+  for (const event of events) {
+    switch (event.type) {
+      case "signedIn":
+        if (!event.member && s.restored && kept?.intent) {
+          // Saved before the join landed: join again.
+          startSpace(c, s, null, kept.intent);
+          return;
+        }
+        changed = true;
+        break;
+      case "ready":
+        if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
+        changed = true;
+        break;
+      case "message":
+        addMessage(screen, event);
+        if (!event.history && event.sender !== screen.view?.me && !(atHome && selected === s.key)) s.unread = true;
+        changed = true;
+        break;
+      case "deleted": {
+        const list = screen.messages[event.channel];
+        if (list) screen.messages[event.channel] = list.filter((m) => m.id !== event.id);
+        changed = true;
+        break;
+      }
+      case "failed":
+      case "admissionRefused":
+        screen.notice = event.message;
+        screen.failures += 1;
+        if (event.type === "failed" && event.channel !== null) {
+          for (const p of screen.pending) if (p.channel === event.channel) p.failed = true;
+        }
+        changed = true;
+        break;
+      case "notice":
+        notice(screen, event);
+        changed = true;
+        break;
+      case "changed":
+        changed = true;
+        break;
+      default:
+        break;
+    }
+  }
+  if (!changed || !s.session || !saved || !kept) return;
+  screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  if (screen.view.member && kept.intent) {
+    kept.intent = null;
+    void persist();
+  }
+  const root = screen.view.community?.root;
+  if (screen.view.member && root && kept.invites.length > 0) {
+    // Founded: invite each person it was started with, through their
+    // home inboxes.
+    const entry = present(saved.conversations).find((e) => e.conversation === s.key);
+    for (const invite of kept.invites) {
+      enqueue(invite.address, invite.identity, {
+        type: "conversationInvite",
+        host: s.host,
+        space: s.space,
+        root,
+        inviteCode: invite.code,
+        kind: entry?.kind ?? "direct",
+        name: entry?.name ?? "",
+      });
+    }
+    kept.invites = [];
+    void persist();
+  }
+  push();
+}
+
+function present<T extends { addedAt: number; removedAt?: number }>(list: T[]): T[] {
+  return list.filter((e) => e.addedAt > (e.removedAt ?? 0));
+}
+
+/// Adds (or updates) the conversation `entry` in the shared list.
+function listConversation(entry: Omit<ConversationEntry, "addedAt" | "removedAt">) {
+  if (!saved) return;
+  const { conversation, ...extra } = entry;
+  saved.conversations = JSON.parse(
+    mark_entry(JSON.stringify(saved.conversations), "conversation", conversation, true, Date.now(), JSON.stringify(extra)),
+  ) as ConversationEntry[];
+  void persist();
+  void syncVault("conversations");
+}
+
+/// Asks this account's server for a new space and founds a conversation
+/// of `kind` in it with `friends`, who are invited once it is founded.
+async function startConversation(kind: "direct" | "group", friends: FriendEntry[], name: string): Promise<string> {
+  if (!saved) throw new Problem("Make an account first.");
+  const c = conns.get(saved.home);
+  if (!c?.session || !c.signedIn) throw new Problem("Can't reach your server right now. Try again in a moment.");
+  const space = await new Promise<string>((resolve, reject) => {
+    const waiting = { resolve, reject };
+    c.creating.push(waiting);
+    c.session!.create_space(kind, Date.now());
+    after(c);
+    setTimeout(() => {
+      const i = c.creating.indexOf(waiting);
+      if (i >= 0) {
+        c.creating.splice(i, 1);
+        reject(new Problem("Your server didn't answer. Try again in a moment."));
+      }
+    }, 30_000);
+  });
+  const key = spaceKey(saved.home, space);
+  const invites = friends.map((f) => ({ identity: f.identity, address: f.address, code: b64(crypto.getRandomValues(new Uint8Array(16))) }));
+  const intent = {
+    start: { kind, name, invitees: invites.map((i) => ({ identity: i.identity, inviteCode: i.code })) },
+  };
+  saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites };
+  listConversation({ conversation: key, host: saved.home, space, kind, name });
+  if (kind === "direct") setFriend(friends[0].identity, { dm: key });
+  await persist();
+  openSpace(key);
+  return key;
+}
+
+/// Joins a conversation a friend invited this account to.
+function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
+  if (!saved) return;
+  const host = parseHost(String(invite.host));
+  const space = String(invite.space);
+  if (!host || !/^\d+$/.test(space)) return;
+  const key = spaceKey(host, space);
+  const kind = invite.kind === "group" ? "group" : "direct";
+  if (!saved.spaces[key]) {
+    const intent = { join: { inviteCode: invite.inviteCode }, root: invite.root };
+    saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites: [] };
+    listConversation({ conversation: key, host, space, kind, name: String(invite.name ?? "") });
+  }
+  if (kind === "direct") setFriend(from.identity, { dm: key });
+  void persist();
+  openSpace(key);
+}
+
+/// The title a conversation is shown by: the friend's name for a direct
+/// one, else its name or its members'.
+function title(entry: ConversationEntry, s: Space | null): string {
+  if (entry.kind === "direct") {
+    const friend = present(saved!.friends).find((f) => f.dm === entry.conversation);
+    if (friend) return friend.name;
+  }
+  if (entry.name) return entry.name;
+  const others = (s?.screen.view?.community?.members ?? []).filter((m) => m.id !== me?.hex).map((m) => m.name);
+  return others.length > 0 ? others.join(", ") : "Conversation";
+}
+
+function homeScreen(): HomeScreen | null {
+  if (!saved) return null;
+  const waiting = new Set(saved.outbox.map((o) => o.recipient));
+  const conversations = present(saved.conversations).filter((e) => saved!.spaces[e.conversation]);
+  const shown = selected ? conversations.find((e) => e.conversation === selected) : undefined;
+  const s = shown ? findSpace(shown.conversation) : null;
+  let conversation: ConversationScreen | null = null;
+  if (shown && s) {
+    const { failures: _, ...screen } = s.screen;
+    conversation = {
+      ...screen,
+      name: title(shown, s),
+      kind: shown.kind,
+      connection: conns.get(s.host)?.screen.connection ?? "offline",
+    };
+  }
+  return {
+    friends: present(saved.friends).map((f) => ({
+      identity: f.identity,
+      address: f.address,
+      name: f.name,
+      conversation: f.dm ?? null,
+      waiting: waiting.has(f.identity),
+    })),
+    requests,
+    asked: Object.entries(saved.asked).map(([identity, a]) => ({
+      identity,
+      address: a.address,
+      name: a.name,
+      waiting: waiting.has(identity),
+    })),
+    conversations: conversations.map((e) => {
+      const space = findSpace(e.conversation);
+      return { key: e.conversation, name: title(e, space), kind: e.kind, unread: space?.unread ?? false };
+    }),
+    conversation,
+    dmsAtHome: saved.dmsAtHome,
+    notice: homeNotice,
+  };
+}
+
+// -- Friends and the inbox ------------------------------------------------------
+
+/// Calls this account's own server's account API.
+async function account(method: string, path: string, body?: unknown): Promise<Response> {
+  const token = saved?.token;
+  if (!token) throw new Problem("Sign in again on this device to use friends.");
+  try {
+    return await fetch(path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Problem("Can't reach your server. Check your connection and try again.");
+  }
+}
+
+/// The identity an address names, read from its home server.
+async function lookUp(address: string): Promise<{ identity: string; hex: string; address: string; name: string }> {
+  const text = address.trim().toLowerCase();
+  const at = text.lastIndexOf("@");
+  const domain = domainOf(text);
+  const name = text.slice(0, at);
+  if (at <= 0 || !domain) throw new Problem("Enter an address such as ada@chat.example.");
+  let response: Response;
+  try {
+    response = await fetch(`${originOf(domain)}/.well-known/comvoip/id/${encodeURIComponent(name)}`);
+  } catch {
+    throw new Problem(`${domain} can't be reached right now. Check the address, or try again later.`);
+  }
+  if (response.status === 404) throw new Problem(`No one has the address ${text}.`);
+  if (!response.ok) throw new Problem(`${domain} answered ${response.status}. Try again later.`);
+  const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as {
+    identity: string;
+    hex: string;
+    address: string;
+    name: string;
+  };
+  if (found.address !== text) throw new Problem(`${domain} gave a different person for ${text}.`);
+  return found;
+}
+
+/// Senders whose homes confirmed them, as `identity address`.
+const confirmed = new Set<string>();
+
+/// Whether `address`'s home names `identity` for it: an item's sender is
+/// only trusted once it does. A home that can't be reached confirms
+/// nothing, so the item waits for a later look.
+async function verified(address: string, identity: string): Promise<boolean> {
+  const key = `${identity} ${address}`;
+  if (confirmed.has(key)) return true;
+  try {
+    const ok = (await lookUp(address)).identity === identity;
+    if (ok) confirmed.add(key);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/// Lets `identity` send this account answers and invites: for good as a
+/// friend, else for a while as someone asked.
+async function allow(identity: string, friend: boolean) {
+  const response = await account("PUT", `/v1/inbox/contacts/${identity}`, { friend });
+  if (!response.ok) {
+    const error = (await response.json().catch(() => null)) as { message?: string } | null;
+    throw new Problem(error?.message ?? `Your server answered ${response.status}.`);
+  }
+}
+
+function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity" | "addedAt" | "removedAt">>) {
+  if (!saved) return;
+  const current = present(saved.friends).find((f) => f.identity === identity);
+  const { identity: _, addedAt: _a, removedAt: _r, ...kept } = current ?? ({} as Partial<FriendEntry>);
+  saved.friends = JSON.parse(
+    mark_entry(JSON.stringify(saved.friends), "identity", identity, true, Date.now(), JSON.stringify({ ...kept, ...fields })),
+  ) as FriendEntry[];
+  void persist();
+  void syncVault("friends");
+}
+
+/// Makes `who` a friend. When the two asked each other, or one answered
+/// the other, the direct conversation goes on the home of whoever
+/// accepted, unless only the one who asked wanted it on theirs; with
+/// crossed requests the lower identity key counts as the one who asked.
+async function befriend(
+  who: { identity: string; hex: string; address: string; name: string },
+  requester: { hex: string; dmsAtHome: boolean },
+  accepter: { dmsAtHome: boolean },
+) {
+  if (!saved || !me) return;
+  await allow(who.identity, true);
+  setFriend(who.identity, { address: who.address, name: who.name });
+  delete saved.asked[who.identity];
+  await persist();
+  const iAsked = requester.hex === me.hex;
+  const hostIsRequester = requester.dmsAtHome && !accepter.dmsAtHome;
+  const friend = present(saved.friends).find((f) => f.identity === who.identity);
+  if (friend && !friend.dm && iAsked === hostIsRequester) {
+    await startConversation("direct", [friend], "chat").catch((e: unknown) => {
+      homeNotice = e instanceof Problem ? e.message : "The conversation couldn't be started.";
+    });
+  }
+}
+
+let inboxing: Promise<void> = Promise.resolve();
+
+/// Reads this account's inbox and handles what can be handled at once:
+/// answers to requests, invites from friends and crossed requests.
+/// Requests from others wait to be answered.
+function syncInbox(): Promise<void> {
+  inboxing = inboxing.then(() =>
+    inboxOnce().catch((error: unknown) => console.warn("comvoip: the inbox didn't sync:", error)),
+  );
+  return inboxing;
+}
+
+async function inboxOnce() {
+  if (!saved?.token || !me) return;
+  const response = await account("GET", "/v1/inbox");
+  if (!response.ok) return;
+  const { items } = (await response.json()) as { items: { id: number; item: string }[] };
+  const waiting: FriendRequest[] = [];
+  const drop = (id: number) => account("DELETE", `/v1/inbox/${id}`);
+  for (const { id, item } of items) {
+    let opened: {
+      sender: string;
+      senderHex: string;
+      address: string;
+      name: string;
+      sentAt: number;
+      recipient: string;
+      kind: Record<string, unknown> & { type: string };
+    };
+    try {
+      opened = JSON.parse(open_inbox_item(item));
+    } catch {
+      await drop(id);
+      continue;
+    }
+    if (opened.recipient !== me.identity) {
+      await drop(id);
+      continue;
+    }
+    const who = { identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name };
+    const friend = present(saved.friends).find((f) => f.identity === who.identity);
+    const dms = opened.kind.dmsAtHome === true;
+    switch (opened.kind.type) {
+      case "friendRequest":
+        if (saved.asked[who.identity] || friend) {
+          // Asked each other, or asked again by a friend: answer it.
+          if (await verified(who.address, who.identity)) {
+            enqueue(who.address, who.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome });
+            if (!friend) {
+              const theyAsk = who.hex < me.hex;
+              await befriend(
+                who,
+                theyAsk ? { hex: who.hex, dmsAtHome: dms } : { hex: me.hex, dmsAtHome: saved.dmsAtHome },
+                { dmsAtHome: theyAsk ? saved.dmsAtHome : dms },
+              );
+            }
+          }
+          await drop(id);
+        } else if (await verified(who.address, who.identity)) {
+          // Shown only once the sender's home confirms the address it
+          // claims; until then it waits, unseen.
+          waiting.push({ id, identity: who.identity, address: who.address, name: who.name, sentAt: opened.sentAt });
+          requestHosts.set(id, dms);
+        }
+        break;
+      case "friendAccept":
+        if (saved.asked[who.identity] && (await verified(who.address, who.identity))) {
+          await befriend(who, { hex: me.hex, dmsAtHome: saved.dmsAtHome }, { dmsAtHome: dms });
+        }
+        await drop(id);
+        break;
+      case "conversationInvite":
+        // Only a friend's invite is taken; any other is dropped.
+        if (friend) joinConversation(friend, opened.kind);
+        await drop(id);
+        break;
+      default:
+        await drop(id);
+    }
+  }
+  requests = waiting;
+  push();
+}
+
+// -- The outbox -----------------------------------------------------------------
+
+const OUTBOX_KEPT_MS = 7 * 24 * 3600 * 1000;
+let outboxTimer: ReturnType<typeof setTimeout> | null = null;
+let flushing: Promise<void> = Promise.resolve();
+
+/// The wait before try `tries` + 1: 10 seconds, a minute, then every 5
+/// minutes.
+function retryAfter(tries: number): number {
+  return tries <= 1 ? 10_000 : tries === 2 ? 60_000 : 300_000;
+}
+
+/// Keeps an item for `address`'s home inbox until it is delivered.
+function enqueue(address: string, recipient: string, kind: Record<string, unknown>) {
+  if (!saved) return;
+  const now = Date.now();
+  saved.outbox.push({
+    id: b64(crypto.getRandomValues(new Uint8Array(16))),
+    address,
+    recipient,
+    kind,
+    firstAt: now,
+    nextAt: now,
+    tries: 0,
+  });
+  void persist();
+  void flushOutbox();
+}
+
+function flushOutbox(): Promise<void> {
+  flushing = flushing.then(() =>
+    flushOnce().catch((error: unknown) => console.warn("comvoip: the outbox didn't flush:", error)),
+  );
+  return flushing;
+}
+
+async function flushOnce() {
+  if (!saved) return;
+  if (outboxTimer) clearTimeout(outboxTimer);
+  outboxTimer = null;
+  for (const item of [...saved.outbox]) {
+    const now = Date.now();
+    if (item.nextAt > now) continue;
+    const outcome = await deliver(item);
+    if (outcome === "retry" && now - item.firstAt < OUTBOX_KEPT_MS) {
+      item.tries += 1;
+      item.nextAt = Date.now() + retryAfter(item.tries);
+      continue;
+    }
+    saved.outbox = saved.outbox.filter((o) => o !== item);
+    if (outcome !== "delivered") {
+      homeNotice =
+        outcome === "retry"
+          ? `Nothing could be delivered to ${item.address} for a week, so ComVOIP stopped trying.`
+          : `Couldn't deliver to ${item.address}: ${outcome.refused}`;
+    }
+  }
+  await persist();
+  const next = Math.min(...saved.outbox.map((o) => o.nextAt));
+  if (Number.isFinite(next)) outboxTimer = setTimeout(() => void flushOutbox(), Math.max(0, next - Date.now()));
+  push();
+}
+
+async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "retry" | { refused: string }> {
+  const at = item.address.lastIndexOf("@");
+  const domain = domainOf(item.address);
+  if (at <= 0 || !domain) return { refused: "that isn't an address." };
+  const body = {
+    item: inbox_item(saved!.identity, item.id, item.recipient, Date.now(), JSON.stringify(item.kind)),
+  };
+  let response: Response;
+  try {
+    response = await fetch(`${originOf(domain)}/v1/inbox/${encodeURIComponent(item.address.slice(0, at))}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    return "retry";
+  }
+  if (response.ok) return "delivered";
+  const error = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
+  // A full inbox, a limit, a clock out of step or a server in trouble
+  // may pass; anything else won't.
+  if (response.status === 429 || response.status >= 500 || error?.code === "CLOCK") return "retry";
+  return { refused: error?.message ?? `the server answered ${response.status}.` };
 }
 
 // -- The shared server list ---------------------------------------------------
@@ -615,6 +1277,43 @@ async function syncOnce() {
     if (put.ok) return;
     if (put.status !== 409) throw new Error(`saving the server list answered ${put.status}`);
     // Changed on another device meanwhile: merge with that and try again.
+    current = ((await put.json()) as { current: Item | null }).current;
+  }
+}
+
+let vaulting: Promise<void> = Promise.resolve();
+
+/// Merges this device's friends or conversations with the vault's and
+/// saves the merge to both, as `syncList` does for servers.
+function syncVault(item: "friends" | "conversations"): Promise<void> {
+  vaulting = vaulting.then(() =>
+    vaultOnce(item).catch((error: unknown) => console.warn(`comvoip: ${item} didn't sync:`, error)),
+  );
+  return vaulting;
+}
+
+async function vaultOnce(item: "friends" | "conversations") {
+  if (!saved?.vaultKey || !saved.token) return;
+  const vaultKey = saved.vaultKey;
+  const key = item === "friends" ? "identity" : "conversation";
+  type Item = { item: string; ciphertext: string; version: number };
+  const listed = await account("GET", "/v1/account/vault");
+  if (!listed.ok) return;
+  let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === item) ?? null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const remote = current ? new TextDecoder().decode(vault_open(vaultKey, item, current.ciphertext)) : "[]";
+    const merged = merge_entries(JSON.stringify(saved[item]), remote, key);
+    if (item === "friends") saved.friends = JSON.parse(merged) as FriendEntry[];
+    else saved.conversations = JSON.parse(merged) as ConversationEntry[];
+    await persist();
+    push();
+    if (merged === merge_entries(remote, "[]", key)) return;
+    const put = await account("PUT", `/v1/account/vault/${item}`, {
+      ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(merged)),
+      version: current?.version ?? 0,
+    });
+    if (put.ok) return;
+    if (put.status !== 409) throw new Error(`saving ${item} answered ${put.status}`);
     current = ((await put.json()) as { current: Item | null }).current;
   }
 }
@@ -743,13 +1442,21 @@ async function newAccount(displayName: string, name: string, admission: Admissio
     token: null,
     recovery: identity.recovery,
     recoveryMadeAt: Date.now(),
+    ...socialDefaults(),
   };
   return { identity, vaultKey, items, state };
+}
+
+/// This account's identity key, from its document.
+function whoAmI(state: Saved) {
+  const keys = JSON.parse(state.identity) as { document: string };
+  me = JSON.parse(identity_of(unb64(keys.document))) as { identity: string; hex: string };
 }
 
 async function finishAccount(state: Saved, session: { token: string }) {
   state.token = session.token;
   saved = state;
+  whoAmI(state);
   await persist();
   active = state.home;
   open(state.home);
@@ -778,8 +1485,13 @@ async function serve(request: Request): Promise<unknown> {
       if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
       await persist();
       active = saved.home;
+      whoAmI(saved);
       for (const host of Object.keys(saved.servers)) open(host);
+      for (const key of Object.keys(saved.spaces)) openSpace(key);
       void syncList();
+      void syncVault("friends");
+      void syncVault("conversations");
+      void flushOutbox();
       return { account: true };
     }
     case "preview": {
@@ -816,7 +1528,8 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "switch": {
       const c = conns.get(request.host);
-      if (!c) throw new Problem("That server isn't in your list.");
+      if (!c || !saved?.servers[c.host]) throw new Problem("That server isn't in your list.");
+      atHome = false;
       active = c.host;
       c.unread = false;
       push();
@@ -904,14 +1617,106 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "send": {
-      const c = shown();
       const text = request.text.trim();
       if (!text) return null;
       const pending: PendingMessage = { key: ++pendingKey, channel: request.channel, text, failed: false };
+      if (request.conversation) {
+        const s = findSpace(request.conversation);
+        const c = s && conns.get(s.host);
+        if (!s?.session || !c) throw new Problem("Not connected yet.");
+        s.screen.pending.push(pending);
+        s.screen.notice = null;
+        s.session.send_text(request.channel, text, Date.now());
+        afterSpace(c, s);
+        push();
+        return null;
+      }
+      const c = shown();
       c.screen.pending.push(pending);
       c.screen.notice = null;
       c.session!.send_text(request.channel, text, Date.now());
       after(c);
+      push();
+      return null;
+    }
+    case "home": {
+      atHome = true;
+      homeNotice = null;
+      if (request.conversation !== undefined) {
+        selected = request.conversation;
+        const s = findSpace(selected);
+        if (s) s.unread = false;
+      }
+      push();
+      return null;
+    }
+    case "addFriend": {
+      if (!saved || !me) throw new Problem("Make an account first.");
+      homeNotice = null;
+      const who = await lookUp(request.address);
+      if (who.identity === me.identity) throw new Problem("That's your own address.");
+      if (present(saved.friends).some((f) => f.identity === who.identity)) {
+        throw new Problem(`${who.name} is already your friend.`);
+      }
+      const theirs = requests.find((r) => r.identity === who.identity);
+      if (theirs) return serve({ op: "answerRequest", id: theirs.id, accept: true });
+      await allow(who.identity, false);
+      saved.asked[who.identity] = { address: who.address, name: who.name, at: Date.now() };
+      enqueue(who.address, who.identity, { type: "friendRequest", dmsAtHome: saved.dmsAtHome });
+      push();
+      return null;
+    }
+    case "answerRequest": {
+      if (!saved || !me) throw new Problem("Make an account first.");
+      const request_ = requests.find((r) => r.id === request.id);
+      if (!request_) throw new Problem("That request was already answered.");
+      if (request.accept) {
+        if (!(await verified(request_.address, request_.identity))) {
+          throw new Problem(`${request_.address} doesn't confirm this request came from them, so it can't be accepted.`);
+        }
+        const who = { ...request_, hex: (await lookUp(request_.address)).hex };
+        await befriend(
+          who,
+          { hex: who.hex, dmsAtHome: requestHosts.get(request_.id) ?? false },
+          { dmsAtHome: saved.dmsAtHome },
+        );
+        enqueue(who.address, who.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome });
+      }
+      await account("DELETE", `/v1/inbox/${request_.id}`);
+      requests = requests.filter((r) => r !== request_);
+      push();
+      return null;
+    }
+    case "removeFriend": {
+      if (!saved) return null;
+      saved.friends = JSON.parse(
+        mark_entry(JSON.stringify(saved.friends), "identity", request.identity, false, Date.now(), "{}"),
+      ) as FriendEntry[];
+      await account("DELETE", `/v1/inbox/contacts/${request.identity}`).catch(() => undefined);
+      await persist();
+      void syncVault("friends");
+      push();
+      return null;
+    }
+    case "startGroup": {
+      if (!saved) throw new Problem("Make an account first.");
+      const chosen = present(saved.friends).filter((f) => request.identities.includes(f.identity));
+      if (chosen.length === 0) throw new Problem("Choose at least one friend.");
+      if (chosen.length > 9) throw new Problem("A group holds up to 10 people, you included.");
+      const key = await startConversation("group", chosen, request.name.trim());
+      atHome = true;
+      selected = key;
+      push();
+      return key;
+    }
+    case "settings": {
+      if (!saved) return null;
+      const current = await account("GET", "/v1/account/settings");
+      const settings = current.ok ? ((await current.json()) as Record<string, unknown>) : {};
+      const response = await account("PUT", "/v1/account/settings", { ...settings, dms_at_home: request.dmsAtHome });
+      if (!response.ok) throw new Problem(`Your server answered ${response.status}.`);
+      saved.dmsAtHome = request.dmsAtHome;
+      await persist();
       push();
       return null;
     }

@@ -102,6 +102,7 @@ test.describe.serial("a community from its setup link", () => {
   let owner: Page;
   let erin: Page;
   let sam: Page;
+  let bea: Page;
   let invite: string;
   let goInvite: string;
 
@@ -323,7 +324,7 @@ test.describe.serial("a community from its setup link", () => {
 
   test("someone with an account joins a community on another server from its invite, and leaves it", async ({ browser }) => {
     // Bea sets up a community on a second server.
-    const bea = (await person(browser)).page;
+    bea = (await person(browser)).page;
     await bea.goto(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
     await bea.getByLabel("Community name").fill("Go club");
     await bea.getByLabel("What should people call you?").fill("Bea");
@@ -361,7 +362,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
 
     const rail = owner.getByRole("navigation", { name: "Servers" });
-    await expect(rail.getByRole("button")).toHaveText(["BC", "GC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "GC", "+"]);
     await expect(log(owner).getByText("first stone")).toBeVisible({ timeout: 30_000 });
     await send(owner, "hello from another server");
     await expect(log(bea).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
@@ -387,7 +388,7 @@ test.describe.serial("a community from its setup link", () => {
     // Leaving takes Go club off the list, here and in the saved copy.
     owner.once("dialog", (d) => d.accept());
     await owner.getByRole("button", { name: "Leave Go club" }).click();
-    await expect(rail.getByRole("button")).toHaveText(["BC", "+"], { timeout: 30_000 });
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"], { timeout: 30_000 });
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible();
     await expect(bea.getByRole("complementary", { name: "Members" }).locator('button[title="ada@localhost"]')).toHaveCount(0, {
       timeout: 30_000,
@@ -395,7 +396,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect.poll(() => serverListVersion("ada")).toBe(3);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
 
     // A session unused for 30 days lapses; the list then can't be saved,
     // and the app says so instead of failing quietly.
@@ -419,7 +420,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
     await join.getByRole("button", { name: "Not now" }).click();
-    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
   });
 
   test("an invite whose community the server doesn't serve joins nothing", async () => {
@@ -434,7 +435,7 @@ test.describe.serial("a community from its setup link", () => {
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
     await join.getByRole("button", { name: "Not now" }).click();
-    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
   });
 
   for (const [what, root] of [
@@ -453,7 +454,7 @@ test.describe.serial("a community from its setup link", () => {
     await join.getByRole("button", { name: "Not now" }).click();
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
   });
 
   test("a server that refuses the sign-in says why, and nothing is kept", async () => {
@@ -467,6 +468,135 @@ test.describe.serial("a community from its setup link", () => {
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
     await join.getByRole("button", { name: "Not now" }).click();
-    await expect(rail.getByRole("button")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
+  });
+
+  test("two people on different servers become friends, then talk directly and in a group", async () => {
+    // Each home answers at its domain alone; here each has a port.
+    await erin.context().route(
+      (url) => url.host === DOMAIN_B,
+      (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
+    );
+    await bea.context().route(
+      (url) => url.host === "localhost",
+      (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+    );
+    const erinRail = erin.getByRole("navigation", { name: "Servers" });
+    const beaRail = bea.getByRole("navigation", { name: "Servers" });
+
+    await erinRail.getByRole("button", { name: "Home" }).click();
+    await erin.getByLabel("Add a friend by their address").fill("nobody@b.localhost");
+    await erin.getByRole("button", { name: "Send request" }).click();
+    await expect(erin.getByRole("alert")).toContainText("No one has the address nobody@b.localhost");
+    await erin.getByLabel("Add a friend by their address").fill("bea@b.localhost");
+    await erin.getByRole("button", { name: "Send request" }).click();
+    const sent = erin.getByRole("region", { name: "Sent requests" });
+    await expect(sent).toContainText("Bea");
+    await expect(sent).toContainText("Waiting for them to accept", { timeout: 30_000 });
+
+    // Bea sees the request on Home, and accepting it starts a direct
+    // conversation on her server.
+    await beaRail.getByRole("button", { name: "Home, news" }).click({ timeout: 30_000 });
+    const asks = bea.getByRole("region", { name: "Friend requests" });
+    await expect(asks).toContainText("erin@localhost");
+    await shot(bea, "10-friend-request");
+    await asks.getByRole("button", { name: "Accept" }).click();
+    await expect(bea.getByRole("region", { name: "Your friends" })).toContainText("Erin", { timeout: 30_000 });
+    await expect(sent).toHaveCount(0, { timeout: 30_000 });
+    const erinFriends = erin.getByRole("region", { name: "Your friends" });
+    await expect(erinFriends.getByRole("button", { name: "Message" })).toBeVisible({ timeout: 60_000 });
+    await erinFriends.getByRole("button", { name: "Message" }).click();
+
+    const erinBox = erin.getByRole("textbox", { name: "Message Bea" });
+    await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("Say hello!")).toBeVisible({
+      timeout: 60_000,
+    });
+    await erinBox.fill("hi Bea, it's Erin");
+    await erinBox.press("Enter");
+    const beaChats = bea.getByRole("navigation", { name: "Conversations" });
+    await beaChats.getByRole("button", { name: "Erin, new messages" }).click({ timeout: 60_000 });
+    const beaLog = bea.getByRole("log", { name: "Messages in Erin" });
+    await expect(beaLog.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 30_000 });
+    const beaBox = bea.getByRole("textbox", { name: "Message Erin" });
+    await beaBox.fill("hello from the Go club's server");
+    await beaBox.press("Enter");
+    await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("hello from the Go club's server")).toBeVisible({
+      timeout: 30_000,
+    });
+    await shot(erin, "11-direct");
+    // Neither asked to keep direct messages at home, so the conversation
+    // is on the server of Bea, who accepted.
+    const directOn = (db: string) =>
+      execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim();
+    expect([directOn(DB), directOn(`${DB}_b`)]).toEqual(["0", "1"]);
+
+    // A group on Erin's server; Bea's server is out of reach for the
+    // first try of the invite, which is delivered on a later one.
+    let refused = 0;
+    await erin.context().route(
+      (url) => url.host === DOMAIN_B && url.pathname.startsWith("/v1/inbox/"),
+      (route) => {
+        if (refused++ === 0) return route.abort("connectionrefused");
+        return route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) });
+      },
+    );
+    await erin.getByRole("button", { name: "Start a group" }).click();
+    const group = erin.getByRole("dialog", { name: "Start a group" });
+    await group.getByLabel("Group name").fill("Weekend plans");
+    await group.getByLabel("Bea").check();
+    await group.getByRole("button", { name: "Start group" }).click();
+    await expect(group).toHaveCount(0, { timeout: 30_000 });
+    const erinGroupBox = erin.getByRole("textbox", { name: "Message Weekend plans" });
+    await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Say hello!")).toBeVisible({
+      timeout: 60_000,
+    });
+    await erinGroupBox.fill("Saturday?");
+    await erinGroupBox.press("Enter");
+    await beaChats.getByRole("button", { name: /^Weekend plans/ }).click({ timeout: 60_000 });
+    await expect(bea.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Saturday?")).toBeVisible({
+      timeout: 30_000,
+    });
+    expect(refused).toBeGreaterThan(1);
+
+    // Both find their conversations again after a reload.
+    await bea.reload();
+    await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    await beaChats.getByRole("button", { name: /^Erin/ }).click();
+    await expect(beaLog.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 30_000 });
+    await beaBox.fill("still here after a reload");
+    await beaBox.press("Enter");
+    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Bea, new messages" })).toBeVisible({
+      timeout: 30_000,
+    });
+    await shot(bea, "12-group");
+
+    // A request whose sender's home doesn't confirm the address it claims
+    // isn't shown; once the home confirms it, it is.
+    const unconfirmed = (url: URL) => /^\/\.well-known\/comvoip\/id\/erin\d{4}$/.test(url.pathname);
+    await bea.context().route(unconfirmed, (route) => route.fulfill({ status: 404 }));
+    await sam.context().route(
+      (url) => url.host === DOMAIN_B,
+      (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
+    );
+    await sam.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await sam.getByLabel("Add a friend by their address").fill("bea@b.localhost");
+    await sam.getByRole("button", { name: "Send request" }).click();
+    const inboxB = () =>
+      Number(
+        execFileSync("psql", [databaseUrl(`${DB}_b`), "-tAc", "SELECT count(*) FROM inbox_items WHERE recipient = 'bea' AND NOT deleted"])
+          .toString()
+          .trim(),
+      );
+    await expect.poll(inboxB, { timeout: 30_000 }).toBe(1);
+    await bea.reload();
+    await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    await beaChats.getByRole("button", { name: "Friends" }).click();
+    await expect(bea.getByRole("region", { name: "Your friends" })).toContainText("Erin");
+    await expect(bea.getByRole("region", { name: "Friend requests" })).toHaveCount(0);
+    await bea.context().unroute(unconfirmed);
+    await bea.reload();
+    await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    await beaChats.getByRole("button", { name: /^Friends/ }).click();
+    await expect(bea.getByRole("region", { name: "Friend requests" })).toContainText(/erin\d{4}@localhost/, { timeout: 30_000 });
   });
 });

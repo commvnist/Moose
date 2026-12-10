@@ -6,6 +6,9 @@
 //! server back. Other fields an entry carries (a later version's) are kept
 //! from the latest entry that has any, so a device that doesn't know them
 //! never drops them.
+//!
+//! The same rules keep the account's other lists, each keyed on its own
+//! field: friends (`identity`) and conversations (`conversation`).
 
 use std::collections::BTreeMap;
 
@@ -27,16 +30,16 @@ impl Times {
     }
 }
 
-fn times_of(list: &Value, into: &mut BTreeMap<String, Times>) {
+fn times_of(list: &Value, key: &str, into: &mut BTreeMap<String, Times>) {
     for entry in list.as_array().into_iter().flatten() {
-        let Some(server) = entry.get("server").and_then(Value::as_str) else {
+        let Some(server) = entry.get(key).and_then(Value::as_str) else {
             continue;
         };
         let at = |field| entry.get(field).and_then(Value::as_u64).unwrap_or(0);
         let (added, removed) = (at("addedAt"), at("removedAt"));
         let times = into.entry(server.to_owned()).or_default();
         let mut extra = entry.as_object().cloned().unwrap_or_default();
-        for known in ["server", "addedAt", "removedAt"] {
+        for known in [key, "addedAt", "removedAt"] {
             extra.remove(known);
         }
         if !extra.is_empty() && added.max(removed) >= times.extra_at {
@@ -53,16 +56,35 @@ fn times_of(list: &Value, into: &mut BTreeMap<String, Times>) {
 /// clock reads earlier than the device that made the last one. An adding
 /// may name the community's `root` (its founding entry's hash).
 pub fn mark(list: &Value, server: &str, present: bool, now: u64, root: Option<&str>) -> Value {
+    let mut extra = Map::new();
+    if let Some(root) = root {
+        extra.insert("root".into(), json!(root));
+    }
+    mark_by(list, "server", server, present, now, extra)
+}
+
+/// `list`, keyed on `key`, with entry `id` added (`present`, carrying the
+/// fields in `extra`) or removed at `now`, as [`mark`] does for servers.
+pub fn mark_by(
+    list: &Value,
+    key: &str,
+    id: &str,
+    present: bool,
+    now: u64,
+    extra: Map<String, Value>,
+) -> Value {
     let mut all = BTreeMap::new();
-    times_of(list, &mut all);
-    let times = all.get(server).cloned().unwrap_or_default();
+    times_of(list, key, &mut all);
+    let times = all.get(id).cloned().unwrap_or_default();
     let at = now.max(times.latest() + 1);
     let field = if present { "addedAt" } else { "removedAt" };
-    let mut entry = json!({ "server": server, field: at });
-    if let (true, Some(root)) = (present, root) {
-        entry["root"] = json!(root);
+    let mut entry = if present { extra } else { Map::new() };
+    for known in [key, "addedAt", "removedAt"] {
+        entry.remove(known);
     }
-    merge(list, &json!([entry]))
+    entry.insert(key.into(), json!(id));
+    entry.insert(field.into(), json!(at));
+    merge_by(list, &json!([entry]), key)
 }
 
 /// Both lists in one: each server with the later adding and the later
@@ -70,9 +92,14 @@ pub fn mark(list: &Value, server: &str, present: bool, now: u64, root: Option<&s
 /// are dropped. The result is ordered by when each server was added, so
 /// it reads the same whichever list came first.
 pub fn merge(a: &Value, b: &Value) -> Value {
+    merge_by(a, b, "server")
+}
+
+/// Both lists, keyed on `key`, in one, as [`merge`] does for servers.
+pub fn merge_by(a: &Value, b: &Value, key: &str) -> Value {
     let mut all = BTreeMap::new();
-    times_of(a, &mut all);
-    times_of(b, &mut all);
+    times_of(a, key, &mut all);
+    times_of(b, key, &mut all);
     let mut entries: Vec<(String, Times)> = all.into_iter().collect();
     entries.sort_by(|(s1, t1), (s2, t2)| t1.added.cmp(&t2.added).then_with(|| s1.cmp(s2)));
     Value::Array(
@@ -80,7 +107,7 @@ pub fn merge(a: &Value, b: &Value) -> Value {
             .into_iter()
             .map(|(server, t)| {
                 let mut entry = t.extra;
-                entry.insert("server".into(), json!(server));
+                entry.insert(key.into(), json!(server));
                 entry.insert("addedAt".into(), json!(t.added));
                 if t.removed > 0 {
                     entry.insert("removedAt".into(), json!(t.removed));
@@ -181,5 +208,45 @@ mod tests {
             );
         }
         assert_eq!(merge(&plain, &newer)[0]["root"], "bb");
+    }
+
+    #[test]
+    fn a_friend_list_keeps_the_latest_conversation_and_removals_by_identity() {
+        let laptop = mark_by(&json!([]), "identity", "aa", true, 10, Map::new());
+        let dm = json!({ "dm": { "host": "c.example", "space": 7 }, "addedAt": 1 });
+        let phone = mark_by(
+            &laptop,
+            "identity",
+            "aa",
+            true,
+            20,
+            dm.as_object().unwrap().clone(),
+        );
+        assert_eq!(
+            phone,
+            json!([{ "identity": "aa", "addedAt": 20, "dm": { "host": "c.example", "space": 7 } }])
+        );
+        let removed = mark_by(
+            &phone,
+            "identity",
+            "aa",
+            false,
+            5,
+            dm.as_object().unwrap().clone(),
+        );
+        let merged = merge_by(&laptop, &removed, "identity");
+        assert_eq!(merged[0]["removedAt"], 21);
+        assert_eq!(merged[0]["dm"]["space"], 7);
+        assert!(
+            merge_by(
+                &merged,
+                &json!([{ "server": "x", "addedAt": 99 }]),
+                "identity"
+            )
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["identity"] == "aa")
+        );
     }
 }

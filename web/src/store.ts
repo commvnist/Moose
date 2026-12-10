@@ -30,6 +30,53 @@ export interface ListEntry {
   root?: string;
 }
 
+/// A friend, as the vault item `friends` every device of the account
+/// shares holds it: listed while `addedAt` is later than `removedAt`.
+export interface FriendEntry {
+  /// The friend's identity key, base64url.
+  identity: string;
+  address: string;
+  name: string;
+  addedAt: number;
+  removedAt?: number;
+  /// The direct conversation with this friend (a conversation key).
+  dm?: string;
+}
+
+/// A conversation this account belongs to, as the vault item
+/// `conversations` holds it, keyed `{host}/{space}`.
+export interface ConversationEntry {
+  conversation: string;
+  host: string;
+  /// A 63-bit id, as a decimal string.
+  space: string;
+  kind: "direct" | "group";
+  name: string;
+  addedAt: number;
+  removedAt?: number;
+}
+
+/// A conversation this device is in or joining.
+export interface SavedSpace {
+  snapshot: string | null;
+  intent: string | null;
+  /// Invites still to send once the conversation is founded.
+  invites: { identity: string; address: string; code: string }[];
+}
+
+/// An item waiting to reach another account's home inbox. It is signed
+/// afresh at each try, keeping its id, so the inbox stores it once.
+export interface OutboxItem {
+  id: string;
+  address: string;
+  /// The recipient's identity key, base64url.
+  recipient: string;
+  kind: Record<string, unknown>;
+  firstAt: number;
+  nextAt: number;
+  tries: number;
+}
+
 /// What this browser keeps for its account. Servers are named by host:
 /// their domain, with a port only where one is needed.
 export interface Saved {
@@ -48,6 +95,27 @@ export interface Saved {
   /// The recovery key, until the user saves it or it is 7 days old.
   recovery: string | null;
   recoveryMadeAt: number;
+  friends: FriendEntry[];
+  conversations: ConversationEntry[];
+  spaces: Record<string, SavedSpace>;
+  /// People this account sent a friend request to, by identity key.
+  asked: Record<string, { address: string; name: string; at: number }>;
+  outbox: OutboxItem[];
+  /// Whether direct conversations with new friends should be hosted on
+  /// this account's server.
+  dmsAtHome: boolean;
+}
+
+/// What accounts saved before friends and conversations lack.
+export function socialDefaults() {
+  return {
+    friends: [] as FriendEntry[],
+    conversations: [] as ConversationEntry[],
+    spaces: {} as Record<string, SavedSpace>,
+    asked: {} as Saved["asked"],
+    outbox: [] as OutboxItem[],
+    dmsAtHome: false,
+  };
 }
 
 /// The shape saved before this browser kept several servers.
@@ -64,8 +132,9 @@ interface SavedV1 {
 /// `raw` in the current shape. Before several servers, the one server was
 /// the home, which serves this app at `home`.
 export function upgrade(raw: Saved | SavedV1, home: string): Saved {
-  if ("servers" in raw) return raw;
+  if ("servers" in raw) return { ...socialDefaults(), ...raw };
   return {
+    ...socialDefaults(),
     home,
     identity: raw.identity,
     servers: { [home]: { snapshot: raw.snapshot, intent: raw.intent, inviteLink: raw.inviteLink } },

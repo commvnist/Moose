@@ -28,6 +28,7 @@ use opaque_ke::{ClientRegistration, ClientRegistrationFinishParameters, Registra
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
+mod inbox;
 mod manage;
 mod servers;
 
@@ -168,6 +169,34 @@ pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
     Ok(servers::merge(&parse(a)?, &parse(b)?).to_string())
 }
 
+/// An account list (JSON) keyed on `key` with entry `id` added
+/// (`present`, with the fields of the JSON object `extra`) or removed at
+/// `now` (milliseconds), as JSON: see [`servers::mark_by`].
+#[wasm_bindgen]
+pub fn mark_entry(
+    list: &str,
+    key: &str,
+    id: &str,
+    present: bool,
+    now: f64,
+    extra: &str,
+) -> Result<String, JsError> {
+    let list = serde_json::from_str::<Value>(list).map_err(err)?;
+    let extra = match serde_json::from_str::<Value>(extra).map_err(err)? {
+        Value::Object(map) => map,
+        _ => return Err(JsError::new("extra is an object")),
+    };
+    Ok(servers::mark_by(&list, key, id, present, now as u64, extra).to_string())
+}
+
+/// Two account lists (JSON) keyed on `key`, merged, as JSON: see
+/// [`servers::merge_by`].
+#[wasm_bindgen]
+pub fn merge_entries(a: &str, b: &str, key: &str) -> Result<String, JsError> {
+    let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(err);
+    Ok(servers::merge_by(&parse(a)?, &parse(b)?, key).to_string())
+}
+
 // -- Passwords (OPAQUE) ---------------------------------------------------------
 
 /// One OPAQUE registration in progress.
@@ -249,6 +278,47 @@ impl Session {
     /// have. Codes and the root are base64url.
     #[wasm_bindgen(constructor)]
     pub fn new(identity: &str, server: &str, intent: &str) -> Result<Session, JsError> {
+        Self::make(identity, server, "0", intent)
+    }
+
+    /// A session for a conversation's space (a decimal string) on
+    /// `server`, opened with [`Session::open_space`] once the server's
+    /// space-0 session has signed in on the same connection. Besides the
+    /// intents [`Session::new`] takes, `intent` may be `{"start": {kind:
+    /// "direct" | "group", name, invitees: [{identity, inviteCode}]}}`
+    /// to found a space this account made, identities base64url.
+    pub fn in_space(
+        identity: &str,
+        server: &str,
+        space: &str,
+        intent: &str,
+    ) -> Result<Session, JsError> {
+        Self::make(identity, server, space, intent)
+    }
+
+    /// The space this session follows, as a decimal string.
+    pub fn space(&self) -> String {
+        self.engine.space().to_string()
+    }
+
+    /// Opens this session's space on its connection (see
+    /// [`Session::in_space`]); its answer signs it in.
+    pub fn open_space(&mut self, now_ms: f64) {
+        self.engine.open_space(now_ms as u64);
+    }
+
+    /// Asks the server for an empty space for a conversation of `kind`
+    /// ("direct" or "group"); a `spaceCreated` event names it.
+    pub fn create_space(&mut self, kind: &str, now_ms: f64) -> Result<(), JsError> {
+        self.engine
+            .create_space(inbox::space_kind(kind)?, now_ms as u64);
+        Ok(())
+    }
+
+    fn make(identity: &str, server: &str, space: &str, intent: &str) -> Result<Session, JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
         let identity: Value = serde_json::from_str(identity).map_err(err)?;
         let field = |name: &str| -> Result<Vec<u8>, JsError> {
             unb64(identity[name].as_str().ok_or_else(|| JsError::new(name))?)
@@ -281,10 +351,32 @@ impl Session {
             Intent::Join {
                 invite_code: code(j)?,
             }
+        } else if let Some(s) = intent.get("start") {
+            let invitees = s["invitees"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|i| {
+                    let key =
+                        PublicKey::from_bytes(&unb64(i["identity"].as_str().unwrap_or_default())?)
+                            .map_err(err)?;
+                    Ok((key, code(i)?))
+                })
+                .collect::<Result<Vec<_>, JsError>>()?;
+            Intent::Start {
+                kind: inbox::space_kind(s["kind"].as_str().unwrap_or_default())?,
+                name: s["name"].as_str().unwrap_or_default().to_owned(),
+                invitees,
+            }
         } else {
             Intent::SignIn
         };
-        let mut engine = Engine::new(keys, server, intent).map_err(err)?;
+        let mut engine = if space == 0 {
+            Engine::new(keys, server, intent)
+        } else {
+            Engine::in_space(keys, server, space, intent)
+        }
+        .map_err(err)?;
         if let Some(root) = root {
             engine.pin_root(root);
         }
@@ -412,7 +504,7 @@ impl Session {
     }
 
     /// What the screen shows, as JSON: `{me, member, removed, community:
-    /// {name, channels: [{id, name, topic, kind, category, position,
+    /// {name, kind ("community", "direct" or "group"), root, channels: [{id, name, topic, kind, category, position,
     /// canView, canSend, canManageMessages, overwrites, synced, viewers}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
@@ -484,6 +576,11 @@ impl Session {
                 .collect();
             json!({
                 "name": c.name,
+                "kind": match c.kind {
+                    comvoip_proto::v1::SpaceKind::Direct => "direct",
+                    comvoip_proto::v1::SpaceKind::Group => "group",
+                    comvoip_proto::v1::SpaceKind::Community => "community",
+                },
                 "root": b64(&c.root_hash),
                 "channels": channels,
                 "categories": categories,
@@ -557,7 +654,10 @@ fn event_json(event: &Event) -> Value {
         Event::AdmissionRefused { message } => {
             json!({"type": "admissionRefused", "message": message})
         }
-        Event::SpaceCreated { space } => json!({"type": "spaceCreated", "space": space}),
+        Event::InboxChanged => json!({"type": "inboxChanged"}),
+        Event::SpaceCreated { space } => {
+            json!({"type": "spaceCreated", "space": space.to_string()})
+        }
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})
         }

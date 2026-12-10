@@ -1136,3 +1136,96 @@ label.inline {
     align-self: center;
   }
 }
+
+/* -- Home: friends and conversations ---------------------------------------- */
+
+.app.home-view {
+  grid-template-columns: 240px 1fr;
+}
+
+.server.home {
+  display: grid;
+  place-items: center;
+}
+
+.channel .avatar {
+  width: 24px;
+  height: 24px;
+  font-size: 0.65rem;
+}
+
+.channel-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dot.inline {
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+}
+
+.friends {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.friends-body {
+  padding: 1rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  max-width: 44rem;
+}
+
+.friends-body h3 {
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 0.5rem;
+}
+
+.add-friend {
+  display: flex;
+  gap: 0.5rem;
+  align-items: flex-end;
+}
+
+.add-friend label {
+  flex: 1;
+}
+
+.people {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.people li {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.45rem 0.5rem;
+  border-radius: 8px;
+}
+
+.people li:hover {
+  background: var(--bg-soft);
+}
+
+.people .who {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+

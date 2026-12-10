@@ -22,6 +22,9 @@ message ClientState {
   // The founding entry's hash the community must have (empty: none
   // pinned), so a reload before the log arrives keeps the invite's pin.
   bytes pinned_root = 8;
+  // The space this engine follows: 0 for the community, else a
+  // conversation hosted beside it.
+  uint64 space = 9;
 }
 
 message StoreEntry {

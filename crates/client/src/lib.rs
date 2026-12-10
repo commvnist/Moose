@@ -150,6 +150,9 @@ pub enum Event {
     SignedIn {
         member: bool,
     },
+    /// This identity's home inbox changed (an item arrived or another
+    /// device cleared one): fetch it again.
+    InboxChanged,
     /// The server made an empty space for a conversation; found it with
     /// [`Engine::in_space`] and [`Intent::Start`].
     SpaceCreated {
@@ -527,6 +530,7 @@ impl Engine {
                 .collect(),
             groups,
             pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
+            space: self.space,
         }
         .encode_to_vec()
     }
@@ -547,6 +551,7 @@ impl Engine {
             certificate: state.certificate.ok_or(ClientError::Malformed)?,
         };
         let mut engine = Self::new(keys, server_name, Intent::SignIn)?;
+        engine.space = state.space;
         if !state.pinned_root.is_empty() {
             let root = state
                 .pinned_root
@@ -1541,6 +1546,7 @@ impl Engine {
                 }
             }
             Some(E::Message(m)) => self.arrived(m, true),
+            Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
             Some(E::Attestation(a)) => {
                 if let (Ok(signer), Some(signed)) =
                     (PublicKey::from_bytes(&a.signer), a.attestation)
@@ -2455,6 +2461,27 @@ mod tests {
         assert!(!e.take().1.contains(&Event::SignedIn { member: true }));
         e.receive(&ready(5), T0).unwrap();
         assert!(e.take().1.contains(&Event::SignedIn { member: true }));
+    }
+
+    #[test]
+    fn an_inbox_change_is_passed_on() {
+        let mut e = engine();
+        let frame = pb::ServerFrame {
+            frame: Some(Frame::Event(pb::Event {
+                event: Some(pb::event::Event::InboxChanged(pb::InboxChanged {})),
+            })),
+            space: 0,
+        };
+        e.receive(&frame.encode_to_vec(), T0).unwrap();
+        assert_eq!(e.take().1, vec![Event::InboxChanged]);
+    }
+
+    #[test]
+    fn a_restored_conversations_engine_keeps_its_space() {
+        let mut e = engine();
+        e.space = 5;
+        let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
+        assert_eq!(restored.space(), 5);
     }
 
     fn head_requests(engine: &mut Engine, n: usize) {

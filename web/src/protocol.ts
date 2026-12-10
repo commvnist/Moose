@@ -12,7 +12,8 @@ export type Request =
   | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
   | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
   | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
-  | { op: "send"; channel: number; text: string }
+  /// Sends in the shown community's channel, or in a conversation's.
+  | { op: "send"; channel: number; text: string; conversation?: string }
   | { op: "act"; action: Action }
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
@@ -24,7 +25,18 @@ export type Request =
   /// Leaves the community shown; another server's is then forgotten.
   | { op: "leave" }
   /// Drops a server this account was removed from, from every device.
-  | { op: "forget"; host: string };
+  | { op: "forget"; host: string }
+  /// Shows Home: friends, requests and conversations; `conversation` opens
+  /// one there.
+  | { op: "home"; conversation?: string }
+  /// Sends a friend request to an address such as `bo@chat.example`.
+  | { op: "addFriend"; address: string }
+  /// Accepts or declines a friend request waiting in the inbox.
+  | { op: "answerRequest"; id: number; accept: boolean }
+  | { op: "removeFriend"; identity: string }
+  /// Starts a group conversation with up to 9 friends.
+  | { op: "startGroup"; identities: string[]; name: string }
+  | { op: "settings"; dmsAtHome: boolean };
 
 /// A change to the community the member asks for; members are hex
 /// identity keys and permissions bit sets.
@@ -193,6 +205,60 @@ export interface Screen {
   /// How many failures were reported, so screens showing a change before
   /// it lands can drop it when one is refused.
   failures: number;
+  /// Home is shown in place of a server.
+  atHome: boolean;
+  home: HomeScreen | null;
+}
+
+export interface Friend {
+  identity: string;
+  address: string;
+  name: string;
+  /// The direct conversation, once there is one.
+  conversation: string | null;
+  /// An answer or invite to them waits to be delivered.
+  waiting: boolean;
+}
+
+export interface FriendRequest {
+  /// The inbox item's id.
+  id: number;
+  identity: string;
+  address: string;
+  name: string;
+  sentAt: number;
+}
+
+export interface ConversationTab {
+  key: string;
+  name: string;
+  kind: "direct" | "group";
+  unread: boolean;
+}
+
+/// A conversation as shown: one text channel among a few people.
+export interface ConversationScreen {
+  key: string;
+  name: string;
+  kind: "direct" | "group";
+  connection: Connection;
+  view: View | null;
+  messages: Record<number, ChatMessage[]>;
+  pending: PendingMessage[];
+  ready: number[];
+  notice: string | null;
+  banner: string | null;
+}
+
+export interface HomeScreen {
+  friends: Friend[];
+  requests: FriendRequest[];
+  /// Friend requests sent and not yet answered.
+  asked: { identity: string; address: string; name: string; waiting: boolean }[];
+  conversations: ConversationTab[];
+  conversation: ConversationScreen | null;
+  dmsAtHome: boolean;
+  notice: string | null;
 }
 
 export type Push = { type: "screen"; screen: Screen };

@@ -18,7 +18,7 @@ import {
   type Community,
 } from "./Manage";
 import { domainOf, joinLink, parseHost, parseInvite, serverName } from "./links";
-import type { Admission, Channel, ChatMessage, Member, Screen, ServerTab } from "./protocol";
+import type { Admission, Channel, ChatMessage, HomeScreen, Member, Screen, ServerTab } from "./protocol";
 
 const client = new Client();
 
@@ -376,7 +376,11 @@ function Shell({ screen, join }: { screen: Screen; join: { host: string; code: s
   return (
     <div className="shell">
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
-      <Chat key={screen.host} screen={screen} />
+      {screen.atHome && screen.home ? (
+        <Home home={screen.home} screen={screen} />
+      ) : (
+        <Chat key={screen.host} screen={screen} />
+      )}
       {joining && (
         <JoinDialog
           host={joining.host}
@@ -397,6 +401,18 @@ function initials(name: string): string {
 function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
   return (
     <nav className="rail" aria-label="Servers">
+      <button
+        className={screen.atHome ? "server home active" : "server home"}
+        aria-label={`Home${screen.home?.conversations.some((c) => c.unread) || screen.home?.requests.length ? ", news" : ""}`}
+        aria-current={screen.atHome ? "page" : undefined}
+        title="Home: friends and conversations"
+        onClick={() => void client.request({ op: "home" })}
+      >
+        <HomeIcon />
+        {!screen.atHome && (screen.home?.conversations.some((c) => c.unread) || !!screen.home?.requests.length) && (
+          <span className="dot" aria-hidden="true" />
+        )}
+      </button>
       <ul>
         {screen.servers.map((s: ServerTab) => {
           const name = s.name ?? serverName(s.host);
@@ -404,9 +420,9 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
           return (
             <li key={s.host}>
               <button
-                className={s.host === screen.host ? "server active" : "server"}
+                className={s.host === screen.host && !screen.atHome ? "server active" : "server"}
                 aria-label={label}
-                aria-current={s.host === screen.host ? "page" : undefined}
+                aria-current={s.host === screen.host && !screen.atHome ? "page" : undefined}
                 title={`${name} (${serverName(s.host)})`}
                 onClick={() => void client.request({ op: "switch", host: s.host })}
               >
@@ -973,11 +989,17 @@ function Conversation({
   screen,
   members,
   onMembers,
+  conversation,
+  title,
 }: {
   channel: Channel;
-  screen: Screen;
+  screen: Pick<Screen, "messages" | "pending" | "ready" | "banner" | "notice">;
   members: Map<string, Member>;
-  onMembers: () => void;
+  onMembers?: () => void;
+  /// A conversation's key, when this is one rather than a community's channel.
+  conversation?: string;
+  /// Shown in place of the channel's name.
+  title?: string;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -993,7 +1015,7 @@ function Conversation({
     const text = draft.trim();
     if (!text) return;
     setDraft("");
-    void client.request({ op: "send", channel: channel.id, text });
+    void client.request({ op: "send", channel: channel.id, text, conversation });
   }
 
   function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -1007,23 +1029,29 @@ function Conversation({
     <>
       <header className="channel-header">
         <h2>
-          <span className="sigil" aria-hidden="true">
-            #
-          </span>
-          {channel.name}
+          {!title && (
+            <span className="sigil" aria-hidden="true">
+              #
+            </span>
+          )}
+          {title ?? channel.name}
         </h2>
         {channel.topic && <p className="muted">{channel.topic}</p>}
         <span className="lock" title="End-to-end encrypted">
           Encrypted
         </span>
-        <button className="narrow-only" onClick={onMembers}>
-          Members
-        </button>
+        {onMembers && (
+          <button className="narrow-only" onClick={onMembers}>
+            Members
+          </button>
+        )}
       </header>
-      <div className="messages" role="log" aria-label={`Messages in ${channel.name}`}>
+      <div className="messages" role="log" aria-label={`Messages in ${title ?? channel.name}`}>
         {messages.length === 0 && pending.length === 0 && (
           <div className="empty">
-            {ready ? `This is the start of #${channel.name}. Say hello!` : "Setting up encryption for this channel…"}
+            {ready
+              ? `This is the start of ${title ?? `#${channel.name}`}. Say hello!`
+              : "Setting up encryption for this conversation…"}
           </div>
         )}
         {messages.map((m, i) => (
@@ -1066,10 +1094,10 @@ function Conversation({
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKey}
-          placeholder={channel.canSend ? `Message #${channel.name}` : "You can't send messages here"}
+          placeholder={channel.canSend ? `Message ${title ?? `#${channel.name}`}` : "You can't send messages here"}
           disabled={!channel.canSend}
           rows={1}
-          aria-label={`Message #${channel.name}`}
+          aria-label={`Message ${title ?? `#${channel.name}`}`}
           maxLength={4000}
         />
         <button className="primary" type="submit" disabled={!channel.canSend || !draft.trim()}>
@@ -1120,5 +1148,316 @@ function MessageRow({
         </button>
       )}
     </div>
+  );
+}
+
+function HomeIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" fill="currentColor" />
+    </svg>
+  );
+}
+
+/// Friends, friend requests and conversations with friends.
+function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
+  const [grouping, setGrouping] = useState(false);
+  const open = home.conversation;
+  return (
+    <div className="app home-view">
+      <aside className="sidebar">
+        <header className="community">
+          <h2>Home</h2>
+        </header>
+        <nav aria-label="Conversations">
+          <ul>
+            <li className="channel-row">
+              <button
+                className={open ? "channel" : "channel active"}
+                aria-current={open ? undefined : "page"}
+                onClick={() => void client.request({ op: "home", conversation: "" })}
+              >
+                Friends
+                {home.requests.length > 0 && <span className="badge">{home.requests.length}</span>}
+              </button>
+            </li>
+          </ul>
+          <h3 className="category">
+            <span>Conversations</span>
+            {home.friends.length > 0 && (
+              <span className="row-actions">
+                <button
+                  className="icon-button small"
+                  onClick={() => setGrouping(true)}
+                  aria-label="Start a group"
+                  title="Start a group"
+                >
+                  +
+                </button>
+              </span>
+            )}
+          </h3>
+          <ul>
+            {home.conversations.map((c) => (
+              <li key={c.key} className="channel-row">
+                <button
+                  className={open?.key === c.key ? "channel active" : "channel"}
+                  aria-current={open?.key === c.key ? "page" : undefined}
+                  aria-label={`${c.name}${c.unread ? ", new messages" : ""}`}
+                  onClick={() => void client.request({ op: "home", conversation: c.key })}
+                >
+                  <Avatar name={c.name} />
+                  <span className="channel-name">{c.name}</span>
+                  {c.unread && <span className="dot inline" aria-hidden="true" />}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      </aside>
+      <main className="conversation">
+        {open && open.connection !== "online" && (
+          <div className="banner" role="status">
+            {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
+          </div>
+        )}
+        {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {open ? <ConversationPane conversation={open} /> : <Friends home={home} />}
+      </main>
+      {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
+    </div>
+  );
+}
+
+function ConversationPane({ conversation }: { conversation: NonNullable<HomeScreen["conversation"]> }) {
+  const community = conversation.view?.community ?? null;
+  const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
+  const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  if (!community || !channel) {
+    return (
+      <Centered>
+        <p className="muted">{conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}</p>
+        {conversation.notice && <p className="error">{conversation.notice}</p>}
+      </Centered>
+    );
+  }
+  // Deleting others' messages is a community moderator's tool.
+  const plain = { ...channel, canManageMessages: false };
+  return (
+    <Conversation
+      key={conversation.key}
+      channel={plain}
+      screen={conversation}
+      members={members}
+      conversation={conversation.key}
+      title={conversation.name}
+    />
+  );
+}
+
+function Friends({ home }: { home: HomeScreen }) {
+  const [address, setAddress] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    setBusy(true);
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="friends">
+      <header className="channel-header">
+        <h2>Friends</h2>
+      </header>
+      <div className="friends-body">
+        <form
+          className="add-friend"
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            void run(async () => {
+              await client.request({ op: "addFriend", address });
+              setAddress("");
+            });
+          }}
+        >
+          <label>
+            Add a friend by their address
+            <input
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="name@chat.example"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+          <button className="primary" type="submit" disabled={busy || !address.trim()}>
+            Send request
+          </button>
+        </form>
+        {(error ?? home.notice) && (
+          <p className="error" role="alert">
+            {error ?? home.notice}
+          </p>
+        )}
+        {home.requests.length > 0 && (
+          <section aria-label="Friend requests">
+            <h3>Friend requests</h3>
+            <ul className="people">
+              {home.requests.map((r) => (
+                <li key={r.id}>
+                  <Avatar name={r.name} />
+                  <span className="who">
+                    <strong>{r.name}</strong>
+                    <small className="muted">{r.address}</small>
+                  </span>
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: true }))}
+                  >
+                    Accept
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: false }))}
+                  >
+                    Decline
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        {home.asked.length > 0 && (
+          <section aria-label="Sent requests">
+            <h3>Sent requests</h3>
+            <ul className="people">
+              {home.asked.map((a) => (
+                <li key={a.identity}>
+                  <Avatar name={a.name} />
+                  <span className="who">
+                    <strong>{a.name}</strong>
+                    <small className="muted">{a.address}</small>
+                  </span>
+                  <small className="muted">{a.waiting ? "Waiting to deliver" : "Waiting for them to accept"}</small>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        <section aria-label="Your friends">
+          <h3>Your friends</h3>
+          {home.friends.length === 0 ? (
+            <p className="muted">No friends yet. Ask someone for their address, then add them above.</p>
+          ) : (
+            <ul className="people">
+              {home.friends.map((f) => (
+                <li key={f.identity}>
+                  <Avatar name={f.name} />
+                  <span className="who">
+                    <strong>{f.name}</strong>
+                    <small className="muted">{f.address}</small>
+                  </span>
+                  {f.conversation ? (
+                    <button
+                      className="primary"
+                      onClick={() => void client.request({ op: "home", conversation: f.conversation! })}
+                    >
+                      Message
+                    </button>
+                  ) : (
+                    <small className="muted">{f.waiting ? "Waiting to deliver" : "Setting up messages…"}</small>
+                  )}
+                  <button
+                    className="icon-button small"
+                    aria-label={`Remove ${f.name} from friends`}
+                    title="Remove friend"
+                    onClick={() => {
+                      if (confirm(`Remove ${f.name} from your friends?`)) {
+                        void run(() => client.request({ op: "removeFriend", identity: f.identity }));
+                      }
+                    }}
+                  >
+                    <TrashIcon />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <label className="toggle">
+          <input
+            type="checkbox"
+            checked={home.dmsAtHome}
+            onChange={(e) => void run(() => client.request({ op: "settings", dmsAtHome: e.target.checked }))}
+          />
+          <span>
+            <strong>Keep direct messages on my server</strong>
+            <small className="muted">New direct conversations go on your server instead of your friend's.</small>
+          </span>
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title="Start a group" onClose={onClose}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setBusy(true);
+          setError(null);
+          client
+            .request({ op: "startGroup", identities: chosen, name })
+            .then(onClose, (e: Error) => setError(e.message))
+            .finally(() => setBusy(false));
+        }}
+      >
+        <h2>Start a group</h2>
+        <label>
+          Group name
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="Weekend plans" />
+        </label>
+        <fieldset>
+          <legend>Friends to add (up to 9)</legend>
+          {home.friends.map((f) => (
+            <label key={f.identity} className="toggle">
+              <input
+                type="checkbox"
+                checked={chosen.includes(f.identity)}
+                disabled={!chosen.includes(f.identity) && chosen.length >= 9}
+                onChange={(e) =>
+                  setChosen(e.target.checked ? [...chosen, f.identity] : chosen.filter((x) => x !== f.identity))
+                }
+              />
+              <span>{f.name}</span>
+            </label>
+          ))}
+        </fieldset>
+        {error && <p className="error">{error}</p>}
+        <div className="row end">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={busy || chosen.length === 0 || !name.trim()}>
+            Start group
+          </button>
+        </div>
+      </form>
+    </Dialog>
   );
 }
