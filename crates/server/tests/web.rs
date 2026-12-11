@@ -20,6 +20,7 @@ fn built_app() -> std::path::PathBuf {
     )
     .unwrap();
     std::fs::write(dir.join("assets/index-abc123.js"), "console.log('app')").unwrap();
+    std::fs::write(dir.join("sw.js"), "// the service worker").unwrap();
     std::fs::write(dir.join("assets/index-abc123.js.gz"), b"gzip bytes").unwrap();
     dir
 }
@@ -66,6 +67,24 @@ async fn the_app_loads_at_its_pages_with_headers_that_keep_its_code_its_own() {
         assert_eq!(header(&response, "referrer-policy"), "no-referrer");
         assert!(response.text().await.unwrap().contains("the app"), "{page}");
     }
+
+    // The service worker is never kept and carries no date, so a browser
+    // never asks whether it changed since a time: it compares it whole.
+    let worker = get(&server, "/sw.js").await;
+    assert_eq!(worker.status(), 200);
+    assert_eq!(header(&worker, "cache-control"), "no-store");
+    assert_eq!(header(&worker, "last-modified"), "");
+    assert_eq!(header(&worker, "etag"), "");
+    assert!(header(&worker, "content-type").contains("javascript"));
+    assert!(header(&worker, "content-security-policy").contains("default-src 'self'"));
+    let asked = reqwest::Client::new()
+        .get(format!("http://{}/sw.js", server.addr))
+        .header("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asked.status(), 200);
+    assert_eq!(asked.text().await.unwrap(), "// the service worker");
 
     let asset = get(&server, "/assets/index-abc123.js").await;
     assert_eq!(asset.status(), 200);

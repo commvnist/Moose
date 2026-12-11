@@ -4,8 +4,10 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
 /// Emits `sw.js`, the service worker (sw/sw.js), with this build's assets
-/// to keep and a release name made from them, so each release that
-/// changes any file installs a new worker.
+/// to keep and a release name made from their names, so each release that
+/// changes any asset installs a new worker (and with it a new cache). A
+/// change to the page alone needs none: the worker keeps the server's
+/// newest page of its release.
 function serviceWorker(): Plugin {
   return {
     name: "comvoip-service-worker",

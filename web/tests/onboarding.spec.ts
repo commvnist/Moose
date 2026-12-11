@@ -3,7 +3,7 @@
 // virtual authenticator.
 
 import { execFileSync } from "node:child_process";
-import { closeSync, copyFileSync, openSync, readFileSync, readSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
@@ -1846,6 +1846,14 @@ test.describe.serial("a community from its setup link", () => {
     const dist = new URL("../dist/", import.meta.url);
     const workerFile = new URL("sw.js", dist);
     const released = readFileSync(workerFile, "utf8");
+    // Each change is dated a later second than the one before, as files of
+    // separate releases are.
+    let dated = Date.now();
+    const serveWorker = (text: string) => {
+      writeFileSync(workerFile, text);
+      dated = Math.max(Date.now(), dated) + 2_000;
+      utimesSync(workerFile, new Date(dated), new Date(dated));
+    };
     const script = (await page.evaluate(() => document.querySelector<HTMLScriptElement>("script[type=module]")!.src))
       .replace(/^.*\/assets\//, "assets/");
     const next = "assets/index-nextrelease.js";
@@ -1878,7 +1886,7 @@ test.describe.serial("a community from its setup link", () => {
       // A worker whose release only differs in bytes offers nothing; one of
       // another release, found when the tab is shown again, takes over the
       // open tab, which offers to reload.
-      writeFileSync(workerFile, `${released}\n// the same release\n`);
+      serveWorker(`${released}\n// the same release\n`);
       const before = await takenOver();
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect.poll(takenOver, { timeout: 30_000 }).toBeGreaterThan(before);
@@ -1890,12 +1898,31 @@ test.describe.serial("a community from its setup link", () => {
         })
         .toBe("activated");
 
+      // A worker of the next release meeting a page that still names this
+      // release's script (the server mid-release) fails to install, so the
+      // kept page stays one whose files are kept.
+      serveWorker(released.replace(`"${script}"`, `"${next}"`));
+      const installed = await page.evaluate(async () => {
+        const registration = (await navigator.serviceWorker.getRegistration())!;
+        await registration.update();
+        const worker = registration.installing ?? registration.waiting;
+        if (!worker) return "no new worker";
+        return await new Promise<string>((done) => {
+          const settle = () => {
+            if (worker.state !== "installing") done(worker.state);
+          };
+          worker.addEventListener("statechange", settle);
+          settle();
+        });
+      });
+      expect(installed).toBe("redundant");
+
       await context.route(isPage, nextPage);
-      writeFileSync(workerFile, released.replace(`"${script}"`, `"${next}"`));
+      serveWorker(`${released.replace(`"${script}"`, `"${next}"`)}\n// installed once the page is the release's\n`);
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect(page.getByText("A new version is ready.")).toBeVisible({ timeout: 30_000 });
     } finally {
-      writeFileSync(workerFile, released);
+      serveWorker(released);
       rmSync(renamed, { force: true });
       await context.unroute(isPage);
     }

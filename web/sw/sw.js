@@ -23,10 +23,8 @@ self.addEventListener("install", (event) => {
       // the worker before stays.
       const response = await fetch(PAGE, { cache: "no-store" });
       if (!response.ok) throw new Error(`the page answered ${response.status}`);
-      const html = await response.clone().text();
-      for (const [, name] of html.matchAll(/["'\/](assets\/[^"'\s>]+)/g)) {
-        if (!ASSETS.includes(name)) throw new Error(`the page names ${name}, which this release doesn't have`);
-      }
+      const unkept = await notOwnPage(response.clone());
+      if (unkept) throw new Error(unkept);
       await cache.addAll(["/favicon.svg", ...ASSETS.map((a) => `/${a}`)]);
       await cache.put(PAGE, response);
       await self.skipWaiting();
@@ -63,15 +61,35 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+/// Why `response` is no page of this release, or null when it is one: an
+/// HTML page naming files under /assets/, all of them this release's.
+async function notOwnPage(response) {
+  if (!response.ok) return `the page answered ${response.status}`;
+  if (!(response.headers.get("content-type") ?? "").startsWith("text/html")) return "the answer is no page";
+  const names = [...(await response.text()).matchAll(/["'\/](assets\/[^"'\s>]+)/g)].map((m) => m[1]);
+  if (names.length === 0) return "the page names none of the app's files";
+  const missing = names.find((name) => !ASSETS.includes(name));
+  return missing ? `the page names ${missing}, which this release doesn't have` : null;
+}
+
 /// The page from the network; this release's kept page when the network
 /// fails, answers with a server error (a proxy's 502 while the server is
 /// down, say) or is slow. A path that isn't the app (`/healthz`, say)
-/// passes through as the server answers it. Only install keeps a page, so
-/// the kept page is always this release's, whose files the cache holds: a
-/// newer release's page would name files it doesn't.
+/// passes through as the server answers it, unless that answer is a server
+/// error or comes after 3 seconds. A page from the network is kept only
+/// when it is this release's, whose files the cache holds (a newer
+/// release's names files it doesn't), so the kept page stays current with
+/// what the server puts on it (its headers included) within the release.
 async function page(event) {
   const cache = await caches.open(CACHE);
   const fromNetwork = fetch(event.request);
+  event.waitUntil(
+    fromNetwork
+      .then(async (response) => {
+        if (!(await notOwnPage(response.clone()))) await cache.put(PAGE, response.clone());
+      })
+      .catch(() => undefined),
+  );
   const late = new Promise((resolve) => setTimeout(() => resolve(null), PAGE_WAIT_MS));
   const usable = fromNetwork.then((response) => (response.status >= 500 ? null : response)).catch(() => null);
   const first = await Promise.race([usable, late]);
