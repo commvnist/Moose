@@ -284,6 +284,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/account/me", get(account::me))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
+        .route("/v1/account/rotate/start", post(account::rotate_start))
+        .route(
+            "/v1/account/rotate/finish",
+            post(account::rotate_finish).layer(axum::extract::DefaultBodyLimit::max(
+                account::MAX_ROTATE_BYTES,
+            )),
+        )
         .route("/v1/account/vault", get(account::vault_list))
         .route("/v1/account/vault/{*item}", put(account::vault_put))
         .route(

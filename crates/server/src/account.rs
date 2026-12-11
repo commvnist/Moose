@@ -1272,6 +1272,297 @@ pub async fn identity_put(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+// -- Changing keys -----------------------------------------------------------
+
+/// Starts a key change: the new passkey's creation options when
+/// `display_name` is given, and OPAQUE's registration response when
+/// `password_request` is. At least one is needed, since the change
+/// replaces every way into the account with these.
+#[derive(Deserialize, Serialize, Debug, Default)]
+pub struct RotateStart {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub password_request: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RotateStarted {
+    pub ceremony: String,
+    #[serde(default)]
+    pub passkey: Option<CreationChallengeResponse>,
+    #[serde(default)]
+    pub password_response: Option<String>,
+}
+
+/// Finishes a key change. `statement` is the `RotationStatement` signed
+/// by the account's recovery key, `document` the new identity's first
+/// document (listing only the device making the change), and `vault` every
+/// vault item again, under the new vault key: it replaces the whole vault.
+/// The credentials are those the start asked for, each one present exactly
+/// when it was asked for.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RotateFinish {
+    pub ceremony: String,
+    #[serde(default)]
+    pub credential: Option<RegisterPublicKeyCredential>,
+    #[serde(default)]
+    pub upload: Option<String>,
+    pub statement: String,
+    pub document: String,
+    pub vault: Vec<VaultWrite>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRotation {
+    name: String,
+    user_handle: Uuid,
+    passkey: Option<PasskeyRegistration>,
+    password: bool,
+}
+
+/// The largest key-change request: the whole vault travels in it.
+pub const MAX_ROTATE_BYTES: usize = 8 * 1024 * 1024;
+
+/// `POST /v1/account/rotate/start` (session required).
+pub async fn rotate_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RotateStart>,
+) -> Result<Json<RotateStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let name = signed_in(&app.pool, &headers).await?;
+    if body.display_name.is_none() && body.password_request.is_none() {
+        return Err(Failure::bad_request(
+            "Make a new passkey or a new password to change keys.",
+        ));
+    }
+    // A new user handle, so the old passkeys name no account here even
+    // where a provider still offers them.
+    let user_handle = Uuid::from_bytes(random_bytes());
+    let mut options = None;
+    let mut state = None;
+    if let Some(display_name) = &body.display_name {
+        let display_name = display_name.trim();
+        if display_name.is_empty() || display_name.chars().count() > 64 {
+            return Err(Failure::bad_request(
+                "A display name has 1 to 64 characters.",
+            ));
+        }
+        let (mut started, registration) = app
+            .accounts
+            .webauthn
+            .start_passkey_registration(user_handle, &name, display_name, None)
+            .map_err(|e| ServerError::Corrupt(format!("passkey registration: {e}")))?;
+        if let Some(selection) = started.public_key.authenticator_selection.as_mut() {
+            selection.resident_key = Some(ResidentKeyRequirement::Required);
+            selection.require_resident_key = true;
+        }
+        options = Some(started);
+        state = Some(registration);
+    }
+    let password_response = match &body.password_request {
+        Some(request) => {
+            let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(request)?)
+                .map_err(|_| Failure::malformed())?;
+            let started =
+                ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
+                    .map_err(|_| Failure::malformed())?;
+            Some(B64.encode(started.message.serialize()))
+        }
+        None => None,
+    };
+    let pending = PendingRotation {
+        name: name.clone(),
+        user_handle,
+        passkey: state,
+        password: password_response.is_some(),
+    };
+    let pending = serde_json::to_vec(&pending).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let ceremony = put_ceremony(&app.pool, "rotate", Some(&name), &pending).await?;
+    Ok(Json(RotateStarted {
+        ceremony,
+        passkey: options,
+        password_response,
+    }))
+}
+
+fn not_recovery_key() -> Failure {
+    Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "That isn't this account's recovery key.",
+    )
+}
+
+/// `POST /v1/account/rotate/finish` (session required, by the account that
+/// started the ceremony). In one transaction: stores the new identity's
+/// document and moves the account to it, replaces every passkey and the
+/// password with the new credentials, replaces the vault, and deletes
+/// every other session. The asking session stays, naming the new device.
+pub async fn rotate_finish(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<RotateFinish>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let asking = bearer_hash(&headers)?;
+    let statement = Signed::decode(decode_b64(&body.statement)?.as_slice())
+        .map_err(|_| Failure::malformed())?;
+    let presented =
+        Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
+    let items = body
+        .vault
+        .iter()
+        .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))
+        .collect::<Result<Vec<_>, Failure>>()?;
+    if items.len() as i64 > MAX_ITEMS || items.iter().any(|(_, c)| c.len() > MAX_ITEM_BYTES) {
+        return Err(Failure::bad_request("The vault is too large."));
+    }
+    let names: std::collections::BTreeSet<_> = items.iter().map(|(item, _)| item).collect();
+    if names.len() != items.len() {
+        return Err(Failure::bad_request("Each vault item is named once."));
+    }
+    let (owner, state) = take_ceremony(&app.pool, "rotate", &body.ceremony).await?;
+    if owner.as_deref() != Some(name.as_str()) {
+        return Err(Failure::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::NotFound,
+            "This sign-in took too long. Start again.",
+        ));
+    }
+    let pending: PendingRotation =
+        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let passkey = match (&pending.passkey, &body.credential) {
+        (Some(state), Some(credential)) => Some(
+            app.accounts
+                .webauthn
+                .finish_passkey_registration(credential, state)
+                .map_err(|_| Failure::sign_in_failed())?,
+        ),
+        (None, None) => None,
+        _ => {
+            return Err(Failure::bad_request(
+                "Send the credentials the change began with.",
+            ));
+        }
+    };
+    let record = match (pending.password, &body.upload) {
+        (true, Some(upload)) => {
+            let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(upload)?)
+                .map_err(|_| Failure::malformed())?;
+            Some(
+                ServerRegistration::<Suite>::finish(upload)
+                    .serialize()
+                    .to_vec(),
+            )
+        }
+        (false, None) => None,
+        _ => {
+            return Err(Failure::bad_request(
+                "Send the credentials the change began with.",
+            ));
+        }
+    };
+
+    let mut tx = app.pool.begin().await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1 FOR UPDATE OF a, i",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let mut known =
+        KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let current = known.document().clone();
+    // Only the recovery key the stored document pins can move the identity,
+    // and only away from the key the account has now (`offer_rotation`
+    // refuses any other old key).
+    match known.offer_rotation(&statement) {
+        Ok(identity::Change::Rotated { .. }) => {}
+        _ => return Err(not_recovery_key()),
+    }
+    if known.offer_document(&presented).is_err() {
+        return Err(Failure::bad_request(
+            "The new document must be signed by the new key and keep the recovery key.",
+        ));
+    }
+    let document = known.document().clone();
+    if document.address != current.address {
+        return Err(Failure::bad_request(&format!(
+            "The identity document must name {}.",
+            current.address
+        )));
+    }
+    let [device] = document.devices.as_slice() else {
+        return Err(Failure::bad_request(
+            "The new document lists only the device changing keys.",
+        ));
+    };
+    let device = device.device_key;
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+            .bind(document.identity_key.as_bytes().as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+    if taken {
+        return Err(Failure::bad_request("Make new keys and try again."));
+    }
+    crate::identity::store(&mut *tx, &document, &presented).await?;
+    sqlx::query(
+        "UPDATE home_accounts SET identity_key = $2, user_handle = $3, opaque_record = $4
+         WHERE name = $1",
+    )
+    .bind(&name)
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(pending.user_handle.as_bytes().as_slice())
+    .bind(record)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM passkeys WHERE name = $1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(passkey) = &passkey {
+        sqlx::query("INSERT INTO passkeys (credential_id, name, passkey) VALUES ($1, $2, $3)")
+            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
+            .bind(&name)
+            .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM vault_items WHERE name = $1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    for (item, ciphertext) in items {
+        sqlx::query(
+            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)",
+        )
+        .bind(&name)
+        .bind(item)
+        .bind(ciphertext)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND token_hash <> $2")
+        .bind(&name)
+        .bind(&asking)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE account_sessions SET device_key = $2 WHERE token_hash = $1")
+        .bind(&asking)
+        .bind(device.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // -- Public identity documents --------------------------------------------
 
 /// `GET /.well-known/comvoip/id/{name}`: the newest identity document of a

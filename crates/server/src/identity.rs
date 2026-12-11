@@ -178,7 +178,11 @@ async fn stored_document(
 
 /// Stores a document unless a newer version is already stored. Returns
 /// whether the stored row changed.
-async fn store(pool: &PgPool, document: &Document, signed: &Signed) -> Result<bool, ServerError> {
+pub(crate) async fn store(
+    db: impl sqlx::PgExecutor<'_>,
+    document: &Document,
+    signed: &Signed,
+) -> Result<bool, ServerError> {
     let changed = sqlx::query(
         "INSERT INTO identities (identity_key, document, version, recovery_key, address)
          VALUES ($1, $2, $3, $4, $5)
@@ -192,7 +196,7 @@ async fn store(pool: &PgPool, document: &Document, signed: &Signed) -> Result<bo
     .bind(document.version as i64)
     .bind(document.recovery.sign_key.as_bytes().as_slice())
     .bind(document.address.to_string())
-    .execute(pool)
+    .execute(db)
     .await?
     .rows_affected();
     Ok(changed > 0)
