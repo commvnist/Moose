@@ -63,16 +63,38 @@ export function App() {
   const [account, setAccount] = useState<boolean | null>(null);
   const [screen, setScreen] = useState<Screen | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [removed, setRemoved] = useState(false);
   const here = useMemo(route, []);
 
   useEffect(() => {
     const stop = client.onScreen(setScreen);
+    const stopRemoved = client.onRemoved(() => {
+      setRemoved(true);
+      setAccount(false);
+      setScreen(null);
+    });
     client
       .request<{ account: boolean }>({ op: "init" })
       .then((r) => setAccount(r.account))
       .catch((e: Error) => setFailure(e.message));
-    return stop;
+    return () => {
+      stop();
+      stopRemoved();
+    };
   }, []);
+
+  if (removed) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This device was removed from your account.</h1>
+        <p className="muted">Nothing of your account is kept on it now. To use it again, sign in.</p>
+        <button className="primary" onClick={() => location.reload()}>
+          Sign in
+        </button>
+      </Centered>
+    );
+  }
 
   if (failure) {
     return (
@@ -1875,6 +1897,21 @@ function Friends({ home }: { home: HomeScreen }) {
                     {d.current ? " · This device" : ""}
                   </small>
                 </span>
+                {!d.current && (
+                  <button
+                    className="icon-button small"
+                    aria-label={`Remove ${d.label || "Unnamed device"}`}
+                    title="Remove device"
+                    onClick={() => {
+                      const name = d.label || "this device";
+                      if (confirm(`Remove ${name} from your account? It's signed out everywhere and deletes what it kept.`)) {
+                        void run(() => client.request({ op: "removeDevice", device: d.device }));
+                      }
+                    }}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
               </li>
             ))}
           </ul>

@@ -314,7 +314,12 @@ pub fn next_document(
         address: document.address,
         display_name: document.display_name,
         devices: body.devices,
-        revoked: document.revoked.into_iter().collect(),
+        // In the document's own order, oldest first.
+        revoked: body
+            .revoked_devices
+            .iter()
+            .map(|k| PublicKey::from_bytes(k))
+            .collect::<Result<Vec<_>, _>>()?,
         version: document.version + 1,
     };
     change(&mut content);
@@ -329,6 +334,26 @@ pub fn add_device(content: &mut DocumentContent, certificate: &Signed) {
     if !content.devices.contains(certificate) {
         content.devices.push(certificate.clone());
     }
+}
+
+/// The most revoked keys a document keeps; past it, the oldest are
+/// dropped. A dropped key's device is still refused, since no certificate
+/// lists it: the list only keeps an older document's certificate from
+/// bringing it back where that document is merged.
+pub const MAX_REVOKED: usize = 100;
+
+/// Moves the device `device_key` from the document's devices to its
+/// revoked keys, dropping the oldest revoked keys past [`MAX_REVOKED`].
+pub fn revoke_device(content: &mut DocumentContent, device_key: &PublicKey) {
+    content.devices.retain(|c| {
+        DeviceCertificate::decode(c.body.as_slice())
+            .map_or(true, |d| d.device_key != device_key.to_vec())
+    });
+    if !content.revoked.contains(device_key) {
+        content.revoked.push(*device_key);
+    }
+    let excess = content.revoked.len().saturating_sub(MAX_REVOKED);
+    content.revoked.drain(..excess);
 }
 
 /// The largest identity document body: about 40 devices and 100 revoked

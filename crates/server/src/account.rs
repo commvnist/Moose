@@ -1243,6 +1243,23 @@ pub async fn identity_put(
     .bind(document.version as i64)
     .execute(&mut *tx)
     .await?;
+    // A removal ends the removed devices' sessions here, and every session
+    // that names no device, since any of them could be the removed one's.
+    let revoked: Vec<Vec<u8>> = document
+        .revoked
+        .difference(&current.revoked)
+        .map(|k| k.to_vec())
+        .collect();
+    if !revoked.is_empty() {
+        sqlx::query(
+            "DELETE FROM account_sessions
+             WHERE name = $1 AND (device_key IS NULL OR device_key = ANY($2))",
+        )
+        .bind(&name)
+        .bind(&revoked)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

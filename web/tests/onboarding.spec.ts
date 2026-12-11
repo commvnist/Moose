@@ -245,6 +245,44 @@ const GATEWAY_CUT = `(() => {
 `;
 const ENGINE_WORKER = /\/assets\/worker-[\w-]+\.js$/;
 
+/// A new browser at Bea's home (the second server), at its password
+/// sign-in with her name filled in. `prepare` runs before the page loads.
+async function browserOfBea(browser: Browser, prepare?: (page: Page) => Promise<void>) {
+  const context = await browser.newContext();
+  await context.route(
+    (url) => url.host === "localhost",
+    (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+  );
+  const page = await context.newPage();
+  await prepare?.(page);
+  await page.goto(ORIGIN_B);
+  await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible();
+  const switcher = page.getByRole("button", { name: "Use your password instead" });
+  await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
+  if (await switcher.isVisible()) await switcher.click();
+  await page.getByLabel("Your name here").fill("bea");
+  return { context, page };
+}
+
+/// Serves `page` the app's engine worker with GATEWAY_CUT before it.
+async function cuttable(page: Page) {
+  await page.route(ENGINE_WORKER, async (route) => {
+    // The test's own lookups don't resolve the second server's name.
+    const response = await route.fetch({ url: route.request().url().replace(`//${DOMAIN_B}:`, "//127.0.0.1:") });
+    const headers = { ...response.headers() };
+    delete headers["content-encoding"];
+    delete headers["content-length"];
+    await route.fulfill({ status: response.status(), headers, body: GATEWAY_CUT + (await response.text()) });
+  });
+}
+
+/// The page's engine worker, which `cuttable` gave GATEWAY_CUT.
+function gatewayOf(page: Page) {
+  const worker = page.workers().find((w) => ENGINE_WORKER.test(w.url()));
+  if (!worker) throw new Error("The page's engine worker isn't running.");
+  return worker;
+}
+
 /// Makes the first server's call service hostile: it says it took
 /// people out of calls but leaves them in (scripts/e2e-livekit-api.mjs).
 async function hostileCalls(on: boolean) {
@@ -300,13 +338,7 @@ test.describe.serial("a community from its setup link", () => {
     // off from the server (GATEWAY_CUT).
     await keepPeers(erin);
     await keepFrameKeys(erin);
-    await erin.route(ENGINE_WORKER, async (route) => {
-      const response = await route.fetch();
-      const headers = { ...response.headers() };
-      delete headers["content-encoding"];
-      delete headers["content-length"];
-      await route.fulfill({ status: response.status(), headers, body: GATEWAY_CUT + (await response.text()) });
-    });
+    await cuttable(erin);
     await erin.routeWebSocket(/\/rtc/, (page) => {
       const server = page.connectToServer();
       page.onMessage((message) => server.send(message));
@@ -848,23 +880,8 @@ test.describe.serial("a community from its setup link", () => {
   }) => {
     // Bea, whose home is the second server, opens it on two new browsers
     // at once.
-    const browserOfBea = async () => {
-      const context = await browser.newContext();
-      await context.route(
-        (url) => url.host === "localhost",
-        (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
-      );
-      const page = await context.newPage();
-      await page.goto(ORIGIN_B);
-      await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible();
-      const switcher = page.getByRole("button", { name: "Use your password instead" });
-      await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
-      if (await switcher.isVisible()) await switcher.click();
-      await page.getByLabel("Your name here").fill("bea");
-      return { context, page };
-    };
-    const { context: laptop, page: bea2 } = await browserOfBea();
-    const { context: tablet, page: bea3 } = await browserOfBea();
+    const { context: laptop, page: bea2 } = await browserOfBea(browser);
+    const { context: tablet, page: bea3 } = await browserOfBea(browser);
     await bea2.getByLabel("Password").fill("wrong horse battery");
     await bea2.getByRole("button", { name: "Sign in" }).click();
     await expect(bea2.getByRole("alert")).toContainText("That name and password don't match an account here.");
@@ -992,6 +1009,98 @@ test.describe.serial("a community from its setup link", () => {
     await context.close();
   });
 
+  test("a removed device keeps nothing, is signed out everywhere, and reads nothing sent after", async ({ browser }) => {
+    const signIn = async (page: Page) => {
+      await page.getByLabel("Password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Sign in" }).click();
+      await expect(page.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+      await expect(log(page).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+    };
+    // A phone that stays online, and a tablet whose connections go quiet
+    // before the removal, as a device that is off would.
+    const { context: phoneContext, page: phone } = await browserOfBea(browser);
+    await signIn(phone);
+    const { context: tabletContext, page: tablet } = await browserOfBea(browser, cuttable);
+    await signIn(tablet);
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    const devices = bea.getByRole("region", { name: "Your devices" });
+    await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
+    const sql = (db: string, query: string) => execFileSync("psql", [databaseUrl(db), "-tAc", query]).toString().trim();
+    const beaKey = sql(
+      `${DB}_b`,
+      "SELECT encode(i.identity_key, 'hex') FROM identities i JOIN home_accounts a USING (identity_key) WHERE a.name = 'bea'",
+    );
+    const version = (db: string) =>
+      sql(db, `SELECT version FROM identities WHERE identity_key = decode('${beaKey}', 'hex')`);
+    const before = Number(version(`${DB}_b`));
+
+    // Bea removes the two newest devices (each listed last) from her first
+    // browser.
+    await gatewayOf(tablet).evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
+    });
+    for (let i = 0; i < 2; i++) {
+      bea.once("dialog", (d) => d.accept());
+      await devices.getByRole("listitem").last().getByRole("button", { name: /^Remove/ }).click();
+      await expect(devices.getByRole("listitem")).toHaveCount(4 - i, { timeout: 30_000 });
+    }
+    expect(Number(version(`${DB}_b`))).toBe(before + 2);
+
+    // The phone hears of it at once: it keeps nothing and says so.
+    await expect(phone.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
+      timeout: 30_000,
+    });
+    const kept = (page: Page) =>
+      page.evaluate(
+        () =>
+          new Promise<string[]>((done, fail) => {
+            const request = indexedDB.open("comvoip");
+            request.onerror = () => fail(request.error);
+            request.onsuccess = () => {
+              const db = request.result;
+              const names = db.objectStoreNames;
+              if (names.length === 0) return done([]);
+              const keys = db.transaction(names[0]).objectStore(names[0]).getAllKeys();
+              keys.onsuccess = () => done((keys.result as IDBValidKey[]).map(String));
+              keys.onerror = () => fail(keys.error);
+            };
+          }),
+      );
+    expect(await kept(phone)).toEqual(["key"]);
+
+    // A conversation's server that isn't Bea's home learns of it without
+    // anyone reconnecting, from her first browser.
+    await expect.poll(() => version(DB), { timeout: 30_000 }).toBe(String(before + 2));
+
+    // Said after the removal: the tablet, back in touch, is turned away by
+    // every server and finds itself removed, never showing it.
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    await send(bea, "said after the removals");
+    await expect(log(bea).getByText("said after the removals")).toBeVisible({ timeout: 30_000 });
+    await gatewayOf(tablet).evaluate(() => {
+      (globalThis as unknown as { __gateway: { release(): void } }).__gateway.release();
+    });
+    await expect(tablet.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
+      timeout: 30_000,
+    });
+    expect(await kept(tablet)).toEqual(["key"]);
+    await expect(tablet.getByText("said after the removals")).toHaveCount(0);
+    // Signing in again makes it a new device.
+    await tablet.getByRole("button", { name: "Sign in" }).click();
+    const switcher = tablet.getByRole("button", { name: "Use your password instead" });
+    await expect(switcher.or(tablet.getByLabel("Your name here"))).toBeVisible();
+    if (await switcher.isVisible()) await switcher.click();
+    await tablet.getByLabel("Your name here").fill("bea");
+    await signIn(tablet);
+    await expect(log(tablet).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await phoneContext.close();
+    await tabletContext.close();
+  });
+
   test("two members talk in a voice channel, each hearing only what the call's keys decrypt", async () => {
     const enter = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
@@ -1104,11 +1213,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(await undecoded(owner)).toBeLessThan(0.1);
     expect(await undecoded(erin)).toBeLessThan(0.1);
     await hostileCalls(true);
-    const gateway = () => {
-      const worker = erin.workers().find((w) => ENGINE_WORKER.test(w.url()));
-      if (!worker) throw new Error("Erin's engine worker isn't running.");
-      return worker;
-    };
+    const gateway = () => gatewayOf(erin);
     await gateway().evaluate(() => {
       (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
     });

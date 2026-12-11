@@ -1282,3 +1282,104 @@ async fn a_session_names_the_device_that_signed_in() {
     let malformed = password_login_naming(&http, "owner", "pw", Some("AAAA".into())).await;
     assert_eq!(malformed.status, 400);
 }
+
+#[tokio::test]
+async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_none() {
+    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await;
+    // Another account's session naming no device is not this one's.
+    let theirs =
+        password_register(&http, "other", "pw", &Person::new(), invite_admission(b"x")).await;
+    let other_unnamed = password_login(&http, "other", "pw").await.body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = theirs;
+    let laptop = made.body["token"].as_str().unwrap().to_string();
+    let address = format!("owner@{DOMAIN}");
+    let phone = SigningKey::generate().public();
+    let tablet = SigningKey::generate().public();
+    let signed_in_as = |device: &PublicKey| {
+        let device = Some(B64.encode(device.as_bytes()));
+        let http = &http;
+        async move {
+            password_login_naming(http, "owner", "pw", device)
+                .await
+                .body["token"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let phone_token = signed_in_as(&phone).await;
+    let tablet_token = signed_in_as(&tablet).await;
+    let unnamed = password_login(&http, "owner", "pw").await.body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let live = |token: &str| {
+        let pool = server.pool.clone();
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(B64.decode(token).unwrap());
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM account_sessions WHERE token_hash = $1",
+            )
+            .bind(hash.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+                == 1
+        }
+    };
+    let listing = document_listing(&owner, &address, 2, &[phone, tablet], &owner.recovery);
+    assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
+    // A change that removes no one ends no session.
+    for token in [&laptop, &phone_token, &tablet_token, &unnamed] {
+        assert!(live(token).await);
+    }
+
+    let without_phone = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
+        comvoip_core::identity::revoke_device(c, &phone)
+    })
+    .unwrap();
+    assert_eq!(
+        put_identity(&http, &tablet_token, &without_phone)
+            .await
+            .status,
+        204
+    );
+    assert!(
+        !live(&phone_token).await,
+        "the removed device is signed out"
+    );
+    assert!(
+        !live(&unnamed).await,
+        "a session naming no device could be it"
+    );
+    assert!(live(&laptop).await);
+    assert!(live(&tablet_token).await);
+    // Its token no longer opens the account.
+    let next =
+        comvoip_core::identity::next_document(&owner.identity, &without_phone, |_| {}).unwrap();
+    assert_eq!(put_identity(&http, &phone_token, &next).await.status, 401);
+    // A later change that removes no one more ends no session, though the
+    // document still lists a revoked key.
+    let unnamed_later = password_login(&http, "owner", "pw").await.body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(put_identity(&http, &laptop, &next).await.status, 204);
+    assert!(live(&unnamed_later).await);
+    assert!(
+        served_document(&http, "owner")
+            .await
+            .revoked
+            .contains(&phone)
+    );
+    assert!(
+        live(&other_unnamed).await,
+        "another account's sessions stay"
+    );
+}

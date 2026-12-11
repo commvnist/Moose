@@ -19,7 +19,7 @@ use comvoip_core::address::{Address, suggest_name as suggest};
 use comvoip_core::community::Id;
 use comvoip_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
-    sign_document, verify_document,
+    revoke_device, sign_document, verify_document,
 };
 use comvoip_core::keys::{PublicKey, SigningKey};
 use comvoip_core::permissions::Permissions;
@@ -179,6 +179,22 @@ pub fn with_device(
     let certificate = signed(certificate)?;
     let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
         add_device(c, &certificate)
+    })
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
+/// `document`'s next version without the device `device_key` (unpadded
+/// base64url): its certificate dropped and its key revoked.
+#[wasm_bindgen]
+pub fn without_device(
+    identity_seed: &str,
+    document: &str,
+    device_key: &str,
+) -> Result<String, JsError> {
+    let device = PublicKey::from_bytes(&unb64(device_key)?).map_err(err)?;
+    let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
+        revoke_device(c, &device)
     })
     .map_err(err)?;
     Ok(b64(&next.encode_to_vec()))
@@ -874,6 +890,7 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "admissionRefused", "message": message})
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
+        Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
         Event::OwnDocument { document } => {
             json!({"type": "ownDocument", "document": b64(&document.encode_to_vec())})
         }

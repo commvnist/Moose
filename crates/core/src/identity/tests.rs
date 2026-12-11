@@ -384,3 +384,51 @@ fn the_next_document_adds_a_device_and_keeps_everything_else() {
     let mut known = KnownIdentity::first_seen(&current).unwrap();
     assert_eq!(known.offer_document(&next).unwrap(), Change::Updated);
 }
+
+#[test]
+fn revoking_a_device_drops_its_certificate_and_lists_its_key_once() {
+    let f = Fixture::new();
+    let phone = SigningKey::generate();
+    let certificate = issue_device_certificate(&f.identity, phone.public(), "Phone", 200);
+    let current = f.document(&f.identity, 4, vec![]);
+    let with_phone = next_document(&f.identity, &current, |c| add_device(c, &certificate)).unwrap();
+    let next = next_document(&f.identity, &with_phone, |c| {
+        revoke_device(c, &phone.public());
+        // Revoking it twice lists it once.
+        revoke_device(c, &phone.public());
+    })
+    .unwrap();
+    let after = verify_document(&next).unwrap();
+    assert_eq!(after.version, 6);
+    assert_eq!(after.devices.len(), 1);
+    assert!(after.device(&f.device.public()).is_ok());
+    assert_eq!(
+        after.device(&phone.public()),
+        Err(IdentityError::UnknownDevice)
+    );
+    assert_eq!(after.revoked, BTreeSet::from([phone.public()]));
+    // A holder of the document that listed it takes the revoking one.
+    let mut known = KnownIdentity::first_seen(&with_phone).unwrap();
+    assert_eq!(known.offer_document(&next).unwrap(), Change::Updated);
+}
+
+#[test]
+fn past_the_most_revoked_keys_the_oldest_are_dropped() {
+    let f = Fixture::new();
+    let old: Vec<PublicKey> = (0..MAX_REVOKED)
+        .map(|_| SigningKey::generate().public())
+        .collect();
+    let current = f.document(&f.identity, 1, old.clone());
+    let newest = SigningKey::generate().public();
+    let next = next_document(&f.identity, &current, |c| revoke_device(c, &newest)).unwrap();
+    let body: IdentityDocument = decode(&next.body).unwrap();
+    let kept: Vec<Vec<u8>> = old[1..]
+        .iter()
+        .chain([&newest])
+        .map(PublicKey::to_vec)
+        .collect();
+    assert_eq!(
+        body.revoked_devices, kept,
+        "the first-listed key went, order kept"
+    );
+}

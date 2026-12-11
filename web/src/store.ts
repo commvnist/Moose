@@ -195,6 +195,12 @@ export class Store {
     await this.write("account", saved);
   }
 
+  /// Deletes everything kept for the account: this device was removed.
+  async forget(): Promise<void> {
+    await call(this.db, "readwrite", (s) => s.delete("account"));
+    await call(this.db, "readwrite", (s) => s.delete("signing-in"));
+  }
+
   /// The device a sign-in in progress made, kept until one succeeds so a
   /// reload between attempts doesn't make another.
   async loadSigningIn<T>(): Promise<T | null> {

@@ -17,6 +17,7 @@ export class Client {
   private waiting = new Map<number, (reply: ReplyEnvelope["reply"]) => void>();
   private listeners = new Set<(screen: Screen) => void>();
   private callListeners = new Set<(where: string, event: CallEvent) => void>();
+  private removedListeners = new Set<() => void>();
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
@@ -24,6 +25,8 @@ export class Client {
       if ("type" in data) {
         if (data.type === "call") {
           for (const listener of this.callListeners) listener(data.where, data.event);
+        } else if (data.type === "removed") {
+          for (const listener of this.removedListeners) listener();
         } else {
           for (const listener of this.listeners) listener(data.screen);
         }
@@ -57,6 +60,11 @@ export class Client {
   onScreen(listener: (screen: Screen) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  onRemoved(listener: () => void): () => void {
+    this.removedListeners.add(listener);
+    return () => this.removedListeners.delete(listener);
   }
 
   onCall(listener: (where: string, event: CallEvent) => void): () => void {

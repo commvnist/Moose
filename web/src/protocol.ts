@@ -54,7 +54,8 @@ export type Request =
   | { op: "cancelRequest"; identity: string }
   /// Starts a group conversation with up to 9 friends.
   | { op: "startGroup"; identities: string[]; name: string }
-  | { op: "settings"; dmsAtHome: boolean };
+  | { op: "settings"; dmsAtHome: boolean }
+  | { op: "removeDevice"; device: string };
 
 /// A change to the community the member asks for; members are hex
 /// identity keys and permissions bit sets.
@@ -322,7 +323,11 @@ export type CallEvent =
   | { type: "callUnentitled"; channel: number; devices: string[] }
   | { type: "callLeft"; channel: number; message: string };
 
-export type Push = { type: "screen"; screen: Screen } | { type: "call"; where: string; event: CallEvent };
+export type Push =
+  | { type: "screen"; screen: Screen }
+  | { type: "call"; where: string; event: CallEvent }
+  /// This device was removed from its account and kept nothing.
+  | { type: "removed" };
 
 export interface Envelope {
   id: number;

@@ -167,6 +167,10 @@ pub enum Event {
     OwnDocument {
         document: Signed,
     },
+    /// The server refused this device's sign-in as revoked. Only a
+    /// signed document can show that (the app reads its home's), so it is
+    /// a reason to look, not proof.
+    DeviceRevoked,
     /// The server made an empty space for a conversation; found it with
     /// [`Engine::in_space`] and [`Intent::Start`].
     SpaceCreated {
@@ -1174,6 +1178,11 @@ impl Engine {
                 self.entries_failed_for_catch_up();
             }
             Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
+            Pending::Auth if code == ErrorCode::DeviceRevoked => {
+                self.fetching_entries = false;
+                self.events.push(Event::DeviceRevoked);
+                self.fail(None, e.message);
+            }
             Pending::Auth | Pending::Head | Pending::Publish => {
                 self.fetching_entries = false;
                 self.fail(None, e.message);

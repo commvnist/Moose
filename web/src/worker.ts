@@ -27,6 +27,7 @@ import init, {
   vault_open,
   vault_seal,
   with_device,
+  without_device,
   unwrap_for_passkey,
   unwrap_for_password,
   wrap_for_passkey,
@@ -376,6 +377,7 @@ type EngineEvent =
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
   | { type: "ownDocument"; document: string }
+  | { type: "deviceRevoked" }
   | CallEvent;
 
 /// Hands a call's event to the page, which holds LiveKit's room.
@@ -396,6 +398,9 @@ function handle(c: Conn, events: EngineEvent[]) {
     switch (event.type) {
       case "ownDocument":
         void adopt(event.document);
+        break;
+      case "deviceRevoked":
+        void lookForRemoval();
         break;
       case "signedIn":
         screen.connection = "online";
@@ -802,6 +807,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     switch (event.type) {
       case "ownDocument":
         void adopt(event.document);
+        break;
+      case "deviceRevoked":
+        void lookForRemoval();
         break;
       case "signedIn":
         if (!event.member && s.restored && kept?.intent) {
@@ -1625,7 +1633,11 @@ async function adopt(document: string) {
   const mine = info(keys.document);
   const device = public_key_of(keys.deviceSeed);
   if (next.identity !== mine.identity || next.version <= mine.version) return;
-  if (!next.devices.some((d) => d.device === device)) return;
+  if (!next.devices.some((d) => d.device === device)) {
+    // This device's own identity signed it away.
+    await removed();
+    return;
+  }
   keys.document = document;
   saved.identity = JSON.stringify(keys);
   for (const c of conns.values()) {
@@ -1642,6 +1654,29 @@ async function adopt(document: string) {
   }
   await persist();
   push();
+}
+
+/// A server refused this device as revoked: only the home's signed
+/// document can show it, so read that.
+async function lookForRemoval() {
+  if (!saved) return;
+  const document = await homeDocument(homeName(saved));
+  if (document) await adopt(document);
+}
+
+/// This device was removed from its account: everything it kept goes,
+/// and the page says so.
+async function removed() {
+  if (!saved) return;
+  saved = null;
+  for (const c of [...conns.values()]) close(c);
+  if (inboxTimer) clearTimeout(inboxTimer);
+  if (outboxTimer) clearTimeout(outboxTimer);
+  inboxTimer = null;
+  outboxTimer = null;
+  await saving;
+  await store?.forget();
+  postMessage({ type: "removed" } satisfies Push);
 }
 
 /// The account's name at its home, from this device's document.
@@ -2246,6 +2281,27 @@ async function serve(request: Request): Promise<unknown> {
       selected = key;
       push();
       return key;
+    }
+    case "removeDevice": {
+      if (!saved) return null;
+      const keys = keysOf(saved);
+      if (request.device === public_key_of(keys.deviceSeed)) throw new Problem("This is the device you're using.");
+      const gone = (d: string) => !info(d).devices.some((x) => x.device === request.device);
+      let current = (await homeDocument(homeName(saved))) ?? keys.document;
+      let document = gone(current) ? current : without_device(keys.identitySeed, current, request.device);
+      for (let attempt = 0; document !== current; attempt++) {
+        const put = await account("PUT", "/v1/account/identity", { document });
+        if (put.ok) break;
+        const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
+        if (put.status !== 409 || !answer?.current || attempt >= 3) {
+          throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try again.`);
+        }
+        // Another device changed the account meanwhile: remove it from that.
+        current = answer.current;
+        document = gone(current) ? current : without_device(keys.identitySeed, current, request.device);
+      }
+      await adopt(document);
+      return null;
     }
     case "settings": {
       if (!saved) return null;
