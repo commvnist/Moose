@@ -1405,6 +1405,62 @@ async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_n
     assert!(live(&laptop).await);
 }
 
+#[tokio::test]
+async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
+    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await;
+    let laptop = made.body["token"].as_str().unwrap().to_string();
+    let address = format!("owner@{DOMAIN}");
+    let phone = SigningKey::generate().public();
+    let phone_token =
+        password_login_naming(&http, "owner", "pw", Some(B64.encode(phone.as_bytes())))
+            .await
+            .body["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let listing = document_listing(&owner, &address, 2, &[phone], &owner.recovery);
+    assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
+    let mint = |token: String, device: PublicKey| {
+        let http = &http;
+        async move {
+            http.send(
+                http.client
+                    .post(format!("{}/v1/account/sessions", http.base))
+                    .bearer_auth(&token)
+                    .json(&json!({ "device_key": B64.encode(device.as_bytes()) })),
+            )
+            .await
+        }
+    };
+    let me = |token: String| {
+        let http = &http;
+        async move { http.get_as("/v1/account/me", &token).await.status }
+    };
+    // The phone (or whoever took its token) links a device of its own.
+    let minted = mint(phone_token.clone(), SigningKey::generate().public()).await;
+    assert_eq!(minted.status, 200, "{:?}", minted.body);
+    let minted = minted.body["token"].as_str().unwrap().to_string();
+    assert_eq!(me(minted.clone()).await, 200);
+
+    let without_phone = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
+        comvoip_core::identity::revoke_device(c, &phone)
+    })
+    .unwrap();
+    assert_eq!(
+        put_identity(&http, &laptop, &without_phone).await.status,
+        204
+    );
+    assert_eq!(me(phone_token).await, 401);
+    assert_eq!(me(minted).await, 401, "a session it made ends with it");
+    assert_eq!(me(laptop.clone()).await, 200);
+    // And no session is made for a removed device.
+    let refused = mint(laptop, phone).await;
+    assert_eq!(refused.status, 400, "{:?}", refused.body);
+}
+
 // -- Changing keys ------------------------------------------------------------
 
 /// What a key change sends: the credentials to make, the statement and the

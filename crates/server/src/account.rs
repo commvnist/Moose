@@ -1306,6 +1306,22 @@ pub async fn session_for_device(
     // Under the account's lock, so a key change or removal that ended the
     // asking session meanwhile refuses this.
     lock_account(&mut tx, &name, &headers).await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let known =
+        KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    if device.is_some_and(|d| known.document().revoked.contains(&d)) {
+        return Err(Failure::bad_request(
+            "That device was removed from this account.",
+        ));
+    }
     let token = new_session(&mut tx, &name, device).await?;
     tx.commit().await?;
     Ok(Json(SessionBody { token, name }))
@@ -1380,22 +1396,31 @@ pub async fn identity_put(
     .execute(&mut *tx)
     .await?;
     // A removal ends the removed devices' sessions here, and every other
-    // session that names no device, since any of them could be the removed
-    // one's, except the one asking: a device removing another is not it.
+    // session that names no device the document lists (none, or one
+    // being linked or signing in), since any of them could have come
+    // from the removed one's, except the one asking: a device removing
+    // another is not it. A link or sign-in under way starts again.
     let revoked: Vec<Vec<u8>> = document
         .revoked
         .difference(&current.revoked)
         .map(|k| k.to_vec())
         .collect();
     if !revoked.is_empty() {
+        let listed: Vec<Vec<u8>> = document
+            .devices
+            .iter()
+            .map(|d| d.device_key.to_vec())
+            .collect();
         sqlx::query(
             "DELETE FROM account_sessions
              WHERE name = $1
-               AND (device_key = ANY($2) OR (device_key IS NULL AND token_hash <> $3))",
+               AND (device_key = ANY($2)
+                    OR (token_hash <> $3 AND (device_key IS NULL OR NOT device_key = ANY($4))))",
         )
         .bind(&name)
         .bind(&revoked)
         .bind(bearer_hash(&headers)?)
+        .bind(&listed)
         .execute(&mut *tx)
         .await?;
     }

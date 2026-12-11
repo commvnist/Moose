@@ -68,15 +68,14 @@ fn gone() -> Failure {
     )
 }
 
-fn slot_of(slot: u8) -> Result<i16, Failure> {
-    if (1..=3).contains(&slot) {
-        Ok(slot as i16)
-    } else {
-        Err(Failure::new(
+fn slot_of(slot: &str) -> Result<i16, Failure> {
+    match slot {
+        "1" | "2" | "3" => Ok(slot.parse().expect("a digit")),
+        _ => Err(Failure::new(
             StatusCode::NOT_FOUND,
             ErrorCode::NotFound,
             "No such message.",
-        ))
+        )),
     }
 }
 
@@ -108,11 +107,11 @@ pub async fn make(
 /// before it.
 pub async fn put(
     State(app): State<Arc<App>>,
-    Path((id, slot)): Path<(String, u8)>,
+    Path((id, slot)): Path<(String, String)>,
     Json(body): Json<Message>,
 ) -> Result<StatusCode, Failure> {
     let id = id_of(&id)?;
-    let slot = slot_of(slot)?;
+    let slot = slot_of(&slot)?;
     let message = decode_b64(&body.data)?;
     if message.len() > MAX_MESSAGE {
         return Err(Failure::new(
@@ -159,10 +158,10 @@ pub async fn put(
 /// hasn't come within 30 seconds, so the device asks again.
 pub async fn get(
     State(app): State<Arc<App>>,
-    Path((id, slot)): Path<(String, u8)>,
+    Path((id, slot)): Path<(String, String)>,
 ) -> Result<Response, Failure> {
     let id = id_of(&id)?;
-    let slot = slot_of(slot)?;
+    let slot = slot_of(&slot)?;
     let until = tokio::time::Instant::now() + WAIT;
     loop {
         match take(&app, &id, slot).await? {

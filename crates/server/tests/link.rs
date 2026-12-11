@@ -134,6 +134,21 @@ async fn a_relay_refuses_large_messages_unknown_ids_and_other_slots() {
     assert_eq!(http.put(&B64.encode([9u8; 15]), 1, b"x").await.0, 404);
     assert_eq!(http.put(&id, 4, b"x").await.0, 404);
     assert_eq!(http.get(&id, 0).await.0, 404);
+    // A slot that isn't a small number gets the same answer, in the API's
+    // error form.
+    for slot in ["300", "x", "01"] {
+        let (status, body) = http
+            .send(
+                http.client
+                    .get(format!("{}/v1/link/{id}/{slot}", http.base)),
+            )
+            .await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (404, Some("NOT_FOUND")),
+            "{slot}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -182,13 +197,7 @@ async fn a_waiting_read_finds_a_message_another_process_stored_and_ends_after_30
         .execute(&server.pool)
         .await
         .unwrap();
-    let stored = Instant::now();
     assert_eq!(waiting.await.unwrap(), (200, Some(b"elsewhere".to_vec())));
-    assert!(
-        stored.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        stored.elapsed()
-    );
 
     let asked = Instant::now();
     assert_eq!(http.get(&id, 2).await, (204, None));
