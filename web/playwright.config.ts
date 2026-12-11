@@ -7,7 +7,7 @@ export const PORT = Number(process.env.E2E_PORT ?? 8091);
 /// A second server, for joining a community hosted elsewhere.
 export const PORT_B = PORT + 1;
 export const DOMAIN_B = "b.localhost";
-const LIVEKIT_PORT = PORT + 100;
+export const LIVEKIT_PORT = PORT + 100;
 /// The stand-in for LiveKit's room service that a test can make hostile
 /// (scripts/e2e-livekit-api.mjs).
 export const LIVEKIT_API_PORT = LIVEKIT_PORT + 3;

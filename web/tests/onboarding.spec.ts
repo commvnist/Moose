@@ -3,9 +3,10 @@
 // virtual authenticator.
 
 import { execFileSync } from "node:child_process";
+import { closeSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
-import { DOMAIN_B, LIVEKIT_API_PORT, PORT, PORT_B } from "../playwright.config";
+import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
@@ -115,6 +116,73 @@ async function keepPeers(page: Page) {
   });
 }
 
+/// Keeps every 16-byte key the page hands WebCrypto to derive from: the
+/// call's frame keys, which the app gives LiveKit's key provider.
+async function keepFrameKeys(page: Page) {
+  await page.addInitScript(() => {
+    const kept: string[] = [];
+    (globalThis as { __frameKeys?: string[] }).__frameKeys = kept;
+    const importKey = crypto.subtle.importKey.bind(crypto.subtle);
+    crypto.subtle.importKey = ((format: string, data: BufferSource, ...rest: unknown[]) => {
+      const bytes = ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : null;
+      if (format === "raw" && bytes?.byteLength === 16) kept.push([...bytes].map((b) => b.toString(16).padStart(2, "0")).join(""));
+      return (importKey as (...args: unknown[]) => Promise<CryptoKey>)(format, data, ...rest);
+    }) as typeof crypto.subtle.importKey;
+  });
+}
+
+/// Which of `needles` the test LiveKit server's memory holds, read from
+/// /proc (the tests run as the user that started it).
+function inLiveKitMemory(needles: Buffer[]): boolean[] {
+  const pid = readdirSync("/proc").find((entry) => {
+    if (!/^\d+$/.test(entry)) return false;
+    try {
+      const argv = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0");
+      const config = argv[argv.indexOf("--config") + 1];
+      return (
+        argv[0] === process.env.COMVOIP_TEST_LIVEKIT &&
+        argv.includes("--config") &&
+        readFileSync(config, "utf8").startsWith(`port: ${LIVEKIT_PORT}\n`)
+      );
+    } catch {
+      return false;
+    }
+  });
+  if (!pid) throw new Error("The test LiveKit server isn't running.");
+  const found = needles.map(() => false);
+  const memory = openSync(`/proc/${pid}/mem`, "r");
+  const chunk = Buffer.alloc(16 << 20);
+  const overlap = Math.max(...needles.map((n) => n.length)) - 1;
+  try {
+    for (const line of readFileSync(`/proc/${pid}/maps`, "utf8").trim().split("\n")) {
+      const [range, perms, , , , name] = line.split(/\s+/);
+      if (!perms.startsWith("r") || name === "[vvar]" || name === "[vsyscall]") continue;
+      const [start, end] = range.split("-").map((x) => BigInt(`0x${x}`));
+      for (let at = start; at < end; at += BigInt(chunk.length - overlap)) {
+        const length = Number(end - at < BigInt(chunk.length) ? end - at : BigInt(chunk.length));
+        let read = 0;
+        try {
+          read = readSync(memory, chunk, 0, length, at);
+        } catch {
+          break;
+        }
+        const view = chunk.subarray(0, read);
+        needles.forEach((needle, i) => {
+          if (!found[i] && view.includes(needle)) found[i] = true;
+        });
+        if (read < length) break;
+      }
+    }
+  } finally {
+    closeSync(memory);
+  }
+  return found;
+}
+
 /// The share of the call audio the page's browser received over `ms`
 /// that it couldn't decode and had to fill in (0 when every frame
 /// decrypted, near 1 when none did). Counted before playback, so it
@@ -197,6 +265,7 @@ test.describe.serial("a community from its setup link", () => {
   test("the setup link founds the community with one passkey prompt", async ({ browser }) => {
     owner = (await person(browser)).page;
     await keepPeers(owner);
+    await keepFrameKeys(owner);
     await owner.goto(setupLink());
     await owner.getByLabel("Community name").fill("Book club");
     await owner.getByLabel("What should people call you?").fill("Ada");
@@ -230,6 +299,7 @@ test.describe.serial("a community from its setup link", () => {
     // test can read what her browser decodes. Her engine worker can be cut
     // off from the server (GATEWAY_CUT).
     await keepPeers(erin);
+    await keepFrameKeys(erin);
     await erin.route(ENGINE_WORKER, async (route) => {
       const response = await route.fetch();
       const headers = { ...response.headers() };
@@ -979,6 +1049,17 @@ test.describe.serial("a community from its setup link", () => {
     await shot(erin, "15-video");
     await owner.getByRole("button", { name: "Camera" }).click();
     await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
+
+    // The call server never holds a frame key: none of the keys either
+    // browser gave LiveKit is anywhere in the LiveKit server's memory, as
+    // bytes, hex or base64url, though its own API secret is.
+    const frameKeys = [owner, erin].flatMap((page) => page.evaluate(() => (globalThis as { __frameKeys?: string[] }).__frameKeys ?? []));
+    const keys = [...new Set((await Promise.all(frameKeys)).flat())].map((hex) => Buffer.from(hex, "hex"));
+    expect(keys.length).toBeGreaterThanOrEqual(4);
+    const forms = keys.flatMap((key) => [key, Buffer.from(key.toString("hex")), Buffer.from(key.toString("base64url"))]);
+    const [secret, ...held] = inLiveKitMemory([Buffer.from("e2e-livekit-secret-of-at-least-32-characters"), ...forms]);
+    expect(secret).toBe(true);
+    expect(held.filter(Boolean)).toHaveLength(0);
 
     // A call server's unencrypted track: LiveKit would play a track
     // marked unencrypted without decrypting it, so whatever the server
