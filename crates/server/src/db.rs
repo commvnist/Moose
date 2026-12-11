@@ -2,8 +2,6 @@
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 
-pub static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
-
 /// Connects, retrying for up to 60 seconds while the database starts, and
 /// brings the schema up to date.
 pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
@@ -24,8 +22,18 @@ pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
             Err(e) => return Err(e),
         }
     };
-    MIGRATIONS.run(&pool).await?;
+    migrate(&pool).await?;
     Ok(pool)
+}
+
+/// Brings the schema up to date. Migrations the database holds that this
+/// image lacks (a newer release ran here, and this is the way back to the
+/// one before) are skipped rather than refused, since migrations add
+/// before they remove.
+pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator.run(pool).await
 }
 
 pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
