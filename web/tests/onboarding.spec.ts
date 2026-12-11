@@ -5,7 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
-import { DOMAIN_B, PORT, PORT_B } from "../playwright.config";
+import { DOMAIN_B, LIVEKIT_API_PORT, PORT, PORT_B } from "../playwright.config";
 
 const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
@@ -99,6 +99,91 @@ function log(page: Page) {
   return page.getByRole("log", { name: "Messages in general" });
 }
 
+/// Keeps the page's peer connections, so a test can read what its
+/// browser decodes.
+async function keepPeers(page: Page) {
+  await page.addInitScript(() => {
+    const kept: RTCPeerConnection[] = [];
+    (globalThis as { __peers?: RTCPeerConnection[] }).__peers = kept;
+    const Original = RTCPeerConnection;
+    globalThis.RTCPeerConnection = class extends Original {
+      constructor(config?: RTCConfiguration) {
+        super(config);
+        kept.push(this);
+      }
+    };
+  });
+}
+
+/// The share of the call audio the page's browser received over `ms`
+/// that it couldn't decode and had to fill in (0 when every frame
+/// decrypted, near 1 when none did). Counted before playback, so it
+/// doesn't depend on whether the app plays the audio.
+async function undecoded(page: Page, ms = 3_000): Promise<number> {
+  const read = () =>
+    page.evaluate(async () => {
+      let received = 0;
+      let concealed = 0;
+      for (const peer of (globalThis as { __peers?: RTCPeerConnection[] }).__peers ?? []) {
+        if (peer.connectionState === "closed") continue;
+        (await peer.getStats()).forEach(
+          (entry: { type: string; kind?: string; totalSamplesReceived?: number; concealedSamples?: number }) => {
+            if (entry.type !== "inbound-rtp" || entry.kind !== "audio") return;
+            received += entry.totalSamplesReceived ?? 0;
+            concealed += entry.concealedSamples ?? 0;
+          },
+        );
+      }
+      return { received, concealed };
+    });
+  const before = await read();
+  await page.waitForTimeout(ms);
+  const after = await read();
+  const received = after.received - before.received;
+  if (received <= 0) throw new Error("No call audio arrived to measure.");
+  return (after.concealed - before.concealed) / received;
+}
+
+/// Prepended to the app's engine worker: while `__gateway.cut` is set,
+/// nothing passes either way on the connection to the server, as if the
+/// server never told this device anything. `release()` closes it, so the
+/// app reconnects and catches up.
+const GATEWAY_CUT = `(() => {
+  const Original = WebSocket;
+  const sockets = new Set();
+  self.__gateway = {
+    cut: false,
+    release() {
+      this.cut = false;
+      for (const socket of sockets) socket.close();
+    },
+  };
+  self.WebSocket = class extends Original {
+    constructor(url, protocols) {
+      super(url, protocols);
+      if (!String(url).endsWith("/v1/gateway")) return;
+      sockets.add(this);
+      this.addEventListener("close", () => sockets.delete(this));
+      this.addEventListener("message", (event) => {
+        if (self.__gateway.cut) event.stopImmediatePropagation();
+      });
+    }
+    send(data) {
+      if (sockets.has(this) && self.__gateway.cut) return;
+      super.send(data);
+    }
+  };
+})();
+`;
+const ENGINE_WORKER = /\/assets\/worker-[\w-]+\.js$/;
+
+/// Makes the first server's call service hostile: it says it took
+/// people out of calls but leaves them in (scripts/e2e-livekit-api.mjs).
+async function hostileCalls(on: boolean) {
+  const reply = await fetch(`http://127.0.0.1:${LIVEKIT_API_PORT}/hostile`, { method: "POST", body: on ? "on" : "off" });
+  expect(await reply.text()).toBe(on ? "on" : "off");
+}
+
 test.describe.serial("a community from its setup link", () => {
   let owner: Page;
   let erin: Page;
@@ -111,6 +196,7 @@ test.describe.serial("a community from its setup link", () => {
 
   test("the setup link founds the community with one passkey prompt", async ({ browser }) => {
     owner = (await person(browser)).page;
+    await keepPeers(owner);
     await owner.goto(setupLink());
     await owner.getByLabel("Community name").fill("Book club");
     await owner.getByLabel("What should people call you?").fill("Ada");
@@ -141,17 +227,15 @@ test.describe.serial("a community from its setup link", () => {
     // test can play a call server that marks other members' tracks
     // unencrypted. Set before the page loads, which is when Playwright
     // takes over its WebSockets. Erin's peer connections are kept, so the
-    // test can read what her browser decodes.
-    await erin.addInitScript(() => {
-      const kept: RTCPeerConnection[] = [];
-      (globalThis as { __peers?: RTCPeerConnection[] }).__peers = kept;
-      const Original = RTCPeerConnection;
-      globalThis.RTCPeerConnection = class extends Original {
-        constructor(config?: RTCConfiguration) {
-          super(config);
-          kept.push(this);
-        }
-      };
+    // test can read what her browser decodes. Her engine worker can be cut
+    // off from the server (GATEWAY_CUT).
+    await keepPeers(erin);
+    await erin.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch();
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ status: response.status(), headers, body: GATEWAY_CUT + (await response.text()) });
     });
     await erin.routeWebSocket(/\/rtc/, (page) => {
       const server = page.connectToServer();
@@ -931,6 +1015,57 @@ test.describe.serial("a community from its setup link", () => {
     unmark = false;
     await owner.getByRole("button", { name: "Camera" }).click();
     await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "false");
+
+    // Erin loses Connect, but a hostile server leaves her in the call's
+    // room, and her device never hears of the change. The call's group
+    // drops her device, so from then on neither browser can decrypt the
+    // other's audio.
+    expect(await undecoded(owner)).toBeLessThan(0.1);
+    expect(await undecoded(erin)).toBeLessThan(0.1);
+    await hostileCalls(true);
+    const gateway = () => {
+      const worker = erin.workers().find((w) => ENGINE_WORKER.test(w.url()));
+      if (!worker) throw new Error("Erin's engine worker isn't running.");
+      return worker;
+    };
+    await gateway().evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
+    });
+    const connect = async (setting: "Deny" | "Default") => {
+      await owner.getByRole("button", { name: "Edit Lounge" }).click();
+      await owner.getByRole("tab", { name: "Permissions" }).click();
+      const subjects = owner.getByRole("region", { name: "Permissions by role and member" });
+      if (setting === "Deny") {
+        await subjects.getByLabel("Role to add").selectOption({ label: "Moderator" });
+        await subjects.getByRole("button", { name: "Add", exact: true }).click();
+      } else {
+        await subjects.getByRole("button", { name: "Moderator" }).click();
+      }
+      await subjects.getByRole("radiogroup", { name: "Connect for Moderator" }).getByText(setting).click();
+      await owner.getByRole("button", { name: "Close" }).click();
+    };
+    await connect("Deny");
+    await expect(inLounge(owner).locator("li.joining")).toHaveCount(1, { timeout: 30_000 });
+    await expect(inLounge(erin).getByRole("listitem")).toHaveCount(2);
+    await expect.poll(() => undecoded(owner), { timeout: 20_000, intervals: [0] }).toBeGreaterThan(0.9);
+    await expect.poll(() => undecoded(erin), { timeout: 20_000, intervals: [0] }).toBeGreaterThan(0.9);
+    // And it stays so, with Erin still in the room.
+    expect(await undecoded(owner)).toBeGreaterThan(0.9);
+    expect(await undecoded(erin)).toBeGreaterThan(0.9);
+    await expect(inLounge(owner).locator("li.joining")).toHaveCount(1);
+    await erin.getByRole("button", { name: "Leave call" }).click();
+    await expect(erin.getByRole("region", { name: "Call" })).toHaveCount(0);
+    await hostileCalls(false);
+    await gateway().evaluate(() => {
+      (globalThis as unknown as { __gateway: { release(): void } }).__gateway.release();
+    });
+    await expect(inLounge(owner).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+    // Back in touch, her device learns she may no longer join.
+    await expect(erin.getByRole("button", { name: "Join Lounge" })).toBeDisabled({ timeout: 30_000 });
+    await connect("Default");
+    await erin.getByRole("button", { name: "Join Lounge" }).click();
+    await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
 
     // Deafened, Erin plays nothing and is muted too.
     await erin.getByRole("button", { name: "Deafen" }).click();

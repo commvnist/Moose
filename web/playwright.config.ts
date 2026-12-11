@@ -8,6 +8,9 @@ export const PORT = Number(process.env.E2E_PORT ?? 8091);
 export const PORT_B = PORT + 1;
 export const DOMAIN_B = "b.localhost";
 const LIVEKIT_PORT = PORT + 100;
+/// The stand-in for LiveKit's room service that a test can make hostile
+/// (scripts/e2e-livekit-api.mjs).
+export const LIVEKIT_API_PORT = LIVEKIT_PORT + 3;
 
 export default defineConfig({
   testDir: "tests",
@@ -27,6 +30,10 @@ export default defineConfig({
         // Tests force garbage collection, so what a call must keep alive is
         // seen to be kept.
         "--js-flags=--expose-gc",
+        // A test serves a changed copy of a worker's script; Chromium counts
+        // such a script as coming from outside this machine and refuses
+        // its connections to localhost.
+        "--disable-features=LocalNetworkAccessChecks",
       ],
     },
   },
@@ -40,7 +47,15 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      command: `E2E_LIVEKIT_PORT=${LIVEKIT_PORT} sh scripts/e2e-server.sh`,
+      command: `E2E_LIVEKIT_PORT=${LIVEKIT_PORT} E2E_LIVEKIT_API_PORT=${LIVEKIT_API_PORT} node scripts/e2e-livekit-api.mjs`,
+      url: `http://127.0.0.1:${LIVEKIT_API_PORT}/healthz`,
+      reuseExistingServer: false,
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 60_000,
+    },
+    {
+      command: `E2E_LIVEKIT_PORT=${LIVEKIT_PORT} E2E_LIVEKIT_API_PORT=${LIVEKIT_API_PORT} sh scripts/e2e-server.sh`,
       url: `http://localhost:${PORT}/healthz`,
       reuseExistingServer: false,
       stdout: "pipe",

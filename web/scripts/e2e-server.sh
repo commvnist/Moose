@@ -17,7 +17,7 @@ export COMVOIP_WEB_DIR=web/dist
 if [ -n "${E2E_LIVEKIT_PORT:-}" ]; then
   # Calls through the LiveKit that scripts/e2e-livekit.sh starts.
   export COMVOIP_LIVEKIT_URL="ws://127.0.0.1:$E2E_LIVEKIT_PORT"
-  export COMVOIP_LIVEKIT_API_URL="http://127.0.0.1:$E2E_LIVEKIT_PORT"
+  export COMVOIP_LIVEKIT_API_URL="http://127.0.0.1:${E2E_LIVEKIT_API_PORT:-$E2E_LIVEKIT_PORT}"
   export COMVOIP_LIVEKIT_API_KEY=comvoip
   export COMVOIP_LIVEKIT_API_SECRET=e2e-livekit-secret-of-at-least-32-characters
 fi
