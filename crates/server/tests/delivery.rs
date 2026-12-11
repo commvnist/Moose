@@ -1204,6 +1204,120 @@ async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers
     no_group_behind(&mut owner_client).await;
 }
 
+#[tokio::test]
+async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_key_packages() {
+    let (server, owner, mut owner_client) = founded().await;
+    let general = owner_client
+        .submit_change(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "general".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    // A new laptop of the owner's, listed by a newer document.
+    let laptop = Person {
+        identity: SigningKey::from_seed(&owner.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::generate(),
+    };
+    let document = sign_document(
+        &owner.identity,
+        &DocumentContent {
+            recovery: owner.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: [&owner.device, &laptop.device]
+                .into_iter()
+                .map(|d| issue_device_certificate(&owner.identity, d.public(), "Laptop", 1))
+                .collect(),
+            revoked: vec![],
+            version: 2,
+        },
+    );
+    let (mut laptop_client, ready) = Client::login_with(&server, &laptop, document.clone()).await;
+    assert!(ready.unwrap().member);
+
+    // Both devices sign the same update on the same head in the same
+    // second: the same entry. The old device's lands first, with no
+    // packages of the laptop's.
+    let update = owner_client
+        .entry(
+            &owner.identity,
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(document),
+            }),
+        )
+        .await;
+    owner_client.submit(update.clone()).await.unwrap();
+    owner_client
+        .event_where(|e| match e {
+            pb::event::Event::EntryAppended(_) => Some(()),
+            _ => None,
+        })
+        .await;
+    owner_client.head().await;
+    owner_client.events.clear();
+    let err = owner_client
+        .claim_package(&laptop.device.public())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+
+    // The laptop's repeat is accepted again, its packages stored, and the
+    // channel's readers told they may add it now.
+    let laptop_device = device(&laptop);
+    let package = laptop_device.key_package().unwrap();
+    let last_resort = laptop_device.last_resort_key_package().unwrap();
+    let accepted = laptop_client
+        .request(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(update.clone()),
+            key_packages: Some(pb::PublishKeyPackages {
+                packages: vec![package.clone()],
+                last_resort: last_resort.clone(),
+                call: false,
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(accepted, Reply::EntryAccepted(_)), "{accepted:?}");
+    let announced = owner_client
+        .event_where(|e| match e {
+            pb::event::Event::GroupBehind(b) => Some(b),
+            _ => None,
+        })
+        .await;
+    assert_eq!(announced.channel, general);
+    let claimed = owner_client
+        .claim_package(&laptop.device.public())
+        .await
+        .unwrap();
+    assert_eq!(claimed, package);
+
+    // A further repeat stores its packages but is no news.
+    owner_client.events.clear();
+    laptop_client
+        .request(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(update),
+            key_packages: Some(pb::PublishKeyPackages {
+                packages: vec![package.clone()],
+                last_resort,
+                call: false,
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    no_group_behind(&mut owner_client).await;
+    let claimed = owner_client
+        .claim_package(&laptop.device.public())
+        .await
+        .unwrap();
+    assert_eq!(claimed, package);
+}
+
 /// Asserts that `client` holds and receives no GroupBehind (waiting 0.5 s
 /// after a round trip).
 async fn no_group_behind(client: &mut Client) {

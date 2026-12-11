@@ -798,7 +798,18 @@ impl CommunityService {
             .await
             .map_err(ServerError::from)?;
             return match stored {
-                Some(h) if h == hash => Ok(accepted),
+                Some(h) if h == hash => {
+                    // Two devices of one identity that sign the same change on
+                    // the same head in the same second make the same entry:
+                    // the second device's key packages are still its own to
+                    // publish, or members could never add it.
+                    if let (true, Some(p)) = (own, packages)
+                        && c.is_member(author)
+                    {
+                        self.publish_repeat_packages(device, p).await?;
+                    }
+                    Ok(accepted)
+                }
                 _ => Err(refused(&EntryError::WrongSequence {
                     expected: c.head_sequence + 1,
                 })
@@ -976,6 +987,40 @@ impl CommunityService {
             .await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Stores key packages sent with a repeat of an entry already stored,
+    /// announcing the device if this gives it its first last-resort
+    /// package: members told of the entry before found it unclaimable.
+    async fn publish_repeat_packages(
+        &self,
+        device: &PublicKey,
+        p: &pb::PublishKeyPackages,
+    ) -> Result<(), Failure> {
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let had: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND NOT call)",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(self.sql_space())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        store_key_packages(
+            &mut tx,
+            self.space,
+            device,
+            &p.packages,
+            &p.last_resort,
+            false,
+        )
+        .await
+        .map_err(ServerError::from)?;
+        tx.commit().await.map_err(ServerError::from)?;
+        if !had && !p.last_resort.is_empty() {
+            self.announce_device(device);
+        }
         Ok(())
     }
 
