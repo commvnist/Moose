@@ -1624,6 +1624,35 @@ async fn changing_keys_replaces_every_way_in_and_moves_the_account_to_the_new_id
             ),
         ]
     );
+    // The home serves the statement by the old key, for its devices that
+    // missed the change; another key has none.
+    let served = http
+        .client
+        .get(format!(
+            "{}/.well-known/comvoip/rotation/{}",
+            http.base,
+            B64.encode(owner.id().as_bytes())
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    assert_eq!(served.headers()["access-control-allow-origin"], "*");
+    assert_eq!(
+        served.bytes().await.unwrap().as_ref(),
+        change.statement.encode_to_vec().as_slice()
+    );
+    let none = http
+        .client
+        .get(format!(
+            "{}/.well-known/comvoip/rotation/{}",
+            http.base,
+            B64.encode(new.id().as_bytes())
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(none.status(), 404);
     // Only the new credentials sign in.
     assert_eq!(password_login(&http, "owner", "old pw").await.status, 401);
     assert_eq!(password_login(&http, "owner", "new pw").await.status, 200);

@@ -1595,6 +1595,11 @@ pub async fn rotate_finish(
         return Err(Failure::bad_request("Make new keys and try again."));
     }
     crate::identity::store(&mut *tx, &document, &presented).await?;
+    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
+        .bind(current.identity_key.as_bytes().as_slice())
+        .bind(statement.encode_to_vec())
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "UPDATE home_accounts SET identity_key = $2, user_handle = $3, opaque_record = $4
          WHERE name = $1",
@@ -1646,6 +1651,32 @@ pub async fn rotate_finish(
 }
 
 // -- Public identity documents --------------------------------------------
+
+/// `GET /.well-known/comvoip/rotation/{key}`: the statement that moved the
+/// identity key `key` (unpadded base64url) of an account here to another,
+/// as protobuf bytes, signed by that identity's recovery key. A device of
+/// the old key checks it against the recovery key its own document pins.
+/// Any site may read it.
+pub async fn rotation_statement(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
+    let Ok(key) = B64.decode(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let statement: Result<Option<Vec<u8>>, sqlx::Error> =
+        sqlx::query_scalar("SELECT statement FROM identity_rotations WHERE old_identity_key = $1")
+            .bind(key)
+            .fetch_optional(&app.pool)
+            .await;
+    match statement {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/x-protobuf")],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => Failure::from(e).into_response(),
+    }
+}
 
 /// `GET /.well-known/comvoip/id/{name}`: the newest identity document of a
 /// user whose home is this server, as protobuf bytes. Any site may read it.

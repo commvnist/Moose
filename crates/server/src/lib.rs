@@ -313,6 +313,11 @@ pub fn router(app: Arc<App>) -> Router {
             put(inbox::put_contact).delete(inbox::delete_contact),
         )
         .route(
+            "/.well-known/comvoip/rotation/{key}",
+            get(account::rotation_statement)
+                .layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
             "/.well-known/comvoip/id/{name}",
             get(account::identity_document)
                 .layer(axum::middleware::map_response(account::any_origin)),

@@ -1248,7 +1248,12 @@ impl Engine {
                         Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
                     );
                     if admission && !self.member {
-                        let message = if code == ErrorCode::StaleHead {
+                        let rotating =
+                            matches!(open_change(&entry), Some(Change::RotateIdentity(_)));
+                        let message = if code == ErrorCode::StaleHead && rotating {
+                            "Many changes reached this server at once. Try changing keys again."
+                                .into()
+                        } else if code == ErrorCode::StaleHead {
                             // The server's own text promises a retry.
                             "Many changes reached this server at once. Try joining again.".into()
                         } else {

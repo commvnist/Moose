@@ -3348,6 +3348,24 @@ async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
 }
 
 #[tokio::test]
+async fn a_key_change_beaten_twice_says_to_change_keys_again() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let (keys, statement) = changed_keys(&alice);
+    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    moved.double.short_heads.set(2);
+    let Event::AdmissionRefused { message } = moved
+        .until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    assert!(message.contains("Try changing keys again"), "{message}");
+}
+
+#[tokio::test]
 async fn a_key_change_beaten_by_another_entry_is_signed_again_on_the_new_head() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
@@ -3367,7 +3385,7 @@ async fn a_key_change_beaten_by_another_entry_is_signed_again_on_the_new_head() 
 }
 
 #[tokio::test]
-async fn a_key_change_with_a_statement_for_someone_else_is_refused() {
+async fn a_key_change_where_the_old_identity_is_no_member_is_refused() {
     let (server, _owner, _owner_peer, _) = set_up().await;
     let alice = Person::new();
     // Alice was never a member here: nothing moves.

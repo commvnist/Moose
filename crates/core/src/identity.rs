@@ -439,6 +439,15 @@ pub fn rotate_identity(
     Ok((statement, next))
 }
 
+/// Whether `statement`, signed by the recovery key `document` pins, moves
+/// `document`'s identity key away: the key change a device of that key
+/// missed, read from its home.
+pub fn rotated_away(document: &Signed, statement: &Signed) -> bool {
+    verify_document(document).is_ok_and(|d| {
+        verify_rotation(&d.recovery, statement).is_ok_and(|r| r.old_identity_key == d.identity_key)
+    })
+}
+
 pub fn sign_rotation(recovery: &RecoveryKey, old: PublicKey, new: PublicKey, now: u64) -> Signed {
     let statement = RotationStatement {
         old_identity_key: old.to_vec(),

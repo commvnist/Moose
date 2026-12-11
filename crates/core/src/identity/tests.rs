@@ -480,3 +480,16 @@ fn a_key_change_needs_the_recovery_key_the_document_names() {
     );
     assert!(matches!(refused, Err(IdentityError::NotRecoveryKey)));
 }
+
+#[test]
+fn only_a_statement_by_the_pinned_recovery_key_moving_this_key_shows_it_rotated_away() {
+    let f = Fixture::new();
+    let current = f.document(&f.identity, 1, vec![]);
+    let new = SigningKey::generate().public();
+    let moved = sign_rotation(&f.recovery, f.identity.public(), new, 1);
+    assert!(rotated_away(&current, &moved));
+    let by_another = sign_rotation(&RecoveryKey::generate(), f.identity.public(), new, 1);
+    assert!(!rotated_away(&current, &by_another));
+    let of_another = sign_rotation(&f.recovery, SigningKey::generate().public(), new, 1);
+    assert!(!rotated_away(&current, &of_another));
+}

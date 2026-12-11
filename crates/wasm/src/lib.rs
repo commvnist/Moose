@@ -209,6 +209,18 @@ pub fn change_keys(
     .to_string())
 }
 
+/// Whether `statement` (the bytes the home serves at
+/// `/.well-known/comvoip/rotation/{key}`, base64url) moves this device's
+/// identity away, signed by the recovery key its own `document` pins: the
+/// account's keys were changed on another device.
+#[wasm_bindgen]
+pub fn rotated_away(document: &str, statement: &str) -> Result<bool, JsError> {
+    Ok(comvoip_core::identity::rotated_away(
+        &signed(document)?,
+        &signed(statement)?,
+    ))
+}
+
 /// `document`'s next version, also listing the device `certificate`
 /// certifies: the same change applied again on top of a document another
 /// device stored first.
