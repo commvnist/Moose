@@ -17,6 +17,7 @@ pub mod gateway;
 pub mod identity;
 pub mod inbox;
 pub mod limits;
+pub mod link;
 pub mod spaces;
 pub mod web;
 
@@ -165,6 +166,8 @@ pub struct App {
     pub auth_limits: Limiter<String>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
+    /// The link relay's limits and wake-ups.
+    pub link: link::Relay,
     /// Calls, when LiveKit is set up.
     pub calls: calls::Calls,
 }
@@ -239,6 +242,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         accounts,
         inbox: inbox::Limits::default(),
+        link: link::Relay::default(),
         calls,
     });
     Ok(Started { app, claim_token })
@@ -291,7 +295,10 @@ pub fn router(app: Arc<App>) -> Router {
                 account::MAX_ROTATE_BYTES,
             )),
         )
+        .route("/v1/account/sessions", post(account::session_for_device))
         .route("/v1/account/vault", get(account::vault_list))
+        .route("/v1/link", post(link::make))
+        .route("/v1/link/{id}/{slot}", put(link::put).get(link::get))
         .route("/v1/account/vault/{*item}", put(account::vault_put))
         .route(
             "/v1/account/settings",
@@ -375,6 +382,9 @@ pub async fn serve(
             }
             if let Err(e) = account::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
+            }
+            if let Err(e) = link::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring link relays failed; retrying in an hour");
             }
             if let Err(e) = inbox::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring inbox items failed; retrying in an hour");

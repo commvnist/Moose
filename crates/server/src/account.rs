@@ -1285,6 +1285,32 @@ pub async fn vault_put(
     Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
 }
 
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SessionRequest {
+    /// The linked device's public key, base64url.
+    pub device_key: String,
+}
+
+/// `POST /v1/account/sessions`: a signed-in device asks for a session for
+/// a device it is linking, naming that device so removing it ends the
+/// session. The token goes to the new device sealed, through the link
+/// relay.
+pub async fn session_for_device(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SessionRequest>,
+) -> Result<Json<SessionBody>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let device = device_key(Some(&body.device_key))?;
+    let mut tx = app.pool.begin().await?;
+    // Under the account's lock, so a key change or removal that ended the
+    // asking session meanwhile refuses this.
+    lock_account(&mut tx, &name, &headers).await?;
+    let token = new_session(&mut tx, &name, device).await?;
+    tx.commit().await?;
+    Ok(Json(SessionBody { token, name }))
+}
+
 /// `PUT /v1/account/identity`: stores a new version of the account's own
 /// identity document. It must verify and keep the stored identity key and
 /// recovery key (else 403) and address (else 400; a move lifts this), and

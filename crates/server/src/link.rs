@@ -1,0 +1,235 @@
+//! The link relay: carries the three messages that let a signed-in device
+//! give a new device its account (`POST /v1/link`, then
+//! `PUT`/`GET /v1/link/{id}/{1,2,3}`). The relay reads nothing it
+//! carries: the first message is a public key, the others are sealed to
+//! keys it never sees, and the devices compare a code made from both
+//! public keys, so a relay that swaps keys is caught.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use comvoip_proto::v1::ErrorCode;
+use serde::{Deserialize, Serialize};
+
+use crate::account::{Failure, decode_b64};
+use crate::error::ServerError;
+use crate::gateway::client_ip;
+use crate::limits::Limiter;
+use crate::{App, community, random_bytes};
+
+/// How long a relay lives from its making.
+pub const LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// The largest message, decoded.
+pub const MAX_MESSAGE: usize = 4096;
+/// How long a GET waits for its message before answering 204.
+pub const WAIT: Duration = Duration::from_secs(30);
+/// How often a waiting GET looks again. Any process may have stored the
+/// message, and only a link under way waits, so looking is cheap enough.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+pub struct Relay {
+    /// Relays made per client network: 30 an hour.
+    by_network: Limiter<String>,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self {
+            by_network: Limiter::new(30.0 / 3600.0, 10.0),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Made {
+    /// 16 random bytes, base64url: whoever holds it may use the relay.
+    pub id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Message {
+    /// Up to 4 KiB, base64url. (`data`, as an error's body already has a
+    /// `message`.)
+    pub data: String,
+}
+
+fn gone() -> Failure {
+    Failure::new(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "This link has expired or was used. Start again on the new device.",
+    )
+}
+
+fn slot_of(slot: u8) -> Result<i16, Failure> {
+    if (1..=3).contains(&slot) {
+        Ok(slot as i16)
+    } else {
+        Err(Failure::new(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "No such message.",
+        ))
+    }
+}
+
+fn id_of(id: &str) -> Result<Vec<u8>, Failure> {
+    let id = decode_b64(id)?;
+    if id.len() == 16 { Ok(id) } else { Err(gone()) }
+}
+
+/// `POST /v1/link`: makes a relay, open to whoever holds its id.
+pub async fn make(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<Made>, Failure> {
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    app.link
+        .by_network
+        .take(&community::prefix(ip), Instant::now())
+        .map_err(Failure::limited)?;
+    let id: [u8; 16] = random_bytes();
+    sqlx::query("INSERT INTO link_relays (id) VALUES ($1)")
+        .bind(id.as_slice())
+        .execute(&app.pool)
+        .await?;
+    Ok(Json(Made { id: B64.encode(id) }))
+}
+
+/// `PUT /v1/link/{id}/{slot}`: stores message `slot`, once, after the one
+/// before it.
+pub async fn put(
+    State(app): State<Arc<App>>,
+    Path((id, slot)): Path<(String, u8)>,
+    Json(body): Json<Message>,
+) -> Result<StatusCode, Failure> {
+    let id = id_of(&id)?;
+    let slot = slot_of(slot)?;
+    let message = decode_b64(&body.data)?;
+    if message.len() > MAX_MESSAGE {
+        return Err(Failure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::TooLarge,
+            "That message is too large.",
+        ));
+    }
+    let mut tx = app.pool.begin().await?;
+    // The relay's row orders writers to it.
+    let live: Option<bool> = sqlx::query_scalar(
+        "SELECT created_at > now() - make_interval(secs => $2)
+         FROM link_relays WHERE id = $1 FOR UPDATE",
+    )
+    .bind(&id)
+    .bind(LIFETIME.as_secs_f64())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if live != Some(true) {
+        return Err(gone());
+    }
+    let held: Vec<i16> = sqlx::query_scalar("SELECT slot FROM link_messages WHERE id = $1")
+        .bind(&id)
+        .fetch_all(&mut *tx)
+        .await?;
+    if held.contains(&slot) || (slot > 1 && !held.contains(&(slot - 1))) {
+        return Err(Failure::new(
+            StatusCode::CONFLICT,
+            ErrorCode::AlreadyDone,
+            "That message was already sent, or comes out of turn. Start again on the new device.",
+        ));
+    }
+    sqlx::query("INSERT INTO link_messages (id, slot, message) VALUES ($1, $2, $3)")
+        .bind(&id)
+        .bind(slot)
+        .bind(&message)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/link/{id}/{slot}`: message `slot`, given once; 204 when it
+/// hasn't come within 30 seconds, so the device asks again.
+pub async fn get(
+    State(app): State<Arc<App>>,
+    Path((id, slot)): Path<(String, u8)>,
+) -> Result<Response, Failure> {
+    let id = id_of(&id)?;
+    let slot = slot_of(slot)?;
+    let until = tokio::time::Instant::now() + WAIT;
+    loop {
+        match take(&app, &id, slot).await? {
+            Taken::Message(message) => {
+                return Ok(Json(Message {
+                    data: B64.encode(message),
+                })
+                .into_response());
+            }
+            Taken::Gone => return Err(gone()),
+            Taken::NotYet => {}
+        }
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        tokio::time::sleep((until - now).min(LOOK_EVERY)).await;
+    }
+}
+
+enum Taken {
+    Message(Vec<u8>),
+    NotYet,
+    Gone,
+}
+
+async fn take(app: &App, id: &[u8], slot: i16) -> Result<Taken, ServerError> {
+    let mut tx = app.pool.begin().await?;
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM link_relays WHERE id = $1
+                        AND created_at > now() - make_interval(secs => $2))",
+    )
+    .bind(id)
+    .bind(LIFETIME.as_secs_f64())
+    .fetch_one(&mut *tx)
+    .await?;
+    if !live {
+        return Ok(Taken::Gone);
+    }
+    let row: Option<(Option<Vec<u8>>,)> =
+        sqlx::query_as("SELECT message FROM link_messages WHERE id = $1 AND slot = $2 FOR UPDATE")
+            .bind(id)
+            .bind(slot)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let taken = match row {
+        None => Taken::NotYet,
+        // Given once: a second reader finds it gone.
+        Some((None,)) => Taken::Gone,
+        Some((Some(message),)) => {
+            sqlx::query("UPDATE link_messages SET message = NULL WHERE id = $1 AND slot = $2")
+                .bind(id)
+                .bind(slot)
+                .execute(&mut *tx)
+                .await?;
+            Taken::Message(message)
+        }
+    };
+    tx.commit().await?;
+    Ok(taken)
+}
+
+/// Deletes relays past their lifetime, with their messages.
+pub async fn expire(pool: &sqlx::PgPool) -> Result<(), ServerError> {
+    sqlx::query("DELETE FROM link_relays WHERE created_at <= now() - make_interval(secs => $1)")
+        .bind(LIFETIME.as_secs_f64())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
