@@ -623,21 +623,21 @@ async fn admit(
     ))
 }
 
-/// Whether another account holds `name`; for a move, the moving
-/// identity's own old account here doesn't count, since a move back
+/// Whether another account holds `name`; for a move, an account of the
+/// moving identity's own retired keys doesn't count, since the move
 /// replaces it.
 async fn name_taken(
     db: impl sqlx::PgExecutor<'_>,
     name: &str,
     admitted: &Admitted,
 ) -> Result<bool, Failure> {
-    let own = match admitted {
-        Admitted::Member { known } => Some(known.document().identity_key.to_vec()),
-        _ => None,
+    let own: Vec<Vec<u8>> = match admitted {
+        Admitted::Member { known } => known.key_history().iter().map(|k| k.to_vec()).collect(),
+        _ => Vec::new(),
     };
     let taken: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM home_accounts
-                        WHERE name = $1 AND identity_key IS DISTINCT FROM $2)",
+                        WHERE name = $1 AND NOT identity_key = ANY($2))",
     )
     .bind(name)
     .bind(own)
@@ -646,47 +646,45 @@ async fn name_taken(
     Ok(taken)
 }
 
-/// For a move: the name of the identity's old account here, if it has one,
-/// to be replaced. Refuses when this server is the identity's home now, by
-/// the newest document known (the log's, the proof's or the stored one),
-/// since replacing the credentials of a current home is what a key change
-/// does, with the recovery key.
+/// For a move: the account here that one of the identity's earlier keys
+/// holds, if any, to be replaced: a key change signed by the identity's
+/// recovery key retired that key and the credentials that came with it.
+/// An account the identity's current key holds is refused, whatever
+/// document anyone presents: the identity key alone never replaces an
+/// account's way in (a stolen device holds it), so moving back there is
+/// signing in to that account, and replacing its credentials is what a key
+/// change does, with the recovery key.
 async fn moving_from(
     conn: &mut sqlx::PgConnection,
-    app: &App,
     known: &KnownIdentity,
 ) -> Result<Option<String>, Failure> {
-    let row: Option<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT a.name, i.document FROM home_accounts a JOIN identities i USING (identity_key)
-         WHERE a.identity_key = $1",
+    let current = known.document().identity_key.to_vec();
+    let keys: Vec<Vec<u8>> = known.key_history().iter().map(|k| k.to_vec()).collect();
+    let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT name, identity_key FROM home_accounts WHERE identity_key = ANY($1)
+         ORDER BY array_position($1, identity_key) DESC",
     )
-    .bind(known.document().identity_key.as_bytes().as_slice())
-    .fetch_optional(&mut *conn)
+    .bind(&keys)
+    .fetch_all(&mut *conn)
     .await?;
-    let Some((name, stored)) = row else {
-        return Ok(None);
-    };
-    let stored =
-        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let mut newest = known.clone();
-    let _ = newest.offer_document(&stored);
-    if *newest.document().address.host() == app.config.domain {
+    if held.iter().any(|(_, key)| *key == current) {
         return Err(Failure::new(
             StatusCode::FORBIDDEN,
             ErrorCode::NotPermitted,
-            "You already have an account here. Sign in instead.",
+            "You already have an account here. Sign in to it instead.",
         ));
     }
-    Ok(Some(name))
+    // The newest retired key's account, if keys changed more than once.
+    Ok(held.into_iter().next().map(|(name, _)| name))
 }
 
-/// Refuses a name another account holds, and a move to this server when it
-/// is the identity's home now. Registration start runs it early; account
+/// Refuses a name another account holds, and a move to a server where the
+/// identity's current key holds an account. Registration start runs it early; account
 /// creation runs it again under the admission lock.
 async fn check_free(app: &App, name: &str, admitted: &Admitted) -> Result<(), Failure> {
     if let Admitted::Member { known } = admitted {
         let mut conn = app.pool.acquire().await?;
-        moving_from(&mut conn, app, known).await?;
+        moving_from(&mut conn, known).await?;
     }
     if name_taken(&app.pool, name, admitted).await? {
         return Err(name_taken_failure());
@@ -739,7 +737,7 @@ async fn create_account(
     let mut replacing = None;
     match &admitted {
         Admitted::Member { known } => {
-            replacing = moving_from(&mut tx, app, known).await?;
+            replacing = moving_from(&mut tx, known).await?;
             if name_taken(&mut *tx, name, &admitted).await? {
                 return Err(name_taken_failure());
             }
@@ -780,17 +778,19 @@ async fn create_account(
         WayIn::Passkey(_) => None,
     };
     if let Some(old) = &replacing {
-        // A move back: the old account takes the new name and way in, and
-        // loses its other ways in, its vault (sealed under a vault key the
-        // move replaced) and its sessions. Its inbox and contacts follow
-        // the rename.
+        // A move back after a key change: the retired key's account takes
+        // the current key, the new name and way in, and loses its other
+        // ways in, its vault (sealed under a vault key the change replaced)
+        // and its sessions. Its inbox and contacts follow the rename.
         sqlx::query(
-            "UPDATE home_accounts SET name = $2, user_handle = $3, opaque_record = $4 WHERE name = $1",
+            "UPDATE home_accounts SET name = $2, user_handle = $3, opaque_record = $4, identity_key = $5
+             WHERE name = $1",
         )
         .bind(old)
         .bind(name)
         .bind(user_handle.as_bytes().as_slice())
         .bind(opaque_record)
+        .bind(document.identity_key.as_bytes().as_slice())
         .execute(&mut *tx)
         .await?;
         for delete in [

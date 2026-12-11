@@ -2570,29 +2570,40 @@ async fn a_move_proof_at_the_identity_s_current_home_is_refused() {
     .await;
     assert_eq!(made.status, 200, "{made:?}");
 
-    // Whether the proof carries the document naming this server or an
-    // older one naming the home before, the stored one says this is home.
-    for current in [&here, &first] {
-        let refused = password_register_start(
-            &http,
-            "alice",
-            "new",
-            move_proof(&alice, current, "alice", now()),
-        )
-        .await
-        .err()
-        .unwrap_or_else(|| panic!("started"));
-        assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
-        assert_eq!(
-            refused.body["message"],
-            "You already have an account here. Sign in instead."
-        );
+    // Whatever document the proof carries (the one naming this server, an
+    // older one, or one the identity key signs naming another server), and
+    // even once the gateway stores such a document from a sign-in, the
+    // identity key alone replaces nothing here.
+    let away = document_listing(&alice, "alice@elsewhere.example", 3, &[], &alice.recovery);
+    let (_, signed_in) = Client::login_with(&server, &alice, away.clone()).await;
+    signed_in.unwrap();
+    assert_eq!(
+        served_document(&http, "alice").await.address.to_string(),
+        "alice@elsewhere.example"
+    );
+    for current in [&here, &first, &away] {
+        for name in ["alice", "alicia"] {
+            let refused = password_register_start(
+                &http,
+                name,
+                "new",
+                move_proof(&alice, current, name, now()),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("started"));
+            assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+            assert_eq!(
+                refused.body["message"],
+                "You already have an account here. Sign in to it instead."
+            );
+        }
     }
     assert_eq!(password_login(&http, "alice", "pw").await.status, 200);
 }
 
 #[tokio::test]
-async fn a_move_back_replaces_the_old_account_in_one_transaction() {
+async fn a_move_back_after_a_key_change_replaces_the_retired_key_s_account_in_one_transaction() {
     let alice = Person::new();
     let server = community_with(&alice).await;
     let http = Http::new(&server);
@@ -2615,17 +2626,51 @@ async fn a_move_back_replaces_the_old_account_in_one_transaction() {
             .status,
         204
     );
-    // Alice moves away; her device here stores the moved document.
-    let away = document_listing(&alice, "alice@elsewhere.example", 3, &[], &alice.recovery);
-    assert_eq!(put_identity(&http, &old_token, &away).await.status, 204);
+
+    // Alice changes keys at a home elsewhere; the community's log here
+    // takes the change, signed by her recovery key.
+    let renewed = Person {
+        identity: SigningKey::generate(),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&alice.recovery.to_display()).unwrap(),
+    };
+    let away = document_listing(
+        &renewed,
+        "alice@elsewhere.example",
+        1,
+        &[],
+        &renewed.recovery,
+    );
+    let rotate = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(comvoip_core::identity::sign_rotation(
+            &alice.recovery,
+            alice.id(),
+            renewed.id(),
+            now(),
+        )),
+        new_document: Some(away.clone()),
+    });
+    let (mut client, _) = Client::login_with(&server, &renewed, away.clone()).await;
+    let entry = client.entry(&renewed.identity, rotate).await;
+    client.submit(entry).await.unwrap();
 
     // A move back under a name someone takes between its start and its
     // finish is refused and changes nothing.
-    let back = document_listing(&alice, &format!("ana@{DOMAIN}"), 4, &[], &alice.recovery);
-    let (started, state) =
-        password_register_start(&http, "ana", "new", move_proof(&alice, &away, "ana", now()))
-            .await
-            .unwrap();
+    let back = document_listing(
+        &renewed,
+        &format!("ana@{DOMAIN}"),
+        2,
+        &[],
+        &renewed.recovery,
+    );
+    let (started, state) = password_register_start(
+        &http,
+        "ana",
+        "new",
+        move_proof(&renewed, &away, "ana", now()),
+    )
+    .await
+    .unwrap();
     let taker = Person::new();
     let taken = password_register(&http, "ana", "pw", &taker, invite_admission(b"welcome")).await;
     assert_eq!(taken.status, 200, "{taken:?}");
@@ -2644,37 +2689,43 @@ async fn a_move_back_replaces_the_old_account_in_one_transaction() {
     );
     assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 200);
     assert_eq!(vault_items(&http, &old_token).await, ["old/item"]);
-    assert_eq!(served_document(&http, "alice").await.version, 3);
 
-    // Under a free name, the move back takes the old account: new name,
-    // new password, new vault; the old password and session end; its
-    // contacts follow it.
-    let back = document_listing(&alice, &format!("anna@{DOMAIN}"), 4, &[], &alice.recovery);
+    // Under its own old name, which no other account holds, the move back
+    // takes the retired key's account: the new key, password and vault;
+    // the old password and session end; its contacts stay.
+    let back = document_listing(
+        &renewed,
+        &format!("alice@{DOMAIN}"),
+        2,
+        &[],
+        &renewed.recovery,
+    );
     let moved = password_register_with(
         &http,
-        "anna",
+        "alice",
         "new",
-        move_proof(&alice, &away, "anna", now()),
+        move_proof(&renewed, &away, "alice", now()),
         moved_account(&back, "new/item"),
     )
     .await;
     assert_eq!(moved.status, 200, "{moved:?}");
     let token = moved.body["token"].as_str().unwrap();
-    assert_eq!(
-        http.get_as("/v1/account/me", token).await.body["name"],
-        "anna"
-    );
+    let me = http.get_as("/v1/account/me", token).await;
+    assert_eq!(me.body["name"], "alice");
+    assert_eq!(me.body["identity_key"], B64.encode(renewed.id().to_vec()));
     assert_eq!(vault_items(&http, token).await, ["new/item"]);
     assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 401);
     assert_eq!(password_login(&http, "alice", "old").await.status, 401);
-    assert_eq!(password_login(&http, "anna", "old").await.status, 401);
-    assert_eq!(password_login(&http, "anna", "new").await.status, 200);
-    assert_eq!(served_document(&http, "anna").await.version, 4);
+    assert_eq!(password_login(&http, "alice", "new").await.status, 200);
+    assert_eq!(
+        served_document(&http, "alice").await.identity_key,
+        renewed.id()
+    );
     let contacts: Vec<String> =
         sqlx::query_scalar("SELECT name FROM inbox_contacts WHERE identity = $1")
             .bind(friend.id().to_vec())
             .fetch_all(&server.pool)
             .await
             .unwrap();
-    assert_eq!(contacts, ["anna"]);
+    assert_eq!(contacts, ["alice"]);
 }
