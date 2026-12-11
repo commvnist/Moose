@@ -120,9 +120,6 @@ fn signed(encoded: &str) -> Result<Signed, JsError> {
     Signed::decode(unb64(encoded)?.as_slice()).map_err(err)
 }
 
-/// A new device key for this browser, made before signing in so the
-/// session can name it. Returns JSON: `deviceSeed` and `deviceKey` (the
-/// public key), unpadded base64url.
 /// `text` as a QR code's SVG (level M, with its quiet zone), for a
 /// link another device opens.
 #[wasm_bindgen]
@@ -132,6 +129,9 @@ pub fn qr_svg(text: &str) -> Result<String, JsError> {
         .svg())
 }
 
+/// A new device key for this browser, made before signing in so the
+/// session can name it. Returns JSON: `deviceSeed` and `deviceKey` (the
+/// public key), unpadded base64url.
 #[wasm_bindgen]
 pub fn new_device() -> String {
     let device = SigningKey::generate();

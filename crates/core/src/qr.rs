@@ -16,13 +16,28 @@ pub enum QrError {
 /// quiet zone (4 modules on every side) is not included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QrCode {
-    pub version: u8,
-    pub size: usize,
-    pub mask: u8,
+    version: u8,
+    size: usize,
+    mask: u8,
     modules: Vec<bool>,
 }
 
 impl QrCode {
+    /// The symbol's version, 1 to 40.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// Modules on a side, without the quiet zone.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The data mask applied, 0 to 7.
+    pub fn mask(&self) -> u8 {
+        self.mask
+    }
+
     /// Whether the module at column `x`, row `y` is dark.
     ///
     /// # Panics

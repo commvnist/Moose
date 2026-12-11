@@ -177,12 +177,23 @@ fn the_svg_draws_each_dark_module_inside_a_quiet_zone() {
     let code = encode(b"hi").unwrap();
     let svg = code.svg();
     assert!(svg.contains("viewBox=\"0 0 29 29\""));
-    let darks = (0..21)
+    // Each square the path starts, as a module, is a dark module moved
+    // past the quiet zone.
+    let starts: std::collections::BTreeSet<(usize, usize)> = svg
+        .split('M')
+        .skip(1)
+        .map(|square| {
+            let (x, rest) = square.split_once(',').unwrap();
+            let y: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            (x.parse().unwrap(), y.parse().unwrap())
+        })
+        .collect();
+    let darks: std::collections::BTreeSet<(usize, usize)> = (0..21)
         .flat_map(|y| (0..21).map(move |x| (x, y)))
         .filter(|&(x, y)| code.dark(x, y))
-        .count();
-    assert_eq!(svg.matches("h1v1h-1z").count(), darks);
-    assert!(svg.contains("M4,4h1v1h-1z"));
+        .map(|(x, y)| (x + 4, y + 4))
+        .collect();
+    assert_eq!(starts, darks);
 }
 
 #[test]
@@ -198,5 +209,43 @@ fn version_information_sits_in_both_blocks_least_significant_bit_first() {
         let (column, row) = (i / 3, code.size - 11 + i % 3);
         assert_eq!(code.dark(column, row), bit, "bottom-left bit {i}");
         assert_eq!(code.dark(row, column), bit, "top-right bit {i}");
+    }
+}
+
+#[test]
+fn the_second_format_copy_matches_the_first() {
+    // ISO/IEC 18004 §7.9.1: bit i of the format information, least
+    // significant first, in each copy.
+    let code = encode(b"https://b.example/link#abc.def").unwrap();
+    let n = code.size;
+    let first = [
+        (8, 0),
+        (8, 1),
+        (8, 2),
+        (8, 3),
+        (8, 4),
+        (8, 5),
+        (8, 7),
+        (8, 8),
+        (7, 8),
+        (5, 8),
+        (4, 8),
+        (3, 8),
+        (2, 8),
+        (1, 8),
+        (0, 8),
+    ];
+    let second: Vec<(usize, usize)> = (0..8)
+        .map(|i| (n - 1 - i, 8))
+        .chain((n - 7..n).map(|y| (8, y)))
+        .collect();
+    for i in 0..15 {
+        let (a, b) = (first[i], second[i]);
+        assert_eq!(code.dark(b.0, b.1), code.dark(a.0, a.1), "format bit {i}");
+    }
+    // And the first copy is the format word of the mask chosen.
+    let bits = format_bits(code.mask);
+    for (i, &(x, y)) in first.iter().enumerate() {
+        assert_eq!(code.dark(x, y), (bits >> i) & 1 == 1, "first copy bit {i}");
     }
 }
