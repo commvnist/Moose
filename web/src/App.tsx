@@ -770,7 +770,9 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
   const [error, setError] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
   const [from] = useState(address);
-  const others = servers.filter((s) => s.host !== location.host);
+  // The identity goes only to a server whose community this account is
+  // known to be in: that server checks membership only once it holds it.
+  const others = servers.filter((s) => s.host !== location.host && s.member);
   function moveTo(host: string) {
     setError(null);
     if (!startMove(host)) {

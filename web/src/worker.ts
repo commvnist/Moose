@@ -258,6 +258,7 @@ function tabs(): ServerTab[] {
       connection: c.screen.connection,
       unread: c.unread,
       home: c.host === saved!.home,
+      member: !c.halted && !c.joining && c.screen.view?.member === true,
     }));
 }
 

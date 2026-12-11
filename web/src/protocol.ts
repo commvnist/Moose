@@ -260,6 +260,10 @@ export interface ServerTab {
   unread: boolean;
   /// The account lives here.
   home: boolean;
+  /// This device has heard, on this connection, that the account is a
+  /// member of the community here (not while joining, nor where the app
+  /// halted on meeting another community).
+  member: boolean;
 }
 
 /// Everything the page shows, pushed by the worker after each change:
