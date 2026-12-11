@@ -1052,11 +1052,11 @@ test.describe.serial("a community from its setup link", () => {
 
     // The call server never holds a frame key: none of the keys either
     // browser gave LiveKit is anywhere in the LiveKit server's memory, as
-    // bytes, hex or base64url, though its own API secret is.
+    // bytes, hex, base64 or base64url, though its own API secret is.
     const frameKeys = [owner, erin].flatMap((page) => page.evaluate(() => (globalThis as { __frameKeys?: string[] }).__frameKeys ?? []));
     const keys = [...new Set((await Promise.all(frameKeys)).flat())].map((hex) => Buffer.from(hex, "hex"));
     expect(keys.length).toBeGreaterThanOrEqual(4);
-    const forms = keys.flatMap((key) => [key, Buffer.from(key.toString("hex")), Buffer.from(key.toString("base64url"))]);
+    const forms = keys.flatMap((key) => [key, ...(["hex", "base64", "base64url"] as const).map((form) => Buffer.from(key.toString(form)))]);
     const [secret, ...held] = inLiveKitMemory([Buffer.from("e2e-livekit-secret-of-at-least-32-characters"), ...forms]);
     expect(secret).toBe(true);
     expect(held.filter(Boolean)).toHaveLength(0);
