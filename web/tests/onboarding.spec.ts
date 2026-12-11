@@ -1191,7 +1191,32 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("status")).toContainText("The new device is signed in", { timeout: 30_000 });
     await dialog.getByRole("button", { name: "Done" }).click();
 
+    // The new device names the account it was sent before using it, and
+    // still does after a reload. The home stores its document, but the
+    // answer is lost; after another reload it offers the same account
+    // again and finishes.
+    const sent = fresh.getByText(`Your other device sent the account bea@${DOMAIN_B}:${PORT_B}`);
+    await expect(sent).toBeVisible({ timeout: 30_000 });
+    await fresh.reload();
+    await expect(sent).toBeVisible({ timeout: 30_000 });
+    let puts = 0;
+    await context.route(
+      (url) => url.pathname === "/v1/account/identity",
+      async (route) => {
+        if (puts++ > 0) return route.continue();
+        const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+        expect(landed.status()).toBe(204);
+        await route.abort("connectionreset");
+      },
+    );
+    await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(fresh.getByRole("alert")).toContainText("Can't reach your server", { timeout: 30_000 });
+    await fresh.reload();
+    await expect(sent).toBeVisible({ timeout: 30_000 });
+    await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
+
     await expect(fresh.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    expect(puts).toBe(1);
     await expect(log(fresh).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
     await send(fresh, "Bea on a linked device");
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
@@ -1486,6 +1511,9 @@ test.describe.serial("a community from its setup link", () => {
 
     // Bea reads her recovery key from the banner her first browser shows.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    // Home shows the banner too: wait for the community's own, or the click
+    // can land on Home's just before it goes.
+    await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     const banner = bea.getByRole("region", { name: "Recovery key" });
     await expect(banner).toContainText("Save your recovery key, so you can lock out a lost device that someone else may be using.");
     await banner.getByRole("button", { name: "Show key" }).click();

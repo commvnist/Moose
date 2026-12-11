@@ -36,10 +36,16 @@ export type Request =
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
   /** Links this browser from a signed-in device: `linkStart` answers the
    * link and its QR code (SVG), `linkCode` the code to type there once
-   * that device opened the link, `linkFinish` settles once signed in. */
+   * that device opened the link, `linkFinish` the address of the account
+   * it sent. `linkUse` signs in to that account once the person confirmed
+   * it, `linkDecline` refuses it, and `linkKept` answers the address of
+   * one still kept (a sign-in whose answer was lost), or null. */
   | { op: "linkStart" }
   | { op: "linkCode" }
-  | { op: "linkFinish"; inviteCode?: string }
+  | { op: "linkFinish" }
+  | { op: "linkKept" }
+  | { op: "linkUse"; inviteCode?: string }
+  | { op: "linkDecline" }
   | { op: "linkCancel" }
   /** On a signed-in device: opens a new device's link (answers the
    * address it will sign in as), then sends the account once the code

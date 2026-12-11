@@ -207,6 +207,11 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
 
   useEffect(() => {
     passkeysLikely().then((likely) => setPassword((chosen) => chosen ?? !likely));
+    // A linked account whose sign-in didn't finish is offered again.
+    client
+      .request<{ address: string } | null>({ op: "linkKept" })
+      .then((kept) => kept && setLinkingHere(true))
+      .catch((e: Error) => console.warn("couldn't read a kept linked account", e));
   }, []);
 
   async function withPasskey() {
@@ -308,28 +313,37 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
 }
 
 /// Signs this browser in from a device that is: shows a link and its QR
-/// code to open there, then the code to type there, and signs in once the
-/// code matched.
+/// code to open there, then the code to type there, then the account that
+/// device sent, to confirm before signing in.
 function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone: () => void; onBack: () => void }) {
   const [shown, setShown] = useState<{ link: string; qr: string } | null>(null);
   const [code, setCode] = useState<string | null>(null);
+  const [account, setAccount] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let live = true;
     setShown(null);
     setCode(null);
+    setAccount(null);
     setError(null);
     (async () => {
+      const kept = await client.request<{ address: string } | null>({ op: "linkKept" });
+      if (!live) return;
+      if (kept) {
+        setAccount(kept.address);
+        return;
+      }
       const started = await client.request<{ link: string; qr: string }>({ op: "linkStart" });
       if (!live) return;
       setShown(started);
       const matched = await client.request<{ code: string }>({ op: "linkCode" });
       if (!live) return;
       setCode(matched.code);
-      await client.request({ op: "linkFinish", inviteCode });
-      if (live) onDone();
+      const sent = await client.request<{ address: string }>({ op: "linkFinish" });
+      if (live) setAccount(sent.address);
     })().catch((e: Error) => {
       if (live) setError(e.message);
     });
@@ -337,12 +351,51 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
       live = false;
       void client.request({ op: "linkCancel" });
     };
-    // A new attempt starts a new link; the others are fixed for this screen.
   }, [attempt]);
+
+  async function use() {
+    setError(null);
+    setBusy(true);
+    try {
+      await client.request({ op: "linkUse", inviteCode });
+      onDone();
+    } catch (e) {
+      setBusy(false);
+      setError((e as Error).message);
+      if (e instanceof WorkerError && e.code === "LINK_ENDED") setAccount(null);
+    }
+  }
+
+  async function decline() {
+    setBusy(true);
+    await client.request({ op: "linkDecline" }).catch(() => undefined);
+    setBusy(false);
+    setAttempt((n) => n + 1);
+  }
 
   return (
     <div className="stack sign-in">
-      {error ? (
+      {account ? (
+        <>
+          <p>
+            Your other device sent the account <strong>{account}</strong>. Sign in to it here?
+          </p>
+          <p className="muted">
+            Only if it is yours: someone who saw this device's link could send an account of theirs.
+          </p>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" onClick={() => void use()} disabled={busy}>
+            {busy ? "Signing in…" : error ? "Try again" : "Sign in"}
+          </button>
+          <button type="button" className="link" onClick={() => void decline()} disabled={busy}>
+            That isn't my account
+          </button>
+        </>
+      ) : error ? (
         <>
           <p role="alert" className="error">
             {error}
@@ -387,9 +440,11 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
       ) : (
         <p className="muted">Making a link…</p>
       )}
-      <button type="button" className="link" onClick={onBack}>
-        Back
-      </button>
+      {!busy && (
+        <button type="button" className="link" onClick={onBack}>
+          Back
+        </button>
+      )}
     </div>
   );
 }

@@ -2124,6 +2124,16 @@ interface PendingDevice {
   deviceKey: string;
   certificate: string | null;
   certified: string | null;
+  /** The account a signed-in device sent by linking, kept until this
+   * device is signed in to it or the person declines it: its session
+   * names this device, so once the home lists the device, only this
+   * session can finish the sign-in. */
+  linked?: LinkedAccount | null;
+}
+interface LinkedAccount {
+  token: string;
+  name: string;
+  vaultKey: string;
 }
 let signInDevice: PendingDevice | null = null;
 
@@ -2210,6 +2220,7 @@ let linking: Linking | null = null;
 /// swapped keys a 1 in 10,000 chance.
 const LINK_TRIES = 3;
 const LINK_GONE = "This link has expired or was used. Start again on the new device.";
+const LINK_GONE_CODE = "LINK_GONE";
 
 function linkEnded(link: Linking) {
   if (link.ended || linking !== link) throw new Problem("Linking was cancelled.");
@@ -2228,7 +2239,7 @@ async function relayPut(link: Linking, slot: number, data: string) {
   } catch {
     throw new Problem("Can't reach your server. Check your connection and try again.");
   }
-  if (response.status === 404 || response.status === 409) throw new Problem(LINK_GONE);
+  if (response.status === 404 || response.status === 409) throw new Problem(LINK_GONE, LINK_GONE_CODE);
   if (!response.ok) throw new Problem(`Your server answered ${response.status}. Start again on the new device.`);
 }
 
@@ -2289,22 +2300,63 @@ async function linkCode(): Promise<{ code: string }> {
   return { code: link_code(link.public, signedIn) };
 }
 
+/// The address a linked account signs in as.
+function linkedAddress(account: LinkedAccount): { address: string } {
+  return { address: `${account.name}@${location.host}` };
+}
+
 /// As the new device: waits for the account the signed-in device sends
-/// once the code matched, and signs in with it.
-async function linkFinish(inviteCode?: string) {
+/// once the code matched, and keeps it for the person to confirm: anyone
+/// who saw this device's link could answer it with an account of theirs.
+async function linkFinish(): Promise<{ address: string }> {
   const link = linking;
   if (link?.role !== "new" || !link.signedIn) throw new Problem("Start linking again.");
   const sealed = await relayGet(link, 3);
-  let account: { token: string; name: string; vaultKey: string };
+  let account: LinkedAccount;
   try {
-    account = JSON.parse(link_open_as_new_device(link.secret, sealed)) as typeof account;
+    account = JSON.parse(link_open_as_new_device(link.secret, sealed)) as LinkedAccount;
   } catch {
     throw new Problem(LINK_GONE);
   }
   linking = null;
   const device = await pendingDevice();
-  const items = await vaultItems(account.token);
+  if (device.linked) signOut(device.linked.token);
+  device.linked = account;
+  await keepPending();
+  return linkedAddress(account);
+}
+
+/// As the new device: the account a link sent that is still to be signed
+/// in to, as after a sign-in whose answer was lost.
+async function linkKept(): Promise<{ address: string } | null> {
+  signInDevice ??= (await store?.loadSigningIn<PendingDevice>()) ?? null;
+  return signInDevice?.linked ? linkedAddress(signInDevice.linked) : null;
+}
+
+/// As the new device: signs in to the account a link sent, once the
+/// person confirmed it. A failure keeps it, so trying again finishes.
+async function linkUse(inviteCode?: string) {
+  const device = await pendingDevice();
+  const account = device.linked;
+  if (!account) throw new Problem("Start linking again.");
+  const listed = await authed(account.token, "GET", "/v1/account/vault");
+  if (listed.status === 401) {
+    device.linked = null;
+    await keepPending();
+    throw new Problem("That sign-in has ended. Show a new link and link this device again.", "LINK_ENDED");
+  }
+  if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try again.`);
+  const items = ((await listed.json()) as { items: { item: string; ciphertext: string }[] }).items;
   await signInWith({ token: account.token, name: account.name }, device, account.vaultKey, items, inviteCode);
+}
+
+/// As the new device: refuses the account a link sent.
+async function linkDecline() {
+  const device = await pendingDevice();
+  if (!device.linked) return;
+  signOut(device.linked.token);
+  device.linked = null;
+  await keepPending();
 }
 
 /// As the signed-in device: takes the new device's link and sends this
@@ -2359,14 +2411,22 @@ async function linkConfirm(code: string) {
   const minted = await authed(saved.token, "POST", "/v1/account/sessions", { device_key: deviceKey });
   await refusal(minted);
   const session = (await minted.json()) as { token: string; name: string };
-  await relayPut(
-    link,
-    3,
-    link_seal_to_new_device(
-      link.newDevice,
-      JSON.stringify({ token: session.token, name: session.name, vaultKey: saved.vaultKey }),
-    ),
-  );
+  try {
+    await relayPut(
+      link,
+      3,
+      link_seal_to_new_device(
+        link.newDevice,
+        JSON.stringify({ token: session.token, name: session.name, vaultKey: saved.vaultKey }),
+      ),
+    );
+  } catch (e) {
+    // The relay surely kept nothing: end the session no one received. On
+    // any other failure it may have, so the session stays for the new
+    // device.
+    if (e instanceof Problem && e.code === LINK_GONE_CODE) signOut(session.token);
+    throw e;
+  }
   linking = null;
 }
 
@@ -2953,7 +3013,7 @@ async function serve(request: Request): Promise<unknown> {
         throw new Problem(
           hasPassword
             ? "This browser can't unlock your account with this passkey. Use your password instead."
-            : "This browser can't unlock your account with this passkey. Sign in on a browser that can, such as Chrome.",
+            : 'This browser can\'t unlock your account with this passkey. Choose "Use a signed-in device" below, or sign in on a browser that can, such as Chrome.',
           "NO_PRF",
         );
       }
@@ -3004,7 +3064,14 @@ async function serve(request: Request): Promise<unknown> {
     case "linkCode":
       return await linkCode();
     case "linkFinish":
-      await linkFinish(request.inviteCode);
+      return await linkFinish();
+    case "linkKept":
+      return await linkKept();
+    case "linkUse":
+      await linkUse(request.inviteCode);
+      return null;
+    case "linkDecline":
+      await linkDecline();
       return null;
     case "linkCancel":
       if (linking) linking.ended = true;
