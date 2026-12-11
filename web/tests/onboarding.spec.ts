@@ -1072,6 +1072,17 @@ test.describe.serial("a community from its setup link", () => {
     // A conversation's server that isn't Bea's home learns of it without
     // anyone reconnecting, from her first browser.
     await expect.poll(() => version(DB), { timeout: 30_000 }).toBe(String(before + 2));
+    // The community's log carries it too, so members drop the devices from
+    // their groups, whatever the removed devices do.
+    const removal = sql(
+      `${DB}_b`,
+      `SELECT encode(document, 'hex') FROM identities WHERE identity_key = decode('${beaKey}', 'hex')`,
+    );
+    await expect
+      .poll(() => sql(`${DB}_b`, `SELECT count(*) FROM governance_log WHERE position(decode('${removal}', 'hex') in entry) > 0`), {
+        timeout: 30_000,
+      })
+      .not.toBe("0");
 
     // Said after the removal: the tablet, back in touch, is turned away by
     // every server and finds itself removed, never showing it.

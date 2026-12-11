@@ -1382,4 +1382,25 @@ async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_n
         live(&other_unnamed).await,
         "another account's sessions stay"
     );
+
+    // Asked by a device whose session names none: its own session stays,
+    // other sessions naming none end.
+    let unnamed_asking = password_login(&http, "owner", "pw").await.body["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let without_tablet = comvoip_core::identity::next_document(&owner.identity, &next, |c| {
+        comvoip_core::identity::revoke_device(c, &tablet)
+    })
+    .unwrap();
+    assert_eq!(
+        put_identity(&http, &unnamed_asking, &without_tablet)
+            .await
+            .status,
+        204
+    );
+    assert!(!live(&tablet_token).await);
+    assert!(live(&unnamed_asking).await, "the asking session stays");
+    assert!(!live(&unnamed_later).await);
+    assert!(live(&laptop).await);
 }

@@ -698,21 +698,26 @@ async fn new_session(
 
 /// The account a bearer token signs in, renewing it for another 30 days.
 pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
+    let name: Option<String> = sqlx::query_scalar(
+        "UPDATE account_sessions SET expires_at = now() + make_interval(days => $2)
+         WHERE token_hash = $1 AND expires_at > now() RETURNING name",
+    )
+    .bind(bearer_hash(headers)?)
+    .bind(SESSION_DAYS)
+    .fetch_optional(pool)
+    .await?;
+    name.ok_or_else(Failure::not_signed_in)
+}
+
+/// The stored hash of the bearer token `headers` carry.
+fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(Failure::not_signed_in)?;
     let token = B64.decode(token).map_err(|_| Failure::not_signed_in())?;
-    let name: Option<String> = sqlx::query_scalar(
-        "UPDATE account_sessions SET expires_at = now() + make_interval(days => $2)
-         WHERE token_hash = $1 AND expires_at > now() RETURNING name",
-    )
-    .bind(Sha256::digest(&token).as_slice())
-    .bind(SESSION_DAYS)
-    .fetch_optional(pool)
-    .await?;
-    name.ok_or_else(Failure::not_signed_in)
+    Ok(Sha256::digest(&token).to_vec())
 }
 
 /// Parses a sign-in's optional device key.
@@ -1243,8 +1248,9 @@ pub async fn identity_put(
     .bind(document.version as i64)
     .execute(&mut *tx)
     .await?;
-    // A removal ends the removed devices' sessions here, and every session
-    // that names no device, since any of them could be the removed one's.
+    // A removal ends the removed devices' sessions here, and every other
+    // session that names no device, since any of them could be the removed
+    // one's, except the one asking: a device removing another is not it.
     let revoked: Vec<Vec<u8>> = document
         .revoked
         .difference(&current.revoked)
@@ -1253,10 +1259,12 @@ pub async fn identity_put(
     if !revoked.is_empty() {
         sqlx::query(
             "DELETE FROM account_sessions
-             WHERE name = $1 AND (device_key IS NULL OR device_key = ANY($2))",
+             WHERE name = $1
+               AND (device_key = ANY($2) OR (device_key IS NULL AND token_hash <> $3))",
         )
         .bind(&name)
         .bind(&revoked)
+        .bind(bearer_hash(&headers)?)
         .execute(&mut *tx)
         .await?;
     }

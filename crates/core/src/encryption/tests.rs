@@ -225,6 +225,39 @@ fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permiss
     assert!(!readers.devices.contains_key(&bob.device_key()));
 }
 
+#[test]
+fn a_device_a_newer_logged_document_revokes_is_no_reader() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let phone = SigningKey::generate().public();
+    let certificate = issue_device_certificate(&bob.identity, phone, "Phone", 2);
+    let listing = crate::identity::next_document(&bob.identity, &bob.document(), |c| {
+        crate::identity::add_device(c, &certificate)
+    })
+    .unwrap();
+    let update = |document: &Signed| {
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document.clone()),
+        })
+    };
+    log.by(&bob, update(&listing));
+    assert_eq!(log.readers(channel).devices.get(&phone), Some(&bob.id()));
+
+    let revoking = crate::identity::next_document(&bob.identity, &listing, |c| {
+        crate::identity::revoke_device(c, &phone)
+    })
+    .unwrap();
+    log.by(&bob, update(&revoking));
+    let readers = log.readers(channel);
+    assert!(
+        !readers.devices.contains_key(&phone),
+        "the removed device reads no more"
+    );
+    assert_eq!(readers.devices.get(&bob.device_key()), Some(&bob.id()));
+}
+
 // -- Groups -------------------------------------------------------------------
 
 #[test]

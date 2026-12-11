@@ -1769,6 +1769,25 @@ async function authed(token: string, method: string, path: string, body?: unknow
   }
 }
 
+/// Stores `document`, the account's next identity document, at its home.
+/// When another device stored a version first (409), `again` makes the
+/// change on top of the home's newest: a document to store in its place,
+/// or null when that one already has the change. Returns what the home
+/// holds once done.
+async function storeDocument(token: string, document: string, again: (current: string) => string | null): Promise<string> {
+  for (let attempt = 0; ; attempt++) {
+    const put = await authed(token, "PUT", "/v1/account/identity", { document });
+    if (put.ok) return document;
+    const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
+    if (put.status !== 409 || !answer?.current || attempt >= 3) {
+      throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try again.`);
+    }
+    const next = again(answer.current);
+    if (next === null) return answer.current;
+    document = next;
+  }
+}
+
 /// Ends a session that unlocked nothing, so the home keeps no session for
 /// a device it never lists.
 function signOut(token: string) {
@@ -1824,20 +1843,11 @@ async function signInWith(
       await keepPending();
       document = added.document;
     }
-    for (let attempt = 0; ; attempt++) {
-      const put = await authed(session.token, "PUT", "/v1/account/identity", { document });
-      if (put.ok) break;
-      const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
-      if (put.status !== 409 || !answer?.current || attempt >= 3) {
-        throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try signing in again.`);
-      }
-      // Another device changed the account meanwhile: add this one to that.
-      if (listed(answer.current)) {
-        document = answer.current;
-        break;
-      }
-      document = with_device(kept.identitySeed, answer.current, pending.certificate);
-    }
+    // Another device may change the account meanwhile: add this one to that.
+    const issued = pending.certificate;
+    document = await storeDocument(session.token, document, (newest) =>
+      listed(newest) ? null : with_device(kept.identitySeed, newest, issued),
+    );
   }
   const certificate = pending.certificate;
   const host = location.host;
@@ -2286,21 +2296,15 @@ async function serve(request: Request): Promise<unknown> {
       if (!saved) return null;
       const keys = keysOf(saved);
       if (request.device === public_key_of(keys.deviceSeed)) throw new Problem("This is the device you're using.");
-      const gone = (d: string) => !info(d).devices.some((x) => x.device === request.device);
-      let current = (await homeDocument(homeName(saved))) ?? keys.document;
-      let document = gone(current) ? current : without_device(keys.identitySeed, current, request.device);
-      for (let attempt = 0; document !== current; attempt++) {
-        const put = await account("PUT", "/v1/account/identity", { document });
-        if (put.ok) break;
-        const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
-        if (put.status !== 409 || !answer?.current || attempt >= 3) {
-          throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try again.`);
-        }
-        // Another device changed the account meanwhile: remove it from that.
-        current = answer.current;
-        document = gone(current) ? current : without_device(keys.identitySeed, current, request.device);
-      }
-      await adopt(document);
+      if (!saved.token) throw new Problem("Sign in again on this device to change your devices.");
+      const remove = (current: string) =>
+        info(current).devices.some((x) => x.device === request.device)
+          ? without_device(keys.identitySeed, current, request.device)
+          : null;
+      const current = (await homeDocument(homeName(saved))) ?? keys.document;
+      const first = remove(current);
+      // Another device may change the account meanwhile: remove it from that.
+      await adopt(first === null ? current : await storeDocument(saved.token, first, remove));
       return null;
     }
     case "settings": {

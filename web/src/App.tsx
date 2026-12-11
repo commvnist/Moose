@@ -1903,7 +1903,7 @@ function Friends({ home }: { home: HomeScreen }) {
                     aria-label={`Remove ${d.label || "Unnamed device"}`}
                     title="Remove device"
                     onClick={() => {
-                      const name = d.label || "this device";
+                      const name = d.label || "Unnamed device";
                       if (confirm(`Remove ${name} from your account? It's signed out everywhere and deletes what it kept.`)) {
                         void run(() => client.request({ op: "removeDevice", device: d.device }));
                       }
