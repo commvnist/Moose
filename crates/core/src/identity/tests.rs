@@ -432,3 +432,51 @@ fn past_the_most_revoked_keys_the_oldest_are_dropped() {
         "the first-listed key went, order kept"
     );
 }
+
+#[test]
+fn a_key_change_moves_the_identity_to_a_document_listing_only_the_new_device() {
+    let f = Fixture::new();
+    let current = f.document(&f.identity, 3, vec![]);
+    let new_identity = SigningKey::generate();
+    let new_device = SigningKey::generate();
+    let certificate = issue_device_certificate(&new_identity, new_device.public(), "Phone", 200);
+    let (statement, document) =
+        rotate_identity(&f.recovery, &current, &new_identity, &certificate, 200).unwrap();
+
+    let mut known = KnownIdentity::first_seen(&current).unwrap();
+    assert_eq!(
+        known.offer_rotation(&statement).unwrap(),
+        Change::Rotated {
+            old: f.identity.public(),
+            new: new_identity.public()
+        }
+    );
+    known.offer_document(&document).unwrap();
+    let moved = known.document();
+    assert_eq!(moved.identity_key, new_identity.public());
+    assert_eq!(
+        (moved.address.clone(), moved.version),
+        (f.address.clone(), 4)
+    );
+    assert_eq!(moved.display_name, "Alice");
+    let devices: Vec<_> = moved.devices.iter().map(|d| d.device_key).collect();
+    assert_eq!(devices, vec![new_device.public()]);
+    assert!(moved.revoked.contains(&f.device.public()));
+}
+
+#[test]
+fn a_key_change_needs_the_recovery_key_the_document_names() {
+    let f = Fixture::new();
+    let current = f.document(&f.identity, 1, vec![]);
+    let new_identity = SigningKey::generate();
+    let certificate =
+        issue_device_certificate(&new_identity, SigningKey::generate().public(), "Phone", 200);
+    let refused = rotate_identity(
+        &RecoveryKey::generate(),
+        &current,
+        &new_identity,
+        &certificate,
+        200,
+    );
+    assert!(matches!(refused, Err(IdentityError::NotRecoveryKey)));
+}

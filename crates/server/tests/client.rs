@@ -3262,3 +3262,119 @@ async fn a_device_left_without_a_call_group_does_not_poll_for_one() {
         "{read} reads of call commits in 5 s without a group"
     );
 }
+
+/// Alice's key change made on a new device: its keys, and the statement
+/// her recovery key signed.
+fn changed_keys(alice: &Person) -> (Keys, Signed) {
+    let identity = SigningKey::generate();
+    let device = SigningKey::generate();
+    let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
+    let (statement, document) = comvoip_core::identity::rotate_identity(
+        &alice.recovery,
+        &alice.document(1, vec![]),
+        &identity,
+        &certificate,
+        now_ms() / 1000,
+    )
+    .unwrap();
+    (
+        Keys {
+            identity,
+            device,
+            document,
+            certificate,
+        },
+        statement,
+    )
+}
+
+#[tokio::test]
+async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    owner_peer.send(general, "before the change").await;
+    alongside(&mut owner_peer, laptop.text(general, "before the change")).await;
+
+    let (keys, statement) = changed_keys(&alice);
+    let new_key = keys.identity.public();
+    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, moved.ready(general)),
+    )
+    .await;
+    let c = moved.engine.community().unwrap();
+    assert!(c.is_member(&new_key));
+    assert!(!c.is_member(&alice.id()));
+    // The old device hears that its keys were changed.
+    laptop.until(|e| matches!(e, Event::KeysChanged)).await;
+    assert!(
+        !owner_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::KeysChanged))
+    );
+
+    // The new device reads what follows, and history by keyring.
+    owner_peer
+        .engine
+        .send_text(general, "after the change", now_ms());
+    let (_, got) = tokio::join!(
+        owner_peer.text(general, "after the change"),
+        moved.text(general, "after the change")
+    );
+    assert_eq!(got.sender, owner.id());
+    let old = alongside(&mut owner_peer, moved.text(general, "before the change")).await;
+    assert!(old.history);
+    laptop.run_for(Duration::from_secs(2)).await;
+    assert!(
+        !laptop
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "after the change"))
+    );
+
+    // The server moved her network to the new key.
+    let presence: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT identity_key FROM member_presence WHERE space = 0 AND identity_key = ANY($1)",
+    )
+    .bind(vec![alice.id().to_vec(), new_key.to_vec()])
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(presence, vec![new_key.to_vec()]);
+}
+
+#[tokio::test]
+async fn a_key_change_beaten_by_another_entry_is_signed_again_on_the_new_head() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let (keys, statement) = changed_keys(&alice);
+    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    moved.double.short_heads.set(1);
+    alongside(&mut owner_peer, moved.ready(general)).await;
+    assert!(moved.engine.is_member());
+    assert!(
+        !moved
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::AdmissionRefused { .. }))
+    );
+}
+
+#[tokio::test]
+async fn a_key_change_with_a_statement_for_someone_else_is_refused() {
+    let (server, _owner, _owner_peer, _) = set_up().await;
+    let alice = Person::new();
+    // Alice was never a member here: nothing moves.
+    let (keys, statement) = changed_keys(&alice);
+    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    moved
+        .until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await;
+    assert!(!moved.engine.is_member());
+}

@@ -398,6 +398,47 @@ pub fn verify_document(signed: &Signed) -> Result<Document, IdentityError> {
 // ---------------------------------------------------------------------------
 // Recovery statements
 
+/// A key change: `recovery` moves the identity whose document is
+/// `current` to `new_identity`, whose first document keeps the address,
+/// display name and recovery key, lists only the device `certificate`
+/// (issued by `new_identity`) and revokes every device `current` listed.
+/// Returns the signed `RotationStatement` and that document. Fails with
+/// [`IdentityError::NotRecoveryKey`] when `recovery` isn't the one
+/// `current` names.
+pub fn rotate_identity(
+    recovery: &RecoveryKey,
+    current: &Signed,
+    new_identity: &SigningKey,
+    certificate: &Signed,
+    now: u64,
+) -> Result<(Signed, Signed), IdentityError> {
+    let document = verify_document(current)?;
+    if document.recovery.sign_key != recovery.signing_key().public() {
+        return Err(IdentityError::NotRecoveryKey);
+    }
+    let body: IdentityDocument = decode(&current.body)?;
+    let mut content = DocumentContent {
+        recovery: recovery.public(),
+        address: document.address,
+        display_name: document.display_name,
+        devices: Vec::new(),
+        revoked: body
+            .revoked_devices
+            .iter()
+            .map(|k| PublicKey::from_bytes(k))
+            .collect::<Result<Vec<_>, _>>()?,
+        version: document.version + 1,
+    };
+    for device in &document.devices {
+        revoke_device(&mut content, &device.device_key);
+    }
+    add_device(&mut content, certificate);
+    let next = sign_document(new_identity, &content);
+    verify_document(&next)?;
+    let statement = sign_rotation(recovery, document.identity_key, new_identity.public(), now);
+    Ok((statement, next))
+}
+
 pub fn sign_rotation(recovery: &RecoveryKey, old: PublicKey, new: PublicKey, now: u64) -> Signed {
     let statement = RotationStatement {
         old_identity_key: old.to_vec(),

@@ -917,6 +917,34 @@ impl CommunityService {
             Effect::MemberJoined(member) if member == author => {
                 record_presence(&mut tx, self.space, member, ip).await?;
             }
+            Effect::IdentityRotated { old, new } => {
+                // The member's network and attestations go with the key:
+                // the network to the new key (taken afresh when the new
+                // key submitted the change), the old key's attestations
+                // dropped, since it attests nothing now.
+                let (old, new) = (old.as_bytes().as_slice(), new.as_bytes().as_slice());
+                sqlx::query("DELETE FROM member_presence WHERE space = $2 AND identity_key = $1")
+                    .bind(new)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE member_presence SET identity_key = $2 WHERE space = $3 AND identity_key = $1",
+                )
+                .bind(old)
+                .bind(new)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
+                    .bind(old)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                if new == author.as_bytes().as_slice() {
+                    record_presence(&mut tx, self.space, author, ip).await?;
+                }
+            }
             Effect::MessageDeleted {
                 channel,
                 message_id,

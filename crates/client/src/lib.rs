@@ -140,6 +140,11 @@ pub enum Intent {
     },
     /// Join with an invite's secret code.
     Join { invite_code: Vec<u8> },
+    /// Take over the membership of the identity this one replaces:
+    /// `statement` is the `RotationStatement` its recovery key signed,
+    /// moving that identity's key to this one, whose document lists this
+    /// device. Submitted as a `RotateIdentity` entry, signed by the new key.
+    Rotate { statement: Signed },
     /// Found a conversation in a space this identity made (see
     /// [`Engine::create_space`]): one text channel named `name`, and an
     /// invite for each `(identity, code)` that only that identity may use.
@@ -167,6 +172,10 @@ pub enum Event {
     OwnDocument {
         document: Signed,
     },
+    /// A log moved this identity's key to another, by a statement its
+    /// recovery key signed: the account's keys were changed on another
+    /// device, and this device holds keys nothing accepts any more.
+    KeysChanged,
     /// The server refused this device's sign-in as revoked. Only a
     /// signed document can show that (the app reads its home's), so it is
     /// a reason to look, not proof.
@@ -1071,7 +1080,7 @@ impl Engine {
                     space: created.space,
                 })
             }
-            (Pending::Head, Reply::Head(head)) => self.join_at(head),
+            (Pending::Head, Reply::Head(head)) => self.admit_at(head),
             (Pending::Entries, Reply::Entries(e)) => self.entries(e),
             (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
                 self.submitting = false;
@@ -1191,7 +1200,12 @@ impl Engine {
                 self.submitting = false;
                 if matches!(
                     open_change(&entry),
-                    Some(Change::Found(_) | Change::Join(_) | Change::UpdateIdentity(_))
+                    Some(
+                        Change::Found(_)
+                            | Change::Join(_)
+                            | Change::UpdateIdentity(_)
+                            | Change::RotateIdentity(_)
+                    )
                 ) {
                     // The key packages it carried were never stored.
                     self.published = false;
@@ -1215,8 +1229,10 @@ impl Engine {
                     self.retried = true;
                     self.changes.push_front(change);
                     self.fetch_entries();
-                } else if matches!(open_change(&entry), Some(Change::Join(_)))
-                    && !self.member
+                } else if matches!(
+                    open_change(&entry),
+                    Some(Change::Join(_) | Change::RotateIdentity(_))
+                ) && !self.member
                     && !self.retried
                     && code == ErrorCode::StaleHead
                 {
@@ -1229,7 +1245,7 @@ impl Engine {
                     self.changes.clear();
                     let admission = matches!(
                         open_change(&entry),
-                        Some(Change::Join(_) | Change::Found(_))
+                        Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
                     );
                     if admission && !self.member {
                         let message = if code == ErrorCode::StaleHead {
@@ -1411,7 +1427,9 @@ impl Engine {
             Intent::Start { .. } => self.events.push(Event::AdmissionRefused {
                 message: "This conversation was already set up.".into(),
             }),
-            Intent::Join { .. } => self.request(Pending::Head, Request::GetHead(pb::GetHead {})),
+            Intent::Join { .. } | Intent::Rotate { .. } => {
+                self.request(Pending::Head, Request::GetHead(pb::GetHead {}))
+            }
             Intent::SignIn => {}
         }
     }
@@ -1427,10 +1445,19 @@ impl Engine {
             .is_some_and(|pinned| pinned.as_slice() != root)
     }
 
-    /// Signs the Join on top of the head the server gave.
-    fn join_at(&mut self, head: pb::Head) {
-        let Intent::Join { invite_code } = self.intent.clone() else {
-            return;
+    /// Signs the Join, or the RotateIdentity, on top of the head the
+    /// server gave.
+    fn admit_at(&mut self, head: pb::Head) {
+        let change = match self.intent.clone() {
+            Intent::Join { invite_code } => Change::Join(pb::Join {
+                invite_code,
+                identity_document: Some(self.keys.document.clone()),
+            }),
+            Intent::Rotate { statement } => Change::RotateIdentity(pb::RotateIdentity {
+                statement: Some(statement),
+                new_document: Some(self.keys.document.clone()),
+            }),
+            _ => return,
         };
         if self.wrong_root(&head.root_hash) {
             self.wrong_community = true;
@@ -1446,10 +1473,7 @@ impl Engine {
             head.sequence + 1,
             Some(previous),
             self.now,
-            Change::Join(pb::Join {
-                invite_code,
-                identity_document: Some(self.keys.document.clone()),
-            }),
+            change,
         );
         self.submit(entry, String::new());
     }
@@ -1458,7 +1482,12 @@ impl Engine {
     /// entry is what makes the device a reader.
     fn submit(&mut self, entry: Signed, claim_token: String) {
         let key_packages = match open_change(&entry) {
-            Some(Change::Found(_) | Change::Join(_) | Change::UpdateIdentity(_)) => {
+            Some(
+                Change::Found(_)
+                | Change::Join(_)
+                | Change::UpdateIdentity(_)
+                | Change::RotateIdentity(_),
+            ) => {
                 self.published = true;
                 self.key_packages()
             }
@@ -1733,6 +1762,11 @@ impl Engine {
         };
         self.log.push(entry.clone());
         self.offer_logged_document(entry);
+        if let Effect::IdentityRotated { old, .. } = &effect
+            && *old == self.identity()
+        {
+            self.events.push(Event::KeysChanged);
+        }
         if let Effect::MessageDeleted {
             channel,
             message_id,

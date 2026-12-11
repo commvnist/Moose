@@ -167,6 +167,48 @@ pub fn add_this_device(
     .to_string())
 }
 
+/// A key change for the identity whose document is `document`, with the
+/// recovery key `recovery` as the person typed it: a new identity key and
+/// a new device key for this browser, certified with `label`. Returns JSON:
+/// `identitySeed`, `deviceSeed`, `certificate`, `document` (the new
+/// identity's first document, listing only this device) and `statement`
+/// (the `RotationStatement`), encoded and signed. Fails with "That isn't
+/// your recovery key." for a key that doesn't parse or isn't this
+/// identity's.
+#[wasm_bindgen]
+pub fn change_keys(
+    document: &str,
+    recovery: &str,
+    label: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let wrong = || JsError::new("That isn't your recovery key.");
+    let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
+    let identity = SigningKey::generate();
+    let device = SigningKey::generate();
+    let now = (now_ms / 1000.0) as u64;
+    let certificate = issue_device_certificate(&identity, device.public(), label, now);
+    let (statement, next) = comvoip_core::identity::rotate_identity(
+        &recovery,
+        &signed(document)?,
+        &identity,
+        &certificate,
+        now,
+    )
+    .map_err(|e| match e {
+        comvoip_core::identity::IdentityError::NotRecoveryKey => wrong(),
+        other => err(other),
+    })?;
+    Ok(json!({
+        "identitySeed": b64(&identity.to_seed()),
+        "deviceSeed": b64(&device.to_seed()),
+        "certificate": b64(&certificate.encode_to_vec()),
+        "document": b64(&next.encode_to_vec()),
+        "statement": b64(&statement.encode_to_vec()),
+    })
+    .to_string())
+}
+
 /// `document`'s next version, also listing the device `certificate`
 /// certifies: the same change applied again on top of a document another
 /// device stored first.
@@ -461,7 +503,9 @@ pub struct Session {
 impl Session {
     /// A session for the identity [`new_identity`] made, on `server`.
     /// `intent` is JSON: `{"found": {"claimToken", "name", "inviteCode"}}`,
-    /// `{"join": {"inviteCode"}}` or `{}` (sign in only), each with an
+    /// `{"join": {"inviteCode"}}`, `{"rotate": {"statement"}}` (take over
+    /// the membership of the identity a key change replaced; the statement
+    /// encoded, signed) or `{}` (sign in only), each with an
     /// optional `"root"`: the founding entry's hash the community must
     /// have. Codes and the root are base64url.
     #[wasm_bindgen(constructor)]
@@ -538,6 +582,10 @@ impl Session {
         } else if let Some(j) = intent.get("join") {
             Intent::Join {
                 invite_code: code(j)?,
+            }
+        } else if let Some(r) = intent.get("rotate") {
+            Intent::Rotate {
+                statement: signed(r["statement"].as_str().unwrap_or_default())?,
             }
         } else if let Some(s) = intent.get("start") {
             let invitees = s["invitees"]
@@ -891,6 +939,7 @@ fn event_json(event: &Event) -> Value {
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
+        Event::KeysChanged => json!({"type": "keysChanged"}),
         Event::OwnDocument { document } => {
             json!({"type": "ownDocument", "document": b64(&document.encode_to_vec())})
         }
