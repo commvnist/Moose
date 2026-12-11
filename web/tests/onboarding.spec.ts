@@ -1461,6 +1461,25 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Sunday instead?")).toBeVisible({
       timeout: 60_000,
     });
+    // Erin follows her friend to the new key: a group Bea starts now
+    // reaches her as a friend's, and Bea stays one friend of hers.
+    await home(bea);
+    await bea.getByRole("button", { name: "Start a group" }).click();
+    const group = bea.getByRole("dialog", { name: "Start a group" });
+    await group.getByLabel("Group name").fill("Movie night");
+    await group.getByLabel("Erin").check();
+    await group.getByRole("button", { name: "Start group" }).click();
+    await expect(group).toHaveCount(0, { timeout: 30_000 });
+    await say(bea, "Movie night", "Friday?");
+    await open(erin, /^Movie night/);
+    await expect(erin.getByRole("log", { name: "Messages in Movie night" }).getByText("Friday?")).toBeVisible({
+      timeout: 60_000,
+    });
+    await home(erin);
+    await erin.getByRole("button", { name: "Start a group" }).click();
+    const erinGroup = erin.getByRole("dialog", { name: "Start a group" });
+    await expect(erinGroup.getByLabel("Bea")).toHaveCount(1);
+    await erinGroup.getByRole("button", { name: "Cancel" }).click();
 
     // The tablet, back in touch, finds its account's keys changed, keeps
     // nothing, and never shows what was said after.

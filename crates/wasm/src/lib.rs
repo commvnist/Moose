@@ -990,6 +990,11 @@ fn event_json(event: &Event) -> Value {
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
+        Event::MemberKeysChanged { old, new } => json!({
+            "type": "memberKeysChanged",
+            "old": b64(old.as_bytes()),
+            "new": b64(new.as_bytes()),
+        }),
         Event::KeysChanged { statement } => {
             json!({"type": "keysChanged", "statement": b64(&statement.encode_to_vec())})
         }

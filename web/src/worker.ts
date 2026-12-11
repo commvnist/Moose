@@ -388,6 +388,7 @@ type EngineEvent =
   | { type: "ownDocument"; document: string }
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
+  | { type: "memberKeysChanged"; old: string; new: string }
   | CallEvent;
 
 /// Hands a call's event to the page, which holds LiveKit's room.
@@ -414,6 +415,9 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "keysChanged":
         void keysChangedElsewhere(event.statement);
+        break;
+      case "memberKeysChanged":
+        void follow(event.old, event.new);
         break;
       case "signedIn":
         screen.connection = "online";
@@ -853,6 +857,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "keysChanged":
         void keysChangedElsewhere(event.statement);
         break;
+      case "memberKeysChanged":
+        void follow(event.old, event.new);
+        break;
       case "signedIn":
         if (!event.member && s.restored && kept?.intent) {
           // Saved before the join landed: join again.
@@ -1181,6 +1188,37 @@ function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity
   void syncVault("friends");
 }
 
+/// A log moved `old`'s identity to the key `next`, by a statement the
+/// recovery key it knows for `old` signed: a friend (or someone asked)
+/// who changed keys stays one under the new key.
+async function follow(old: string, next: string) {
+  if (!saved) return;
+  const friend = present(saved.friends).find((f) => f.identity === old);
+  const ask = saved.asked[old];
+  if (!friend && !ask) return;
+  if (friend) {
+    const { identity: _i, addedAt: _a, removedAt: _r, ...fields } = friend;
+    saved.friends = JSON.parse(
+      mark_entry(JSON.stringify(saved.friends), "identity", old, false, Date.now(), "{}"),
+    ) as FriendEntry[];
+    setFriend(next, fields);
+    saved.dmsToStart = saved.dmsToStart.map((i) => (i === old ? next : i));
+  }
+  if (ask) {
+    delete saved.asked[old];
+    saved.asked[next] = ask;
+  }
+  await persist();
+  push();
+  try {
+    await allow(next, friend !== undefined);
+  } catch (error) {
+    console.warn("comvoip: a friend's new key isn't allowed to reach this inbox yet:", error);
+  }
+  // Items they sent from the new key that waited are taken now.
+  void syncInbox();
+}
+
 /// Makes `who` a friend. When the two asked each other, or one answered
 /// the other, the direct conversation goes on the home of whoever
 /// accepted, unless only the one who asked wanted it on theirs; with
@@ -1337,6 +1375,9 @@ async function inboxOnce() {
             joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind);
             await drop(id);
           }
+        } else if (present(saved.friends).some((f) => f.address === who.address)) {
+          // A friend's address with another key: perhaps they changed keys
+          // and this device hasn't seen it in a log yet. It waits.
         } else {
           // Only a friend's invite is taken.
           await drop(id);

@@ -3346,6 +3346,18 @@ async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
             .any(|e| matches!(e, Event::KeysChanged { .. }))
     );
 
+    // Members hear whose keys moved where, to follow a friend.
+    let old_key = alice.id();
+    owner_peer
+        .until(|e| matches!(e, Event::MemberKeysChanged { old, new } if *old == old_key && *new == new_key))
+        .await;
+    assert!(
+        !laptop
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::MemberKeysChanged { .. }))
+    );
+
     // The new device reads what follows, and history by keyring.
     owner_peer
         .engine

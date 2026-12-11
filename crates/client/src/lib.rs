@@ -180,6 +180,13 @@ pub enum Event {
     KeysChanged {
         statement: Signed,
     },
+    /// A log moved another member's identity key from `old` to `new`, by
+    /// a statement the recovery key the log knows for `old` signed: the
+    /// app follows a friend there.
+    MemberKeysChanged {
+        old: PublicKey,
+        new: PublicKey,
+    },
     /// The server refused this device's sign-in as revoked. Only a
     /// signed document can show that (the app reads its home's), so it is
     /// a reason to look, not proof.
@@ -1815,6 +1822,14 @@ impl Engine {
         };
         self.log.push(entry.clone());
         self.offer_logged_document(entry);
+        if let Effect::IdentityRotated { old, new } = &effect
+            && *old != self.identity()
+        {
+            self.events.push(Event::MemberKeysChanged {
+                old: *old,
+                new: *new,
+            });
+        }
         if let Effect::IdentityRotated { old, .. } = &effect
             && *old == self.identity()
             && let Some(Change::RotateIdentity(pb::RotateIdentity {
