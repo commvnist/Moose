@@ -46,14 +46,15 @@ export class Client {
     };
   }
 
-  request<T = unknown>(request: Request): Promise<T> {
+  /// Sends `request`, handing the worker `transfer` (a message port).
+  request<T = unknown>(request: Request, transfer: Transferable[] = []): Promise<T> {
     const id = this.next++;
     return new Promise<T>((resolve, reject) => {
       this.waiting.set(id, (reply) => {
         if (reply.ok) resolve(reply.value as T);
         else reject(new WorkerError(reply.message, reply.code));
       });
-      this.worker.postMessage({ id, request } satisfies Envelope);
+      this.worker.postMessage({ id, request } satisfies Envelope, transfer);
     });
   }
 

@@ -2,8 +2,26 @@
 // never sees a secret other than a passkey's PRF output, which only the
 // page can obtain and which it hands straight to the worker.
 
-/// What lets a new account in: the setup link's token or an invite code.
-export type Admission = { claimToken: string } | { inviteCode: string };
+import type { ConversationEntry, FriendEntry, ListEntry } from "./store";
+
+/// What lets this browser make an account here: the setup link's token, an
+/// invite, or, for a move, the identity another page of this account
+/// handed over (`moveTake`).
+export type Admission = { claimToken: string } | { inviteCode: string } | { move: true };
+
+/// What a moving account's page hands the new home's page: the identity
+/// and what its vault items hold, so the new home's page makes its own
+/// device and vault with them.
+export interface Handover {
+  identitySeed: string;
+  /// The identity's current document, base64url.
+  document: string;
+  /// When the account's keys last changed (the vault's identity item).
+  changedAt?: number;
+  list: ListEntry[];
+  friends: FriendEntry[];
+  conversations: ConversationEntry[];
+}
 
 export type Request =
   | { op: "init" }
@@ -40,6 +58,14 @@ export type Request =
    * it sent. `linkUse` signs in to that account once the person confirmed
    * it, `linkDecline` refuses it, and `linkKept` answers the address of
    * one still kept (a sign-in whose answer was lost), or null. */
+  /// Moving home. The two pages' workers talk over a message channel whose
+  /// ends the pages pass on, so the identity never reaches either page.
+  /// On the page of the account's current home: hands the identity over
+  /// on `port`, and takes the document the new home's page answers with.
+  | { op: "moveHandover"; port: MessagePort }
+  /// On the new home's page: takes what comes on `port`, sent by a page of
+  /// the origin `from`, and says which account it is.
+  | { op: "moveTake"; port: MessagePort; from: string }
   | { op: "linkStart" }
   | { op: "linkCode" }
   | { op: "linkFinish" }
@@ -332,6 +358,8 @@ export interface HomeScreen {
   dmsAtHome: boolean;
   /// The devices this account's identity document lists, oldest first.
   devices: { device: string; label: string; issuedAt: number; current: boolean }[];
+  /// This account's address, which names its home.
+  address: string;
   notice: string | null;
 }
 

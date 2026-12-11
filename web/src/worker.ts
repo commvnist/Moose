@@ -25,6 +25,8 @@ import init, {
   mark_server,
   merge_entries,
   merge_servers,
+  move_proof,
+  moved_document,
   new_device,
   new_identity,
   open_inbox_item,
@@ -35,6 +37,7 @@ import init, {
   vault_key,
   vault_open,
   vault_seal,
+  with_address,
   with_device,
   without_device,
   unwrap_for_passkey,
@@ -53,6 +56,7 @@ import type {
   ConversationScreen,
   Envelope,
   FriendRequest,
+  Handover,
   HomeScreen,
   PendingMessage,
   ReplyEnvelope,
@@ -1088,6 +1092,7 @@ function homeScreen(): HomeScreen | null {
     conversation,
     dmsAtHome: saved.dmsAtHome,
     devices: devices(saved),
+    address: info(keysOf(saved).document).address,
     notice: homeNotice,
   };
 }
@@ -2461,8 +2466,17 @@ async function signInWith(
     document: string;
     changedAt?: number;
   };
-  const current = (await homeDocument(session.name)) ?? kept.document;
+  let current = (await homeDocument(session.name)) ?? kept.document;
   const pending = device;
+  // The account moved elsewhere and is signing in at its old home: a
+  // move back, which makes this home its home again.
+  const address = `${session.name}@${location.hostname}`;
+  if (info(current).address !== address) {
+    const seed = kept.identitySeed;
+    current = await storeDocument(session.token, with_address(seed, current, address), (newest) =>
+      info(newest).address === address ? null : with_address(seed, newest, address),
+    );
+  }
   if (pending.certified !== null && pending.certified !== session.name) {
     // A passkey named another account than the device was certified for:
     // this session names that device, so start over with a new one.
@@ -2565,10 +2579,29 @@ function joinIntent(secret: string) {
   return { join: { inviteCode: code }, ...(root ? { root } : {}) };
 }
 
-function admissionBody(admission: Admission) {
+/// What admits an account named `name` here: a move's proof is signed
+/// for that name.
+function admissionBody(admission: Admission, name: string) {
+  if ("move" in admission) {
+    const handover = movingHandover();
+    const time = Math.floor(Date.now() / 1000);
+    return {
+      member_proof: {
+        document: handover.document,
+        signature: move_proof(handover.identitySeed, location.hostname, name, time * 1000),
+        time,
+      },
+    };
+  }
   return "claimToken" in admission
     ? { claim_token: admission.claimToken }
     : { invite_code: splitInvite(admission.inviteCode).code };
+}
+
+/// The name a new account here starts from: for a move, the account's
+/// name at its current home, so a move back finds its old account's name.
+function baseName(admission: Admission, displayName: string): string {
+  return "move" in admission ? info(movingHandover().document).address.split("@")[0] : displayName;
 }
 
 /// Tries `start` with the name suggested from `displayName`, then with
@@ -2598,7 +2631,12 @@ interface NewIdentity {
 
 /// The identity, its first vault items and the saved state for a new
 /// account named `name`.
-async function newAccount(displayName: string, name: string, admission: Admission, communityName?: string) {
+function newAccount(
+  displayName: string,
+  name: string,
+  admission: Exclude<Admission, { move: true }>,
+  communityName?: string,
+) {
   const host = location.host;
   const identityJson = new_identity(displayName, name, location.hostname, Date.now());
   const identity = JSON.parse(identityJson) as NewIdentity;
@@ -2648,6 +2686,126 @@ async function newAccount(displayName: string, name: string, admission: Admissio
     ...socialDefaults(),
   };
   return { identity, vaultKey, items, state };
+}
+
+// -- Moving home -------------------------------------------------------------
+
+/// On the new home's page: what the account's page handed over, and the
+/// port to answer on.
+let moving: { handover: Handover; from: string; port: MessagePort } | null = null;
+const MOVE_WAIT_MS = 30_000;
+
+function movingHandover(): Handover {
+  if (!moving) throw new Problem("Start the move again from your current server's app.");
+  return moving.handover;
+}
+
+/// On the account's page: hands the identity over on `port`. The move's
+/// document reaches this device as any other device's change does, through
+/// the log of the new home's community, of which it is a member.
+function handOver(port: MessagePort) {
+  if (!saved) throw new Problem("Sign in first.");
+  const keys = keysOf(saved);
+  const handover: Handover = {
+    identitySeed: keys.identitySeed,
+    document: keys.document,
+    changedAt: saved.keysChangedAt,
+    list: saved.list,
+    friends: saved.friends,
+    conversations: saved.conversations,
+  };
+  port.postMessage({ handover });
+  port.close();
+}
+
+/// On the new home's page: waits for the identity on `port`, from a page
+/// of `from`, and says which account it is.
+async function takeHandover(port: MessagePort, from: string): Promise<{ address: string; from: string }> {
+  const handover = await new Promise<Handover>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Problem("Your account's page didn't answer. Start the move again there.")), MOVE_WAIT_MS);
+    port.onmessage = (event: MessageEvent<{ handover?: Handover }>) => {
+      clearTimeout(timer);
+      if (event.data?.handover) resolve(event.data.handover);
+      else reject(new Problem("That isn't a ComVOIP account. Start the move again from your account's page."));
+    };
+  });
+  let current: DocumentInfo;
+  try {
+    current = info(handover.document);
+  } catch {
+    throw new Problem("That isn't a ComVOIP account. Start the move again from your account's page.");
+  }
+  if (public_key_of(handover.identitySeed) !== current.identity) {
+    throw new Problem("That isn't a ComVOIP account. Start the move again from your account's page.");
+  }
+  moving = { handover, from, port };
+  return { address: current.address, from };
+}
+
+/// The new home's account for a move, named `name`: this page's own device
+/// listed in the identity's next document, which names the new address,
+/// and a new vault key sealing what the old page handed over.
+function movedAccount(name: string) {
+  const { identitySeed, document, changedAt, list, friends, conversations } = movingHandover();
+  const host = location.host;
+  const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
+  const made = JSON.parse(
+    moved_document(identitySeed, device.deviceSeed, document, `${name}@${location.hostname}`, deviceLabel(), Date.now()),
+  ) as { certificate: string; document: string };
+  const vaultKey = vault_key();
+  const listed = present(list).some((e) => e.server === host);
+  const servers = listed ? list : [...list.filter((e) => e.server !== host), { server: host, addedAt: Date.now() }];
+  const seal = (item: string, value: unknown) => ({
+    item,
+    ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(JSON.stringify(value))),
+  });
+  const items = [
+    seal("identity", { identitySeed, document: made.document, ...(changedAt ? { changedAt } : {}) }),
+    seal("servers", servers),
+    seal("friends", friends),
+    seal("conversations", conversations),
+  ];
+  const root = servers.find((e) => e.server === host)?.root;
+  const state: Saved = {
+    home: host,
+    identity: JSON.stringify({
+      identitySeed,
+      deviceSeed: device.deviceSeed,
+      document: made.document,
+      certificate: made.certificate,
+    }),
+    // Signed in to this server's community, of which the move needs it
+    // to be a member; the list, friends and conversations come from the
+    // vault, as at a sign-in.
+    servers: { [host]: { snapshot: null, intent: JSON.stringify(root ? { root } : {}), inviteLink: null } },
+    list: [],
+    vaultKey,
+    token: null,
+    keysChangedAt: changedAt,
+    recovery: null,
+    recoveryMadeAt: 0,
+    ...socialDefaults(),
+  };
+  return { document: made.document, vaultKey, items, state };
+}
+
+/// Makes an account here: a new one, or for a move, the moving identity's.
+/// Returns the vault key, the items to store and the saved state.
+function accountFor(displayName: string, name: string, admission: Admission, communityName?: string) {
+  if ("move" in admission) return movedAccount(name);
+  const made = newAccount(displayName, name, admission, communityName);
+  return { ...made, document: made.identity.document };
+}
+
+/// After the account is made: a move's new home's page takes the vault's
+/// lists, as a sign-in does.
+function accountMade(admission: Admission) {
+  if (!("move" in admission) || !moving) return;
+  moving.port.close();
+  moving = null;
+  void syncList();
+  void syncVault("friends");
+  void syncVault("conversations");
 }
 
 /// This account's identity key, from its document.
@@ -2775,18 +2933,25 @@ async function serve(request: Request): Promise<unknown> {
     case "forget":
       forget(request.host);
       return null;
+    case "moveHandover":
+      handOver(request.port);
+      return null;
+    case "moveTake":
+      return takeHandover(request.port, request.from);
     case "passkeyStart": {
-      const [name, started] = await withFreeName(request.displayName, (name) =>
+      const admission = request.admission;
+      const displayName = "move" in admission ? info(movingHandover().document).displayName : request.displayName;
+      const [name, started] = await withFreeName(baseName(admission, displayName), (name) =>
         api<{ ceremony: string; options: unknown }>("/v1/account/passkey/register/start", {
           name,
-          display_name: request.displayName,
-          ...admissionBody(request.admission),
+          display_name: displayName,
+          ...admissionBody(admission, name),
         }),
       );
       passkeyCeremony = {
         ceremony: started.ceremony,
         name,
-        displayName: request.displayName,
+        displayName,
         admission: request.admission,
         communityName: request.communityName,
       };
@@ -2796,7 +2961,7 @@ async function serve(request: Request): Promise<unknown> {
       const c = passkeyCeremony;
       if (!c) throw new Problem("Start again: the sign-up was interrupted.");
       passkeyCeremony = null;
-      const made = await newAccount(c.displayName, c.name, c.admission, c.communityName);
+      const made = accountFor(c.displayName, c.name, c.admission, c.communityName);
       made.items.push({
         item: await passkeyWrapItem(request.credentialId),
         ciphertext: wrap_for_passkey(made.vaultKey, request.prfOutput, request.credentialId),
@@ -2804,26 +2969,28 @@ async function serve(request: Request): Promise<unknown> {
       const signedIn = await api<{ token: string }>("/v1/account/passkey/register/finish", {
         ceremony: c.ceremony,
         credential: request.credential,
-        account: { identity_document: made.identity.document, vault: made.items },
+        account: { identity_document: made.document, vault: made.items },
       });
       await finishAccount(made.state, signedIn);
+      accountMade(c.admission);
       return null;
     }
     case "passwordRegister": {
       const registration = new PasswordRegistration(request.password);
       try {
-        const [name, started] = await withFreeName(request.displayName, (name) =>
+        const admission = request.admission;
+        const [name, started] = await withFreeName(baseName(admission, request.displayName), (name) =>
           api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
             name,
             request: registration.request,
-            ...admissionBody(request.admission),
+            ...admissionBody(admission, name),
           }),
         );
         const finished = JSON.parse(registration.finish(request.password, started.response)) as {
           upload: string;
           exportKey: string;
         };
-        const made = await newAccount(request.displayName, name, request.admission, request.communityName);
+        const made = accountFor(request.displayName, name, admission, request.communityName);
         made.items.push({
           item: "wrap/password",
           ciphertext: wrap_for_password(made.vaultKey, finished.exportKey),
@@ -2831,9 +2998,10 @@ async function serve(request: Request): Promise<unknown> {
         const signedIn = await api<{ token: string }>("/v1/account/password/register/finish", {
           ceremony: started.ceremony,
           upload: finished.upload,
-          account: { identity_document: made.identity.document, vault: made.items },
+          account: { identity_document: made.document, vault: made.items },
         });
         await finishAccount(made.state, signedIn);
+        accountMade(admission);
       } finally {
         registration.free();
       }

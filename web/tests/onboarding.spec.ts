@@ -2,7 +2,7 @@
 // driven through the app as people use it. Passkeys come from Chromium's
 // virtual authenticator.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
@@ -1766,6 +1766,140 @@ test.describe.serial("a community from its setup link", () => {
     });
     await startGroup();
     await tabletContext.close();
+  });
+
+  test("an account moves its home to a server whose community it belongs to, from a page opened with its old home down", async ({
+    browser,
+  }) => {
+    // Ana's home is a third server this test starts and stops.
+    const portC = PORT + 2;
+    const domainC = "c.localhost";
+    const originC = `http://${domainC}:${portC}`;
+    const dbC = `${DB}_c`;
+    execFileSync("psql", [
+      process.env.COMVOIP_TEST_DATABASE_URL!,
+      "-qc",
+      `DROP DATABASE IF EXISTS ${dbC} WITH (FORCE)`,
+      "-c",
+      `CREATE DATABASE ${dbC}`,
+    ]);
+    const startC = async (): Promise<ChildProcess> => {
+      const server = spawn("../target/debug/comvoipd", ["serve"], {
+        env: {
+          ...process.env,
+          COMVOIP_DATABASE_URL: databaseUrl(dbC),
+          COMVOIP_DOMAIN: domainC,
+          COMVOIP_LISTEN: `127.0.0.1:${portC}`,
+          COMVOIP_WEB_ORIGIN: originC,
+          COMVOIP_WEB_DIR: "dist",
+        },
+        stdio: "ignore",
+      });
+      await expect
+        .poll(() => fetch(`http://127.0.0.1:${portC}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000 })
+        .toBe(true);
+      return server;
+    };
+    const stop = (server: ChildProcess) =>
+      new Promise<void>((done) => {
+        if (server.exitCode !== null) return done();
+        server.once("exit", () => done());
+        server.kill();
+      });
+    // The document a server serves for ana, as base64.
+    const served = (origin: string) =>
+      fetch(`${origin}/.well-known/comvoip/id/ana`).then(async (r) => (r.ok ? Buffer.from(await r.arrayBuffer()).toString("base64") : `${r.status}`));
+    let serverC = await startC();
+    try {
+      // Ana founds a community at her home, with the app kept by the
+      // browser, and joins Book club on the first server.
+      const context = await browser.newContext({ serviceWorkers: "allow" });
+      const ana = await context.newPage();
+      await ana.goto(setupLink(dbC, domainC, originC));
+      await ana.getByLabel("Community name").fill("Chess club");
+      await ana.getByLabel("What should people call you?").fill("Ana");
+      const password = ana.getByRole("button", { name: "Use a password instead" });
+      if (await password.isVisible()) await password.click();
+      await ana.getByLabel("Choose a password").fill("correct horse battery");
+      await ana.getByRole("button", { name: "Create community" }).click();
+      await expect(ana.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+      await expect
+        .poll(() => ana.evaluate(() => navigator.serviceWorker.controller !== null), { timeout: 30_000 })
+        .toBe(true);
+      const rail = ana.getByRole("navigation", { name: "Servers" });
+      await rail.getByRole("button", { name: "Add a server" }).click();
+      await ana.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
+      await ana.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+      await ana.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
+      await expect(ana.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+      await expect(log(ana).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
+      await send(ana, "ana says hi");
+      await expect(log(ana).getByText("ana says hi")).toBeVisible({ timeout: 30_000 });
+
+      // Her home goes down; the app still opens there, from what the
+      // browser kept, and the move starts from it.
+      await stop(serverC);
+      await ana.reload();
+      await rail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+      await ana.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+      await expect(ana.getByRole("region", { name: "Your home" })).toContainText("ana@c.localhost");
+      await ana.getByRole("button", { name: "Move home…" }).click();
+      const dialog = ana.getByRole("dialog", { name: "Move home" });
+      const [moving] = await Promise.all([
+        context.waitForEvent("page"),
+        dialog.getByRole("button", { name: "Make this my home" }).click(),
+      ]);
+      await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
+      await expect(moving.getByText("ana@c.localhost moves here from c.localhost")).toBeVisible();
+      await shot(moving, "20-move-here");
+      const instead = moving.getByRole("button", { name: "Use a password instead" });
+      if (await instead.isVisible()) await instead.click();
+      await moving.getByLabel("Choose a password").fill("correct horse battery staple");
+      await moving.getByRole("button", { name: "Move here" }).click();
+      await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+      expect(new URL(moving.url()).pathname).toBe("/");
+
+      // The page that handed the account over takes the moved document.
+      await expect(dialog.getByRole("status")).toContainText("It's ana@localhost now.", { timeout: 30_000 });
+      await dialog.getByRole("button", { name: "Done" }).click();
+
+      // The new home's device reads what was said before and talks; Book
+      // club's log names Ana's new address.
+      await expect(log(moving).getByText("ana says hi")).toBeVisible({ timeout: 60_000 });
+      await send(moving, "moved in");
+      await rail.getByRole("button", { name: /^Book club/ }).click();
+      await expect(log(ana).getByText("moved in")).toBeVisible({ timeout: 60_000 });
+      await expect(
+        moving.getByRole("complementary", { name: "Members" }).locator('button[title="ana@localhost"]'),
+      ).toBeVisible({ timeout: 30_000 });
+
+      // Back up, the old home is given the moved document when the page
+      // that kept it signs in there, and serves it.
+      serverC = await startC();
+      const moved = await served(ORIGIN);
+      await ana.reload();
+      await expect.poll(() => served(`http://127.0.0.1:${portC}`), { timeout: 30_000 }).toBe(moved);
+      await context.close();
+
+      // Signing in at the old home moves the account back: it serves a
+      // document naming it again.
+      const back = await browser.newContext();
+      const again = await back.newPage();
+      await again.goto(originC);
+      await expect(again.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+      const switcher = again.getByRole("button", { name: "Use your password instead" });
+      await expect(switcher.or(again.getByLabel("Your name here"))).toBeVisible();
+      if (await switcher.isVisible()) await switcher.click();
+      await again.getByLabel("Your name here").fill("ana");
+      await again.getByLabel("Password").fill("correct horse battery");
+      await again.getByRole("button", { name: "Sign in" }).click();
+      await expect(again.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
+      const naming = async () => Buffer.from(await served(`http://127.0.0.1:${portC}`), "base64").includes("ana@c.localhost");
+      await expect.poll(naming, { timeout: 30_000 }).toBe(true);
+      await back.close();
+    } finally {
+      await stop(serverC);
+    }
   });
 
   test("the app opens with no network from what the device kept, and a new release takes over when it can", async ({

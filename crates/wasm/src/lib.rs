@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_client::{Engine, Event, Intent, Keys, Notice, Trust};
 use comvoip_core::account::{Suite, VaultKey};
-use comvoip_core::address::{Address, suggest_name as suggest};
+use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::community::Id;
 use comvoip_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
@@ -226,6 +226,68 @@ pub fn add_this_device(
         "document": b64(&next.encode_to_vec()),
     })
     .to_string())
+}
+
+/// The document that moves the identity's home: `document`'s next version
+/// naming `address` and listing this browser's device `device_seed`,
+/// certified with `label`. Returns JSON: `certificate` and `document`,
+/// encoded and signed.
+#[wasm_bindgen]
+pub fn moved_document(
+    identity_seed: &str,
+    device_seed: &str,
+    document: &str,
+    address: &str,
+    label: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let identity = signing_key(identity_seed)?;
+    let device = signing_key(device_seed)?;
+    let address = Address::parse(address).map_err(err)?;
+    let certificate =
+        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
+    let next = next_document(&identity, &signed(document)?, |c| {
+        c.address = address;
+        add_device(c, &certificate)
+    })
+    .map_err(err)?;
+    Ok(json!({
+        "certificate": b64(&certificate.encode_to_vec()),
+        "document": b64(&next.encode_to_vec()),
+    })
+    .to_string())
+}
+
+/// `document`'s next version naming `address`: the account takes this
+/// home again, at a sign-in where its home's document names another.
+#[wasm_bindgen]
+pub fn with_address(identity_seed: &str, document: &str, address: &str) -> Result<String, JsError> {
+    let address = Address::parse(address).map_err(err)?;
+    let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
+        c.address = address
+    })
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
+/// The identity's move proof for making the server whose domain is `host`
+/// (as its addresses name it) its home under `name`, at
+/// `now_ms`: the signature, unpadded base64url.
+#[wasm_bindgen]
+pub fn move_proof(
+    identity_seed: &str,
+    host: &str,
+    name: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let host = Host::parse(host).map_err(err)?;
+    let signature = comvoip_core::account::sign_move_proof(
+        &signing_key(identity_seed)?,
+        &host,
+        name,
+        (now_ms / 1000.0) as u64,
+    );
+    Ok(b64(&signature))
 }
 
 /// A key change for the identity whose document is `document`, with the

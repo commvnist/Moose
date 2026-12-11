@@ -18,7 +18,7 @@ import {
   mayManage,
   type Community,
 } from "./Manage";
-import { domainOf, joinLink, parseHost, parseInvite, serverName } from "./links";
+import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import type {
   Admission,
   Channel,
@@ -43,6 +43,7 @@ type Route =
   | { page: "invite"; code: string }
   | { page: "join"; host: string; code: string }
   | { page: "link"; link: string }
+  | { page: "move" }
   | { page: "home" };
 
 function route(): Route {
@@ -52,6 +53,7 @@ function route(): Route {
   const host = parseHost(new URLSearchParams(location.search).get("server") ?? "");
   if (location.pathname === "/join" && fragment && host) return { page: "join", host, code: fragment };
   if (location.pathname === "/link" && fragment) return { page: "link", link: location.href };
+  if (location.pathname === "/move") return { page: "move" };
   return { page: "home" };
 }
 
@@ -66,6 +68,7 @@ export function App() {
   const [screen, setScreen] = useState<Screen | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
+  const [moved, setMoved] = useState(false);
   const here = useMemo(route, []);
 
   useEffect(() => {
@@ -127,6 +130,31 @@ export function App() {
         <p className="muted">Loading…</p>
       </Centered>
     );
+  }
+  if (here.page === "move") {
+    if (account && !moved) {
+      return (
+        <Centered>
+          <Logo />
+          <h1>This browser already has an account here</h1>
+          <p className="muted">
+            To move another account to {location.hostname}, use a browser that isn't signed in here, or remove this
+            device from its account first.
+          </p>
+        </Centered>
+      );
+    }
+    if (!account) {
+      return (
+        <MoveHere
+          onDone={() => {
+            forgetLink();
+            setMoved(true);
+            setAccount(true);
+          }}
+        />
+      );
+    }
   }
   if (account && screen) {
     return (
@@ -476,9 +504,15 @@ type Stage =
   | { step: "working" }
   | { step: "password"; reason: string };
 
-function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invite" }; onDone: () => void }) {
+/// What a new account here is made for: founding the community, joining
+/// it by invite, or moving an account (`address`, now at `from`) here.
+type Making = (Route & { page: "claim" | "invite" }) | { page: "moving"; address: string; from: string };
+
+function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const founding = route.page === "claim";
-  const admission: Admission = founding ? { claimToken: route.token } : { inviteCode: route.code };
+  const moving = route.page === "moving" ? route : null;
+  const admission: Admission =
+    route.page === "claim" ? { claimToken: route.token } : route.page === "invite" ? { inviteCode: route.code } : { move: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState("");
@@ -500,7 +534,7 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
 
   const name = displayName.trim();
   const community = communityName.trim();
-  const ready = name.length > 0 && (!founding || community.length > 0);
+  const ready = moving !== null || (name.length > 0 && (!founding || community.length > 0));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -565,7 +599,16 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
   return (
     <Centered>
       <Logo />
-      {founding ? (
+      {moving ? (
+        <>
+          <p className="eyebrow">Move your account</p>
+          <h1>Make {location.hostname} your home</h1>
+          <p className="muted">
+            {moving.address} moves here from {new URL(moving.from).hostname}. Your friends, servers and conversations
+            come along. Choose how you'll sign in here.
+          </p>
+        </>
+      ) : founding ? (
         <>
           <h1>Set up your community</h1>
           <p className="muted">Name it and say who you are. You can change both later.</p>
@@ -595,6 +638,7 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
             />
           </label>
         )}
+        {!moving && (
         <label>
           <span>What should people call you?</span>
           <input
@@ -607,6 +651,7 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
             autoComplete="nickname"
           />
         </label>
+        )}
         {passwordMode && (
           <label>
             <span>Choose a password</span>
@@ -634,9 +679,11 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
             ? "Waiting for your passkey…"
             : stage.step === "working"
               ? "Setting things up…"
-              : founding
-                ? "Create community"
-                : `Join${preview ? ` ${preview.name}` : ""}`}
+              : moving
+                ? "Move here"
+                : founding
+                  ? "Create community"
+                  : `Join${preview ? ` ${preview.name}` : ""}`}
         </button>
         {!passwordMode && !busy && (
           <button type="button" className="link" onClick={() => setUsePassword(true)}>
@@ -649,6 +696,153 @@ function Onboarding({ route, onDone }: { route: Route & { page: "claim" | "invit
       </p>
       {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} onSignedIn={onDone} />}
     </Centered>
+  );
+}
+
+/// The page a move opens at the new home: it asks the account's page that
+/// opened it for the identity, whose workers then talk directly, and makes
+/// the account here.
+function MoveHere({ onDone }: { onDone: () => void }) {
+  const [account, setAccount] = useState<{ address: string; from: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // One route for the form, whose effects run once per route.
+  const making = useMemo<Making | null>(() => account && { page: "moving", ...account }, [account]);
+  useEffect(() => {
+    const opener = window.opener as Window | null;
+    if (!opener) {
+      setError("Start a move from your account's page, under Home › Friends › Move home.");
+      return;
+    }
+    const listener = (event: MessageEvent<{ type?: string }>) => {
+      if (event.source !== opener || event.data?.type !== "comvoip-move" || !event.ports[0]) return;
+      window.removeEventListener("message", listener);
+      const port = event.ports[0];
+      client
+        .request<{ address: string; from: string }>({ op: "moveTake", port, from: event.origin }, [port])
+        .then(setAccount, (e: Error) => setError(e.message));
+    };
+    window.addEventListener("message", listener);
+    // Says only that this page is ready; the identity comes on a channel
+    // the opener makes, sent to this origin alone.
+    opener.postMessage({ type: "comvoip-move-ready" }, "*");
+    return () => window.removeEventListener("message", listener);
+  }, []);
+  if (error) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This move can't go on</h1>
+        <p className="muted">{error}</p>
+      </Centered>
+    );
+  }
+  if (!making) {
+    return (
+      <Centered>
+        <p className="muted">Waiting for your account…</p>
+      </Centered>
+    );
+  }
+  return <Onboarding route={making} onDone={onDone} />;
+}
+
+/// Starts a move to the server at `host` from this page: opens its page,
+/// and once that page says it is ready, hands this worker one end of a
+/// channel and that page the other, for the identity to cross. Returns
+/// false when the browser blocked the window.
+function startMove(host: string): boolean {
+  const origin = originOf(host);
+  const opened = window.open(`${origin}/move`, "_blank");
+  if (!opened) return false;
+  const listener = (event: MessageEvent<{ type?: string }>) => {
+    if (event.source !== opened || event.origin !== origin || event.data?.type !== "comvoip-move-ready") return;
+    window.removeEventListener("message", listener);
+    const channel = new MessageChannel();
+    void client.request({ op: "moveHandover", port: channel.port1 }, [channel.port1]);
+    opened.postMessage({ type: "comvoip-move" }, origin, [channel.port2]);
+  };
+  window.addEventListener("message", listener);
+  return true;
+}
+
+/// Moving this account to another server whose community it belongs to.
+function MoveHome({ address, servers, onClose }: { address: string; servers: ServerTab[]; onClose: () => void }) {
+  const [typed, setTyped] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
+  const [from] = useState(address);
+  const others = servers.filter((s) => s.host !== location.host);
+  function moveTo(host: string) {
+    setError(null);
+    if (!startMove(host)) {
+      setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
+      return;
+    }
+    setOpened(host);
+  }
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    const host = parseHost(typed.trim());
+    if (!host) {
+      setError("That isn't a server address. They look like chat.example.org.");
+      return;
+    }
+    moveTo(host);
+  }
+  if (address !== from) {
+    return (
+      <Dialog title="Move home" onClose={onClose}>
+        <p role="status">Your account moved. It's {address} now.</p>
+        <button className="primary" onClick={onClose}>
+          Done
+        </button>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog title="Move home" onClose={onClose}>
+      {opened ? (
+        <p role="status" className="muted">
+          Finish in the window that opened: choose how you'll sign in at {serverName(opened)}.
+        </p>
+      ) : (
+        <div className="stack">
+          <p className="muted">
+            Your account moves to a server whose community you're a member of. Your friends, servers and conversations
+            come along, and your devices follow.
+          </p>
+          {others.length > 0 && (
+            <ul className="people">
+              {others.map((s) => (
+                <li key={s.host}>
+                  <span className="who">
+                    <strong>{s.name ?? serverName(s.host)}</strong>
+                    <small className="muted">{serverName(s.host)}</small>
+                  </span>
+                  <button type="button" onClick={() => moveTo(s.host)}>
+                    Make this my home
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form onSubmit={submit} className="stack">
+            <label>
+              <span>Or another server's address</span>
+              <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="chat.example.org" />
+            </label>
+            <button type="submit" disabled={!typed.trim()}>
+              Move there
+            </button>
+          </form>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </Dialog>
   );
 }
 
@@ -1892,7 +2086,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
           />
         ) : (
-          <Friends home={home} />
+          <Friends home={home} servers={screen.servers} />
         )}
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
@@ -1933,7 +2127,8 @@ function ConversationPane({
   );
 }
 
-function Friends({ home }: { home: HomeScreen }) {
+function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) {
+  const [movingHome, setMovingHome] = useState(false);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -2135,6 +2330,19 @@ function Friends({ home }: { home: HomeScreen }) {
           </div>
           {linkingDevice && <LinkDevice onClose={() => setLinkingDevice(false)} />}
           {changingKeys && <ChangeKeys onClose={() => setChangingKeys(false)} />}
+        </section>
+        <section aria-label="Your home">
+          <h3>Your home</h3>
+          <p className="muted">
+            Your account is {home.address}. Its server keeps your sign-in and your saved lists. If you'd rather it lived
+            on another server you're a member of, move it there.
+          </p>
+          <div className="row">
+            <button type="button" onClick={() => setMovingHome(true)}>
+              Move home…
+            </button>
+          </div>
+          {movingHome && <MoveHome address={home.address} servers={servers} onClose={() => setMovingHome(false)} />}
         </section>
       </div>
     </div>
