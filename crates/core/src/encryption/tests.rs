@@ -226,7 +226,7 @@ fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permiss
 }
 
 #[test]
-fn a_device_a_newer_logged_document_revokes_is_no_reader() {
+fn a_device_a_newer_logged_document_lists_as_revoked_is_no_reader_though_certified() {
     let (owner, bob) = (Person::new(), Person::new());
     let mut log = Log::found(&owner);
     log.admit(&owner, &bob);
@@ -245,10 +245,10 @@ fn a_device_a_newer_logged_document_revokes_is_no_reader() {
     log.by(&bob, update(&listing));
     assert_eq!(log.readers(channel).devices.get(&phone), Some(&bob.id()));
 
-    let revoking = crate::identity::next_document(&bob.identity, &listing, |c| {
-        crate::identity::revoke_device(c, &phone)
-    })
-    .unwrap();
+    // The revoked list alone rules: this document keeps the phone's
+    // certificate, which revoking a device drops as well.
+    let revoking =
+        crate::identity::next_document(&bob.identity, &listing, |c| c.revoked.push(phone)).unwrap();
     log.by(&bob, update(&revoking));
     let readers = log.readers(channel);
     assert!(
