@@ -1456,8 +1456,11 @@ async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     assert_eq!(me(phone_token).await, 401);
     assert_eq!(me(minted).await, 401, "a session it made ends with it");
     assert_eq!(me(laptop.clone()).await, 200);
-    // And no session is made for a removed device.
-    let refused = mint(laptop, phone).await;
+    // And no session is made for a removed device, nor for one the
+    // document lists (which would outlive the asker's removal).
+    let refused = mint(laptop.clone(), phone).await;
+    assert_eq!(refused.status, 400, "{:?}", refused.body);
+    let refused = mint(laptop, owner.device.public()).await;
     assert_eq!(refused.status, 400, "{:?}", refused.body);
 }
 

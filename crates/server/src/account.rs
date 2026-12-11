@@ -1322,6 +1322,13 @@ pub async fn session_for_device(
             "That device was removed from this account.",
         ));
     }
+    // A device being linked is new: a session naming a listed device would
+    // outlive the removal of the device that asked for it.
+    if device.is_some_and(|d| known.document().devices.iter().any(|x| x.device_key == d)) {
+        return Err(Failure::bad_request(
+            "That device is already on this account.",
+        ));
+    }
     let token = new_session(&mut tx, &name, device).await?;
     tx.commit().await?;
     Ok(Json(SessionBody { token, name }))
