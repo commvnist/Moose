@@ -225,14 +225,32 @@ pub(crate) fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
 // -- Request and response bodies ------------------------------------------
 
 /// What allows creating an account here: an invite to this server's
-/// community, or the setup link's claim token.
+/// community, the setup link's claim token, or, for an identity moving its
+/// home here, proof that it is a member of this server's community.
 #[derive(Deserialize, Serialize, Debug, Default, Clone)]
 pub struct Admission {
     #[serde(default)]
     pub invite_code: Option<String>,
     #[serde(default)]
     pub claim_token: Option<String>,
+    #[serde(default)]
+    pub member_proof: Option<MemberProof>,
 }
+
+/// An identity's proof that it may make this server its home: its current
+/// document (protobuf, unpadded base64url), naming the home it has now,
+/// and its identity key's move-proof signature over this server, the
+/// account name asked for and `time` (seconds since the Unix epoch, within
+/// 5 minutes of this server's clock when registration starts).
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct MemberProof {
+    pub document: String,
+    pub signature: String,
+    pub time: u64,
+}
+
+/// How far a move proof's time may be from this server's clock.
+const MOVE_PROOF_SECONDS: u64 = 5 * 60;
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PasskeyRegisterStart {
@@ -495,12 +513,86 @@ enum Admitted {
     Claim,
     /// An invite, which makes at most as many accounts as it has uses.
     Invite { code_hash: Vec<u8>, max_uses: u32 },
+    /// A member of this server's community moving its home here: `known`
+    /// is what the community's log knows of the identity, with the
+    /// document the proof carried offered to it.
+    Member { known: Box<KnownIdentity> },
 }
 
-/// Checks that the request may create an account: a valid invite to this
-/// server's community, or the claim token while the server is unclaimed.
-/// `create_account` checks the counts again under a lock.
-async fn admit(app: &App, admission: &Admission) -> Result<Admitted, Failure> {
+fn not_a_member() -> Failure {
+    Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "You can only make a server your home if you're a member of its community.",
+    )
+}
+
+/// Whether a request starts or finishes registering: a move proof's time is
+/// judged when it starts, since finishing may take as long again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Start,
+    Finish,
+}
+
+/// Checks a move proof for `name`: the document verifies, its identity key
+/// signed this server, `name` and the time, the time is near this server's
+/// clock at the start, and the community's log lists the identity as a
+/// member and accepts the document as the identity's.
+async fn admit_member(
+    app: &App,
+    proof: &MemberProof,
+    name: &str,
+    stage: Stage,
+) -> Result<Admitted, Failure> {
+    let signed = Signed::decode(decode_b64(&proof.document)?.as_slice())
+        .map_err(|_| Failure::malformed())?;
+    let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
+    let signature = decode_b64(&proof.signature)?;
+    comvoip_core::account::verify_move_proof(
+        &document.identity_key,
+        &signature,
+        &app.config.domain,
+        name,
+        proof.time,
+    )
+    .map_err(|_| not_a_member())?;
+    if stage == Stage::Start && now_seconds().abs_diff(proof.time) > MOVE_PROOF_SECONDS {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "This device's clock is more than 5 minutes out. Correct it, then try again.",
+        ));
+    }
+    let mut known = app
+        .community
+        .member_identity(&document.identity_key)
+        .await
+        .ok_or_else(not_a_member)?;
+    match known.offer_document(&signed) {
+        Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
+        // Rotated away, another recovery key, or disputed: the log's member
+        // is not this document's holder.
+        Err(_) => return Err(not_a_member()),
+    }
+    Ok(Admitted::Member {
+        known: Box::new(known),
+    })
+}
+
+/// Checks that the request may create an account named `name`: a member's
+/// move proof, a valid invite to this server's community, or the claim
+/// token while the server is unclaimed. `create_account` checks the counts,
+/// and a move's existing account, again under a lock.
+async fn admit(
+    app: &App,
+    admission: &Admission,
+    name: &str,
+    stage: Stage,
+) -> Result<Admitted, Failure> {
+    if let Some(proof) = &admission.member_proof {
+        return admit_member(app, proof, name, stage).await;
+    }
     if let Some(token) = &admission.claim_token
         && app.community.claim_token_matches(token).await?
     {
@@ -531,13 +623,75 @@ async fn admit(app: &App, admission: &Admission) -> Result<Admitted, Failure> {
     ))
 }
 
-async fn name_taken(pool: &PgPool, name: &str) -> Result<bool, Failure> {
-    let taken: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE name = $1)")
-            .bind(name)
-            .fetch_one(pool)
-            .await?;
+/// Whether another account holds `name`; for a move, the moving
+/// identity's own old account here doesn't count, since a move back
+/// replaces it.
+async fn name_taken(
+    db: impl sqlx::PgExecutor<'_>,
+    name: &str,
+    admitted: &Admitted,
+) -> Result<bool, Failure> {
+    let own = match admitted {
+        Admitted::Member { known } => Some(known.document().identity_key.to_vec()),
+        _ => None,
+    };
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_accounts
+                        WHERE name = $1 AND identity_key IS DISTINCT FROM $2)",
+    )
+    .bind(name)
+    .bind(own)
+    .fetch_one(db)
+    .await?;
     Ok(taken)
+}
+
+/// For a move: the name of the identity's old account here, if it has one,
+/// to be replaced. Refuses when this server is the identity's home now, by
+/// the newest document known (the log's, the proof's or the stored one),
+/// since replacing the credentials of a current home is what a key change
+/// does, with the recovery key.
+async fn moving_from(
+    conn: &mut sqlx::PgConnection,
+    app: &App,
+    known: &KnownIdentity,
+) -> Result<Option<String>, Failure> {
+    let row: Option<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT a.name, i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.identity_key = $1",
+    )
+    .bind(known.document().identity_key.as_bytes().as_slice())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((name, stored)) = row else {
+        return Ok(None);
+    };
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let mut newest = known.clone();
+    let _ = newest.offer_document(&stored);
+    if *newest.document().address.host() == app.config.domain {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "You already have an account here. Sign in instead.",
+        ));
+    }
+    Ok(Some(name))
+}
+
+/// Refuses a name another account holds, and a move to this server when it
+/// is the identity's home now. Registration start runs it early; account
+/// creation runs it again under the admission lock.
+async fn check_free(app: &App, name: &str, admitted: &Admitted) -> Result<(), Failure> {
+    if let Admitted::Member { known } = admitted {
+        let mut conn = app.pool.acquire().await?;
+        moving_from(&mut conn, app, known).await?;
+    }
+    if name_taken(&app.pool, name, admitted).await? {
+        return Err(name_taken_failure());
+    }
+    Ok(())
 }
 
 fn name_taken_failure() -> Failure {
@@ -569,17 +723,28 @@ async fn create_account(
         )));
     }
     let items = parse_vault(&account.vault)?;
-    // Storing a verified identity document is harmless even if the account
-    // is then refused: the gateway stores the documents of everyone who
-    // signs in.
-    accept_document(&app.pool, &signed, None).await?;
+    if !matches!(admitted, Admitted::Member { .. }) {
+        // Storing a verified identity document is harmless even if the
+        // account is then refused: the gateway stores the documents of
+        // everyone who signs in. A move's is stored below, only once its
+        // checks pass, since it names this server as the identity's home.
+        accept_document(&app.pool, &signed, None).await?;
+    }
     let mut tx = app.pool.begin().await?;
     // One account creation at a time, so the counts below cannot race.
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(ADMISSION_LOCK)
         .execute(&mut *tx)
         .await?;
+    let mut replacing = None;
     match &admitted {
+        Admitted::Member { known } => {
+            replacing = moving_from(&mut tx, app, known).await?;
+            if name_taken(&mut *tx, name, &admitted).await? {
+                return Err(name_taken_failure());
+            }
+            store_moved(&mut tx, known, &signed).await?;
+        }
         Admitted::Claim => {
             let any: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts)")
                 .fetch_one(&mut *tx)
@@ -610,20 +775,47 @@ async fn create_account(
             }
         }
     }
-    let inserted = sqlx::query(
+    let opaque_record = match &way_in {
+        WayIn::Password(record) => Some(record.as_slice()),
+        WayIn::Passkey(_) => None,
+    };
+    if let Some(old) = &replacing {
+        // A move back: the old account takes the new name and way in, and
+        // loses its other ways in, its vault (sealed under a vault key the
+        // move replaced) and its sessions. Its inbox and contacts follow
+        // the rename.
+        sqlx::query(
+            "UPDATE home_accounts SET name = $2, user_handle = $3, opaque_record = $4 WHERE name = $1",
+        )
+        .bind(old)
+        .bind(name)
+        .bind(user_handle.as_bytes().as_slice())
+        .bind(opaque_record)
+        .execute(&mut *tx)
+        .await?;
+        for delete in [
+            "DELETE FROM passkeys WHERE name = $1",
+            "DELETE FROM vault_items WHERE name = $1",
+            "DELETE FROM account_sessions WHERE name = $1",
+        ] {
+            sqlx::query(delete).bind(name).execute(&mut *tx).await?;
+        }
+    }
+    let inserted = if replacing.is_some() {
+        1
+    } else {
+        sqlx::query(
         "INSERT INTO home_accounts (name, identity_key, user_handle, opaque_record) VALUES ($1, $2, $3, $4)
          ON CONFLICT DO NOTHING",
     )
     .bind(name)
     .bind(document.identity_key.as_bytes().as_slice())
     .bind(user_handle.as_bytes().as_slice())
-    .bind(match &way_in {
-        WayIn::Password(record) => Some(record.as_slice()),
-        WayIn::Passkey(_) => None,
-    })
+    .bind(opaque_record)
     .execute(&mut *tx)
     .await?
-    .rows_affected();
+    .rows_affected()
+    };
     if inserted == 0 {
         return Err(name_taken_failure());
     }
@@ -655,6 +847,46 @@ async fn create_account(
         token,
         name: name.into(),
     })
+}
+
+/// Stores a moving identity's new document, which must verify as the
+/// identity's next document after every one this server knows: the log's,
+/// the proof's and the stored one.
+async fn store_moved(
+    conn: &mut sqlx::PgConnection,
+    known: &KnownIdentity,
+    signed: &Signed,
+) -> Result<(), Failure> {
+    let document = identity::verify_document(signed).map_err(|_| Failure::malformed())?;
+    let mut known = known.clone();
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT document FROM identities WHERE identity_key = $1 FOR UPDATE")
+            .bind(document.identity_key.as_bytes().as_slice())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(stored) = stored {
+        let stored =
+            Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+        let _ = known.offer_document(&stored);
+    }
+    let before = known.document().version;
+    match known.offer_document(signed) {
+        Ok(_) if document.version > before => {}
+        Err(IdentityError::NotCurrentIdentity | IdentityError::RecoveryMismatch) => {
+            return Err(Failure::bad_request(
+                "The identity document must be the moving identity's, with its recovery key.",
+            ));
+        }
+        _ => {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                ErrorCode::StaleHead,
+                "Your account changed on another device while moving. Start again.",
+            ));
+        }
+    }
+    crate::identity::store(&mut *conn, &document, signed).await?;
+    Ok(())
 }
 
 enum WayIn<'a> {
@@ -824,10 +1056,8 @@ pub async fn passkey_register_start(
 ) -> Result<Json<PasskeyRegisterStarted>, Failure> {
     limit(&app, peer, &headers)?;
     let name = check_name(&body.name)?;
-    admit(&app, &body.admission).await?;
-    if name_taken(&app.pool, &name).await? {
-        return Err(name_taken_failure());
-    }
+    let admitted = admit(&app, &body.admission, &name, Stage::Start).await?;
+    check_free(&app, &name, &admitted).await?;
     let user_handle = Uuid::from_bytes(random_bytes());
     let (options, state) =
         start_discoverable_registration(&app, user_handle, &name, &body.display_name)?;
@@ -849,8 +1079,8 @@ pub async fn passkey_register_finish(
     let (_, state) = take_ceremony(&app.pool, "passkey-register", &body.ceremony).await?;
     let pending: PendingPasskey =
         serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    // The invite may have run out meanwhile.
-    let admitted = admit(&app, &pending.admission).await?;
+    // The invite may have run out meanwhile, or the member left.
+    let admitted = admit(&app, &pending.admission, &pending.name, Stage::Finish).await?;
     let passkey = app
         .accounts
         .webauthn
@@ -953,10 +1183,8 @@ pub async fn password_register_start(
 ) -> Result<Json<OpaqueStarted>, Failure> {
     limit(&app, peer, &headers)?;
     let name = check_name(&body.name)?;
-    admit(&app, &body.admission).await?;
-    if name_taken(&app.pool, &name).await? {
-        return Err(name_taken_failure());
-    }
+    let admitted = admit(&app, &body.admission, &name, Stage::Start).await?;
+    check_free(&app, &name, &admitted).await?;
     let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
         .map_err(|_| Failure::malformed())?;
     let started =
@@ -981,7 +1209,7 @@ pub async fn password_register_finish(
     let (_, state) = take_ceremony(&app.pool, "password-register", &body.ceremony).await?;
     let pending: PendingPassword =
         serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let admitted = admit(&app, &pending.admission).await?;
+    let admitted = admit(&app, &pending.admission, &pending.name, Stage::Finish).await?;
     let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(&body.upload)?)
         .map_err(|_| Failure::malformed())?;
     let record = ServerRegistration::<Suite>::finish(upload)
@@ -1377,10 +1605,13 @@ pub async fn identity_put(
         Err(_) => return Err(Failure::malformed()),
     }
     let document = identity::verify_document(&presented).map_err(|_| Failure::malformed())?;
-    if document.address != current.address {
+    // A document may name another server: the identity moved its home
+    // there, and its devices here send the moved document so this server
+    // serves it. One naming this server names this account.
+    let own = format!("{name}@{}", app.config.domain);
+    if *document.address.host() == app.config.domain && document.address.to_string() != own {
         return Err(Failure::bad_request(&format!(
-            "The identity document must name {}.",
-            current.address
+            "The identity document must name {own}, or the server your account moved to."
         )));
     }
     if document.version != current.version + 1 {

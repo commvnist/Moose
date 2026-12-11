@@ -18,7 +18,11 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use comvoip_proto::v1::Signed;
+
+use crate::address::Host;
 use crate::identity::RecoveryKey;
+use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
 use crate::sealed_box;
 
 const RECOVERY_LABEL: &[u8] = b"comvoip.v1 vault-wrap recovery";
@@ -32,6 +36,45 @@ impl opaque_ke::CipherSuite for Suite {
     type OprfCs = opaque_ke::Ristretto255;
     type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2::Sha512>;
     type Ksf = argon2::Argon2<'static>;
+}
+
+/// What an identity signs to make a server whose community it belongs to
+/// its home: the server, the account name it asks for there and the time
+/// (seconds since the Unix epoch), so the signature admits only that
+/// account at that server, and only briefly. Neither a host nor a name
+/// holds a NUL, so the fields cannot be shifted into one another.
+fn move_proof_body(server: &Host, name: &str, time: u64) -> Vec<u8> {
+    let mut body = Vec::with_capacity(server.as_str().len() + name.len() + 10);
+    body.extend_from_slice(server.as_str().as_bytes());
+    body.push(0);
+    body.extend_from_slice(name.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&time.to_be_bytes());
+    body
+}
+
+/// Signs a move proof (see [`move_proof_body`]); returns the 64-byte
+/// signature.
+pub fn sign_move_proof(identity: &SigningKey, server: &Host, name: &str, time: u64) -> Vec<u8> {
+    identity
+        .sign(Purpose::MoveProof, move_proof_body(server, name, time))
+        .signature
+}
+
+/// Checks that `identity` signed a move proof for exactly this server,
+/// name and time.
+pub fn verify_move_proof(
+    identity: &PublicKey,
+    signature: &[u8],
+    server: &Host,
+    name: &str,
+    time: u64,
+) -> Result<(), KeyError> {
+    let signed = Signed {
+        body: move_proof_body(server, name, time),
+        signature: signature.to_vec(),
+    };
+    identity.verify(Purpose::MoveProof, &signed).map(|_| ())
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -170,6 +213,46 @@ fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_move_proof_admits_only_its_own_server_name_time_and_key() {
+        let identity = SigningKey::generate();
+        let server = Host::parse("chat.example").unwrap();
+        let signature = sign_move_proof(&identity, &server, "ana", 1_700_000_000);
+        let public = identity.public();
+        assert_eq!(
+            verify_move_proof(&public, &signature, &server, "ana", 1_700_000_000),
+            Ok(())
+        );
+        let other_server = Host::parse("chat.example:8443").unwrap();
+        let cases: [(&PublicKey, &Host, &str, u64); 4] = [
+            (&public, &other_server, "ana", 1_700_000_000),
+            (&public, &server, "bea", 1_700_000_000),
+            (&public, &server, "ana", 1_700_000_001),
+            (
+                &SigningKey::generate().public(),
+                &server,
+                "ana",
+                1_700_000_000,
+            ),
+        ];
+        for (key, host, name, time) in cases {
+            assert_eq!(
+                verify_move_proof(key, &signature, host, name, time),
+                Err(KeyError::BadSignature),
+                "{host} {name} {time}"
+            );
+        }
+        // The same body signed for another purpose is no move proof.
+        let other = identity.sign(Purpose::Message, move_proof_body(&server, "ana", 1));
+        assert_eq!(
+            verify_move_proof(&public, &other.signature, &server, "ana", 1),
+            Err(KeyError::BadSignature)
+        );
+        // A name cannot run into the host: "a" at "b.example\0c" isn't
+        // "a\0..." at another host, since neither part may hold a NUL.
+        assert!(Host::parse("chat.example\0ana").is_err());
+    }
 
     #[test]
     fn an_item_opens_only_under_its_own_name_and_key() {

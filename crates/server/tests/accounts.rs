@@ -238,6 +238,30 @@ async fn password_register(
     person: &Person,
     admission: Value,
 ) -> HttpReply {
+    password_register_with(http, name, password, admission, new_account(person, name)).await
+}
+
+/// Registers with a password, sending `account` at the finish.
+async fn password_register_with(
+    http: &Http,
+    name: &str,
+    password: &str,
+    admission: Value,
+    account: Value,
+) -> HttpReply {
+    let started = password_register_start(http, name, password, admission).await;
+    let Ok((started, client)) = started else {
+        return started.unwrap_err();
+    };
+    password_register_finish(http, password, started, client, account).await
+}
+
+async fn password_register_start(
+    http: &Http,
+    name: &str,
+    password: &str,
+    admission: Value,
+) -> Result<(HttpReply, ClientRegistration<Suite>), HttpReply> {
     let mut rng = rand_core::OsRng;
     let client = ClientRegistration::<Suite>::start(&mut rng, password.as_bytes()).unwrap();
     let mut start = json!({ "name": name, "request": B64.encode(client.message.serialize()) });
@@ -249,15 +273,25 @@ async fn password_register(
         .post("/v1/account/password/register/start", start)
         .await;
     if started.status != 200 {
-        return started;
+        return Err(started);
     }
+    Ok((started, client.state))
+}
+
+async fn password_register_finish(
+    http: &Http,
+    password: &str,
+    started: HttpReply,
+    state: ClientRegistration<Suite>,
+    account: Value,
+) -> HttpReply {
+    let mut rng = rand_core::OsRng;
     let response = RegistrationResponse::<Suite>::deserialize(
         &B64.decode(started.body["response"].as_str().unwrap())
             .unwrap(),
     )
     .unwrap();
-    let finished = client
-        .state
+    let finished = state
         .finish(
             &mut rng,
             password.as_bytes(),
@@ -270,7 +304,7 @@ async fn password_register(
         json!({
             "ceremony": started.body["ceremony"],
             "upload": B64.encode(finished.message.serialize()),
-            "account": new_account(person, name),
+            "account": account,
         }),
     )
     .await
@@ -1219,14 +1253,29 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
     let new_recovery = document_listing(&owner, &address, 3, &[], &RecoveryKey::generate());
     let refused = put_identity(&http, &token, &new_recovery).await;
     assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
-    let moved = document_listing(&owner, "owner@elsewhere.example", 3, &[], &owner.recovery);
-    assert_eq!(put_identity(&http, &token, &moved).await.status, 400);
+    let renamed = document_listing(&owner, &format!("other@{DOMAIN}"), 3, &[], &owner.recovery);
+    let refused = put_identity(&http, &token, &renamed).await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (400, "MALFORMED"),
+        "{refused:?}"
+    );
     let third = document_listing(&owner, &address, 3, &[], &owner.recovery);
     assert_eq!(put_identity(&http, "AAAA", &third).await.status, 401);
 
     assert_eq!(served_document(&http, "owner").await.version, 2);
     assert_eq!(put_identity(&http, &token, &third).await.status, 204);
     assert_eq!(served_document(&http, "owner").await.version, 3);
+
+    // A move to another server is stored, so this server serves it to
+    // whoever looks the account up here.
+    let moved = document_listing(&owner, "owner@elsewhere.example", 4, &[], &owner.recovery);
+    assert_eq!(put_identity(&http, &token, &moved).await.status, 204);
+    let served = served_document(&http, "owner").await;
+    assert_eq!(
+        (served.version, served.address.to_string()),
+        (4, "owner@elsewhere.example".to_string())
+    );
 }
 
 #[tokio::test]
@@ -2362,4 +2411,270 @@ async fn a_passkey_sign_in_waiting_on_a_key_change_makes_no_session() {
     let late = late.await.unwrap();
     assert_eq!(late.status, 401, "{:?}", late.body);
     assert_eq!(sessions_of(&server, "owner").await, 1);
+}
+
+// -- Moving home ----------------------------------------------------------
+
+/// A founded server whose community `member` joined by its invite
+/// "welcome", with their first document naming someone@home.example.
+async fn community_with(member: &Person) -> TestServer {
+    let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
+    let (mut client, _) = Client::login(&server, member).await;
+    let entry = client
+        .entry(&member.identity, join(member, b"welcome"))
+        .await;
+    client.submit(entry).await.unwrap();
+    server
+}
+
+/// Registration's admission for a move: `signer`'s move proof for `name`
+/// here at `time`, carrying `current` as the identity's document.
+fn move_proof(signer: &Person, current: &pb::Signed, name: &str, time: u64) -> Value {
+    let signature = comvoip_core::account::sign_move_proof(
+        &signer.identity,
+        &comvoip_core::address::Host::parse(DOMAIN).unwrap(),
+        name,
+        time,
+    );
+    json!({ "member_proof": {
+        "document": B64.encode(current.encode_to_vec()),
+        "signature": B64.encode(signature),
+        "time": time,
+    }})
+}
+
+/// The account a move sends: `document` and one vault item, `item`.
+fn moved_account(document: &pb::Signed, item: &str) -> Value {
+    json!({
+        "identity_document": B64.encode(document.encode_to_vec()),
+        "vault": [{ "item": item, "ciphertext": B64.encode(b"sealed") }],
+    })
+}
+
+async fn vault_items(http: &Http, token: &str) -> Vec<String> {
+    let listed = http.get_as("/v1/account/vault", token).await;
+    assert_eq!(listed.status, 200, "{listed:?}");
+    listed.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["item"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_member_makes_this_server_its_home_by_proof_of_membership() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let current = alice.document(1, vec![]);
+    let next = document_listing(&alice, &format!("alice@{DOMAIN}"), 2, &[], &alice.recovery);
+
+    let made = password_register_with(
+        &http,
+        "alice",
+        "pw",
+        move_proof(&alice, &current, "alice", now()),
+        moved_account(&next, "keys/vault"),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let token = made.body["token"].as_str().unwrap();
+    assert_eq!(
+        http.get_as("/v1/account/me", token).await.body["name"],
+        "alice"
+    );
+    let served = served_document(&http, "alice").await;
+    assert_eq!((served.version, served.identity_key), (2, alice.id()));
+    assert_eq!(password_login(&http, "alice", "pw").await.status, 200);
+}
+
+#[tokio::test]
+async fn a_move_proof_is_refused_unless_a_member_signed_it_for_this_name_just_now() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let bob = Person::new();
+    let current = alice.document(1, vec![]);
+    let at = now();
+    let cases = [
+        (
+            "a non-member",
+            move_proof(&bob, &bob.document(1, vec![]), "alice", at),
+        ),
+        (
+            "another identity's signature",
+            move_proof(&bob, &current, "alice", at),
+        ),
+        ("another name", move_proof(&alice, &current, "alicia", at)),
+        (
+            "over 5 minutes old",
+            move_proof(&alice, &current, "alice", at - 301),
+        ),
+        (
+            "over 5 minutes ahead",
+            move_proof(&alice, &current, "alice", at + 301),
+        ),
+    ];
+    for (case, admission) in cases {
+        let refused = password_register_start(&http, "alice", "pw", admission).await;
+        let refused = refused.err().unwrap_or_else(|| panic!("{case}: started"));
+        assert_eq!(
+            (refused.status, refused.code()),
+            (403, "NOT_PERMITTED"),
+            "{case}"
+        );
+    }
+
+    // A proof made just under 5 minutes ago starts; a finish whose
+    // document is another identity's makes nothing.
+    let (started, state) = password_register_start(
+        &http,
+        "alice",
+        "pw",
+        move_proof(&alice, &current, "alice", at - 295),
+    )
+    .await
+    .unwrap();
+    let foreign = document_listing(&bob, &format!("alice@{DOMAIN}"), 2, &[], &bob.recovery);
+    let refused =
+        password_register_finish(&http, "pw", started, state, moved_account(&foreign, "k")).await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (400, "MALFORMED"),
+        "{refused:?}"
+    );
+    let missing = http
+        .client
+        .get(format!("{}/.well-known/comvoip/id/alice", http.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status().as_u16(), 404);
+}
+
+#[tokio::test]
+async fn a_move_proof_at_the_identity_s_current_home_is_refused() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let first = alice.document(1, vec![]);
+    let here = document_listing(&alice, &format!("alice@{DOMAIN}"), 2, &[], &alice.recovery);
+    let made = password_register_with(
+        &http,
+        "alice",
+        "pw",
+        move_proof(&alice, &first, "alice", now()),
+        moved_account(&here, "keys/vault"),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{made:?}");
+
+    // Whether the proof carries the document naming this server or an
+    // older one naming the home before, the stored one says this is home.
+    for current in [&here, &first] {
+        let refused = password_register_start(
+            &http,
+            "alice",
+            "new",
+            move_proof(&alice, current, "alice", now()),
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("started"));
+        assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+        assert_eq!(
+            refused.body["message"],
+            "You already have an account here. Sign in instead."
+        );
+    }
+    assert_eq!(password_login(&http, "alice", "pw").await.status, 200);
+}
+
+#[tokio::test]
+async fn a_move_back_replaces_the_old_account_in_one_transaction() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let first = alice.document(1, vec![]);
+    let here = document_listing(&alice, &format!("alice@{DOMAIN}"), 2, &[], &alice.recovery);
+    let made = password_register_with(
+        &http,
+        "alice",
+        "old",
+        move_proof(&alice, &first, "alice", now()),
+        moved_account(&here, "old/item"),
+    )
+    .await;
+    let old_token = made.body["token"].as_str().unwrap().to_string();
+    let friend = Person::new();
+    let contact = format!("/v1/inbox/contacts/{}", B64.encode(friend.id().as_bytes()));
+    assert_eq!(
+        http.put_as(&contact, &old_token, json!({ "friend": true }))
+            .await
+            .status,
+        204
+    );
+    // Alice moves away; her device here stores the moved document.
+    let away = document_listing(&alice, "alice@elsewhere.example", 3, &[], &alice.recovery);
+    assert_eq!(put_identity(&http, &old_token, &away).await.status, 204);
+
+    // A move back under a name someone takes between its start and its
+    // finish is refused and changes nothing.
+    let back = document_listing(&alice, &format!("ana@{DOMAIN}"), 4, &[], &alice.recovery);
+    let (started, state) =
+        password_register_start(&http, "ana", "new", move_proof(&alice, &away, "ana", now()))
+            .await
+            .unwrap();
+    let taker = Person::new();
+    let taken = password_register(&http, "ana", "pw", &taker, invite_admission(b"welcome")).await;
+    assert_eq!(taken.status, 200, "{taken:?}");
+    let refused = password_register_finish(
+        &http,
+        "new",
+        started,
+        state,
+        moved_account(&back, "new/item"),
+    )
+    .await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (409, "ENTRY_REFUSED"),
+        "{refused:?}"
+    );
+    assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 200);
+    assert_eq!(vault_items(&http, &old_token).await, ["old/item"]);
+    assert_eq!(served_document(&http, "alice").await.version, 3);
+
+    // Under a free name, the move back takes the old account: new name,
+    // new password, new vault; the old password and session end; its
+    // contacts follow it.
+    let back = document_listing(&alice, &format!("anna@{DOMAIN}"), 4, &[], &alice.recovery);
+    let moved = password_register_with(
+        &http,
+        "anna",
+        "new",
+        move_proof(&alice, &away, "anna", now()),
+        moved_account(&back, "new/item"),
+    )
+    .await;
+    assert_eq!(moved.status, 200, "{moved:?}");
+    let token = moved.body["token"].as_str().unwrap();
+    assert_eq!(
+        http.get_as("/v1/account/me", token).await.body["name"],
+        "anna"
+    );
+    assert_eq!(vault_items(&http, token).await, ["new/item"]);
+    assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 401);
+    assert_eq!(password_login(&http, "alice", "old").await.status, 401);
+    assert_eq!(password_login(&http, "anna", "old").await.status, 401);
+    assert_eq!(password_login(&http, "anna", "new").await.status, 200);
+    assert_eq!(served_document(&http, "anna").await.version, 4);
+    let contacts: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM inbox_contacts WHERE identity = $1")
+            .bind(friend.id().to_vec())
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(contacts, ["anna"]);
 }
