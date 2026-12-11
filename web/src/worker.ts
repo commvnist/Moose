@@ -2467,6 +2467,7 @@ async function signInWith(
     // A passkey named another account than the device was certified for:
     // this session names that device, so start over with a new one.
     signOut(session.token);
+    if (pending.linked && pending.linked.token !== session.token) signOut(pending.linked.token);
     signInDevice = null;
     await store?.saveSigningIn(null);
     throw new Problem("Sign in again: an earlier sign-in on this browser was for another account.");
