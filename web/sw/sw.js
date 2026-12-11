@@ -86,7 +86,10 @@ async function page(event) {
   event.waitUntil(
     fromNetwork
       .then(async (response) => {
-        if (!(await notOwnPage(response.clone()))) await cache.put(PAGE, response.clone());
+        // Both copies are taken now: once the page has its answer, the
+        // response can no longer be copied.
+        const copy = response.clone();
+        if (!(await notOwnPage(response.clone()))) await cache.put(PAGE, copy);
       })
       .catch(() => undefined),
   );

@@ -1838,6 +1838,31 @@ test.describe.serial("a community from its setup link", () => {
     await expect(club).toBeVisible({ timeout: 30_000 });
     await context.unroute(isPage);
 
+    // A page the server changes within a release (its markup or headers)
+    // reaches the opens that fall back to the kept page.
+    await context.route(isPage, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+      const html = (await response.text()).replace("<head>", '<head><meta name="comvoip-test-page" content="changed">');
+      await route.fulfill({ response, body: html });
+    });
+    await page.reload();
+    await expect(club).toBeVisible({ timeout: 30_000 });
+    await context.unroute(isPage);
+    await context.setOffline(true);
+    await expect
+      .poll(
+        async () => {
+          await page.reload();
+          return await page.locator('meta[name="comvoip-test-page"]').count();
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(1);
+    await expect(club).toBeVisible({ timeout: 30_000 });
+    await context.setOffline(false);
+    await page.reload();
+    await expect(club).toBeVisible({ timeout: 30_000 });
+
     // A new release: a page opened while the server is up is the server's,
     // not the one kept, even before its worker is in place. The browser
     // fetches the worker's script past the test's routes, so the server's
