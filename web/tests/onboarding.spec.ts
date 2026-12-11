@@ -1213,10 +1213,46 @@ test.describe.serial("a community from its setup link", () => {
     await expect(fresh.getByRole("alert")).toContainText("Can't reach your server", { timeout: 30_000 });
     await fresh.reload();
     await expect(sent).toBeVisible({ timeout: 30_000 });
+
+    // Meanwhile Bea removes the half-added device her home now lists: its
+    // session ends, so the new device starts again with a new key. (Her
+    // browser reads the home's document when it starts.)
+    await bea.reload();
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
+    bea.once("dialog", (d) => d.accept());
+    await devices.getByRole("listitem").last().getByRole("button", { name: /^Remove/ }).click();
+    await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(fresh.getByRole("alert")).toContainText("That sign-in has ended.", { timeout: 30_000 });
+    await fresh.getByRole("button", { name: "Show a new link" }).click();
+    await expect(linkField).not.toHaveValue(link, { timeout: 30_000 });
+
+    // The name the new device shows is its home's for the session sent,
+    // whatever name the message carries.
+    const sessions = (url: URL) => url.pathname === "/v1/account/sessions";
+    await bea.context().route(
+      sessions,
+      async (route) => {
+        const minted = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+        const body = (await minted.json()) as { token: string; name: string };
+        await route.fulfill({ response: minted, json: { ...body, name: "erin" } });
+      },
+    );
+    await bea.goto(await linkField.inputValue());
+    await expect(dialog.getByRole("note")).toContainText(`bea@${DOMAIN_B}:${PORT_B}`, { timeout: 30_000 });
+    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await dialog.getByLabel("Code shown on the new device").fill((await shown.textContent())!);
+    await dialog.getByRole("button", { name: "Link device" }).click();
+    await expect(dialog.getByRole("status")).toContainText("The new device is signed in", { timeout: 30_000 });
+    await dialog.getByRole("button", { name: "Done" }).click();
+    await bea.context().unroute(sessions);
+    await expect(sent).toBeVisible({ timeout: 30_000 });
     await fresh.getByRole("button", { name: "Sign in", exact: true }).click();
 
     await expect(fresh.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
-    expect(puts).toBe(1);
+    expect(puts).toBe(2);
     await expect(log(fresh).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
     await send(fresh, "Bea on a linked device");
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();

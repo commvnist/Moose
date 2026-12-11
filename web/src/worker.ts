@@ -2319,6 +2319,12 @@ async function linkFinish(): Promise<{ address: string }> {
     throw new Problem(LINK_GONE);
   }
   linking = null;
+  // The name shown is the home's, for the session sent: the sender's own
+  // `name` could be any text, made to look like the person's.
+  const me = await authed(account.token, "GET", "/v1/account/me");
+  if (me.status === 401) throw new Problem(LINK_GONE);
+  if (!me.ok) throw new Problem(`Your server answered ${me.status}. Start again on the new device.`);
+  account.name = ((await me.json()) as { name: string }).name;
   const device = await pendingDevice();
   if (device.linked) signOut(device.linked.token);
   device.linked = account;
@@ -2341,8 +2347,15 @@ async function linkUse(inviteCode?: string) {
   if (!account) throw new Problem("Start linking again.");
   const listed = await authed(account.token, "GET", "/v1/account/vault");
   if (listed.status === 401) {
-    device.linked = null;
-    await keepPending();
+    if (device.certificate) {
+      // The home may list this device's key, or have removed it: either
+      // way a new link must bring a new key.
+      signInDevice = null;
+      await store?.saveSigningIn(null);
+    } else {
+      device.linked = null;
+      await keepPending();
+    }
     throw new Problem("That sign-in has ended. Show a new link and link this device again.", "LINK_ENDED");
   }
   if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try again.`);
@@ -2514,6 +2527,8 @@ async function signInWith(
     ...socialDefaults(),
   };
   await finishAccount(state, session);
+  // A linked account kept but not used has a session nothing will hold.
+  if (signInDevice?.linked && signInDevice.linked.token !== session.token) signOut(signInDevice.linked.token);
   signInDevice = null;
   await store?.saveSigningIn(null);
   void syncList();
