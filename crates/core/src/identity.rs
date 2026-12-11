@@ -254,6 +254,9 @@ pub struct Document {
     pub devices: Vec<Device>,
     pub revoked: BTreeSet<PublicKey>,
     pub version: u64,
+    /// The address the version before named, where this version moves the
+    /// account to `address`.
+    pub moved_from: Option<Address>,
     /// SHA-256 of the signed body, to tell two documents of one version apart.
     pub digest: [u8; 32],
 }
@@ -283,6 +286,15 @@ pub struct DocumentContent {
 }
 
 pub fn sign_document(identity: &SigningKey, content: &DocumentContent) -> Signed {
+    sign_moved(identity, content, None)
+}
+
+/// [`sign_document`], marking the version as a move from `moved_from`.
+fn sign_moved(
+    identity: &SigningKey,
+    content: &DocumentContent,
+    moved_from: Option<&Address>,
+) -> Signed {
     let document = IdentityDocument {
         identity_key: identity.public().to_vec(),
         recovery: Some(content.recovery.clone()),
@@ -291,13 +303,15 @@ pub fn sign_document(identity: &SigningKey, content: &DocumentContent) -> Signed
         revoked_devices: content.revoked.iter().map(PublicKey::to_vec).collect(),
         version: content.version,
         display_name: content.display_name.clone(),
+        moved_from: moved_from.map(Address::to_string).unwrap_or_default(),
     };
     identity.sign(Purpose::IdentityDocument, document.encode_to_vec())
 }
 
 /// The next version of `identity`'s document `current`, changed by
 /// `change`: the same recovery key, address and certificates unless
-/// `change` alters them. Fails when `current` doesn't verify or isn't
+/// `change` alters them; a change of address marks the version as a move
+/// from the current one. Fails when `current` doesn't verify or isn't
 /// `identity`'s, or when the result would be too large.
 pub fn next_document(
     identity: &SigningKey,
@@ -311,7 +325,7 @@ pub fn next_document(
     let body: IdentityDocument = decode(&current.body)?;
     let mut content = DocumentContent {
         recovery: body.recovery.unwrap_or_default(),
-        address: document.address,
+        address: document.address.clone(),
         display_name: document.display_name,
         devices: body.devices,
         // In the document's own order, oldest first.
@@ -323,9 +337,61 @@ pub fn next_document(
         version: document.version + 1,
     };
     change(&mut content);
-    let next = sign_document(identity, &content);
+    let moved_from = (content.address != document.address).then_some(&document.address);
+    let next = sign_moved(identity, &content, moved_from);
     verify_document(&next)?;
     Ok(next)
+}
+
+/// Of two documents of one identity at one version, the one every device
+/// keeps, whichever servers it reached: one that moves the account wins
+/// over one that doesn't, and otherwise the one whose signed body has the
+/// lower SHA-256. The other's device applies its
+/// change again on top of it ([`merge_fork`]), so a fork at one version is
+/// merged by the next and a move is never undone by it.
+pub fn fork_winner<'a>(a: &'a Signed, b: &'a Signed) -> Result<&'a Signed, IdentityError> {
+    let (da, db) = (verify_document(a)?, verify_document(b)?);
+    if da.identity_key != db.identity_key || da.version != db.version {
+        return Err(IdentityError::Malformed);
+    }
+    Ok(match (da.moved_from.is_some(), db.moved_from.is_some()) {
+        (true, false) => a,
+        (false, true) => b,
+        _ if db.digest < da.digest => b,
+        _ => a,
+    })
+}
+
+/// The next version of `winner` carrying `loser`'s change: the keys
+/// either revokes are revoked, and the devices `loser` lists that the
+/// result doesn't revoke are listed; the address, name and recovery key
+/// are `winner`'s.
+pub fn merge_fork(
+    identity: &SigningKey,
+    winner: &Signed,
+    loser: &Signed,
+) -> Result<Signed, IdentityError> {
+    let lost = verify_document(loser)?;
+    let body: IdentityDocument = decode(&loser.body)?;
+    next_document(identity, winner, |content| {
+        for key in &lost.revoked {
+            revoke_device(content, key);
+        }
+        let key_of = |certificate: &Signed| {
+            DeviceCertificate::decode(certificate.body.as_slice())
+                .ok()
+                .and_then(|d| PublicKey::from_bytes(&d.device_key).ok())
+        };
+        for certificate in &body.devices {
+            let Some(key) = key_of(certificate) else {
+                continue;
+            };
+            let listed = content.devices.iter().any(|c| key_of(c) == Some(key));
+            if !listed && !content.revoked.contains(&key) {
+                add_device(content, certificate);
+            }
+        }
+    })
 }
 
 /// Lists the device `certificate` certifies, unless the document already
@@ -373,6 +439,13 @@ pub fn verify_document(signed: &Signed) -> Result<Document, IdentityError> {
     let identity_key = PublicKey::from_bytes(&unverified.identity_key)?;
     identity_key.verify(Purpose::IdentityDocument, signed)?;
     let address = Address::parse(&unverified.address).map_err(|_| IdentityError::BadAddress)?;
+    let moved_from = match unverified.moved_from.as_str() {
+        "" => None,
+        from => match Address::parse(from) {
+            Ok(from) if from != address => Some(from),
+            _ => return Err(IdentityError::BadAddress),
+        },
+    };
     let devices = unverified
         .devices
         .iter()
@@ -391,6 +464,7 @@ pub fn verify_document(signed: &Signed) -> Result<Document, IdentityError> {
         devices,
         revoked,
         version: unverified.version,
+        moved_from,
         digest: Sha256::digest(&signed.body).into(),
     })
 }

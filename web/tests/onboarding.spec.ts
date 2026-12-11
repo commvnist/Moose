@@ -218,6 +218,8 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// app reconnects and catches up. While `__gateway.offline` is set, new
 /// connections to servers never open, as if they were out of reach; while
 /// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
+/// Connections whose address holds one of the strings in `self.__away`,
+/// set before it runs, never open.
 const GATEWAY_CUT = `(() => {
   const Original = WebSocket;
   const sockets = new Set();
@@ -240,7 +242,8 @@ const GATEWAY_CUT = `(() => {
   self.WebSocket = class extends Original {
     constructor(url, protocols) {
       const gateway = String(url).endsWith("/v1/gateway");
-      super(gateway && self.__gateway.offline ? "ws://127.0.0.1:9/v1/gateway" : url, protocols);
+      const away = (self.__away || []).some((a) => String(url).includes(a));
+      super(gateway && (self.__gateway.offline || away) ? "ws://127.0.0.1:9/v1/gateway" : url, protocols);
       if (!gateway) return;
       sockets.add(this);
       this.addEventListener("close", () => sockets.delete(this));
@@ -277,15 +280,20 @@ async function browserOfBea(browser: Browser, prepare?: (page: Page) => Promise<
   return { context, page };
 }
 
-/// Serves `page` the app's engine worker with GATEWAY_CUT before it.
-async function cuttable(page: Page) {
+/// Serves `page` the app's engine worker with GATEWAY_CUT before it, and
+/// `away` as the servers it never reaches.
+async function cuttable(page: Page, away: string[] = []) {
   await page.route(ENGINE_WORKER, async (route) => {
     // The test's own lookups don't resolve the second server's name.
-    const response = await route.fetch({ url: route.request().url().replace(`//${DOMAIN_B}:`, "//127.0.0.1:") });
+    const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
     const headers = { ...response.headers() };
     delete headers["content-encoding"];
     delete headers["content-length"];
-    await route.fulfill({ status: response.status(), headers, body: GATEWAY_CUT + (await response.text()) });
+    await route.fulfill({
+      status: response.status(),
+      headers,
+      body: `self.__away = ${JSON.stringify(away)};` + GATEWAY_CUT + (await response.text()),
+    });
   });
 }
 
@@ -313,6 +321,53 @@ function kept(page: Page) {
           keys.onerror = () => fail(keys.error);
         };
       }),
+  );
+}
+
+/// Drops and creates the database `db`, for a server a test starts.
+function freshDatabase(db: string) {
+  execFileSync("psql", [
+    process.env.COMVOIP_TEST_DATABASE_URL!,
+    "-qc",
+    `DROP DATABASE IF EXISTS ${db} WITH (FORCE)`,
+    "-c",
+    `CREATE DATABASE ${db}`,
+  ]);
+}
+
+/// Starts a server a test starts and stops itself, at `domain`, listening
+/// on `port`, once it answers.
+async function startServer(db: string, domain: string, port: number): Promise<ChildProcess> {
+  const server = spawn("../target/debug/comvoipd", ["serve"], {
+    env: {
+      ...process.env,
+      COMVOIP_DATABASE_URL: databaseUrl(db),
+      COMVOIP_DOMAIN: domain,
+      COMVOIP_LISTEN: `127.0.0.1:${port}`,
+      COMVOIP_WEB_ORIGIN: `http://${domain}:${port}`,
+      COMVOIP_WEB_DIR: "dist",
+    },
+    stdio: "ignore",
+  });
+  await expect
+    .poll(() => fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000 })
+    .toBe(true);
+  return server;
+}
+
+function stop(server: ChildProcess) {
+  return new Promise<void>((done) => {
+    if (server.exitCode !== null) return done();
+    server.once("exit", () => done());
+    server.kill();
+  });
+}
+
+/// The document a server at `origin` serves for `name`, as base64, or the
+/// status it answered.
+function servedDocument(origin: string, name: string) {
+  return fetch(`${origin}/.well-known/comvoip/id/${name}`).then(async (r) =>
+    r.ok ? Buffer.from(await r.arrayBuffer()).toString("base64") : `${r.status}`,
   );
 }
 
@@ -1776,39 +1831,9 @@ test.describe.serial("a community from its setup link", () => {
     const domainC = "c.localhost";
     const originC = `http://${domainC}:${portC}`;
     const dbC = `${DB}_c`;
-    execFileSync("psql", [
-      process.env.COMVOIP_TEST_DATABASE_URL!,
-      "-qc",
-      `DROP DATABASE IF EXISTS ${dbC} WITH (FORCE)`,
-      "-c",
-      `CREATE DATABASE ${dbC}`,
-    ]);
-    const startC = async (): Promise<ChildProcess> => {
-      const server = spawn("../target/debug/comvoipd", ["serve"], {
-        env: {
-          ...process.env,
-          COMVOIP_DATABASE_URL: databaseUrl(dbC),
-          COMVOIP_DOMAIN: domainC,
-          COMVOIP_LISTEN: `127.0.0.1:${portC}`,
-          COMVOIP_WEB_ORIGIN: originC,
-          COMVOIP_WEB_DIR: "dist",
-        },
-        stdio: "ignore",
-      });
-      await expect
-        .poll(() => fetch(`http://127.0.0.1:${portC}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000 })
-        .toBe(true);
-      return server;
-    };
-    const stop = (server: ChildProcess) =>
-      new Promise<void>((done) => {
-        if (server.exitCode !== null) return done();
-        server.once("exit", () => done());
-        server.kill();
-      });
-    // The document a server serves for ana, as base64.
-    const served = (origin: string) =>
-      fetch(`${origin}/.well-known/comvoip/id/ana`).then(async (r) => (r.ok ? Buffer.from(await r.arrayBuffer()).toString("base64") : `${r.status}`));
+    freshDatabase(dbC);
+    const startC = () => startServer(dbC, domainC, portC);
+    const served = (origin: string) => servedDocument(origin, "ana");
     let serverC = await startC();
     try {
       // Ana founds a community at her home, with the app kept by the
@@ -1902,6 +1927,132 @@ test.describe.serial("a community from its setup link", () => {
       await back.close();
     } finally {
       await stop(serverC);
+    }
+  });
+
+  test("a device that missed a move removes another device at the old home, and both changes stand", async ({ browser }) => {
+    test.setTimeout(240_000);
+    // Eve's home is a fourth server this test starts and stops.
+    const portE = PORT + 3;
+    const domainE = "e.localhost";
+    const originE = `http://${domainE}:${portE}`;
+    const dbE = `${DB}_e`;
+    freshDatabase(dbE);
+    // The test's own lookups don't resolve the fourth server's name.
+    const atE = `http://127.0.0.1:${portE}`;
+    const served = (origin: string) => servedDocument(origin, "eve");
+    const document = async (origin: string) => Buffer.from(await served(origin), "base64").toString("latin1");
+    const friends = async (page: Page) => {
+      await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+      await page.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    };
+    let serverE = await startServer(dbE, domainE, portE);
+    try {
+      // Eve founds Rook club at her home, with the app kept by the
+      // browser, and joins Book club on the first server.
+      const context = await browser.newContext({ serviceWorkers: "allow" });
+      const eve = await context.newPage();
+      await eve.goto(setupLink(dbE, domainE, originE));
+      await eve.getByLabel("Community name").fill("Rook club");
+      await eve.getByLabel("What should people call you?").fill("Eve");
+      const instead = eve.getByRole("button", { name: "Use a password instead" });
+      if (await instead.isVisible()) await instead.click();
+      await eve.getByLabel("Choose a password").fill("correct horse battery");
+      await eve.getByRole("button", { name: "Create community" }).click();
+      await expect(eve.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
+      await expect
+        .poll(() => eve.evaluate(() => navigator.serviceWorker.controller !== null), { timeout: 30_000 })
+        .toBe(true);
+      const rail = eve.getByRole("navigation", { name: "Servers" });
+      await rail.getByRole("button", { name: "Add a server" }).click();
+      await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
+      await eve.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+      await eve.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
+      await expect(eve.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+
+      // Her laptop signs in at her home too, then goes off.
+      const laptopContext = await browser.newContext();
+      let laptop = await laptopContext.newPage();
+      await laptop.goto(originE);
+      await expect(laptop.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+      const switcher = laptop.getByRole("button", { name: "Use your password instead" });
+      await expect(switcher.or(laptop.getByLabel("Your name here"))).toBeVisible();
+      if (await switcher.isVisible()) await switcher.click();
+      await laptop.getByLabel("Your name here").fill("eve");
+      await laptop.getByLabel("Password").fill("correct horse battery");
+      await laptop.getByRole("button", { name: "Sign in" }).click();
+      await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
+      await friends(laptop);
+      const devices = laptop.getByRole("region", { name: "Your devices" });
+      await expect(devices.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await laptop.close();
+
+      // Her home goes down and she moves it to the first server.
+      await stop(serverE);
+      await eve.reload();
+      await friends(eve);
+      await eve.getByRole("button", { name: "Move home…" }).click();
+      const dialog = eve.getByRole("dialog", { name: "Move home" });
+      const [moving] = await Promise.all([
+        context.waitForEvent("page"),
+        dialog.getByRole("button", { name: "Make this my home" }).click(),
+      ]);
+      await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
+      const insteadHere = moving.getByRole("button", { name: "Use a password instead" });
+      if (await insteadHere.isVisible()) await insteadHere.click();
+      await moving.getByLabel("Choose a password").fill("correct horse battery staple");
+      await moving.getByRole("button", { name: "Move here" }).click();
+      await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+      await expect(dialog.getByRole("status")).toContainText("It's eve@localhost now.", { timeout: 30_000 });
+      await expect
+        .poll(() => document(ORIGIN), { timeout: 30_000 })
+        .toContain("eve@localhost");
+      await moving.close();
+      await eve.close();
+
+      // Her home comes back, knowing nothing of the move. The laptop,
+      // which can't reach the first server, still holds her old document
+      // and removes the browser she moved from.
+      serverE = await startServer(dbE, domainE, portE);
+      laptop = await laptopContext.newPage();
+      await cuttable(laptop, [`//localhost:${PORT}/`]);
+      await laptop.goto(originE);
+      await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
+      await friends(laptop);
+      await expect(laptop.getByRole("region", { name: "Your home" })).toContainText("eve@e.localhost");
+      const left = laptop.getByRole("region", { name: "Your devices" });
+      await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      laptop.once("dialog", (d) => d.accept());
+      await left.getByRole("button", { name: /^Remove/ }).click();
+      await expect(left.getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
+      await expect.poll(() => document(atE), { timeout: 30_000 }).toContain("eve@e.localhost");
+      const removal = await served(atE);
+
+      // Back in reach of the first server, the laptop meets the move in
+      // Book club's log at the same version as its removal: the move
+      // stands, the removal is made again on top of it, and her home is
+      // told.
+      await laptop.unroute(ENGINE_WORKER);
+      await laptop.reload();
+      await friends(laptop);
+      await expect(laptop.getByRole("region", { name: "Your home" })).toContainText("eve@localhost", { timeout: 60_000 });
+      await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await expect.poll(() => served(atE), { timeout: 30_000 }).not.toBe(removal);
+      expect(await document(atE)).toContain("eve@localhost");
+
+      // The page at the new home takes it too, and her new home serves it.
+      const here = await context.newPage();
+      await here.goto(ORIGIN);
+      await friends(here);
+      await expect(here.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, {
+        timeout: 60_000,
+      });
+      await here.reload();
+      await expect.poll(() => served(ORIGIN), { timeout: 30_000 }).toBe(await served(atE));
+      await context.close();
+      await laptopContext.close();
+    } finally {
+      await stop(serverE);
     }
   });
 

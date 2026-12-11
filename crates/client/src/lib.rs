@@ -537,6 +537,10 @@ pub struct Engine {
     /// The highest version of this identity's document read from the log
     /// and raised as [`Event::OwnDocument`].
     offered_version: u64,
+    /// The digest of the last document of this identity read from the log
+    /// at this device's own version but differing from its own (a fork),
+    /// raised as [`Event::OwnDocument`] for the app to merge.
+    offered_fork: Option<[u8; 32]>,
     gossip: Gossip,
     attestations: Attestations,
     /// Unix seconds and milliseconds, as last given.
@@ -594,6 +598,7 @@ impl Engine {
             fetching_entries: false,
             published: false,
             offered_version: 0,
+            offered_fork: None,
             gossip: Gossip::default(),
             attestations: Attestations::default(),
             now: 0,
@@ -1901,7 +1906,10 @@ impl Engine {
 
     /// Raises [`Event::OwnDocument`] for an applied entry carrying a newer
     /// document of this identity than this device's, which another of its
-    /// devices put in the log (a device added, say), once per version.
+    /// devices put in the log (a device added, say), once per version; and
+    /// for one at this device's own version that differs from its own (two
+    /// devices changed it apart, as a move and a removal at an old home),
+    /// once per such document, for the app to merge by the tie rule.
     fn offer_logged_document(&mut self, entry: &Signed) {
         let Ok((
             pb::CommunityEntry {
@@ -1917,11 +1925,18 @@ impl Engine {
         let Ok(d) = comvoip_core::identity::verify_document(&document) else {
             return;
         };
-        if d.identity_key == self.keys.identity.public()
-            && d.version > self.document_version()
-            && d.version > self.offered_version
-        {
+        if d.identity_key != self.keys.identity.public() {
+            return;
+        }
+        let own = self.document_version();
+        if d.version > own && d.version > self.offered_version {
             self.offered_version = d.version;
+            self.events.push(Event::OwnDocument { document });
+        } else if d.version == own
+            && document != self.keys.document
+            && self.offered_fork != Some(d.digest)
+        {
+            self.offered_fork = Some(d.digest);
             self.events.push(Event::OwnDocument { document });
         }
     }

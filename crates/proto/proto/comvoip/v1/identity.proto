@@ -37,6 +37,10 @@ message IdentityDocument {
   repeated bytes revoked_devices = 5; // device public keys
   uint64 version = 6;                 // strictly increases
   string display_name = 7;
+  // The address the version before named, set only on a version that
+  // changes the address (a move): two versions made apart are told apart
+  // by it.
+  string moved_from = 8;
 }
 
 // Signed by the current recovery signing key: the identity key moves.

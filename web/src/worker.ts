@@ -25,6 +25,8 @@ import init, {
   mark_server,
   merge_entries,
   merge_servers,
+  fork_winner,
+  merge_fork,
   move_proof,
   moved_document,
   new_device,
@@ -1832,6 +1834,10 @@ async function adopt(document: string) {
     await lookForKeyChange();
     return;
   }
+  if (next.version === mine.version && document !== keys.document) {
+    await mergeFork(keys, document);
+    return;
+  }
   if (next.version <= mine.version) return;
   if (!next.devices.some((d) => d.device === device)) {
     // This device's own identity signed it away.
@@ -1854,6 +1860,29 @@ async function adopt(document: string) {
   }
   await persist();
   push();
+}
+
+/// Another document of this identity at this device's own version: two
+/// devices changed it apart (a move, and a removal made at the old home
+/// before the move was heard of, say). Every device picks the same winner;
+/// where it isn't this device's own, this device makes the next version,
+/// the winner with its own change applied again, and adopting it publishes
+/// it to every server this device is signed in to, its home included, and
+/// into every log, so the fork is merged at the next version and a move is
+/// never undone.
+async function mergeFork(keys: Keys, other: string) {
+  if (!saved) return;
+  let merged: string;
+  try {
+    if (fork_winner(keys.document, other) === "a") return;
+    merged = merge_fork(keys.identitySeed, other, keys.document);
+  } catch (e) {
+    console.warn("comvoip: couldn't merge two documents of this account at one version", e);
+    return;
+  }
+  // The merged document follows the winner, which this device takes first.
+  saved.identity = JSON.stringify({ ...keys, document: other });
+  await adopt(merged);
 }
 
 /// A server refused this device as revoked: only the home's signed

@@ -270,6 +270,28 @@ pub fn with_address(identity_seed: &str, document: &str, address: &str) -> Resul
     Ok(b64(&next.encode_to_vec()))
 }
 
+/// Of two documents of this identity at one version, the one every device
+/// keeps: `"a"` or `"b"`.
+#[wasm_bindgen]
+pub fn fork_winner(a: &str, b: &str) -> Result<String, JsError> {
+    let (a, b) = (signed(a)?, signed(b)?);
+    let winner = comvoip_core::identity::fork_winner(&a, &b).map_err(err)?;
+    Ok(if *winner == a { "a" } else { "b" }.into())
+}
+
+/// `winner`'s next version carrying `loser`'s change, signed by the
+/// identity: base64url.
+#[wasm_bindgen]
+pub fn merge_fork(identity_seed: &str, winner: &str, loser: &str) -> Result<String, JsError> {
+    let merged = comvoip_core::identity::merge_fork(
+        &signing_key(identity_seed)?,
+        &signed(winner)?,
+        &signed(loser)?,
+    )
+    .map_err(err)?;
+    Ok(b64(&merged.encode_to_vec()))
+}
+
 /// The identity's move proof for making the server whose domain is `host`
 /// (as its addresses name it) its home under `name`, at
 /// `now_ms`: the signature, unpadded base64url.

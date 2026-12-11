@@ -493,3 +493,133 @@ fn only_a_statement_by_the_pinned_recovery_key_moving_this_key_shows_it_rotated_
     let of_another = sign_rotation(&f.recovery, SigningKey::generate().public(), new, 1);
     assert!(!rotated_away(&current, &of_another));
 }
+
+/// Two documents at version 3 made from one at version 2: a move to
+/// another address, and a removal of `removed` made where the move wasn't
+/// known yet.
+fn fork(f: &Fixture) -> (Signed, Signed, Signed, SigningKey, SigningKey) {
+    let (phone, moved_in) = (SigningKey::generate(), SigningKey::generate());
+    let base = next_document(&f.identity, &f.document(&f.identity, 1, vec![]), |c| {
+        add_device(
+            c,
+            &issue_device_certificate(&f.identity, phone.public(), "Phone", 1),
+        )
+    })
+    .unwrap();
+    let moved = next_document(&f.identity, &base, |c| {
+        c.address = Address::parse("alice@c.example").unwrap();
+        add_device(
+            c,
+            &issue_device_certificate(&f.identity, moved_in.public(), "Browser", 1),
+        );
+    })
+    .unwrap();
+    let removal = next_document(&f.identity, &base, |c| revoke_device(c, &phone.public())).unwrap();
+    (base, moved, removal, phone, moved_in)
+}
+
+#[test]
+fn a_version_that_changes_the_address_says_where_it_moved_from_and_the_next_one_doesnt() {
+    let f = Fixture::new();
+    let (base, moved, removal, _, _) = fork(&f);
+    assert_eq!(verify_document(&base).unwrap().moved_from, None);
+    assert_eq!(verify_document(&removal).unwrap().moved_from, None);
+    assert_eq!(
+        verify_document(&moved).unwrap().moved_from,
+        Some(f.address.clone())
+    );
+    let after = next_document(&f.identity, &moved, |c| c.display_name = "Al".into()).unwrap();
+    assert_eq!(verify_document(&after).unwrap().moved_from, None);
+
+    // A document claiming to move from where it already is is malformed.
+    let body = IdentityDocument {
+        moved_from: "alice@c.example".into(),
+        ..decode::<IdentityDocument>(&moved.body).unwrap()
+    };
+    let forged = f
+        .identity
+        .sign(Purpose::IdentityDocument, body.encode_to_vec());
+    assert_eq!(verify_document(&forged), Err(IdentityError::BadAddress));
+}
+
+#[test]
+fn of_two_documents_at_one_version_a_move_wins_else_the_lower_digest() {
+    let f = Fixture::new();
+    let (base, moved, removal, _, _) = fork(&f);
+    // Whichever order a device meets them in.
+    assert_eq!(fork_winner(&moved, &removal).unwrap(), &moved);
+    assert_eq!(fork_winner(&removal, &moved).unwrap(), &moved);
+
+    // With no move among them, or both moving, the lower digest.
+    let digest = |s: &Signed| verify_document(s).unwrap().digest;
+    let lower = |a: &'static str, x: &Signed, y: &Signed| {
+        let w = if digest(x) < digest(y) {
+            x.clone()
+        } else {
+            y.clone()
+        };
+        assert_eq!(fork_winner(x, y).unwrap(), &w, "{a}");
+        assert_eq!(fork_winner(y, x).unwrap(), &w, "{a}");
+    };
+    let renamed = next_document(&f.identity, &base, |c| c.display_name = "Al".into()).unwrap();
+    lower("no move", &renamed, &removal);
+    let elsewhere = next_document(&f.identity, &base, |c| {
+        c.address = Address::parse("alice@d.example").unwrap()
+    })
+    .unwrap();
+    lower("both move", &moved, &elsewhere);
+
+    // Documents of other versions or identities are no fork.
+    assert!(fork_winner(&moved, &f.document(&f.identity, 3, vec![])).is_ok());
+    assert_eq!(
+        fork_winner(&moved, &f.document(&f.identity, 4, vec![])),
+        Err(IdentityError::Malformed)
+    );
+    let stranger = Fixture::new();
+    assert_eq!(
+        fork_winner(&moved, &stranger.document(&stranger.identity, 3, vec![])),
+        Err(IdentityError::Malformed)
+    );
+}
+
+#[test]
+fn the_losing_change_is_applied_again_on_top_of_the_winner() {
+    let f = Fixture::new();
+    let (_, moved, removal, phone, moved_in) = fork(&f);
+    let merged = verify_document(&merge_fork(&f.identity, &moved, &removal).unwrap()).unwrap();
+    assert_eq!(merged.version, 4);
+    assert_eq!(merged.address.to_string(), "alice@c.example");
+    assert!(merged.device(&moved_in.public()).is_ok());
+    assert!(merged.device(&f.device.public()).is_ok());
+    assert_eq!(
+        merged.device(&phone.public()),
+        Err(IdentityError::UnknownDevice)
+    );
+    assert!(merged.revoked.contains(&phone.public()));
+
+    // A device the loser lists and the winner doesn't is listed; one the
+    // winner revoked stays out, whatever the loser lists.
+    let tablet = SigningKey::generate();
+    let added = next_document(&f.identity, &moved, |c| {
+        add_device(
+            c,
+            &issue_device_certificate(&f.identity, tablet.public(), "Tablet", 1),
+        )
+    })
+    .unwrap();
+    let revoking = next_document(&f.identity, &moved, |c| {
+        revoke_device(c, &moved_in.public())
+    })
+    .unwrap();
+    let merged = verify_document(&merge_fork(&f.identity, &revoking, &added).unwrap()).unwrap();
+    assert!(merged.device(&tablet.public()).is_ok());
+    assert!(
+        !merged
+            .devices
+            .iter()
+            .any(|d| d.device_key == moved_in.public())
+    );
+    // Each device listed once.
+    let keys: BTreeSet<PublicKey> = merged.devices.iter().map(|d| d.device_key).collect();
+    assert_eq!(keys.len(), merged.devices.len());
+}
