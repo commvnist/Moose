@@ -17,8 +17,9 @@ COMVOIP_TEST_DATABASE_URL=postgres://… COMVOIP_TEST_LIVEKIT=/path/to/livekit-s
 
 The tests start two servers on fresh databases (`scripts/e2e-server.sh`)
 and a LiveKit server for calls (`scripts/e2e-livekit.sh`; the binary at the
-version `deploy/compose.yaml` names, copied from its image), and drive
-Chromium with a virtual passkey authenticator and a fake microphone. `E2E_SHOTS=<folder>`
+version `deploy/compose.yaml` names, copied from its image), with the first
+server reaching LiveKit's room service through `scripts/e2e-livekit-api.mjs`,
+which a test can make hostile, and drive Chromium with a virtual passkey authenticator and a fake microphone. `E2E_SHOTS=<folder>`
 saves screenshots of each screen.
 
 For development, `npm run dev` serves the app with hot reload and passes
