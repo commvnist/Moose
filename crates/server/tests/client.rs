@@ -1480,6 +1480,7 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
         epoch: text.epoch,
         envelope: text.envelope.clone(),
         control: true,
+        send_id: vec![],
     }))
     .await
     .unwrap();
@@ -2065,6 +2066,37 @@ async fn after_a_week_without_a_moderator_sending_pauses_in_private_channels() {
         bob_peer.until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general)),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_text_sent_again_from_a_state_saved_before_its_answer_is_stored_once() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    // The app saves the engine's state before sending what it queued; the
+    // answer lands, and the page reloads from that save.
+    bob_peer
+        .engine
+        .send_text(general, "only once", bob_peer.clock());
+    let saved = bob_peer.engine.snapshot();
+    let sent = alongside(&mut owner_peer, bob_peer.text(general, "only once")).await;
+    alongside(&mut bob_peer, owner_peer.text(general, "only once")).await;
+    bob_peer.socket.close(None).await.unwrap();
+    drop(bob_peer);
+    let restored = Engine::restore(&saved, DOMAIN).unwrap();
+    let mut bob_peer = Peer::connect_engine(&server, restored, Double::default()).await;
+    let again = alongside(&mut owner_peer, bob_peer.text(general, "only once")).await;
+    assert_eq!(again.id, sent.id);
+
+    // A text sent after it reaches the owner after any second copy would.
+    bob_peer
+        .engine
+        .send_text(general, "after", bob_peer.clock());
+    alongside(&mut bob_peer, owner_peer.text(general, "after")).await;
+    let copies = owner_peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Message(m) if m.text == "only once"))
+        .count();
+    assert_eq!(copies, 0, "the owner was shown it again");
 }
 
 /// `peer` reconnects from its snapshot with its clock `ahead_ms` ahead and

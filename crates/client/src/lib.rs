@@ -395,9 +395,26 @@ impl Pending {
 /// Something to seal and send in a channel.
 enum Outgoing {
     /// A person's text, shown once the server accepts it.
-    Text(String),
+    Text(Queued),
     /// A keyring request or answer, never shown.
     Control(pb::Content),
+}
+
+/// A queued text and the id that makes every try of it one message: a
+/// reload or a lost answer sends it again, and the server stores it once.
+#[derive(Clone)]
+struct Queued {
+    body: String,
+    send_id: [u8; 16],
+}
+
+impl Queued {
+    fn new(body: String) -> Self {
+        Self {
+            body,
+            send_id: comvoip_core::keys::random_bytes(),
+        }
+    }
 }
 
 /// A channel's group and the work queued on it.
@@ -690,11 +707,15 @@ impl Engine {
                 has_previous: ch.previous.is_some(),
                 previous_start: ch.previous.as_ref().map_or(0, Group::start),
                 // Keyring messages aren't kept: a restored device asks again.
-                outbox: ch
+                outbox: vec![],
+                queued: ch
                     .outbox
                     .iter()
                     .filter_map(|o| match o {
-                        Outgoing::Text(text) => Some(text.clone()),
+                        Outgoing::Text(text) => Some(pb::QueuedText {
+                            body: text.body.clone(),
+                            send_id: text.send_id.to_vec(),
+                        }),
                         Outgoing::Control(_) => None,
                     })
                     .collect(),
@@ -786,7 +807,21 @@ impl Engine {
                     inherited: !g.has_group && g.inherited,
                     unordered: g.unordered,
                     sent_commit: (!g.sent_commit.is_empty()).then_some(g.sent_commit),
-                    outbox: g.outbox.into_iter().map(Outgoing::Text).collect(),
+                    outbox: g
+                        .outbox
+                        .into_iter()
+                        .map(Queued::new)
+                        .chain(g.queued.into_iter().map(|q| {
+                            Queued {
+                                send_id: q
+                                    .send_id
+                                    .try_into()
+                                    .unwrap_or_else(|_| comvoip_core::keys::random_bytes()),
+                                body: q.body,
+                            }
+                        }))
+                        .map(Outgoing::Text)
+                        .collect(),
                     ..Channel::default()
                 },
             );
@@ -951,7 +986,7 @@ impl Engine {
             .entry(channel)
             .or_default()
             .outbox
-            .push_back(Outgoing::Text(text.to_owned()));
+            .push_back(Outgoing::Text(Queued::new(text.to_owned())));
         self.sync_channel(channel);
         self.pump();
     }
@@ -1208,7 +1243,7 @@ impl Engine {
             (Pending::Send { channel }, Reply::MessageAccepted(a)) => {
                 let ch = self.channels.entry(channel).or_default();
                 ch.busy = false;
-                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front()
+                if let Some(Outgoing::Text(Queued { body: text, .. })) = ch.outbox.pop_front()
                     && ch.seen.insert(a.id)
                 {
                     self.events.push(Event::Message(Message {
@@ -2600,14 +2635,17 @@ impl Engine {
             return Ok(());
         }
         let control = matches!(next, Outgoing::Control(_));
-        let content = match next {
-            Outgoing::Text(text) => pb::Content {
-                kind: Some(pb::content::Kind::Text(pb::Text {
-                    body: text.clone(),
-                    reply_to: vec![],
-                })),
-            },
-            Outgoing::Control(content) => content.clone(),
+        let (content, send_id) = match next {
+            Outgoing::Text(text) => (
+                pb::Content {
+                    kind: Some(pb::content::Kind::Text(pb::Text {
+                        body: text.body.clone(),
+                        reply_to: vec![],
+                    })),
+                },
+                text.send_id.to_vec(),
+            ),
+            Outgoing::Control(content) => (content.clone(), vec![]),
         };
         let envelope = match self.device.seal(group, content, gossip, self.now) {
             Ok(envelope) => envelope,
@@ -2626,6 +2664,7 @@ impl Engine {
                 epoch,
                 envelope,
                 control,
+                send_id,
             }),
         );
         Ok(())
@@ -3121,6 +3160,50 @@ mod tests {
         assert_eq!(restored.space(), 5);
     }
 
+    #[test]
+    fn queued_texts_keep_their_send_ids_across_a_restore_and_older_saves_gain_some() {
+        let mut e = engine();
+        let texts = [Queued::new("first".into()), Queued::new("second".into())];
+        assert_ne!(texts[0].send_id, texts[1].send_id);
+        e.channels
+            .entry(1)
+            .or_default()
+            .outbox
+            .extend(texts.iter().cloned().map(Outgoing::Text));
+        let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
+        let kept: Vec<(String, [u8; 16])> = restored.channels[&1]
+            .outbox
+            .iter()
+            .map(|o| match o {
+                Outgoing::Text(t) => (t.body.clone(), t.send_id),
+                Outgoing::Control(_) => panic!("a control message was kept"),
+            })
+            .collect();
+        assert_eq!(kept, texts.map(|t| (t.body, t.send_id)).to_vec());
+
+        // A save from before send ids keeps its texts, each given one.
+        let mut state = pb::ClientState::decode(engine().snapshot().as_slice()).unwrap();
+        state.groups.push(pb::ChannelGroup {
+            channel: 2,
+            outbox: vec!["older".into(), "oldest".into()],
+            ..Default::default()
+        });
+        let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        let older: Vec<&Queued> = restored.channels[&2]
+            .outbox
+            .iter()
+            .filter_map(|o| match o {
+                Outgoing::Text(t) => Some(t),
+                Outgoing::Control(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            older.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(),
+            ["older", "oldest"]
+        );
+        assert_ne!(older[0].send_id, older[1].send_id);
+    }
+
     fn head_requests(engine: &mut Engine, n: usize) {
         for _ in 0..n {
             engine.request(Pending::Head, Request::GetHead(pb::GetHead {}));
@@ -3134,9 +3217,9 @@ mod tests {
         let mut e = engine();
         for (channel, texts) in [(1, ["sending", "queued"]), (2, ["first", "second"])] {
             e.channels.entry(channel).or_default().outbox.extend([
-                Outgoing::Text(texts[0].into()),
+                Outgoing::Text(Queued::new(texts[0].into())),
                 Outgoing::Control(pb::Content::default()),
-                Outgoing::Text(texts[1].into()),
+                Outgoing::Text(Queued::new(texts[1].into())),
             ]);
         }
         // Channel 1's front text is with the server.
@@ -3157,7 +3240,7 @@ mod tests {
         assert_eq!(failed, BTreeMap::from([(1, 1), (2, 2)]));
         assert!(matches!(
             e.channels[&1].outbox.iter().collect::<Vec<_>>()[..],
-            [Outgoing::Text(t)] if t == "sending"
+            [Outgoing::Text(t)] if t.body == "sending"
         ));
         assert!(e.channels[&2].outbox.is_empty());
     }

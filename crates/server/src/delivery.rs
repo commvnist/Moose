@@ -579,6 +579,8 @@ impl Delivery {
     }
 
     /// Stores and forwards a sealed message at the group's current epoch.
+    /// A message whose `send_id` this device already stored here is not
+    /// stored again: the first one's acceptance answers it.
     pub async fn send(
         &self,
         community: &CommunityService,
@@ -586,6 +588,9 @@ impl Delivery {
         m: &pb::SendMessage,
         now: u64,
     ) -> Result<pb::MessageAccepted, Failure> {
+        if !(m.send_id.is_empty() || m.send_id.len() == 16) {
+            return Err(ApiError::malformed().into());
+        }
         if m.envelope.is_empty() || m.envelope.len() > MAX_ENVELOPE_BYTES {
             return Err(if m.envelope.is_empty() {
                 ApiError::malformed()
@@ -631,9 +636,11 @@ impl Delivery {
             return Err(stale_epoch(epoch).into());
         }
         self.charge(session, m.envelope.len())?;
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
-             VALUES ($7, $1, $2, $3, $4, $5, $6) RETURNING id",
+        let id: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8)
+             ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
+             RETURNING id",
         )
         .bind(i(m.channel))
         .bind(session.device.as_bytes().as_slice())
@@ -642,9 +649,18 @@ impl Delivery {
         .bind(i(now))
         .bind(m.control)
         .bind(sp(community))
-        .fetch_one(&mut *tx)
+        .bind((!m.send_id.is_empty()).then_some(m.send_id.as_slice()))
+        .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
+        let Some(id) = id else {
+            // An earlier try of it is stored: the device lost its answer.
+            drop(tx);
+            return self
+                .sent_before(community, session, m)
+                .await?
+                .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
+        };
         tx.commit().await.map_err(ServerError::from)?;
         let stored = pb::StoredMessage {
             id: u(id),
@@ -673,6 +689,32 @@ impl Delivery {
             id: u(id),
             server_time: now,
         })
+    }
+
+    /// The acceptance of the message this device already stored here with
+    /// `m`'s send id, if any.
+    async fn sent_before(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        m: &pb::SendMessage,
+    ) -> Result<Option<pb::MessageAccepted>, Failure> {
+        if m.send_id.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT id, server_time FROM messages WHERE space = $1 AND sender_device = $2 AND send_id = $3",
+        )
+        .bind(sp(community))
+        .bind(session.device.as_bytes().as_slice())
+        .bind(m.send_id.as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        Ok(row.map(|r| pb::MessageAccepted {
+            id: u(r.get(0)),
+            server_time: u(r.get(1)),
+        }))
     }
 
     /// Messages before `before`, newest first.

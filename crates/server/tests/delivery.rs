@@ -119,9 +119,31 @@ impl Client {
             epoch,
             envelope,
             control,
+            send_id: vec![],
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m.id,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    /// Sends a text with the id that makes its tries one message.
+    async fn send_with_id(
+        &mut self,
+        channel: u64,
+        epoch: u64,
+        envelope: Vec<u8>,
+        send_id: Vec<u8>,
+    ) -> Result<pb::MessageAccepted, pb::Error> {
+        let request = Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope,
+            control: false,
+            send_id,
+        });
+        self.request(request).await.map(|r| match r {
+            Reply::MessageAccepted(m) => m,
             other => panic!("unexpected reply {other:?}"),
         })
     }
@@ -1316,6 +1338,65 @@ async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_k
         .await
         .unwrap();
     assert_eq!(claimed, package);
+}
+
+#[tokio::test]
+async fn a_text_sent_again_with_its_send_id_is_stored_once() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let texts = |history: &[pb::StoredMessage]| {
+        let mut texts: Vec<Vec<u8>> = history
+            .iter()
+            .filter(|m| !m.control)
+            .map(|m| m.envelope.clone())
+            .collect();
+        texts.sort();
+        texts
+    };
+
+    let first = client
+        .send_with_id(channel, epoch, vec![1; 32], vec![7; 16])
+        .await
+        .unwrap();
+    // Sent again, its answer lost, sealed anew: the first one's acceptance,
+    // and nothing more stored.
+    let again = client
+        .send_with_id(channel, epoch, vec![2; 32], vec![7; 16])
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+    assert_eq!(
+        texts(&client.history(channel).await.unwrap()),
+        [vec![1; 32]]
+    );
+
+    // Another id is another message, as is each one sent without an id.
+    let other = client
+        .send_with_id(channel, epoch, vec![3; 32], vec![8; 16])
+        .await
+        .unwrap();
+    assert_ne!(other.id, first.id);
+    for _ in 0..2 {
+        client
+            .send_with_id(channel, epoch, vec![4; 32], vec![])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        texts(&client.history(channel).await.unwrap()),
+        [vec![1; 32], vec![3; 32], vec![4; 32], vec![4; 32]]
+    );
+
+    // An id of any other length is refused, and stores nothing.
+    for bad in [vec![7; 15], vec![7; 17]] {
+        let err = client
+            .send_with_id(channel, epoch, vec![5; 32], bad)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+    assert_eq!(texts(&client.history(channel).await.unwrap()).len(), 4);
 }
 
 /// Asserts that `client` holds and receives no GroupBehind (waiting 0.5 s

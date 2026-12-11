@@ -282,6 +282,11 @@ message SendMessage {
   // A keyring request or answer: accepted from any reader, not only those
   // who may send, and delivered marked so; clients show no text from it.
   bool control = 4;
+  // 16 random bytes the device chose when it queued the text, sent again
+  // with every retry of it: a server that already stored a message with
+  // this id from this device in this space answers with that message's
+  // acceptance and stores nothing. Empty: none (keyring messages).
+  bytes send_id = 5;
 }
 
 message MessageAccepted {

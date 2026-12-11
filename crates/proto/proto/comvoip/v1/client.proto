@@ -35,7 +35,8 @@ message StoreEntry {
 message ChannelGroup {
   uint64 channel = 1;
   repeated EpochKey epoch_keys = 2;
-  // Texts queued and not yet accepted by the server, oldest first.
+  // Texts queued by an earlier version, which gave them no send id: read,
+  // never written.
   repeated string outbox = 3;
   // This device's commit sent and not yet answered.
   bytes sent_commit = 4;
@@ -55,4 +56,12 @@ message ChannelGroup {
   // used before a key change, not from a replaced group, so they open
   // history once a group holds this device but start no group of their own.
   bool inherited = 10;
+  // Texts queued and not yet accepted by the server, oldest first.
+  repeated QueuedText queued = 11;
+}
+
+message QueuedText {
+  string body = 1;
+  // As SendMessage.send_id: the same on every try.
+  bytes send_id = 2;
 }

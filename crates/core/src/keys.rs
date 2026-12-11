@@ -5,7 +5,7 @@
 
 use comvoip_proto::v1::Signed;
 use ed25519_dalek::{Signature, Signer};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 
 /// What a signature is for. Each value fixes the context string that is
 /// signed before the body.
@@ -169,6 +169,13 @@ impl std::fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "SigningKey(public {:?})", self.public())
     }
+}
+
+/// `N` bytes from the operating system's random source.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
 }
 
 #[cfg(test)]
