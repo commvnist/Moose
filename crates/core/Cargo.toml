@@ -22,6 +22,9 @@ openmls.workspace = true
 openmls_libcrux_crypto.workspace = true
 openmls_traits.workspace = true
 
+[dev-dependencies]
+rqrr.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom.workspace = true
 openmls = { workspace = true, features = ["js"] }

@@ -406,7 +406,7 @@ Built in this order on one branch, each step committed and reviewed before the n
 
 None. The owner delegated every open question to its recommended answer (2026-12-09). Settled: R11–R14 and the quality targets as written; one community per server in version 1; MLS group size measured by the S5 benchmark, and if a 3,000-leaf commit takes over 500 ms in WASM on a mid-range laptop, the channel size limit drops to what meets 500 ms (a proposed record would supersede 0003's size figure); withheld log entries bounded by head gossip and attestations; ban evasion reduced by IP-prefix bans and invite-only defaults.
 
-Awaiting the owner's yes: `rqrr` as a dev-only dependency for S11d's whole-symbol decode, recommended since it is the only check independent of the encoder; without it, S11d commits symbols decoded once by an independent reader as fixtures.
+`rqrr` is a dev-only dependency for S11d's whole-symbol decode (the owner's standing approval of 2026-12-11), since it is the only check independent of the encoder; it is used without its `image` feature.
 
 ## Changes in revision 2
 
