@@ -1594,17 +1594,28 @@ test.describe.serial("a community from its setup link", () => {
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
 
+    await expect(tablet.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
+      timeout: 30_000,
+    });
     // Erin, whose lookups still named Bea's first key through both
     // changes, follows her to the key her home names now, past the one
-    // between (a reload asks the home again at once): a group Bea starts,
-    // refused until then and tried again, reaches her as a friend's.
-    await home(bea);
-    await bea.getByRole("button", { name: "Start a group" }).click();
-    await group.getByLabel("Group name").fill("Board games");
-    await group.getByLabel("Erin").check();
-    await group.getByRole("button", { name: "Start group" }).click();
-    await expect(group).toHaveCount(0, { timeout: 30_000 });
-    await say(bea, "Board games", "Chess?");
+    // between (a reload asks the home again at once): a group Bea starts
+    // from the tablet, signed in again after the change, is refused until
+    // then, tried again, and reaches her as a friend's.
+    await tablet.getByRole("button", { name: "Sign in" }).click();
+    await expect(switcher.or(tablet.getByLabel("Your name here"))).toBeVisible();
+    if (await switcher.isVisible()) await switcher.click();
+    await tablet.getByLabel("Your name here").fill("bea");
+    await signIn(tablet, "battery staple horse");
+    await expect(tablet.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await home(tablet);
+    await tablet.getByRole("button", { name: "Start a group" }).click();
+    const tabletGroup = tablet.getByRole("dialog", { name: "Start a group" });
+    await tabletGroup.getByLabel("Group name").fill("Board games");
+    await tabletGroup.getByLabel("Erin").check();
+    await tabletGroup.getByRole("button", { name: "Start group" }).click();
+    await expect(tabletGroup).toHaveCount(0, { timeout: 30_000 });
+    await say(tablet, "Board games", "Chess?");
     await erin.context().unroute(beaLookup);
     await erin.reload();
     await home(erin);
@@ -1616,9 +1627,6 @@ test.describe.serial("a community from its setup link", () => {
       timeout: 60_000,
     });
     await startGroup();
-    await expect(tablet.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
-      timeout: 30_000,
-    });
     await tabletContext.close();
   });
 });

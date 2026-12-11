@@ -1229,6 +1229,7 @@ async function followKeyChanges() {
         done.add(change);
       } catch (error) {
         console.warn("comvoip: a friend's old key still reaches this inbox:", error);
+        if (lapsed(change)) done.add(change);
       }
       continue;
     }
@@ -1252,7 +1253,8 @@ async function followKeyChanges() {
       if (await verified((friend ?? ask)!.address, chain[i].next)) reached = i;
     }
     if (reached < 0) {
-      for (const step of chain) if (lapsed(step)) done.add(step);
+      // A chain lapses as a whole, timed from its newest step.
+      if (lapsed(chain[chain.length - 1])) for (const step of chain) done.add(step);
       continue;
     }
     const next = chain[reached].next;
@@ -1938,7 +1940,13 @@ async function finishKeyChange(
     const { statement, ...keys } = change.made;
     vault.push({
       item: "identity",
-      ciphertext: vault_seal(vaultKey, "identity", encode({ identitySeed: keys.identitySeed, document: keys.document })),
+      ciphertext: vault_seal(
+        vaultKey,
+        "identity",
+        // When the keys changed, so the account's later devices also retry
+        // invites friends refuse until they follow.
+        encode({ identitySeed: keys.identitySeed, document: keys.document, changedAt: Date.now() }),
+      ),
     });
     if (passkey) {
       vault.push({
@@ -2197,6 +2205,7 @@ async function signInWith(
   const kept = JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", sealed.ciphertext))) as {
     identitySeed: string;
     document: string;
+    changedAt?: number;
   };
   const current = (await homeDocument(session.name)) ?? kept.document;
   const pending = device;
@@ -2258,6 +2267,7 @@ async function signInWith(
     list: [],
     vaultKey,
     token: session.token,
+    keysChangedAt: kept.changedAt,
     recovery: null,
     recoveryMadeAt: 0,
     ...socialDefaults(),
