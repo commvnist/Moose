@@ -1625,12 +1625,13 @@ pub async fn identity_put(
         return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
     }
     sqlx::query(
-        "UPDATE identities SET document = $2, version = $3, updated_at = now()
+        "UPDATE identities SET document = $2, version = $3, address = $4, updated_at = now()
          WHERE identity_key = $1",
     )
     .bind(document.identity_key.as_bytes().as_slice())
     .bind(presented.encode_to_vec())
     .bind(document.version as i64)
+    .bind(document.address.to_string())
     .execute(&mut *tx)
     .await?;
     // A removal ends the removed devices' sessions here, and every other

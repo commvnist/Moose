@@ -1276,6 +1276,11 @@ async fn the_home_stores_its_identity_document_one_version_at_a_time() {
         (served.version, served.address.to_string()),
         (4, "owner@elsewhere.example".to_string())
     );
+    let address: String = sqlx::query_scalar("SELECT address FROM identities WHERE version = 4")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(address, "owner@elsewhere.example");
 }
 
 #[tokio::test]
