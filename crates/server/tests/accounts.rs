@@ -2604,6 +2604,13 @@ async fn a_move_proof_at_the_identity_s_current_home_is_refused() {
 
 #[tokio::test]
 async fn a_move_back_after_a_key_change_replaces_the_retired_key_s_account_in_one_transaction() {
+    // Under its own old name, and under a new one.
+    for name in ["alice", "anna"] {
+        move_back_after_a_key_change(name).await;
+    }
+}
+
+async fn move_back_after_a_key_change(name: &str) {
     let alice = Person::new();
     let server = community_with(&alice).await;
     let http = Http::new(&server);
@@ -2690,35 +2697,36 @@ async fn a_move_back_after_a_key_change_replaces_the_retired_key_s_account_in_on
     assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 200);
     assert_eq!(vault_items(&http, &old_token).await, ["old/item"]);
 
-    // Under its own old name, which no other account holds, the move back
-    // takes the retired key's account: the new key, password and vault;
-    // the old password and session end; its contacts stay.
+    // Under a name no other account holds, its own old one or another, the
+    // move back takes the retired key's account: the new key, name,
+    // password and vault; the old password and session end; its contacts
+    // follow it.
     let back = document_listing(
         &renewed,
-        &format!("alice@{DOMAIN}"),
+        &format!("{name}@{DOMAIN}"),
         2,
         &[],
         &renewed.recovery,
     );
     let moved = password_register_with(
         &http,
-        "alice",
+        name,
         "new",
-        move_proof(&renewed, &away, "alice", now()),
+        move_proof(&renewed, &away, name, now()),
         moved_account(&back, "new/item"),
     )
     .await;
     assert_eq!(moved.status, 200, "{moved:?}");
     let token = moved.body["token"].as_str().unwrap();
     let me = http.get_as("/v1/account/me", token).await;
-    assert_eq!(me.body["name"], "alice");
+    assert_eq!(me.body["name"], name);
     assert_eq!(me.body["identity_key"], B64.encode(renewed.id().to_vec()));
     assert_eq!(vault_items(&http, token).await, ["new/item"]);
     assert_eq!(http.get_as("/v1/account/me", &old_token).await.status, 401);
     assert_eq!(password_login(&http, "alice", "old").await.status, 401);
-    assert_eq!(password_login(&http, "alice", "new").await.status, 200);
+    assert_eq!(password_login(&http, name, "new").await.status, 200);
     assert_eq!(
-        served_document(&http, "alice").await.identity_key,
+        served_document(&http, name).await.identity_key,
         renewed.id()
     );
     let contacts: Vec<String> =
@@ -2727,5 +2735,5 @@ async fn a_move_back_after_a_key_change_replaces_the_retired_key_s_account_in_on
             .fetch_all(&server.pool)
             .await
             .unwrap();
-    assert_eq!(contacts, ["alice"]);
+    assert_eq!(contacts, [name]);
 }
