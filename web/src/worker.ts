@@ -334,8 +334,6 @@ function after(c: Conn) {
         const kept = saved?.servers[c.host];
         if (!saved || !store || !kept) return;
         kept.snapshot = snapshot;
-        // The snapshot holds any keys it inherited now.
-        delete kept.inherit;
         await store.save(saved);
       })
       .then(
@@ -515,7 +513,10 @@ function handle(c: Conn, events: EngineEvent[]) {
   if (!changed || !c.session) return;
   screen.view = JSON.parse(c.session.view(Date.now())) as View;
   if (screen.view.member && kept?.intent) {
+    // In: no session is made from the intent again, so neither are the
+    // keys it would inherit needed.
     kept.intent = null;
+    delete kept.inherit;
     void persist();
   }
   const root = screen.view.community?.root;
@@ -649,7 +650,10 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
 function restart(c: Conn, intent: string) {
   if (!saved) return;
   c.session?.free();
-  start(c, new Session(saved.identity, serverName(c.host), intent));
+  const session = new Session(saved.identity, serverName(c.host), intent);
+  const inherit = saved.servers[c.host]?.inherit;
+  if (inherit) session.inherit_keys(inherit);
+  start(c, session);
 }
 
 /// A connection to `host` for the conversations it hosts: signed in only,
@@ -768,12 +772,18 @@ function openSpace(key: string) {
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? Session.restore(unb64(kept.snapshot), serverName(host)) : null, kept.intent);
-  if (!kept.snapshot && kept.inherit) s.session?.inherit_keys(kept.inherit);
 }
 
 function startSpace(c: Conn, s: Space, restored: Session | null, intent: string | null) {
   s.session?.free();
-  s.session = restored ?? Session.in_space(saved!.identity, serverName(c.host), s.space, intent ?? "{}");
+  if (restored) {
+    s.session = restored;
+  } else {
+    s.session = Session.in_space(saved!.identity, serverName(c.host), s.space, intent ?? "{}");
+    // Keys held before a key change, until the session is in.
+    const inherit = saved!.spaces[s.key]?.inherit;
+    if (inherit) s.session.inherit_keys(inherit);
+  }
   s.restored = restored !== null;
   s.screen.messages = {};
   s.screen.ready = [];
@@ -797,7 +807,6 @@ function afterSpace(c: Conn, s: Space) {
         const kept = saved?.spaces[s.key];
         if (!saved || !store || !kept) return;
         kept.snapshot = snapshot;
-        delete kept.inherit;
         await store.save(saved);
       })
       .then(
@@ -890,6 +899,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
   if (screen.view.member && kept.intent) {
     kept.intent = null;
+    delete kept.inherit;
     void persist();
   }
   const root = screen.view.community?.root;
@@ -1819,6 +1829,9 @@ async function finishKeyChange(
     }
     // Kept before the home can take it, so a lost answer still ends with
     // this device on the new keys (see lookForKeyChange).
+    // An earlier change that may still land (a 5xx it got) stays aside: if
+    // the home refuses this one, that one is kept again.
+    const earlier = s.keyChange;
     s.keyChange = { identity: JSON.stringify(keys), statement, vaultKey };
     await persist();
     let response: Response;
@@ -1844,7 +1857,8 @@ async function finishKeyChange(
     }
     if (!response.ok) {
       // Refused: nothing of it stands.
-      delete s.keyChange;
+      if (earlier) s.keyChange = earlier;
+      else delete s.keyChange;
       await persist();
       await refusal(response);
     }

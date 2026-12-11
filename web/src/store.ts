@@ -17,8 +17,8 @@ export interface SavedServer {
   /// A link that invites people, when this device made one.
   inviteLink: string | null;
   /// Epoch keys this browser held before a key change (from
-  /// `Session.epoch_keys`), for the session starting from `intent` until
-  /// its first snapshot holds them.
+  /// `Session.epoch_keys`), for every session made from `intent`, until
+  /// that intent is done with.
   inherit?: string;
 }
 

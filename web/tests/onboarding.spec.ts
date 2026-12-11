@@ -216,13 +216,15 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// nothing passes either way on the connection to the server, as if the
 /// server never told this device anything. `release()` closes it, so the
 /// app reconnects and catches up. While `__gateway.offline` is set, new
-/// connections to servers never open, as if they were out of reach.
+/// connections to servers never open, as if they were out of reach; while
+/// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
 const GATEWAY_CUT = `(() => {
   const Original = WebSocket;
   const sockets = new Set();
   self.__gateway = {
     cut: false,
     offline: false,
+    mute: false,
     release() {
       this.cut = false;
       for (const socket of sockets) socket.close();
@@ -240,7 +242,7 @@ const GATEWAY_CUT = `(() => {
       });
     }
     send(data) {
-      if (sockets.has(this) && self.__gateway.cut) return;
+      if (sockets.has(this) && (self.__gateway.cut || self.__gateway.mute)) return;
       super.send(data);
     }
   };
@@ -1500,12 +1502,13 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
 
-    // She changes keys again from here, with her servers out of reach and
-    // the finish's answer cut off, then reopens the app: it ends on the new
-    // keys, and the keys it held still open her history, though every
-    // other device of hers is gone.
+    // She changes keys again from here, with her servers hearing nothing
+    // she sends and the finish's answer cut off, then reopens the app
+    // before the change reaches any log: it ends on the new keys, and the
+    // keys it held still open her history, though every other device of
+    // hers is gone.
     await gatewayOf(bea).evaluate(() => {
-      (globalThis as unknown as { __gateway: { offline: boolean } }).__gateway.offline = true;
+      (globalThis as unknown as { __gateway: { mute: boolean } }).__gateway.mute = true;
     });
     await home(bea);
     await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
@@ -1521,6 +1524,8 @@ test.describe.serial("a community from its setup link", () => {
     await dialog.getByRole("button", { name: "Change keys" }).click();
     await expect(dialog).toHaveCount(0, { timeout: 60_000 });
     await bea.context().unroute(finish);
+    // Long enough for the new sessions to sign in and save a snapshot.
+    await bea.waitForTimeout(5_000);
     await bea.reload();
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
