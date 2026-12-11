@@ -335,10 +335,7 @@ pub async fn put_contact(
     let name = signed_in(&app.pool, &headers).await?;
     let key = contact_key(&identity)?;
     let mut tx = app.pool.begin().await?;
-    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR UPDATE")
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
+    crate::account::lock_account(&mut tx, &name, &headers).await?;
     // Live contacts, and whether this one is among them: changing a
     // contact already kept adds none.
     let (kept, present): (i64, bool) = sqlx::query_as(

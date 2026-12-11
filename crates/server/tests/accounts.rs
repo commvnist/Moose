@@ -1890,3 +1890,345 @@ async fn a_password_account_changing_to_a_passkey_alone_keeps_no_password() {
         200
     );
 }
+
+/// Every session of `name`.
+async fn sessions_of(server: &TestServer, name: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM account_sessions WHERE name = $1")
+        .bind(name)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Starts a password sign-in, returning the start's reply and what the
+/// device needs to finish it.
+async fn password_login_begun(
+    http: &Http,
+    name: &str,
+    password: &str,
+) -> (HttpReply, ClientLogin<Suite>) {
+    let client = ClientLogin::<Suite>::start(&mut rand_core::OsRng, password.as_bytes()).unwrap();
+    let started = http
+        .post(
+            "/v1/account/password/login/start",
+            json!({ "name": name, "request": B64.encode(client.message.serialize()) }),
+        )
+        .await;
+    assert_eq!(started.status, 200, "{:?}", started.body);
+    (started, client.state)
+}
+
+async fn password_login_ended(
+    http: &Http,
+    started: &HttpReply,
+    state: ClientLogin<Suite>,
+    password: &str,
+) -> HttpReply {
+    let response = CredentialResponse::<Suite>::deserialize(
+        &B64.decode(started.body["response"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let finished = state
+        .finish(
+            &mut rand_core::OsRng,
+            password.as_bytes(),
+            response,
+            ClientLoginFinishParameters::default(),
+        )
+        .unwrap();
+    http.post(
+        "/v1/account/password/login/finish",
+        json!({
+            "ceremony": started.body["ceremony"],
+            "finalization": B64.encode(finished.message.serialize()),
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_password_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let token =
+        token_of(&password_register(&http, "owner", "old pw", &owner, claim(&server)).await);
+    let (started, state) = password_login_begun(&http, "owner", "old pw").await;
+    let change = key_change(
+        &owner,
+        &Person::new(),
+        &format!("owner@{DOMAIN}"),
+        &owner.recovery,
+        Some("new pw"),
+    );
+    assert_eq!(rotate(&http, &token, &change).await.0.status, 204);
+
+    let late = password_login_ended(&http, &started, state, "old pw").await;
+    assert_eq!(
+        (late.status, late.code()),
+        (400, "NOT_FOUND"),
+        "{:?}",
+        late.body
+    );
+    assert_eq!(sessions_of(&server, "owner").await, 1);
+}
+
+#[tokio::test]
+async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let token =
+        token_of(&password_register(&http, "owner", "old pw", &owner, claim(&server)).await);
+    let (started, state) = password_login_begun(&http, "owner", "old pw").await;
+    let change = key_change(
+        &owner,
+        &Person::new(),
+        &format!("owner@{DOMAIN}"),
+        &owner.recovery,
+        Some("new pw"),
+    );
+    let (rotation, registration) = rotate_start(&http, &token, &change).await;
+    assert_eq!(rotation.status, 200);
+    // Hold the sign-in's ceremony row, so the sign-in waits while taking
+    // it and the key change waits to delete it.
+    let mut hold = server.pool.begin().await.unwrap();
+    let id = B64
+        .decode(started.body["ceremony"].as_str().unwrap())
+        .unwrap();
+    sqlx::query("SELECT 1 FROM ceremonies WHERE id = $1 FOR UPDATE")
+        .bind(&id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let late = tokio::spawn({
+        let http = Http::new(&server);
+        async move { password_login_ended(&http, &started, state, "old pw").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let changing = tokio::spawn({
+        let http = Http::new(&server);
+        let token = token.clone();
+        async move {
+            let change = change;
+            rotate_finish(&http, &token, &rotation, registration, &change)
+                .await
+                .0
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    hold.commit().await.unwrap();
+    // The sign-in takes its ceremony first, then waits for the key change
+    // to commit, and finds the password it ran against gone.
+    assert_eq!(changing.await.unwrap().status, 204);
+    let late = late.await.unwrap();
+    assert_eq!(late.status, 401, "{:?}", late.body);
+    assert_eq!(sessions_of(&server, "owner").await, 1);
+}
+
+#[tokio::test]
+async fn a_passkey_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
+    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let (mut passkey, token) = passkey_register(&http, "owner", &owner, invite_admission(b"x"))
+        .await
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let started = http
+        .post("/v1/account/passkey/login/start", json!({}))
+        .await;
+    let mut options: RequestChallengeResponse =
+        serde_json::from_value(started.body["options"].clone()).unwrap();
+    options.public_key.allow_credentials = vec![webauthn_rs_proto::AllowCredentials {
+        type_: "public-key".into(),
+        id: passkey.credential_id.clone(),
+        transports: None,
+    }];
+    let mut credential: PublicKeyCredential = passkey
+        .authenticator
+        .do_authentication(Url::parse(ORIGIN).unwrap(), options)
+        .unwrap();
+    credential.response.user_handle = Some(passkey.user_handle.clone());
+    let mut change = key_change(
+        &owner,
+        &Person::new(),
+        &format!("owner@{DOMAIN}"),
+        &owner.recovery,
+        Some("pw"),
+    );
+    change.passkey = false;
+    assert_eq!(rotate(&http, &token, &change).await.0.status, 204);
+
+    let late = http
+        .post(
+            "/v1/account/passkey/login/finish",
+            json!({ "ceremony": started.body["ceremony"], "credential": credential }),
+        )
+        .await;
+    assert_eq!(late.status, 401, "{:?}", late.body);
+    assert_eq!(sessions_of(&server, "owner").await, 1);
+}
+
+#[tokio::test]
+async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let token = token_of(&password_register(&http, "owner", "pw", &owner, claim(&server)).await);
+    let phone = token_of(&password_login(&http, "owner", "pw").await);
+    let change = key_change(
+        &owner,
+        &Person::new(),
+        &format!("owner@{DOMAIN}"),
+        &owner.recovery,
+        Some("new pw"),
+    );
+    let (rotation, registration) = rotate_start(&http, &token, &change).await;
+    // Pause the key change after it locks the account, before it ends
+    // sessions: it waits to delete the old vault key.
+    let mut hold = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM vault_items WHERE name = 'owner' FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let changing = tokio::spawn({
+        let http = Http::new(&server);
+        let token = token.clone();
+        async move {
+            let change = change;
+            rotate_finish(&http, &token, &rotation, registration, &change)
+                .await
+                .0
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The phone's session still exists as its write begins, then waits for
+    // the account.
+    let writing = tokio::spawn({
+        let http = Http::new(&server);
+        async move {
+            http.put_as(
+                "/v1/account/vault/keys/vault",
+                &phone,
+                json!({ "ciphertext": B64.encode(b"the phone's bytes"), "version": 1 }),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    hold.commit().await.unwrap();
+    assert_eq!(changing.await.unwrap().status, 204);
+    assert_eq!(writing.await.unwrap().status, 401);
+    assert_eq!(
+        vault_of(&http, &token).await,
+        vec![
+            (
+                "identity".to_string(),
+                b"identity under the new key".to_vec()
+            ),
+            (
+                "keys/vault".to_string(),
+                b"newly wrapped vault key".to_vec()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_vault_holds_at_most_4_mib_in_all() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = token_of(&made);
+    // Fifteen of the largest items fit beside the first one; a sixteenth
+    // would pass 4 MiB.
+    let largest = vec![7u8; 256 * 1024];
+    for n in 0..16 {
+        let put = http
+            .put_as(
+                &format!("/v1/account/vault/big/{n}"),
+                &token,
+                json!({ "ciphertext": B64.encode(&largest), "version": 0 }),
+            )
+            .await;
+        assert_eq!(put.status, if n < 15 { 200 } else { 400 }, "{n}");
+    }
+    // Replacing an item counts it once.
+    let put = http
+        .put_as(
+            "/v1/account/vault/big/0",
+            &token,
+            json!({ "ciphertext": B64.encode(&largest), "version": 1 }),
+        )
+        .await;
+    assert_eq!(put.status, 200);
+}
+
+#[tokio::test]
+async fn a_passkey_sign_in_waiting_on_a_key_change_makes_no_session() {
+    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let (mut passkey, token) = passkey_register(&http, "owner", &owner, invite_admission(b"x"))
+        .await
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    let started = http
+        .post("/v1/account/passkey/login/start", json!({}))
+        .await;
+    let mut options: RequestChallengeResponse =
+        serde_json::from_value(started.body["options"].clone()).unwrap();
+    options.public_key.allow_credentials = vec![webauthn_rs_proto::AllowCredentials {
+        type_: "public-key".into(),
+        id: passkey.credential_id.clone(),
+        transports: None,
+    }];
+    let mut credential: PublicKeyCredential = passkey
+        .authenticator
+        .do_authentication(Url::parse(ORIGIN).unwrap(), options)
+        .unwrap();
+    credential.response.user_handle = Some(passkey.user_handle.clone());
+    let mut change = key_change(
+        &owner,
+        &Person::new(),
+        &format!("owner@{DOMAIN}"),
+        &owner.recovery,
+        Some("pw"),
+    );
+    change.passkey = false;
+    let (rotation, registration) = rotate_start(&http, &token, &change).await;
+    // Hold the passkey's row: the key change waits to delete it, holding
+    // the account, and the sign-in, having read it, waits behind.
+    let mut hold = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM passkeys WHERE name = 'owner' FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let changing = tokio::spawn({
+        let http = Http::new(&server);
+        let token = token.clone();
+        async move {
+            let change = change;
+            rotate_finish(&http, &token, &rotation, registration, &change)
+                .await
+                .0
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let late = tokio::spawn({
+        let http = Http::new(&server);
+        async move {
+            http.post(
+                "/v1/account/passkey/login/finish",
+                json!({ "ceremony": started.body["ceremony"], "credential": credential }),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    hold.commit().await.unwrap();
+    assert_eq!(changing.await.unwrap().status, 204);
+    let late = late.await.unwrap();
+    assert_eq!(late.status, 401, "{:?}", late.body);
+    assert_eq!(sessions_of(&server, "owner").await, 1);
+}

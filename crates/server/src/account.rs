@@ -49,6 +49,9 @@ const SESSION_DAYS: i32 = 30;
 const CEREMONY_MINUTES: i32 = 5;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 1000;
+/// All of a vault's items together: what a key change, which sends the
+/// whole vault again, can carry under its request limit.
+const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
 const OPAQUE_SETUP: &str = "opaque_server_setup";
 /// Advisory lock key serialising account creation.
 const ADMISSION_LOCK: i64 = 0x636f_6d76_6f69_7001;
@@ -565,18 +568,7 @@ async fn create_account(
             "The identity document must name {expected}."
         )));
     }
-    let items = account
-        .vault
-        .iter()
-        .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))
-        .collect::<Result<Vec<_>, Failure>>()?;
-    if items.len() as i64 > MAX_ITEMS || items.iter().any(|(_, c)| c.len() > MAX_ITEM_BYTES) {
-        return Err(Failure::bad_request("The vault is too large."));
-    }
-    let names: std::collections::BTreeSet<_> = items.iter().map(|(item, _)| item).collect();
-    if names.len() != items.len() {
-        return Err(Failure::bad_request("Each vault item is named once."));
-    }
+    let items = parse_vault(&account.vault)?;
     // Storing a verified identity document is harmless even if the account
     // is then refused: the gateway stores the documents of everyone who
     // signs in.
@@ -636,12 +628,7 @@ async fn create_account(
         return Err(name_taken_failure());
     }
     if let WayIn::Passkey(passkey) = way_in {
-        sqlx::query("INSERT INTO passkeys (credential_id, name, passkey) VALUES ($1, $2, $3)")
-            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
-            .bind(name)
-            .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
-            .execute(&mut *tx)
-            .await?;
+        insert_passkey(&mut tx, name, passkey).await?;
     }
     if let Admitted::Invite { code_hash, .. } = &admitted {
         sqlx::query("INSERT INTO account_admissions (code_hash, name) VALUES ($1, $2)")
@@ -709,6 +696,32 @@ pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<Stri
     name.ok_or_else(Failure::not_signed_in)
 }
 
+/// Locks the account's row for a write, and checks again under the lock
+/// that the session asking still exists: a key change or removal that
+/// committed while the write waited has ended it.
+pub(crate) async fn lock_account(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    headers: &HeaderMap,
+) -> Result<(), Failure> {
+    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR UPDATE")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account_sessions WHERE token_hash = $1 AND name = $2)",
+    )
+    .bind(bearer_hash(headers)?)
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+    if live {
+        Ok(())
+    } else {
+        Err(Failure::not_signed_in())
+    }
+}
+
 /// The stored hash of the bearer token `headers` carry.
 fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
     let token = headers
@@ -724,6 +737,67 @@ fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
 fn device_key(text: Option<&str>) -> Result<Option<PublicKey>, Failure> {
     text.map(|t| PublicKey::from_bytes(&decode_b64(t)?).map_err(|_| Failure::malformed()))
         .transpose()
+}
+
+/// Checks a whole vault sent at once (a new account's, or a key change's):
+/// valid item names, each once, within the item, count and total caps.
+fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>, Failure> {
+    let items = vault
+        .iter()
+        .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let total: usize = items.iter().map(|(_, c)| c.len()).sum();
+    if items.len() as i64 > MAX_ITEMS
+        || items.iter().any(|(_, c)| c.len() > MAX_ITEM_BYTES)
+        || total > MAX_VAULT_BYTES
+    {
+        return Err(Failure::bad_request("The vault is too large."));
+    }
+    let names: std::collections::BTreeSet<_> = items.iter().map(|(item, _)| item).collect();
+    if names.len() != items.len() {
+        return Err(Failure::bad_request("Each vault item is named once."));
+    }
+    Ok(items)
+}
+
+/// Starts registering a discoverable passkey for `name`, so signing in
+/// needs no user name.
+fn start_discoverable_registration(
+    app: &App,
+    user_handle: Uuid,
+    name: &str,
+    display_name: &str,
+) -> Result<(CreationChallengeResponse, PasskeyRegistration), Failure> {
+    let display_name = display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 64 {
+        return Err(Failure::bad_request(
+            "A display name has 1 to 64 characters.",
+        ));
+    }
+    let (mut options, state) = app
+        .accounts
+        .webauthn
+        .start_passkey_registration(user_handle, name, display_name, None)
+        .map_err(|e| ServerError::Corrupt(format!("passkey registration: {e}")))?;
+    if let Some(selection) = options.public_key.authenticator_selection.as_mut() {
+        selection.resident_key = Some(ResidentKeyRequirement::Required);
+        selection.require_resident_key = true;
+    }
+    Ok((options, state))
+}
+
+async fn insert_passkey(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    passkey: &Passkey,
+) -> Result<(), Failure> {
+    sqlx::query("INSERT INTO passkeys (credential_id, name, passkey) VALUES ($1, $2, $3)")
+        .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
+        .bind(name)
+        .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
+        .execute(tx)
+        .await?;
+    Ok(())
 }
 
 fn check_item(item: &str) -> Result<String, Failure> {
@@ -754,23 +828,9 @@ pub async fn passkey_register_start(
     if name_taken(&app.pool, &name).await? {
         return Err(name_taken_failure());
     }
-    let display_name = body.display_name.trim();
-    if display_name.is_empty() || display_name.chars().count() > 64 {
-        return Err(Failure::bad_request(
-            "A display name has 1 to 64 characters.",
-        ));
-    }
     let user_handle = Uuid::from_bytes(random_bytes());
-    let (mut options, state) = app
-        .accounts
-        .webauthn
-        .start_passkey_registration(user_handle, &name, display_name, None)
-        .map_err(|e| ServerError::Corrupt(format!("passkey registration: {e}")))?;
-    // Ask for a discoverable passkey, so signing in needs no user name.
-    if let Some(selection) = options.public_key.authenticator_selection.as_mut() {
-        selection.resident_key = Some(ResidentKeyRequirement::Required);
-        selection.require_resident_key = true;
-    }
+    let (options, state) =
+        start_discoverable_registration(&app, user_handle, &name, &body.display_name)?;
     let pending = PendingPasskey {
         name: name.clone(),
         user_handle,
@@ -855,6 +915,22 @@ pub async fn passkey_login_finish(
         .finish_discoverable_authentication_v2(&body.credential, state, &passkey)
         .map_err(|_| Failure::sign_in_failed())?;
     let mut tx = app.pool.begin().await?;
+    // Still the account's: the account is locked first, as a key change
+    // locks it, so the change commits wholly before or after this session
+    // and the two never wait on each other.
+    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR SHARE")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    let kept: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM passkeys WHERE credential_id = $1 AND name = $2")
+            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if kept.is_none() {
+        return Err(Failure::sign_in_failed());
+    }
     if passkey.update_credential(&result) == Some(true) {
         sqlx::query("UPDATE passkeys SET passkey = $2 WHERE credential_id = $1")
             .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
@@ -945,7 +1021,11 @@ pub async fn password_login_start(
             .bind(&name)
             .fetch_optional(&app.pool)
             .await?;
-    let password_file = match record.flatten() {
+    let record = record.flatten();
+    // The sign-in finishes only while this record is the account's: a key
+    // change in between makes it refuse.
+    let record_hash = Sha256::digest(record.as_deref().unwrap_or_default());
+    let password_file = match record {
         Some(bytes) => Some(
             ServerRegistration::<Suite>::deserialize(&bytes)
                 .map_err(|e| ServerError::Corrupt(format!("OPAQUE record: {e}")))?,
@@ -961,13 +1041,9 @@ pub async fn password_login_start(
         ServerLoginParameters::default(),
     )
     .map_err(|_| Failure::malformed())?;
-    let ceremony = put_ceremony(
-        &app.pool,
-        "password-login",
-        Some(&name),
-        &started.state.serialize(),
-    )
-    .await?;
+    let mut state = record_hash.to_vec();
+    state.extend_from_slice(&started.state.serialize());
+    let ceremony = put_ceremony(&app.pool, "password-login", Some(&name), &state).await?;
     Ok(Json(OpaqueStarted {
         ceremony,
         response: B64.encode(started.message.serialize()),
@@ -982,7 +1058,10 @@ pub async fn password_login_finish(
     let (name, state) = take_ceremony(&app.pool, "password-login", &body.ceremony).await?;
     let name =
         name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
-    let state = ServerLogin::<Suite>::deserialize(&state)
+    let (record_hash, state) = state
+        .split_at_checked(32)
+        .ok_or_else(|| ServerError::Corrupt("password ceremony too short".into()))?;
+    let state = ServerLogin::<Suite>::deserialize(state)
         .map_err(|e| ServerError::Corrupt(e.to_string()))?;
     let finalization =
         CredentialFinalization::<Suite>::deserialize(&decode_b64(&body.finalization)?)
@@ -990,12 +1069,21 @@ pub async fn password_login_finish(
     state
         .finish(finalization, ServerLoginParameters::default())
         .map_err(|_| Failure::sign_in_failed())?;
-    // A dummy exchange for an unknown name cannot finish, but check anyway.
-    if !name_taken(&app.pool, &name).await? {
-        return Err(Failure::sign_in_failed());
+    // The record the exchange ran against must still be the account's (a
+    // dummy exchange for an unknown name cannot finish, but check anyway);
+    // locked, so a key change commits wholly before or after this session.
+    let mut tx = app.pool.begin().await?;
+    let record: Option<Option<Vec<u8>>> =
+        sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1 FOR SHARE")
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match record {
+        Some(Some(r)) if Sha256::digest(&r).as_slice() == record_hash => {}
+        _ => return Err(Failure::sign_in_failed()),
     }
-    let mut conn = app.pool.acquire().await?;
-    let token = new_session(&mut conn, &name, device).await?;
+    let token = new_session(&mut tx, &name, device).await?;
+    tx.commit().await?;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -1125,11 +1213,19 @@ pub async fn vault_put(
         return Err(Failure::bad_request("A vault item holds at most 256 KiB."));
     }
     let mut tx = app.pool.begin().await?;
-    // Lock the account's row, so concurrent creates cannot pass the cap.
-    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR UPDATE")
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
+    // The account's row is locked, so concurrent creates cannot pass the cap.
+    lock_account(&mut tx, &name, &headers).await?;
+    let others: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items
+         WHERE name = $1 AND item <> $2",
+    )
+    .bind(&name)
+    .bind(&item)
+    .fetch_one(&mut *tx)
+    .await?;
+    if others as usize + ciphertext.len() > MAX_VAULT_BYTES {
+        return Err(Failure::bad_request("The vault is full."));
+    }
     let written: Option<i64> = if body.version == 0 {
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vault_items WHERE name = $1")
             .bind(&name)
@@ -1195,6 +1291,7 @@ pub async fn identity_put(
     let presented =
         Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
     let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
     let stored: Vec<u8> = sqlx::query_scalar(
         "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
          WHERE a.name = $1 FOR UPDATE OF i",
@@ -1344,21 +1441,8 @@ pub async fn rotate_start(
     let mut options = None;
     let mut state = None;
     if let Some(display_name) = &body.display_name {
-        let display_name = display_name.trim();
-        if display_name.is_empty() || display_name.chars().count() > 64 {
-            return Err(Failure::bad_request(
-                "A display name has 1 to 64 characters.",
-            ));
-        }
-        let (mut started, registration) = app
-            .accounts
-            .webauthn
-            .start_passkey_registration(user_handle, &name, display_name, None)
-            .map_err(|e| ServerError::Corrupt(format!("passkey registration: {e}")))?;
-        if let Some(selection) = started.public_key.authenticator_selection.as_mut() {
-            selection.resident_key = Some(ResidentKeyRequirement::Required);
-            selection.require_resident_key = true;
-        }
+        let (started, registration) =
+            start_discoverable_registration(&app, user_handle, &name, display_name)?;
         options = Some(started);
         state = Some(registration);
     }
@@ -1412,18 +1496,7 @@ pub async fn rotate_finish(
         .map_err(|_| Failure::malformed())?;
     let presented =
         Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
-    let items = body
-        .vault
-        .iter()
-        .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))
-        .collect::<Result<Vec<_>, Failure>>()?;
-    if items.len() as i64 > MAX_ITEMS || items.iter().any(|(_, c)| c.len() > MAX_ITEM_BYTES) {
-        return Err(Failure::bad_request("The vault is too large."));
-    }
-    let names: std::collections::BTreeSet<_> = items.iter().map(|(item, _)| item).collect();
-    if names.len() != items.len() {
-        return Err(Failure::bad_request("Each vault item is named once."));
-    }
+    let items = parse_vault(&body.vault)?;
     let (owner, state) = take_ceremony(&app.pool, "rotate", &body.ceremony).await?;
     if owner.as_deref() != Some(name.as_str()) {
         return Err(Failure::new(
@@ -1467,9 +1540,10 @@ pub async fn rotate_finish(
     };
 
     let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
     let stored: Vec<u8> = sqlx::query_scalar(
         "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
-         WHERE a.name = $1 FOR UPDATE OF a, i",
+         WHERE a.name = $1 FOR UPDATE OF i",
     )
     .bind(&name)
     .fetch_one(&mut *tx)
@@ -1528,12 +1602,7 @@ pub async fn rotate_finish(
         .execute(&mut *tx)
         .await?;
     if let Some(passkey) = &passkey {
-        sqlx::query("INSERT INTO passkeys (credential_id, name, passkey) VALUES ($1, $2, $3)")
-            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
-            .bind(&name)
-            .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
-            .execute(&mut *tx)
-            .await?;
+        insert_passkey(&mut tx, &name, passkey).await?;
     }
     sqlx::query("DELETE FROM vault_items WHERE name = $1")
         .bind(&name)
@@ -1549,6 +1618,11 @@ pub async fn rotate_finish(
         .execute(&mut *tx)
         .await?;
     }
+    // Sign-ins and key changes under way began with the old credentials.
+    sqlx::query("DELETE FROM ceremonies WHERE name = $1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND token_hash <> $2")
         .bind(&name)
         .bind(&asking)
