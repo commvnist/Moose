@@ -1400,6 +1400,16 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(phone).getByText("first stone")).toBeVisible({ timeout: 60_000 });
     await phone.unroute(rotation);
 
+    // Until told otherwise, Erin hears from Bea's home that Bea's key is
+    // the one she had: as when someone holding a stolen key of a friend's
+    // moves it in a log of their own, the home doesn't back the log.
+    const beaLookup = (url: URL) => url.pathname === "/.well-known/comvoip/id/bea";
+    const oldLookup = await erin.context().request.get(`http://127.0.0.1:${PORT_B}/.well-known/comvoip/id/bea`, {
+      headers: { origin: ORIGIN },
+    });
+    expect(oldLookup.ok()).toBe(true);
+    await erin.context().route(beaLookup, (route) => route.fulfill({ response: oldLookup }));
+
     // Bea reads her recovery key from the banner her first browser shows.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
     const banner = bea.getByRole("region", { name: "Recovery key" });
@@ -1461,8 +1471,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Sunday instead?")).toBeVisible({
       timeout: 60_000,
     });
-    // Erin follows her friend to the new key: a group Bea starts now
-    // reaches her as a friend's, and Bea stays one friend of hers.
+    // Erin doesn't follow Bea to a key her home doesn't name: a group Bea
+    // starts now can't reach her yet, and Bea is still one friend.
     await home(bea);
     await bea.getByRole("button", { name: "Start a group" }).click();
     const group = bea.getByRole("dialog", { name: "Start a group" });
@@ -1471,15 +1481,31 @@ test.describe.serial("a community from its setup link", () => {
     await group.getByRole("button", { name: "Start group" }).click();
     await expect(group).toHaveCount(0, { timeout: 30_000 });
     await say(bea, "Movie night", "Friday?");
+    const startGroup = async () => {
+      await home(erin);
+      await erin.getByRole("button", { name: "Start a group" }).click();
+      const erinGroup = erin.getByRole("dialog", { name: "Start a group" });
+      await expect(erinGroup.getByLabel("Bea")).toHaveCount(1);
+      await erinGroup.getByRole("button", { name: "Cancel" }).click();
+    };
+    await erin.waitForTimeout(15_000);
+    await home(erin);
+    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Movie night/ })).toHaveCount(0);
+    await startGroup();
+    // Once her home names the new key, Erin follows Bea there (a reload
+    // asks the home again at once): Bea's invite, tried again, reaches her
+    // as a friend's.
+    await erin.context().unroute(beaLookup);
+    await erin.reload();
+    await home(erin);
+    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Movie night/ })).toBeVisible({
+      timeout: 90_000,
+    });
     await open(erin, /^Movie night/);
     await expect(erin.getByRole("log", { name: "Messages in Movie night" }).getByText("Friday?")).toBeVisible({
       timeout: 60_000,
     });
-    await home(erin);
-    await erin.getByRole("button", { name: "Start a group" }).click();
-    const erinGroup = erin.getByRole("dialog", { name: "Start a group" });
-    await expect(erinGroup.getByLabel("Bea")).toHaveCount(1);
-    await erinGroup.getByRole("button", { name: "Cancel" }).click();
+    await startGroup();
 
     // The tablet, back in touch, finds its account's keys changed, keeps
     // nothing, and never shows what was said after.

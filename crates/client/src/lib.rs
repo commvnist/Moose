@@ -180,9 +180,13 @@ pub enum Event {
     KeysChanged {
         statement: Signed,
     },
-    /// A log moved another member's identity key from `old` to `new`, by
-    /// a statement the recovery key the log knows for `old` signed: the
-    /// app follows a friend there.
+    /// A log moved another identity key, `old`, to `new`, by a statement
+    /// the recovery key the log knows for `old` signed. That recovery key
+    /// is whichever one `old` first showed this log, so a holder of a
+    /// stolen `old` can make this happen in a log of their own: the app
+    /// follows a friend only once the friend's home names `new`. Engines
+    /// of a device that changed keys also raise it for the account's own
+    /// old key, which is no friend.
     MemberKeysChanged {
         old: PublicKey,
         new: PublicKey,

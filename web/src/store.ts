@@ -120,6 +120,9 @@ export interface Saved {
   /// new vault key, all base64url. Kept from before the finish is sent, so
   /// a lost answer still ends with this device on the new keys.
   keyChange?: KeptKeyChange;
+  /// Key changes of others that logs reported, base64url identity keys,
+  /// kept until the person's home confirms the new key (or 30 days).
+  follows?: { old: string; next: string; at: number }[];
 }
 
 /// A key change kept until it is seen to land, with any earlier one still

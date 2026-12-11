@@ -417,7 +417,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         void keysChangedElsewhere(event.statement);
         break;
       case "memberKeysChanged":
-        void follow(event.old, event.new);
+        follow(event.old, event.new);
         break;
       case "signedIn":
         screen.connection = "online";
@@ -858,7 +858,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         void keysChangedElsewhere(event.statement);
         break;
       case "memberKeysChanged":
-        void follow(event.old, event.new);
+        follow(event.old, event.new);
         break;
       case "signedIn":
         if (!event.member && s.restored && kept?.intent) {
@@ -1188,35 +1188,70 @@ function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity
   void syncVault("friends");
 }
 
-/// A log moved `old`'s identity to the key `next`, by a statement the
-/// recovery key it knows for `old` signed: a friend (or someone asked)
-/// who changed keys stays one under the new key.
-async function follow(old: string, next: string) {
+/// A log moved `old`'s identity to the key `next`. A log checks that
+/// against the recovery key it first saw with `old`, which whoever held
+/// `old` then chose: a thief with a friend's stolen key could found a log
+/// of their own. So the friend is followed only once their home, which
+/// takes a new key only by their own recovery key, names `next` for them.
+/// Kept until then, so a home that can't be reached is asked again.
+function follow(old: string, next: string) {
   if (!saved) return;
-  const friend = present(saved.friends).find((f) => f.identity === old);
-  const ask = saved.asked[old];
-  if (!friend && !ask) return;
-  if (friend) {
-    const { identity: _i, addedAt: _a, removedAt: _r, ...fields } = friend;
-    saved.friends = JSON.parse(
-      mark_entry(JSON.stringify(saved.friends), "identity", old, false, Date.now(), "{}"),
-    ) as FriendEntry[];
-    setFriend(next, fields);
-    saved.dmsToStart = saved.dmsToStart.map((i) => (i === old ? next : i));
+  const follows = (saved.follows ??= []);
+  if (!follows.some((f) => f.old === old && f.next === next)) {
+    follows.push({ old, next, at: Date.now() });
+    void persist();
   }
-  if (ask) {
-    delete saved.asked[old];
-    saved.asked[next] = ask;
+  void syncInbox();
+}
+
+/// How long a key change heard of is checked with the friend's home.
+const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
+let followTimer: ReturnType<typeof setTimeout> | null = null;
+
+/// Moves each friend (or someone asked) whose home now names the new key
+/// that a log moved them to: the friend entry, their direct conversation
+/// and the inbox gate follow, and the old key loses its way in. Runs in
+/// the inbox's chain, before items from the new key are read.
+async function followKeyChanges() {
+  if (!saved?.follows?.length) return;
+  const left: NonNullable<Saved["follows"]> = [];
+  for (const change of saved.follows) {
+    const { old, next } = change;
+    const friend = present(saved.friends).find((f) => f.identity === old);
+    const ask = saved.asked[old];
+    if (!friend && !ask) continue;
+    if (!(await verified((friend ?? ask)!.address, next))) {
+      if (Date.now() - change.at < FOLLOW_FOR_MS) left.push(change);
+      continue;
+    }
+    try {
+      await allow(next, friend !== undefined);
+    } catch (error) {
+      console.warn("comvoip: a friend's new key isn't allowed to reach this inbox yet:", error);
+      left.push(change);
+      continue;
+    }
+    if (friend) {
+      const { identity: _i, addedAt: _a, removedAt: _r, ...fields } = friend;
+      saved.friends = JSON.parse(
+        mark_entry(JSON.stringify(saved.friends), "identity", old, false, Date.now(), "{}"),
+      ) as FriendEntry[];
+      setFriend(next, fields);
+      saved.dmsToStart = saved.dmsToStart.map((i) => (i === old ? next : i));
+    }
+    if (ask) {
+      delete saved.asked[old];
+      saved.asked[next] = ask;
+    }
+    await forgetContact(old).catch((error: unknown) =>
+      console.warn("comvoip: a friend's old key still reaches this inbox:", error),
+    );
   }
+  saved.follows = left;
   await persist();
   push();
-  try {
-    await allow(next, friend !== undefined);
-  } catch (error) {
-    console.warn("comvoip: a friend's new key isn't allowed to reach this inbox yet:", error);
-  }
-  // Items they sent from the new key that waited are taken now.
-  void syncInbox();
+  if (followTimer) clearTimeout(followTimer);
+  followTimer = left.length > 0 ? setTimeout(() => void syncInbox(), ASK_AGAIN_MS + 100) : null;
 }
 
 /// Makes `who` a friend. When the two asked each other, or one answered
@@ -1295,6 +1330,7 @@ function syncInbox(): Promise<void> {
 
 async function inboxOnce() {
   if (!saved?.token || !me) return;
+  await followKeyChanges();
   const response = await account("GET", "/v1/inbox");
   if (!response.ok) return;
   const { items } = (await response.json()) as { items: { id: number; item: string }[] };
@@ -1375,9 +1411,6 @@ async function inboxOnce() {
             joinConversation(present(saved.friends).find((f) => f.identity === who.identity)!, opened.kind);
             await drop(id);
           }
-        } else if (present(saved.friends).some((f) => f.address === who.address)) {
-          // A friend's address with another key: perhaps they changed keys
-          // and this device hasn't seen it in a log yet. It waits.
         } else {
           // Only a friend's invite is taken.
           await drop(id);
@@ -1508,6 +1541,15 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "re
   // A full inbox, a limit, a clock out of step or a server in trouble
   // may pass; anything else won't.
   if (response.status === 429 || response.status >= 500 || error?.code === "CLOCK") return "retry";
+  // A friend's home lets an invite through only once they follow this
+  // account's new keys, after a key change: until then it is tried again.
+  if (
+    response.status === 403 &&
+    item.kind.type === "conversationInvite" &&
+    present(saved!.friends).some((f) => f.identity === item.recipient)
+  ) {
+    return "retry";
+  }
   return { refused: error?.message ?? `the server answered ${response.status}.` };
 }
 
