@@ -1778,6 +1778,18 @@ test.describe.serial("a community from its setup link", () => {
       (url) => url.host === "localhost",
       (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
     );
+    // Counts workers taking over the page, each once it has answered the
+    // app's question about its release and the page has drawn a frame.
+    await context.addInitScript(() => {
+      const counted = globalThis as unknown as { __takenOver: number };
+      counted.__takenOver = 0;
+      navigator.serviceWorker?.addEventListener("controllerchange", () => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => requestAnimationFrame(() => setTimeout(() => counted.__takenOver++, 0));
+        navigator.serviceWorker.controller?.postMessage("assets", [channel.port2]);
+      });
+    });
+    const takenOver = () => page.evaluate(() => (globalThis as unknown as { __takenOver: number }).__takenOver);
     const page = await context.newPage();
     await page.goto(ORIGIN_B);
     await expect
@@ -1817,52 +1829,94 @@ test.describe.serial("a community from its setup link", () => {
     stall();
     await context.unroute(isPage);
 
-    // A new release: a page opened while the server is up is the server's,
-    // not the one kept.
-    const nextPage = async (route: import("@playwright/test").Route) => {
-      const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
-      const html = (await response.text()).replace("<head>", '<head><meta name="comvoip-test-release" content="next">');
-      await route.fulfill({ response, body: html });
-    };
-    await context.route(isPage, nextPage);
+    // A server down behind its proxy, which answers 502: the kept page
+    // opens.
+    await context.route(isPage, (route) =>
+      route.fulfill({ status: 502, contentType: "text/html", body: "<html><body>Bad gateway</body></html>" }),
+    );
     await page.reload();
     await expect(club).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(1);
+    await context.unroute(isPage);
 
-    // And its service worker, found when the tab is shown again, takes over
-    // the open tab, which offers to reload.
-    // The browser fetches the worker's script itself, past the test's
-    // routes, so the server's files change as a release changes them: a
-    // new name for the page's script. A worker whose release only differs
-    // in bytes offers nothing.
+    // A new release: a page opened while the server is up is the server's,
+    // not the one kept, even before its worker is in place. The browser
+    // fetches the worker's script past the test's routes, so the server's
+    // files change on disk as a release changes them: a new name for the
+    // page's script.
     const dist = new URL("../dist/", import.meta.url);
     const workerFile = new URL("sw.js", dist);
     const released = readFileSync(workerFile, "utf8");
     const script = (await page.evaluate(() => document.querySelector<HTMLScriptElement>("script[type=module]")!.src))
       .replace(/^.*\/assets\//, "assets/");
-    const renamed = new URL("assets/index-nextrelease.js", dist);
+    const next = "assets/index-nextrelease.js";
+    const renamed = new URL(next, dist);
+    copyFileSync(new URL(script, dist), renamed);
     try {
-      writeFileSync(workerFile, `${released}\n// the same release\n`);
-      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-      await expect
-        .poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.installing ?? null), {
-          timeout: 10_000,
-        })
-        .toBe(null);
-      await page.waitForTimeout(2_000);
-      await expect(page.getByText("A new version is ready.")).toHaveCount(0);
+      const nextPage = async (route: import("@playwright/test").Route) => {
+        const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+        const html = (await response.text())
+          .replace(`/${script}`, `/${next}`)
+          .replace("<head>", '<head><meta name="comvoip-test-release" content="next">');
+        await route.fulfill({ response, body: html });
+      };
+      await context.route(isPage, nextPage);
+      await page.reload();
+      await expect(club).toBeVisible({ timeout: 30_000 });
+      await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(1);
+      // Its worker isn't in place yet, so with no network the page kept is
+      // the one this release's worker installed with, whose files it keeps.
+      // (The route goes first: its answers would reach the page offline.)
+      await context.unroute(isPage);
+      await context.setOffline(true);
+      await page.reload();
+      await expect(club).toBeVisible({ timeout: 30_000 });
+      await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(0);
+      await context.setOffline(false);
+      await page.reload();
+      await expect(club).toBeVisible({ timeout: 30_000 });
 
-      copyFileSync(new URL(script, dist), renamed);
-      writeFileSync(workerFile, released.replace(`"${script}"`, '"assets/index-nextrelease.js"'));
+      // A worker whose release only differs in bytes offers nothing; one of
+      // another release, found when the tab is shown again, takes over the
+      // open tab, which offers to reload.
+      writeFileSync(workerFile, `${released}\n// the same release\n`);
+      const before = await takenOver();
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect.poll(takenOver, { timeout: 30_000 }).toBeGreaterThan(before);
+      await expect(page.getByText("A new version is ready.")).toHaveCount(0);
+      // That worker settles before the next release is looked for.
+      await expect
+        .poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.active?.state), {
+          timeout: 30_000,
+        })
+        .toBe("activated");
+
+      await context.route(isPage, nextPage);
+      writeFileSync(workerFile, released.replace(`"${script}"`, `"${next}"`));
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect(page.getByText("A new version is ready.")).toBeVisible({ timeout: 30_000 });
     } finally {
       writeFileSync(workerFile, released);
       rmSync(renamed, { force: true });
+      await context.unroute(isPage);
     }
+    // The reloaded tab runs the server's page under the server's release
+    // (restored), and offers nothing.
     await Promise.all([page.waitForEvent("load"), page.getByRole("button", { name: "Reload" }).click()]);
     await expect(club).toBeVisible({ timeout: 30_000 });
-    await page.waitForTimeout(2_000);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    const runsItsRelease = () =>
+      page.evaluate(
+        () =>
+          new Promise<boolean>((done) => {
+            const worker = navigator.serviceWorker.controller;
+            if (!worker) return done(false);
+            const mine = new URL(document.querySelector<HTMLScriptElement>("script[type=module]")!.src).pathname.slice(1);
+            const channel = new MessageChannel();
+            channel.port1.onmessage = (event: MessageEvent<string[]>) => done(event.data.includes(mine));
+            worker.postMessage("assets", [channel.port2]);
+          }),
+      );
+    await expect.poll(runsItsRelease, { timeout: 30_000 }).toBe(true);
     await expect(page.getByText("A new version is ready.")).toHaveCount(0);
     await context.close();
   });

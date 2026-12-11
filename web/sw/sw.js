@@ -2,10 +2,11 @@
 // network. The build fills in RELEASE and ASSETS (vite.config.ts).
 //
 // The page (HTML) is fetched from the network first and taken from the
-// cache only when the network fails or takes over 3 seconds, so an open
-// with the server up runs its current release. Files under /assets/ carry
-// a hash in their names, so a cached copy is always right. Nothing else
-// (the API, the gateway, the relay) passes through here.
+// cache when the network fails, answers with a server error or takes over
+// 3 seconds, so an open with the server up runs its current release.
+// Files under /assets/ carry a hash in their names, so a cached copy is
+// always right. Only page loads and files under /assets/ are answered
+// here; API, gateway and relay requests pass by.
 
 const RELEASE = __RELEASE__;
 const ASSETS = __ASSETS__;
@@ -17,7 +18,17 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE);
-      await cache.addAll([PAGE, "/favicon.svg", ...ASSETS.map((a) => `/${a}`)]);
+      // The page kept must be this release's: one naming files this
+      // release lacks (the server mid-release, say) fails the install, and
+      // the worker before stays.
+      const response = await fetch(PAGE, { cache: "no-store" });
+      if (!response.ok) throw new Error(`the page answered ${response.status}`);
+      const html = await response.clone().text();
+      for (const [, name] of html.matchAll(/["'\/](assets\/[^"'\s>]+)/g)) {
+        if (!ASSETS.includes(name)) throw new Error(`the page names ${name}, which this release doesn't have`);
+      }
+      await cache.addAll(["/favicon.svg", ...ASSETS.map((a) => `/${a}`)]);
+      await cache.put(PAGE, response);
       await self.skipWaiting();
     })(),
   );
@@ -52,21 +63,18 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
-/// The page from the network, kept for later; the kept page when the
-/// network fails or is slow. A path that isn't the app (`/healthz`, say)
-/// passes through as the server answers it.
+/// The page from the network; this release's kept page when the network
+/// fails, answers with a server error (a proxy's 502 while the server is
+/// down, say) or is slow. A path that isn't the app (`/healthz`, say)
+/// passes through as the server answers it. Only install keeps a page, so
+/// the kept page is always this release's, whose files the cache holds: a
+/// newer release's page would name files it doesn't.
 async function page(event) {
   const cache = await caches.open(CACHE);
-  const fromNetwork = fetch(event.request).then(async (response) => {
-    if (response.ok && (response.headers.get("content-type") ?? "").startsWith("text/html")) {
-      await cache.put(PAGE, response.clone());
-    }
-    return response;
-  });
-  // The network's answer keeps landing in the cache after a fallback.
-  event.waitUntil(fromNetwork.catch(() => undefined));
+  const fromNetwork = fetch(event.request);
   const late = new Promise((resolve) => setTimeout(() => resolve(null), PAGE_WAIT_MS));
-  const first = await Promise.race([fromNetwork.catch(() => null), late]);
+  const usable = fromNetwork.then((response) => (response.status >= 500 ? null : response)).catch(() => null);
+  const first = await Promise.race([usable, late]);
   if (first) return first;
   const kept = await cache.match(PAGE);
   if (kept) return kept;

@@ -18,18 +18,18 @@ export function startOffline(onUpdate: () => void) {
     };
     worker.postMessage("assets", [channel.port2]);
   });
-  navigator.serviceWorker
-    .register("/sw.js", { scope: "/" })
-    .then((registration) => {
-      // Browsers look for a new release on each visit; a tab left open
-      // looks hourly, when back online and when shown again.
-      const look = () =>
-        void registration.update().catch((e: unknown) => console.warn("couldn't look for a new release", e));
-      setInterval(look, 60 * 60_000);
-      addEventListener("online", look);
-      document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") look();
-      });
-    })
-    .catch((e: unknown) => console.warn("the app won't open offline: its service worker wasn't registered", e));
+  const registered = navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  registered.catch((e: unknown) => console.warn("the app won't open offline: its service worker wasn't registered", e));
+  // Browsers look for a new release on each visit; a tab left open looks
+  // hourly, when back online and when shown again, from the start, so a
+  // tab shown again while still registering looks too.
+  const look = () =>
+    void registered
+      .then((registration) => registration.update())
+      .catch((e: unknown) => console.warn("couldn't look for a new release", e));
+  setInterval(look, 60 * 60_000);
+  addEventListener("online", look);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") look();
+  });
 }
