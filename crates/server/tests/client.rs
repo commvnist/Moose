@@ -975,6 +975,80 @@ async fn a_server_that_keeps_an_entry_from_a_device_stops_its_retries() {
 }
 
 #[tokio::test]
+async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let alone = document_listing(&alice, &[&alice.device], 1);
+    let mut laptop =
+        Peer::connect(&server, keys_for(&alice, &alice.device, alone), joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_key = SigningKey::generate();
+    let both = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let mut phone = Peer::connect(
+        &server,
+        keys_for(&alice, &phone_key, both.clone()),
+        Intent::SignIn,
+    )
+    .await;
+    alongside(&mut owner_peer, phone.ready(general)).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    laptop.engine.set_document(both, now_ms());
+    alongside(
+        &mut owner_peer,
+        alongside(&mut phone, laptop.run_for(Duration::from_secs(3))),
+    )
+    .await;
+    assert!(
+        !laptop
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Failed { .. })),
+        "precondition: the update was dropped quietly: {:?}",
+        laptop.events
+    );
+
+    // Another member's entry lands that the laptop hasn't read yet.
+    let me = owner_peer.engine.identity().to_vec();
+    let now = owner_peer.clock();
+    assert!(owner_peer.engine.change(
+        Change::SetNickname(pb::SetNickname {
+            member: me,
+            nickname: "host".into(),
+        }),
+        now,
+    ));
+    owner_peer.run_for(Duration::from_secs(1)).await;
+
+    // The laptop's next change is signed on its stale head: it should be
+    // caught up and sent again, as any change is the first time.
+    let before = laptop.events.len();
+    let mine = laptop.engine.identity().to_vec();
+    let now = laptop.clock();
+    assert!(laptop.engine.change(
+        Change::SetNickname(pb::SetNickname {
+            member: mine,
+            nickname: "al".into(),
+        }),
+        now,
+    ));
+    alongside(
+        &mut owner_peer,
+        alongside(&mut phone, laptop.run_for(Duration::from_secs(3))),
+    )
+    .await;
+    let failed: Vec<_> = laptop.events[before..]
+        .iter()
+        .filter(|e| matches!(e, Event::Failed { .. }))
+        .collect();
+    assert!(failed.is_empty(), "the next change was refused: {failed:?}");
+    assert_eq!(
+        laptop.engine.community().unwrap().members[&alice.id()].nickname,
+        "al"
+    );
+    let _ = owner;
+}
+
+#[tokio::test]
 async fn a_device_learns_of_a_new_device_from_the_entry_that_lists_it() {
     let (server, owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();

@@ -1496,7 +1496,10 @@ impl Engine {
             // Another of this identity's devices carried the document into
             // the log first: sent again, it would be refused as changing
             // nothing. Its key packages, which that entry would have
-            // carried, go on their own.
+            // carried, go on their own. Its retry is over, so the next
+            // change gets one of its own.
+            self.retried = false;
+            self.identity_races = 0;
             self.publish_once_listed();
             return self.submit_next();
         }
