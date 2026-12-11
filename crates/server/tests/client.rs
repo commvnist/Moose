@@ -171,11 +171,16 @@ impl Peer {
     /// Connects with the double already set, so it acts from the first
     /// frame.
     async fn connect_with(server: &TestServer, keys: Keys, intent: Intent, double: Double) -> Self {
+        let engine = Engine::new(keys, DOMAIN, intent).unwrap();
+        Self::connect_engine(server, engine, double).await
+    }
+
+    /// Connects `engine`, made and prepared by the test.
+    async fn connect_engine(server: &TestServer, engine: Engine, double: Double) -> Self {
         let (socket, _) =
             tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
                 .await
                 .unwrap();
-        let engine = Engine::new(keys, DOMAIN, intent).unwrap();
         let mut peer = Peer {
             engine,
             socket,
@@ -3299,22 +3304,46 @@ async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
 
     let (keys, statement) = changed_keys(&alice);
     let new_key = keys.identity.public();
-    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    // The browser making the change hands its new engine the keys it held,
+    // as the app does.
+    let mut engine = Engine::new(
+        keys,
+        DOMAIN,
+        Intent::Rotate {
+            statement: statement.clone(),
+        },
+    )
+    .unwrap();
+    engine.inherit_keys(laptop.engine.epoch_keys());
+    let mut moved = Peer::connect_engine(&server, engine, Double::default()).await;
+    // It takes the membership before any member hears of it.
+    moved.run_for(Duration::from_secs(2)).await;
     alongside(
         &mut owner_peer,
         alongside(&mut laptop, moved.ready(general)),
     )
     .await;
+    // Members added it: the keys it inherited started no group of its own.
+    let start: i64 = sqlx::query_scalar("SELECT start_epoch FROM groups WHERE channel = $1")
+        .bind(general as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(start, 0);
     let c = moved.engine.community().unwrap();
     assert!(c.is_member(&new_key));
     assert!(!c.is_member(&alice.id()));
     // The old device hears that its keys were changed.
-    laptop.until(|e| matches!(e, Event::KeysChanged)).await;
+    // It carries the statement, for the app to check against the
+    // recovery key its own document pins.
+    laptop
+        .until(|e| matches!(e, Event::KeysChanged { statement: s } if *s == statement))
+        .await;
     assert!(
         !owner_peer
             .events
             .iter()
-            .any(|e| matches!(e, Event::KeysChanged))
+            .any(|e| matches!(e, Event::KeysChanged { .. }))
     );
 
     // The new device reads what follows, and history by keyring.
@@ -3345,6 +3374,30 @@ async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
     .await
     .unwrap();
     assert_eq!(presence, vec![new_key.to_vec()]);
+}
+
+#[tokio::test]
+async fn an_only_member_changing_keys_goes_on_in_a_group_of_its_own_and_keeps_its_history() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    owner_peer.send(general, "before the change").await;
+    let (keys, statement) = changed_keys(&owner);
+    let mut engine = Engine::new(keys, DOMAIN, Intent::Rotate { statement }).unwrap();
+    engine.inherit_keys(owner_peer.engine.epoch_keys());
+    // The old device goes: no device but the new one may read here.
+    drop(owner_peer);
+    let mut moved = Peer::connect_engine(&server, engine, Double::default()).await;
+    moved.ready(general).await;
+    let old = moved.text(general, "before the change").await;
+    assert!(old.history);
+    moved.send(general, "after the change").await;
+
+    // Its group is the channel's: a newcomer is added to it, and reads both
+    // through its keyring.
+    let mut bob = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut moved, bob.ready(general)).await;
+    alongside(&mut moved, bob.text(general, "after the change")).await;
+    let old = alongside(&mut moved, bob.text(general, "before the change")).await;
+    assert!(old.history);
 }
 
 #[tokio::test]

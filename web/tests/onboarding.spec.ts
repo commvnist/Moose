@@ -283,6 +283,26 @@ function gatewayOf(page: Page) {
   return worker;
 }
 
+/// What the page's browser keeps for the app: only the key that would
+/// seal an account, once it keeps none.
+function kept(page: Page) {
+  return page.evaluate(
+    () =>
+      new Promise<string[]>((done, fail) => {
+        const request = indexedDB.open("comvoip");
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const names = db.objectStoreNames;
+          if (names.length === 0) return done([]);
+          const keys = db.transaction(names[0]).objectStore(names[0]).getAllKeys();
+          keys.onsuccess = () => done((keys.result as IDBValidKey[]).map(String));
+          keys.onerror = () => fail(keys.error);
+        };
+      }),
+  );
+}
+
 /// Makes the first server's call service hostile: it says it took
 /// people out of calls but leaves them in (scripts/e2e-livekit-api.mjs).
 async function hostileCalls(on: boolean) {
@@ -1051,22 +1071,6 @@ test.describe.serial("a community from its setup link", () => {
     await expect(phone.getByRole("heading", { name: "This device was removed from your account." })).toBeVisible({
       timeout: 30_000,
     });
-    const kept = (page: Page) =>
-      page.evaluate(
-        () =>
-          new Promise<string[]>((done, fail) => {
-            const request = indexedDB.open("comvoip");
-            request.onerror = () => fail(request.error);
-            request.onsuccess = () => {
-              const db = request.result;
-              const names = db.objectStoreNames;
-              if (names.length === 0) return done([]);
-              const keys = db.transaction(names[0]).objectStore(names[0]).getAllKeys();
-              keys.onsuccess = () => done((keys.result as IDBValidKey[]).map(String));
-              keys.onerror = () => fail(keys.error);
-            };
-          }),
-      );
     expect(await kept(phone)).toEqual(["key"]);
 
     // A conversation's server that isn't Bea's home learns of it without
@@ -1342,5 +1346,155 @@ test.describe.serial("a community from its setup link", () => {
     // The call's commits, asked for before the refusal, arrive after it.
     await bea.waitForTimeout(2_000);
     expect(broken).toEqual([]);
+  });
+
+  test("changing keys locks out every other device: each keeps nothing, the old password opens nothing, and the account goes on", async ({
+    browser,
+  }) => {
+    const signIn = async (page: Page, password: string) => {
+      await page.getByLabel("Password").fill(password);
+      await page.getByRole("button", { name: "Sign in" }).click();
+    };
+    const home = async (page: Page) => {
+      await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    };
+    const open = async (page: Page, name: RegExp) => {
+      await home(page);
+      await page.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name }).click({ timeout: 30_000 });
+    };
+    const say = async (page: Page, where: string, text: string) => {
+      const box = page.getByRole("textbox", { name: `Message ${where}` });
+      await box.fill(text);
+      await box.press("Enter");
+    };
+    // A phone that stays online, and a tablet that is off while the keys
+    // change: either may be in someone else's hands.
+    const { context: phoneContext, page: phone } = await browserOfBea(browser);
+    await signIn(phone, "correct horse battery");
+    await expect(log(phone).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+    const { context: tabletContext, page: tablet } = await browserOfBea(browser, cuttable);
+    await signIn(tablet, "correct horse battery");
+    await expect(log(tablet).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+    await gatewayOf(tablet).evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
+    });
+
+    // A home can't make a device delete what it kept: a statement its own
+    // recovery key didn't sign changes nothing.
+    const rotation = (url: URL) => url.pathname.startsWith("/.well-known/comvoip/rotation/");
+    await phone.route(rotation, (route) => route.fulfill({ status: 200, body: Buffer.from("not a statement of hers") }));
+    await phone.reload();
+    await expect(log(phone).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+    await phone.unroute(rotation);
+
+    // Bea reads her recovery key from the banner her first browser shows.
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    const banner = bea.getByRole("region", { name: "Recovery key" });
+    await expect(banner).toContainText("Save your recovery key, so you can lock out a lost device that someone else may be using.");
+    await banner.getByRole("button", { name: "Show key" }).click();
+    await expect(banner).toContainText("You need it to lock out a lost device that someone else may be using.");
+    const recovery = (await banner.locator("code.recovery-key").textContent())!.trim();
+    expect(recovery.length).toBeGreaterThan(20);
+
+    await home(bea);
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    const devices = bea.getByRole("region", { name: "Your devices" });
+    await devices.getByRole("button", { name: "Change keys…" }).click();
+    const dialog = bea.getByRole("dialog", { name: "Change keys" });
+    // Her account has a password, so she makes a new one, beside a passkey.
+    await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
+    await dialog.getByLabel("Recovery key").fill("not my recovery key");
+    await dialog.getByLabel("New password").fill("staple horse battery");
+    await dialog.getByRole("button", { name: "Change keys" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("That isn't your recovery key.");
+    // The home takes the change, but its answer is lost: the browser finds
+    // the change at its home and goes on with the keys it kept.
+    const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
+    await bea.context().route(finish, async (route) => {
+      const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+      expect(landed.status()).toBe(204);
+      await route.abort("connectionreset");
+    });
+    await dialog.getByLabel("Recovery key").fill(recovery);
+    await dialog.getByRole("button", { name: "Change keys" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+    await bea.context().unroute(finish);
+    await expect(bea.getByText("Your keys were changed.")).toBeVisible();
+    await expect(devices.getByRole("listitem")).toHaveCount(1);
+    await expect(devices.getByRole("listitem")).toContainText("This device");
+    await shot(bea, "18-keys-changed");
+
+    // The phone hears of it from the community's log at once: it keeps
+    // nothing and says so.
+    await expect(phone.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
+      timeout: 30_000,
+    });
+    expect(await kept(phone)).toEqual(["key"]);
+
+    // The account goes on, with new keys, in her community and in both
+    // conversations, the one hosted on Erin's server too.
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    await send(bea, "said after the key change");
+    await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
+    await open(bea, /^Erin/);
+    await say(bea, "Erin", "new keys, same Bea");
+    await open(erin, /^Bea/);
+    await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("new keys, same Bea")).toBeVisible({
+      timeout: 60_000,
+    });
+    await open(bea, /^Weekend plans/);
+    await say(bea, "Weekend plans", "Sunday instead?");
+    await open(erin, /^Weekend plans/);
+    await expect(erin.getByRole("log", { name: "Messages in Weekend plans" }).getByText("Sunday instead?")).toBeVisible({
+      timeout: 60_000,
+    });
+
+    // The tablet, back in touch, finds its account's keys changed, keeps
+    // nothing, and never shows what was said after.
+    await gatewayOf(tablet).evaluate(() => {
+      (globalThis as unknown as { __gateway: { release(): void } }).__gateway.release();
+    });
+    await expect(tablet.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
+      timeout: 30_000,
+    });
+    expect(await kept(tablet)).toEqual(["key"]);
+    await expect(tablet.getByText("said after the key change")).toHaveCount(0);
+
+    // The old password opens nothing; the new one does, as a new device.
+    await tablet.getByRole("button", { name: "Sign in" }).click();
+    const switcher = tablet.getByRole("button", { name: "Use your password instead" });
+    await expect(switcher.or(tablet.getByLabel("Your name here"))).toBeVisible();
+    if (await switcher.isVisible()) await switcher.click();
+    await tablet.getByLabel("Your name here").fill("bea");
+    await signIn(tablet, "correct horse battery");
+    await expect(tablet.getByRole("alert")).toContainText("That name and password don't match an account here.");
+    await signIn(tablet, "staple horse battery");
+    await expect(tablet.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(tablet).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
+    // History from before the change too: the browser that changed keys
+    // kept the keys it held, though every other device of hers is gone.
+    await expect(log(tablet).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+    await home(bea);
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await expect(devices.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+    await phoneContext.close();
+
+    // The new passkey opens her account too, where nothing of hers is kept;
+    // the tablet, online, adds that device to her community's group.
+    await bea.goto(`${ORIGIN_B}/healthz`);
+    await bea.evaluate(
+      () =>
+        new Promise<void>((done, fail) => {
+          const request = indexedDB.deleteDatabase("comvoip");
+          request.onsuccess = () => done();
+          request.onerror = () => fail(request.error);
+          request.onblocked = () => fail(new Error("blocked"));
+        }),
+    );
+    await bea.goto(ORIGIN_B);
+    await bea.getByRole("button", { name: "Sign in with your passkey" }).click();
+    await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
+    await tabletContext.close();
   });
 });

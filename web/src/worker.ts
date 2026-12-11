@@ -11,6 +11,7 @@ import init, {
   PasswordRegistration,
   Session,
   add_this_device,
+  change_keys,
   document_info,
   identity_of,
   inbox_item,
@@ -22,6 +23,7 @@ import init, {
   new_identity,
   open_inbox_item,
   public_key_of,
+  rotated_away,
   suggest_name,
   vault_key,
   vault_open,
@@ -378,6 +380,7 @@ type EngineEvent =
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
   | { type: "ownDocument"; document: string }
   | { type: "deviceRevoked" }
+  | { type: "keysChanged"; statement: string }
   | CallEvent;
 
 /// Hands a call's event to the page, which holds LiveKit's room.
@@ -402,6 +405,9 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "deviceRevoked":
         void lookForRemoval();
         break;
+      case "keysChanged":
+        void keysChangedElsewhere(event.statement);
+        break;
       case "signedIn":
         screen.connection = "online";
         c.reached = true;
@@ -411,6 +417,9 @@ function handle(c: Conn, events: EngineEvent[]) {
           restart(c, kept.intent);
           return;
         }
+        // No longer a member where this device was one: perhaps removed,
+        // perhaps its account's keys were changed while it was away.
+        if (!event.member && kept && kept.intent === null) void lookForRemoval();
         c.signedIn = true;
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
         if (c.host === saved?.home) {
@@ -447,6 +456,14 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       }
       case "admissionRefused":
+        if (kept?.intent?.includes('"rotate"')) {
+          // The key change's entry was refused here: say why, and try
+          // again when the app next starts (the intent is kept).
+          screen.notice = event.message;
+          screen.failures += 1;
+          changed = true;
+          break;
+        }
         if (c.host !== saved?.home && (c.joining || kept?.intent?.includes('"join"'))) {
           // A join refused outright: nothing of this server is kept.
           fail(c, event.message);
@@ -810,6 +827,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "deviceRevoked":
         void lookForRemoval();
+        break;
+      case "keysChanged":
+        void keysChangedElsewhere(event.statement);
         break;
       case "signedIn":
         if (!event.member && s.restored && kept?.intent) {
@@ -1459,7 +1479,9 @@ async function syncOnce() {
   type Item = { item: string; ciphertext: string; version: number };
   const listed = await call("GET", "/v1/account/vault");
   if (listed.status === 401) {
-    // The session lapsed after 30 days unused: only signing in renews it.
+    // The session lapsed after 30 days unused (only signing in renews it),
+    // or a key change on another device ended it.
+    void lookForKeyChange();
     listWarning = LIST_UNSAVED;
     push();
     return;
@@ -1632,7 +1654,14 @@ async function adopt(document: string) {
   }
   const mine = info(keys.document);
   const device = public_key_of(keys.deviceSeed);
-  if (next.identity !== mine.identity || next.version <= mine.version) return;
+  if (next.identity !== mine.identity) {
+    // The home's account holds another identity now: perhaps a key
+    // change, which only a statement this identity's recovery key signed
+    // can show.
+    await lookForKeyChange();
+    return;
+  }
+  if (next.version <= mine.version) return;
   if (!next.devices.some((d) => d.device === device)) {
     // This device's own identity signed it away.
     await removed();
@@ -1664,9 +1693,10 @@ async function lookForRemoval() {
   if (document) await adopt(document);
 }
 
-/// This device was removed from its account: everything it kept goes,
-/// and the page says so.
-async function removed() {
+/// This device was removed from its account, or the account's keys were
+/// changed on another device: everything it kept goes, and the page says
+/// so.
+async function removed(keysChanged = false) {
   if (!saved) return;
   saved = null;
   for (const c of [...conns.values()]) close(c);
@@ -1676,7 +1706,209 @@ async function removed() {
   outboxTimer = null;
   await saving;
   await store?.forget();
-  postMessage({ type: "removed" } satisfies Push);
+  postMessage({ type: "removed", keysChanged } satisfies Push);
+}
+
+// -- Changing keys ------------------------------------------------------------
+
+/// Reads whether the home moved this identity to new keys
+/// (`/.well-known/comvoip/rotation/{key}`). A statement signed by the
+/// recovery key this device's own document pins means the account's keys
+/// were changed: on another device, so everything here goes; or on this
+/// one, by a finish whose answer was lost, so this device takes the new
+/// keys it kept. Neither the home nor any server can fake that statement.
+/// Answers whether the keys were changed.
+async function lookForKeyChange(): Promise<boolean> {
+  if (!saved) return false;
+  const old = info(keysOf(saved).document).identity;
+  let response: Response;
+  try {
+    response = await fetch(`/.well-known/comvoip/rotation/${old}`);
+  } catch {
+    return false;
+  }
+  if (response.status === 404 && saved?.keyChange && info(keysOf(saved).document).identity === old) {
+    // This device's own change never landed: nothing of it stands.
+    delete saved.keyChange;
+    await persist();
+    return false;
+  }
+  if (!response.ok) return false;
+  const statement = b64(new Uint8Array(await response.arrayBuffer()));
+  return keysChangedTo(old, statement);
+}
+
+/// A log moved this identity to new keys, by `statement`.
+async function keysChangedElsewhere(statement: string) {
+  if (!saved) return;
+  await keysChangedTo(info(keysOf(saved).document).identity, statement);
+}
+
+async function keysChangedTo(old: string, statement: string): Promise<boolean> {
+  if (!saved || info(keysOf(saved).document).identity !== old) return false;
+  let away = false;
+  try {
+    away = rotated_away(keysOf(saved).document, statement);
+  } catch {
+    away = false;
+  }
+  if (!away) return false;
+  if (saved.keyChange?.statement === statement) {
+    await takeNewKeys();
+  } else {
+    await removed(true);
+  }
+  return true;
+}
+
+/// A key change being made here, between its start and its finish.
+let keyChange: {
+  ceremony: string;
+  made: Keys & { statement: string };
+  passkey: boolean;
+  password: { registration: PasswordRegistration; password: string; response: string } | null;
+} | null = null;
+
+/// Sends the key change `change` started, with the passkey the page made
+/// for it, if any. Runs after any vault sync under way and holds the next
+/// ones, since it seals every vault item again under a new vault key: the
+/// finish replaces the whole vault.
+async function finishKeyChange(
+  change: NonNullable<typeof keyChange>,
+  passkey: { credential: unknown; prfOutput: string; credentialId: string } | null,
+) {
+  const run = Promise.all([syncing, vaulting]).then(async () => {
+    const s = saved;
+    if (!s?.token || !s.vaultKey) throw new Problem("Sign in again on this device to change keys.");
+    const { token, vaultKey: oldKey } = s;
+    const items = await vaultItems(token);
+    const vaultKey = vault_key();
+    const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+    const vault: { item: string; ciphertext: string }[] = [];
+    for (const i of items) {
+      // The identity is replaced below, and the old ways in go.
+      if (i.item === "identity" || i.item.startsWith("wrap/")) continue;
+      vault.push({ item: i.item, ciphertext: vault_seal(vaultKey, i.item, vault_open(oldKey, i.item, i.ciphertext)) });
+    }
+    const { statement, ...keys } = change.made;
+    vault.push({
+      item: "identity",
+      ciphertext: vault_seal(vaultKey, "identity", encode({ identitySeed: keys.identitySeed, document: keys.document })),
+    });
+    if (passkey) {
+      vault.push({
+        item: `wrap/passkey/${(await hexDigest(unb64(passkey.credentialId))).slice(0, 32)}`,
+        ciphertext: wrap_for_passkey(vaultKey, passkey.prfOutput, passkey.credentialId),
+      });
+    }
+    let upload: string | undefined;
+    if (change.password) {
+      const { registration, password, response } = change.password;
+      const finished = JSON.parse(registration.finish(password, response)) as { upload: string; exportKey: string };
+      upload = finished.upload;
+      vault.push({ item: "wrap/password", ciphertext: wrap_for_password(vaultKey, finished.exportKey) });
+    }
+    // Kept before the home can take it, so a lost answer still ends with
+    // this device on the new keys (see lookForKeyChange).
+    s.keyChange = { identity: JSON.stringify(keys), statement, vaultKey };
+    await persist();
+    let response: Response;
+    try {
+      response = await authed(token, "POST", "/v1/account/rotate/finish", {
+        ceremony: change.ceremony,
+        credential: passkey?.credential,
+        upload,
+        statement,
+        document: keys.document,
+        vault,
+      });
+    } catch (error) {
+      if (await lookForKeyChange()) return;
+      throw error;
+    }
+    if (!response.ok) {
+      // Refused: nothing of it stands.
+      delete s.keyChange;
+      await persist();
+      await refusal(response);
+    }
+    await takeNewKeys();
+  });
+  const settled = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  syncing = settled;
+  vaulting = settled;
+  await run;
+}
+
+/// Moves this device to the keys of the key change it kept, once its home
+/// holds the change: every engine starts afresh with the new keys, and in
+/// each community and conversation this identity was a member of, signs
+/// the `RotateIdentity` entry that moves the membership to them.
+async function takeNewKeys() {
+  const s = saved;
+  const change = s?.keyChange;
+  if (!s || !change) return;
+  const roots = new Map<string, string | undefined>();
+  // The epoch keys this browser held, so history it could read stays
+  // readable to its new device.
+  const keys = new Map<string, string>();
+  for (const c of conns.values()) {
+    roots.set(c.host, c.screen.view?.community?.root);
+    if (c.session) keys.set(c.host, c.session.epoch_keys());
+    for (const space of c.spaces.values()) {
+      roots.set(space.key, space.screen.view?.community?.root);
+      if (space.session) keys.set(space.key, space.session.epoch_keys());
+    }
+  }
+  // Not running (the app is starting): from what it saved.
+  const fromSnapshot = (key: string, host: string, snapshot: string | null) => {
+    if (keys.has(key) || !snapshot) return;
+    try {
+      const session = Session.restore(unb64(snapshot), serverName(host));
+      keys.set(key, session.epoch_keys());
+      session.free();
+    } catch {
+      // Unreadable: its history goes with it.
+    }
+  };
+  for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, host, kept.snapshot);
+  for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, key.slice(0, key.lastIndexOf("/")), kept.snapshot);
+  for (const c of [...conns.values()]) close(c);
+  const rotate = (root: string | undefined) =>
+    JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}) });
+  for (const [host, kept] of Object.entries(s.servers)) {
+    kept.snapshot = null;
+    // A join still under way goes on as the new identity's own.
+    if (kept.intent === null) {
+      kept.intent = rotate(roots.get(host) ?? s.list.find((e) => e.server === host)?.root);
+    }
+  }
+  for (const [key, kept] of Object.entries(s.spaces)) {
+    kept.snapshot = null;
+    if (kept.intent === null) {
+      kept.intent = rotate(roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
+    }
+  }
+  s.identity = change.identity;
+  s.vaultKey = change.vaultKey;
+  delete s.keyChange;
+  whoAmI(s);
+  confirmed.clear();
+  await persist();
+  for (const host of Object.keys(s.servers)) {
+    const held = keys.get(host);
+    const session = open(host).session;
+    if (held) session?.inherit_keys(held);
+  }
+  for (const key of Object.keys(s.spaces)) {
+    openSpace(key);
+    const held = keys.get(key);
+    if (held) findSpace(key)?.session?.inherit_keys(held);
+  }
+  push();
 }
 
 /// The account's name at its home, from this device's document.
@@ -2054,8 +2286,14 @@ async function serve(request: Request): Promise<unknown> {
       await persist();
       active = saved.home;
       whoAmI(saved);
-      for (const host of Object.keys(saved.servers)) open(host);
-      for (const key of Object.keys(saved.spaces)) openSpace(key);
+      // The keys were changed, on another device or by this one's own
+      // change whose answer was lost: settle that before connecting.
+      const moved = await lookForKeyChange();
+      if (!saved) return { account: false };
+      if (!moved) {
+        for (const host of Object.keys(saved.servers)) open(host);
+        for (const key of Object.keys(saved.spaces)) openSpace(key);
+      }
       void syncList();
       void syncVault("friends");
       void syncVault("conversations");
@@ -2419,6 +2657,71 @@ async function serve(request: Request): Promise<unknown> {
       } finally {
         login.free();
       }
+      return null;
+    }
+    case "keyChangeNeeds": {
+      if (!saved?.token) throw new Problem("Sign in again on this device to change keys.");
+      const items = await vaultItems(saved.token);
+      return { password: items.some((i) => i.item === "wrap/password") };
+    }
+    case "changeKeysStart": {
+      if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change keys.");
+      if (!request.passkey && request.password === null) {
+        throw new Problem("Make a new passkey or a new password to change keys.");
+      }
+      if (request.password !== null && request.password.length < 8) throw new Problem("Use at least 8 characters.");
+      keyChange?.password?.registration.free();
+      keyChange = null;
+      const own = keysOf(saved).document;
+      const current = (await homeDocument(homeName(saved))) ?? own;
+      if (info(current).identity !== info(own).identity) {
+        if (await lookForKeyChange()) return null;
+        throw new Problem("Your server holds other keys for this account than this device. Try again in a moment.");
+      }
+      let made: Keys & { statement: string };
+      try {
+        made = JSON.parse(change_keys(current, request.recovery.trim(), deviceLabel(), Date.now())) as typeof made;
+      } catch (error) {
+        throw new Problem(error instanceof Error ? error.message : String(error));
+      }
+      const registration = request.password !== null ? new PasswordRegistration(request.password) : null;
+      try {
+        const { displayName, address } = info(current);
+        const response = await authed(saved.token, "POST", "/v1/account/rotate/start", {
+          ...(request.passkey ? { display_name: displayName || address } : {}),
+          ...(registration ? { password_request: registration.request } : {}),
+        });
+        await refusal(response);
+        const started = (await response.json()) as { ceremony: string; passkey?: unknown; password_response?: string };
+        keyChange = {
+          ceremony: started.ceremony,
+          made,
+          passkey: request.passkey,
+          password:
+            registration && request.password !== null
+              ? { registration, password: request.password, response: started.password_response ?? "" }
+              : null,
+        };
+        return started.passkey ?? null;
+      } catch (error) {
+        registration?.free();
+        throw error;
+      }
+    }
+    case "changeKeysFinish": {
+      const change = keyChange;
+      keyChange = null;
+      if (!change || change.passkey !== (request.passkey !== null)) {
+        change?.password?.registration.free();
+        throw new Problem("Start again: the key change was interrupted.");
+      }
+      try {
+        await finishKeyChange(change, request.passkey);
+      } finally {
+        change.password?.registration.free();
+      }
+      homeNotice = "Your keys were changed. Every other device was signed out and deletes what it kept.";
+      push();
       return null;
     }
     case "recoverySaved": {

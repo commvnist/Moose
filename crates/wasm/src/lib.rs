@@ -788,6 +788,45 @@ impl Session {
         self.engine.snapshot()
     }
 
+    /// Every epoch key this session holds, as JSON `{channel: {epoch:
+    /// key}}`, keys base64url: for [`Session::inherit_keys`] of the session
+    /// a key change starts in its place. Secret.
+    pub fn epoch_keys(&self) -> String {
+        let keys: serde_json::Map<String, Value> = self
+            .engine
+            .epoch_keys()
+            .into_iter()
+            .map(|(channel, keys)| {
+                let keys: serde_json::Map<String, Value> = keys
+                    .into_iter()
+                    .map(|(epoch, key)| (epoch.to_string(), Value::String(b64(&key))))
+                    .collect();
+                (channel.to_string(), Value::Object(keys))
+            })
+            .collect();
+        Value::Object(keys).to_string()
+    }
+
+    /// Takes the epoch keys [`Session::epoch_keys`] gave, from this
+    /// browser's session under the account's previous keys, so history
+    /// they sealed stays readable here.
+    pub fn inherit_keys(&mut self, keys: &str) -> Result<(), JsError> {
+        let keys: std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, String>> =
+            serde_json::from_str(keys).map_err(err)?;
+        let keys = keys
+            .into_iter()
+            .map(|(channel, keys)| {
+                let keys = keys
+                    .into_iter()
+                    .map(|(epoch, key)| Ok((epoch, key32(&key)?)))
+                    .collect::<Result<_, JsError>>()?;
+                Ok((channel, keys))
+            })
+            .collect::<Result<_, JsError>>()?;
+        self.engine.inherit_keys(keys);
+        Ok(())
+    }
+
     /// What the screen shows, as JSON: `{me, member, removed, community:
     /// {name, kind ("community", "direct" or "group"), root, channels: [{id, name, topic, kind, category, position,
     /// canView, canSend, canManageMessages, canConnect, canSpeak, canVideo,
@@ -951,7 +990,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::InboxChanged => json!({"type": "inboxChanged"}),
         Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
-        Event::KeysChanged => json!({"type": "keysChanged"}),
+        Event::KeysChanged { statement } => {
+            json!({"type": "keysChanged", "statement": b64(&statement.encode_to_vec())})
+        }
         Event::OwnDocument { document } => {
             json!({"type": "ownDocument", "document": b64(&document.encode_to_vec())})
         }

@@ -55,7 +55,17 @@ export type Request =
   /// Starts a group conversation with up to 9 friends.
   | { op: "startGroup"; identities: string[]; name: string }
   | { op: "settings"; dmsAtHome: boolean }
-  | { op: "removeDevice"; device: string };
+  | { op: "removeDevice"; device: string }
+  /// What a key change must make: a new password when the account has one.
+  | { op: "keyChangeNeeds" }
+  /// Starts a key change: checks the recovery key and asks the home for
+  /// the new credentials' ceremonies; answers the passkey's creation
+  /// options, or null when no passkey is made.
+  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null }
+  | {
+      op: "changeKeysFinish";
+      passkey: { credential: unknown; prfOutput: string; credentialId: string } | null;
+    };
 
 /// A change to the community the member asks for; members are hex
 /// identity keys and permissions bit sets.
@@ -326,8 +336,9 @@ export type CallEvent =
 export type Push =
   | { type: "screen"; screen: Screen }
   | { type: "call"; where: string; event: CallEvent }
-  /// This device was removed from its account and kept nothing.
-  | { type: "removed" };
+  /// This device was removed from its account, or the account's keys
+  /// were changed on another device, and it kept nothing.
+  | { type: "removed"; keysChanged: boolean };
 
 export interface Envelope {
   id: number;

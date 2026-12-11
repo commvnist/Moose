@@ -175,7 +175,11 @@ pub enum Event {
     /// A log moved this identity's key to another, by a statement its
     /// recovery key signed: the account's keys were changed on another
     /// device, and this device holds keys nothing accepts any more.
-    KeysChanged,
+    /// `statement` is that statement, for the app to check against the
+    /// recovery key its own document pins before deleting anything.
+    KeysChanged {
+        statement: Signed,
+    },
     /// The server refused this device's sign-in as revoked. Only a
     /// signed document can show that (the app reads its home's), so it is
     /// a reason to look, not proof.
@@ -393,8 +397,14 @@ struct Channel {
     /// in case another commit is ordered first.
     previous: Option<Group>,
     /// The epoch keys of a group another device replaced, kept until
-    /// this device joins the group that replaced it.
+    /// this device joins the group that replaced it; or, when `inherited`,
+    /// the keys this browser held under the account's keys before a key
+    /// change, kept until a group holds this device.
     kept_keys: BTreeMap<u64, [u8; 32]>,
+    /// `kept_keys` came from before a key change: they open history, but
+    /// don't make this device start a group of its own, since the members
+    /// add it as they would any new device.
+    inherited: bool,
     /// The group that replaced this device's admits it nowhere: the next
     /// page of commits starts another group at the channel's epoch.
     orphan: bool,
@@ -605,6 +615,42 @@ impl Engine {
         self.pump();
     }
 
+    /// Every epoch key this device holds, by channel: what a key change
+    /// hands to the engine of this browser's new device with
+    /// [`Engine::inherit_keys`], so history it could read stays readable.
+    /// Secret: the caller sends it nowhere.
+    pub fn epoch_keys(&self) -> BTreeMap<Id, BTreeMap<u64, [u8; 32]>> {
+        self.channels
+            .iter()
+            .map(|(&channel, ch)| {
+                let mut keys = ch.kept_keys.clone();
+                if let Some(group) = &ch.group {
+                    keys.extend(group.epoch_keys());
+                }
+                (channel, keys)
+            })
+            .filter(|(_, keys)| !keys.is_empty())
+            .collect()
+    }
+
+    /// Keeps `keys` (from [`Engine::epoch_keys`] of this browser's engine
+    /// under the account's previous keys) for channels this engine holds
+    /// no group of yet: once a member adds this device, or it starts the
+    /// group as the channel's only reader, they open the history they
+    /// sealed.
+    pub fn inherit_keys(&mut self, keys: BTreeMap<Id, BTreeMap<u64, [u8; 32]>>) {
+        for (channel, keys) in keys {
+            let ch = self.channels.entry(channel).or_default();
+            if ch.group.is_some() {
+                continue;
+            }
+            if ch.kept_keys.is_empty() {
+                ch.inherited = true;
+            }
+            ch.kept_keys.extend(keys);
+        }
+    }
+
     /// This engine's state, to restore with [`Engine::restore`] after a
     /// reload: the device's keys, the log, the MLS store and each
     /// channel's group and queued texts. It holds the device's secrets, so
@@ -644,6 +690,7 @@ impl Engine {
                 sent_commit: ch.sent_commit.clone().unwrap_or_default(),
                 unordered: ch.unordered,
                 has_group: ch.group.is_some(),
+                inherited: ch.group.is_none() && ch.inherited,
             })
             .collect();
         pb::ClientState {
@@ -725,6 +772,7 @@ impl Engine {
                     group,
                     previous,
                     kept_keys,
+                    inherited: !g.has_group && g.inherited,
                     unordered: g.unordered,
                     sent_commit: (!g.sent_commit.is_empty()).then_some(g.sent_commit),
                     outbox: g.outbox.into_iter().map(Outgoing::Text).collect(),
@@ -1769,8 +1817,12 @@ impl Engine {
         self.offer_logged_document(entry);
         if let Effect::IdentityRotated { old, .. } = &effect
             && *old == self.identity()
+            && let Some(Change::RotateIdentity(pb::RotateIdentity {
+                statement: Some(statement),
+                ..
+            })) = open_change(entry)
         {
-            self.events.push(Event::KeysChanged);
+            self.events.push(Event::KeysChanged { statement });
         }
         if let Effect::MessageDeleted {
             channel,
@@ -2207,6 +2259,7 @@ impl Engine {
         let mut group = self.device.create_group(channel, at, readers.head)?;
         let ch = self.channels.get_mut(&channel).expect("synced channel");
         group.adopt_keys(std::mem::take(&mut ch.kept_keys));
+        ch.inherited = false;
         ch.group = Some(group);
         ch.unordered = true;
         self.follow_log(channel)
@@ -2247,11 +2300,19 @@ impl Engine {
     fn try_welcomes(&mut self, channel: Id, mut candidates: Vec<Candidate>) {
         let Some(candidate) = candidates.pop() else {
             let ch = self.channels.entry(channel).or_default();
-            let left_out = ch.group.is_none() && !ch.kept_keys.is_empty();
-            if left_out && self.may_send(channel) {
+            let left_out = ch.group.is_none() && !ch.kept_keys.is_empty() && !ch.inherited;
+            // No other device may read here, so none will ever add this
+            // one: an identity that was the channel's only reader moved
+            // to new keys, say.
+            let alone = ch.group.is_none()
+                && self
+                    .readers_with_me(channel)
+                    .is_some_and(|r| r.devices.len() == 1);
+            if (left_out || alone) && self.may_send(channel) {
                 // A group replaced this device's yet admits it nowhere, and
-                // perhaps no one: this device replaces it in turn, at the
-                // channel's epoch the next page gives.
+                // perhaps no one, or no other device could ever add it:
+                // this device starts one, at the channel's epoch the next
+                // page gives.
                 self.channels.get_mut(&channel).expect("present").orphan = true;
                 self.request(
                     Pending::Commits {
@@ -2314,6 +2375,7 @@ impl Engine {
             Ok(mut group) => {
                 let ch = self.channels.entry(channel).or_default();
                 group.adopt_keys(std::mem::take(&mut ch.kept_keys));
+                ch.inherited = false;
                 ch.group = Some(group);
                 ch.unordered = false;
                 ch.busy = false;

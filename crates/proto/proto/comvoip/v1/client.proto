@@ -51,4 +51,8 @@ message ChannelGroup {
   // replaces, starting at previous_start, is kept until it is ordered.
   bool has_previous = 8;
   uint64 previous_start = 9;
+  // Without a group: epoch_keys came from the keys this device's account
+  // used before a key change, not from a replaced group, so they open
+  // history once a group holds this device but start no group of their own.
+  bool inherited = 10;
 }

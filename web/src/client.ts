@@ -17,7 +17,7 @@ export class Client {
   private waiting = new Map<number, (reply: ReplyEnvelope["reply"]) => void>();
   private listeners = new Set<(screen: Screen) => void>();
   private callListeners = new Set<(where: string, event: CallEvent) => void>();
-  private removedListeners = new Set<() => void>();
+  private removedListeners = new Set<(keysChanged: boolean) => void>();
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
@@ -26,7 +26,7 @@ export class Client {
         if (data.type === "call") {
           for (const listener of this.callListeners) listener(data.where, data.event);
         } else if (data.type === "removed") {
-          for (const listener of this.removedListeners) listener();
+          for (const listener of this.removedListeners) listener(data.keysChanged);
         } else {
           for (const listener of this.listeners) listener(data.screen);
         }
@@ -62,7 +62,7 @@ export class Client {
     return () => this.listeners.delete(listener);
   }
 
-  onRemoved(listener: () => void): () => void {
+  onRemoved(listener: (keysChanged: boolean) => void): () => void {
     this.removedListeners.add(listener);
     return () => this.removedListeners.delete(listener);
   }

@@ -109,6 +109,11 @@ export interface Saved {
   /// Whether direct conversations with new friends should be hosted on
   /// this account's server.
   dmsAtHome: boolean;
+  /// A key change this device sent its home and hasn't seen land: the new
+  /// keys (identity JSON, as `identity`), the rotation statement and the
+  /// new vault key, all base64url. Kept from before the finish is sent, so
+  /// a lost answer still ends with this device on the new keys.
+  keyChange?: { identity: string; statement: string; vaultKey: string };
 }
 
 /// What accounts saved before friends and conversations lack.

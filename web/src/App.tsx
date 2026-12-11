@@ -63,13 +63,13 @@ export function App() {
   const [account, setAccount] = useState<boolean | null>(null);
   const [screen, setScreen] = useState<Screen | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const [removed, setRemoved] = useState(false);
+  const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const here = useMemo(route, []);
 
   useEffect(() => {
     const stop = client.onScreen(setScreen);
-    const stopRemoved = client.onRemoved(() => {
-      setRemoved(true);
+    const stopRemoved = client.onRemoved((keysChanged) => {
+      setRemoved({ keysChanged });
       setAccount(false);
       setScreen(null);
     });
@@ -87,8 +87,20 @@ export function App() {
     return (
       <Centered>
         <Logo />
-        <h1>This device was removed from your account.</h1>
-        <p className="muted">Nothing of your account is kept on it now. To use it again, sign in.</p>
+        {removed.keysChanged ? (
+          <>
+            <h1>Your account's keys were changed on another device.</h1>
+            <p className="muted">
+              Nothing of your account is kept on this device now. To use it here again, sign in with your new passkey
+              or password.
+            </p>
+          </>
+        ) : (
+          <>
+            <h1>This device was removed from your account.</h1>
+            <p className="muted">Nothing of your account is kept on it now. To use it again, sign in.</p>
+          </>
+        )}
         <button className="primary" onClick={() => location.reload()}>
           Sign in
         </button>
@@ -1395,7 +1407,7 @@ function RecoveryBanner({ recovery }: { recovery: string }) {
     <div className="banner recovery" role="region" aria-label="Recovery key">
       {open ? (
         <>
-          <p>Keep this somewhere safe, like a password manager. It's the only way back in if this device is lost.</p>
+          <p>Keep this somewhere safe, like a password manager. You need it to lock out a lost device that someone else may be using.</p>
           <code className="recovery-key">{recovery}</code>
           <div className="row">
             <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>Copy</button>
@@ -1406,7 +1418,7 @@ function RecoveryBanner({ recovery }: { recovery: string }) {
         </>
       ) : (
         <>
-          <p>Save your recovery key, so you can get back in if you lose this device.</p>
+          <p>Save your recovery key, so you can lock out a lost device that someone else may be using.</p>
           <div className="row">
             <button className="primary" onClick={() => setOpen(true)}>
               Show key
@@ -1732,6 +1744,7 @@ function Friends({ home }: { home: HomeScreen }) {
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [changingKeys, setChangingKeys] = useState(false);
 
   async function run(action: () => Promise<unknown>) {
     setError(null);
@@ -1915,9 +1928,120 @@ function Friends({ home }: { home: HomeScreen }) {
               </li>
             ))}
           </ul>
+          <button type="button" onClick={() => setChangingKeys(true)}>
+            Change keys…
+          </button>
+          {changingKeys && <ChangeKeys onClose={() => setChangingKeys(false)} />}
         </section>
       </div>
     </div>
+  );
+}
+
+/// Locks out every other device, for one that may be in someone else's
+/// hands: new keys, a new passkey or password in place of every old one.
+function ChangeKeys({ onClose }: { onClose: () => void }) {
+  const [recovery, setRecovery] = useState("");
+  const [password, setPassword] = useState("");
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean } | null>(null);
+  const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    Promise.all([client.request<{ password: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey }))
+      .catch((e: Error) => setError(e.message));
+  }, []);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!needs) return;
+    setError(null);
+    if (needs.password && password.length < 8) {
+      setError("Use at least 8 characters.");
+      return;
+    }
+    setStage("working");
+    try {
+      const options = await client.request<Parameters<typeof makePasskey>[0] | null>({
+        op: "changeKeysStart",
+        recovery,
+        passkey: needs.passkey,
+        password: needs.password ? password : null,
+      });
+      let passkey = null;
+      if (needs.passkey && options) {
+        setStage("passkey");
+        passkey = await makePasskey(options);
+        setStage("working");
+      }
+      await client.request({ op: "changeKeysFinish", passkey });
+      onClose();
+    } catch (e) {
+      setStage("form");
+      if (e instanceof NoPrf) {
+        // A password replaces the passkey this browser can't use.
+        setNeeds({ password: true, passkey: false });
+        setError("Your browser's passkeys can't protect an encrypted account here. Choose a password instead.");
+      } else if (e instanceof Cancelled) {
+        setError("The passkey prompt was closed. Try again.");
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  const busy = stage !== "form";
+  return (
+    <Dialog title="Change keys" onClose={onClose}>
+      <form onSubmit={submit} className="stack">
+        <p>
+          If a device you no longer have may be in someone else's hands, change your keys. Every other device is
+          signed out and deletes what it kept, and your old passkeys and password stop working: you make new ones now.
+        </p>
+        {needs?.passkey && (
+          <p className="muted">
+            If your passkeys sync through an account someone else could open, such as a keychain on a stolen phone,
+            secure that account too: it will hold your new passkey as well.
+          </p>
+        )}
+        <label>
+          <span>Recovery key</span>
+          <input
+            value={recovery}
+            onChange={(e) => setRecovery(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
+            autoFocus
+          />
+          <small className="muted">
+            You need your recovery key to change keys. Without it, remove the device and change your passkey
+            provider's and password's own security.
+          </small>
+        </label>
+        {needs?.password && (
+          <label>
+            <span>New password</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="At least 8 characters"
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+        )}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={!needs || !recovery.trim() || busy}>
+          {stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : "Change keys"}
+        </button>
+      </form>
+    </Dialog>
   );
 }
 
