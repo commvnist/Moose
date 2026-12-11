@@ -225,6 +225,13 @@ const GATEWAY_CUT = `(() => {
     cut: false,
     offline: false,
     mute: false,
+    /// Connections opened since mark() whose sends mute dropped.
+    dropped: new Set(),
+    old: new Set(),
+    mark() {
+      this.old = new Set(sockets);
+      this.dropped.clear();
+    },
     release() {
       this.cut = false;
       for (const socket of sockets) socket.close();
@@ -242,6 +249,7 @@ const GATEWAY_CUT = `(() => {
       });
     }
     send(data) {
+      if (sockets.has(this) && self.__gateway.mute && !self.__gateway.old.has(this)) self.__gateway.dropped.add(this);
       if (sockets.has(this) && (self.__gateway.cut || self.__gateway.mute)) return;
       super.send(data);
     }
@@ -1503,29 +1511,54 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
 
     // She changes keys again from here, with her servers hearing nothing
-    // she sends and the finish's answer cut off, then reopens the app
-    // before the change reaches any log: it ends on the new keys, and the
-    // keys it held still open her history, though every other device of
-    // hers is gone.
-    await gatewayOf(bea).evaluate(() => {
-      (globalThis as unknown as { __gateway: { mute: boolean } }).__gateway.mute = true;
+    // she sends. Her first try is answered 502 before the home has it, and
+    // the home takes it only while her second try is under way; the
+    // second's answer is cut off. She reopens the app before the change
+    // reaches any log: it ends on the keys the home took, and the keys it
+    // held still open her history, though every other device of hers is
+    // gone.
+    const gateway = gatewayOf(bea);
+    await gateway.evaluate(() => {
+      const g = (globalThis as unknown as { __gateway: { mute: boolean; mark(): void } }).__gateway;
+      g.mark();
+      g.mute = true;
     });
     await home(bea);
     await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
     await devices.getByRole("button", { name: "Change keys…" }).click();
     await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
+    let first: { url: string; headers: Record<string, string>; body: string } | null = null;
     await bea.context().route(finish, async (route) => {
-      const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
-      expect(landed.status()).toBe(204);
+      const request = route.request();
+      const url = request.url().replace(DOMAIN_B, "127.0.0.1");
+      if (!first) {
+        const headers = { ...request.headers() };
+        delete headers.host;
+        delete headers["content-length"];
+        first = { url, headers, body: request.postData() ?? "" };
+        return route.fulfill({ status: 502, body: "" });
+      }
+      const taken = await fetch(first.url, { method: "POST", headers: first.headers, body: first.body });
+      expect(taken.status).toBe(204);
+      // The home refuses it: the first change ended its ceremony.
+      const second = await route.fetch({ url });
+      expect(second.status()).toBe(400);
       await route.abort("connectionreset");
     });
     await dialog.getByLabel("Recovery key").fill(recovery);
     await dialog.getByLabel("New password").fill("battery staple horse");
     await dialog.getByRole("button", { name: "Change keys" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("502");
+    await dialog.getByRole("button", { name: "Change keys" }).click();
     await expect(dialog).toHaveCount(0, { timeout: 60_000 });
     await bea.context().unroute(finish);
-    // Long enough for the new sessions to sign in and save a snapshot.
-    await bea.waitForTimeout(5_000);
+    // Each new session saves its state before it sends, so a send the
+    // servers never hear, on each of her two servers, shows it saved.
+    await expect
+      .poll(() => gateway.evaluate(() => (globalThis as unknown as { __gateway: { dropped: Set<unknown> } }).__gateway.dropped.size), {
+        timeout: 30_000,
+      })
+      .toBe(2);
     await bea.reload();
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });

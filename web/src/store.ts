@@ -119,7 +119,17 @@ export interface Saved {
   /// keys (identity JSON, as `identity`), the rotation statement and the
   /// new vault key, all base64url. Kept from before the finish is sent, so
   /// a lost answer still ends with this device on the new keys.
-  keyChange?: { identity: string; statement: string; vaultKey: string };
+  keyChange?: KeptKeyChange;
+}
+
+/// A key change kept until it is seen to land, with any earlier one still
+/// waiting to be seen (one answered 5xx, say): whichever the home turns
+/// out to hold is taken.
+export interface KeptKeyChange {
+  identity: string;
+  statement: string;
+  vaultKey: string;
+  earlier?: KeptKeyChange;
 }
 
 /// What accounts saved before friends and conversations lack.

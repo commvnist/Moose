@@ -61,6 +61,7 @@ import {
   upgrade,
   type ConversationEntry,
   type FriendEntry,
+  type KeptKeyChange,
   type ListEntry,
   type Saved,
 } from "./store";
@@ -1772,8 +1773,10 @@ async function keysChangedTo(old: string, statement: string): Promise<boolean> {
     away = false;
   }
   if (!away) return false;
-  if (saved.keyChange?.statement === statement) {
-    await takeNewKeys();
+  let mine = saved.keyChange;
+  while (mine && mine.statement !== statement) mine = mine.earlier;
+  if (mine) {
+    await takeNewKeys(mine);
   } else {
     await removed(true);
   }
@@ -1829,10 +1832,10 @@ async function finishKeyChange(
     }
     // Kept before the home can take it, so a lost answer still ends with
     // this device on the new keys (see lookForKeyChange).
-    // An earlier change that may still land (a 5xx it got) stays aside: if
-    // the home refuses this one, that one is kept again.
-    const earlier = s.keyChange;
-    s.keyChange = { identity: JSON.stringify(keys), statement, vaultKey };
+    // An earlier change that may still land (a 5xx it got) stays kept
+    // beside this one: whichever the home holds is taken.
+    const kept: KeptKeyChange = { identity: JSON.stringify(keys), statement, vaultKey, earlier: s.keyChange };
+    s.keyChange = kept;
     await persist();
     let response: Response;
     try {
@@ -1857,12 +1860,12 @@ async function finishKeyChange(
     }
     if (!response.ok) {
       // Refused: nothing of it stands.
-      if (earlier) s.keyChange = earlier;
+      if (kept.earlier) s.keyChange = kept.earlier;
       else delete s.keyChange;
       await persist();
       await refusal(response);
     }
-    await takeNewKeys();
+    await takeNewKeys(kept);
   });
   const settled = run.then(
     () => undefined,
@@ -1877,10 +1880,9 @@ async function finishKeyChange(
 /// holds the change: every engine starts afresh with the new keys, and in
 /// each community and conversation this identity was a member of, signs
 /// the `RotateIdentity` entry that moves the membership to them.
-async function takeNewKeys() {
+async function takeNewKeys(change: KeptKeyChange) {
   const s = saved;
-  const change = s?.keyChange;
-  if (!s || !change) return;
+  if (!s) return;
   const roots = new Map<string, string | undefined>();
   // The epoch keys this browser held, so history it could read stays
   // readable to its new device.
