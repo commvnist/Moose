@@ -15,6 +15,12 @@ import init, {
   document_info,
   identity_of,
   inbox_item,
+  link_code,
+  link_key,
+  link_open_as_new_device,
+  link_open_as_signed_in,
+  link_seal_to_new_device,
+  link_seal_to_signed_in,
   mark_entry,
   mark_server,
   merge_entries,
@@ -23,6 +29,7 @@ import init, {
   new_identity,
   open_inbox_item,
   public_key_of,
+  qr_svg,
   rotated_away,
   suggest_name,
   vault_key,
@@ -2189,6 +2196,180 @@ function signOut(token: string) {
   );
 }
 
+// -- Linking a device ---------------------------------------------------------
+
+/// A link under way on this device: as the new device (`new`), with its
+/// one-time key, or as the signed-in device (`signedIn`), with the new
+/// device's key read from its link and this device's own one-time key.
+type Linking =
+  | { role: "new"; id: string; secret: string; public: string; signedIn: string | null; ended: boolean }
+  | { role: "signedIn"; id: string; newDevice: string; secret: string; public: string; tries: number; ended: boolean };
+let linking: Linking | null = null;
+
+/// Wrong codes allowed before a link ends: each try gives a relay that
+/// swapped keys a 1 in 10,000 chance.
+const LINK_TRIES = 3;
+const LINK_GONE = "This link has expired or was used. Start again on the new device.";
+
+function linkEnded(link: Linking) {
+  if (link.ended || linking !== link) throw new Problem("Linking was cancelled.");
+}
+
+/// Stores relay message `slot`.
+async function relayPut(link: Linking, slot: number, data: string) {
+  linkEnded(link);
+  let response: Response;
+  try {
+    response = await fetch(`/v1/link/${link.id}/${slot}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ data }),
+    });
+  } catch {
+    throw new Problem("Can't reach your server. Check your connection and try again.");
+  }
+  if (response.status === 404 || response.status === 409) throw new Problem(LINK_GONE);
+  if (!response.ok) throw new Problem(`Your server answered ${response.status}. Start again on the new device.`);
+}
+
+/// Waits for relay message `slot`, asking again each time the relay's
+/// 30-second wait ends with nothing.
+async function relayGet(link: Linking, slot: number): Promise<string> {
+  for (;;) {
+    linkEnded(link);
+    let response: Response;
+    try {
+      response = await fetch(`/v1/link/${link.id}/${slot}`, { cache: "no-store" });
+    } catch {
+      throw new Problem("Can't reach your server. Check your connection and try again.");
+    }
+    linkEnded(link);
+    if (response.status === 204) continue;
+    if (response.status === 404) throw new Problem(LINK_GONE);
+    if (!response.ok) throw new Problem(`Your server answered ${response.status}. Start again on the new device.`);
+    return ((await response.json()) as { data: string }).data;
+  }
+}
+
+/// The link a new device shows: `https://{home}/link#{id}.{key}`.
+function parseLink(text: string): { host: string; id: string; key: string } | null {
+  try {
+    const url = new URL(text.trim());
+    const [id, key, extra] = url.hash.slice(1).split(".");
+    if (url.pathname !== "/link" || !id || !key || extra !== undefined) return null;
+    if (!/^[A-Za-z0-9_-]{22}$/.test(id) || !/^[A-Za-z0-9_-]{43}$/.test(key)) return null;
+    return { host: url.host, id, key };
+  } catch {
+    return null;
+  }
+}
+
+/// As the new device: makes a relay and a one-time key, and returns the
+/// link to open on a signed-in device, with its QR code.
+async function linkStart(): Promise<{ link: string; qr: string }> {
+  if (linking) linking.ended = true;
+  linking = null;
+  const { id } = await api<{ id: string }>("/v1/link", {});
+  const key = JSON.parse(link_key()) as { secret: string; public: string };
+  linking = { role: "new", id, secret: key.secret, public: key.public, signedIn: null, ended: false };
+  const link = `${location.protocol}//${location.host}/link#${id}.${key.public}`;
+  return { link, qr: qr_svg(link) };
+}
+
+/// As the new device: waits for the signed-in device's key, sends this
+/// device's key sealed to it, and returns the code to type there.
+async function linkCode(): Promise<{ code: string }> {
+  const link = linking;
+  if (link?.role !== "new") throw new Problem("Start linking again.");
+  const signedIn = await relayGet(link, 1);
+  if (!/^[A-Za-z0-9_-]{43}$/.test(signedIn)) throw new Problem(LINK_GONE);
+  link.signedIn = signedIn;
+  const device = await pendingDevice();
+  await relayPut(link, 2, link_seal_to_signed_in(signedIn, JSON.stringify({ deviceKey: device.deviceKey })));
+  return { code: link_code(link.public, signedIn) };
+}
+
+/// As the new device: waits for the account the signed-in device sends
+/// once the code matched, and signs in with it.
+async function linkFinish(inviteCode?: string) {
+  const link = linking;
+  if (link?.role !== "new" || !link.signedIn) throw new Problem("Start linking again.");
+  const sealed = await relayGet(link, 3);
+  let account: { token: string; name: string; vaultKey: string };
+  try {
+    account = JSON.parse(link_open_as_new_device(link.secret, sealed)) as typeof account;
+  } catch {
+    throw new Problem(LINK_GONE);
+  }
+  linking = null;
+  const device = await pendingDevice();
+  const items = await vaultItems(account.token);
+  await signInWith({ token: account.token, name: account.name }, device, account.vaultKey, items, inviteCode);
+}
+
+/// As the signed-in device: takes the new device's link and sends this
+/// device's one-time key; answers the address the new device will sign
+/// in as.
+async function linkAccept(text: string): Promise<{ address: string }> {
+  if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to link another.");
+  const parsed = parseLink(text);
+  if (!parsed) throw new Problem(`That isn't a link from "Use a signed-in device". They look like ${location.protocol}//${location.host}/link#…`);
+  if (parsed.host !== location.host) {
+    throw new Problem(`That link signs in at ${parsed.host}, but this device's account is at ${location.host}.`);
+  }
+  if (linking) linking.ended = true;
+  const key = JSON.parse(link_key()) as { secret: string; public: string };
+  const link: Linking = {
+    role: "signedIn",
+    id: parsed.id,
+    newDevice: parsed.key,
+    secret: key.secret,
+    public: key.public,
+    tries: 0,
+    ended: false,
+  };
+  linking = link;
+  await relayPut(link, 1, key.public);
+  return { address: `${homeName(saved)}@${location.host}` };
+}
+
+/// As the signed-in device: checks the code typed from the new device's
+/// screen and, when it matches, sends the new device this account: a
+/// session naming it and the vault key, sealed to its one-time key.
+async function linkConfirm(code: string) {
+  const link = linking;
+  if (link?.role !== "signedIn") throw new Problem("Open the new device's link again.");
+  if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to link another.");
+  if (code.trim() !== link_code(link.newDevice, link.public)) {
+    link.tries += 1;
+    if (link.tries >= LINK_TRIES) {
+      link.ended = true;
+      linking = null;
+      throw new Problem("That code doesn't match either. Nothing was sent; start again on the new device.", "LINK_ENDED");
+    }
+    throw new Problem("That code doesn't match the one on your other device. Check it and type it again.");
+  }
+  const sealed = await relayGet(link, 2);
+  let deviceKey: string;
+  try {
+    deviceKey = (JSON.parse(link_open_as_signed_in(link.secret, sealed)) as { deviceKey: string }).deviceKey;
+  } catch {
+    throw new Problem(LINK_GONE);
+  }
+  const minted = await authed(saved.token, "POST", "/v1/account/sessions", { device_key: deviceKey });
+  await refusal(minted);
+  const session = (await minted.json()) as { token: string; name: string };
+  await relayPut(
+    link,
+    3,
+    link_seal_to_new_device(
+      link.newDevice,
+      JSON.stringify({ token: session.token, name: session.name, vaultKey: saved.vaultKey }),
+    ),
+  );
+  linking = null;
+}
+
 /// Finishes signing this browser in to an account, once its session and
 /// vault key are at hand: reads the identity from the vault, adds this
 /// device to the home's newest document (applying it again on top of
@@ -2818,6 +2999,22 @@ async function serve(request: Request): Promise<unknown> {
       }
       return null;
     }
+    case "linkStart":
+      return await linkStart();
+    case "linkCode":
+      return await linkCode();
+    case "linkFinish":
+      await linkFinish(request.inviteCode);
+      return null;
+    case "linkCancel":
+      if (linking) linking.ended = true;
+      linking = null;
+      return null;
+    case "linkAccept":
+      return await linkAccept(request.link);
+    case "linkConfirm":
+      await linkConfirm(request.code);
+      return null;
     case "keyChangeNeeds": {
       if (!saved?.token) throw new Problem("Sign in again on this device to change keys.");
       const items = await vaultItems(saved.token);

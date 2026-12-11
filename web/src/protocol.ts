@@ -34,6 +34,18 @@ export type Request =
       inviteCode?: string;
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
+  /** Links this browser from a signed-in device: `linkStart` answers the
+   * link and its QR code (SVG), `linkCode` the code to type there once
+   * that device opened the link, `linkFinish` settles once signed in. */
+  | { op: "linkStart" }
+  | { op: "linkCode" }
+  | { op: "linkFinish"; inviteCode?: string }
+  | { op: "linkCancel" }
+  /** On a signed-in device: opens a new device's link (answers the
+   * address it will sign in as), then sends the account once the code
+   * typed matches. */
+  | { op: "linkAccept"; link: string }
+  | { op: "linkConfirm"; code: string }
   /// Joins the community on `host` with an invite; settles once a member.
   | { op: "join"; host: string; inviteCode: string }
   /// Shows another server's community.

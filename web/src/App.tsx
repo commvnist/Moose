@@ -42,6 +42,7 @@ type Route =
   | { page: "claim"; token: string }
   | { page: "invite"; code: string }
   | { page: "join"; host: string; code: string }
+  | { page: "link"; link: string }
   | { page: "home" };
 
 function route(): Route {
@@ -50,6 +51,7 @@ function route(): Route {
   if (location.pathname === "/invite" && fragment) return { page: "invite", code: fragment };
   const host = parseHost(new URLSearchParams(location.search).get("server") ?? "");
   if (location.pathname === "/join" && fragment && host) return { page: "join", host, code: fragment };
+  if (location.pathname === "/link" && fragment) return { page: "link", link: location.href };
   return { page: "home" };
 }
 
@@ -126,7 +128,36 @@ export function App() {
       </Centered>
     );
   }
-  if (account && screen) return <Shell screen={screen} join={here.page === "join" ? here : null} />;
+  if (account && screen) {
+    return (
+      <Shell
+        screen={screen}
+        join={here.page === "join" ? here : null}
+        link={here.page === "link" ? here.link : null}
+      />
+    );
+  }
+  if (here.page === "link") {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Open this on your signed-in device</h1>
+        <p className="muted">
+          This link adds a new device to an account. Open it on a phone or computer that is already signed in here,
+          or paste it there under Home › Friends › Link a device.
+        </p>
+        <button
+          className="link"
+          onClick={() => {
+            forgetLink();
+            location.reload();
+          }}
+        >
+          Sign in on this device instead
+        </button>
+      </Centered>
+    );
+  }
   if (here.page === "join") {
     return (
       <Centered>
@@ -165,6 +196,7 @@ export function App() {
 /// passkey or by name and password. From an invite page, `inviteCode`
 /// joins that invite's community once signed in.
 function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: string }) {
+  const [linkingHere, setLinkingHere] = useState(false);
   // Null until it is known whether this browser is likely to sign in by
   // passkey, so the form shown first doesn't change under the person.
   const [password, setPassword] = useState<boolean | null>(null);
@@ -213,6 +245,12 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
     }
   }
 
+  if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} />;
+  const fromDevice = busy === null && (
+    <button type="button" className="link" onClick={() => setLinkingHere(true)}>
+      Use a signed-in device
+    </button>
+  );
   if (password === null) return null;
   if (!password) {
     return (
@@ -230,6 +268,7 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
             Use your password instead
           </button>
         )}
+        {fromDevice}
       </div>
     );
   }
@@ -263,7 +302,95 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
       <button className="primary" type="submit" disabled={busy !== null || !name.trim() || !secret}>
         {busy ?? "Sign in"}
       </button>
+      {fromDevice}
     </form>
+  );
+}
+
+/// Signs this browser in from a device that is: shows a link and its QR
+/// code to open there, then the code to type there, and signs in once the
+/// code matched.
+function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone: () => void; onBack: () => void }) {
+  const [shown, setShown] = useState<{ link: string; qr: string } | null>(null);
+  const [code, setCode] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setShown(null);
+    setCode(null);
+    setError(null);
+    (async () => {
+      const started = await client.request<{ link: string; qr: string }>({ op: "linkStart" });
+      if (!live) return;
+      setShown(started);
+      const matched = await client.request<{ code: string }>({ op: "linkCode" });
+      if (!live) return;
+      setCode(matched.code);
+      await client.request({ op: "linkFinish", inviteCode });
+      if (live) onDone();
+    })().catch((e: Error) => {
+      if (live) setError(e.message);
+    });
+    return () => {
+      live = false;
+      void client.request({ op: "linkCancel" });
+    };
+    // A new attempt starts a new link; the others are fixed for this screen.
+  }, [attempt]);
+
+  return (
+    <div className="stack sign-in">
+      {error ? (
+        <>
+          <p role="alert" className="error">
+            {error}
+          </p>
+          <button className="primary" onClick={() => setAttempt((n) => n + 1)}>
+            Show a new link
+          </button>
+        </>
+      ) : code ? (
+        <>
+          <p>Type this code on your other device:</p>
+          <p className="link-code" aria-label={`Code ${code.split("").join(" ")}`}>
+            {code}
+          </p>
+          <p className="muted" role="status">
+            Waiting for your other device…
+          </p>
+        </>
+      ) : shown ? (
+        <>
+          <p>On a phone or computer where you're signed in, scan this with its camera, or open this link there.</p>
+          <img
+            className="qr"
+            src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(shown.qr)}`}
+            alt="QR code of the link below"
+          />
+          <div className="copy-row">
+            <input readOnly value={shown.link} aria-label="Link to open on your signed-in device" onFocus={(e) => e.target.select()} />
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(shown.link).then(() => setCopied(true));
+              }}
+            >
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </div>
+          <p className="muted" role="status">
+            Waiting for your other device…
+          </p>
+        </>
+      ) : (
+        <p className="muted">Making a link…</p>
+      )}
+      <button type="button" className="link" onClick={onBack}>
+        Back
+      </button>
+    </div>
   );
 }
 
@@ -532,13 +659,23 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
 
 /// The server rail beside the shown server's community, and a join the
 /// page was opened for.
-function Shell({ screen, join }: { screen: Screen; join: { host: string; code: string } | null }) {
+function Shell({
+  screen,
+  join,
+  link,
+}: {
+  screen: Screen;
+  join: { host: string; code: string } | null;
+  link: string | null;
+}) {
   const [joining, setJoining] = useState(join);
   const [adding, setAdding] = useState(false);
+  const [linkingFrom, setLinkingFrom] = useState(link);
   useEffect(() => {
-    // The invite's code is held here now; keep it out of the address bar.
-    if (join) forgetLink();
-  }, [join]);
+    // The invite's code or the link is held here now; keep it out of the
+    // address bar.
+    if (join || link) forgetLink();
+  }, [join, link]);
   return (
     <div className="shell">
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
@@ -555,6 +692,7 @@ function Shell({ screen, join }: { screen: Screen; join: { host: string; code: s
         />
       )}
       {adding && <AddServer onClose={() => setAdding(false)} />}
+      {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
     </div>
   );
@@ -1745,6 +1883,7 @@ function Friends({ home }: { home: HomeScreen }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [changingKeys, setChangingKeys] = useState(false);
+  const [linkingDevice, setLinkingDevice] = useState(false);
 
   async function run(action: () => Promise<unknown>) {
     setError(null);
@@ -1899,7 +2038,10 @@ function Friends({ home }: { home: HomeScreen }) {
         </label>
         <section aria-label="Your devices">
           <h3>Your devices</h3>
-          <p className="muted">To use this account on another device, open this site there and sign in.</p>
+          <p className="muted">
+            To use this account on another device, open this site there and sign in, or choose "Use a signed-in
+            device" there and link it from here.
+          </p>
           <ul className="people">
             {home.devices.map((d) => (
               <li key={d.device}>
@@ -1928,13 +2070,137 @@ function Friends({ home }: { home: HomeScreen }) {
               </li>
             ))}
           </ul>
-          <button type="button" onClick={() => setChangingKeys(true)}>
-            Change keys…
-          </button>
+          <div className="row">
+            <button type="button" onClick={() => setLinkingDevice(true)}>
+              Link a device…
+            </button>
+            <button type="button" onClick={() => setChangingKeys(true)}>
+              Change keys…
+            </button>
+          </div>
+          {linkingDevice && <LinkDevice onClose={() => setLinkingDevice(false)} />}
           {changingKeys && <ChangeKeys onClose={() => setChangingKeys(false)} />}
         </section>
       </div>
     </div>
+  );
+}
+
+/// Adds a new device to this account from the link it shows under "Use a
+/// signed-in device", once the code it shows is typed here.
+function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
+  const [text, setText] = useState(link ?? "");
+  const [address, setAddress] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [stage, setStage] = useState<"form" | "working" | "done" | "ended">("form");
+  const [error, setError] = useState<string | null>(null);
+
+  async function open(from: string) {
+    setError(null);
+    setStage("working");
+    try {
+      const accepted = await client.request<{ address: string }>({ op: "linkAccept", link: from });
+      setAddress(accepted.address);
+      setStage("form");
+    } catch (e) {
+      setError((e as Error).message);
+      setStage("form");
+    }
+  }
+  useEffect(() => {
+    // Opened on the next turn, so a mount that is undone at once (as React's
+    // development checks do) opens nothing.
+    const opening = link ? setTimeout(() => void open(link), 0) : undefined;
+    return () => {
+      clearTimeout(opening);
+      void client.request({ op: "linkCancel" });
+    };
+    // Opens the link it was given once; the dialog's own form does the rest.
+  }, []);
+
+  async function confirmCode(event: FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setStage("working");
+    try {
+      await client.request({ op: "linkConfirm", code });
+      setStage("done");
+    } catch (e) {
+      setError((e as Error).message);
+      setCode("");
+      setStage(e instanceof WorkerError && e.code === "LINK_ENDED" ? "ended" : "form");
+    }
+  }
+
+  const busy = stage === "working";
+  return (
+    <Dialog title="Link a device" onClose={onClose}>
+      {stage === "done" ? (
+        <>
+          <p role="status">The new device is signed in as {address}.</p>
+          <button className="primary" onClick={onClose}>
+            Done
+          </button>
+        </>
+      ) : stage === "ended" ? (
+        <>
+          <p role="alert" className="error">
+            {error}
+          </p>
+        </>
+      ) : address === null ? (
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void open(text);
+          }}
+        >
+          <p className="muted">
+            On the new device, open this site and choose "Use a signed-in device". Scan the QR code it shows with
+            this device's camera, or paste its link here.
+          </p>
+          <label>
+            <span>Link from the new device</span>
+            <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus />
+          </label>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" type="submit" disabled={busy || !text.trim()}>
+            {busy ? "Opening…" : "Continue"}
+          </button>
+        </form>
+      ) : (
+        <form className="stack" onSubmit={confirmCode}>
+          <p className="link-warning" role="note">
+            <strong>Only continue if the new device is in front of you.</strong> It will be signed in as {address},
+            with your conversations and friends. Never type a code that someone sends or reads to you.
+          </p>
+          <label>
+            <span>Code shown on the new device</span>
+            <input
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              disabled={busy}
+              autoFocus
+            />
+          </label>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" type="submit" disabled={busy || code.length !== 4}>
+            {busy ? "Linking…" : "Link device"}
+          </button>
+        </form>
+      )}
+    </Dialog>
   );
 }
 

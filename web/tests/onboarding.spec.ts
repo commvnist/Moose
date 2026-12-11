@@ -1129,6 +1129,80 @@ test.describe.serial("a community from its setup link", () => {
     await tabletContext.close();
   });
 
+  test("a new device signs in from a signed-in one by its link and the code it shows, and wrong codes send nothing", async ({
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    await context.route(
+      (url) => url.host === "localhost",
+      (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+    );
+    const fresh = await context.newPage();
+    await fresh.goto(ORIGIN_B);
+    await fresh.getByRole("button", { name: "Use a signed-in device" }).click();
+    const linkField = fresh.getByLabel("Link to open on your signed-in device");
+    await expect(fresh.getByRole("img", { name: "QR code of the link below" })).toBeVisible({ timeout: 30_000 });
+    const firstLink = await linkField.inputValue();
+    expect(firstLink).toMatch(new RegExp(`^${ORIGIN_B}/link#[\\w-]{22}\\.[\\w-]{43}$`));
+
+    // Bea pastes it on her first browser; three wrong codes end the link
+    // with nothing sent, and the new device stays signed out.
+    const devices = bea.getByRole("region", { name: "Your devices" });
+    await expect(devices.getByRole("listitem")).toHaveCount(4, { timeout: 30_000 });
+    await devices.getByRole("button", { name: "Link a device…" }).click();
+    let dialog = bea.getByRole("dialog", { name: "Link a device" });
+    // A link to sign in at another server than her home is refused.
+    await dialog.getByLabel("Link from the new device").fill(firstLink.replace(ORIGIN_B, ORIGIN));
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(dialog.getByRole("alert")).toContainText(`That link signs in at ${new URL(ORIGIN).host}`);
+    await dialog.getByLabel("Link from the new device").fill(firstLink);
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(dialog.getByRole("note")).toContainText(`bea@${DOMAIN_B}:${PORT_B}`, { timeout: 30_000 });
+    const shown = fresh.locator(".link-code");
+    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    const firstCode = (await shown.textContent())!;
+    const wrong = (n: number) => String((Number(firstCode) + n) % 10_000).padStart(4, "0");
+    for (const n of [1, 2]) {
+      await dialog.getByLabel("Code shown on the new device").fill(wrong(n));
+      await dialog.getByRole("button", { name: "Link device" }).click();
+      await expect(dialog.getByRole("alert")).toContainText("That code doesn't match the one on your other device.");
+    }
+    await dialog.getByLabel("Code shown on the new device").fill(wrong(3));
+    await dialog.getByRole("button", { name: "Link device" }).click();
+    await expect(dialog.getByRole("alert")).toContainText("That code doesn't match either. Nothing was sent");
+    await expect(dialog.getByLabel("Code shown on the new device")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await expect(fresh.getByRole("status")).toHaveText("Waiting for your other device…");
+    await expect(devices.getByRole("listitem")).toHaveCount(4);
+
+    // A new link, opened on her first browser as a scanned QR code would
+    // open it: the right code signs the new device in.
+    await fresh.getByRole("button", { name: "Back" }).click();
+    await fresh.getByRole("button", { name: "Use a signed-in device" }).click();
+    await expect(linkField).not.toHaveValue(firstLink, { timeout: 30_000 });
+    const link = await linkField.inputValue();
+    await bea.goto(link);
+    await expect(bea).toHaveURL(`${ORIGIN_B}/`);
+    dialog = bea.getByRole("dialog", { name: "Link a device" });
+    await expect(dialog.getByRole("note")).toContainText(`bea@${DOMAIN_B}:${PORT_B}`, { timeout: 30_000 });
+    await expect(shown).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await dialog.getByLabel("Code shown on the new device").fill((await shown.textContent())!);
+    await dialog.getByRole("button", { name: "Link device" }).click();
+    await expect(dialog.getByRole("status")).toContainText("The new device is signed in", { timeout: 30_000 });
+    await dialog.getByRole("button", { name: "Done" }).click();
+
+    await expect(fresh.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(fresh).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
+    await send(fresh, "Bea on a linked device");
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
+    await expect(log(bea).getByText("Bea on a linked device")).toBeVisible({ timeout: 60_000 });
+    await shot(fresh, "14-linked-device");
+    await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
+    await context.close();
+  });
+
   test("two members talk in a voice channel, each hearing only what the call's keys decrypt", async () => {
     const enter = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();

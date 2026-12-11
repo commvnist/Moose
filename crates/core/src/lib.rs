@@ -13,6 +13,7 @@ pub mod gossip;
 pub mod identity;
 pub mod inbox;
 pub mod keys;
+pub mod link;
 pub mod permissions;
 pub mod qr;
 mod sealed_box;

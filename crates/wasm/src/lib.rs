@@ -120,6 +120,58 @@ fn signed(encoded: &str) -> Result<Signed, JsError> {
     Signed::decode(unb64(encoded)?.as_slice()).map_err(err)
 }
 
+/// A one-time X25519 key for linking a device. Returns JSON: `secret` and
+/// `public`, unpadded base64url.
+#[wasm_bindgen]
+pub fn link_key() -> String {
+    let (secret, public) = comvoip_core::link::new_key();
+    json!({ "secret": b64(&secret), "public": b64(&public) }).to_string()
+}
+
+/// The 4-digit code for a link between the new device's and the signed-in
+/// device's one-time public keys.
+#[wasm_bindgen]
+pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
+    Ok(comvoip_core::link::code(
+        &key32(new_device)?,
+        &key32(signed_in)?,
+    ))
+}
+
+/// `text`, sealed by the new device to the signed-in device's one-time key.
+#[wasm_bindgen]
+pub fn link_seal_to_signed_in(signed_in: &str, text: &str) -> Result<String, JsError> {
+    Ok(b64(&comvoip_core::link::seal_to_signed_in(
+        &key32(signed_in)?,
+        text.as_bytes(),
+    )))
+}
+
+/// Opens what the new device sealed, with the signed-in device's secret.
+#[wasm_bindgen]
+pub fn link_open_as_signed_in(secret: &str, sealed: &str) -> Result<String, JsError> {
+    let opened =
+        comvoip_core::link::open_as_signed_in(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
+    String::from_utf8(opened.to_vec()).map_err(err)
+}
+
+/// `text`, sealed by the signed-in device to the new device's one-time key.
+#[wasm_bindgen]
+pub fn link_seal_to_new_device(new_device: &str, text: &str) -> Result<String, JsError> {
+    Ok(b64(&comvoip_core::link::seal_to_new_device(
+        &key32(new_device)?,
+        text.as_bytes(),
+    )))
+}
+
+/// Opens what the signed-in device sealed, with the new device's secret.
+#[wasm_bindgen]
+pub fn link_open_as_new_device(secret: &str, sealed: &str) -> Result<String, JsError> {
+    let opened =
+        comvoip_core::link::open_as_new_device(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
+    String::from_utf8(opened.to_vec()).map_err(err)
+}
+
 /// `text` as a QR code's SVG (level M, with its quiet zone), for a
 /// link another device opens.
 #[wasm_bindgen]
