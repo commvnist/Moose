@@ -86,6 +86,12 @@ async function hexDigest(bytes: Uint8Array): Promise<string> {
   return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/// The vault item holding the vault key wrapped under the passkey
+/// `credentialId` (base64url) names.
+async function passkeyWrapItem(credentialId: string): Promise<string> {
+  return `wrap/passkey/${(await hexDigest(unb64(credentialId))).slice(0, 32)}`;
+}
+
 /// An error a person can read, with the server's code when it gave one.
 class Problem extends Error {
   constructor(
@@ -328,6 +334,8 @@ function after(c: Conn) {
         const kept = saved?.servers[c.host];
         if (!saved || !store || !kept) return;
         kept.snapshot = snapshot;
+        // The snapshot holds any keys it inherited now.
+        delete kept.inherit;
         await store.save(saved);
       })
       .then(
@@ -615,7 +623,9 @@ function open(host: string): Conn {
   if (kept.snapshot) {
     start(c, Session.restore(unb64(kept.snapshot), serverName(host)), true);
   } else {
-    start(c, new Session(saved!.identity, serverName(host), kept.intent ?? "{}"));
+    const session = new Session(saved!.identity, serverName(host), kept.intent ?? "{}");
+    if (kept.inherit) session.inherit_keys(kept.inherit);
+    start(c, session);
   }
   return c;
 }
@@ -758,6 +768,7 @@ function openSpace(key: string) {
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? Session.restore(unb64(kept.snapshot), serverName(host)) : null, kept.intent);
+  if (!kept.snapshot && kept.inherit) s.session?.inherit_keys(kept.inherit);
 }
 
 function startSpace(c: Conn, s: Space, restored: Session | null, intent: string | null) {
@@ -786,6 +797,7 @@ function afterSpace(c: Conn, s: Space) {
         const kept = saved?.spaces[s.key];
         if (!saved || !store || !kept) return;
         kept.snapshot = snapshot;
+        delete kept.inherit;
         await store.save(saved);
       })
       .then(
@@ -1631,7 +1643,7 @@ function info(document: string): DocumentInfo {
 /// can't be read.
 async function homeDocument(name: string): Promise<string | null> {
   try {
-    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`);
+    const response = await fetch(`/.well-known/comvoip/id/${encodeURIComponent(name)}`, { cache: "no-store" });
     if (!response.ok) return null;
     return b64(new Uint8Array(await response.arrayBuffer()));
   } catch {
@@ -1723,16 +1735,13 @@ async function lookForKeyChange(): Promise<boolean> {
   const old = info(keysOf(saved).document).identity;
   let response: Response;
   try {
-    response = await fetch(`/.well-known/comvoip/rotation/${old}`);
+    response = await fetch(`/.well-known/comvoip/rotation/${old}`, { cache: "no-store" });
   } catch {
     return false;
   }
-  if (response.status === 404 && saved?.keyChange && info(keysOf(saved).document).identity === old) {
-    // This device's own change never landed: nothing of it stands.
-    delete saved.keyChange;
-    await persist();
-    return false;
-  }
+  // A 404 says nothing of this device's own change, if any: the home may
+  // still be committing it. It stays kept; a later look, or the next
+  // change, settles it.
   if (!response.ok) return false;
   const statement = b64(new Uint8Array(await response.arrayBuffer()));
   return keysChangedTo(old, statement);
@@ -1797,7 +1806,7 @@ async function finishKeyChange(
     });
     if (passkey) {
       vault.push({
-        item: `wrap/passkey/${(await hexDigest(unb64(passkey.credentialId))).slice(0, 32)}`,
+        item: await passkeyWrapItem(passkey.credentialId),
         ciphertext: wrap_for_passkey(vaultKey, passkey.prfOutput, passkey.credentialId),
       });
     }
@@ -1823,8 +1832,15 @@ async function finishKeyChange(
         vault,
       });
     } catch (error) {
+      // The answer was lost: the home may have taken the change.
       if (await lookForKeyChange()) return;
       throw error;
+    }
+    if (response.status >= 500) {
+      // A failure that may follow a commit (a proxy losing the answer, say):
+      // look for the change, and keep it whatever the look finds.
+      if (await lookForKeyChange()) return;
+      await refusal(response);
     }
     if (!response.ok) {
       // Refused: nothing of it stands.
@@ -1881,6 +1897,7 @@ async function takeNewKeys() {
     JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}) });
   for (const [host, kept] of Object.entries(s.servers)) {
     kept.snapshot = null;
+    kept.inherit = keys.get(host);
     // A join still under way goes on as the new identity's own.
     if (kept.intent === null) {
       kept.intent = rotate(roots.get(host) ?? s.list.find((e) => e.server === host)?.root);
@@ -1888,6 +1905,7 @@ async function takeNewKeys() {
   }
   for (const [key, kept] of Object.entries(s.spaces)) {
     kept.snapshot = null;
+    kept.inherit = keys.get(key);
     if (kept.intent === null) {
       kept.intent = rotate(roots.get(key) ?? s.conversations.find((e) => e.conversation === key)?.root);
     }
@@ -1898,16 +1916,8 @@ async function takeNewKeys() {
   whoAmI(s);
   confirmed.clear();
   await persist();
-  for (const host of Object.keys(s.servers)) {
-    const held = keys.get(host);
-    const session = open(host).session;
-    if (held) session?.inherit_keys(held);
-  }
-  for (const key of Object.keys(s.spaces)) {
-    openSpace(key);
-    const held = keys.get(key);
-    if (held) findSpace(key)?.session?.inherit_keys(held);
-  }
+  for (const host of Object.keys(s.servers)) open(host);
+  for (const key of Object.keys(s.spaces)) openSpace(key);
   push();
 }
 
@@ -2380,9 +2390,8 @@ async function serve(request: Request): Promise<unknown> {
       if (!c) throw new Problem("Start again: the sign-up was interrupted.");
       passkeyCeremony = null;
       const made = await newAccount(c.displayName, c.name, c.admission, c.communityName);
-      const credentialId = unb64(request.credentialId);
       made.items.push({
-        item: `wrap/passkey/${(await hexDigest(credentialId)).slice(0, 32)}`,
+        item: await passkeyWrapItem(request.credentialId),
         ciphertext: wrap_for_passkey(made.vaultKey, request.prfOutput, request.credentialId),
       });
       const signedIn = await api<{ token: string }>("/v1/account/passkey/register/finish", {
@@ -2597,7 +2606,7 @@ async function serve(request: Request): Promise<unknown> {
         "Can't reach your server. Check your connection and try again.",
       );
       const items = await vaultItems(session.token);
-      const name = `wrap/passkey/${(await hexDigest(unb64(request.credentialId))).slice(0, 32)}`;
+      const name = await passkeyWrapItem(request.credentialId);
       const wrapped = items.find((i) => i.item === name);
       let vaultKey: string | null = null;
       if (wrapped && request.prfOutput) {

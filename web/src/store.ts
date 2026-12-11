@@ -16,6 +16,10 @@ export interface SavedServer {
   intent: string | null;
   /// A link that invites people, when this device made one.
   inviteLink: string | null;
+  /// Epoch keys this browser held before a key change (from
+  /// `Session.epoch_keys`), for the session starting from `intent` until
+  /// its first snapshot holds them.
+  inherit?: string;
 }
 
 /// An entry of the server list every device of the account shares (the
@@ -65,6 +69,8 @@ export interface SavedSpace {
   intent: string | null;
   /// Invites still to send once the conversation is founded.
   invites: { identity: string; address: string; code: string }[];
+  /// As `SavedServer.inherit`.
+  inherit?: string;
 }
 
 /// An item waiting to reach another account's home inbox. It is signed

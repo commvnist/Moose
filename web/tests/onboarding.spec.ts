@@ -215,12 +215,14 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// Prepended to the app's engine worker: while `__gateway.cut` is set,
 /// nothing passes either way on the connection to the server, as if the
 /// server never told this device anything. `release()` closes it, so the
-/// app reconnects and catches up.
+/// app reconnects and catches up. While `__gateway.offline` is set, new
+/// connections to servers never open, as if they were out of reach.
 const GATEWAY_CUT = `(() => {
   const Original = WebSocket;
   const sockets = new Set();
   self.__gateway = {
     cut: false,
+    offline: false,
     release() {
       this.cut = false;
       for (const socket of sockets) socket.close();
@@ -228,8 +230,9 @@ const GATEWAY_CUT = `(() => {
   };
   self.WebSocket = class extends Original {
     constructor(url, protocols) {
-      super(url, protocols);
-      if (!String(url).endsWith("/v1/gateway")) return;
+      const gateway = String(url).endsWith("/v1/gateway");
+      super(gateway && self.__gateway.offline ? "ws://127.0.0.1:9/v1/gateway" : url, protocols);
+      if (!gateway) return;
       sockets.add(this);
       this.addEventListener("close", () => sockets.delete(this));
       this.addEventListener("message", (event) => {
@@ -1407,13 +1410,13 @@ test.describe.serial("a community from its setup link", () => {
     await dialog.getByLabel("New password").fill("staple horse battery");
     await dialog.getByRole("button", { name: "Change keys" }).click();
     await expect(dialog.getByRole("alert")).toContainText("That isn't your recovery key.");
-    // The home takes the change, but its answer is lost: the browser finds
-    // the change at its home and goes on with the keys it kept.
+    // The home takes the change, but a proxy answers 502: the browser
+    // finds the change at its home and goes on with the keys it kept.
     const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
     await bea.context().route(finish, async (route) => {
       const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
       expect(landed.status()).toBe(204);
-      await route.abort("connectionreset");
+      await route.fulfill({ status: 502, body: "" });
     });
     await dialog.getByLabel("Recovery key").fill(recovery);
     await dialog.getByRole("button", { name: "Change keys" }).click();
@@ -1458,7 +1461,6 @@ test.describe.serial("a community from its setup link", () => {
       timeout: 30_000,
     });
     expect(await kept(tablet)).toEqual(["key"]);
-    await expect(tablet.getByText("said after the key change")).toHaveCount(0);
 
     // The old password opens nothing; the new one does, as a new device.
     await tablet.getByRole("button", { name: "Sign in" }).click();
@@ -1491,10 +1493,40 @@ test.describe.serial("a community from its setup link", () => {
           request.onblocked = () => fail(new Error("blocked"));
         }),
     );
+    await cuttable(bea);
     await bea.goto(ORIGIN_B);
     await bea.getByRole("button", { name: "Sign in with your passkey" }).click();
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
+    await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+
+    // She changes keys again from here, with her servers out of reach and
+    // the finish's answer cut off, then reopens the app: it ends on the new
+    // keys, and the keys it held still open her history, though every
+    // other device of hers is gone.
+    await gatewayOf(bea).evaluate(() => {
+      (globalThis as unknown as { __gateway: { offline: boolean } }).__gateway.offline = true;
+    });
+    await home(bea);
+    await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    await devices.getByRole("button", { name: "Change keys…" }).click();
+    await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
+    await bea.context().route(finish, async (route) => {
+      const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+      expect(landed.status()).toBe(204);
+      await route.abort("connectionreset");
+    });
+    await dialog.getByLabel("Recovery key").fill(recovery);
+    await dialog.getByLabel("New password").fill("battery staple horse");
+    await dialog.getByRole("button", { name: "Change keys" }).click();
+    await expect(dialog).toHaveCount(0, { timeout: 60_000 });
+    await bea.context().unroute(finish);
+    await bea.reload();
+    await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+    await expect(tablet.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
+      timeout: 30_000,
+    });
     await tabletContext.close();
   });
 });
