@@ -635,7 +635,6 @@ impl Delivery {
         if m.epoch != epoch {
             return Err(stale_epoch(epoch).into());
         }
-        self.charge(session, m.envelope.len())?;
         let id: Option<i64> = sqlx::query_scalar(
             "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id)
              VALUES ($7, $1, $2, $3, $4, $5, $6, $8)
@@ -661,6 +660,9 @@ impl Delivery {
                 .await?
                 .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
         };
+        // Charged only once it will be stored, so a repeat costs nothing; a
+        // refusal drops the uncommitted row.
+        self.charge(session, m.envelope.len())?;
         tx.commit().await.map_err(ServerError::from)?;
         let stored = pb::StoredMessage {
             id: u(id),

@@ -767,7 +767,6 @@ function startMove(host: string): boolean {
 
 /// Moving this account to another server whose community it belongs to.
 function MoveHome({ address, servers, onClose }: { address: string; servers: ServerTab[]; onClose: () => void }) {
-  const [typed, setTyped] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [opened, setOpened] = useState<string | null>(null);
   const [from] = useState(address);
@@ -779,15 +778,6 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
       return;
     }
     setOpened(host);
-  }
-  function submit(event: FormEvent) {
-    event.preventDefault();
-    const host = parseHost(typed.trim());
-    if (!host) {
-      setError("That isn't a server address. They look like chat.example.org.");
-      return;
-    }
-    moveTo(host);
   }
   if (address !== from) {
     return (
@@ -811,7 +801,9 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
             Your account moves to a server whose community you're a member of. Your friends, servers and conversations
             come along, and your devices follow.
           </p>
-          {others.length > 0 && (
+          {others.length === 0 ? (
+            <p>Join the community of the server you want as your home first, from its invite link.</p>
+          ) : (
             <ul className="people">
               {others.map((s) => (
                 <li key={s.host}>
@@ -826,15 +818,6 @@ function MoveHome({ address, servers, onClose }: { address: string; servers: Ser
               ))}
             </ul>
           )}
-          <form onSubmit={submit} className="stack">
-            <label>
-              <span>Or another server's address</span>
-              <input value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="chat.example.org" />
-            </label>
-            <button type="submit" disabled={!typed.trim()}>
-              Move there
-            </button>
-          </form>
         </div>
       )}
       {error && (

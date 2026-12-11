@@ -999,6 +999,7 @@ impl CommunityService {
         p: &pb::PublishKeyPackages,
     ) -> Result<(), Failure> {
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        self.hold_space(&mut tx).await?;
         let had: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND NOT call)",
         )

@@ -52,20 +52,21 @@ export type Request =
       inviteCode?: string;
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
+  /// Moving home. The two pages' workers talk over a message channel whose
+  /// ends the pages pass on, so the identity never reaches either page.
+  /// On the page of the account's current home: hands the identity over on
+  /// `port`; the move's document reaches this device through the new
+  /// home's community log.
+  | { op: "moveHandover"; port: MessagePort }
+  /// On the new home's page: takes what comes on `port`, sent by a page of
+  /// the origin `from`, and says which account it is.
+  | { op: "moveTake"; port: MessagePort; from: string }
   /** Links this browser from a signed-in device: `linkStart` answers the
    * link and its QR code (SVG), `linkCode` the code to type there once
    * that device opened the link, `linkFinish` the address of the account
    * it sent. `linkUse` signs in to that account once the person confirmed
    * it, `linkDecline` refuses it, and `linkKept` answers the address of
    * one still kept (a sign-in whose answer was lost), or null. */
-  /// Moving home. The two pages' workers talk over a message channel whose
-  /// ends the pages pass on, so the identity never reaches either page.
-  /// On the page of the account's current home: hands the identity over
-  /// on `port`, and takes the document the new home's page answers with.
-  | { op: "moveHandover"; port: MessagePort }
-  /// On the new home's page: takes what comes on `port`, sent by a page of
-  /// the origin `from`, and says which account it is.
-  | { op: "moveTake"; port: MessagePort; from: string }
   | { op: "linkStart" }
   | { op: "linkCode" }
   | { op: "linkFinish" }

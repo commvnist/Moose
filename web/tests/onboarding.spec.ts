@@ -1875,6 +1875,9 @@ test.describe.serial("a community from its setup link", () => {
 
       // Back up, the old home is given the moved document when the page
       // that kept it signs in there, and serves it.
+      // The new home's page is closed first, so only the old page, the
+      // device left at the old home, can tell it.
+      await moving.close();
       serverC = await startC();
       const moved = await served(ORIGIN);
       await ana.reload();

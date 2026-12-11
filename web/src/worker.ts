@@ -638,7 +638,7 @@ function open(host: string): Conn {
   c.session = null;
   const kept = saved!.servers[host];
   if (kept.snapshot) {
-    start(c, Session.restore(unb64(kept.snapshot), serverName(host)), true);
+    start(c, restore(kept.snapshot, host), true);
   } else {
     const session = new Session(saved!.identity, serverName(host), kept.intent ?? "{}");
     if (kept.inherit) session.inherit_keys(kept.inherit);
@@ -787,7 +787,17 @@ function openSpace(key: string) {
     unread: false,
   };
   c.spaces.set(key, s);
-  startSpace(c, s, kept.snapshot ? Session.restore(unb64(kept.snapshot), serverName(host)) : null, kept.intent);
+  startSpace(c, s, kept.snapshot ? restore(kept.snapshot, host) : null, kept.intent);
+}
+
+/// A session restored from `snapshot`, given the account's saved document
+/// where it is newer than the one the snapshot holds (a move, say, taken
+/// from another server's log after this snapshot was saved), so it signs
+/// in with that one and the server stores it.
+function restore(snapshot: string, host: string): Session {
+  const session = Session.restore(unb64(snapshot), serverName(host));
+  session.set_document(keysOf(saved!).document, Date.now());
+  return session;
 }
 
 function startSpace(c: Conn, s: Space, restored: Session | null, intent: string | null) {

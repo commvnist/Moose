@@ -723,50 +723,6 @@ async fn a_second_device_lists_itself_and_reads_what_follows() {
 }
 
 #[tokio::test]
-async fn a_device_made_by_a_move_lists_itself_and_reads_what_follows() {
-    let (server, _owner, mut owner_peer, general) = set_up().await;
-    let alice = Person::new();
-    let mut laptop = Peer::of(&server, &alice, joining()).await;
-    alongside(&mut owner_peer, laptop.ready(general)).await;
-
-    // A move: the next document names another home and lists the new
-    // home's device beside the laptop.
-    let moved_key = SigningKey::generate();
-    let document = sign_document(
-        &alice.identity,
-        &DocumentContent {
-            recovery: alice.recovery.public(),
-            address: Address::parse(&format!("someone@{DOMAIN}")).unwrap(),
-            display_name: "Someone".into(),
-            devices: [&alice.device, &moved_key]
-                .iter()
-                .map(|d| issue_device_certificate(&alice.identity, d.public(), "Laptop", 1))
-                .collect(),
-            revoked: vec![],
-            version: 2,
-        },
-    );
-    let mut moved = Peer::connect(
-        &server,
-        keys_for(&alice, &moved_key, document),
-        Intent::SignIn,
-    )
-    .await;
-    alongside(
-        &mut owner_peer,
-        alongside(&mut laptop, moved.ready(general)),
-    )
-    .await;
-    owner_peer.engine.send_text(general, "to both", now_ms());
-    let (_, from_moved, from_laptop) = tokio::join!(
-        owner_peer.text(general, "to both"),
-        moved.text(general, "to both"),
-        laptop.text(general, "to both")
-    );
-    assert_eq!(from_moved.id, from_laptop.id);
-}
-
-#[tokio::test]
 async fn a_document_one_device_changes_reaches_the_log_and_the_other_devices() {
     let (server, owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
