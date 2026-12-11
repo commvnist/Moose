@@ -917,7 +917,7 @@ pub async fn passkey_login_finish(
     let mut tx = app.pool.begin().await?;
     // Still the account's: the account is locked first, as a key change
     // locks it, so the change commits wholly before or after this session
-    // and the two never wait on each other.
+    // and the two never deadlock.
     sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR SHARE")
         .bind(&name)
         .execute(&mut *tx)
@@ -1223,7 +1223,15 @@ pub async fn vault_put(
     .bind(&item)
     .fetch_one(&mut *tx)
     .await?;
-    if others as usize + ciphertext.len() > MAX_VAULT_BYTES {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items WHERE name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    // A write that doesn't grow the vault is taken even past the cap.
+    let after = others as usize + ciphertext.len();
+    if after > MAX_VAULT_BYTES && after > total as usize {
         return Err(Failure::bad_request("The vault is full."));
     }
     let written: Option<i64> = if body.version == 0 {

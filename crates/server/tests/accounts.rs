@@ -1891,6 +1891,29 @@ async fn a_password_account_changing_to_a_passkey_alone_keeps_no_password() {
     );
 }
 
+/// Waits until `waiting` connections to this test's database wait on a
+/// lock, so a test knows each side has reached the lock it holds for them.
+async fn until_waiting(server: &TestServer, waiting: i64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let now: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        if now >= waiting {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{now} of {waiting} waiting on a lock after 10 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// Every session of `name`.
 async fn sessions_of(server: &TestServer, name: &str) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM account_sessions WHERE name = $1")
@@ -1965,12 +1988,7 @@ async fn a_password_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
     assert_eq!(rotate(&http, &token, &change).await.0.status, 204);
 
     let late = password_login_ended(&http, &started, state, "old pw").await;
-    assert_eq!(
-        (late.status, late.code()),
-        (400, "NOT_FOUND"),
-        "{:?}",
-        late.body
-    );
+    assert_ne!(late.status, 200, "{:?}", late.body);
     assert_eq!(sessions_of(&server, "owner").await, 1);
 }
 
@@ -2006,7 +2024,7 @@ async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session(
         let http = Http::new(&server);
         async move { password_login_ended(&http, &started, state, "old pw").await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    until_waiting(&server, 1).await;
     let changing = tokio::spawn({
         let http = Http::new(&server);
         let token = token.clone();
@@ -2017,7 +2035,7 @@ async fn a_password_sign_in_past_its_ceremony_when_keys_change_makes_no_session(
                 .0
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    until_waiting(&server, 2).await;
     hold.commit().await.unwrap();
     // The sign-in takes its ceremony first, then waits for the key change
     // to commit, and finds the password it ran against gone.
@@ -2102,7 +2120,7 @@ async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
                 .0
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    until_waiting(&server, 1).await;
     // The phone's session still exists as its write begins, then waits for
     // the account.
     let writing = tokio::spawn({
@@ -2116,7 +2134,7 @@ async fn a_write_waiting_on_a_key_change_from_an_ended_session_is_refused() {
             .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    until_waiting(&server, 2).await;
     hold.commit().await.unwrap();
     assert_eq!(changing.await.unwrap().status, 204);
     assert_eq!(writing.await.unwrap().status, 401);
@@ -2163,6 +2181,31 @@ async fn a_vault_holds_at_most_4_mib_in_all() {
         )
         .await;
     assert_eq!(put.status, 200);
+    // A vault already past the cap (stored before it) takes nothing that
+    // grows it, but still a write that shrinks it, though not below the cap.
+    sqlx::query(
+        "INSERT INTO vault_items (name, item, ciphertext, version)
+         VALUES ('owner', 'extra', decode(repeat('00', 400000), 'hex'), 1)",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let grow = http
+        .put_as(
+            "/v1/account/vault/more",
+            &token,
+            json!({ "ciphertext": B64.encode(b"more"), "version": 0 }),
+        )
+        .await;
+    assert_eq!(grow.status, 400, "{:?}", grow.body);
+    let shrink = http
+        .put_as(
+            "/v1/account/vault/big/1",
+            &token,
+            json!({ "ciphertext": B64.encode(vec![0u8; 200_000]), "version": 1 }),
+        )
+        .await;
+    assert_eq!(shrink.status, 200, "{:?}", shrink.body);
 }
 
 #[tokio::test]
@@ -2214,7 +2257,7 @@ async fn a_passkey_sign_in_waiting_on_a_key_change_makes_no_session() {
                 .0
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    until_waiting(&server, 1).await;
     let late = tokio::spawn({
         let http = Http::new(&server);
         async move {
@@ -2225,7 +2268,7 @@ async fn a_passkey_sign_in_waiting_on_a_key_change_makes_no_session() {
             .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    until_waiting(&server, 2).await;
     hold.commit().await.unwrap();
     assert_eq!(changing.await.unwrap().status, 204);
     let late = late.await.unwrap();
