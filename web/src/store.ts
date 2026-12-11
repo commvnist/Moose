@@ -122,7 +122,10 @@ export interface Saved {
   keyChange?: KeptKeyChange;
   /// Key changes of others that logs reported, base64url identity keys,
   /// kept until the person's home confirms the new key (or 30 days).
-  follows?: { old: string; next: string; at: number }[];
+  /// `followed` marks one taken whose old key's contact is still to go.
+  follows?: { old: string; next: string; at: number; followed?: boolean }[];
+  /// When this device last took new keys of the account's own.
+  keysChangedAt?: number;
 }
 
 /// A key change kept until it is seen to land, with any earlier one still

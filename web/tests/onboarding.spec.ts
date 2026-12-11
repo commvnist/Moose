@@ -1492,20 +1492,6 @@ test.describe.serial("a community from its setup link", () => {
     await home(erin);
     await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Movie night/ })).toHaveCount(0);
     await startGroup();
-    // Once her home names the new key, Erin follows Bea there (a reload
-    // asks the home again at once): Bea's invite, tried again, reaches her
-    // as a friend's.
-    await erin.context().unroute(beaLookup);
-    await erin.reload();
-    await home(erin);
-    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Movie night/ })).toBeVisible({
-      timeout: 90_000,
-    });
-    await open(erin, /^Movie night/);
-    await expect(erin.getByRole("log", { name: "Messages in Movie night" }).getByText("Friday?")).toBeVisible({
-      timeout: 60_000,
-    });
-    await startGroup();
 
     // The tablet, back in touch, finds its account's keys changed, keeps
     // nothing, and never shows what was said after.
@@ -1607,6 +1593,29 @@ test.describe.serial("a community from its setup link", () => {
     await bea.reload();
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("first stone")).toBeVisible({ timeout: 60_000 });
+
+    // Erin, whose lookups still named Bea's first key through both
+    // changes, follows her to the key her home names now, past the one
+    // between (a reload asks the home again at once): a group Bea starts,
+    // refused until then and tried again, reaches her as a friend's.
+    await home(bea);
+    await bea.getByRole("button", { name: "Start a group" }).click();
+    await group.getByLabel("Group name").fill("Board games");
+    await group.getByLabel("Erin").check();
+    await group.getByRole("button", { name: "Start group" }).click();
+    await expect(group).toHaveCount(0, { timeout: 30_000 });
+    await say(bea, "Board games", "Chess?");
+    await erin.context().unroute(beaLookup);
+    await erin.reload();
+    await home(erin);
+    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Board games/ })).toBeVisible({
+      timeout: 120_000,
+    });
+    await open(erin, /^Board games/);
+    await expect(erin.getByRole("log", { name: "Messages in Board games" }).getByText("Chess?")).toBeVisible({
+      timeout: 60_000,
+    });
+    await startGroup();
     await expect(tablet.getByRole("heading", { name: "Your account's keys were changed on another device." })).toBeVisible({
       timeout: 30_000,
     });

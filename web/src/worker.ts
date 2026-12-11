@@ -1208,45 +1208,82 @@ function follow(old: string, next: string) {
 const FOLLOW_FOR_MS = 30 * 24 * 60 * 60 * 1000;
 let followTimer: ReturnType<typeof setTimeout> | null = null;
 
-/// Moves each friend (or someone asked) whose home now names the new key
-/// that a log moved them to: the friend entry, their direct conversation
-/// and the inbox gate follow, and the old key loses its way in. Runs in
-/// the inbox's chain, before items from the new key are read.
+/// Moves each friend (or someone asked) whose home now names a key that
+/// logs moved them to: the friend entry, their direct conversation and
+/// the inbox gate follow, and the old key loses its way in. Changes kept
+/// in a row (old to next, next to a later key) are followed together, to
+/// the latest key the home names. Runs in the inbox's chain, before items
+/// from the new key are read.
 async function followKeyChanges() {
   if (!saved?.follows?.length) return;
-  const left: NonNullable<Saved["follows"]> = [];
-  for (const change of saved.follows) {
-    const { old, next } = change;
-    const friend = present(saved.friends).find((f) => f.identity === old);
-    const ask = saved.asked[old];
-    if (!friend && !ask) continue;
-    if (!(await verified((friend ?? ask)!.address, next))) {
-      if (Date.now() - change.at < FOLLOW_FOR_MS) left.push(change);
+  const follows = saved.follows;
+  const done = new Set<(typeof follows)[number]>();
+  const now = Date.now();
+  const lapsed = (change: (typeof follows)[number]) => now - change.at >= FOLLOW_FOR_MS;
+  for (const change of [...follows]) {
+    if (done.has(change)) continue;
+    if (change.followed) {
+      // Followed; only the old key's way into the inbox is left to close.
+      try {
+        await forgetContact(change.old);
+        done.add(change);
+      } catch (error) {
+        console.warn("comvoip: a friend's old key still reaches this inbox:", error);
+      }
       continue;
     }
+    const friend = present(saved.friends).find((f) => f.identity === change.old);
+    const ask = saved.asked[change.old];
+    if (!friend && !ask) {
+      // A later step of a change still waiting waits with it.
+      const waiting = follows.some((f) => !f.followed && !done.has(f) && f.next === change.old);
+      if (!waiting || lapsed(change)) done.add(change);
+      continue;
+    }
+    const chain = [change];
+    for (;;) {
+      const last = chain[chain.length - 1];
+      const step = follows.find((f) => !f.followed && !done.has(f) && f.old === last.next && !chain.includes(f));
+      if (!step) break;
+      chain.push(step);
+    }
+    let reached = -1;
+    for (let i = chain.length - 1; i >= 0 && reached < 0; i--) {
+      if (await verified((friend ?? ask)!.address, chain[i].next)) reached = i;
+    }
+    if (reached < 0) {
+      for (const step of chain) if (lapsed(step)) done.add(step);
+      continue;
+    }
+    const next = chain[reached].next;
     try {
       await allow(next, friend !== undefined);
     } catch (error) {
       console.warn("comvoip: a friend's new key isn't allowed to reach this inbox yet:", error);
-      left.push(change);
       continue;
     }
     if (friend) {
       const { identity: _i, addedAt: _a, removedAt: _r, ...fields } = friend;
       saved.friends = JSON.parse(
-        mark_entry(JSON.stringify(saved.friends), "identity", old, false, Date.now(), "{}"),
+        mark_entry(JSON.stringify(saved.friends), "identity", change.old, false, Date.now(), "{}"),
       ) as FriendEntry[];
       setFriend(next, fields);
-      saved.dmsToStart = saved.dmsToStart.map((i) => (i === old ? next : i));
+      saved.dmsToStart = saved.dmsToStart.map((i) => (i === change.old ? next : i));
     }
     if (ask) {
-      delete saved.asked[old];
+      delete saved.asked[change.old];
       saved.asked[next] = ask;
     }
-    await forgetContact(old).catch((error: unknown) =>
-      console.warn("comvoip: a friend's old key still reaches this inbox:", error),
-    );
+    for (const step of chain.slice(1, reached + 1)) done.add(step);
+    change.followed = true;
+    try {
+      await forgetContact(change.old);
+      done.add(change);
+    } catch (error) {
+      console.warn("comvoip: a friend's old key still reaches this inbox:", error);
+    }
   }
+  const left = saved.follows.filter((f) => !done.has(f));
   saved.follows = left;
   await persist();
   push();
@@ -1543,8 +1580,11 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "re
   if (response.status === 429 || response.status >= 500 || error?.code === "CLOCK") return "retry";
   // A friend's home lets an invite through only once they follow this
   // account's new keys, after a key change: until then it is tried again.
+  // Otherwise a refusal (unfriended, say) is told at once.
   if (
     response.status === 403 &&
+    saved!.keysChangedAt !== undefined &&
+    Date.now() - saved!.keysChangedAt < OUTBOX_KEPT_MS &&
     item.kind.type === "conversationInvite" &&
     present(saved!.friends).some((f) => f.identity === item.recipient)
   ) {
@@ -2011,6 +2051,7 @@ async function takeNewKeys(change: KeptKeyChange) {
   }
   s.identity = change.identity;
   s.vaultKey = change.vaultKey;
+  s.keysChangedAt = Date.now();
   delete s.keyChange;
   whoAmI(s);
   confirmed.clear();
