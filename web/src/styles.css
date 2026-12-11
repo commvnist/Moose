@@ -1497,3 +1497,19 @@ label.inline {
   border-radius: var(--radius);
   padding: 0.55rem 0.75rem;
 }
+
+/* A new release is ready */
+.update-prompt {
+  position: fixed;
+  bottom: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.9rem;
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 4px 18px rgb(0 0 0 / 25%);
+}

@@ -20,6 +20,9 @@ export default defineConfig({
   use: {
     baseURL: `http://localhost:${PORT}`,
     trace: "off",
+    // The app's service worker would answer requests before a test's
+    // routes see them; the test of opening offline allows it for itself.
+    serviceWorkers: "block",
     // A fake microphone and camera, allowed without a prompt; decoded
     // call audio plays without a click.
     launchOptions: {

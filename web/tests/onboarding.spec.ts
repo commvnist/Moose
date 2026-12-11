@@ -3,7 +3,7 @@
 // virtual authenticator.
 
 import { execFileSync } from "node:child_process";
-import { closeSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { closeSync, copyFileSync, openSync, readFileSync, readSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
@@ -1766,5 +1766,104 @@ test.describe.serial("a community from its setup link", () => {
     });
     await startGroup();
     await tabletContext.close();
+  });
+
+  test("the app opens with no network from what the device kept, and a new release takes over when it can", async ({
+    browser,
+  }) => {
+    // The other tests run without the service worker, so their routes see
+    // every request; this one has it.
+    const context = await browser.newContext({ serviceWorkers: "allow" });
+    await context.route(
+      (url) => url.host === "localhost",
+      (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+    );
+    const page = await context.newPage();
+    await page.goto(ORIGIN_B);
+    await expect
+      .poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null), { timeout: 30_000 })
+      .toBe(true);
+    const switcher = page.getByRole("button", { name: "Use your password instead" });
+    await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
+    if (await switcher.isVisible()) await switcher.click();
+    await page.getByLabel("Your name here").fill("bea");
+    await page.getByLabel("Password").fill("battery staple horse");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    const club = page.getByRole("heading", { name: "Go club" });
+    await expect(club).toBeVisible({ timeout: 30_000 });
+
+    // With no network, the app opens from what the device kept, and says
+    // it is offline.
+    await context.setOffline(true);
+    await page.reload();
+    await expect(club).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText("Offline. Reconnecting…")).toBeVisible({ timeout: 30_000 });
+    await context.setOffline(false);
+    await expect(page.getByText("Offline. Reconnecting…")).toHaveCount(0, { timeout: 30_000 });
+
+    // A server that doesn't answer the page within 3 seconds: the kept
+    // page opens instead.
+    const isPage = (url: URL) => url.host === `${DOMAIN_B}:${PORT_B}` && url.pathname === "/";
+    let stall!: () => void;
+    const stalled = new Promise<void>((done) => (stall = done));
+    await context.route(isPage, async (route) => {
+      await stalled;
+      await route.continue().catch(() => undefined);
+    });
+    const started = Date.now();
+    await page.reload({ waitUntil: "commit", timeout: 30_000 });
+    await expect(club).toBeVisible({ timeout: 30_000 });
+    expect(Date.now() - started).toBeLessThan(15_000);
+    stall();
+    await context.unroute(isPage);
+
+    // A new release: a page opened while the server is up is the server's,
+    // not the one kept.
+    const nextPage = async (route: import("@playwright/test").Route) => {
+      const response = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
+      const html = (await response.text()).replace("<head>", '<head><meta name="comvoip-test-release" content="next">');
+      await route.fulfill({ response, body: html });
+    };
+    await context.route(isPage, nextPage);
+    await page.reload();
+    await expect(club).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('meta[name="comvoip-test-release"]')).toHaveCount(1);
+
+    // And its service worker, found when the tab is shown again, takes over
+    // the open tab, which offers to reload.
+    // The browser fetches the worker's script itself, past the test's
+    // routes, so the server's files change as a release changes them: a
+    // new name for the page's script. A worker whose release only differs
+    // in bytes offers nothing.
+    const dist = new URL("../dist/", import.meta.url);
+    const workerFile = new URL("sw.js", dist);
+    const released = readFileSync(workerFile, "utf8");
+    const script = (await page.evaluate(() => document.querySelector<HTMLScriptElement>("script[type=module]")!.src))
+      .replace(/^.*\/assets\//, "assets/");
+    const renamed = new URL("assets/index-nextrelease.js", dist);
+    try {
+      writeFileSync(workerFile, `${released}\n// the same release\n`);
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect
+        .poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.installing ?? null), {
+          timeout: 10_000,
+        })
+        .toBe(null);
+      await page.waitForTimeout(2_000);
+      await expect(page.getByText("A new version is ready.")).toHaveCount(0);
+
+      copyFileSync(new URL(script, dist), renamed);
+      writeFileSync(workerFile, released.replace(`"${script}"`, '"assets/index-nextrelease.js"'));
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect(page.getByText("A new version is ready.")).toBeVisible({ timeout: 30_000 });
+    } finally {
+      writeFileSync(workerFile, released);
+      rmSync(renamed, { force: true });
+    }
+    await Promise.all([page.waitForEvent("load"), page.getByRole("button", { name: "Reload" }).click()]);
+    await expect(club).toBeVisible({ timeout: 30_000 });
+    await page.waitForTimeout(2_000);
+    await expect(page.getByText("A new version is ready.")).toHaveCount(0);
+    await context.close();
   });
 });

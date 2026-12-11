@@ -1,0 +1,35 @@
+/// Registers the service worker (sw/sw.js) that lets the app open with no
+/// network, and calls `onUpdate` when a worker of another release takes
+/// over this tab's page while it is open. The desktop and Android apps
+/// serve their own files, so they have none.
+let started = false;
+
+export function startOffline(onUpdate: () => void) {
+  if (started || import.meta.env.VITE_COMVOIP_PACKAGED === "1" || !("serviceWorker" in navigator)) return;
+  started = true;
+  // This page's own script, by the name the build gave it.
+  const mine = new URL(import.meta.url).pathname.slice(1);
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    const worker = navigator.serviceWorker.controller;
+    if (!worker) return;
+    const channel = new MessageChannel();
+    channel.port1.onmessage = (event: MessageEvent<string[]>) => {
+      if (!event.data.includes(mine)) onUpdate();
+    };
+    worker.postMessage("assets", [channel.port2]);
+  });
+  navigator.serviceWorker
+    .register("/sw.js", { scope: "/" })
+    .then((registration) => {
+      // Browsers look for a new release on each visit; a tab left open
+      // looks hourly, when back online and when shown again.
+      const look = () =>
+        void registration.update().catch((e: unknown) => console.warn("couldn't look for a new release", e));
+      setInterval(look, 60 * 60_000);
+      addEventListener("online", look);
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") look();
+      });
+    })
+    .catch((e: unknown) => console.warn("the app won't open offline: its service worker wasn't registered", e));
+}
