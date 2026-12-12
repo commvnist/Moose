@@ -65,7 +65,7 @@ services:
       - media:/var/lib/comvoip/media
 
   livekit:
-    image: livekit/livekit-server:v1.13
+    image: livekit/livekit-server:v1.13.11
     restart: unless-stopped
     depends_on:
       valkey:
