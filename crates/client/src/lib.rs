@@ -455,7 +455,6 @@ impl Pending {
     }
 }
 
-/// Something to seal and send in a channel.
 /// What [`Engine::my_turn`] found.
 #[derive(Debug, PartialEq, Eq)]
 enum Turn {
@@ -467,6 +466,7 @@ enum Turn {
     Claiming,
 }
 
+/// Something to seal and send in a channel.
 enum Outgoing {
     /// A person's text, shown once the server accepts it.
     Text(Queued),
@@ -3040,10 +3040,18 @@ impl Engine {
     /// at a time. A change that moves the group to a newer head (`claim`)
     /// is made only under the server's claim on it, so no two devices
     /// compute it; adding a device that has since published packages moves
-    /// no head and needs none.
+    /// no head and needs none. A group's replacement after a commit every
+    /// device refuses, and an orphaned group's restart, don't come here:
+    /// they commit at once, since the claim is keyed by log head, which
+    /// the refused commit already covers.
     fn my_turn(&mut self, slot: Id, claim: bool) -> Turn {
         if self.sending(slot) {
             return Turn::Now;
+        }
+        // A reader who may send in none of the group's channels never
+        // commits there: the server would refuse its claim and commit.
+        if !self.may_commit(slot) {
+            return Turn::Later;
         }
         let Some(readers) = self.readers_with_me(self.lead(slot)) else {
             return Turn::Later;

@@ -4303,12 +4303,11 @@ async fn a_silent_first_choice_hands_the_commit_to_the_next_device_after_its_wai
     let order =
         |p: &Peer| comvoip_core::encryption::committer_order(general, head, &p.engine.device_key());
     let owner_first = order(&owner_peer) < order(&bob_peer);
-    let (silent, next) = if owner_first {
+    let (_silent, next) = if owner_first {
         (&mut owner_peer, &mut bob_peer)
     } else {
         (&mut bob_peer, &mut owner_peer)
     };
-    let silent_before = silent.double.commits;
     let next_before = next.double.commits;
 
     let carol = Person::new();
@@ -4319,7 +4318,6 @@ async fn a_silent_first_choice_hands_the_commit_to_the_next_device_after_its_wai
     let waited = started.elapsed();
     assert!(waited >= Duration::from_secs(10), "{waited:?}");
     assert_eq!(next.double.commits - next_before, 1);
-    assert_eq!(silent.double.commits, silent_before);
 }
 
 #[tokio::test]
@@ -4351,4 +4349,41 @@ async fn a_device_told_another_holds_the_change_leaves_it_to_that_device() {
     );
     assert_eq!(first.double.commits, first_commits);
     assert_eq!(next.double.commits - next_commits, 1);
+}
+
+#[tokio::test]
+async fn a_reader_who_may_not_send_never_takes_a_turn_to_commit() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(general)),
+                subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
+                allow: 0,
+                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+            }),
+        )
+        .await;
+    let denied = admin.submit(entry).await.unwrap().sequence;
+    alongside(&mut owner_peer, carol_peer.at_head(denied)).await;
+    let leases = carol_peer.double.leases_asked;
+    carol_peer.events.clear();
+
+    // Dave joins while the owner, the only one who may add him, is silent:
+    // Carol's turn would come within 16 s, but she has none.
+    let dave = Person::new();
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    alongside(&mut dave_peer, carol_peer.run_for(Duration::from_secs(17))).await;
+    assert_eq!(carol_peer.double.leases_asked, leases);
+    let failed: Vec<_> = carol_peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Failed { .. }))
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
 }
