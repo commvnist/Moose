@@ -1,0 +1,207 @@
+# Federation and measured server choice
+
+- Status: draft, 2026-12-12
+- Owner: Nick
+- Approvers: Nick
+- Decision record: docs/adr/0005-federation-with-movable-hubs-and-measured-server-choice.md (proposed)
+- Changes: 2026-12-12 first draft.
+
+## Problem
+
+Each conversation and community lives on one server, and its message history exists only there: devices keep the keys but not the messages. When that server is deleted, every member loses the history, and after 7 days the app offers only an empty restart. When the server is far from its members or overloaded, text and calls are slow, and nothing moves them. Self-hosters cannot pool servers for redundancy. This hurts every user of a space whose host is small, far away, or run by someone who may stop.
+
+Signals, with readings now:
+
+- History kept after the host is gone: 0% of messages (no copy exists elsewhere).
+- Gateway acknowledgements within 300 ms (record 0001's serving signal): measured per server; across servers, unknown.
+- Call packet loss for callers far from the host: unknown; LiveKit's per-participant loss is already exported.
+
+Non-goals:
+
+- Multi-master writes, or any merge of concurrent writes beyond the existing fork rules.
+- Moving a live call between servers, or one call spanning several LiveKit servers.
+- A central directory of servers, or any service ComVOIP's authors run.
+- Anonymity from the servers a user chooses to use (metadata stays visible to the servers serving a space, as record 0001 accepts).
+- Speaking MIMI's wire format while it is a draft.
+
+## Requirements and acceptance criteria
+
+R1 to R6 come from the owner's messages of 2026-12-12; R7 to R9 are proposed by this plan.
+
+- **R1. Bob keeps what he saw.** A device shows every message it has received with no server reachable.
+  - Bob reads a DM, goes offline, and Alice's server is deleted: Bob's app still shows the whole conversation, marked "read-only: its server is gone".
+  - Edge: a message edited or deleted after Bob's device last synced shows as Bob last saw it, not as gone.
+- **R2. A space outlives its hub.** With a replica, a space's full history and membership survive its hub's deletion, and members can send again within 20 minutes.
+  - Alice's server, hub of the Alice–Bob DM, is stopped for good: within 20 minutes Bob's home becomes hub, Bob sends, and Alice, once moved to a new home, reads the whole history.
+  - Edge: Alice's server was only cut off and returns. The messages it accepted meanwhile reach Bob exactly once.
+- **R3. A space can move.** A member entitled to it moves a space's hub to another candidate server in one action, keeping history, membership and calls.
+  - Bob taps "Move this conversation to bob.example": the next message goes through bob.example, and history before the move loads from it.
+- **R4. Placement chooses by performance.** The app moves a space's hub to the best-scoring candidate by members' measured round trips and servers' load cards, with the margins in record 0005 item 5.
+  - Members all near server B, hub on A 150 ms away: after 24 hours of B scoring better by over 30% and 40 ms, the hub moves to B, and not again that week.
+  - Edge: B's load card says it is full. B is skipped, whatever its round trips.
+- **R5. Calls run near the callers.** A call uses the LiveKit server, among those its space may use, that minimises the worst caller's round trip.
+  - Two callers near B in a space hubbed on A: the call's media goes through B.
+  - Edge: no candidate has LiveKit configured. The call says "Voice is unavailable on this server right now", as today.
+- **R6. Servers form networks.** A self-hoster joins a network by pasting one invite; a space's admins turn on "keep copies on my network" with one switch.
+  - Two servers list each other. A community on one turns the switch on, and the other holds a replica within a minute.
+- **R7 (proposed). One connection per device for replicated spaces.** A device whose home replicates a space sends and receives that space's traffic through its home.
+- **R8 (proposed). No server learns more than ciphertext and the metadata named in record 0005.** Replicas and peers cannot forge, alter or add.
+  - A replica changes one byte of a stored message: the reader's app shows "A message could not be verified".
+- **R9 (proposed). A space can refuse copies on homes.** An admin can turn off replicas on members' homes, and the app then says that history depends on the hub alone.
+
+Quality targets:
+
+- Replication lag: under 5 seconds at 100,000 messages a day per space (record 0005 assumption 1).
+- Relay through a home adds under 30 ms at the 95th percentile to send acknowledgement, between servers 20 ms apart.
+- A hub move of a 1,000-member space with a year of history (about 36 million messages, about 20 GB ciphertext at 0.5 KB each) completes in under 2 hours between servers with 50 Mbit/s spare; the space stays usable on the old hub until the switch.
+- Peer request limits: a server accepts at most 50 requests a second from one peer by default, and serves no space to a peer the log does not name.
+
+## Options and decision
+
+The drivers, the four options and the evidence are in record 0005. In brief:
+
+| Driver | 1. Client-only, sturdier | 2. Hub and replicas | 3. Multi-master | 4. Operator clusters |
+|---|---|---|---|---|
+| Survives a server's loss | partly: only what devices held | yes | yes | no: same operator |
+| Fast where people are | calls yes, text on move only | yes | yes | within one operator |
+| Security unchanged | yes | yes, more metadata spread | no: state resolution flaws | yes |
+| Easy | yes | yes | yes | no: operators run databases together |
+| Small, scales | smallest | one new protocol | largest | no new protocol |
+| Rough size | ~3,000 lines | ~10,000 lines | well beyond option 2 | configuration |
+
+Chosen: option 2, in stages. Stages S1 to S3 are option 1's parts and are worth shipping alone; stopping there is option 1.
+
+## Design
+
+### Context
+
+```mermaid
+flowchart LR
+  subgraph A["alice.example (Alice's home)"]
+    HA["comvoipd: replica"]
+  end
+  subgraph B["bob.example (Bob's home, hub of the DM)"]
+    HB["comvoipd: hub"] --> LB["LiveKit"]
+  end
+  subgraph C["community.example (both are members)"]
+    HC["comvoipd: candidate"] --> LC["LiveKit"]
+  end
+  AliceDev["Alice's devices"] -- "one WebSocket" --> HA
+  BobDev["Bob's devices"] -- "one WebSocket" --> HB
+  HA -- "signed pull + relay" --> HB
+  AliceDev -. "RTT probe, load card" .-> HC
+  AliceDev -- "call media (chosen per call)" --> LB
+```
+
+A space's hub does what a host does today. Replicas pull from the hub and relay their users. Every server can be a hub for some spaces and a replica for others.
+
+### Contracts
+
+All new messages join `comvoip.v1` as added fields and messages; nothing is renumbered.
+
+1. **Server card** `GET /.well-known/comvoip/server` → `ServerCard { domain, server_key, version, networks: [network_id], accepts: {hosting, replicas, calls}, signature }`. Public, cacheable 1 hour. The key changes only by a card signed by the old key (rotation), or by the operator's reset, which peers show as a warning.
+2. **Load card** `GET /.well-known/comvoip/load` → `LoadCard { cpu_spare_pct, connections, connections_max, egress_spare_mbps, livekit: {rooms, participants, participants_max}, at, signature }`. Updated each minute, cacheable 60 s. A card older than 5 minutes counts as "full".
+3. **Probe** `GET /v1/probe` → 204, no body, no logging of the caller beyond rate limits. Clients time 5 probes over a warm connection and keep the median.
+4. **Signed peer request.** Header `ComVOIP-Peer: domain, time, signature(method ‖ path ‖ sha256(body) ‖ time)`. Refused with `PEER_UNKNOWN` (no card), `PEER_CLOCK` (over 5 minutes off), `PEER_NOT_NAMED` (the log names the peer in no role for this space), `RATE_LIMITED`.
+5. **Replication** (peer to hub): `GET /v1/peer/spaces/{space}/log?after={seq}`, `.../events?after={cursor}`, `.../messages?after={id}&limit≤1000`, `.../blobs/{id}`. Responses are the stored signed or encrypted bytes, unchanged. Idempotent; a repeat returns the same bytes.
+6. **Relay** (replica to hub): `POST /v1/peer/spaces/{space}/submit` carrying the device's own signed request (`SendMessage`, `Commit`, log entry) and the device's session proof. The hub checks the device as if it had connected directly; the reply goes back the same way. `send_id` makes repeats store once.
+7. **New log entries** (record 0003's log, signed by members): `HubMove { space, to_domain, reason: placement|failover|manual, base_seq }`, `ReplicaSet { add: [domain], remove: [domain], homes: on|off }`, `PlacementPolicy { auto: on|off }` (communities only; conversations are always auto).
+8. **Inside the MLS group** (application messages, invisible to servers): `Measurements { at, rtt_ms: {domain: ms}, activity_weight }`, each member device at most hourly while active.
+9. **Call ticket** (hub to device, device to the chosen call server): `JoinVoice { channel, via: domain }` at the hub → `CallTicket { space, call_group, identity, device, via, expires (2 min), signature by hub server key }`; the device presents it at `via`'s `POST /v1/calls/ticket` → `VoiceToken` as today. Refused with `TICKET_EXPIRED`, `TICKET_FORGED`, `CALLS_FULL` (the app then tries the next candidate). Media keys still come only from the call's MLS group.
+10. **Network invite**: `comvoip-network:{network_id}#{list_url}`; the list is a signed `Network { id, servers: [domain], version }`, and a server is in the network only while its own card names `network_id` and the list names it.
+
+Errors a person meets: "This conversation moved to bob.example." (informational), "Its server is gone. You can read it, and it will move to another server when someone in it is online." , "Copies of this server's history are kept on: …" (admin screen).
+
+### Stored data
+
+| Table | Key | Main fields | Writer and invariant | Growth | Removal |
+|---|---|---|---|---|---|
+| `peers` | domain | server_key, card version, last_seen | `peer`: key changes only by a signed rotation | one per server met | 90 days unseen |
+| `space_roles` | (space, domain) | role (hub, replica, member_home), from log seq | derived only from log replay (`community`) | few per space | with the space |
+| `replication_cursors` | (space, stream) | last seq or id pulled | increases only (`peer`) | 4 per replicated space | with the space |
+| device: `history` (IndexedDB) | (space, message id) | ciphertext as received, epoch | device only, encrypted at rest | ~0.5 KB per message | on leaving the space, or the device's storage limit (oldest first, default 2 GB) |
+
+Replicated spaces reuse the existing tables (`governance_log`, `groups`, `group_events`, `messages`, `blobs`) with the space's id, which record 0004 already put in their keys.
+
+### Dependencies
+
+| Call | Timeout | Retries | What users get when it fails |
+|---|---|---|---|
+| Peer replication pull | 10 s | backoff to 5 min | history on the replica lags; reads fall through to the hub |
+| Relay to hub | 5 s | the device's own retry | "Sending…" until the hub answers; after 15 minutes of failure the failover rule runs |
+| Load card / probe | 3 s | none (next round) | candidate skipped this round |
+
+Serving signals: replication lag per space (target: 95% under 5 s), relay added latency (95% under 30 ms), hub moves per space per week (alert above 1 outside failover).
+
+## Risks and threat model
+
+### Failures without an attacker
+
+| Failure | Trigger | What users get | Contained by | Signal |
+|---|---|---|---|---|
+| Hub partitioned, not dead | network split | brief "resending" on the losing side; forked groups replaced | log branch with the move wins; send ids; group replacement | fork count |
+| Placement flapping | round trips near the margin | none | 24-hour margin, one move a week | moves per week |
+| Large move | big community moves to a non-replica | old hub serves until copy completes, then switch | copy before `HubMove`; move refused while a copy is under way | copy progress |
+| Replica falls behind | slow peer | older history slower to load | reads fall through to the hub | replication lag |
+| All candidates full | load cards full | hub stays put; call uses hub's LiveKit | placement keeps the current hub | candidates skipped |
+| Device storage full | long history | oldest local messages dropped from the device only | server copies remain | — |
+
+### Threats (STRIDE at the new boundaries)
+
+New boundaries: server ↔ peer server; client ↔ candidate server (probe, load card); member ↔ member for placement (measurements, hub moves).
+
+- **Spoofing.** A server claiming to be another: refused, requests are signed with the key in its card, fetched from its own domain under record 0002's fetch rules. A server making itself hub: refused, clients follow only `HubMove` entries signed by an entitled member. A peer reading a space it has no role in: `PEER_NOT_NAMED`.
+- **Tampering.** A replica altering stored data: every message is AEAD under an epoch key and signed by its sender; commits are MLS-authenticated; log entries are signed and hash-linked. Clients reject each.
+- **Repudiation.** Hub moves and replica changes are signed log entries with an author, so admins see who moved what.
+- **Information disclosure.** Replicas and member homes see the space's membership, timing and sizes. Load cards are public by design and carry only aggregates. Measurements travel inside the MLS group, so no server learns which servers a member can reach. A server advertising false spare capacity to attract hosting gains only metadata, and only for spaces whose members already use it: candidates are limited to member homes, the space's replicas and its networks.
+- **Denial of service.** A peer flooding requests: per-peer rate limits, and work only for spaces naming it. A member forcing moves: one move a week except failover, and failover needs the hub out of reach for most reporting members. A hostile hub withholding: a member moves the hub away, which today is impossible.
+- **Elevation of privilege.** The permission to move a hub or set replicas is a new permission bit, checked by the server and by every client's log replay, like every other permission.
+
+### Personal data
+
+| Data | Purpose | Who reads it | Kept | Erasure |
+|---|---|---|---|---|
+| Space membership and timing at replicas | redundancy | each replica's operator | while the replica holds the space | `ReplicaSet remove` deletes there; peers must honour it, which the protocol can't force, so the admin screen says so |
+| Probe source IP | rate limit | candidate server's operator | memory only | — |
+| Measurements | placement | space members only (encrypted) | 7 days on devices | expiry |
+| Local history | R1 | the device's user | until leaving the space or the storage limit | leaving, or clearing app data |
+
+### Delivery risks
+
+- The 20 GB move figure is an estimate from the design's load, not a measurement; S4's test measures a scaled-down copy.
+- Server-to-server code is a new attack surface: S4 and S5 each get a threat-focused review before merging.
+
+## Test strategy
+
+- Fork and failover (R2's edge): a three-server integration test with a cuttable link, as the move-home tests already do with `cuttable`; S6.
+- Tampering by a replica (R8): server integration test with a replica double that alters bytes; client unit tests already reject bad signatures, so only the path through a replica is new; S5.
+- `PEER_NOT_NAMED` and signature checks: server unit tests on the peer module; S4.
+- Placement margins (R4): pure function tests over simulated round trips and load cards in the Rust core, with a clock; S7.
+- Per-call server choice (R5): browser test with two servers; S1.
+- Local history (R1): browser test that stops the host and reloads; S2.
+- Left untested: real-world latency prediction (assumption 3), checked from production signals after S7.
+- Must pass before release: all of the above, plus the existing suites.
+
+## Rollout and way back
+
+Each stage ships behind its own server setting and app flag, default off until its tests pass, then on. S1 and S2 change no stored server data and roll back by turning the flag off. From S3, hub moves and replica entries enter signed logs: rolling back means clients ignore them and freeze each space on its current hub, a forward change. The point of no return is the first release in which S3 is on by default.
+
+## Steps
+
+S1. feat: choose each call's LiveKit server by callers' round trips; the hub signs a short-lived call ticket (space, call, identity) that the chosen server checks against the hub's server card before issuing a LiveKit token — delivers R5 and the server card — proven by a two-server browser test and a forged-ticket test — after none — ~800 lines — way back: flag off; calls return to the hub's LiveKit
+S2. feat(web): keep received messages on the device, encrypted at rest — delivers R1 — proven by a browser test that deletes the host and reloads — after none — ~700 lines — way back: flag off; local copies deleted
+S3. feat: move a space to another server by a signed hub-move entry, history copied server to server — delivers R3 and the server-key, peer-request and replication-pull parts of R8 — proven by a two-server integration test and a forged-move test — after S2 — ~2,500 lines — way back: none once released; see Rollout — worth shipping alone
+S4. feat(server): replicas on members' homes, pulled continuously — delivers R2 (without failover), R9 — proven by integration tests for lag, `PEER_NOT_NAMED`, and history served after the hub stops — after S3 — ~2,000 lines — way back: `ReplicaSet homes: off`
+S5. feat: relay a device's space traffic through its home — delivers R7, R8 — proven by integration tests for relay and replica tampering — after S4 — ~1,500 lines — way back: clients connect to the hub directly again
+S6. feat: fail over to a replica when the hub is out of reach — delivers R2 — proven by the three-server partition test — after S5 — ~1,200 lines — way back: failover setting off; manual moves remain
+S7. feat: place hubs by measured round trips and load cards — delivers R4, conversations on shared servers — proven by core placement tests and a two-server test — after S3 — ~1,500 lines — way back: `PlacementPolicy auto: off`
+S8. feat: server networks and "keep copies on my network" — delivers R6 — proven by a two-server integration test — after S4 — ~1,000 lines — way back: leave the network; replicas removed by `ReplicaSet`
+
+Line counts are rough, judged against the current server (about 10,400 lines) and client engine (about 5,600). The whole is about as much code again as the server.
+
+## Open questions
+
+1. Should a member's home hold a replica by default (R9 off), or only when the member opts in? Recommended: on by default, because it is what makes Bob keep the history without asking anyone; communities that care more about metadata turn it off. Owner decides.
+2. Who may move a conversation's hub? Recommended: any member, by the placement rule or manually, since a conversation has no admins and either member may need to rescue it. Owner decides.
+3. Should a server operator be able to refuse to host conversations for non-home members (item 8 of record 0005)? Recommended: allowed by default only for servers that turn it on, since hosting costs the operator bandwidth. Owner decides.
+4. How large is a year of a busy community's history in practice? Settled by S3's test on a scaled copy; the move target above rests on it.
