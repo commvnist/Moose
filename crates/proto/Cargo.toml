@@ -4,6 +4,7 @@ description = "ComVOIP wire and storage messages (Protocol Buffers, package comv
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

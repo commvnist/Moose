@@ -4,6 +4,7 @@
   "desktopName": "comvoip.desktop",
   "version": "0.1.0",
   "description": "ComVOIP for Windows, macOS and Linux",
+  "license": "AGPL-3.0-or-later",
   "private": true,
   "type": "module",
   "main": "src/main.js",

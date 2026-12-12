@@ -4,6 +4,7 @@ description = "comvoipd: the ComVOIP server (gateway, identities, community log)
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
+license.workspace = true
 publish = false
 
 [[bin]]

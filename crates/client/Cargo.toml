@@ -4,6 +4,7 @@ description = "The ComVOIP client engine: one community connection's protocol, r
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

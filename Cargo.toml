@@ -6,6 +6,7 @@ members = ["crates/proto", "crates/core", "crates/client", "crates/server", "cra
 edition = "2024"
 rust-version = "1.94"
 version = "0.1.0"
+license = "AGPL-3.0-or-later"
 
 [workspace.dependencies]
 comvoip-proto = { path = "crates/proto" }
