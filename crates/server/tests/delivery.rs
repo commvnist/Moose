@@ -2514,7 +2514,7 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
 
 async fn segments(client: &mut Client, channel: u64) -> Vec<(u64, u64, u64, u64)> {
     match client
-        .request(Request::GetSegments(pb::GetSegments { channel }))
+        .request(Request::GetSegments(pb::GetSegments { channel, group: 0 }))
         .await
         .unwrap()
     {
@@ -2628,7 +2628,7 @@ async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_s
     );
     client.send(random, 1, b"sealed".to_vec()).await.unwrap();
     let groups = match client
-        .request(Request::GetGroups(pb::GetGroups {}))
+        .request(Request::GetGroups(pb::GetGroups { at: 0 }))
         .await
         .unwrap()
     {
@@ -2686,6 +2686,62 @@ async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_s
         segments(&mut client, general).await,
         vec![(1, general, 1, 0)]
     );
+    // Each group's current segments, by group.
+    assert_eq!(
+        group_segments(&mut client, random).await,
+        vec![(random, 3, random, 1)]
+    );
+    assert_eq!(
+        group_segments(&mut client, general).await,
+        vec![(general, 1, general, 1)]
+    );
+    // The groups as they stood after any entry, for a device starting
+    // there; none past the head.
+    assert_eq!(
+        groups_at(&mut client, moved - 1).await.unwrap(),
+        vec![(general, vec![general, random])]
+    );
+    assert_eq!(
+        groups_at(&mut client, moved).await.unwrap(),
+        vec![(general, vec![general]), (random, vec![random])]
+    );
+    let head = client.head().await.sequence;
+    assert_eq!(
+        code(&groups_at(&mut client, head + 1).await.unwrap_err()),
+        ErrorCode::Malformed
+    );
+    // A shared server says so on sign-in.
+    let (_, ready) = Client::login(&server, &owner).await;
+    assert!(ready.shared_groups);
+}
+
+async fn group_segments(client: &mut Client, group: u64) -> Vec<(u64, u64, u64, u64)> {
+    match client
+        .request(Request::GetSegments(pb::GetSegments { channel: 0, group }))
+        .await
+        .unwrap()
+    {
+        Reply::Segments(s) => s
+            .segments
+            .iter()
+            .map(|s| (s.channel, s.channel_start, s.group, s.group_start))
+            .collect(),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+async fn groups_at(client: &mut Client, at: u64) -> Result<Vec<(u64, Vec<u64>)>, pb::Error> {
+    client
+        .request(Request::GetGroups(pb::GetGroups { at }))
+        .await
+        .map(|r| match r {
+            Reply::Groups(g) => g
+                .groups
+                .into_iter()
+                .map(|g| (g.group, g.channels))
+                .collect(),
+            other => panic!("unexpected reply {other:?}"),
+        })
 }
 
 #[tokio::test]
@@ -2960,6 +3016,18 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
         .await;
     let err = claim(&mut bob_client, hidden, head_now).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
+    // Nor read its segments; and this server keeps one group per channel.
+    let err = bob_client
+        .request(Request::GetSegments(pb::GetSegments {
+            channel: 0,
+            group: hidden,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    assert_eq!(group_segments(&mut owner_client, hidden).await, vec![]);
+    let (_, ready) = Client::login(&server, &owner).await;
+    assert!(!ready.shared_groups);
     drop(bob);
 }
 

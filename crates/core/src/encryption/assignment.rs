@@ -100,8 +100,10 @@ pub struct Assignment {
     /// Each text channel's readers' digest.
     digests: BTreeMap<Id, [u8; 32]>,
     /// Each channel's groups, by the sequence it was placed at, oldest
-    /// first.
+    /// first; kept after the channel is deleted.
     history: BTreeMap<Id, Vec<(u64, Id)>>,
+    /// The sequence that deleted each deleted channel.
+    deleted: BTreeMap<Id, u64>,
     /// How many entries it has taken in.
     updates: u64,
 }
@@ -120,6 +122,7 @@ impl Assignment {
             group_of: BTreeMap::new(),
             digests: BTreeMap::new(),
             history: BTreeMap::new(),
+            deleted: BTreeMap::new(),
             updates: 0,
         }
     }
@@ -136,6 +139,9 @@ impl Assignment {
     /// The group `channel` was in after the entry at `sequence`, if it was
     /// a text channel then and this assignment followed it.
     pub fn group_at(&self, channel: Id, sequence: u64) -> Option<Id> {
+        if self.deleted.get(&channel).is_some_and(|&at| at <= sequence) {
+            return None;
+        }
         self.history
             .get(&channel)?
             .iter()
@@ -148,6 +154,20 @@ impl Assignment {
     /// in now.
     pub fn placed_at(&self, channel: Id) -> Option<u64> {
         self.history.get(&channel)?.last().map(|(at, _)| *at)
+    }
+
+    /// Each group standing after the entry at `sequence`, with its
+    /// channels, as this assignment followed them: what a device that
+    /// starts following the space there takes as names
+    /// ([`Assignment::rename`]).
+    pub fn names_at(&self, sequence: u64) -> BTreeMap<Id, BTreeSet<Id>> {
+        let mut names: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        for &channel in self.history.keys() {
+            if let Some(group) = self.group_at(channel, sequence) {
+                names.entry(group).or_default().insert(channel);
+            }
+        }
+        names
     }
 
     pub fn group(&self, group: Id) -> Option<&SharedGroup> {
@@ -192,7 +212,7 @@ impl Assignment {
         for channel in gone {
             let group = self.group_of.remove(&channel).expect("listed above");
             self.digests.remove(&channel);
-            self.history.remove(&channel);
+            self.deleted.insert(channel, sequence);
             let g = self
                 .groups
                 .get_mut(&group)

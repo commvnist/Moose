@@ -1907,6 +1907,8 @@ struct Assigned {
     shared: Assignment,
     full: Assignment,
     per_channel: Assignment,
+    /// The shared assignment's groups after each entry it took in.
+    names: Vec<(u64, BTreeMap<Id, BTreeSet<Id>>)>,
 }
 
 impl Default for Assigned {
@@ -1915,6 +1917,7 @@ impl Default for Assigned {
             shared: Assignment::new(GroupMode::Shared),
             full: Assignment::new(GroupMode::Shared),
             per_channel: Assignment::new(GroupMode::PerChannel),
+            names: Vec::new(),
         }
     }
 }
@@ -1931,6 +1934,23 @@ impl Assigned {
             .collect();
         let before = self.shared.clone();
         let change = self.shared.update(state, tracker, changed);
+        // The groups after every entry so far, deleted channels' included,
+        // are still answered for that entry.
+        self.names.push((
+            state.head_sequence,
+            self.shared
+                .groups()
+                .iter()
+                .map(|(&n, g)| (n, g.channels.clone()))
+                .collect(),
+        ));
+        for (sequence, names) in &self.names {
+            assert_eq!(
+                &self.shared.names_at(*sequence),
+                names,
+                "names at {sequence}"
+            );
+        }
         let all: Vec<Id> = state.channels.keys().copied().collect();
         self.full.update(state, tracker, &all);
         self.per_channel.update(state, tracker, changed);

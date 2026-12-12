@@ -738,6 +738,35 @@ impl Delivery {
         session: &Session,
         g: &pb::GetSegments,
     ) -> Result<pb::Segments, Failure> {
+        if g.group != 0 {
+            let reads = community
+                .group(g.group)
+                .is_some_and(|v| v.readers.devices.contains_key(&session.device));
+            if !reads {
+                return Err(ApiError::not_permitted().into());
+            }
+            let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+                "SELECT channel, channel_start, group_start FROM group_segments
+                 WHERE space = $1 AND group_name = $2 AND ended_at_head IS NULL ORDER BY channel",
+            )
+            .bind(sp(community))
+            .bind(i(g.group))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+            return Ok(pb::Segments {
+                segments: rows
+                    .into_iter()
+                    .map(|(channel, c, s)| pb::Segment {
+                        channel: u(channel),
+                        channel_start: u(c),
+                        group: g.group,
+                        group_start: u(s),
+                        ended_at_head: 0,
+                    })
+                    .collect(),
+            });
+        }
         if !community.is_reader(g.channel, &session.device) {
             return Err(ApiError::not_permitted().into());
         }
@@ -753,9 +782,10 @@ impl Delivery {
         Ok(pb::Segments {
             segments: rows
                 .into_iter()
-                .map(|(c, g, s, e)| pb::Segment {
+                .map(|(c, group, s, e)| pb::Segment {
+                    channel: g.channel,
                     channel_start: u(c),
-                    group: u(g),
+                    group: u(group),
                     group_start: u(s),
                     ended_at_head: e.map_or(0, u),
                 })

@@ -635,6 +635,24 @@ impl CommunityService {
             .placed_at(channel)
     }
 
+    /// Every group standing after the entry at `at` with its channels;
+    /// `None` past the head.
+    pub async fn groups_at(&self, at: u64) -> Option<Vec<(Id, Vec<Id>)>> {
+        let guard = self.state.read().await;
+        if guard.as_ref().is_none_or(|c| c.head_sequence < at) {
+            return None;
+        }
+        let views = self.views.read().expect("views lock");
+        Some(
+            views
+                .groups
+                .names_at(at)
+                .into_iter()
+                .map(|(name, channels)| (name, channels.into_iter().collect()))
+                .collect(),
+        )
+    }
+
     /// Every group standing now with its channels, and the head they stand
     /// at.
     pub async fn groups(&self) -> (Vec<(Id, Vec<Id>)>, u64) {

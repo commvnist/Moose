@@ -86,6 +86,9 @@ message Ready {
   bool member = 2;        // false: send a Join entry to become one
   Head head = 3;          // empty before the community is founded
   bool needs_founding = 4; // the community has no founding entry yet
+  // Text channels share groups by readers (else one group per channel,
+  // named by it).
+  bool shared_groups = 5;
 }
 
 message Head {
@@ -409,6 +412,9 @@ message CommitLease {
 // channel_start + (g - group_start). For a device that reads the channel.
 message GetSegments {
   uint64 channel = 1;
+  // Not 0: instead, the current segment of each channel `group` carries,
+  // for a device that reads its channels.
+  uint64 group = 2;
 }
 
 message Segment {
@@ -416,16 +422,20 @@ message Segment {
   uint64 group = 2;
   uint64 group_start = 3;
   uint64 ended_at_head = 4; // 0 while current
+  uint64 channel = 5;
 }
 
 message Segments {
   repeated Segment segments = 1;
 }
 
-// Each group of text channels standing now with its channels, for a
-// device that starts replaying the log part way and so can't name them.
-// For members.
-message GetGroups {}
+// Each group of text channels standing after the entry at `at` (0: now)
+// with its channels, for a device that starts replaying the log part way
+// there and so can't name them. For members; `at` past the head is
+// MALFORMED.
+message GetGroups {
+  uint64 at = 1;
+}
 
 message GroupChannels {
   uint64 group = 1;

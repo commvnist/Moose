@@ -534,6 +534,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
         member: app.community.is_member(&session.identity).await,
         head: app.community.head().await,
         needs_founding: !app.community.is_founded().await,
+        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
@@ -632,6 +633,8 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                             member: community.is_member(&session.identity).await,
                             head: community.head().await,
                             needs_founding: !community.is_founded().await,
+                            shared_groups: app.events.group_mode()
+                                == comvoip_core::encryption::GroupMode::Shared,
                         };
                         to.reply(request.request_id, Reply::Ready(ready))
                     };
@@ -938,11 +941,18 @@ async fn handle(
             Ok(segments) => to.reply(id, Reply::Segments(segments)),
             Err(f) => to.failure(id, f),
         },
-        Request::GetGroups(_) => {
+        Request::GetGroups(g) => {
             if !community.is_member(&session.identity).await {
                 return to.error(id, &ApiError::not_a_member(), "groups by non-member");
             }
-            let (groups, _) = community.groups().await;
+            let groups = if g.at == 0 {
+                community.groups().await.0
+            } else {
+                match community.groups_at(g.at).await {
+                    Some(groups) => groups,
+                    None => return to.error(id, &ApiError::malformed(), "groups past the head"),
+                }
+            };
             let groups = groups
                 .into_iter()
                 .map(|(group, channels)| pb::GroupChannels { group, channels })
