@@ -1356,6 +1356,18 @@ fn event_json(event: &Event) -> Value {
     }
 }
 
+/// Runs the log replay benchmark and returns its result as JSON:
+/// `{"entries":…,"members":…,"build_ms":…,"replay_ms":…}`.
+#[wasm_bindgen]
+pub fn benchmark_replay(members: usize, entries: usize) -> Result<String, JsError> {
+    let result = comvoip_core::community::benchmark_replay(members, entries, &js_sys::Date::now)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        "{{\"entries\":{},\"members\":{},\"build_ms\":{:.1},\"replay_ms\":{:.1}}}",
+        result.entries, result.members, result.build_ms, result.replay_ms
+    ))
+}
+
 /// Runs the group-size benchmark and returns its result as JSON:
 /// `{"size":…,"setup_ms":…,"remove_ms":…,"add_ms":…,"process_ms":…,"open_ms":…}`.
 #[wasm_bindgen]

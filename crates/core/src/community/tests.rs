@@ -1539,3 +1539,22 @@ fn a_communitys_owner_still_cannot_leave() {
         EntryError::Invalid("the owner cannot leave")
     );
 }
+
+/// `cargo test --release -p comvoip-core replay_benchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "run by hand with --release"]
+fn replay_benchmark_a_year_of_a_1000_member_community() {
+    let start = std::time::Instant::now();
+    let result = benchmark_replay(1000, 4000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    println!("{result:?}");
+    assert_eq!((result.entries, result.members), (4000, 1001));
+    // Well under the 3 s join-time target, which the network also needs.
+    assert!(result.replay_ms < 1000.0, "{result:?}");
+}
+
+#[test]
+fn the_replay_benchmark_runs_on_a_small_log() {
+    let start = std::time::Instant::now();
+    let result = benchmark_replay(3, 300, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    assert_eq!((result.entries, result.members), (300, 4));
+}

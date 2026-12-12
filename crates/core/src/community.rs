@@ -1418,5 +1418,129 @@ pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
         .then_some(author_a)
 }
 
+/// Times replaying a log the size of a year in a community of the target
+/// size: `members` joins (an invite and a join each), 200 channels, 50
+/// roles, and role changes up to `entries` entries in all. `now_ms` reads a
+/// clock in milliseconds (the platform's own, so this runs in WebAssembly
+/// too).
+#[doc(hidden)]
+pub fn benchmark_replay(
+    members: usize,
+    entries: usize,
+    now_ms: &dyn Fn() -> f64,
+) -> Result<ReplayBenchmark, EntryError> {
+    use crate::address::Address;
+    use crate::identity::{DocumentContent, RecoveryKey, sign_document};
+    let started = now_ms();
+    let document = |key: &SigningKey| {
+        sign_document(
+            key,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("someone@home.example").expect("a valid address"),
+                display_name: "Someone".into(),
+                devices: vec![],
+                revoked: vec![],
+                version: 1,
+            },
+        )
+    };
+    let owner = SigningKey::generate();
+    let first = sign_entry(
+        &owner,
+        0,
+        None,
+        1_000,
+        PbChange::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(document(&owner)),
+            kind: pb::SpaceKind::Community as i32,
+        }),
+    );
+    let (mut state, _) = Community::found(&first)?;
+    let mut log = vec![first];
+    let mut add = |state: &mut Community, author: &SigningKey, change: PbChange| {
+        let signed = sign_entry(
+            author,
+            state.head_sequence + 1,
+            Some(state.head_hash),
+            1_000 + 10 * log.len() as u64,
+            change,
+        );
+        let applied = state.apply(&signed);
+        log.push(signed);
+        applied.map(|_| state.head_sequence)
+    };
+    let mut people = Vec::with_capacity(members);
+    for _ in 0..members {
+        let person = SigningKey::generate();
+        let code = person.public().to_vec();
+        let invite = PbChange::CreateInvite(pb::CreateInvite {
+            code_hash: invite_code_hash(&code).to_vec(),
+            ..Default::default()
+        });
+        add(&mut state, &owner, invite)?;
+        let join = PbChange::Join(pb::Join {
+            invite_code: code,
+            identity_document: Some(document(&person)),
+        });
+        add(&mut state, &person, join)?;
+        people.push(person);
+    }
+    for n in 0..200 {
+        let channel = PbChange::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: format!("channel-{n}"),
+            ..Default::default()
+        });
+        add(&mut state, &owner, channel)?;
+    }
+    let mut roles = Vec::with_capacity(50);
+    for n in 0..50 {
+        let role = PbChange::CreateRole(pb::CreateRole {
+            name: format!("role-{n}"),
+            permissions: Permissions::SEND_MESSAGES.0,
+            ..Default::default()
+        });
+        roles.push(add(&mut state, &owner, role)?);
+    }
+    let mut n = 0;
+    while (state.head_sequence as usize) + 1 < entries && !people.is_empty() {
+        let member = &people[n % people.len()];
+        let change = PbChange::SetMemberRoles(pb::SetMemberRoles {
+            member: member.public().to_vec(),
+            // Each pass over the members gives each another pair.
+            roles: {
+                let a = n + n / people.len();
+                vec![roles[a % roles.len()], roles[(a + 7) % roles.len()]]
+            },
+        });
+        add(&mut state, &owner, change)?;
+        n += 1;
+    }
+    let build_ms = now_ms() - started;
+    let started = now_ms();
+    let replayed = Community::replay(&log).map_err(|(_, e)| e)?;
+    let replay_ms = now_ms() - started;
+    debug_assert_eq!(replayed.head_hash, state.head_hash);
+    Ok(ReplayBenchmark {
+        entries: log.len(),
+        members: replayed.members.len(),
+        build_ms,
+        replay_ms,
+    })
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ReplayBenchmark {
+    pub entries: usize,
+    /// Members in the replayed state, the owner included.
+    pub members: usize,
+    pub build_ms: f64,
+    /// Replaying the whole log from its founding entry.
+    pub replay_ms: f64,
+}
+
 #[cfg(test)]
 mod tests;
