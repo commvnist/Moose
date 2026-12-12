@@ -1449,18 +1449,88 @@ pub fn benchmark_replay(
     entries: usize,
     now_ms: &dyn Fn() -> f64,
 ) -> Result<ReplayBenchmark, EntryError> {
+    let started = now_ms();
+    let BenchmarkLog {
+        log,
+        state,
+        owner,
+        newcomer,
+        newcomer_device,
+        ..
+    } = benchmark_log(members, entries)?;
+    let device_of = |identity: &SigningKey| {
+        state.members[&identity.public()]
+            .identity
+            .document()
+            .devices[0]
+            .device_key
+    };
+    let owner_device = device_of(&owner);
+    let newcomer_device = newcomer_device.public();
+    let build_ms = now_ms() - started;
+    let started = now_ms();
+    let replayed = Community::replay(&log).map_err(|(_, e)| e)?;
+    let replay_ms = now_ms() - started;
+    assert_eq!(replayed.head_hash, state.head_hash, "the replay diverged");
+    let track = |tracker: crate::encryption::ReaderTracker| {
+        let mut tracker = tracker;
+        let started = now_ms();
+        let (mut tracked, _) = Community::found(&log[0])?;
+        tracker.observe(&tracked, &Effect::AccessChanged, &|_| None);
+        for entry in &log[1..] {
+            let applied = tracked.apply(entry)?;
+            tracker.observe(&tracked, &applied.effect, &|_| None);
+        }
+        Ok::<_, EntryError>((now_ms() - started, tracker))
+    };
+    let with_history = crate::encryption::ReaderTracker::with_history;
+    let (tracked_ms, tracker) = track(with_history())?;
+    let (joined_ms, joined) =
+        track(with_history().waiting_for(newcomer.public(), newcomer_device, 0))?;
+    let (restored_ms, restored) =
+        track(with_history().waiting_for(owner.public(), owner_device, state.head_sequence))?;
+    assert_eq!(
+        joined.readers, tracker.readers,
+        "the joining device differs"
+    );
+    assert_eq!(
+        restored.readers, tracker.readers,
+        "the restored device differs"
+    );
+    let devices = tracker.readers.values().map(|r| r.devices.len()).max();
+    Ok(ReplayBenchmark {
+        entries: log.len(),
+        members: replayed.members.len(),
+        devices: devices.unwrap_or(0),
+        build_ms,
+        replay_ms,
+        tracked_ms,
+        joined_ms,
+        restored_ms,
+    })
+}
+
+/// The log [`benchmark_replay`] replays, with the keys of the person who
+/// joins at its end, for an engine to replay it as that person's device.
+#[doc(hidden)]
+pub struct BenchmarkLog {
+    pub log: Vec<Signed>,
+    pub state: Community,
+    pub owner: SigningKey,
+    pub newcomer: SigningKey,
+    pub newcomer_device: SigningKey,
+    /// The newcomer's document, as it joined, and its device's certificate.
+    pub newcomer_document: Signed,
+    pub newcomer_certificate: Signed,
+}
+
+#[doc(hidden)]
+pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, EntryError> {
     use crate::address::Address;
     use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
     const DEVICES: usize = 3;
     const CHANNELS: usize = 200;
-    let started = now_ms();
-    let document = |key: &SigningKey| {
-        let devices = (0..DEVICES)
-            .map(|n| {
-                let device = SigningKey::generate().public();
-                issue_device_certificate(key, device, "Device", n as u64)
-            })
-            .collect();
+    let document_listing = |key: &SigningKey, devices: Vec<Signed>| {
         sign_document(
             key,
             &DocumentContent {
@@ -1472,6 +1542,15 @@ pub fn benchmark_replay(
                 version: 1,
             },
         )
+    };
+    let document = |key: &SigningKey| {
+        let devices = (0..DEVICES)
+            .map(|n| {
+                let device = SigningKey::generate().public();
+                issue_device_certificate(key, device, "Device", n as u64)
+            })
+            .collect();
+        document_listing(key, devices)
     };
     let owner = SigningKey::generate();
     let first = sign_entry(
@@ -1563,8 +1642,12 @@ pub fn benchmark_replay(
         add(&mut state, &owner, change)?;
         n += 1;
     }
-    // And one more person joins at the end.
+    // And one more person joins at the end, with one device.
     let newcomer = SigningKey::generate();
+    let newcomer_device = SigningKey::generate();
+    let newcomer_certificate =
+        issue_device_certificate(&newcomer, newcomer_device.public(), "Laptop", 0);
+    let newcomer_document = document_listing(&newcomer, vec![newcomer_certificate.clone()]);
     let code = newcomer.public().to_vec();
     let invite = PbChange::CreateInvite(pb::CreateInvite {
         code_hash: invite_code_hash(&code).to_vec(),
@@ -1573,57 +1656,17 @@ pub fn benchmark_replay(
     add(&mut state, &owner, invite)?;
     let join = PbChange::Join(pb::Join {
         invite_code: code,
-        identity_document: Some(document(&newcomer)),
+        identity_document: Some(newcomer_document.clone()),
     });
     add(&mut state, &newcomer, join)?;
-    let device_of = |identity: &SigningKey| {
-        state.members[&identity.public()]
-            .identity
-            .document()
-            .devices[0]
-            .device_key
-    };
-    let (owner_device, newcomer_device) = (device_of(&owner), device_of(&newcomer));
-    let build_ms = now_ms() - started;
-    let started = now_ms();
-    let replayed = Community::replay(&log).map_err(|(_, e)| e)?;
-    let replay_ms = now_ms() - started;
-    assert_eq!(replayed.head_hash, state.head_hash, "the replay diverged");
-    let track = |tracker: crate::encryption::ReaderTracker| {
-        let mut tracker = tracker;
-        let started = now_ms();
-        let (mut tracked, _) = Community::found(&log[0])?;
-        tracker.observe(&tracked, &Effect::AccessChanged, &|_| None);
-        for entry in &log[1..] {
-            let applied = tracked.apply(entry)?;
-            tracker.observe(&tracked, &applied.effect, &|_| None);
-        }
-        Ok::<_, EntryError>((now_ms() - started, tracker))
-    };
-    let with_history = crate::encryption::ReaderTracker::with_history;
-    let (tracked_ms, tracker) = track(with_history())?;
-    let (joined_ms, joined) =
-        track(with_history().waiting_for(newcomer.public(), newcomer_device, 0))?;
-    let (restored_ms, restored) =
-        track(with_history().waiting_for(owner.public(), owner_device, state.head_sequence))?;
-    assert_eq!(
-        joined.readers, tracker.readers,
-        "the joining device differs"
-    );
-    assert_eq!(
-        restored.readers, tracker.readers,
-        "the restored device differs"
-    );
-    let devices = tracker.readers.values().map(|r| r.devices.len()).max();
-    Ok(ReplayBenchmark {
-        entries: log.len(),
-        members: replayed.members.len(),
-        devices: devices.unwrap_or(0),
-        build_ms,
-        replay_ms,
-        tracked_ms,
-        joined_ms,
-        restored_ms,
+    Ok(BenchmarkLog {
+        log,
+        state,
+        owner,
+        newcomer,
+        newcomer_device,
+        newcomer_document,
+        newcomer_certificate,
     })
 }
 

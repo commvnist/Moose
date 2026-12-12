@@ -1356,6 +1356,18 @@ fn event_json(event: &Event) -> Value {
     }
 }
 
+/// Runs the engine's restore benchmark and returns its result as JSON:
+/// `{"entries":…,"joined_ms":…,"restored_ms":…}`.
+#[wasm_bindgen]
+pub fn benchmark_engine(members: usize, entries: usize) -> Result<String, JsError> {
+    let result = comvoip_client::benchmark_engine(members, entries, &js_sys::Date::now)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        "{{\"entries\":{},\"joined_ms\":{:.1},\"restored_ms\":{:.1}}}",
+        result.entries, result.joined_ms, result.restored_ms
+    ))
+}
+
 /// Runs the log replay benchmark and returns its result as JSON:
 /// `{"entries":…,"members":…,"devices":…,"build_ms":…,"replay_ms":…,"tracked_ms":…,"joined_ms":…,"restored_ms":…}`.
 #[wasm_bindgen]

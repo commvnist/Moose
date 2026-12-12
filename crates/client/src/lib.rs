@@ -2001,9 +2001,12 @@ impl Engine {
     /// Returns the channels whose readers it changed.
     fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
         let sequence = self.log.len() as u64;
-        let Some(next) = open_sequence(entry) else {
+        // Its signature is checked once, by the replay below; a forged
+        // sequence fails there.
+        let Some(decoded) = decode_entry(entry) else {
             return Vec::new();
         };
+        let next = decoded.sequence;
         if next < sequence {
             return Vec::new();
         }
@@ -2035,7 +2038,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
-        self.offer_logged_document(entry);
+        self.offer_logged_document(&decoded);
         if let Effect::IdentityRotated { old, new } = &effect
             && *old != self.identity()
         {
@@ -2049,7 +2052,7 @@ impl Engine {
             && let Some(Change::RotateIdentity(pb::RotateIdentity {
                 statement: Some(statement),
                 ..
-            })) = open_change(entry)
+            })) = decoded.change.clone()
         {
             self.events.push(Event::KeysChanged { statement });
         }
@@ -2076,18 +2079,13 @@ impl Engine {
     /// for one at this device's own version that differs from its own (two
     /// devices changed it apart, as a move and a removal at an old home),
     /// once per such document, for the app to merge by the tie rule.
-    fn offer_logged_document(&mut self, entry: &Signed) {
-        let Ok((
-            pb::CommunityEntry {
-                change: Some(Change::UpdateIdentity(u)),
-                ..
-            },
-            _,
-        )) = comvoip_core::community::open_entry(entry)
-        else {
+    fn offer_logged_document(&mut self, entry: &pb::CommunityEntry) {
+        let Some(Change::UpdateIdentity(u)) = &entry.change else {
             return;
         };
-        let Some(document) = u.document else { return };
+        let Some(document) = u.document.clone() else {
+            return;
+        };
         let Ok(d) = comvoip_core::identity::verify_document(&document) else {
             return;
         };
@@ -3104,15 +3102,92 @@ fn open_change(entry: &Signed) -> Option<Change> {
         .and_then(|(e, _)| e.change)
 }
 
-fn open_sequence(entry: &Signed) -> Option<u64> {
-    comvoip_core::community::open_entry(entry)
-        .ok()
-        .map(|(e, _)| e.sequence)
+/// The figures of [`benchmark_engine`], in milliseconds.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct EngineBenchmark {
+    pub entries: usize,
+    /// Restoring a device that joins at the end of the log, saved with no
+    /// groups: its engine replays the whole log as a joining device does,
+    /// short of the network.
+    pub joined_ms: f64,
+    /// Restoring the same device saved with its groups at the head.
+    pub restored_ms: f64,
+}
+
+/// Times [`Engine::restore`] on the log of
+/// [`comvoip_core::community::benchmark_replay`] for `members` and
+/// `entries`, as the device of the person who joins at its end.
+#[doc(hidden)]
+pub fn benchmark_engine(
+    members: usize,
+    entries: usize,
+    now_ms: &dyn Fn() -> f64,
+) -> Result<EngineBenchmark, ClientError> {
+    let built = comvoip_core::community::benchmark_log(members, entries)
+        .expect("the benchmark's log follows the community's rules");
+    let state = |replay_from: u64| {
+        pb::ClientState {
+            identity_seed: built.newcomer.to_seed().to_vec(),
+            device_seed: built.newcomer_device.to_seed().to_vec(),
+            document: Some(built.newcomer_document.clone()),
+            certificate: Some(built.newcomer_certificate.clone()),
+            log: built.log.clone(),
+            replay_from,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let time = |saved: Vec<u8>| -> Result<f64, ClientError> {
+        let started = now_ms();
+        let engine = Engine::restore(&saved, "chat.example")?;
+        let took = now_ms() - started;
+        assert!(
+            engine.member && !engine.tracker.waiting(),
+            "not replayed as a member"
+        );
+        Ok(took)
+    };
+    Ok(EngineBenchmark {
+        entries: built.log.len(),
+        joined_ms: time(state(0))?,
+        restored_ms: time(state(built.state.head_sequence))?,
+    })
+}
+
+/// An entry's content, decoded without checking its signature: only for
+/// an entry the community's replay checks before anything acts on it.
+fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
+    if entry.body.len() > comvoip_core::community::MAX_ENTRY_BYTES {
+        return None;
+    }
+    pb::CommunityEntry::decode(entry.body.as_slice()).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test --release -p comvoip-client engine_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore = "run by hand with --release"]
+    fn engine_benchmark_a_year_of_a_1000_member_community() {
+        let start = std::time::Instant::now();
+        let result =
+            benchmark_engine(1000, 4000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+        println!("{result:?}");
+        assert_eq!(result.entries, 4002);
+        // The 3 s join target needs the network's share left over; the
+        // browser takes about twice the native time.
+        assert!(result.joined_ms < 1100.0, "{result:?}");
+    }
+
+    #[test]
+    fn the_engine_benchmark_runs_on_a_small_log() {
+        let start = std::time::Instant::now();
+        let result = benchmark_engine(3, 400, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+        assert_eq!(result.entries, 402);
+    }
     use comvoip_core::address::Address;
     use comvoip_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
