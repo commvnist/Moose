@@ -994,7 +994,9 @@ impl Device {
         let keyring =
             pb::Keyring::decode(keyring.as_slice()).map_err(|_| EncryptionError::Malformed)?;
         // Only history: a key for the channel's current epoch or a later
-        // one is this device's own to derive.
+        // one is this device's own to derive. Before the channel's segment
+        // starts, keys are taken, and each is replaced as its epoch is
+        // derived.
         let now = group.channel_epoch(delivery.channel);
         let keys = &mut group
             .channels
