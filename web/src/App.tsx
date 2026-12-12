@@ -1915,9 +1915,17 @@ function Conversation({
   /// Sent once its files finish uploading.
   const [waiting, setWaiting] = useState(false);
 
+  // Sends a waiting message once its files are up; a file that failed
+  // meanwhile leaves it unsent, the draft kept, so the reason is read
+  // before anything goes.
+  const fileCount = useRef(files.length);
   useEffect(() => {
-    if (waiting && !uploading) send();
-  }, [waiting, uploading]);
+    const lost = files.length < fileCount.current;
+    fileCount.current = files.length;
+    if (!waiting) return;
+    if (lost) setWaiting(false);
+    else if (!uploading) send();
+  }, [waiting, uploading, files.length]);
 
   function send() {
     const text = draft.trim();
@@ -2191,28 +2199,37 @@ interface FileRef {
 }
 
 /// Images opened, newest last: their object URLs, kept so a message shown
-/// again doesn't fetch its image again, at most `OPENED_MAX` of them (an
-/// image already shown stays shown once its URL is let go).
-const opened = new Map<string, Promise<string>>();
+/// again doesn't fetch its image again. Past `OPENED_MAX`, the oldest no
+/// image shows and that has opened are let go.
+const opened = new Map<string, { url: Promise<string>; users: number; settled: boolean }>();
 const OPENED_MAX = 40;
 
-function openedUrl(at: FileRef): Promise<string> {
+/// Takes the URL of an image to show; `release` once it is no longer shown.
+function takeOpened(at: FileRef): { url: Promise<string>; release(): void } {
   const key = `${at.where}|${at.channel}|${at.message}|${at.index}`;
-  let url = opened.get(key);
-  if (url) {
+  let entry = opened.get(key);
+  if (entry) {
     opened.delete(key);
   } else {
-    url = client.request<Blob>({ op: "openFile", ...at }).then((b) => URL.createObjectURL(b));
-    // A failure is tried again next time.
-    url.catch(() => opened.delete(key));
+    const made = client.request<Blob>({ op: "openFile", ...at }).then((b) => URL.createObjectURL(b));
+    const fresh = { url: made, users: 0, settled: false };
+    made.then(
+      () => (fresh.settled = true),
+      // A failure is tried again next time.
+      () => opened.get(key) === fresh && opened.delete(key),
+    );
+    entry = fresh;
   }
-  opened.set(key, url);
-  for (const [old, oldUrl] of opened) {
+  opened.set(key, entry);
+  entry.users += 1;
+  for (const [old, e] of opened) {
     if (opened.size <= OPENED_MAX) break;
+    if (e.users > 0 || !e.settled) continue;
     opened.delete(old);
-    oldUrl.then((u) => URL.revokeObjectURL(u), () => {});
+    void e.url.then((u) => URL.revokeObjectURL(u));
   }
-  return url;
+  const taken = entry;
+  return { url: taken.url, release: () => (taken.users -= 1) };
 }
 
 function size(bytes: number): string {
@@ -2240,12 +2257,14 @@ function AttachedImage({ file, at }: { file: FileInfo; at: FileRef }) {
   useEffect(() => {
     if (!seen) return;
     let live = true;
-    openedUrl(at).then(
+    const image = takeOpened(at);
+    image.url.then(
       (u) => live && setUrl(u),
       (e: unknown) => live && setProblem(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       live = false;
+      image.release();
     };
   }, [seen, at.where, at.channel, at.message, at.index]);
   if (problem) return <AttachedFile file={file} at={at} problem={problem} />;

@@ -654,10 +654,7 @@ function addMessage(
     const p = screen.pending.findIndex(
       (x) => x.channel === m.channel && x.text === m.text && x.files.length === m.attachments.length,
     );
-    if (p >= 0) {
-      pendingBlobs.delete(screen.pending[p].key);
-      screen.pending.splice(p, 1);
-    }
+    if (p >= 0) screen.pending.splice(p, 1);
   }
 }
 
@@ -822,22 +819,10 @@ type ArrivedFile = FileInfo & { readSecret: string; key: string };
 /// this worker, and the page names a file by its blob alone.
 const fileSecrets = new FileSecrets();
 
-/// The uploads each pending message carries, by its key, so a send the
-/// server refuses gives them up rather than leaving them counted.
-const pendingBlobs = new Map<number, { where: string; blobs: string[] }>();
-
-/// Marks `channel`'s pending messages as not sent, giving up their files.
+/// Marks `channel`'s pending messages as not sent. The engine gives up the
+/// files of a text it drops.
 function sendFailed(screen: { pending: PendingMessage[] }, channel: number) {
-  for (const p of screen.pending) {
-    if (p.channel !== channel) continue;
-    p.failed = true;
-    const kept = pendingBlobs.get(p.key);
-    pendingBlobs.delete(p.key);
-    const target = kept && sessionOf(kept.where);
-    if (!kept || !target) continue;
-    for (const blob of kept.blobs) target.session.remove_upload(blob, Date.now());
-    target.flush();
-  }
+  for (const p of screen.pending) if (p.channel === channel) p.failed = true;
 }
 
 /// A file in a composer: `where` is the server's host or the
@@ -3529,7 +3514,6 @@ async function serve(request: Request): Promise<unknown> {
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
       for (const u of files) uploads.delete(u.id);
-      if (files.length > 0) pendingBlobs.set(pending.key, { where, blobs: files.map((u) => u.blob!) });
       target.screen.pending.push(pending);
       target.screen.notice = null;
       target.session.send_message(request.channel, text, attachments, Date.now());

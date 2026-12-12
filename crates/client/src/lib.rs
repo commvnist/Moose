@@ -1082,6 +1082,19 @@ impl Engine {
         handle
     }
 
+    /// Gives up the uploads a text carried that won't be sent, so they stop
+    /// counting against this member's waiting files at once.
+    fn give_up_files(&mut self, text: &Queued) {
+        for a in &text.attachments {
+            self.request(
+                Pending::RemoveUpload,
+                Request::RemoveUpload(pb::RemoveUpload {
+                    blob: a.blob.clone(),
+                }),
+            );
+        }
+    }
+
     /// Gives up an upload not yet sent with a message.
     pub fn remove_upload(&mut self, blob: Vec<u8>, now_ms: u64) {
         self.set_time(now_ms);
@@ -1542,7 +1555,8 @@ impl Engine {
                         self.sync_channel(channel);
                     }
                     _ => {
-                        if let Some(Outgoing::Text(_)) = ch.outbox.pop_front() {
+                        if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                            self.give_up_files(&text);
                             self.fail(Some(channel), e.message);
                         }
                         self.sync_channel(channel);
@@ -2723,12 +2737,13 @@ impl Engine {
         for (&id, ch) in &mut self.channels {
             let keep = usize::from(sending.contains(&id)).min(ch.outbox.len());
             for item in ch.outbox.drain(keep..) {
-                if let Outgoing::Text(_) = item {
-                    failed.push(id);
+                if let Outgoing::Text(text) = item {
+                    failed.push((id, text));
                 }
             }
         }
-        for id in failed {
+        for (id, text) in failed {
+            self.give_up_files(&text);
             self.fail(Some(id), HIDING);
         }
     }
@@ -2749,13 +2764,16 @@ impl Engine {
             return Ok(());
         }
         if self.gossip.hiding {
-            if let Some(Outgoing::Text(_)) = ch.outbox.pop_front() {
+            if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                self.give_up_files(&text);
                 self.fail(Some(channel), HIDING);
             }
             return self.send_next(channel);
         }
         if paused && matches!(ch.outbox.front(), Some(Outgoing::Text(_))) {
-            ch.outbox.pop_front();
+            if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                self.give_up_files(&text);
+            }
             self.fail(Some(channel), PAUSED);
             return self.send_next(channel);
         }
@@ -2785,7 +2803,9 @@ impl Engine {
         let envelope = match self.device.seal(group, content, gossip, self.now) {
             Ok(envelope) => envelope,
             Err(EncryptionError::TooLarge) => {
-                ch.outbox.pop_front();
+                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                    self.give_up_files(&text);
+                }
                 self.fail(Some(channel), "That message is too long to send.");
                 return self.send_next(channel);
             }

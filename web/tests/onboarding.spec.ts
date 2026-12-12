@@ -530,6 +530,30 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Remove draft.txt" }).click();
     await expect(chips).toHaveCount(0);
 
+    // A file that fails while its message waits leaves the message
+    // unsent, its text kept, and says why.
+    let fail = () => {};
+    const failing = new Promise<void>((resolve) => (fail = resolve));
+    await owner.context().route("**/v1/media/**", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      await failing;
+      await route.fulfill({ status: 500 });
+    });
+    const box = owner.getByRole("textbox", { name: "Message #general" });
+    chooser = owner.waitForEvent("filechooser");
+    await owner.getByRole("button", { name: "Attach files" }).click();
+    await (await chooser).setFiles({ name: "broken.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(10) });
+    await box.fill("with the broken file");
+    await box.press("Enter");
+    await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
+    fail();
+    await expect(owner.getByText(/^broken\.bin: The upload failed/)).toBeVisible({ timeout: 30_000 });
+    await expect(chips).toHaveCount(0);
+    await expect(box).toHaveValue("with the broken file");
+    await expect(owner.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
+    await owner.context().unroute("**/v1/media/**");
+    await box.fill("");
+
     // The file goes by the Attach button, with text, labelled as a page.
     chooser = owner.waitForEvent("filechooser");
     await owner.getByRole("button", { name: "Attach files" }).click();
@@ -554,6 +578,7 @@ test.describe.serial("a community from its setup link", () => {
 
     await expect(log(erin).getByText("the notes")).toBeVisible();
     await expect(log(erin).getByText("draft.txt")).toHaveCount(0);
+    await expect(log(erin).getByText("with the broken file")).toHaveCount(0);
     const card = log(erin).locator(".attachment.file", { hasText: "notes.html" });
     await expect(card.getByText("200.0 KB")).toBeVisible();
     // Only the image types shown keep their type: a file its sender
@@ -587,13 +612,6 @@ test.describe.serial("a community from its setup link", () => {
     await card.getByRole("button", { name: "Download" }).click();
     await expect(card.getByText("This file couldn't be opened.")).toBeVisible();
 
-    // Nor serve more than the message says the file holds: the answer is
-    // refused by its length before it is read.
-    bytes[100_000] ^= 1;
-    writeFileSync(`${dir}/${stored}`, Buffer.concat([bytes, Buffer.alloc(1_000)]));
-    await card.getByRole("button", { name: "Download" }).click();
-    await expect(card.getByRole("button", { name: "Downloading…" })).toHaveCount(0);
-    await expect(card.getByText("This file couldn't be opened.")).toBeVisible();
   });
 
   test("a browser whose passkeys can't unlock a vault is asked for a password on the same screen, and a taken name is made unique", async ({

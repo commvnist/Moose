@@ -1400,6 +1400,85 @@ async fn an_upload_asked_for_as_the_connection_drops_is_refused_rather_than_left
 }
 
 #[tokio::test]
+async fn a_refused_send_gives_up_only_its_own_files() {
+    use comvoip_core::attachment;
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let key = [3u8; 32];
+    let secret = [4u8; 32];
+    let sealed = attachment::seal(&key, b"the second file");
+    let mut ready = Vec::new();
+    for _ in 0..2 {
+        let handle = owner_peer.engine.create_upload(
+            general,
+            sealed.len() as u64,
+            attachment::read_hash(&secret).to_vec(),
+            now_ms(),
+        );
+        let Event::UploadReady { blob, token, .. } = owner_peer
+            .until(|e| matches!(e, Event::UploadReady { handle: h, .. } if *h == handle))
+            .await
+        else {
+            unreachable!()
+        };
+        ready.push((blob, token));
+    }
+    // Only the second file is uploaded, so the server refuses the first
+    // message, which names the unfinished one.
+    let url = |blob: &[u8]| {
+        format!(
+            "http://{}/v1/media/{}",
+            server.addr,
+            blob.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )
+    };
+    let put = reqwest::Client::new()
+        .put(url(&ready[1].0))
+        .bearer_auth(&ready[1].1)
+        .body(sealed.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status().as_u16(), 204);
+    let file = |blob: &[u8]| pb::Attachment {
+        blob: blob.to_vec(),
+        read_secret: secret.to_vec(),
+        key: key.to_vec(),
+        name: "f.txt".into(),
+        r#type: "text/plain".into(),
+        size: 15,
+    };
+    let now = now_ms();
+    owner_peer
+        .engine
+        .send_message(general, "first", vec![file(&ready[0].0)], now);
+    owner_peer
+        .engine
+        .send_message(general, "second", vec![file(&ready[1].0)], now);
+    owner_peer
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general))
+        .await;
+    let m = alongside(&mut owner_peer, bob_peer.text(general, "second")).await;
+    assert_eq!(m.attachments, vec![file(&ready[1].0)]);
+    owner_peer.run_for(Duration::from_millis(300)).await;
+    let removed: Vec<(Vec<u8>, bool, bool)> = sqlx::query_as(
+        "SELECT id, removed, message IS NOT NULL FROM blobs ORDER BY created_at, id",
+    )
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    let state = |blob: &[u8]| {
+        removed
+            .iter()
+            .find(|(id, _, _)| id == blob)
+            .map(|(_, removed, attached)| (*removed, *attached))
+            .unwrap()
+    };
+    // The refused message's file is given up; the sent one's stays.
+    assert_eq!(state(&ready[0].0), (true, false));
+    assert_eq!(state(&ready[1].0), (false, true));
+}
+
+#[tokio::test]
 async fn a_listed_device_that_connects_later_is_added_and_reads_what_follows() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();
