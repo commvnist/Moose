@@ -1589,3 +1589,8 @@ label.inline {
   border: 1px solid var(--line);
   z-index: 50;
 }
+
+/* An empty live region stays in the page, so its text is announced, but takes no room. */
+.banner p[role="status"]:empty {
+  margin: 0;
+}

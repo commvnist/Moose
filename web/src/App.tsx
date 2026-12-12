@@ -1852,13 +1852,14 @@ function CallCheck({ host, community }: { host: string; community: View["communi
   /// media ports were out of reach.
   const [signalled, setSignalled] = useState(false);
   const voice = community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null;
+  const channel = voice?.id ?? null;
   const testing = state === "testing";
   /// This attempt's call has begun, so an error after it is this attempt's.
   const began = useRef(false);
   const reached = useRef(false);
   useEffect(() => {
     if (!testing) return;
-    const ours = call?.where === host;
+    const ours = call?.where === host && call.channel === channel;
     if (ours) began.current = true;
     if (ours && call.signalled) reached.current = true;
     if (ours && call.status === "connected") {
@@ -1884,9 +1885,9 @@ function CallCheck({ host, community }: { host: string; community: View["communi
       void calls.leave();
     }, CALL_CHECK_MS);
     return () => clearTimeout(timer);
-  }, [testing, call, error, host]);
+  }, [testing, call, error, host, channel]);
   if (!voice || hidden) return null;
-  const channel = voice;
+  const test = voice;
   /// Another call is on: a test would end it.
   const busy = !testing && call !== null;
   function start() {
@@ -1895,14 +1896,15 @@ function CallCheck({ host, community }: { host: string; community: View["communi
     setState("testing");
     setWhy(null);
     // Joined muted: no microphone is asked for.
-    void calls.join(host, channel.id, channel.name, false, false);
+    void calls.join(host, test.id, test.name, false, false);
   }
   const done = () => void client.request({ op: "callChecked" });
   return (
     <div className="banner call-check" role="region" aria-label="Server check">
+      {/* Mounted in every state, so the result is announced when it arrives. */}
+      <p role="status">{state === "works" ? "Calls work on this server." : ""}</p>
       {state === "works" ? (
         <>
-          <p role="status">Calls work on this server.</p>
           <div className="row">
             <button className="primary" onClick={done}>
               Done
@@ -1929,6 +1931,7 @@ function CallCheck({ host, community }: { host: string; community: View["communi
               </>
             )}
           </div>
+          {busy && <p className="muted">Leave your call first to test.</p>}
           <div className="row">
             <button className="primary" onClick={start} disabled={busy}>
               Try again
