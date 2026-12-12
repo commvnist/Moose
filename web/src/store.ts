@@ -45,6 +45,9 @@ export interface FriendEntry {
   removedAt?: number;
   /// The direct conversation with this friend (a conversation key).
   dm?: string;
+  /// The version of the friend's document whose home last confirmed
+  /// `address` after a move: an address from an older one is never taken.
+  addressVersion?: number;
 }
 
 /// A conversation this account belongs to, as the vault item

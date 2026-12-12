@@ -148,6 +148,7 @@ pub fn identity_of(document: &[u8]) -> Result<String, JsError> {
         "hex": hex(&document.identity_key),
         "address": document.address.to_string(),
         "name": document.display_name,
+        "version": document.version,
     })
     .to_string())
 }

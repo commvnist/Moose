@@ -2133,6 +2133,10 @@ test.describe.serial("a community from its setup link", () => {
       let laptop = await laptopContext.newPage();
       await signIn(laptop, originM, "correct horse battery");
       await expect(laptop.getByRole("heading", { name: "Moss club" })).toBeVisible({ timeout: 30_000 });
+      // Her page knows of the laptop before it goes off, as a move starts
+      // from the newest document.
+      await friendsOf(uma);
+      await expect(uma.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
       await laptop.close();
 
       // Fay and Gus, at home on the first server, become her friends: Uma
@@ -2169,9 +2173,6 @@ test.describe.serial("a community from its setup link", () => {
       await ask(gus, uma, "uma@m.localhost");
       const umaFriends = await friendsOf(uma);
       await expect(umaFriends.getByRole("button", { name: "Message" })).toHaveCount(2, { timeout: 60_000 });
-      // Her page knows of the laptop before she moves, as a move starts
-      // from the newest document.
-      await expect(uma.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
       await expect.poll(() => directOn(DB), { timeout: 30_000 }).toBe(directBefore + 1);
       await expect.poll(() => directOn(dbM), { timeout: 30_000 }).toBe(1);
       // And a group of the three, on her home.
@@ -2203,6 +2204,15 @@ test.describe.serial("a community from its setup link", () => {
       await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
       await expect(dialog.getByRole("status")).toContainText("It's uma@localhost now.", { timeout: 30_000 });
       await dialog.getByRole("button", { name: "Done" }).click();
+      // The page left at her old home starts nothing there any more.
+      await expect(uma.getByRole("region", { name: "Your account moved" })).toBeVisible({ timeout: 30_000 });
+      await uma.getByRole("button", { name: "Start a group" }).click();
+      const leftBehind = uma.getByRole("dialog", { name: "Start a group" });
+      await leftBehind.getByLabel("Group name").fill("Left behind");
+      await leftBehind.getByLabel("Fay").check();
+      await leftBehind.getByRole("button", { name: "Start group" }).click();
+      await expect(leftBehind.getByRole("alert")).toContainText("Your account moved to uma@localhost.");
+      await leftBehind.getByRole("button", { name: "Close" }).click();
 
       // The laptop, opened at her old home, says where she went and signs
       // in there, finding her servers.
@@ -2217,6 +2227,10 @@ test.describe.serial("a community from its setup link", () => {
       await expect(laptopRail.getByRole("button", { name: /^Book club/ })).toBeVisible({ timeout: 30_000 });
       await expect(laptopRail.getByRole("button", { name: /^Moss club/ })).toBeVisible({ timeout: 30_000 });
       await laptopContext.close();
+
+      // Fay, who shares conversations with her but has had nothing from
+      // her new home yet, learns her new address from their logs.
+      await expect(await friendsOf(fay)).toContainText("uma@localhost", { timeout: 60_000 });
 
       // Her old home goes down, and stays down a week (her new page's
       // clock is set back while it goes, so it was lost a week ago): the
@@ -2265,9 +2279,8 @@ test.describe.serial("a community from its setup link", () => {
       await expect(chatsOf(gus).getByRole("button", { name: /^(Uma|chat)/ })).toHaveCount(1);
       await expect(moving.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Gus/ })).toHaveCount(1);
 
-      // Fay learns her new address from their conversation, and her new
-      // home takes Fay's invite, as it lets every friend reach her.
-      await expect(await friendsOf(fay)).toContainText("uma@localhost", { timeout: 60_000 });
+      // Her new home takes Fay's invite, as it lets every friend reach her.
+      await friendsOf(fay);
       await fay.getByRole("button", { name: "Start a group" }).click();
       const group = fay.getByRole("dialog", { name: "Start a group" });
       await group.getByLabel("Group name").fill("Moving day");

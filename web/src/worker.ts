@@ -323,10 +323,14 @@ function connect(c: Conn) {
       fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
       return;
     }
-    setConnection(c, "offline");
     if (saved && !saved.unreachable?.[c.host]) {
       (saved.unreachable ??= {})[c.host] = Date.now();
-      void persist();
+      // Shown offline once kept, so what the page shows is what a reload finds.
+      void persist().finally(() => {
+        if (!c.socket) setConnection(c, "offline");
+      });
+    } else {
+      setConnection(c, "offline");
     }
     if (c.closed || c.halted) return;
     // Back off, with jitter, so a restarted server isn't met by every
@@ -998,6 +1002,9 @@ function listConversation(entry: Omit<ConversationEntry, "addedAt" | "removedAt"
 /// of `kind` in it with `friends`, who are invited once it is founded.
 async function startConversation(kind: "direct" | "group", friends: FriendEntry[], name: string): Promise<string> {
   if (!saved) throw new Problem("Make an account first.");
+  // The old home of an account that moved hosts nothing new of it.
+  const moved = movedTo();
+  if (moved) throw new Problem(`Your account moved to ${moved.address}. Sign in there to keep using it on this device.`);
   const c = conns.get(saved.home);
   if (!c?.session || !c.signedIn) throw new Problem("Can't reach your server right now. Try again in a moment.");
   const space = await new Promise<string>((resolve, reject) => {
@@ -1089,7 +1096,12 @@ function homeScreen(): HomeScreen | null {
       name: title(shown, s),
       kind: shown.kind,
       connection: conns.get(s.host)?.screen.connection ?? "offline",
-      gone: shown.kind === "group" && Date.now() - (saved.unreachable?.[s.host] ?? Infinity) >= GONE_AFTER_MS,
+      // Judged only while this device reaches its home, so a device that
+      // was itself offline a week doesn't count every group gone.
+      gone:
+        shown.kind === "group" &&
+        conns.get(saved.home)?.signedIn === true &&
+        Date.now() - (saved.unreachable?.[s.host] ?? Infinity) >= GONE_AFTER_MS,
     };
   }
   return {
@@ -1161,7 +1173,9 @@ async function account(method: string, path: string, body?: unknown): Promise<Re
 }
 
 /// The identity an address names, read from its home server.
-async function lookUp(address: string): Promise<{ identity: string; hex: string; address: string; name: string }> {
+async function lookUp(
+  address: string,
+): Promise<{ identity: string; hex: string; address: string; name: string; version: number }> {
   const text = address.trim().toLowerCase();
   const at = text.lastIndexOf("@");
   const domain = domainOf(text);
@@ -1182,6 +1196,7 @@ async function lookUp(address: string): Promise<{ identity: string; hex: string;
     hex: string;
     address: string;
     name: string;
+    version: number;
   };
   if (found.address !== text) throw new Problem(`${domain} gave a different person for ${text}.`);
   return found;
@@ -1451,6 +1466,13 @@ async function settleMove() {
       }
     }
   }
+  // A direct conversation on the old home that no friend's entry names
+  // any longer was replaced, though a reload came before it was dropped.
+  for (const e of present(saved.conversations)) {
+    if (e.kind === "direct" && hostOf(e.conversation) === old && !saved.friends.some((f) => f.dm === e.conversation)) {
+      dropConversation(e.conversation);
+    }
+  }
   if (!left) {
     delete saved.movedFrom;
     await persist();
@@ -1482,13 +1504,28 @@ function dropConversation(key: string) {
   push();
 }
 
-/// Takes the address a friend's own signed item or log entry gives for
-/// them once their home confirms it: a friend who moved home. Returns
-/// whether it changed.
+/// Takes the address a friend's own signed item or a log's member list
+/// gives for them once that address's home names their key for it with a
+/// newer document than the one last taken: a friend who moved home. A log
+/// left on an old home that came back without the move keeps the old
+/// address, and its home an older document, so it never moves them back.
+/// Returns whether it changed.
 async function friendMoved(identity: string, address: string): Promise<boolean> {
   const friend = present(saved?.friends ?? []).find((f) => f.identity === identity);
-  if (!friend || friend.address === address || !(await verified(address, identity))) return false;
-  setFriend(identity, { address });
+  if (!friend || friend.address === address) return false;
+  const key = `${identity} ${address}`;
+  if ((unconfirmed.get(key) ?? 0) > Date.now()) return false;
+  let found: Awaited<ReturnType<typeof lookUp>> | null = null;
+  try {
+    found = await lookUp(address);
+  } catch {
+    // Unreachable or unknown: asked again later.
+  }
+  if (!found || found.identity !== identity || found.version <= (friend.addressVersion ?? 0)) {
+    unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
+    return false;
+  }
+  setFriend(identity, { address, addressVersion: found.version });
   return true;
 }
 

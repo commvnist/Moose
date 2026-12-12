@@ -2649,7 +2649,11 @@ function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }
             </label>
           ))}
         </fieldset>
-        {error && <p className="error">{error}</p>}
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
         <div className="row end">
           <button type="button" onClick={onClose}>
             Cancel
