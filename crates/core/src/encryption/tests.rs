@@ -1514,7 +1514,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         Person::new(),
     );
     let mut log = Log::found(&owner);
-    let mut tracker = ReaderTracker::default();
+    let mut tracker = ReaderTracker::with_history();
     tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
     let general = log.channel(&owner);
     tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
@@ -1693,6 +1693,37 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     assert_eq!(
         tracker.readers[&staff].devices.get(&phone),
         Some(&erin.id())
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![]));
+
+    // An open channel before a hidden one, the role given to Erin, then
+    // let into the hidden channel by an overwrite (every member worked
+    // out again), then taken away.
+    let channel = |name: &str| {
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: name.into(),
+            ..Default::default()
+        })
+    };
+    track(&mut log, &mut tracker, &owner, channel("lobby"));
+    track(&mut log, &mut tracker, &owner, channel("vault"));
+    let vault = log.state.head_sequence;
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        deny_everyone(vault, Permissions::VIEW_CHANNEL),
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        allow_role(
+            pb::set_overwrite::Target::Channel(vault),
+            Permissions::VIEW_CHANNEL,
+        ),
     );
     track(&mut log, &mut tracker, &owner, set_roles(vec![]));
 

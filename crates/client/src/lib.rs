@@ -605,7 +605,7 @@ impl Engine {
             presence_asked: false,
             log: Vec::new(),
             community: None,
-            tracker: ReaderTracker::default(),
+            tracker: ReaderTracker::with_history(),
             channels: BTreeMap::new(),
             requests: HashMap::new(),
             queue: VecDeque::new(),

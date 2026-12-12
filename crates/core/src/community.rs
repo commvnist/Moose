@@ -1569,7 +1569,7 @@ pub fn benchmark_replay(
     assert_eq!(replayed.head_hash, state.head_hash, "the replay diverged");
     let started = now_ms();
     let (mut tracked, _) = Community::found(&log[0])?;
-    let mut tracker = crate::encryption::ReaderTracker::default();
+    let mut tracker = crate::encryption::ReaderTracker::with_history();
     tracker.observe(&tracked, &Effect::AccessChanged, &|_| None);
     for entry in &log[1..] {
         let applied = tracked.apply(entry)?;

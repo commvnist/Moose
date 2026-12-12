@@ -1278,6 +1278,9 @@ pub struct ReaderTracker {
     /// first, so its readers at an earlier head (which a commit or a
     /// welcome names) can be found by undoing the later ones.
     changes: BTreeMap<Id, Vec<ReadersChange>>,
+    /// Whether `changes` is kept: only a tracker asked for readers at an
+    /// earlier head needs it (a client); the server reads only the newest.
+    history: bool,
 }
 
 /// Whether a member may view a channel, and read its history there.
@@ -1386,6 +1389,16 @@ impl ReadersChange {
 }
 
 impl ReaderTracker {
+    /// A tracker that also keeps each channel's reader changes, so
+    /// [`ReaderTracker::readers_at`] can answer for earlier heads. Without
+    /// it (`default()`), `readers_at` answers None.
+    pub fn with_history() -> Self {
+        ReaderTracker {
+            history: true,
+            ..Default::default()
+        }
+    }
+
     /// `channel`'s readers as they stood at log sequence `sequence`, or
     /// None if the channel didn't exist then (or no longer does). The head
     /// is left at the newest entry this tracker took in: the caller, who
@@ -1523,7 +1536,9 @@ impl ReaderTracker {
                 continue;
             }
             self.newest_change.insert(channel, after.head_sequence);
-            self.changes.entry(channel).or_default().push(change);
+            if self.history {
+                self.changes.entry(channel).or_default().push(change);
+            }
             if !changed.contains(&channel) {
                 changed.push(channel);
             }
@@ -1563,7 +1578,9 @@ impl ReaderTracker {
             }
             if !tracked || !change.is_empty() {
                 self.newest_change.insert(channel, after.head_sequence);
-                self.changes.entry(channel).or_default().push(change);
+                if self.history {
+                    self.changes.entry(channel).or_default().push(change);
+                }
                 changed.push(channel);
             }
             self.readers.insert(channel, now);
