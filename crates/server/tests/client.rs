@@ -470,7 +470,19 @@ impl Peer {
 /// A server set up by its owner's engine from the setup link, with the
 /// invite code `welcome`, and its "#general" channel's id.
 async fn set_up() -> (TestServer, Person, Peer, u64) {
-    let server = TestServer::start_on(fresh_database().await).await;
+    set_up_in(comvoip_core::encryption::GroupMode::Shared).await
+}
+
+/// A community whose server gives each text channel a group of its own:
+/// for tests of the log's defences, whose withheld changes would otherwise
+/// move the channel's shared group too (covered apart).
+async fn set_up_per_channel() -> (TestServer, Person, Peer, u64) {
+    set_up_in(comvoip_core::encryption::GroupMode::PerChannel).await
+}
+
+async fn set_up_in(mode: comvoip_core::encryption::GroupMode) -> (TestServer, Person, Peer, u64) {
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.group_mode = mode).await;
     let owner = Person::new();
     let intent = Intent::Found {
         claim_token: server.claim_token.clone().unwrap(),
@@ -1684,7 +1696,8 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
 
 #[tokio::test]
 async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
-    let (server, owner, mut owner_peer, general) = set_up().await;
+    // Two channels with the same readers in two groups: per channel.
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     let alice = Person::new();
     let mut alice_peer = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
@@ -1873,7 +1886,7 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
 /// The owner adds a channel the server then hides from Bob; Bob is set up
 /// in #general first.
 async fn hidden_from_bob() -> (TestServer, Person, Peer, Peer, u64) {
-    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
@@ -1987,7 +2000,21 @@ fn create_channel(name: &str) -> Change {
 
 /// Bob, set up in #general beside the owner, against the honest server.
 async fn with_bob() -> (TestServer, Person, Peer, Peer, u64) {
-    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (server, owner, owner_peer, general) = set_up().await;
+    bob_joins(server, owner, owner_peer, general).await
+}
+
+async fn with_bob_per_channel() -> (TestServer, Person, Peer, Peer, u64) {
+    let (server, owner, owner_peer, general) = set_up_per_channel().await;
+    bob_joins(server, owner, owner_peer, general).await
+}
+
+async fn bob_joins(
+    server: TestServer,
+    owner: Person,
+    mut owner_peer: Peer,
+    general: u64,
+) -> (TestServer, Person, Peer, Peer, u64) {
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
@@ -1996,7 +2023,7 @@ async fn with_bob() -> (TestServer, Person, Peer, Peer, u64) {
 
 #[tokio::test]
 async fn a_member_gossiping_a_change_dated_in_the_future_stops_no_one() {
-    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let c = owner_peer.engine.community().unwrap().clone();
     let future = sign_entry(
         &owner.identity,
@@ -2021,7 +2048,7 @@ async fn a_member_gossiping_a_change_dated_in_the_future_stops_no_one() {
 
 #[tokio::test]
 async fn a_sender_whose_chain_does_not_replay_is_asked_once_and_marked() {
-    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let c = owner_peer.engine.community().unwrap().clone();
     let now = now_ms() / 1000;
     let x1 = sign_entry(
@@ -2110,7 +2137,7 @@ async fn a_server_backdating_message_times_is_still_caught() {
 
 #[tokio::test]
 async fn every_message_naming_a_head_no_one_shows_is_marked() {
-    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     bob_peer.double.drop_control = true;
     let c = owner_peer.engine.community().unwrap().clone();
     let now = now_ms() / 1000;
@@ -2177,7 +2204,7 @@ async fn a_text_sent_while_a_server_failure_is_retried_goes_once_it_settles() {
 
 #[tokio::test]
 async fn a_change_the_server_took_at_that_place_first_is_followed_not_called_hiding() {
-    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let c = owner_peer.engine.community().unwrap().clone();
     bob_peer.double.hide_from = Some(c.head_sequence + 1);
     bob_peer.double.reveal_on_relay = true;
@@ -4386,4 +4413,36 @@ async fn a_reader_who_may_not_send_never_takes_a_turn_to_commit() {
         .filter(|e| matches!(e, Event::Failed { .. }))
         .collect();
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[tokio::test]
+async fn a_shared_groups_commit_past_a_change_the_server_withholds_shows_it_hiding() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    bob_peer.double.hide_from = Some(bob_peer.engine.community().unwrap().head_sequence + 1);
+    // A new channel with everyone's readers moves into #general's group:
+    // the owner's commit names the entry the server keeps from Bob, so the
+    // owner's next message opens only once he has it.
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.channel_after("plans").await;
+    owner_peer.send(general, "see the new channel").await;
+    let entries_before = bob_peer.double.entries_asked;
+    let started = std::time::Instant::now();
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::Notice(Notice::HidingChanges)),
+    )
+    .await;
+    // Fetched again 1 s, 3 s and 9 s apart, not without end.
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let fetched = bob_peer.double.entries_asked - entries_before;
+    assert!(fetched <= 6, "entries fetched {fetched} times");
 }

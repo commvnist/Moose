@@ -59,3 +59,9 @@ command; the installer keeps the value you set.
 To spread the load over several server processes, set `COMVOIP_PROCESSES=2`
 (or more) in `/opt/comvoip/.env` and run the update command. They share
 events through Valkey, and updates keep the count.
+
+Channels whose readers are the same people share one encryption group, so
+someone joining is added once rather than once per channel. Should that
+ever need turning off, set `COMVOIP_GROUP_MODE=per-channel` in `.env` and
+run the update command; apps then give each channel a group of its own
+again.

@@ -652,7 +652,7 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
 
 #[tokio::test]
 async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages() {
-    let (server, owner, mut owner_client) = founded().await;
+    let (server, owner, mut owner_client) = founded_per_channel().await;
     let mut channels = Vec::new();
     for name in ["general", "random"] {
         let channel = owner_client
@@ -1854,7 +1854,7 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
 
 #[tokio::test]
 async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_attached() {
-    let (server, owner, mut client) = founded().await;
+    let (server, owner, mut client) = founded_per_channel().await;
     let (channel, me, mut group, _) = channel_with_group(&owner, &mut client).await;
     let (bob, mut bob_client) = {
         client.submit_change(&owner.identity, invite(b"bob")).await;
@@ -2893,7 +2893,7 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
 
 #[tokio::test]
 async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
-    let (_server, owner, mut client) = founded().await;
+    let (_server, owner, mut client) = founded_per_channel().await;
     let (channel, me, old, _) = channel_with_group(&owner, &mut client).await;
     // A message after a later entry, in the group about to be replaced.
     let later = client
@@ -2927,7 +2927,7 @@ async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
 
 #[tokio::test]
 async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
-    let (server, owner, mut owner_client) = founded().await;
+    let (server, owner, mut owner_client) = founded_per_channel().await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
     let (bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
     let head_now = owner_client.head().await.sequence;

@@ -80,6 +80,11 @@ const TURN_STEP_MS: u64 = 3_000;
 /// How long a device the server told another holds a change waits before
 /// trying for it again: a claim lasts 60 s on the server.
 const LEASE_WAIT_MS: u64 = 60_000;
+/// How many times the log is fetched again, 1 s, 3 s and 9 s apart, for a
+/// commit that names entries this device hasn't replayed, before the
+/// server is taken for hiding them: it ordered the commit, so it holds
+/// them (another process of it may lag a moment).
+const BEYOND_FETCHES: u32 = 3;
 /// How many of a group's newest commits are searched for a welcome that
 /// adds this device.
 const WELCOME_SEARCH: u64 = 20;
@@ -544,6 +549,10 @@ struct Slot {
     lease: Option<u64>,
     /// Another device holds the claim: not tried for again before then.
     lease_held_until: Option<u64>,
+    /// A commit the server gave names this log head, past this device's;
+    /// the log was fetched again this many times for it, and is fetched
+    /// next (or the server taken for hiding) at this time.
+    beyond: Option<(u64, u32, u64)>,
 }
 
 /// A channel's messages: what waits to be sent, and what was shown.
@@ -2931,9 +2940,26 @@ impl Engine {
                 return self.group_replaced(slot, commit);
             }
             if commit.head_sequence > head {
-                // The commit names entries this device hasn't replayed yet.
-                self.fetch_entries();
-                self.slots.get_mut(&slot).expect("present").again = true;
+                // The commit names entries this device hasn't replayed yet:
+                // fetched again a few times, a little apart, then the
+                // server is taken for hiding them. A fetch that brings them
+                // syncs the group at once.
+                let now = self.now_ms;
+                let s = self.slots.get_mut(&slot).expect("present");
+                let (fetches, due) = match s.beyond {
+                    Some((h, n, at)) if h == commit.head_sequence => (n, at),
+                    _ => (0, now),
+                };
+                if now < due {
+                    s.turn_at = Some(due);
+                } else if fetches < BEYOND_FETCHES {
+                    let next = now + 1_000 * 3u64.pow(fetches);
+                    s.beyond = Some((commit.head_sequence, fetches + 1, next));
+                    s.turn_at = Some(next);
+                    self.fetch_entries();
+                } else if !self.gossip.hiding {
+                    self.hiding_found();
+                }
                 self.idle(slot);
                 return Ok(());
             }
@@ -2970,6 +2996,7 @@ impl Engine {
                 return Ok(());
             }
             last = Some(commit.epoch);
+            s.beyond = None;
             if !s.group.as_ref().is_some_and(Group::is_active) {
                 // Removed from the group: it can't be read until re-added,
                 // and a welcome back to the same group id needs the old

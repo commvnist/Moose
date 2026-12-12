@@ -58,6 +58,8 @@ services:
       # Attachments: the largest file (MB) and all files together (GB).
       COMVOIP_MAX_FILE_MB: ${COMVOIP_MAX_FILE_MB:-100}
       COMVOIP_MEDIA_MAX_GB: ${COMVOIP_MEDIA_MAX_GB:-20}
+      # One encryption group per set of readers (shared), or per channel.
+      COMVOIP_GROUP_MODE: ${COMVOIP_GROUP_MODE:-shared}
       RUST_LOG: info,sqlx=warn
     volumes:
       - media:/var/lib/comvoip/media

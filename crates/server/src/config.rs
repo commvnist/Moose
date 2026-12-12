@@ -29,8 +29,9 @@ pub struct Config {
     /// which may be smaller (`COMMIT_PART_BYTES`, 8 MiB). Not read from
     /// the environment: clients split at that size.
     pub commit_part_bytes: usize,
-    /// How text channels are given MLS groups: one each, or one per set
-    /// of readers. Not read from the environment.
+    /// How text channels are given MLS groups: one per set of readers
+    /// (`COMVOIP_GROUP_MODE=shared`, the default), or one each
+    /// (`per-channel`, the way back if sharing must be turned off).
     pub group_mode: comvoip_core::encryption::GroupMode,
     /// Where the web app runs; passkeys are bound to its host. Defaults to
     /// `https://{domain}`.
@@ -142,6 +143,16 @@ impl Config {
             .into();
         let max_file_mb = positive(&lookup, "COMVOIP_MAX_FILE_MB", 100)?;
         let media_max_gb = positive(&lookup, "COMVOIP_MEDIA_MAX_GB", 20)?;
+        let group_mode = match lookup("COMVOIP_GROUP_MODE").as_deref() {
+            None | Some("") | Some("shared") => comvoip_core::encryption::GroupMode::Shared,
+            Some("per-channel") => comvoip_core::encryption::GroupMode::PerChannel,
+            Some(other) => {
+                return Err(ConfigError::Invalid(
+                    "COMVOIP_GROUP_MODE",
+                    format!("{other:?} is not shared or per-channel"),
+                ));
+            }
+        };
         Ok(Config {
             media_dir,
             max_file_mb,
@@ -158,7 +169,7 @@ impl Config {
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,
             commit_part_bytes: comvoip_proto::COMMIT_PART_BYTES,
-            group_mode: comvoip_core::encryption::GroupMode::PerChannel,
+            group_mode,
         })
     }
 }
@@ -260,6 +271,35 @@ mod tests {
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);
         assert_eq!(config.media_dir.to_str(), Some("/var/lib/comvoip/media"));
+        assert_eq!(
+            config.group_mode,
+            comvoip_core::encryption::GroupMode::Shared
+        );
+    }
+
+    #[test]
+    fn group_mode_is_shared_or_per_channel() {
+        let with = |value: &'static str| {
+            Config::from_lookup(lookup(&[
+                ("COMVOIP_DOMAIN", "a.example"),
+                ("COMVOIP_DATABASE_URL", "postgres://x"),
+                ("COMVOIP_GROUP_MODE", value),
+            ]))
+        };
+        use comvoip_core::encryption::GroupMode;
+        assert_eq!(with("shared").unwrap().group_mode, GroupMode::Shared);
+        assert_eq!(with("").unwrap().group_mode, GroupMode::Shared);
+        assert_eq!(
+            with("per-channel").unwrap().group_mode,
+            GroupMode::PerChannel
+        );
+        for bad in ["Shared", "perchannel", "off"] {
+            let err = with(bad).unwrap_err();
+            assert!(
+                err.to_string().starts_with("COMVOIP_GROUP_MODE is invalid"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

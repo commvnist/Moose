@@ -485,6 +485,13 @@ pub async fn founded() -> (TestServer, Person, Client) {
     founded_with(|_| {}).await
 }
 
+/// A founded server giving each text channel a group of its own, for
+/// tests that build channel groups by hand, one per channel.
+#[allow(dead_code)]
+pub async fn founded_per_channel() -> (TestServer, Person, Client) {
+    founded_with(|c| c.group_mode = comvoip_core::encryption::GroupMode::PerChannel).await
+}
+
 /// A founded server, configured by `configure`, with its owner signed in.
 pub async fn founded_with(configure: impl FnOnce(&mut Config)) -> (TestServer, Person, Client) {
     let server = TestServer::start_configured(fresh_database().await, configure).await;

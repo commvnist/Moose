@@ -237,7 +237,7 @@ impl Engine {
 
     /// The server refuses entries that replay and supplies nothing in
     /// their place.
-    fn hiding_found(&mut self) {
+    pub(crate) fn hiding_found(&mut self) {
         self.gossip.hiding = true;
         self.events.push(Event::Notice(Notice::HidingChanges));
         self.gossip.current = None;
