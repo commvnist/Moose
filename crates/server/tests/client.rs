@@ -3945,13 +3945,17 @@ async fn a_channel_closed_to_a_member_splits_off_and_joins_again_when_opened() {
     bob_peer.engine.send_text(random, "bob is back", now_ms());
     alongside(&mut bob_peer, owner_peer.text(random, "bob is back")).await;
 
-    // Closed again, it splits off under the name its first split took,
-    // whose group the server keeps at the epoch it stopped at.
-    make_private(&server, &owner, random, owner.id()).await;
-    owner_peer
-        .engine
-        .send_text(random, "owner only again", now_ms());
-    alongside(&mut bob_peer, owner_peer.text(random, "owner only again")).await;
+    // Closed again to all but the owner and Bob (Carol joins, so that is
+    // not everyone), it splits off under the name its first split took,
+    // whose group the server keeps at the epoch it stopped at; neither
+    // device was left out of a group, and neither reads alone.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    drop(carol_peer);
+    make_private(&server, &owner, random, bob.id()).await;
+    owner_peer.engine.send_text(random, "split again", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(random, "split again")).await;
 }
 
 #[tokio::test]
@@ -4104,5 +4108,63 @@ async fn a_shared_group_wedged_by_a_commit_goes_on_in_a_new_group_with_every_cha
         for (epoch, key) in keys {
             assert_eq!(now[&channel].get(&epoch), Some(&key), "{channel} {epoch}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_channel_merging_into_a_group_a_member_is_not_in_waits_for_that_member_to_be_added() {
+    let (server, owner, mut owner_peer, _general, _random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(_general)).await;
+    // Carol makes everyone's readers differ from the owner's and Bob's.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(_general)).await;
+    drop(carol_peer);
+    let mut admin = Client::login(&server, &owner).await.0;
+    for name in ["mods", "staff"] {
+        let entry = admin.entry(&owner.identity, create_channel(name)).await;
+        admin.submit(entry).await.unwrap();
+    }
+    let mods = owner_peer.channel_after("mods").await;
+    let staff = owner_peer.channel_after("staff").await;
+    // #mods is the owner's alone; #staff the owner's and Bob's: two groups.
+    make_private(&server, &owner, mods, owner.id()).await;
+    make_private(&server, &owner, staff, bob.id()).await;
+    owner_peer.send(mods, "mods only").await;
+    owner_peer.send(staff, "staff only").await;
+    alongside(&mut owner_peer, bob_peer.text(staff, "staff only")).await;
+    let before = bob_peer.double.commits;
+
+    // Bob may view #mods too: #staff's group merges into #mods' group,
+    // which stands, so a member adds Bob there and he starts nothing.
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(mods)),
+                subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
+                allow: view,
+                deny: 0,
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut owner_peer, bob_peer.ready(mods)).await;
+    owner_peer
+        .engine
+        .send_text(staff, "after the merge", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(staff, "after the merge")).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(4))).await;
+    assert_eq!(bob_peer.double.commits, before);
+    for peer in [&owner_peer, &bob_peer] {
+        let failed: Vec<_> = peer
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Failed { .. }))
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
     }
 }

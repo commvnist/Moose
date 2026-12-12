@@ -36,6 +36,12 @@ use comvoip_proto::v1::{
     response::Result as Reply, server_frame::Frame,
 };
 
+/// The first pause (ms) before asking again for the groups' names after a
+/// refusal; it doubles with each refusal, up to the most.
+const NAMES_RETRY_MS: u64 = 1_000;
+const NAMES_RETRY_MAX_MS: u64 = 60_000;
+/// Refusals in a row after which the person is told.
+const NAMES_TOLD_AFTER: u32 = 3;
 /// Key packages published at a time; a device keeps up to 100 on the
 /// server, and each add to a channel group takes one.
 const KEY_PACKAGES: usize = 10;
@@ -490,6 +496,11 @@ struct Slot {
     /// The group epoch at which the server was last asked where the
     /// segments of channels the group doesn't carry yet start.
     segments_asked: Option<u64>,
+    /// With shared groups: the sequence of the entry that started (or
+    /// formed again) the group under this name, as this device replayed
+    /// it: until a commit names that entry or a later one, no device holds
+    /// the group, and one that may send in it starts it.
+    started_at: Option<u64>,
 }
 
 /// A channel's messages: what waits to be sent, and what was shown.
@@ -505,6 +516,12 @@ struct Channel {
     /// don't make this device start a group of its own, since the members
     /// add it as they would any new device.
     inherited: bool,
+    /// `kept_keys` came from a group that went on without this device (a
+    /// replacement that left it out, or groups left when the server
+    /// changed mode), so with shared groups this device may start one.
+    /// Keys kept from a channel moving between groups don't count: the
+    /// group it moved to is standing, and adds this device.
+    left_out: bool,
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first.
     outbox: VecDeque<Outgoing>,
@@ -577,6 +594,10 @@ pub struct Engine {
     naming: Option<u64>,
     /// Names kept by a snapshot for the groups standing at a sequence.
     saved_names: Option<(u64, BTreeMap<Id, BTreeSet<Id>>)>,
+    /// Requests for the groups' names refused in a row, and when (ms) to
+    /// ask again.
+    names_refused: u32,
+    names_retry_at: Option<u64>,
     /// Groups, by the name of the group in each.
     slots: BTreeMap<Id, Slot>,
     channels: BTreeMap<Id, Channel>,
@@ -660,6 +681,8 @@ impl Engine {
             assignment: Assignment::new(GroupMode::PerChannel),
             naming: None,
             saved_names: None,
+            names_refused: 0,
+            names_retry_at: None,
             slots: BTreeMap::new(),
             channels: BTreeMap::new(),
             requests: HashMap::new(),
@@ -818,6 +841,7 @@ impl Engine {
                     })
                     .collect(),
                 inherited: ch.inherited,
+                left_out: ch.left_out,
                 ..Default::default()
             })
             .collect();
@@ -1036,16 +1060,17 @@ impl Engine {
                     },
                 );
             }
-            let (kept_keys, inherited) = if g.has_group {
-                (BTreeMap::new(), false)
+            let (kept_keys, inherited, left_out) = if g.has_group {
+                (BTreeMap::new(), false, false)
             } else {
-                (keys, g.inherited)
+                (keys, g.inherited, g.left_out)
             };
             engine.channels.insert(
                 g.channel,
                 Channel {
                     kept_keys,
                     inherited,
+                    left_out,
                     outbox: g
                         .outbox
                         .into_iter()
@@ -1359,6 +1384,7 @@ impl Engine {
             .chain(self.catch_up_wakeup())
             .chain(self.trust_wakeup())
             .chain(self.calls_wakeup())
+            .chain(self.names_retry_at)
             .min()
     }
 
@@ -1368,6 +1394,10 @@ impl Engine {
         self.catch_up_tick();
         self.attest_if_due();
         self.calls_tick();
+        if self.names_retry_at.is_some_and(|at| self.now_ms >= at) {
+            self.names_retry_at = None;
+            self.ask_names();
+        }
         self.pump();
     }
 
@@ -1793,7 +1823,11 @@ impl Engine {
             }
             Pending::Commits { slot, .. } => {
                 self.idle(slot);
-                self.fail(Some(self.lead(slot)), e.message);
+                if self.behind_on_groups(code) {
+                    self.fetch_entries();
+                } else {
+                    self.fail(Some(self.lead(slot)), e.message);
+                }
             }
             Pending::History { channel } => {
                 if let Some(slot) = self.slot_of(channel) {
@@ -1870,10 +1904,28 @@ impl Engine {
             }
             Pending::Segments { slot } => {
                 self.idle(slot);
-                self.fail(Some(self.lead(slot)), e.message);
+                if self.behind_on_groups(code) {
+                    self.fetch_entries();
+                } else {
+                    self.fail(Some(self.lead(slot)), e.message);
+                }
             }
-            // Asked again on the next connection; entries wait meanwhile.
-            Pending::Groups => {}
+            // Entries wait meanwhile: asked again after a pause that
+            // doubles with each refusal (a process behind another's head
+            // refuses a sequence past its own).
+            Pending::Groups => {
+                self.names_refused = self.names_refused.saturating_add(1);
+                let wait = NAMES_RETRY_MS
+                    .saturating_mul(1 << self.names_refused.min(6))
+                    .min(NAMES_RETRY_MAX_MS);
+                self.names_retry_at = Some(self.now_ms + wait);
+                if self.names_refused == NAMES_TOLD_AFTER {
+                    self.fail(
+                        None,
+                        format!("This server hasn't said how this community's encryption is grouped, so nothing new shows yet ({}). Trying again.", e.message),
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -2373,7 +2425,7 @@ impl Engine {
                     // changed is the starting state, not a change.
                     self.name_groups(sequence);
                 } else {
-                    self.groups_changed(&change);
+                    self.groups_changed(&change, sequence);
                     for name in &change.changed {
                         changed.extend(self.slot_channels(*name));
                     }
@@ -2703,14 +2755,13 @@ impl Engine {
     }
 
     /// Keeps the keys `group` holds for each channel it carries, for the
-    /// group that carries the channel next.
+    /// group that carries the channel next, which went on without this
+    /// device ([`Channel::left_out`]).
     fn keep_keys(channels: &mut BTreeMap<Id, Channel>, group: &Group) {
         for channel in group.channels() {
-            channels
-                .entry(channel)
-                .or_default()
-                .kept_keys
-                .extend(group.channel_keys(channel));
+            let ch = channels.entry(channel).or_default();
+            ch.kept_keys.extend(group.channel_keys(channel));
+            ch.left_out = true;
         }
     }
 
@@ -2721,6 +2772,16 @@ impl Engine {
                 return self.start_group(slot);
             }
             if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
+                return self.restart_group(slot, page.epoch);
+            }
+            // A name formed again: the group the server keeps under it is
+            // the one that ended before the log formed this one, which no
+            // commit carries yet.
+            if self.slots[&slot]
+                .started_at
+                .is_some_and(|at| page.head_sequence < at)
+                && self.may_commit(slot)
+            {
                 return self.restart_group(slot, page.epoch);
             }
             if !searching && page.epoch > WELCOME_SEARCH {
@@ -2851,6 +2912,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a refusal of a group's commits or segments means only that
+    /// the group ended, or moved on, in entries this device hasn't
+    /// replayed yet: with shared groups, a group's channels move between
+    /// groups and a group ends, so the server may know a group no longer
+    /// stands before this device does.
+    fn behind_on_groups(&self, code: ErrorCode) -> bool {
+        self.shared() && matches!(code, ErrorCode::NotPermitted | ErrorCode::NotFound)
+    }
+
     /// Whether this device may send in `channel`.
     fn may_send(&self, channel: Id) -> bool {
         let me = self.identity();
@@ -2913,6 +2983,7 @@ impl Engine {
             let ch = self.channels.entry(channel).or_default();
             group.adopt_channel_keys(channel, std::mem::take(&mut ch.kept_keys));
             ch.inherited = false;
+            ch.left_out = false;
         }
         let s = self.slots.get_mut(&slot).expect("synced slot");
         s.group = Some(group);
@@ -2958,9 +3029,9 @@ impl Engine {
             let has_group = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
             let left_out = !has_group
                 && channels.iter().any(|c| {
-                    self.channels
-                        .get(c)
-                        .is_some_and(|ch| !ch.kept_keys.is_empty() && !ch.inherited)
+                    self.channels.get(c).is_some_and(|ch| {
+                        !ch.kept_keys.is_empty() && !ch.inherited && (ch.left_out || !self.shared())
+                    })
                 });
             // No other device may read here, so none will ever add this
             // one: an identity that was the channel's only reader moved
@@ -3035,6 +3106,7 @@ impl Engine {
                     let ch = self.channels.entry(channel).or_default();
                     group.adopt_channel_keys(channel, std::mem::take(&mut ch.kept_keys));
                     ch.inherited = false;
+                    ch.left_out = false;
                 }
                 let s = self.slots.entry(slot).or_default();
                 s.group = Some(group);
@@ -3158,6 +3230,7 @@ impl Engine {
                 std::mem::take(&mut ch.kept_keys),
             );
             ch.inherited = false;
+            ch.left_out = false;
         }
         self.follow_log(slot)
     }
@@ -3385,7 +3458,10 @@ impl Engine {
     /// Takes in what one entry changed in the groups: a channel that left a
     /// group (moved, or deleted) is no longer carried there, its keys kept
     /// for the group it moves to; a group with no channel left is dropped.
-    fn groups_changed(&mut self, change: &AssignmentChange) {
+    fn groups_changed(&mut self, change: &AssignmentChange, sequence: u64) {
+        for &name in &change.started {
+            self.slots.entry(name).or_default().started_at = Some(sequence);
+        }
         let slots: Vec<Id> = self.slots.keys().copied().collect();
         for slot in slots {
             let channels = self.slot_channels(slot);
@@ -3408,7 +3484,14 @@ impl Engine {
         for name in &change.ended {
             if let Some(s) = self.slots.remove(name) {
                 for group in [s.group, s.previous].into_iter().flatten() {
-                    let _ = group.delete(&self.device);
+                    // Its state stays in the store, unused: nothing reads
+                    // a group whose name holds no channel.
+                    if let Err(e) = group.delete(&self.device) {
+                        self.fail(
+                            None,
+                            format!("An ended encryption group couldn't be removed ({e})."),
+                        );
+                    }
                 }
             }
         }
@@ -3426,12 +3509,13 @@ impl Engine {
             return;
         }
         self.naming = Some(sequence);
-        if self.signed_in {
-            self.ask_names();
-        }
+        self.ask_names();
     }
 
     fn ask_names(&mut self) {
+        if !self.signed_in {
+            return;
+        }
         if let Some(at) = self.naming {
             self.request(Pending::Groups, Request::GetGroups(pb::GetGroups { at }));
         }
@@ -3455,6 +3539,8 @@ impl Engine {
             );
         }
         self.naming = None;
+        self.names_refused = 0;
+        self.names_retry_at = None;
         // Entries after the one named were set aside; they come again.
         self.fetch_entries();
         let channels: Vec<Id> = self.text_channels().into_iter().map(|(c, _)| c).collect();
@@ -4495,5 +4581,57 @@ mod tests {
         let again = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
         assert_ne!(again.request_id, first.request_id);
         assert_eq!(again.request, first.request);
+    }
+
+    #[test]
+    fn group_names_refused_are_asked_again_after_a_doubling_pause_and_told_on_the_third() {
+        let mut e = engine();
+        e.signed_in = true;
+        e.naming = Some(7);
+        // Answers the one request sent with a refusal; returns the events.
+        let refuse = |e: &mut Engine, at: u64| -> Vec<Event> {
+            let (frames, _) = e.take();
+            assert_eq!(frames.len(), 1);
+            let asked = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+            assert!(
+                matches!(
+                    asked.request,
+                    Some(Request::GetGroups(pb::GetGroups { at: 7 }))
+                ),
+                "asked {:?}",
+                asked.request
+            );
+            let refusal = pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id: asked.request_id,
+                    result: Some(Reply::Error(pb::Error {
+                        code: ErrorCode::NotFound.into(),
+                        message: "Not there yet.".into(),
+                        reference: String::new(),
+                    })),
+                })),
+                space: 0,
+            };
+            e.receive(&refusal.encode_to_vec(), at).unwrap();
+            let (frames, events) = e.take();
+            assert!(frames.is_empty());
+            events
+        };
+        e.ask_names();
+        e.tick(T0);
+        assert!(refuse(&mut e, T0).is_empty());
+        assert_eq!(e.next_wakeup(), Some(T0 + 2_000));
+        e.tick(T0 + 1_999);
+        assert!(e.take().0.is_empty(), "not asked before the pause ends");
+        e.tick(T0 + 2_000);
+        assert!(refuse(&mut e, T0 + 2_000).is_empty());
+        assert_eq!(e.next_wakeup(), Some(T0 + 6_000));
+        e.tick(T0 + 6_000);
+        let told = refuse(&mut e, T0 + 6_000);
+        assert!(
+            matches!(&told[..], [Event::Failed { channel: None, message }] if message.contains("Not there yet.")),
+            "{told:?}"
+        );
+        assert_eq!(e.next_wakeup(), Some(T0 + 14_000));
     }
 }
