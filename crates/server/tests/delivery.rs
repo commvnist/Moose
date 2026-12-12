@@ -6,26 +6,8 @@
 mod common;
 
 use common::*;
-use comvoip_core::encryption::{Device, Group, Head, Readers};
 
 // -- Helpers ----------------------------------------------------------------
-
-/// The person's device as the shared core holds it.
-fn device(person: &Person) -> Device {
-    Device::new(
-        SigningKey::from_seed(&person.device.to_seed()),
-        issue_device_certificate(&person.identity, person.device.public(), "Laptop", 1),
-    )
-    .unwrap()
-}
-
-/// Who may read `channel` at log sequence `through`, replayed from the
-/// server's entries, as a client computes it.
-fn readers_at(entries: &[Signed], channel: u64, through: u64) -> Readers {
-    let upto = usize::try_from(through).unwrap() + 1;
-    let state = Community::replay(&entries[..upto]).unwrap();
-    Readers::of_channel(&state, channel, &|_| None)
-}
 
 fn text(body: &str) -> pb::Content {
     pb::Content {

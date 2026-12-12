@@ -23,6 +23,8 @@ pub use futures_util::{SinkExt, StreamExt};
 pub use sqlx::PgPool;
 pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+pub use comvoip_core::encryption::{Device, Group, Head, Readers};
+
 pub const DOMAIN: &str = "chat.example";
 
 pub fn now() -> u64 {
@@ -416,16 +418,24 @@ impl Client {
         }
     }
 
+    /// The whole log, read a page at a time.
     pub async fn entries(&mut self) -> Result<Vec<Signed>, pb::Error> {
-        let request = Request::GetEntries(pb::GetEntries {
-            after: 0,
-            from_start: true,
-            limit: 0,
-        });
-        self.request(request).await.map(|r| match r {
-            Reply::Entries(e) => e.entries,
-            other => panic!("unexpected reply {other:?}"),
-        })
+        let mut all: Vec<Signed> = Vec::new();
+        loop {
+            let request = Request::GetEntries(pb::GetEntries {
+                after: all.len().saturating_sub(1) as u64,
+                from_start: all.is_empty(),
+                limit: 500,
+            });
+            let page = match self.request(request).await? {
+                Reply::Entries(e) => e.entries,
+                other => panic!("unexpected reply {other:?}"),
+            };
+            if page.is_empty() {
+                return Ok(all);
+            }
+            all.extend(page);
+        }
     }
 
     /// Signs `change` by `author` on top of the server's current head.
@@ -545,4 +555,21 @@ pub fn invite_for(code: &[u8], invitee: &Person) -> Change {
         invitee: invitee.id().to_vec(),
         ..Default::default()
     })
+}
+
+/// The person's device as the shared core holds it.
+pub fn device(person: &Person) -> Device {
+    Device::new(
+        SigningKey::from_seed(&person.device.to_seed()),
+        issue_device_certificate(&person.identity, person.device.public(), "Laptop", 1),
+    )
+    .unwrap()
+}
+
+/// Who may read `channel` at log sequence `through`, replayed from the
+/// server's entries, as a client computes it.
+pub fn readers_at(entries: &[Signed], channel: u64, through: u64) -> Readers {
+    let upto = usize::try_from(through).unwrap() + 1;
+    let state = Community::replay(&entries[..upto]).unwrap();
+    Readers::of_channel(&state, channel, &|_| None)
 }
