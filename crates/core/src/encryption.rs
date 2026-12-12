@@ -563,7 +563,10 @@ impl Device {
             .ciphersuite(CIPHERSUITE)
             .with_capabilities(capabilities())
             .with_group_context_extensions(head_extensions(head)?)
-            .use_ratchet_tree_extension(true)
+            // The tree travels beside the welcome, once (see `Commit::tree`):
+            // inside it, every new member's seal would hash the whole tree,
+            // so creating a group would grow with the square of its size.
+            .use_ratchet_tree_extension(false)
             .build(&self.provider, &DeviceSigner(&self.key), self.credential())
             .map_err(mls)?;
         let mut group = Group::new(mls, BTreeMap::new())?;
@@ -571,11 +574,15 @@ impl Device {
         Ok(group)
     }
 
-    /// Joins a group from a welcome, if every member it lists is entitled
-    /// at the head the group names. `readers` is asked for that head.
+    /// Joins a group from a welcome and the group's tree (`Commit::tree`;
+    /// empty for a welcome that carries its tree inside), if every member
+    /// it lists is entitled at the head the group names. `readers` is asked
+    /// for that head. A tree whose hash isn't the one the welcome's group
+    /// info commits to is refused, so whoever passes it on can't swap it.
     pub fn join(
         &self,
         welcome: &[u8],
+        tree: &[u8],
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
     ) -> Result<Group, EncryptionError> {
         let message =
@@ -583,11 +590,19 @@ impl Device {
         let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
             return Err(EncryptionError::Malformed);
         };
+        let tree = if tree.is_empty() {
+            None
+        } else {
+            Some(
+                RatchetTreeIn::tls_deserialize_exact(tree)
+                    .map_err(|_| EncryptionError::Malformed)?,
+            )
+        };
         let config = MlsGroupJoinConfig::builder()
-            .use_ratchet_tree_extension(true)
+            .use_ratchet_tree_extension(false)
             .build();
         let staged =
-            StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None).map_err(mls)?;
+            StagedWelcome::new_from_welcome(&self.provider, &config, welcome, tree).map_err(mls)?;
         let head =
             group_head(staged.group_context().extensions()).ok_or(EncryptionError::UnknownHead)?;
         let readers = readers(head)?;
@@ -678,9 +693,24 @@ impl Device {
             .stage_commit(&self.provider)
             .map_err(mls)?;
         let (commit, welcome, _) = bundle.into_messages();
+        // The tree the added devices join, as it stands after this commit.
+        let tree = match (&welcome, group.mls.pending_commit()) {
+            (Some(_), Some(staged)) => {
+                let tree = staged
+                    .export_ratchet_tree(self.provider.crypto(), group.mls.export_ratchet_tree())
+                    .map_err(mls)?
+                    .ok_or(EncryptionError::Malformed)?;
+                Some(
+                    openmls::prelude::tls_codec::Serialize::tls_serialize_detached(&tree)
+                        .map_err(mls)?,
+                )
+            }
+            _ => None,
+        };
         Ok(Some(Commit {
             commit: commit.to_bytes().map_err(mls)?,
             welcome: welcome.map(|w| w.to_bytes()).transpose().map_err(mls)?,
+            tree,
         }))
     }
 
@@ -993,11 +1023,66 @@ fn verify_key_package(provider: &Provider, bytes: &[u8]) -> Result<KeyPackage, E
         .map_err(|_| EncryptionError::Malformed)
 }
 
-/// A commit to send, and the welcome for the devices it adds.
+/// A commit to send, and the welcome for the devices it adds with the
+/// tree they join (sent once beside the welcome, not inside it).
 #[derive(Debug)]
 pub struct Commit {
     pub commit: Vec<u8>,
     pub welcome: Option<Vec<u8>>,
+    pub tree: Option<Vec<u8>>,
+}
+
+/// The reference that names a key package in a welcome's entries, or
+/// `None` for bytes that are no valid key package.
+pub fn key_package_ref(package: &[u8]) -> Option<Vec<u8>> {
+    let provider = Provider::new().ok()?;
+    let package = verify_key_package(&provider, package).ok()?;
+    let reference = package.hash_ref(provider.crypto()).ok()?;
+    Some(reference.as_slice().to_vec())
+}
+
+/// The welcome cut down to the entries sealed to the key packages
+/// `references` names, each sealed to one device: a device then fetches
+/// its own few bytes, not every new member's. `None` when the bytes are no
+/// welcome or no entry is named. A welcome is not signed as a whole, and
+/// an entry is decrypted with only the group info beside it, so the
+/// trimmed welcome joins as the whole one does.
+pub fn trim_welcome(welcome: &[u8], references: &[Vec<u8>]) -> Option<Vec<u8>> {
+    use openmls::prelude::tls_codec::{Serialize as _, Size as _};
+    let message = MlsMessageIn::tls_deserialize_exact(welcome).ok()?;
+    let MlsMessageBodyIn::Welcome(body) = message.extract() else {
+        return None;
+    };
+    let secrets = body.secrets();
+    let kept: Vec<EncryptedGroupSecrets> = secrets
+        .iter()
+        .filter(|s| {
+            references
+                .iter()
+                .any(|r| r.as_slice() == s.new_member().as_slice())
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    // Framing (version, wire format), the cipher suite, the entries, then
+    // the encrypted group info to the end.
+    let head = 2 + 2 + 2;
+    let entries = secrets.to_vec().tls_serialized_len();
+    let tail = welcome.get(head + entries..)?;
+    let mut trimmed = welcome.get(..head)?.to_vec();
+    trimmed.extend(kept.tls_serialize_detached().ok()?);
+    trimmed.extend_from_slice(tail);
+    // Read back: the same welcome with fewer entries, or nothing.
+    let MlsMessageBodyIn::Welcome(check) = MlsMessageIn::tls_deserialize_exact(&trimmed)
+        .ok()?
+        .extract()
+    else {
+        return None;
+    };
+    (check.secrets() == kept.as_slice() && check.ciphersuite() == body.ciphersuite())
+        .then_some(trimmed)
 }
 
 /// One member's frame key in a call's current epoch.
@@ -1761,15 +1846,19 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
         .collect::<Result<_, EncryptionError>>()?;
     let lookup = |d: &PublicKey| packages.get(d).cloned();
     let (first, second) = (&devices[0], &devices[1]);
+    let created = now_ms();
     let mut group = first.create_group(1, 0, readers.head)?;
     let commit = first
         .reconcile(&mut group, &readers, &lookup, false)?
         .ok_or(EncryptionError::Malformed)?;
     group.merge_own_commit(first)?;
     let welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
+    let tree = commit.tree.ok_or(EncryptionError::Malformed)?;
+    let create_ms = now_ms() - created;
+    let create_bytes = [commit.commit.len(), welcome.len(), tree.len()];
     let setup_ms = now_ms() - started;
     let started = now_ms();
-    let mut joined = second.join(&welcome, |_| Ok(readers.clone()))?;
+    let mut joined = second.join(&welcome, &tree, |_| Ok(readers.clone()))?;
     let join_ms = now_ms() - started;
 
     let mut step = |readers: &Readers| -> Result<(f64, f64), EncryptionError> {
@@ -1804,6 +1893,8 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
     Ok(Benchmark {
         size,
         setup_ms,
+        create_ms,
+        create_bytes,
         join_ms,
         remove_ms,
         add_ms,
@@ -1827,6 +1918,11 @@ fn text_content(body: &str) -> pb::Content {
 pub struct Benchmark {
     pub size: usize,
     pub setup_ms: f64,
+    /// Creating the group with every device in one commit, as a new
+    /// channel's or a replacing group's first commit does.
+    pub create_ms: f64,
+    /// That commit's size, its welcome's and the tree's beside it.
+    pub create_bytes: [usize; 3],
     /// Joining by a welcome, as a new device does in each channel.
     pub join_ms: f64,
     /// Committing a removal.

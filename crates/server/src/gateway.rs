@@ -27,6 +27,97 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Spaces one connection may have open.
 const MAX_OPEN_SPACES: usize = 1_000;
+/// Commits a process assembles from parts at once: each holds up to
+/// `MAX_COMMIT_BYTES`, so parts never make it buffer more than 128 MiB.
+const MAX_ASSEMBLING: usize = 4;
+static ASSEMBLING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of the process's places for assembling a commit from parts,
+/// given back when dropped.
+struct AssemblySlot;
+
+impl AssemblySlot {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        ASSEMBLING
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_ASSEMBLING).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| AssemblySlot)
+    }
+}
+
+impl Drop for AssemblySlot {
+    fn drop(&mut self) {
+        ASSEMBLING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// A commit arriving in parts on one connection (`SubmitCommitPart`).
+struct Assembly {
+    space: u64,
+    next: u32,
+    bytes: Vec<u8>,
+    /// No place was free when it began: every later part, the last
+    /// included, is refused the same way.
+    slot: Option<AssemblySlot>,
+}
+
+enum Part {
+    /// Answer this and wait for the next part.
+    Answer(WsMessage),
+    /// The commit the parts make, to handle as if sent whole.
+    Whole(pb::SubmitCommit),
+}
+
+/// Takes one part into the connection's assembly.
+fn take_part(assembly: &mut Option<Assembly>, to: To, id: u64, part: pb::SubmitCommitPart) -> Part {
+    let busy = || {
+        ApiError::new(
+            ErrorCode::RateLimited,
+            "The server is taking in other large changes. The app will try again in a moment.",
+        )
+    };
+    if part.index == 0 {
+        *assembly = Some(Assembly {
+            space: to.0,
+            next: 0,
+            bytes: Vec::new(),
+            slot: AssemblySlot::take(),
+        });
+    }
+    let Some(a) = assembly
+        .as_mut()
+        .filter(|a| a.space == to.0 && a.next == part.index)
+    else {
+        *assembly = None;
+        return Part::Answer(to.error(id, &ApiError::malformed(), "commit part out of order"));
+    };
+    a.next += 1;
+    if a.slot.is_none() {
+        if part.last {
+            *assembly = None;
+        }
+        return Part::Answer(to.error(id, &busy(), "assembling too many commits"));
+    }
+    // A little over the limit, for the encoding around the commit's fields.
+    if a.bytes.len() + part.bytes.len() > crate::delivery::MAX_COMMIT_BYTES + 64 * 1024 {
+        *assembly = None;
+        let e = ApiError::new(ErrorCode::TooLarge, "That's too large to send.");
+        return Part::Answer(to.error(id, &e, "commit parts too large"));
+    }
+    a.bytes.extend_from_slice(&part.bytes);
+    if !part.last {
+        return Part::Answer(to.reply(id, Reply::Ok(pb::Empty {})));
+    }
+    let bytes = std::mem::take(&mut a.bytes);
+    *assembly = None;
+    match pb::SubmitCommit::decode(bytes.as_slice()) {
+        Ok(commit) => Part::Whole(commit),
+        Err(_) => Part::Answer(to.error(id, &ApiError::malformed(), "commit parts undecodable")),
+    }
+}
 
 pub fn now_seconds() -> u64 {
     SystemTime::now()
@@ -364,6 +455,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     // The spaces whose events this connection gets: the community, and
     // each conversation opened since.
     let mut opened = std::collections::HashSet::from([0u64]);
+    let mut assembly: Option<Assembly> = None;
     loop {
         tokio::select! {
             incoming = next_message(&mut rx) => {
@@ -407,6 +499,21 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     continue;
                 };
                 let community: &CommunityService = space.as_deref().unwrap_or(&app.community);
+                let request = match request.request {
+                    Some(Request::SubmitCommitPart(part)) => {
+                        match take_part(&mut assembly, to, request.request_id, part) {
+                            Part::Answer(reply) => {
+                                tx.send(reply).await.map_err(|_| "send failed")?;
+                                continue;
+                            }
+                            Part::Whole(commit) => pb::ClientFrame {
+                                request: Some(Request::SubmitCommit(commit)),
+                                ..request
+                            },
+                        }
+                    }
+                    _ => request,
+                };
                 if opening {
                     let response = if request.space == 0 {
                         to.error(request.request_id, &ApiError::malformed(), "open space 0")
@@ -551,6 +658,9 @@ async fn handle(
     };
     match request {
         Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
+        Request::SubmitCommitPart(_) => {
+            to.error(id, &ApiError::malformed(), "commit part handled above")
+        }
         Request::CreateSpace(c) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "create space outside space 0");

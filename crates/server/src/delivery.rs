@@ -32,11 +32,12 @@ use crate::limits::Limiter;
 
 /// An envelope's largest encoded size: 64 KiB of ciphertext and its header.
 pub const MAX_ENVELOPE_BYTES: usize = 66 * 1024;
-/// A commit with its welcome: a welcome to a 3,000-device group carries the
-/// whole ratchet tree (about 2.5 KiB a leaf with X-Wing keys). Below the
-/// 16 MiB frame that WebSocket clients accept by default, so a reply
-/// carrying it still fits one.
-pub const MAX_COMMIT_BYTES: usize = 15 * 1024 * 1024;
+/// A commit with its welcome and the tree beside it: creating a group
+/// takes about 5.6 KB a device with X-Wing keys (16.6 MB at 3,000), so this
+/// holds about 5,500. Larger than a frame, it comes in parts
+/// (`SubmitCommitPart`); a device fetches only its own welcome entries and
+/// the tree, which fit a frame.
+pub const MAX_COMMIT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_KEY_PACKAGE_BYTES: usize = 16 * 1024;
 /// Key packages kept per device; publishing more drops the oldest.
 pub const MAX_KEY_PACKAGES: i64 = 100;
@@ -103,6 +104,9 @@ fn i(v: u64) -> i64 {
 fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
+
+/// A stored commit's welcome and the tree beside it.
+type WelcomeRow = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 /// Which of a channel's groups a request is about: its channel group,
 /// whose devices read and send messages, or its call group, whose devices
@@ -249,9 +253,24 @@ impl Delivery {
             .await
             .map_err(ServerError::from)?;
         }
-        package
-            .map(|package| pb::KeyPackage { package })
-            .ok_or_else(|| not_found("key package for that device").into())
+        let package =
+            package.ok_or_else(|| Failure::from(not_found("key package for that device")))?;
+        // Kept so this device is later given only its own welcome entries.
+        // A package that names no reference (bytes no member could add)
+        // keeps none, and the device finds no welcome for it.
+        if let Some(reference) = comvoip_core::encryption::key_package_ref(&package) {
+            sqlx::query(
+                "INSERT INTO claimed_key_packages (space, device_key, reference) VALUES ($1, $2, $3)
+                 ON CONFLICT (space, device_key, reference) DO UPDATE SET claimed_at = now()",
+            )
+            .bind(sp(community))
+            .bind(key)
+            .bind(reference)
+            .execute(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+        }
+        Ok(pb::KeyPackage { package })
     }
 
     /// Orders a commit: accepted only at the group's current epoch, made
@@ -266,7 +285,8 @@ impl Delivery {
         now: u64,
     ) -> Result<pb::CommitAccepted, Failure> {
         let _gate = community.write_gate().await?;
-        if c.commit.is_empty() || c.commit.len() + c.welcome.len() > MAX_COMMIT_BYTES {
+        if c.commit.is_empty() || c.commit.len() + c.welcome.len() + c.tree.len() > MAX_COMMIT_BYTES
+        {
             return Err(if c.commit.is_empty() {
                 ApiError::malformed()
             } else {
@@ -345,7 +365,7 @@ impl Delivery {
         }
         // Charged only once the commit will be stored, so commits that lose
         // a race cost nothing.
-        self.charge(session, c.commit.len() + c.welcome.len())?;
+        self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
         // A call group's row also says when it last moved, so a call read
         // as ended before this commit never ends the group it carries.
         let moved = match kind {
@@ -367,8 +387,9 @@ impl Delivery {
         .await
         .map_err(ServerError::from)?;
         let welcome = (!c.welcome.is_empty()).then_some(c.welcome.as_slice());
+        let tree = welcome.and((!c.tree.is_empty()).then_some(c.tree.as_slice()));
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {} (space, channel, epoch, commit, welcome, head_sequence) VALUES ($6, $1, $2, $3, $4, $5)",
+            "INSERT INTO {} (space, channel, epoch, commit, welcome, head_sequence, tree) VALUES ($6, $1, $2, $3, $4, $5, $7)",
             kind.commits()
         )))
         .bind(i(c.channel))
@@ -377,6 +398,7 @@ impl Delivery {
         .bind(welcome)
         .bind(i(c.head_sequence))
         .bind(sp(community))
+        .bind(tree)
         .execute(&mut *tx)
         .await
         .map_err(|e| {
@@ -516,20 +538,35 @@ impl Delivery {
         {
             return Err(ApiError::not_permitted().into());
         }
-        let welcome: Option<Option<Vec<u8>>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT welcome FROM {} WHERE space = $3 AND channel = $1 AND epoch = $2",
-            kind.commits()
-        )))
-        .bind(i(w.channel))
-        .bind(i(w.epoch))
+        let row: Option<WelcomeRow> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT welcome, tree FROM {} WHERE space = $3 AND channel = $1 AND epoch = $2",
+                kind.commits()
+            )))
+            .bind(i(w.channel))
+            .bind(i(w.epoch))
+            .bind(sp(community))
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+        let missing = || Failure::from(not_found("welcome for that change"));
+        let Some((Some(welcome), tree)) = row else {
+            return Err(missing());
+        };
+        let references: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT reference FROM claimed_key_packages WHERE space = $1 AND device_key = $2",
+        )
         .bind(sp(community))
-        .fetch_optional(&self.pool)
+        .bind(session.device.as_bytes().as_slice())
+        .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        welcome
-            .flatten()
-            .map(|welcome| pb::Welcome { welcome })
-            .ok_or_else(|| not_found("welcome for that change").into())
+        let welcome =
+            comvoip_core::encryption::trim_welcome(&welcome, &references).ok_or_else(missing)?;
+        Ok(pb::Welcome {
+            welcome,
+            tree: tree.unwrap_or_default(),
+        })
     }
 
     /// Charges `bytes` about to be stored to the member's budget: 64 MiB at
@@ -840,6 +877,12 @@ impl Delivery {
     pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
         sqlx::query(
             "DELETE FROM group_commits WHERE created_at < now() - make_interval(days => $1)",
+        )
+        .bind(COMMIT_DAYS)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM claimed_key_packages WHERE claimed_at < now() - make_interval(days => $1)",
         )
         .bind(COMMIT_DAYS)
         .execute(&self.pool)

@@ -2638,6 +2638,7 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
             epoch,
             commit,
             welcome: vec![],
+            tree: vec![],
             head_sequence: readers.head.sequence,
             call: false,
         }))
@@ -2711,6 +2712,7 @@ async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
             epoch,
             commit: commit.commit,
             welcome: vec![],
+            tree: vec![],
             head_sequence: readers.head.sequence,
             call: false,
         }))
@@ -2816,6 +2818,7 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
             epoch,
             commit: commit.commit,
             welcome: adding.welcome.unwrap(),
+            tree: adding.tree.unwrap(),
             head_sequence: readers.head.sequence,
             call: false,
         }))

@@ -361,7 +361,7 @@ impl Engine {
                 self.call_commits(channel, page)?;
             }
             (Pending::CallWelcome { channel, rest }, Reply::Welcome(w)) => {
-                self.call_welcome(channel, rest, &w.welcome)?;
+                self.call_welcome(channel, rest, &w.welcome, &w.tree)?;
             }
             (Pending::CallClaim { channel, device }, Reply::KeyPackage(p)) => {
                 self.call_claimed(channel, device, Some(p.package))?;
@@ -628,6 +628,7 @@ impl Engine {
         channel: Id,
         rest: Vec<u64>,
         welcome: &[u8],
+        tree: &[u8],
     ) -> Result<(), ClientError> {
         if !self.calls.contains_key(&channel) {
             return Ok(());
@@ -636,7 +637,7 @@ impl Engine {
         // is refused; after the wait this device starts its own group.
         let joined = self
             .call_device
-            .join(welcome, |head| self.call_readers_at(channel, head));
+            .join(welcome, tree, |head| self.call_readers_at(channel, head));
         match joined {
             Ok(group) if group.is_call() => {
                 let now = self.now_ms;
@@ -839,6 +840,7 @@ impl Engine {
                         epoch,
                         commit: commit.commit,
                         welcome: commit.welcome.unwrap_or_default(),
+                        tree: commit.tree.unwrap_or_default(),
                         head_sequence: target.head.sequence,
                         call: true,
                     }),

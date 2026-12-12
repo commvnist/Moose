@@ -177,7 +177,11 @@ fn group_of(
         .into_iter()
         .map(|d| {
             let g = d
-                .join(commit.welcome.as_ref().unwrap(), |_| Ok(readers.clone()))
+                .join(
+                    commit.welcome.as_ref().unwrap(),
+                    commit.tree.as_deref().unwrap(),
+                    |_| Ok(readers.clone()),
+                )
                 .unwrap();
             (d, g)
         })
@@ -320,7 +324,11 @@ fn a_welcome_listing_a_device_the_log_does_not_entitle_is_refused() {
         .unwrap()
         .unwrap();
     let honest = log.readers(channel);
-    let refused = bob_device.join(commit.welcome.as_ref().unwrap(), |_| Ok(honest.clone()));
+    let refused = bob_device.join(
+        commit.welcome.as_ref().unwrap(),
+        commit.tree.as_deref().unwrap(),
+        |_| Ok(honest.clone()),
+    );
     assert_eq!(refused.err(), Some(EncryptionError::NotEntitled));
 }
 
@@ -342,7 +350,11 @@ fn a_welcome_at_a_head_this_device_has_not_replayed_is_refused() {
     // Bob's replay is one entry behind and answers for its own head.
     let mut behind = readers.clone();
     behind.head.sequence -= 1;
-    let refused = bob_device.join(commit.welcome.as_ref().unwrap(), |_| Ok(behind.clone()));
+    let refused = bob_device.join(
+        commit.welcome.as_ref().unwrap(),
+        commit.tree.as_deref().unwrap(),
+        |_| Ok(behind.clone()),
+    );
     assert_eq!(refused.err(), Some(EncryptionError::UnknownHead));
 }
 
@@ -550,7 +562,11 @@ fn a_new_reader_entitled_to_history_gets_the_keyring_and_reads_older_messages() 
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
     let mut bob_group = bob_device
-        .join(commit.welcome.as_ref().unwrap(), |_| Ok(after.clone()))
+        .join(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            |_| Ok(after.clone()),
+        )
         .unwrap();
     assert!(matches!(
         bob_group.open(&before),
@@ -717,6 +733,13 @@ fn benchmark_3000_leaves() {
     let start = std::time::Instant::now();
     let result = benchmark(3000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
     println!("{result:?}");
+    // Creating a full-size group: under 10 s natively, and its commit,
+    // welcome and tree fit the server's 32 MiB.
+    assert!(result.create_ms < 10_000.0, "{result:?}");
+    assert!(
+        result.create_bytes.iter().sum::<usize>() <= 32 * 1024 * 1024,
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -1415,7 +1438,11 @@ fn a_keyring_answer_holds_only_the_epochs_below_the_one_asked() {
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
     let bob_group = bob_device
-        .join(commit.welcome.as_ref().unwrap(), |_| Ok(after.clone()))
+        .join(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            |_| Ok(after.clone()),
+        )
         .unwrap();
     let newest = owner_group.epoch();
     assert!(newest >= 1);
@@ -1930,7 +1957,11 @@ fn a_last_resort_key_package_adds_its_device_to_more_than_one_group() {
                 .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
                 .unwrap()
                 .unwrap();
-            let joined = bob_device.join(commit.welcome.as_ref().unwrap(), |_| Ok(readers.clone()));
+            let joined = bob_device.join(
+                commit.welcome.as_ref().unwrap(),
+                commit.tree.as_deref().unwrap(),
+                |_| Ok(readers.clone()),
+            );
             assert_eq!(
                 joined.is_ok(),
                 n == 0 || reusable,
@@ -2049,7 +2080,11 @@ fn a_call_groups_members_derive_the_same_frame_key_for_each_sender() {
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
     let bob_group = bob_device
-        .join(commit.welcome.as_ref().unwrap(), |_| Ok(readers.clone()))
+        .join(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            |_| Ok(readers.clone()),
+        )
         .unwrap();
     assert!(bob_group.is_call());
 
@@ -2106,7 +2141,11 @@ fn a_call_group_admits_only_members_who_may_connect() {
         .unwrap();
     assert_eq!(
         bob_device
-            .join(commit.welcome.as_ref().unwrap(), |_| Ok(call.clone()))
+            .join(
+                commit.welcome.as_ref().unwrap(),
+                commit.tree.as_deref().unwrap(),
+                |_| Ok(call.clone())
+            )
             .err(),
         Some(EncryptionError::NotEntitled)
     );
@@ -2141,8 +2180,13 @@ fn a_device_removed_from_a_call_gets_no_key_for_later_epochs() {
     owner_group.merge_own_commit(&owner_device).unwrap();
     let [bob_device, carol_device] = others;
     let welcome = commit.welcome.unwrap();
-    let mut bob_group = bob_device.join(&welcome, |_| Ok(call.clone())).unwrap();
-    let mut carol_group = carol_device.join(&welcome, |_| Ok(call.clone())).unwrap();
+    let tree = commit.tree.unwrap();
+    let mut bob_group = bob_device
+        .join(&welcome, &tree, |_| Ok(call.clone()))
+        .unwrap();
+    let mut carol_group = carol_device
+        .join(&welcome, &tree, |_| Ok(call.clone()))
+        .unwrap();
     let before = keys_by_device(&bob_group, &bob_device);
 
     log.by(&owner, deny_everyone(channel, Permissions::CONNECT));
@@ -2176,4 +2220,111 @@ fn a_device_removed_from_a_call_gets_no_key_for_later_epochs() {
             "a removed device derives no key at all"
         );
     }
+}
+
+// -- Welcomes and trees -------------------------------------------------------
+
+/// The owner's commit adding `others` to a new group, with the packages
+/// it used, by device.
+fn adding(
+    owner: &Device,
+    others: &[&Device],
+    readers: &Readers,
+) -> (Group, Commit, BTreeMap<PublicKey, Vec<u8>>) {
+    let mut group = owner.create_group(1, 0, readers.head).unwrap();
+    let packages: BTreeMap<PublicKey, Vec<u8>> = others
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let commit = owner
+        .reconcile(&mut group, readers, &|d| packages.get(d).cloned(), false)
+        .unwrap()
+        .unwrap();
+    (group, commit, packages)
+}
+
+#[test]
+fn a_welcome_carries_no_tree_and_its_tree_travels_beside_it() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (bob_device, carol_device) = (bob.device(), carol.device());
+    let (_, commit, _) = adding(&owner.device(), &[&bob_device, &carol_device], &readers);
+    let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+    // Without the tree the welcome can't be joined: it isn't inside.
+    // (A failed join spends the package, so another device tries it.)
+    assert!(
+        carol_device
+            .join(&welcome, &[], |_| Ok(readers.clone()))
+            .is_err()
+    );
+    let joined = bob_device
+        .join(&welcome, &tree, |_| Ok(readers.clone()))
+        .unwrap();
+    assert_eq!(joined.epoch(), 1);
+}
+
+#[test]
+fn a_tree_other_than_the_one_the_welcome_names_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (bob_device, carol_device) = (bob.device(), carol.device());
+    let (_, commit, _) = adding(&owner.device(), &[&bob_device, &carol_device], &readers);
+    // A tree of the same members, made by another commit: as a server
+    // passing on someone else's tree would hand it over.
+    let (_, other, _) = adding(&owner.device(), &[&bob.device(), &carol.device()], &readers);
+    let refused = bob_device.join(
+        commit.welcome.as_ref().unwrap(),
+        other.tree.as_ref().unwrap(),
+        |_| Ok(readers.clone()),
+    );
+    match refused {
+        Err(EncryptionError::Mls(m)) => assert!(m.contains("tree hash does not match"), "{m}"),
+        other => panic!(
+            "expected a refused tree, got {:?}",
+            other.map(|g| g.epoch())
+        ),
+    }
+}
+
+#[test]
+fn a_trimmed_welcome_holds_only_the_named_packages_entries_and_still_joins() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (bob_device, carol_device) = (bob.device(), carol.device());
+    let (_, commit, packages) = adding(&owner.device(), &[&bob_device, &carol_device], &readers);
+    let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+    let bob_ref = key_package_ref(&packages[&bob.device_key()]).unwrap();
+    let carol_ref = key_package_ref(&packages[&carol.device_key()]).unwrap();
+    let for_bob = trim_welcome(&welcome, &[vec![9; 32], bob_ref.clone()]).unwrap();
+    assert!(for_bob.len() < welcome.len());
+    let both = trim_welcome(&welcome, &[bob_ref, carol_ref]).unwrap();
+    assert_eq!(
+        both, welcome,
+        "naming every entry keeps the welcome as it was"
+    );
+    // Carol's entry is gone from Bob's copy.
+    assert!(
+        carol_device
+            .join(&for_bob, &tree, |_| Ok(readers.clone()))
+            .is_err()
+    );
+    let joined = bob_device
+        .join(&for_bob, &tree, |_| Ok(readers.clone()))
+        .unwrap();
+    assert_eq!(joined.epoch(), 1);
+    assert_eq!(trim_welcome(&welcome, &[vec![9; 32]]), None);
+    assert_eq!(trim_welcome(&[1, 2, 3], &[vec![9; 32]]), None);
+    assert_eq!(key_package_ref(&[1, 2, 3]), None);
 }

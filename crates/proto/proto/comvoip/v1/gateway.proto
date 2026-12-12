@@ -46,6 +46,7 @@ message ClientFrame {
     GetVoice get_voice = 30;
     CreateUpload create_upload = 31;
     RemoveUpload remove_upload = 32;
+    SubmitCommitPart submit_commit_part = 33;
   }
 }
 
@@ -209,6 +210,23 @@ message SubmitCommit {
   // a device whose member has View Channel and Connect there, in a channel
   // with calls, instead of Send Messages. NOT_PERMITTED otherwise.
   bool call = 6;
+  // The group's ratchet tree after this commit, which the welcome's
+  // devices join with (a welcome carries none inside). Empty when the
+  // commit adds no one. Commit, welcome and tree ≤ 32 MiB together.
+  bytes tree = 7;
+}
+
+// A piece of an encoded SubmitCommit too large for one frame (16 MiB),
+// sent after sign-in in order on one connection: parts 0, 1, … of at most
+// 8 MiB, the last marked. The last part is answered as the SubmitCommit
+// they make; the others with Ok. A part out of order is MALFORMED and
+// drops the parts before it; RATE_LIMITED when the process is already
+// assembling as many uploads as it holds at once (the last part then says
+// so too), so the device sends the whole again later.
+message SubmitCommitPart {
+  uint32 index = 1;
+  bool last = 2;
+  bytes bytes = 3;
 }
 
 message CommitAccepted {
@@ -245,8 +263,12 @@ message GetWelcome {
   bool call = 3;
 }
 
+// The welcome cut to the asking device's own entries (those sealed to
+// key packages handed out for it), with the tree it joins. NOT_FOUND when
+// the welcome holds no entry for this device.
 message Welcome {
   bytes welcome = 1;
+  bytes tree = 2;
 }
 
 // Sent to a channel's readers when a commit is ordered. It carries no

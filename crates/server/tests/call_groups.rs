@@ -99,6 +99,7 @@ fn submit(channel: u64, epoch: u64, commit: &Commit, head: u64, call: bool) -> R
         welcome: commit.welcome.clone().unwrap_or_default(),
         head_sequence: head,
         call,
+        tree: commit.tree.clone().unwrap_or_default(),
     })
 }
 
@@ -117,7 +118,7 @@ async fn commits(client: &mut Client, channel: u64, call: bool) -> Result<pb::Co
         })
 }
 
-async fn welcome(client: &mut Client, channel: u64, epoch: u64) -> Result<Vec<u8>, pb::Error> {
+async fn welcome(client: &mut Client, channel: u64, epoch: u64) -> Result<pb::Welcome, pb::Error> {
     client
         .request(Request::GetWelcome(pb::GetWelcome {
             channel,
@@ -126,7 +127,7 @@ async fn welcome(client: &mut Client, channel: u64, epoch: u64) -> Result<Vec<u8
         }))
         .await
         .map(|r| match r {
-            Reply::Welcome(w) => w.welcome,
+            Reply::Welcome(w) => w,
             other => panic!("unexpected reply {other:?}"),
         })
 }
@@ -181,8 +182,24 @@ async fn a_call_groups_commits_are_ordered_from_and_told_to_only_members_who_may
 
     let me = device(&owner);
     let bob_device = device(&bob);
+    // Bob's call package reaches the owner through the server, which
+    // keeps which package it handed out for Bob's device.
+    let bob_package = bob_device.key_package().unwrap();
+    let bob_last = bob_device.last_resort_key_package().unwrap();
+    publish(&mut bob_client, &[&bob_package], &bob_last, true).await;
+    let claimed = claim(&mut owner_client, &bob.device.public(), true)
+        .await
+        .unwrap();
     let mut group = me.create_call_group(lounge, 0, readers.head).unwrap();
-    let add_bob = reconcile(&me, &mut group, &readers, &[&bob_device]);
+    let add_bob = me
+        .reconcile(
+            &mut group,
+            &readers,
+            &|d| (*d == bob.device.public()).then(|| claimed.clone()),
+            false,
+        )
+        .unwrap()
+        .expect("the group needs a commit");
 
     // The framing must say which kind of group the commit is for.
     let as_channel = owner_client
@@ -213,8 +230,10 @@ async fn a_call_groups_commits_are_ordered_from_and_told_to_only_members_who_may
     );
 
     // Bob fetches the welcome and joins; carol fetches nothing.
-    let bytes = welcome(&mut bob_client, lounge, 0).await.unwrap();
-    let bob_group = bob_device.join(&bytes, |_| Ok(readers.clone())).unwrap();
+    let w = welcome(&mut bob_client, lounge, 0).await.unwrap();
+    let bob_group = bob_device
+        .join(&w.welcome, &w.tree, |_| Ok(readers.clone()))
+        .unwrap();
     assert!(bob_group.is_call());
     let page = commits(&mut bob_client, lounge, true).await.unwrap();
     assert_eq!((page.commits.len(), page.epoch, page.start), (1, 1, 0));

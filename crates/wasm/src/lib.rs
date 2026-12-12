@@ -1394,9 +1394,13 @@ pub fn benchmark(size: usize) -> Result<String, JsError> {
     let result = comvoip_core::encryption::benchmark(size, &js_sys::Date::now)
         .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(format!(
-        "{{\"size\":{},\"setup_ms\":{:.1},\"join_ms\":{:.1},\"remove_ms\":{:.1},\"add_ms\":{:.1},\"process_ms\":{:.1},\"open_ms\":{:.3}}}",
+        "{{\"size\":{},\"setup_ms\":{:.1},\"create_ms\":{:.1},\"create_bytes\":[{},{},{}],\"join_ms\":{:.1},\"remove_ms\":{:.1},\"add_ms\":{:.1},\"process_ms\":{:.1},\"open_ms\":{:.3}}}",
         result.size,
         result.setup_ms,
+        result.create_ms,
+        result.create_bytes[0],
+        result.create_bytes[1],
+        result.create_bytes[2],
         result.join_ms,
         result.remove_ms,
         result.add_ms,

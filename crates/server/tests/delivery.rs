@@ -133,14 +133,14 @@ impl Client {
         })
     }
 
-    async fn welcome(&mut self, channel: u64, epoch: u64) -> Result<Vec<u8>, pb::Error> {
+    async fn welcome(&mut self, channel: u64, epoch: u64) -> Result<pb::Welcome, pb::Error> {
         let request = Request::GetWelcome(pb::GetWelcome {
             channel,
             epoch,
             call: false,
         });
         self.request(request).await.map(|r| match r {
-            Reply::Welcome(w) => w.welcome,
+            Reply::Welcome(w) => w,
             other => panic!("unexpected reply {other:?}"),
         })
     }
@@ -208,6 +208,7 @@ async fn commit_to(
         welcome: commit.welcome.unwrap_or_default(),
         head_sequence: readers.head.sequence,
         call: false,
+        tree: commit.tree.unwrap_or_default(),
     };
     let accepted = client.commit(submit.clone()).await.unwrap();
     group.merge_own_commit(me).unwrap();
@@ -369,7 +370,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
     );
     let welcome = alice_client.welcome(general, 0).await.unwrap();
     let alice_group = alice_device
-        .join(&welcome, |h: Head| {
+        .join(&welcome.welcome, &welcome.tree, |h: Head| {
             Ok(readers_at(&entries, general, h.sequence))
         })
         .unwrap();
@@ -604,6 +605,7 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
             welcome: vec![],
             head_sequence: general,
             call: false,
+            tree: vec![],
         })
         .await
         .unwrap();
@@ -694,6 +696,7 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
             welcome: vec![],
             head_sequence: head,
             call: false,
+            tree: vec![],
         };
         owner_client.commit(commit).await.unwrap();
         owner_client.send(channel, 1, vec![3]).await.unwrap();
@@ -808,20 +811,45 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     })
     .await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
-    // A commit whose welcome is large (the server never reads it).
-    let commit = spare_commit(
-        &me,
-        &mut group,
-        &readers_at(&owner_client.entries().await.unwrap(), channel, head),
-    );
+    // A commit adding a device whose package the server handed out for
+    // the owner's own device, with a large tree beside its welcome (the
+    // server never reads the tree), so the owner's ask for the welcome
+    // has a large answer.
+    let stranger = Person::new();
+    let stranger_device = device(&stranger);
+    let package = stranger_device.key_package().unwrap();
+    let mut forged = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    forged.head.sequence += 1;
+    forged
+        .devices
+        .insert(stranger.device.public(), stranger.identity.public());
+    let adding = me
+        .reconcile(
+            &mut group,
+            &forged,
+            &|d| (*d == stranger.device.public()).then(|| package.clone()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    group.discard_own_commit(&me).unwrap();
+    sqlx::query(
+        "INSERT INTO claimed_key_packages (space, device_key, reference) VALUES (0, $1, $2)",
+    )
+    .bind(owner.device.public().as_bytes().as_slice())
+    .bind(comvoip_core::encryption::key_package_ref(&package).unwrap())
+    .execute(&server.app.pool)
+    .await
+    .unwrap();
     owner_client
         .commit(pb::SubmitCommit {
             channel,
             epoch: 1,
-            commit,
-            welcome: vec![0; 14 * 1024 * 1024],
+            commit: adding.commit,
+            welcome: adding.welcome.unwrap(),
             head_sequence: head,
             call: false,
+            tree: vec![0; 14 * 1024 * 1024],
         })
         .await
         .unwrap();
@@ -947,6 +975,7 @@ async fn a_member_stores_at_most_its_budget_of_commits_and_messages() {
             welcome,
             head_sequence: head,
             call: false,
+            tree: vec![],
         };
         owner_client.commit(submit.clone()).await.unwrap();
         group.merge_own_commit(&me).unwrap();
@@ -1421,6 +1450,7 @@ async fn a_group_is_replaced_only_by_a_new_group_starting_at_the_channels_epoch(
         welcome: vec![],
         head_sequence: readers.head.sequence,
         call: false,
+        tree: vec![],
     };
 
     // A new group must start at the epoch it is ordered at, and that must
@@ -2129,4 +2159,259 @@ async fn processes_starting_together_on_one_media_folder_all_start() {
         b.unwrap().unwrap();
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// -- Welcomes, trees and commits in parts -----------------------------------
+
+/// A member joined by invite `code`, logged in.
+async fn joined(
+    server: &TestServer,
+    owner: &Person,
+    owner_client: &mut Client,
+    code: &[u8],
+) -> (Person, Client) {
+    owner_client
+        .submit_change(&owner.identity, invite(code))
+        .await;
+    let person = Person::new();
+    let (mut client, _) = Client::login(server, &person).await;
+    let entry = client.entry(&person.identity, join(&person, code)).await;
+    client.submit(entry).await.unwrap();
+    (person, client)
+}
+
+#[tokio::test]
+async fn a_device_is_given_only_its_own_welcome_entries_and_the_tree() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut owner_client).await;
+    let (alice, mut alice_client) = joined(&server, &owner, &mut owner_client, b"alice").await;
+    let (carol, mut carol_client) = joined(&server, &owner, &mut owner_client, b"carol").await;
+    let (alice_device, carol_device) = (device(&alice), device(&carol));
+    alice_client
+        .publish_packages(vec![alice_device.key_package().unwrap()])
+        .await
+        .unwrap();
+    carol_client
+        .publish_packages(vec![carol_device.key_package().unwrap()])
+        .await
+        .unwrap();
+    let packages = [&alice, &carol]
+        .into_iter()
+        .map(|p| (p.device.public(), p.device.public()))
+        .collect::<Vec<_>>();
+    let mut claimed = std::collections::BTreeMap::new();
+    for (device_key, _) in packages {
+        let package = owner_client.claim_package(&device_key).await.unwrap();
+        claimed.insert(device_key, package);
+    }
+    let head = owner_client.head().await.sequence;
+    let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    let sent = commit_to(
+        &mut owner_client,
+        &me,
+        &mut group,
+        channel,
+        &readers,
+        &claimed,
+    )
+    .await;
+    assert!(!sent.tree.is_empty(), "the tree travels beside the welcome");
+
+    let alice_welcome = alice_client.welcome(channel, 1).await.unwrap();
+    let carol_welcome = carol_client.welcome(channel, 1).await.unwrap();
+    assert_eq!(alice_welcome.tree, sent.tree);
+    assert!(alice_welcome.welcome.len() < sent.welcome.len());
+    assert_ne!(alice_welcome.welcome, carol_welcome.welcome);
+    // Each joins by its own copy; Alice's copy opens nothing for Carol.
+    let at = |_| Ok(readers.clone());
+    assert!(
+        carol_device
+            .join(&alice_welcome.welcome, &alice_welcome.tree, at)
+            .is_err()
+    );
+    let alice_group = alice_device
+        .join(&alice_welcome.welcome, &alice_welcome.tree, |_| {
+            Ok(readers.clone())
+        })
+        .unwrap();
+    assert_eq!(alice_group.epoch(), group.epoch());
+    // A reader the welcome doesn't add finds none for it.
+    let err = owner_client.welcome(channel, 1).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+}
+
+/// Splits an encoded commit into parts of `size` bytes, as an app does
+/// with one too large for a frame.
+fn parts(commit: &pb::SubmitCommit, size: usize) -> Vec<Request> {
+    let whole = commit.encode_to_vec();
+    let chunks: Vec<&[u8]> = whole.chunks(size).collect();
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            Request::SubmitCommitPart(pb::SubmitCommitPart {
+                index: index as u32,
+                last: index + 1 == chunks.len(),
+                bytes: bytes.to_vec(),
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_commit_sent_in_parts_is_ordered_whole_and_parts_out_of_order_are_refused() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
+    let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    let commit = pb::SubmitCommit {
+        channel,
+        epoch: 1,
+        commit: spare_commit(&me, &mut group, &readers),
+        welcome: vec![],
+        head_sequence: head,
+        call: false,
+        tree: vec![],
+    };
+    // Five parts: few frames, as the connection's request allowance counts
+    // each.
+    let pieces = parts(&commit, commit.encoded_len() / 5 + 1);
+    assert_eq!(pieces.len(), 5);
+
+    // Out of order: the second part sent first is refused, and so is the
+    // last once the parts before it went missing.
+    let err = owner_client.request(pieces[1].clone()).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    let err = owner_client
+        .request(pieces[pieces.len() - 1].clone())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    // A part skipped after a start is refused too.
+    assert!(matches!(
+        owner_client.request(pieces[0].clone()).await,
+        Ok(Reply::Ok(_))
+    ));
+    let err = owner_client.request(pieces[2].clone()).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+
+    // While four commits are being assembled elsewhere, a fifth is told to
+    // wait, to its last part.
+    let mut others = Vec::new();
+    for _ in 0..4 {
+        let (mut c, _) = Client::login(&server, &owner).await;
+        c.request(pieces[0].clone()).await.unwrap();
+        others.push(c);
+    }
+    for (n, piece) in pieces.iter().enumerate() {
+        let err = owner_client.request(piece.clone()).await.unwrap_err();
+        assert_eq!(code(&err), ErrorCode::RateLimited, "part {n}");
+    }
+    // A connection that goes gives its place back.
+    drop(others.pop());
+    let mut answered = None;
+    for _ in 0..50 {
+        match owner_client.request(pieces[0].clone()).await {
+            Ok(_) => {
+                answered = Some(());
+                break;
+            }
+            Err(e) => {
+                assert_eq!(code(&e), ErrorCode::RateLimited);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+    answered.expect("a place freed once a connection closed");
+    for piece in &pieces[1..pieces.len() - 1] {
+        assert!(matches!(
+            owner_client.request(piece.clone()).await,
+            Ok(Reply::Ok(_))
+        ));
+    }
+    match owner_client.request(pieces[pieces.len() - 1].clone()).await {
+        Ok(Reply::CommitAccepted(a)) => assert_eq!(a.epoch, 2),
+        other => panic!("unexpected reply {other:?}"),
+    }
+    assert_eq!(owner_client.commits(channel, 0).await.unwrap().epoch, 2);
+}
+
+/// `cargo test -p comvoip-server --release --test delivery creating_a_group_of_3000 -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "builds 3,000 key packages; run by hand with --release"]
+async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
+    let (bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
+    let bob_device = device(&bob);
+    bob_client
+        .publish_packages(vec![bob_device.key_package().unwrap()])
+        .await
+        .unwrap();
+    let bob_package = owner_client
+        .claim_package(&bob.device.public())
+        .await
+        .unwrap();
+    // Bob and 2,998 devices of strangers: the server checks no welcome's
+    // members, only its size and who asks.
+    let mut readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    let strangers: Vec<(Person, Device)> = (0..2_998)
+        .map(|_| {
+            let p = Person::new();
+            let d = device(&p);
+            (p, d)
+        })
+        .collect();
+    let mut packages = std::collections::BTreeMap::new();
+    packages.insert(bob.device.public(), bob_package);
+    for (p, d) in &strangers {
+        readers
+            .devices
+            .insert(p.device.public(), p.identity.public());
+        packages.insert(p.device.public(), d.key_package().unwrap());
+    }
+    readers
+        .devices
+        .insert(bob.device.public(), bob.identity.public());
+    let started = std::time::Instant::now();
+    let commit = me
+        .reconcile(&mut group, &readers, &|d| packages.get(d).cloned(), false)
+        .unwrap()
+        .unwrap();
+    let create_ms = started.elapsed().as_millis();
+    let submit = pb::SubmitCommit {
+        channel,
+        epoch: group.epoch(),
+        commit: commit.commit,
+        welcome: commit.welcome.unwrap(),
+        head_sequence: head,
+        call: false,
+        tree: commit.tree.unwrap(),
+    };
+    let size = submit.commit.len() + submit.welcome.len() + submit.tree.len();
+    println!("create_ms {create_ms} bytes {size}");
+    // Over the 15 MiB an app sends whole, and the old commit limit.
+    assert!(size > 15 * 1024 * 1024, "{size}");
+    let pieces = parts(&submit, 8 * 1024 * 1024);
+    for piece in &pieces[..pieces.len() - 1] {
+        assert!(matches!(
+            owner_client.request(piece.clone()).await,
+            Ok(Reply::Ok(_))
+        ));
+    }
+    match owner_client.request(pieces[pieces.len() - 1].clone()).await {
+        Ok(Reply::CommitAccepted(a)) => assert_eq!(a.epoch, submit.epoch + 1),
+        other => panic!("unexpected reply {other:?}"),
+    }
+    group.merge_own_commit(&me).unwrap();
+    let w = bob_client.welcome(channel, submit.epoch).await.unwrap();
+    println!(
+        "welcome bytes {} tree bytes {}",
+        w.welcome.len(),
+        w.tree.len()
+    );
+    assert!(w.welcome.len() < 64 * 1024, "only Bob's entry");
+    let bob_group = bob_device
+        .join(&w.welcome, &w.tree, |_| Ok(readers.clone()))
+        .unwrap();
+    assert_eq!(bob_group.epoch(), group.epoch());
 }
