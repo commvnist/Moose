@@ -173,8 +173,6 @@ pub fn link_open_as_new_device(secret: &str, sealed: &str) -> Result<String, JsE
     String::from_utf8(opened.to_vec()).map_err(err)
 }
 
-/// `text` as a QR code's SVG (level M, with its quiet zone), for a
-/// link another device opens.
 /// A new file's secrets, base64url: `{key, secret, readHash}`. `key`
 /// seals the file; `secret` lets a reader fetch it and `readHash`, its
 /// SHA-256, is what the server keeps.
@@ -239,6 +237,8 @@ pub fn attachment_open_chunk(
     Ok(chunk)
 }
 
+/// `text` as a QR code's SVG (level M, with its quiet zone), for a
+/// link another device opens.
 #[wasm_bindgen]
 pub fn qr_svg(text: &str) -> Result<String, JsError> {
     Ok(comvoip_core::qr::encode(text.as_bytes())

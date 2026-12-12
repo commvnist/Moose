@@ -47,7 +47,7 @@ export type Request =
   /// Fetches and opens a file a message carries: answers a Blob, typed
   /// only for the image types shown inline. `where` is the server's host,
   /// or the conversation's key.
-  | { op: "openFile"; where: string; blob: string }
+  | { op: "openFile"; where: string; channel: number; message: number; index: number }
   | { op: "act"; action: Action }
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
@@ -253,7 +253,7 @@ export interface ChatMessage {
   sentAt: number;
   serverTime: number;
   text: string;
-  /// Files sent with it; `blob` names one to `openFile`.
+  /// Files sent with it, named to `openFile` by their place here.
   attachments: FileInfo[];
   /// Sent with a community state neither the server nor its sender could
   /// show.

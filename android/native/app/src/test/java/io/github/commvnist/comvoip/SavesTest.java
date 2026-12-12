@@ -125,6 +125,17 @@ public class SavesTest {
     }
 
     @Test
+    public void savesLeftOpenByAPageThatWentAwayAreGivenUp() throws IOException {
+        Memory store = new Memory();
+        Saves saves = new Saves(store);
+        for (int i = 0; i < Saves.OPEN_AT_ONCE; i++) saves.open(String.valueOf(i), "text/plain");
+        saves.abortAll();
+        for (Kept kept : store.kept) assertEquals("aborted", kept.state);
+        // Room again for the next page's saves.
+        saves.open("next", "text/plain");
+    }
+
+    @Test
     public void atMostFourSavesAreOpenAtOnce() throws IOException {
         Saves saves = new Saves(new Memory());
         String first = saves.open("1", "text/plain");

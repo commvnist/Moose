@@ -498,7 +498,7 @@ test.describe.serial("a community from its setup link", () => {
     const notes = Buffer.alloc(200_000);
     for (let i = 0; i < notes.length; i++) notes[i] = (i * 31 + (i >> 8)) & 0xff;
 
-    // The image is dropped on the conversation and sent without text;
+    // The image is dropped on the message box and sent without text;
     // Send waits while its upload is held back.
     let release = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
@@ -511,17 +511,16 @@ test.describe.serial("a community from its setup link", () => {
       data.items.add(new File([new Uint8Array(bytes)], "cover.png", { type: "image/png" }));
       return data;
     }, [...png]);
-    await log(owner).dispatchEvent("drop", { dataTransfer: drop });
+    await owner.getByRole("textbox", { name: "Message #general" }).dispatchEvent("drop", { dataTransfer: drop });
     const chips = owner.getByRole("list", { name: "Files to send" });
     await expect(chips.getByText("cover.png")).toBeVisible();
-    await expect(owner.getByRole("button", { name: "Uploading…" })).toBeDisabled();
     await owner.getByRole("textbox", { name: "Message #general" }).press("Enter");
+    await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
+    await owner.waitForTimeout(500);
     await expect(chips.getByText("cover.png")).toBeVisible();
     release();
-    await expect(chips.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await expect(chips).toHaveCount(0, { timeout: 30_000 });
     await owner.context().unroute("**/v1/media/**");
-    await owner.getByRole("button", { name: "Send", exact: true }).click();
-    await expect(chips).toHaveCount(0);
 
     // A file taken out of the composer before sending isn't sent.
     let chooser = owner.waitForEvent("filechooser");
@@ -586,6 +585,14 @@ test.describe.serial("a community from its setup link", () => {
     bytes[100_000] ^= 1;
     writeFileSync(`${dir}/${stored}`, bytes);
     await card.getByRole("button", { name: "Download" }).click();
+    await expect(card.getByText("This file couldn't be opened.")).toBeVisible();
+
+    // Nor serve more than the message says the file holds: the answer is
+    // refused by its length before it is read.
+    bytes[100_000] ^= 1;
+    writeFileSync(`${dir}/${stored}`, Buffer.concat([bytes, Buffer.alloc(1_000)]));
+    await card.getByRole("button", { name: "Download" }).click();
+    await expect(card.getByRole("button", { name: "Downloading…" })).toHaveCount(0);
     await expect(card.getByText("This file couldn't be opened.")).toBeVisible();
   });
 

@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.AssetManager;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.util.Log;
 import android.webkit.WebResourceRequest;
@@ -71,6 +72,19 @@ final class AppWebViewClient extends BridgeWebViewClient {
     /** Whether a page at `origin` may use `resources`, the microphone and camera only (MediaRequests). */
     boolean mayCapture(String origin, String[] resources) {
         return MediaRequests.mayCapture(origin, appOrigins, resources);
+    }
+
+    /** Runs whenever a page starts loading: the page before it is gone. */
+    private Runnable pageStarted = () -> {};
+
+    void onPageStart(Runnable run) {
+        pageStarted = run;
+    }
+
+    @Override
+    public void onPageStarted(WebView view, String url, Bitmap favicon) {
+        super.onPageStarted(view, url, favicon);
+        pageStarted.run();
     }
 
     /** Lets the view show app pages on `url`'s server: a page the app itself opens. */

@@ -1912,9 +1912,24 @@ function Conversation({
     end.current?.scrollIntoView({ block: "end" });
   }, [messages.length, pending.length]);
 
+  /// Sent once its files finish uploading.
+  const [waiting, setWaiting] = useState(false);
+
+  useEffect(() => {
+    if (waiting && !uploading) send();
+  }, [waiting, uploading]);
+
   function send() {
     const text = draft.trim();
-    if ((!text && files.length === 0) || uploading) return;
+    if (!text && files.length === 0) {
+      setWaiting(false);
+      return;
+    }
+    if (uploading) {
+      setWaiting(true);
+      return;
+    }
+    setWaiting(false);
     setDraft("");
     setFileProblem(null);
     void client.request({ op: "send", channel: channel.id, text, conversation, files: files.map((f) => f.id) });
@@ -1945,7 +1960,11 @@ function Conversation({
     attach(event.clipboardData.files);
   }
 
-  function onDrop(event: DragEvent<HTMLDivElement>) {
+  function onDragOver(event: DragEvent<HTMLElement>) {
+    if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+  }
+
+  function onDrop(event: DragEvent<HTMLElement>) {
     if (event.dataTransfer.files.length === 0) return;
     event.preventDefault();
     attach(event.dataTransfer.files);
@@ -1985,9 +2004,7 @@ function Conversation({
         className="messages"
         role="log"
         aria-label={`Messages in ${title ?? channel.name}`}
-        onDragOver={(e) => {
-          if (e.dataTransfer.types.includes("Files")) e.preventDefault();
-        }}
+        onDragOver={onDragOver}
         onDrop={onDrop}
       >
         {messages.length === 0 && pending.length === 0 && (
@@ -2063,6 +2080,8 @@ function Conversation({
           e.preventDefault();
           send();
         }}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
       >
         {mayAttach && (
           <>
@@ -2101,9 +2120,9 @@ function Conversation({
         <button
           className="primary"
           type="submit"
-          disabled={!channel.canSend || uploading || (!draft.trim() && files.length === 0)}
+          disabled={!channel.canSend || waiting || (!draft.trim() && files.length === 0)}
         >
-          {uploading ? "Uploading…" : "Send"}
+          {waiting ? "Sending after upload…" : "Send"}
         </button>
       </form>
     </>
@@ -2142,13 +2161,14 @@ function MessageRow({
           </div>
         )}
         {message.text && <p>{message.text}</p>}
-        {message.attachments.map((a) =>
-          shownInline(a.type, a.size) ? (
-            <AttachedImage key={a.blob} file={a} where={where} />
+        {message.attachments.map((a, index) => {
+          const ref = { where, channel: message.channel, message: message.id, index };
+          return shownInline(a.type, a.size) ? (
+            <AttachedImage key={index} file={a} at={ref} />
           ) : (
-            <AttachedFile key={a.blob} file={a} where={where} />
-          ),
-        )}
+            <AttachedFile key={index} file={a} at={ref} />
+          );
+        })}
         {message.invalidState && (
           <small className="warning">Sent with an invalid community state</small>
         )}
@@ -2162,17 +2182,35 @@ function MessageRow({
   );
 }
 
-/// Opened files' object URLs, by blob, kept while the page lives so a
-/// message shown again doesn't fetch its image again.
-const opened = new Map<string, Promise<string>>();
+/// Where a file is: its message's place, and its place in the message.
+interface FileRef {
+  where: string;
+  channel: number;
+  message: number;
+  index: number;
+}
 
-function openedUrl(where: string, blob: string): Promise<string> {
-  let url = opened.get(blob);
-  if (!url) {
-    url = client.request<Blob>({ op: "openFile", where, blob }).then((b) => URL.createObjectURL(b));
+/// Images opened, newest last: their object URLs, kept so a message shown
+/// again doesn't fetch its image again, at most `OPENED_MAX` of them (an
+/// image already shown stays shown once its URL is let go).
+const opened = new Map<string, Promise<string>>();
+const OPENED_MAX = 40;
+
+function openedUrl(at: FileRef): Promise<string> {
+  const key = `${at.where}|${at.channel}|${at.message}|${at.index}`;
+  let url = opened.get(key);
+  if (url) {
+    opened.delete(key);
+  } else {
+    url = client.request<Blob>({ op: "openFile", ...at }).then((b) => URL.createObjectURL(b));
     // A failure is tried again next time.
-    url.catch(() => opened.delete(blob));
-    opened.set(blob, url);
+    url.catch(() => opened.delete(key));
+  }
+  opened.set(key, url);
+  for (const [old, oldUrl] of opened) {
+    if (opened.size <= OPENED_MAX) break;
+    opened.delete(old);
+    oldUrl.then((u) => URL.revokeObjectURL(u), () => {});
   }
   return url;
 }
@@ -2184,35 +2222,48 @@ function size(bytes: number): string {
   return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
 }
 
-function AttachedImage({ file, where }: { file: FileInfo; where: string }) {
+/// An image, fetched once its place in the conversation scrolls into view.
+function AttachedImage({ file, at }: { file: FileInfo; at: FileRef }) {
   const [url, setUrl] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [seen, setSeen] = useState(false);
+  const box = useRef<HTMLElement>(null);
   useEffect(() => {
+    const element = box.current;
+    if (!element || seen) return;
+    const watch = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) setSeen(true);
+    });
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, [seen]);
+  useEffect(() => {
+    if (!seen) return;
     let live = true;
-    openedUrl(where, file.blob).then(
+    openedUrl(at).then(
       (u) => live && setUrl(u),
       (e: unknown) => live && setProblem(e instanceof Error ? e.message : String(e)),
     );
     return () => {
       live = false;
     };
-  }, [where, file.blob]);
-  if (problem) return <AttachedFile file={file} where={where} problem={problem} />;
+  }, [seen, at.where, at.channel, at.message, at.index]);
+  if (problem) return <AttachedFile file={file} at={at} problem={problem} />;
   return (
-    <figure className="attachment image">
+    <figure className="attachment image" ref={box}>
       {url ? <img src={url} alt={file.name} /> : <div className="image-placeholder muted">Loading {file.name}…</div>}
     </figure>
   );
 }
 
-function AttachedFile({ file, where, problem }: { file: FileInfo; where: string; problem?: string }) {
+function AttachedFile({ file, at, problem }: { file: FileInfo; at: FileRef; problem?: string }) {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<string | null>(problem ?? null);
   async function download() {
     setBusy(true);
     setFailed(null);
     try {
-      const blob = await client.request<Blob>({ op: "openFile", where, blob: file.blob });
+      const blob = await client.request<Blob>({ op: "openFile", ...at });
       await saveFile(blob, file.name);
     } catch (e) {
       setFailed(e instanceof Error ? e.message : String(e));
@@ -2235,20 +2286,27 @@ function AttachedFile({ file, where, problem }: { file: FileInfo; where: string;
 
 /// The Android app's bridge for saving files into Downloads, whose WebView
 /// ignores download links: a save opened by name and type, written in
-/// chunks of at most 1 MB as base64, then finished or aborted.
+/// pieces of at most 1 MB as base64, then finished or aborted. Each call
+/// answers what it gives, or "!" and why it failed.
 interface SaveBridge {
   open(name: string, type: string): string;
-  write(handle: string, base64: string): void;
+  write(handle: string, base64: string): string;
   finish(handle: string): string;
   abort(handle: string): void;
 }
 
 const SAVE_PIECE = 1_000_000;
 
+/// A bridge answer, or what it says went wrong as an error.
+function bridged(answer: string): string {
+  if (answer.startsWith("!")) throw new Error(answer.slice(1));
+  return answer;
+}
+
 async function saveFile(blob: Blob, name: string): Promise<void> {
   const bridge = (globalThis as { comvoipFiles?: SaveBridge }).comvoipFiles;
   if (bridge) {
-    const handle = bridge.open(name, blob.type || "application/octet-stream");
+    const handle = bridged(bridge.open(name, blob.type || "application/octet-stream"));
     try {
       for (let at = 0; at < blob.size; at += SAVE_PIECE) {
         const bytes = new Uint8Array(await blob.slice(at, at + SAVE_PIECE).arrayBuffer());
@@ -2256,14 +2314,13 @@ async function saveFile(blob: Blob, name: string): Promise<void> {
         for (let i = 0; i < bytes.length; i += 0x8000) {
           text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
         }
-        bridge.write(handle, btoa(text));
+        bridged(bridge.write(handle, btoa(text)));
       }
+      alertSaved(bridged(bridge.finish(handle)));
     } catch (e) {
       bridge.abort(handle);
       throw e;
     }
-    const where = bridge.finish(handle);
-    alertSaved(where);
     return;
   }
   const url = URL.createObjectURL(blob);

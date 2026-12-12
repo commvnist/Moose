@@ -482,7 +482,7 @@ impl Media {
                AND complete AND NOT doomed AND message IS NOT NULL",
         )
         .bind(id.as_slice())
-        .bind(sha256(&secret))
+        .bind(comvoip_core::attachment::read_hash(&secret).as_slice())
         .fetch_optional(&self.pool)
         .await;
         match served {

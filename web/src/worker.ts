@@ -51,6 +51,7 @@ import init, {
 } from "./wasm/comvoip_wasm.js";
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
 import { UNOPENABLE, openFile, putSealed, sealFile } from "./files";
+import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import type {
   ConversationCall,
   Admission,
@@ -501,7 +502,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         uploadAnswered(c.host, event);
         break;
       case "message":
-        addMessage(screen, event);
+        addMessage(screen, event, c.host);
         if (!event.history && c.host !== active && event.sender !== screen.view?.me) c.unread = true;
         changed = true;
         break;
@@ -549,9 +550,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         }
         screen.notice = event.message;
         screen.failures += 1;
-        if (event.channel !== null) {
-          for (const p of screen.pending) if (p.channel === event.channel) p.failed = true;
-        }
+        if (event.channel !== null) sendFailed(screen, event.channel);
         changed = true;
         break;
       case "notice":
@@ -623,10 +622,21 @@ function notice(
 function addMessage(
   screen: Pick<Screen, "messages" | "pending"> & { view: View | null },
   m: Omit<ChatMessage, "attachments"> & { attachments: ArrivedFile[] },
+  where: string,
 ) {
   const list = (screen.messages[m.channel] ??= []);
   if (list.some((x) => x.id === m.id)) return;
-  for (const a of m.attachments) fileSecrets.set(a.blob, { readSecret: a.readSecret, key: a.key, type: a.type, size: a.size });
+  // Kept by the message that carries them, so another message naming the
+  // same file with other secrets changes nothing of this one's.
+  m.attachments.forEach((a, index) =>
+    fileSecrets.set(where, m.channel, m.id, index, {
+      blob: a.blob,
+      readSecret: a.readSecret,
+      key: a.key,
+      type: a.type,
+      size: a.size,
+    }),
+  );
   const message: ChatMessage = {
     id: m.id,
     channel: m.channel,
@@ -644,7 +654,10 @@ function addMessage(
     const p = screen.pending.findIndex(
       (x) => x.channel === m.channel && x.text === m.text && x.files.length === m.attachments.length,
     );
-    if (p >= 0) screen.pending.splice(p, 1);
+    if (p >= 0) {
+      pendingBlobs.delete(screen.pending[p].key);
+      screen.pending.splice(p, 1);
+    }
   }
 }
 
@@ -807,7 +820,25 @@ type ArrivedFile = FileInfo & { readSecret: string; key: string };
 
 /// The secrets of each file messages shown carry, by blob; they stay in
 /// this worker, and the page names a file by its blob alone.
-const fileSecrets = new Map<string, { readSecret: string; key: string; type: string; size: number }>();
+const fileSecrets = new FileSecrets();
+
+/// The uploads each pending message carries, by its key, so a send the
+/// server refuses gives them up rather than leaving them counted.
+const pendingBlobs = new Map<number, { where: string; blobs: string[] }>();
+
+/// Marks `channel`'s pending messages as not sent, giving up their files.
+function sendFailed(screen: { pending: PendingMessage[] }, channel: number) {
+  for (const p of screen.pending) {
+    if (p.channel !== channel) continue;
+    p.failed = true;
+    const kept = pendingBlobs.get(p.key);
+    pendingBlobs.delete(p.key);
+    const target = kept && sessionOf(kept.where);
+    if (!kept || !target) continue;
+    for (const blob of kept.blobs) target.session.remove_upload(blob, Date.now());
+    target.flush();
+  }
+}
 
 /// A file in a composer: `where` is the server's host or the
 /// conversation's key.
@@ -907,11 +938,18 @@ async function upload(u: Upload, file: File) {
       uploadWaits.set(`${u.where}#${handle}`, resolve),
     );
     target.flush();
-    const [answer, sealed] = await Promise.all([answered, sealFile(file, u.key)]);
+    // Sealed only once the server takes it, so a file over the limit is
+    // refused before any of it is read.
+    const answer = await answered;
     if ("message" in answer) throw new Error(answer.message);
     u.blob = answer.blob;
     if (!uploads.has(u.id)) {
       // Removed while the server made room for it.
+      removeBlob(u);
+      return;
+    }
+    const sealed = await sealFile(file, u.key);
+    if (!uploads.has(u.id)) {
       removeBlob(u);
       return;
     }
@@ -957,14 +995,17 @@ function removeBlob(u: Upload) {
   target.flush();
 }
 
-/// Fetches and opens the file `blob` a message shown at `where` carries.
-async function fetchFile(where: string, blob: string): Promise<Blob> {
-  const f = fileSecrets.get(blob);
+/// Fetches and opens file `index` of message `message` shown at `where`.
+/// The server's answer must be the sealed size of the size the sender
+/// gave, so a file can't be larger than its message says (an image shown
+/// unasked is at most 20 MB), and no more than that is read.
+async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
+  const f = fileSecrets.get(where, channel, message, index);
   const host = where.includes("/") ? where.slice(0, where.lastIndexOf("/")) : where;
   if (!f) throw new Problem(UNOPENABLE);
   let response: Response;
   try {
-    response = await fetch(`${originOf(host)}/v1/media/${hexOf(blob)}`, {
+    response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}`, {
       headers: { authorization: `Bearer ${f.readSecret}` },
       cache: "no-store",
     });
@@ -973,7 +1014,12 @@ async function fetchFile(where: string, blob: string): Promise<Blob> {
   }
   if (response.status === 404) throw new Problem("This file is no longer available.");
   if (!response.ok) throw new Problem(`The server answered ${response.status}.`);
-  const sealed = new Uint8Array(await response.arrayBuffer());
+  let sealed: Uint8Array;
+  try {
+    sealed = await readSealed(response, attachment_sealed_len(f.size));
+  } catch (e) {
+    throw new Problem(e instanceof WrongLength ? UNOPENABLE : "The download was cut off. Try again.");
+  }
   try {
     return openFile(sealed, f.key, shownInline(f.type, f.size) ? f.type : "application/octet-stream");
   } catch {
@@ -1123,7 +1169,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         uploadAnswered(s.key, event);
         break;
       case "message":
-        addMessage(screen, event);
+        addMessage(screen, event, s.key);
         if (!event.history && event.sender !== screen.view?.me && !(atHome && selected === s.key)) s.unread = true;
         changed = true;
         break;
@@ -1137,9 +1183,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "admissionRefused":
         screen.notice = event.message;
         screen.failures += 1;
-        if (event.type === "failed" && event.channel !== null) {
-          for (const p of screen.pending) if (p.channel === event.channel) p.failed = true;
-        }
+        if (event.type === "failed" && event.channel !== null) sendFailed(screen, event.channel);
         changed = true;
         break;
       case "notice":
@@ -3485,6 +3529,7 @@ async function serve(request: Request): Promise<unknown> {
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
       for (const u of files) uploads.delete(u.id);
+      if (files.length > 0) pendingBlobs.set(pending.key, { where, blobs: files.map((u) => u.blob!) });
       target.screen.pending.push(pending);
       target.screen.notice = null;
       target.session.send_message(request.channel, text, attachments, Date.now());
@@ -3501,7 +3546,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "openFile":
-      return fetchFile(request.where, request.blob);
+      return fetchFile(request.where, request.channel, request.message, request.index);
     case "home": {
       atHome = true;
       homeNotice = null;

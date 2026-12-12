@@ -93,6 +93,12 @@ final class Saves {
         if (target != null) target.abort();
     }
 
+    /** Gives up every open save: the page that opened them is gone. */
+    synchronized void abortAll() {
+        for (Target target : open.values()) target.abort();
+        open.clear();
+    }
+
     private Target target(String handle) throws IOException {
         Target target = open.get(handle);
         if (target == null) throw new IOException("No such save.");
