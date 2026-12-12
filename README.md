@@ -1,0 +1,216 @@
+# ComVOIP
+
+ComVOIP is a self-hostable voice and text chat platform in which every
+message, file and call is end-to-end encrypted: the people who run a server
+can't read or hear what its members say. Anyone with a Linux machine and a
+domain name can run a server with one command, and one account can join any
+number of servers run by different people.
+
+It has a web app, a desktop app (Windows, macOS and Linux, built with
+Electron) and an Android app (built with Capacitor). The server, `comvoipd`,
+is written in Rust and runs beside PostgreSQL, Valkey, LiveKit (for calls)
+and Caddy (for HTTPS).
+
+## Features
+
+- **One account, many servers.** Your account lives on a home server. Join
+  communities on other servers from an invite link with the same account;
+  your list of servers is saved and appears on every device you sign in on.
+- **Communities.** Text and voice channels, categories that group them,
+  roles, per-channel permissions by role and member, and a member list
+  grouped by role that shows who is online.
+- **Moderation.** Invite links with an optional expiry and use limit, kick,
+  ban, timeout, deleting others' messages, and an audit log.
+- **Friends.** Add a friend on any server by their address
+  (`name@chat.example`), then message them and call them. Group
+  conversations hold up to 10 people.
+- **Calls.** Voice and camera calls in voice channels and in conversations,
+  with a ring for people not yet in the call.
+- **Files.** Attach files of up to 100 MB (the server's owner can change the
+  limit); images show in the message.
+- **Sign-up in one step.** A new user opens an invite link, types a display
+  name and approves a passkey prompt (or chooses a password where the
+  browser has no suitable passkey support).
+- **Devices and recovery.** Sign in on another device with your passkey or
+  password, or link one by QR code from a signed-in device. Remove a lost
+  device, change your account's keys with your recovery key, and move your
+  account to another server you belong to.
+- **Offline start.** The web app opens with no network from its saved state.
+
+## Install a server
+
+You need a Linux server with Docker (with the Compose plugin) and `curl`,
+and a domain name whose DNS record points at the server. Ports 80 and 443
+must be open, and TCP 7881 and UDP 7882 for calls. Then run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
+```
+
+The script checks that `chat.example.org` reaches this machine and that the
+ports are free, generates the server's secrets, starts the server with an
+HTTPS certificate, and prints a link. Open that link to become the server's
+owner. If something is missing (Docker, DNS, a free port), it says what and
+stops before starting anything.
+
+To update:
+
+```sh
+sudo sh /opt/comvoip/install.sh --update
+```
+
+The server runs the image `ghcr.io/commvnist/comvoip:latest` by default.
+To stay on one release instead, see
+[Pinning a release](docs/self-hosting.md#pinning-a-release).
+
+[docs/self-hosting.md](docs/self-hosting.md) covers the rest: servers
+behind a DNS proxy such as Cloudflare's, where data lives and what to back
+up, file limits, and running several server processes.
+
+## Use the apps
+
+- **Web.** Every server serves the web app at its own address, such as
+  `https://chat.example.org`.
+  - As the server's owner, open the link the install printed, then name
+    your community and yourself. Use **Invite people** to make invite links.
+  - As a new user, open an invite link, type what people should call you,
+    and approve the passkey prompt. That server becomes your home.
+  - Already have an account on another server? On the invite page, enter
+    your address (`you@your.server`); you join from your own server's app.
+  - Add a friend by their address under **Home**; join more servers with
+    **Add a server**.
+- **Desktop.** On first start, paste an invite link or your server's setup
+  link. **File › Open Invite Link…** adds another, and the **File** menu
+  switches between servers. See [desktop/README.md](desktop/README.md).
+- **Android.** On first start, paste an invite link or your server's setup
+  link, or share an invite link to ComVOIP from another app. Long-press the
+  app icon for **Servers and invites**. See
+  [android/README.md](android/README.md).
+
+The desktop and Android apps sign in with a password; passkeys are web
+only for now. No signed desktop or Android builds are published yet: build
+them from source as their READMEs describe. Each push that changes the apps
+builds a debug Android APK as the `comvoip-android-debug` artifact of the
+`apps` workflow.
+
+## Build and test from source
+
+The repository uses SHA-256 object names; Git 2.29 or later clones it:
+
+```sh
+git clone https://github.com/commvnist/ComVOIP
+cd ComVOIP
+```
+
+You need Rust 1.97 with `rustfmt`, `clippy` and the
+`wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version
+`Cargo.lock` pins (0.2.130), and Node 22 (Node 24 for the Android app).
+The browser and desktop tests also need `psql` (PostgreSQL's client).
+These are the commands CI runs ([.github/workflows](.github/workflows)).
+
+### Rust workspace
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p comvoip-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+cargo test --workspace --locked
+```
+
+The server's tests need a PostgreSQL that may create databases, a Valkey,
+and the `livekit-server` binary at the version
+[deploy/compose.yaml](deploy/compose.yaml) names. With Docker,
+`scripts/test-db.sh` starts throwaway PostgreSQL and Valkey containers and
+prints the variables for them, and the LiveKit binary can be copied out of
+its image:
+
+```sh
+eval "$(scripts/test-db.sh)"
+image="livekit/livekit-server:$(sed -n 's|^ *image: livekit/livekit-server:||p' deploy/compose.yaml)"
+docker pull -q "$image"
+id="$(docker create "$image")" && docker cp "$id:/livekit-server" /tmp/livekit-server && docker rm "$id"
+export COMVOIP_TEST_LIVEKIT=/tmp/livekit-server
+cargo test --workspace --locked
+```
+
+### Web app
+
+```sh
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+cargo build --locked -p comvoip-server
+cd web
+npm ci --ignore-scripts
+npx playwright install --with-deps chromium
+npm run build
+COMVOIP_TEST_DATABASE_URL=postgres://… COMVOIP_TEST_LIVEKIT=/tmp/livekit-server npm test
+```
+
+See [web/README.md](web/README.md) for what the browser tests start and
+for `npm run dev`.
+
+### Desktop and Android apps
+
+Build the web app's packages first (`cd web && npm ci --ignore-scripts`),
+then follow [desktop/README.md](desktop/README.md) and
+[android/README.md](android/README.md). CI runs:
+
+```sh
+# desktop/, after building the server and the web app
+npm ci --ignore-scripts && node node_modules/electron/install.js
+npm run web && npx tsc -p . && xvfb-run -a npm test
+
+# android/ (Node 24, Java 21, the Android SDK)
+npm ci --ignore-scripts && npm run web && npx cap sync android
+cd native && ./gradlew --no-daemon testDebugUnitTest assembleDebug
+```
+
+### Server image and install test
+
+```sh
+docker build -f deploy/Dockerfile -t comvoip .
+cargo build --release --locked -p comvoip-server
+sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
+```
+
+`scripts/install-test.sh` installs a server on this machine as a
+self-hoster would, from this checkout, checks it, and removes it again. It
+needs root and free ports 80, 443, 7881 and UDP 7882.
+
+## Security model
+
+- **Messages and files** are encrypted on the device with MLS (RFC 9420,
+  OpenMLS, with the hybrid post-quantum X-Wing ciphersuite). Files are
+  sealed with a key of their own that travels inside the encrypted message.
+  Servers store and forward ciphertext only.
+- **Who can read** is decided by a log of community changes that members
+  sign, which the server and every app replay with the same code. A server
+  can't make itself or anyone else a reader, and apps detect a server that
+  hides changes from them. Members allowed to read history get it from
+  other members' devices, not from the server.
+- **Calls** go through LiveKit, which forwards frames it can't decrypt: each
+  call has its own MLS group, and frame keys come from it.
+- **Accounts** sign in with a passkey or an OPAQUE password, so the server
+  never learns either. Keys live only on your devices and in a vault
+  encrypted under them; a recovery key lets you replace keys a thief holds.
+- **App code.** A browser runs the code its server serves, so you trust
+  your home server's web app. The desktop and Android apps carry their own
+  copy of the app and never load code from a server.
+- **What servers see.** A server sees membership, timing, message and file
+  sizes, and the IP addresses of the devices that connect to it. LiveKit
+  sees who is in which call.
+
+The design and its threat model are in
+[docs/design/0001-architecture-services-and-ux.md](docs/design/0001-architecture-services-and-ux.md),
+and the decisions behind it in [docs/adr](docs/adr).
+
+## Changes
+
+See [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+ComVOIP is free software, licensed under the GNU Affero General Public
+License, version 3 or (at your option) any later version
+(`AGPL-3.0-or-later`). If you run a modified version for others over a
+network, you must offer them its source. See [LICENSE](LICENSE).
