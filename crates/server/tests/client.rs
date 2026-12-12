@@ -1308,6 +1308,98 @@ async fn text_for_a_voice_channel_is_refused() {
 }
 
 #[tokio::test]
+async fn files_sent_with_a_message_reach_another_member_sealed() {
+    use comvoip_core::attachment;
+    use sha2::{Digest, Sha256};
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let plain: Vec<u8> = (0..70_000u32).map(|i| (i * 7) as u8).collect();
+    let key = [9u8; 32];
+    let secret = [5u8; 32];
+    let sealed = attachment::seal(&key, &plain);
+    let handle = owner_peer.engine.create_upload(
+        general,
+        sealed.len() as u64,
+        Sha256::digest(secret).to_vec(),
+        now_ms(),
+    );
+    let Event::UploadReady { blob, token, .. } = owner_peer
+        .until(|e| matches!(e, Event::UploadReady { handle: h, .. } if *h == handle))
+        .await
+    else {
+        unreachable!()
+    };
+    let url = format!(
+        "http://{}/v1/media/{}",
+        server.addr,
+        blob.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let put = reqwest::Client::new()
+        .put(&url)
+        .bearer_auth(&token)
+        .body(sealed.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status().as_u16(), 204);
+    let sent = pb::Attachment {
+        blob: blob.clone(),
+        read_secret: secret.to_vec(),
+        key: key.to_vec(),
+        name: "notes.bin".into(),
+        r#type: "application/octet-stream".into(),
+        size: plain.len() as u64,
+    };
+    owner_peer
+        .engine
+        .send_message(general, "", vec![sent.clone()], now_ms());
+    let Event::Message(m) = alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| matches!(e, Event::Message(m) if !m.attachments.is_empty())),
+    )
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(m.text, "");
+    assert_eq!(m.attachments, vec![sent]);
+    let got = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth({
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status().as_u16(), 200);
+    let opened = attachment::open(&key, &got.bytes().await.unwrap()).unwrap();
+    assert!(opened == plain, "the file came back changed");
+    // The key travels only inside the sealed text: no stored envelope
+    // holds it in the clear.
+    let envelopes: Vec<Vec<u8>> = sqlx::query_scalar("SELECT envelope FROM messages")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert!(!envelopes.is_empty());
+    assert!(
+        envelopes.iter().all(|e| !e.windows(32).any(|w| w == key)),
+        "a stored envelope holds the file key in the clear"
+    );
+}
+
+#[tokio::test]
+async fn an_upload_asked_for_as_the_connection_drops_is_refused_rather_than_left_waiting() {
+    let (_server, _owner, mut owner_peer, general) = set_up().await;
+    let handle = owner_peer
+        .engine
+        .create_upload(general, 100, vec![0; 32], now_ms());
+    owner_peer.engine.disconnected();
+    owner_peer
+        .until(|e| matches!(e, Event::UploadRefused { handle: h, .. } if *h == handle))
+        .await;
+}
+
+#[tokio::test]
 async fn a_listed_device_that_connects_later_is_added_and_reads_what_follows() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     let alice = Person::new();

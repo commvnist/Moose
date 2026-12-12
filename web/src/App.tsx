@@ -1,4 +1,14 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { Calls, type CallState } from "./call";
 import { Client, WorkerError } from "./client";
 import { Cancelled, NoPrf, makePasskey, passkeysLikely, usePasskey } from "./passkey";
@@ -19,10 +29,12 @@ import {
   type Community,
 } from "./Manage";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
+import { MAX_FILES, shownInline } from "./protocol";
 import type {
   Admission,
   Channel,
   ChatMessage,
+  FileInfo,
   ConversationCall,
   ConversationTab,
   HomeScreen,
@@ -1278,6 +1290,7 @@ function Chat({ screen }: { screen: Screen }) {
             key={channel.id}
             channel={channel}
             screen={screen}
+            where={screen.host}
             members={members}
             onMembers={() => setOpen({ dialog: "members" })}
           />
@@ -1864,6 +1877,7 @@ function time(seconds: number): string {
 function Conversation({
   channel,
   screen,
+  where,
   members,
   onMembers,
   conversation,
@@ -1871,7 +1885,9 @@ function Conversation({
   call,
 }: {
   channel: Channel;
-  screen: Pick<Screen, "messages" | "pending" | "ready" | "banner" | "notice">;
+  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "banner" | "notice">;
+  /// The server's host, or the conversation's key: where its files live.
+  where: string;
   members: Map<string, Member>;
   onMembers?: () => void;
   /// A conversation's key, when this is one rather than a community's channel.
@@ -1883,9 +1899,14 @@ function Conversation({
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
+  const files = screen.uploads.filter((u) => u.channel === channel.id);
+  const uploading = files.some((u) => !u.ready);
   const [draft, setDraft] = useState("");
+  const [fileProblem, setFileProblem] = useState<string | null>(null);
   const end = useRef<HTMLDivElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
   const ready = screen.ready.includes(channel.id);
+  const mayAttach = channel.canSend && channel.canAttach;
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
@@ -1893,9 +1914,41 @@ function Conversation({
 
   function send() {
     const text = draft.trim();
-    if (!text) return;
+    if ((!text && files.length === 0) || uploading) return;
     setDraft("");
-    void client.request({ op: "send", channel: channel.id, text, conversation });
+    setFileProblem(null);
+    void client.request({ op: "send", channel: channel.id, text, conversation, files: files.map((f) => f.id) });
+  }
+
+  function attach(list: FileList | File[]) {
+    const chosen = [...list];
+    if (chosen.length === 0) return;
+    if (!mayAttach) {
+      setFileProblem("You can't attach files here.");
+      return;
+    }
+    if (files.length + chosen.length > MAX_FILES) {
+      setFileProblem(`Send up to ${MAX_FILES} files at once.`);
+      return;
+    }
+    setFileProblem(null);
+    for (const file of chosen) {
+      client
+        .request({ op: "attach", channel: channel.id, conversation, file })
+        .catch((e: unknown) => setFileProblem(e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (event.clipboardData.files.length === 0) return;
+    event.preventDefault();
+    attach(event.clipboardData.files);
+  }
+
+  function onDrop(event: DragEvent<HTMLDivElement>) {
+    if (event.dataTransfer.files.length === 0) return;
+    event.preventDefault();
+    attach(event.dataTransfer.files);
   }
 
   function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -1928,7 +1981,15 @@ function Conversation({
         )}
       </header>
       {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
-      <div className="messages" role="log" aria-label={`Messages in ${title ?? channel.name}`}>
+      <div
+        className="messages"
+        role="log"
+        aria-label={`Messages in ${title ?? channel.name}`}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+        }}
+        onDrop={onDrop}
+      >
         {messages.length === 0 && pending.length === 0 && (
           <div className="empty">
             {ready
@@ -1942,13 +2003,19 @@ function Conversation({
             message={m}
             previous={messages[i - 1]}
             members={members}
+            where={where}
             onDelete={channel.canManageMessages ? () => deleteMessage(m, label(members.get(m.sender))) : undefined}
           />
         ))}
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
             <div className="body">
-              <p>{p.text}</p>
+              {p.text && <p>{p.text}</p>}
+              {p.files.map((name, i) => (
+                <p key={i} className="file-name muted">
+                  {name}
+                </p>
+              ))}
               <small className="muted">{p.failed ? "Not sent" : "Sending…"}</small>
             </div>
           </div>
@@ -1965,6 +2032,31 @@ function Conversation({
           {screen.notice}
         </p>
       )}
+      {fileProblem && (
+        <p className="notice" role="alert">
+          {fileProblem}
+        </p>
+      )}
+      {files.length > 0 && (
+        <ul className="uploads" aria-label="Files to send">
+          {files.map((f) => (
+            <li key={f.id} className="upload">
+              <span className="file-name">{f.name}</span>
+              <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />
+              <small className="muted">{f.ready ? "Ready" : `${Math.floor((100 * f.sent) / Math.max(1, f.total))}%`}</small>
+              <button
+                type="button"
+                className="icon-button small"
+                aria-label={`Remove ${f.name}`}
+                title="Remove"
+                onClick={() => void client.request({ op: "unattach", id: f.id })}
+              >
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       <form
         className="composer"
         onSubmit={(e) => {
@@ -1972,18 +2064,46 @@ function Conversation({
           send();
         }}
       >
+        {mayAttach && (
+          <>
+            <button
+              type="button"
+              className="icon-button attach"
+              aria-label="Attach files"
+              title="Attach files"
+              onClick={() => picker.current?.click()}
+            >
+              +
+            </button>
+            <input
+              ref={picker}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                attach(e.target.files ?? []);
+                e.target.value = "";
+              }}
+            />
+          </>
+        )}
         <textarea
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKey}
+          onPaste={onPaste}
           placeholder={channel.canSend ? `Message ${title ?? `#${channel.name}`}` : "You can't send messages here"}
           disabled={!channel.canSend}
           rows={1}
           aria-label={`Message ${title ?? `#${channel.name}`}`}
           maxLength={4000}
         />
-        <button className="primary" type="submit" disabled={!channel.canSend || !draft.trim()}>
-          Send
+        <button
+          className="primary"
+          type="submit"
+          disabled={!channel.canSend || uploading || (!draft.trim() && files.length === 0)}
+        >
+          {uploading ? "Uploading…" : "Send"}
         </button>
       </form>
     </>
@@ -1999,11 +2119,13 @@ function MessageRow({
   message,
   previous,
   members,
+  where,
   onDelete,
 }: {
   message: ChatMessage;
   previous: ChatMessage | undefined;
   members: Map<string, Member>;
+  where: string;
   onDelete?: () => void;
 }) {
   const sender = members.get(message.sender);
@@ -2019,7 +2141,14 @@ function MessageRow({
             <time className="muted">{time(message.serverTime)}</time>
           </div>
         )}
-        <p>{message.text}</p>
+        {message.text && <p>{message.text}</p>}
+        {message.attachments.map((a) =>
+          shownInline(a.type, a.size) ? (
+            <AttachedImage key={a.blob} file={a} where={where} />
+          ) : (
+            <AttachedFile key={a.blob} file={a} where={where} />
+          ),
+        )}
         {message.invalidState && (
           <small className="warning">Sent with an invalid community state</small>
         )}
@@ -2031,6 +2160,130 @@ function MessageRow({
       )}
     </div>
   );
+}
+
+/// Opened files' object URLs, by blob, kept while the page lives so a
+/// message shown again doesn't fetch its image again.
+const opened = new Map<string, Promise<string>>();
+
+function openedUrl(where: string, blob: string): Promise<string> {
+  let url = opened.get(blob);
+  if (!url) {
+    url = client.request<Blob>({ op: "openFile", where, blob }).then((b) => URL.createObjectURL(b));
+    // A failure is tried again next time.
+    url.catch(() => opened.delete(blob));
+    opened.set(blob, url);
+  }
+  return url;
+}
+
+function size(bytes: number): string {
+  if (bytes < 1000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
+  if (bytes < 1_000_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
+}
+
+function AttachedImage({ file, where }: { file: FileInfo; where: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    openedUrl(where, file.blob).then(
+      (u) => live && setUrl(u),
+      (e: unknown) => live && setProblem(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [where, file.blob]);
+  if (problem) return <AttachedFile file={file} where={where} problem={problem} />;
+  return (
+    <figure className="attachment image">
+      {url ? <img src={url} alt={file.name} /> : <div className="image-placeholder muted">Loading {file.name}…</div>}
+    </figure>
+  );
+}
+
+function AttachedFile({ file, where, problem }: { file: FileInfo; where: string; problem?: string }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(problem ?? null);
+  async function download() {
+    setBusy(true);
+    setFailed(null);
+    try {
+      const blob = await client.request<Blob>({ op: "openFile", where, blob: file.blob });
+      await saveFile(blob, file.name);
+    } catch (e) {
+      setFailed(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="attachment file">
+      <div>
+        <span className="file-name">{file.name}</span> <small className="muted">{size(file.size)}</small>
+        {failed && <small className="error"> {failed}</small>}
+      </div>
+      <button type="button" onClick={() => void download()} disabled={busy}>
+        {busy ? "Downloading…" : "Download"}
+      </button>
+    </div>
+  );
+}
+
+/// The Android app's bridge for saving files into Downloads, whose WebView
+/// ignores download links: a save opened by name and type, written in
+/// chunks of at most 1 MB as base64, then finished or aborted.
+interface SaveBridge {
+  open(name: string, type: string): string;
+  write(handle: string, base64: string): void;
+  finish(handle: string): string;
+  abort(handle: string): void;
+}
+
+const SAVE_PIECE = 1_000_000;
+
+async function saveFile(blob: Blob, name: string): Promise<void> {
+  const bridge = (globalThis as { comvoipFiles?: SaveBridge }).comvoipFiles;
+  if (bridge) {
+    const handle = bridge.open(name, blob.type || "application/octet-stream");
+    try {
+      for (let at = 0; at < blob.size; at += SAVE_PIECE) {
+        const bytes = new Uint8Array(await blob.slice(at, at + SAVE_PIECE).arrayBuffer());
+        let text = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        bridge.write(handle, btoa(text));
+      }
+    } catch (e) {
+      bridge.abort(handle);
+      throw e;
+    }
+    const where = bridge.finish(handle);
+    alertSaved(where);
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // The browser has taken the file by then; long enough for a slow one.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function alertSaved(where: string) {
+  const note = document.createElement("div");
+  note.className = "toast";
+  note.setAttribute("role", "status");
+  note.textContent = `Saved to ${where}`;
+  document.body.append(note);
+  setTimeout(() => note.remove(), 4000);
 }
 
 function HomeIcon() {
@@ -2155,6 +2408,7 @@ function ConversationPane({
       key={conversation.key}
       channel={plain}
       screen={conversation}
+      where={conversation.key}
       members={members}
       conversation={conversation.key}
       title={conversation.name}

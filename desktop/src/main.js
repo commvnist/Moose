@@ -273,6 +273,15 @@ if (!app.requestSingleInstanceLock()) {
       ses.setSpellCheckerEnabled(false);
       ses.setSpellCheckerLanguages([]);
     }
+    // A file the app saves (a message's "Download") goes where the person
+    // picks in the system's save dialog, offered in their Downloads folder.
+    ses.on("will-download", (_event, item, contents) => {
+      const options = { defaultPath: path.join(app.getPath("downloads"), item.getFilename()) };
+      const owner = BrowserWindow.fromWebContents(contents);
+      const chosen = owner ? dialog.showSaveDialogSync(owner, options) : dialog.showSaveDialogSync(options);
+      if (chosen) item.setSavePath(chosen);
+      else item.cancel();
+    });
   });
   app.on("second-instance", () => {
     if (win?.isMinimized()) win.restore();

@@ -489,6 +489,106 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("heading", { name: "Book club" })).toBeVisible();
   });
 
+  test("a member sends an image and a file, and another sees the image and saves the file byte for byte", async () => {
+    // A 2x2 PNG, and a file of several sealed chunks whose last is short.
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4zwAE/xkgFAAb8gP91pbyKwAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const notes = Buffer.alloc(200_000);
+    for (let i = 0; i < notes.length; i++) notes[i] = (i * 31 + (i >> 8)) & 0xff;
+
+    // The image is dropped on the conversation and sent without text;
+    // Send waits while its upload is held back.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await owner.context().route("**/v1/media/**", async (route) => {
+      if (route.request().method() === "PUT") await held;
+      await route.continue();
+    });
+    const drop = await owner.evaluateHandle((bytes) => {
+      const data = new DataTransfer();
+      data.items.add(new File([new Uint8Array(bytes)], "cover.png", { type: "image/png" }));
+      return data;
+    }, [...png]);
+    await log(owner).dispatchEvent("drop", { dataTransfer: drop });
+    const chips = owner.getByRole("list", { name: "Files to send" });
+    await expect(chips.getByText("cover.png")).toBeVisible();
+    await expect(owner.getByRole("button", { name: "Uploading…" })).toBeDisabled();
+    await owner.getByRole("textbox", { name: "Message #general" }).press("Enter");
+    await expect(chips.getByText("cover.png")).toBeVisible();
+    release();
+    await expect(chips.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await owner.context().unroute("**/v1/media/**");
+    await owner.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(chips).toHaveCount(0);
+
+    // A file taken out of the composer before sending isn't sent.
+    let chooser = owner.waitForEvent("filechooser");
+    await owner.getByRole("button", { name: "Attach files" }).click();
+    await (await chooser).setFiles({ name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("not this one") });
+    await expect(chips.getByText("draft.txt")).toBeVisible();
+    await owner.getByRole("button", { name: "Remove draft.txt" }).click();
+    await expect(chips).toHaveCount(0);
+
+    // The file goes by the Attach button, with text, labelled as a page.
+    chooser = owner.waitForEvent("filechooser");
+    await owner.getByRole("button", { name: "Attach files" }).click();
+    await (await chooser).setFiles({ name: "notes.html", mimeType: "text/html", buffer: notes });
+    await expect(chips.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await send(owner, "the notes");
+
+    const image = log(erin).getByRole("img", { name: "cover.png" });
+    await expect(image).toBeVisible({ timeout: 30_000 });
+    // The page's security policy keeps it from fetching its own object
+    // URLs, so the image is read back by its pixels: red, then blue.
+    const pixels = await image.evaluate((img: HTMLImageElement) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const context = canvas.getContext("2d")!;
+      context.drawImage(img, 0, 0);
+      return { width: img.naturalWidth, data: [...context.getImageData(0, 0, canvas.width, canvas.height).data] };
+    });
+    expect(pixels.width).toBe(2);
+    expect(pixels.data.slice(0, 8)).toEqual([255, 0, 0, 255, 0, 0, 255, 255]);
+
+    await expect(log(erin).getByText("the notes")).toBeVisible();
+    await expect(log(erin).getByText("draft.txt")).toHaveCount(0);
+    const card = log(erin).locator(".attachment.file", { hasText: "notes.html" });
+    await expect(card.getByText("200.0 KB")).toBeVisible();
+    // Only the image types shown keep their type: a file its sender
+    // labels as a page is handed out as untyped bytes.
+    await erin.evaluate(() => {
+      const made = URL.createObjectURL;
+      const types: string[] = [];
+      (globalThis as { madeTypes?: string[] }).madeTypes = types;
+      URL.createObjectURL = (o: Blob | MediaSource) => {
+        if (o instanceof Blob) types.push(o.type);
+        return made(o);
+      };
+    });
+    const download = erin.waitForEvent("download");
+    await card.getByRole("button", { name: "Download" }).click();
+    const saved = await download;
+    expect(saved.suggestedFilename()).toBe("notes.html");
+    const got = readFileSync((await saved.path())!);
+    expect(got.length).toBe(notes.length);
+    expect(got.equals(notes)).toBe(true);
+    expect(await erin.evaluate(() => (globalThis as { madeTypes?: string[] }).madeTypes)).toEqual(["application/octet-stream"]);
+    await shot(erin, "3b-files");
+
+    // A server that changes a stored file can't pass it off as the sender's.
+    const dir = mediaDir(DB);
+    const stored = readdirSync(dir).find((name) => /^[0-9a-f]{32}$/.test(name) && readFileSync(`${dir}/${name}`).length === 200_064);
+    expect(stored).toBeTruthy();
+    const bytes = readFileSync(`${dir}/${stored}`);
+    bytes[100_000] ^= 1;
+    writeFileSync(`${dir}/${stored}`, bytes);
+    await card.getByRole("button", { name: "Download" }).click();
+    await expect(card.getByText("This file couldn't be opened.")).toBeVisible();
+  });
+
   test("a browser whose passkeys can't unlock a vault is asked for a password on the same screen, and a taken name is made unique", async ({
     browser,
   }) => {

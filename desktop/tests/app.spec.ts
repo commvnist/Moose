@@ -2,7 +2,7 @@
 // people use it, against a real server.
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
@@ -162,6 +162,33 @@ test.describe.serial("the desktop app", () => {
     await send(page, "hello from the desktop");
     await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 60_000 });
     await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
+  });
+
+  test("a file sent in a message is saved where the person picks in the save dialog", async () => {
+    const bytes = Buffer.alloc(150_000);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 13 + (i >> 9)) & 0xff;
+    await owner.page.locator('input[type="file"]').setInputFiles({ name: "minutes.pdf", mimeType: "application/pdf", buffer: bytes });
+    await expect(owner.page.getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await send(owner.page, "minutes attached");
+
+    const target = path.join(mkdtempSync(path.join(tmpdir(), "comvoip-save-")), "picked.pdf");
+    // The save dialog answers with the place the person picked, and says
+    // what it offered.
+    await erin.app.evaluate(({ dialog }, picked) => {
+      const offered: string[] = [];
+      Object.assign(globalThis, { offered });
+      dialog.showSaveDialogSync = ((...args: unknown[]) => {
+        const options = args[args.length - 1] as { defaultPath?: string };
+        offered.push(options.defaultPath ?? "");
+        return picked;
+      }) as typeof dialog.showSaveDialogSync;
+    }, target);
+    const card = log(erin.page).locator(".attachment.file", { hasText: "minutes.pdf" });
+    await card.getByRole("button", { name: "Download" }).click({ timeout: 30_000 });
+    await expect.poll(() => existsSync(target) && readFileSync(target).equals(bytes), { timeout: 30_000 }).toBe(true);
+    const offered = await erin.app.evaluate(() => (globalThis as unknown as { offered: string[] }).offered);
+    expect(offered).toHaveLength(1);
+    expect(path.basename(offered[0])).toBe("minutes.pdf");
   });
 
   test("after a restart the app opens straight into the community", async () => {

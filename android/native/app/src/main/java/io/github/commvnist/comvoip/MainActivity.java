@@ -30,6 +30,8 @@ public class MainActivity extends BridgeActivity {
         settings.setAllowContentAccess(false);
         settings.setGeolocationEnabled(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        // Saving a message's file, which the WebView's download links can't.
+        bridge.getWebView().addJavascriptInterface(new FilesBridge(new Saves(new DownloadsStore(this))), "comvoipFiles");
         // Capacitor loads the bare setup page whenever the activity is made,
         // also when Android recreates it; a restored activity reopens the
         // latest server rather than replaying the intent's shared link.

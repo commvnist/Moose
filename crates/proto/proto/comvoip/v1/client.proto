@@ -64,4 +64,6 @@ message QueuedText {
   string body = 1;
   // As SendMessage.send_id: the same on every try.
   bytes send_id = 2;
+  // Files uploaded for it, sent with it.
+  repeated Attachment attachments = 3;
 }

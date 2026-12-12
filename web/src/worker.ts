@@ -7,6 +7,8 @@
 // which workers lack.
 
 import init, {
+  attachment_keys,
+  attachment_sealed_len,
   PasswordLogin,
   PasswordRegistration,
   Session,
@@ -48,6 +50,7 @@ import init, {
   wrap_for_password,
 } from "./wasm/comvoip_wasm.js";
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
+import { UNOPENABLE, openFile, putSealed, sealFile } from "./files";
 import type {
   ConversationCall,
   Admission,
@@ -57,6 +60,7 @@ import type {
   Connection,
   ConversationScreen,
   Envelope,
+  FileInfo,
   FriendRequest,
   Handover,
   HomeScreen,
@@ -65,8 +69,10 @@ import type {
   Request,
   Screen,
   ServerTab,
+  UploadChip,
   View,
 } from "./protocol";
+import { shownInline } from "./protocol";
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
   Store,
@@ -168,6 +174,7 @@ function emptyScreen(host: string): Screen {
     view: null,
     messages: {},
     pending: [],
+    uploads: [],
     ready: [],
     inviteLink: null,
     recovery: null,
@@ -276,6 +283,7 @@ function push() {
       ...screen,
       host: active,
       servers: tabs(),
+      uploads: uploadsFor(active),
       inviteLink: saved?.servers[active]?.inviteLink ?? null,
       recovery: saved?.recovery ?? null,
       warning: listWarning,
@@ -403,7 +411,9 @@ type EngineEvent =
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
-  | ({ type: "message"; history: boolean } & ChatMessage)
+  | ({ type: "message"; history: boolean } & Omit<ChatMessage, "attachments"> & { attachments: ArrivedFile[] })
+  | { type: "uploadReady"; handle: number; blob: string; token: string }
+  | { type: "uploadRefused"; handle: number; message: string }
   | { type: "failed"; channel: number | null; message: string }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
@@ -485,6 +495,10 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         changed = true;
+        break;
+      case "uploadReady":
+      case "uploadRefused":
+        uploadAnswered(c.host, event);
         break;
       case "message":
         addMessage(screen, event);
@@ -606,9 +620,13 @@ function notice(
   }
 }
 
-function addMessage(screen: Pick<Screen, "messages" | "pending"> & { view: View | null }, m: ChatMessage) {
+function addMessage(
+  screen: Pick<Screen, "messages" | "pending"> & { view: View | null },
+  m: Omit<ChatMessage, "attachments"> & { attachments: ArrivedFile[] },
+) {
   const list = (screen.messages[m.channel] ??= []);
   if (list.some((x) => x.id === m.id)) return;
+  for (const a of m.attachments) fileSecrets.set(a.blob, { readSecret: a.readSecret, key: a.key, type: a.type, size: a.size });
   const message: ChatMessage = {
     id: m.id,
     channel: m.channel,
@@ -616,13 +634,16 @@ function addMessage(screen: Pick<Screen, "messages" | "pending"> & { view: View 
     sentAt: m.sentAt,
     serverTime: m.serverTime,
     text: m.text,
+    attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
   while (i > 0 && list[i - 1].id > m.id) i--;
   list.splice(i, 0, message);
   if (screen.view && m.sender === screen.view.me) {
-    const p = screen.pending.findIndex((x) => x.channel === m.channel && x.text === m.text);
+    const p = screen.pending.findIndex(
+      (x) => x.channel === m.channel && x.text === m.text && x.files.length === m.attachments.length,
+    );
     if (p >= 0) screen.pending.splice(p, 1);
   }
 }
@@ -779,6 +800,187 @@ async function persist() {
   await saving;
 }
 
+// -- Files ----------------------------------------------------------------------
+
+/// A file as a message carries it, with what fetches and opens it.
+type ArrivedFile = FileInfo & { readSecret: string; key: string };
+
+/// The secrets of each file messages shown carry, by blob; they stay in
+/// this worker, and the page names a file by its blob alone.
+const fileSecrets = new Map<string, { readSecret: string; key: string; type: string; size: number }>();
+
+/// A file in a composer: `where` is the server's host or the
+/// conversation's key.
+interface Upload {
+  id: string;
+  where: string;
+  channel: number;
+  name: string;
+  type: string;
+  size: number;
+  key: string;
+  secret: string;
+  readHash: string;
+  /// Its blob id, once the server made room for it.
+  blob: string | null;
+  sent: number;
+  total: number;
+  /// The PUT under way.
+  put: (() => void) | null;
+}
+
+const uploads = new Map<string, Upload>();
+/// Uploads waiting for the server's answer, by `${where}#${handle}`.
+const uploadWaits = new Map<string, (answer: { blob: string; token: string } | { message: string }) => void>();
+let progressTimer: ReturnType<typeof setTimeout> | null = null;
+
+function uploadsFor(where: string): UploadChip[] {
+  return [...uploads.values()]
+    .filter((u) => u.where === where)
+    .map((u) => ({
+      id: u.id,
+      channel: u.channel,
+      name: u.name,
+      sent: u.sent,
+      total: u.total,
+      ready: u.blob !== null && u.put === null && u.sent >= u.total,
+    }));
+}
+
+/// The session that sends for `where`, with what runs after a call on it.
+function sessionOf(where: string): {
+  session: Session;
+  host: string;
+  screen: { pending: PendingMessage[]; notice: string | null };
+  flush(): void;
+} | null {
+  if (where.includes("/")) {
+    const s = findSpace(where);
+    const c = s && conns.get(s.host);
+    if (!s?.session || !c) return null;
+    return { session: s.session, host: s.host, screen: s.screen, flush: () => afterSpace(c, s) };
+  }
+  const c = conns.get(where);
+  if (!c?.session) return null;
+  return { session: c.session, host: c.host, screen: c.screen, flush: () => after(c) };
+}
+
+function uploadAnswered(
+  where: string,
+  event: Extract<EngineEvent, { type: "uploadReady" }> | Extract<EngineEvent, { type: "uploadRefused" }>,
+) {
+  const key = `${where}#${event.handle}`;
+  const answer = uploadWaits.get(key);
+  uploadWaits.delete(key);
+  answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message });
+}
+
+/// Starts sealing and uploading `file`; answers its id at once.
+function attach(where: string, channel: number, file: File): string {
+  if (!sessionOf(where)) throw new Problem("Not connected yet.");
+  const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
+  const u: Upload = {
+    id: crypto.randomUUID(),
+    where,
+    channel,
+    name: file.name || "file",
+    type: file.type,
+    size: file.size,
+    ...keys,
+    blob: null,
+    sent: 0,
+    total: attachment_sealed_len(file.size),
+    put: null,
+  };
+  uploads.set(u.id, u);
+  push();
+  void upload(u, file);
+  return u.id;
+}
+
+async function upload(u: Upload, file: File) {
+  try {
+    const target = sessionOf(u.where);
+    if (!target) throw new Error("Not connected yet.");
+    const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
+    const answered = new Promise<{ blob: string; token: string } | { message: string }>((resolve) =>
+      uploadWaits.set(`${u.where}#${handle}`, resolve),
+    );
+    target.flush();
+    const [answer, sealed] = await Promise.all([answered, sealFile(file, u.key)]);
+    if ("message" in answer) throw new Error(answer.message);
+    u.blob = answer.blob;
+    if (!uploads.has(u.id)) {
+      // Removed while the server made room for it.
+      removeBlob(u);
+      return;
+    }
+    const url = `${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`;
+    const put = putSealed(url, answer.token, sealed, (sent) => {
+      u.sent = Math.min(sent, u.total);
+      progressTimer ??= setTimeout(() => {
+        progressTimer = null;
+        push();
+      }, 200);
+    });
+    u.put = put.abort;
+    await put.done;
+    u.put = null;
+    u.sent = u.total;
+    push();
+  } catch (e) {
+    u.put = null;
+    if (!uploads.has(u.id)) return;
+    // A failed upload says why and leaves the composer.
+    uploads.delete(u.id);
+    if (u.blob) removeBlob(u);
+    const target = sessionOf(u.where);
+    if (target) target.screen.notice = `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
+    push();
+  }
+}
+
+/// Takes an upload out of the composer, giving up its room at the server.
+function dropUpload(u: Upload) {
+  uploads.delete(u.id);
+  if (u.put) {
+    u.put();
+    u.put = null;
+  }
+  if (u.blob) removeBlob(u);
+}
+
+function removeBlob(u: Upload) {
+  const target = sessionOf(u.where);
+  if (!target || !u.blob) return;
+  target.session.remove_upload(u.blob, Date.now());
+  target.flush();
+}
+
+/// Fetches and opens the file `blob` a message shown at `where` carries.
+async function fetchFile(where: string, blob: string): Promise<Blob> {
+  const f = fileSecrets.get(blob);
+  const host = where.includes("/") ? where.slice(0, where.lastIndexOf("/")) : where;
+  if (!f) throw new Problem(UNOPENABLE);
+  let response: Response;
+  try {
+    response = await fetch(`${originOf(host)}/v1/media/${hexOf(blob)}`, {
+      headers: { authorization: `Bearer ${f.readSecret}` },
+      cache: "no-store",
+    });
+  } catch {
+    throw new Problem("Can't reach the server. Check your connection and try again.");
+  }
+  if (response.status === 404) throw new Problem("This file is no longer available.");
+  if (!response.ok) throw new Problem(`The server answered ${response.status}.`);
+  const sealed = new Uint8Array(await response.arrayBuffer());
+  try {
+    return openFile(sealed, f.key, shownInline(f.type, f.size) ? f.type : "application/octet-stream");
+  } catch {
+    throw new Problem(UNOPENABLE);
+  }
+}
+
 // -- Conversations --------------------------------------------------------------
 
 function spaceKey(host: string, space: string): string {
@@ -806,7 +1008,7 @@ function openSpace(key: string) {
     session: null,
     restored: false,
     wakeTimer: null,
-    screen: { key, view: null, messages: {}, pending: [], ready: [], notice: null, banner: null, failures: 0 },
+    screen: { key, view: null, messages: {}, pending: [], uploads: [], ready: [], notice: null, banner: null, failures: 0 },
     unread: false,
   };
   c.spaces.set(key, s);
@@ -915,6 +1117,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         changed = true;
+        break;
+      case "uploadReady":
+      case "uploadRefused":
+        uploadAnswered(s.key, event);
         break;
       case "message":
         addMessage(screen, event);
@@ -1100,6 +1306,7 @@ function homeScreen(): HomeScreen | null {
     const { failures: _, ...screen } = s.screen;
     conversation = {
       ...screen,
+      uploads: uploadsFor(s.key),
       name: title(shown, s),
       kind: shown.kind,
       connection: conns.get(s.host)?.screen.connection ?? "offline",
@@ -3256,27 +3463,45 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "send": {
       const text = request.text.trim();
-      if (!text) return null;
-      const pending: PendingMessage = { key: ++pendingKey, channel: request.channel, text, failed: false };
-      if (request.conversation) {
-        const s = findSpace(request.conversation);
-        const c = s && conns.get(s.host);
-        if (!s?.session || !c) throw new Problem("Not connected yet.");
-        s.screen.pending.push(pending);
-        s.screen.notice = null;
-        s.session.send_text(request.channel, text, Date.now());
-        afterSpace(c, s);
-        push();
-        return null;
+      const where = request.conversation ?? active;
+      const files = (request.files ?? []).map((id) => uploads.get(id)).filter((u) => u !== undefined);
+      if (!text && files.length === 0) return null;
+      if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
+        throw new Problem("Those files belong to another conversation.");
       }
-      const c = shown();
-      c.screen.pending.push(pending);
-      c.screen.notice = null;
-      c.session!.send_text(request.channel, text, Date.now());
-      after(c);
+      if (files.some((u) => !u.blob || u.sent < u.total || u.put)) {
+        throw new Problem("Wait for your files to finish uploading.");
+      }
+      const attachments = JSON.stringify(
+        files.map((u) => ({ blob: u.blob, readSecret: u.secret, key: u.key, name: u.name, type: u.type, size: u.size })),
+      );
+      const pending: PendingMessage = {
+        key: ++pendingKey,
+        channel: request.channel,
+        text,
+        files: files.map((u) => u.name),
+        failed: false,
+      };
+      const target = sessionOf(where);
+      if (!target) throw new Problem("Not connected yet.");
+      for (const u of files) uploads.delete(u.id);
+      target.screen.pending.push(pending);
+      target.screen.notice = null;
+      target.session.send_message(request.channel, text, attachments, Date.now());
+      target.flush();
       push();
       return null;
     }
+    case "attach":
+      return attach(request.conversation ?? active, request.channel, request.file);
+    case "unattach": {
+      const u = uploads.get(request.id);
+      if (u) dropUpload(u);
+      push();
+      return null;
+    }
+    case "openFile":
+      return fetchFile(request.where, request.blob);
     case "home": {
       atHome = true;
       homeNotice = null;

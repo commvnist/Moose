@@ -36,7 +36,18 @@ export type Request =
   | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
   | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
   /// Sends in the shown community's channel, or in a conversation's.
-  | { op: "send"; channel: number; text: string; conversation?: string }
+  /// `files`: uploads (ids `attach` answered) sent with the text, which
+  /// may then be empty.
+  | { op: "send"; channel: number; text: string; conversation?: string; files?: string[] }
+  /// Seals and uploads `file` for the channel; answers the upload's id at
+  /// once, its progress showing in `uploads`.
+  | { op: "attach"; channel: number; conversation?: string; file: File }
+  /// Removes an upload from the composer.
+  | { op: "unattach"; id: string }
+  /// Fetches and opens a file a message carries: answers a Blob, typed
+  /// only for the image types shown inline. `where` is the server's host,
+  /// or the conversation's key.
+  | { op: "openFile"; where: string; blob: string }
   | { op: "act"; action: Action }
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
@@ -150,6 +161,7 @@ export interface Channel {
   position: number;
   canView: boolean;
   canSend: boolean;
+  canAttach: boolean;
   canManageMessages: boolean;
   canConnect: boolean;
   canSpeak: boolean;
@@ -241,16 +253,51 @@ export interface ChatMessage {
   sentAt: number;
   serverTime: number;
   text: string;
+  /// Files sent with it; `blob` names one to `openFile`.
+  attachments: FileInfo[];
   /// Sent with a community state neither the server nor its sender could
   /// show.
   invalidState?: boolean;
+}
+
+/// Image types shown in a message, when no larger than `IMAGE_MAX`. Every
+/// other file is handed out as untyped bytes, so a file its sender labels
+/// as a page never runs as one of the app's own.
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+export const IMAGE_MAX = 20_000_000;
+/// Files one message carries at most.
+export const MAX_FILES = 10;
+
+/// Whether a file of `type` and `size` is shown in its message.
+export function shownInline(type: string, size: number): boolean {
+  return IMAGE_TYPES.includes(type) && size <= IMAGE_MAX;
+}
+
+export interface FileInfo {
+  blob: string;
+  name: string;
+  type: string;
+  size: number;
 }
 
 export interface PendingMessage {
   key: number;
   channel: number;
   text: string;
+  /// The names of the files sent with it.
+  files: string[];
   failed: boolean;
+}
+
+/// A file in the composer.
+export interface UploadChip {
+  id: string;
+  channel: number;
+  name: string;
+  /// Sealed bytes sent, of `total`.
+  sent: number;
+  total: number;
+  ready: boolean;
 }
 
 export type Connection = "connecting" | "online" | "offline";
@@ -281,6 +328,8 @@ export interface Screen {
   view: View | null;
   messages: Record<number, ChatMessage[]>;
   pending: PendingMessage[];
+  /// Files in the composer of the server shown.
+  uploads: UploadChip[];
   ready: number[];
   inviteLink: string | null;
   recovery: string | null;
@@ -353,6 +402,7 @@ export interface ConversationScreen {
   view: View | null;
   messages: Record<number, ChatMessage[]>;
   pending: PendingMessage[];
+  uploads: UploadChip[];
   ready: number[];
   notice: string | null;
   banner: string | null;

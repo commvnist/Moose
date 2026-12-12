@@ -10,6 +10,7 @@
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
+use sha2::{Digest, Sha256};
 
 /// Plaintext bytes per chunk.
 pub const CHUNK: usize = 64 * 1024;
@@ -84,6 +85,12 @@ pub fn seal(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&chunk);
     }
     out
+}
+
+/// What the server keeps of a file's read secret: its SHA-256, so the
+/// server can check a reader's secret without being able to give it out.
+pub fn read_hash(secret: &[u8]) -> [u8; 32] {
+    Sha256::digest(secret).into()
 }
 
 /// Opens a whole sealed file.

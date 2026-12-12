@@ -260,6 +260,18 @@ pub enum Event {
         channel: Id,
         message: String,
     },
+    /// The server took upload `handle` ([`Engine::create_upload`]): PUT
+    /// the sealed file to `/v1/media/{blob as hex}` with `token`.
+    UploadReady {
+        handle: u64,
+        blob: Vec<u8>,
+        token: String,
+    },
+    /// The server refused upload `handle`, saying why.
+    UploadRefused {
+        handle: u64,
+        message: String,
+    },
 }
 
 /// What head gossip found.
@@ -295,6 +307,8 @@ pub struct Message {
     /// When the server stored it, Unix seconds.
     pub server_time: u64,
     pub text: String,
+    /// Files sent with it.
+    pub attachments: Vec<pb::Attachment>,
     /// Loaded from history rather than received live.
     pub history: bool,
 }
@@ -376,6 +390,10 @@ enum Pending {
     CallCommit {
         channel: Id,
     },
+    Upload {
+        handle: u64,
+    },
+    RemoveUpload,
 }
 
 impl Pending {
@@ -406,16 +424,21 @@ enum Outgoing {
 struct Queued {
     body: String,
     send_id: [u8; 16],
+    attachments: Vec<pb::Attachment>,
 }
 
 impl Queued {
-    fn new(body: String) -> Self {
+    fn new(body: String, attachments: Vec<pb::Attachment>) -> Self {
         Self {
             body,
             send_id: comvoip_core::keys::random_bytes(),
+            attachments,
         }
     }
 }
+
+/// Files a message may carry, as the server allows.
+pub const MAX_ATTACHMENTS: usize = 10;
 
 /// A channel's group and the work queued on it.
 #[derive(Default)]
@@ -521,6 +544,7 @@ pub struct Engine {
     queue: VecDeque<(u64, Pending, Request)>,
     tokens: f64,
     refilled_ms: u64,
+    uploads: u64,
     /// Devices whose key package request found none, with when (ms).
     unclaimable: HashMap<PublicKey, u64>,
     next_id: u64,
@@ -589,6 +613,7 @@ impl Engine {
             queue: VecDeque::new(),
             tokens: REQUEST_BURST,
             refilled_ms: 0,
+            uploads: 0,
             unclaimable: HashMap::new(),
             next_id: 1,
             changes: VecDeque::new(),
@@ -720,6 +745,7 @@ impl Engine {
                         Outgoing::Text(text) => Some(pb::QueuedText {
                             body: text.body.clone(),
                             send_id: text.send_id.to_vec(),
+                            attachments: text.attachments.clone(),
                         }),
                         Outgoing::Control(_) => None,
                     })
@@ -815,7 +841,7 @@ impl Engine {
                     outbox: g
                         .outbox
                         .into_iter()
-                        .map(Queued::new)
+                        .map(|body| Queued::new(body, vec![]))
                         .chain(g.queued.into_iter().map(|q| {
                             Queued {
                                 send_id: q
@@ -823,6 +849,7 @@ impl Engine {
                                     .try_into()
                                     .unwrap_or_else(|_| comvoip_core::keys::random_bytes()),
                                 body: q.body,
+                                attachments: q.attachments,
                             }
                         }))
                         .map(Outgoing::Text)
@@ -942,6 +969,23 @@ impl Engine {
     /// The connection closed: forgets what was in flight. Call before
     /// passing frames from a new connection.
     pub fn disconnected(&mut self) {
+        // An upload asked for and not yet answered never will be.
+        let lost: Vec<u64> = self
+            .requests
+            .values()
+            .map(|(pending, _)| pending)
+            .chain(self.queue.iter().map(|(_, pending, _)| pending))
+            .filter_map(|pending| match pending {
+                Pending::Upload { handle } => Some(*handle),
+                _ => None,
+            })
+            .collect();
+        for handle in lost {
+            self.events.push(Event::UploadRefused {
+                handle,
+                message: "The connection dropped before the upload began. Try again.".into(),
+            });
+        }
         self.requests.clear();
         self.queue.clear();
         // An announcement may have been missed while away.
@@ -977,7 +1021,23 @@ impl Engine {
     /// (any channel, before the log loads) gets [`Event::Failed`] at once
     /// instead.
     pub fn send_text(&mut self, channel: Id, text: &str, now_ms: u64) {
+        self.send_message(channel, text, vec![], now_ms);
+    }
+
+    /// As [`Engine::send_text`], with files uploaded for the channel
+    /// ([`Engine::create_upload`]); the text may be empty when there are
+    /// files.
+    pub fn send_message(
+        &mut self,
+        channel: Id,
+        text: &str,
+        attachments: Vec<pb::Attachment>,
+        now_ms: u64,
+    ) {
         self.set_time(now_ms);
+        if attachments.len() > MAX_ATTACHMENTS {
+            return self.fail(Some(channel), "Send up to 10 files at once.");
+        }
         if !self.text_channels().iter().any(|(id, _)| *id == channel) {
             return self.fail(Some(channel), "Messages can't be sent here.");
         }
@@ -991,8 +1051,44 @@ impl Engine {
             .entry(channel)
             .or_default()
             .outbox
-            .push_back(Outgoing::Text(Queued::new(text.to_owned())));
+            .push_back(Outgoing::Text(Queued::new(text.to_owned(), attachments)));
         self.sync_channel(channel);
+        self.pump();
+    }
+
+    /// Asks the server to take an upload of `size` sealed bytes for
+    /// `channel`; `read_hash` is the SHA-256 of the file's read secret.
+    /// Answers [`Event::UploadReady`] or [`Event::UploadRefused`] with
+    /// the handle returned.
+    pub fn create_upload(
+        &mut self,
+        channel: Id,
+        size: u64,
+        read_hash: Vec<u8>,
+        now_ms: u64,
+    ) -> u64 {
+        self.set_time(now_ms);
+        self.uploads += 1;
+        let handle = self.uploads;
+        self.request(
+            Pending::Upload { handle },
+            Request::CreateUpload(pb::CreateUpload {
+                channel,
+                size,
+                read_hash,
+            }),
+        );
+        self.pump();
+        handle
+    }
+
+    /// Gives up an upload not yet sent with a message.
+    pub fn remove_upload(&mut self, blob: Vec<u8>, now_ms: u64) {
+        self.set_time(now_ms);
+        self.request(
+            Pending::RemoveUpload,
+            Request::RemoveUpload(pb::RemoveUpload { blob }),
+        );
         self.pump();
     }
 
@@ -1248,7 +1344,11 @@ impl Engine {
             (Pending::Send { channel }, Reply::MessageAccepted(a)) => {
                 let ch = self.channels.entry(channel).or_default();
                 ch.busy = false;
-                if let Some(Outgoing::Text(Queued { body: text, .. })) = ch.outbox.pop_front()
+                if let Some(Outgoing::Text(Queued {
+                    body: text,
+                    attachments,
+                    ..
+                })) = ch.outbox.pop_front()
                     && ch.seen.insert(a.id)
                 {
                     self.events.push(Event::Message(Message {
@@ -1259,11 +1359,20 @@ impl Engine {
                         sent_at: self.now,
                         server_time: a.server_time,
                         text,
+                        attachments,
                         history: false,
                     }));
                 }
                 self.sync_channel(channel);
             }
+            (Pending::Upload { handle }, Reply::UploadReady(u)) => {
+                self.events.push(Event::UploadReady {
+                    handle,
+                    blob: u.blob,
+                    token: u.token,
+                });
+            }
+            (Pending::RemoveUpload, Reply::Ok(_)) => {}
             (Pending::History { channel }, Reply::Messages(m)) => {
                 self.history(channel, m.messages);
             }
@@ -1286,6 +1395,12 @@ impl Engine {
                 self.entries_failed_for_catch_up();
             }
             Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
+            Pending::Upload { handle } => self.events.push(Event::UploadRefused {
+                handle,
+                message: e.message,
+            }),
+            // The sweep deletes it either way.
+            Pending::RemoveUpload => {}
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.fetching_entries = false;
                 self.events.push(Event::DeviceRevoked);
@@ -2656,12 +2771,16 @@ impl Engine {
                     kind: Some(pb::content::Kind::Text(pb::Text {
                         body: text.body.clone(),
                         reply_to: vec![],
-                        attachments: vec![],
+                        attachments: text.attachments.clone(),
                     })),
                 },
                 text.send_id.to_vec(),
             ),
             Outgoing::Control(content) => (content.clone(), vec![]),
+        };
+        let attachments = match next {
+            Outgoing::Text(text) => text.attachments.iter().map(|a| a.blob.clone()).collect(),
+            Outgoing::Control(_) => vec![],
         };
         let envelope = match self.device.seal(group, content, gossip, self.now) {
             Ok(envelope) => envelope,
@@ -2681,7 +2800,7 @@ impl Engine {
                 envelope,
                 control,
                 send_id,
-                attachments: vec![],
+                attachments,
             }),
         );
         Ok(())
@@ -2724,7 +2843,7 @@ impl Engine {
                 }
                 if m.control {
                     self.control_content(channel, m.id, opened, newest);
-                } else if let Some(text) = text_of(&opened.content) {
+                } else if let Some((text, attachments)) = text_of(&opened.content) {
                     self.events.push(Event::Message(Message {
                         channel,
                         id: m.id,
@@ -2733,6 +2852,7 @@ impl Engine {
                         sent_at: opened.sent_at,
                         server_time: m.server_time,
                         text,
+                        attachments,
                         history: false,
                     }));
                 }
@@ -2871,7 +2991,7 @@ impl Engine {
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
-            if let Some(text) = text_of(&o.content) {
+            if let Some((text, attachments)) = text_of(&o.content) {
                 opened.push(Message {
                     channel,
                     id: m.id,
@@ -2880,6 +3000,7 @@ impl Engine {
                     sent_at: o.sent_at,
                     server_time: m.server_time,
                     text,
+                    attachments,
                     history: true,
                 });
             }
@@ -2918,9 +3039,10 @@ fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
     early.push(m);
 }
 
-fn text_of(content: &pb::Content) -> Option<String> {
+/// A text's body and files.
+fn text_of(content: &pb::Content) -> Option<(String, Vec<pb::Attachment>)> {
     match &content.kind {
-        Some(pb::content::Kind::Text(t)) => Some(t.body.clone()),
+        Some(pb::content::Kind::Text(t)) => Some((t.body.clone(), t.attachments.clone())),
         _ => None,
     }
 }
@@ -3180,7 +3302,10 @@ mod tests {
     #[test]
     fn queued_texts_keep_their_send_ids_across_a_restore_and_older_saves_gain_some() {
         let mut e = engine();
-        let texts = [Queued::new("first".into()), Queued::new("second".into())];
+        let texts = [
+            Queued::new("first".into(), vec![]),
+            Queued::new("second".into(), vec![]),
+        ];
         assert_ne!(texts[0].send_id, texts[1].send_id);
         e.channels
             .entry(1)
@@ -3234,9 +3359,9 @@ mod tests {
         let mut e = engine();
         for (channel, texts) in [(1, ["sending", "queued"]), (2, ["first", "second"])] {
             e.channels.entry(channel).or_default().outbox.extend([
-                Outgoing::Text(Queued::new(texts[0].into())),
+                Outgoing::Text(Queued::new(texts[0].into(), vec![])),
                 Outgoing::Control(pb::Content::default()),
-                Outgoing::Text(Queued::new(texts[1].into())),
+                Outgoing::Text(Queued::new(texts[1].into(), vec![])),
             ]);
         }
         // Channel 1's front text is with the server.

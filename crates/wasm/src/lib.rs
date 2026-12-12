@@ -16,6 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_client::{Engine, Event, Intent, Keys, Notice, Trust};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
+use comvoip_core::attachment;
 use comvoip_core::community::Id;
 use comvoip_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
@@ -24,7 +25,7 @@ use comvoip_core::identity::{
 use comvoip_core::keys::{PublicKey, SigningKey};
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::Message as _;
-use comvoip_proto::v1::Signed;
+use comvoip_proto::v1::{self as pb, Signed};
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -174,6 +175,70 @@ pub fn link_open_as_new_device(secret: &str, sealed: &str) -> Result<String, JsE
 
 /// `text` as a QR code's SVG (level M, with its quiet zone), for a
 /// link another device opens.
+/// A new file's secrets, base64url: `{key, secret, readHash}`. `key`
+/// seals the file; `secret` lets a reader fetch it and `readHash`, its
+/// SHA-256, is what the server keeps.
+#[wasm_bindgen]
+pub fn attachment_keys() -> String {
+    let key: [u8; 32] = comvoip_core::keys::random_bytes();
+    let secret: [u8; 32] = comvoip_core::keys::random_bytes();
+    json!({
+        "key": b64(&key),
+        "secret": b64(&secret),
+        "readHash": b64(&attachment::read_hash(&secret)),
+    })
+    .to_string()
+}
+
+/// Plaintext bytes per chunk, and a full sealed chunk's size.
+#[wasm_bindgen]
+pub fn attachment_chunk() -> Vec<f64> {
+    vec![attachment::CHUNK as f64, attachment::SEALED_CHUNK as f64]
+}
+
+/// The sealed size of a file of `size` bytes: what an upload declares.
+#[wasm_bindgen]
+pub fn attachment_sealed_len(size: f64) -> f64 {
+    attachment::sealed_len(size as u64) as f64
+}
+
+fn file_key(key: &str) -> Result<[u8; 32], JsError> {
+    unb64(key)?
+        .try_into()
+        .map_err(|_| JsError::new("a file key is 32 bytes"))
+}
+
+/// Seals chunk `index` of a file: at most a chunk's bytes, and fewer
+/// only when `last`.
+#[wasm_bindgen]
+pub fn attachment_seal_chunk(
+    key: &str,
+    index: f64,
+    last: bool,
+    chunk: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    if chunk.len() > attachment::CHUNK || (!last && chunk.len() != attachment::CHUNK) {
+        return Err(JsError::new("only the last chunk may be short"));
+    }
+    let mut chunk = chunk.to_vec();
+    attachment::seal_chunk(&file_key(key)?, index as u64, last, &mut chunk);
+    Ok(chunk)
+}
+
+/// Opens sealed chunk `index`; throws when it doesn't open there.
+#[wasm_bindgen]
+pub fn attachment_open_chunk(
+    key: &str,
+    index: f64,
+    last: bool,
+    chunk: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    let mut chunk = chunk.to_vec();
+    attachment::open_chunk(&file_key(key)?, index as u64, last, &mut chunk)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(chunk)
+}
+
 #[wasm_bindgen]
 pub fn qr_svg(text: &str) -> Result<String, JsError> {
     Ok(comvoip_core::qr::encode(text.as_bytes())
@@ -825,6 +890,62 @@ impl Session {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
 
+    /// As send_text, with uploaded files: `attachments` is a JSON array
+    /// of `{blob, readSecret, key, name, type, size}`, bytes base64url.
+    pub fn send_message(
+        &mut self,
+        channel: f64,
+        text: &str,
+        attachments: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let list: Vec<Value> = serde_json::from_str(attachments)
+            .map_err(|_| JsError::new("attachments are a JSON array"))?;
+        let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
+            unb64(
+                a[name]
+                    .as_str()
+                    .ok_or_else(|| JsError::new(&format!("an attachment lacks {name}")))?,
+            )
+        };
+        let mut parsed = Vec::with_capacity(list.len());
+        for a in &list {
+            parsed.push(pb::Attachment {
+                blob: field(a, "blob")?,
+                read_secret: field(a, "readSecret")?,
+                key: field(a, "key")?,
+                name: a["name"].as_str().unwrap_or_default().to_owned(),
+                r#type: a["type"].as_str().unwrap_or_default().to_owned(),
+                size: a["size"].as_f64().unwrap_or_default() as u64,
+            });
+        }
+        self.engine
+            .send_message(channel as Id, text, parsed, now_ms as u64);
+        Ok(())
+    }
+
+    /// Asks for an upload of `size` sealed bytes to `channel`; answered
+    /// by an uploadReady or uploadRefused event carrying the handle
+    /// returned. `read_hash` is base64url.
+    pub fn create_upload(
+        &mut self,
+        channel: f64,
+        size: f64,
+        read_hash: &str,
+        now_ms: f64,
+    ) -> Result<f64, JsError> {
+        Ok(self
+            .engine
+            .create_upload(channel as Id, size as u64, unb64(read_hash)?, now_ms as u64)
+            as f64)
+    }
+
+    /// Gives up an upload (base64url blob id) not sent with a message.
+    pub fn remove_upload(&mut self, blob: &str, now_ms: f64) -> Result<(), JsError> {
+        self.engine.remove_upload(unb64(blob)?, now_ms as u64);
+        Ok(())
+    }
+
     /// A newer document of this identity (encoded, signed), stored at the
     /// home or read from it: pushed to this server and carried into its
     /// log. An older one, or one no longer listing this device, is ignored.
@@ -1004,6 +1125,7 @@ impl Session {
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
                         "canSend": p.contains(Permissions::SEND_MESSAGES),
+                        "canAttach": p.contains(Permissions::ATTACH_FILES),
                         "canManageMessages": p.contains(Permissions::MANAGE_MESSAGES),
                         "canConnect": p.contains(Permissions::CONNECT),
                         "canSpeak": p.contains(Permissions::SPEAK),
@@ -1130,8 +1252,29 @@ fn event_json(event: &Event) -> Value {
             "sentAt": m.sent_at,
             "serverTime": m.server_time,
             "text": m.text,
+            "attachments": m.attachments.iter().map(|a| json!({
+                "blob": b64(&a.blob),
+                "readSecret": b64(&a.read_secret),
+                "key": b64(&a.key),
+                "name": a.name,
+                "type": a.r#type,
+                "size": a.size,
+            })).collect::<Vec<_>>(),
             "history": m.history,
         }),
+        Event::UploadReady {
+            handle,
+            blob,
+            token,
+        } => json!({
+            "type": "uploadReady",
+            "handle": handle,
+            "blob": b64(blob),
+            "token": token,
+        }),
+        Event::UploadRefused { handle, message } => {
+            json!({"type": "uploadRefused", "handle": handle, "message": message})
+        }
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
