@@ -178,6 +178,7 @@ function emptyScreen(host: string): Screen {
     uploads: [],
     ready: [],
     inviteLink: null,
+    callCheck: false,
     recovery: null,
     warning: null,
     notice: null,
@@ -286,6 +287,7 @@ function push() {
       servers: tabs(),
       uploads: uploadsFor(active),
       inviteLink: saved?.servers[active]?.inviteLink ?? null,
+      callCheck: saved?.servers[active]?.callCheck === true,
       recovery: saved?.recovery ?? null,
       warning: listWarning,
       atHome,
@@ -3159,7 +3161,9 @@ function newAccount(
   const state: Saved = {
     home: host,
     identity: JSON.stringify(keys),
-    servers: { [host]: { snapshot: null, intent: JSON.stringify(intent), inviteLink } },
+    servers: {
+      [host]: { snapshot: null, intent: JSON.stringify(intent), inviteLink, ...("claimToken" in admission ? { callCheck: true } : {}) },
+    },
     list: [{ server: host, addedAt }],
     vaultKey,
     token: null,
@@ -3845,6 +3849,15 @@ async function serve(request: Request): Promise<unknown> {
         change.password?.registration.free();
       }
       homeNotice = "Your keys were changed. Every other device was signed out and deletes what it kept.";
+      push();
+      return null;
+    }
+    case "callChecked": {
+      const kept = saved?.servers[active];
+      if (kept?.callCheck) {
+        delete kept.callCheck;
+        await persist();
+      }
       push();
       return null;
     }

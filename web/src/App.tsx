@@ -41,6 +41,7 @@ import type {
   Member,
   Screen,
   ServerTab,
+  View,
 } from "./protocol";
 
 const client = new Client();
@@ -1279,6 +1280,7 @@ function Chat({ screen }: { screen: Screen }) {
           </div>
         )}
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {screen.warning && (
           <div className="banner" role="status">
@@ -1829,6 +1831,93 @@ function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
           Sign in at {moved.address.slice(moved.address.lastIndexOf("@") + 1)}
         </button>
       </div>
+    </div>
+  );
+}
+
+/// How long a test call may take to connect before it counts as failed:
+/// LiveKit gives up on a peer connection after 15 s.
+const CALL_CHECK_MS = 25_000;
+
+/// Offers the owner who just set the server up a short call with no one,
+/// which shows whether a browser reaches the call server; a firewall that
+/// blocks its ports is the usual reason it doesn't.
+function CallCheck({ host, community }: { host: string; community: View["community"] }) {
+  const { call, error } = useCall();
+  const [state, setState] = useState<"idle" | "testing" | "works" | "failed">("idle");
+  const [why, setWhy] = useState<string | null>(null);
+  const voice = community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null;
+  const testing = state === "testing";
+  /// This attempt's call has begun, so an error after it is this attempt's.
+  const began = useRef(false);
+  useEffect(() => {
+    if (!testing) return;
+    if (call?.where === host) began.current = true;
+    if (call?.where === host && call.status === "connected") {
+      setState("works");
+      void calls.leave();
+      return;
+    }
+    if (began.current && !call && error) {
+      setState("failed");
+      setWhy(error);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setState("failed");
+      setWhy("The call server didn't answer in time.");
+      void calls.leave();
+    }, CALL_CHECK_MS);
+    return () => clearTimeout(timer);
+  }, [testing, call, error, host]);
+  if (!voice) return null;
+  const channel = voice;
+  function start() {
+    began.current = false;
+    setState("testing");
+    setWhy(null);
+    // Joined muted: no microphone is asked for.
+    void calls.join(host, channel.id, channel.name, false, false);
+  }
+  const done = () => void client.request({ op: "callChecked" });
+  return (
+    <div className="banner call-check" role="region" aria-label="Server check">
+      {state === "works" ? (
+        <>
+          <p>Calls work on this server.</p>
+          <div className="row">
+            <button className="primary" onClick={done}>
+              Done
+            </button>
+          </div>
+        </>
+      ) : state === "failed" ? (
+        <>
+          <p>
+            Calls can't connect to this server yet. Its firewall may be blocking them: allow TCP port 7881 and UDP port
+            7882 to this machine, then try again.
+          </p>
+          {why && <p className="muted">{why}</p>}
+          <div className="row">
+            <button className="primary" onClick={start}>
+              Try again
+            </button>
+            <button onClick={done}>Skip</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p>Check that people can call each other here: a short test call, with no one else and no microphone.</p>
+          <div className="row">
+            <button className="primary" onClick={start} disabled={testing}>
+              {testing ? "Testing…" : "Test a call"}
+            </button>
+            <button onClick={done} disabled={testing}>
+              Later
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 }

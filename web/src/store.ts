@@ -20,6 +20,9 @@ export interface SavedServer {
   /// `Session.epoch_keys`), for every session made from `intent`, until
   /// that intent is done with.
   inherit?: string;
+  /// The community was founded from this device and its owner hasn't yet
+  /// checked that calls reach the server.
+  callCheck?: boolean;
 }
 
 /// An entry of the server list every device of the account shares (the

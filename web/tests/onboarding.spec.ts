@@ -405,6 +405,15 @@ test.describe.serial("a community from its setup link", () => {
     owner = (await person(browser)).page;
     await keepPeers(owner);
     await keepFrameKeys(owner);
+    // The call server's signalling stays shut until the test call has
+    // failed once, as a firewall blocking it would.
+    let callsBlocked = true;
+    await owner.routeWebSocket(/\/rtc/, (page) => {
+      if (callsBlocked) return page.close();
+      const server = page.connectToServer();
+      page.onMessage((message) => server.send(message));
+      server.onMessage((message) => page.send(message));
+    });
     await owner.goto(setupLink());
     await owner.getByLabel("Community name").fill("Book club");
     await owner.getByLabel("What should people call you?").fill("Ada");
@@ -417,6 +426,20 @@ test.describe.serial("a community from its setup link", () => {
     expect(new URL(owner.url()).hash).toBe("");
     expect(new URL(owner.url()).pathname).toBe("/");
     await expect(owner.getByText("Save your recovery key")).toBeVisible();
+
+    // The owner checks that calls reach the server, with no microphone.
+    const check = owner.getByRole("region", { name: "Server check" });
+    await check.getByRole("button", { name: "Test a call" }).click();
+    await expect(check.getByText("Calls can't connect to this server yet.", { exact: false })).toBeVisible({ timeout: 30_000 });
+    callsBlocked = false;
+    await check.getByRole("button", { name: "Try again" }).click();
+    await expect(check.getByText("Calls work on this server.")).toBeVisible({ timeout: 30_000 });
+    await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
+    await check.getByRole("button", { name: "Done" }).click();
+    await expect(check).toHaveCount(0);
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(check).toHaveCount(0);
 
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
@@ -463,6 +486,8 @@ test.describe.serial("a community from its setup link", () => {
 
     // What was said before she joined reaches her too.
     await expect(log(erin).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
+    // Only the person who set the server up is offered the test call.
+    await expect(erin.getByRole("region", { name: "Server check" })).toHaveCount(0);
     await send(erin, "hello from Erin");
     await expect(log(erin).getByText("hello from Erin")).toBeVisible({ timeout: 60_000 });
     await expect(erin.locator(".message.pending")).toHaveCount(0);

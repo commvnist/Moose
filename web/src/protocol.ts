@@ -52,6 +52,8 @@ export type Request =
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
   | { op: "recoverySaved" }
+  /// The test call is done with on the server shown.
+  | { op: "callChecked" }
   /** Signs this browser in to an existing account by passkey (the page
    * runs the passkey prompt between start and finish) or by password. */
   | { op: "signInPasskeyStart" }
@@ -332,6 +334,8 @@ export interface Screen {
   uploads: UploadChip[];
   ready: number[];
   inviteLink: string | null;
+  /// Offer the owner who just set the server up a test call.
+  callCheck: boolean;
   recovery: string | null;
   /// A standing problem with the account (not the server), shown until it
   /// clears.
