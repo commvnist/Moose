@@ -2619,6 +2619,12 @@ async fn group_epoch(client: &mut Client, channel: u64) -> u64 {
 /// member can process: made by the owner's device in a group of its own
 /// that only shares the channel group's id. Returns that epoch.
 async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
+    wedge_group(server, owner, channel, 0).await
+}
+
+/// As [`wedge`], for the shared group named `group` that carries
+/// `channel` (0: the channel's own group).
+async fn wedge_group(server: &TestServer, owner: &Person, channel: u64, group: u64) -> u64 {
     use comvoip_core::encryption::{Device, Readers};
     let (mut client, _) = Client::login(server, owner).await;
     let epoch = group_epoch(&mut client, channel).await;
@@ -2630,7 +2636,11 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
         issue_device_certificate(&owner.identity, owner.device.public(), "Laptop", 1),
     )
     .unwrap();
-    let mut fake = me.create_group(channel, 0, readers.head).unwrap();
+    let mut fake = if group == 0 {
+        me.create_group(channel, 0, readers.head).unwrap()
+    } else {
+        me.create_shared_group(group, 0, readers.head).unwrap()
+    };
     let commit = loop {
         let commit = me
             .reconcile(&mut fake, &readers, &|_| None, true)
@@ -2643,7 +2653,7 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
     };
     let reply = client
         .request(Request::SubmitCommit(pb::SubmitCommit {
-            group: 0,
+            group,
             channel,
             epoch,
             commit,
@@ -3820,4 +3830,279 @@ async fn a_key_change_where_the_old_identity_is_no_member_is_refused() {
         .until(|e| matches!(e, Event::AdmissionRefused { .. }))
         .await;
     assert!(!moved.engine.is_member());
+}
+
+// -- Groups shared by readers -------------------------------------------------
+
+/// As [`set_up`], on a server whose text channels share groups by readers,
+/// with a second text channel "random" open to everyone.
+async fn set_up_shared() -> (TestServer, Person, Peer, u64, u64) {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+    })
+    .await;
+    let owner = Person::new();
+    let intent = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: b"welcome".to_vec(),
+    };
+    let mut peer = Peer::of(&server, &owner, intent).await;
+    peer.until(|e| matches!(e, Event::ChannelReady { .. }))
+        .await;
+    let general = peer.channel("general");
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    admin.submit(entry).await.unwrap();
+    let random = peer.channel_after("random").await;
+    peer.ready(random).await;
+    (server, owner, peer, general, random)
+}
+
+#[tokio::test]
+async fn channels_with_the_same_readers_share_one_group_that_a_join_commits_once() {
+    let (server, _owner, mut owner_peer, general, random) = set_up_shared().await;
+    owner_peer.send(general, "in general").await;
+    owner_peer.send(random, "in random").await;
+    let before = owner_peer.double.commits;
+
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    // One group holds both channels, so adding Bob took one commit.
+    assert_eq!(owner_peer.double.commits - before, 1);
+
+    // Each channel keeps keys of its own, from the group's one epoch key.
+    let keys = owner_peer.engine.epoch_keys();
+    let (g, r) = (&keys[&general], &keys[&random]);
+    let (epoch, key) = g.last_key_value().unwrap();
+    assert_eq!(r.last_key_value().map(|(e, _)| e), Some(epoch));
+    assert_ne!(r.last_key_value().unwrap().1, key);
+
+    // Both channels carry texts both ways, and history before the join.
+    bob_peer.engine.send_text(random, "bob in random", now_ms());
+    alongside(&mut bob_peer, owner_peer.text(random, "bob in random")).await;
+    owner_peer
+        .engine
+        .send_text(general, "owner in general", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(general, "owner in general")).await;
+    let old = alongside(&mut owner_peer, async {
+        (
+            bob_peer.text(general, "in general").await,
+            bob_peer.text(random, "in random").await,
+        )
+    })
+    .await;
+    assert!(old.0.history && old.1.history);
+}
+
+#[tokio::test]
+async fn a_channel_closed_to_a_member_splits_off_and_joins_again_when_opened() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(random)).await;
+
+    // Only the owner may view #random now: it moves to a group of its own.
+    make_private(&server, &owner, random, owner.id()).await;
+    owner_peer.engine.send_text(random, "owner only", now_ms());
+    alongside(&mut bob_peer, owner_peer.text(random, "owner only")).await;
+    owner_peer
+        .engine
+        .send_text(general, "still shared", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(general, "still shared")).await;
+    assert!(
+        !bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "owner only"))
+    );
+
+    // Opened to everyone again, it merges back, and Bob reads there again.
+    let (mut admin, _) = Client::login(&server, &owner).await;
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(random)),
+                subject: Some(pb::set_overwrite::Subject::Role(
+                    comvoip_core::community::EVERYONE,
+                )),
+                allow: view,
+                deny: 0,
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut owner_peer, bob_peer.ready(random)).await;
+    owner_peer.engine.send_text(random, "open again", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(random, "open again")).await;
+    bob_peer.engine.send_text(random, "bob is back", now_ms());
+    alongside(&mut bob_peer, owner_peer.text(random, "bob is back")).await;
+
+    // Closed again, it splits off under the name its first split took,
+    // whose group the server keeps at the epoch it stopped at.
+    make_private(&server, &owner, random, owner.id()).await;
+    owner_peer
+        .engine
+        .send_text(random, "owner only again", now_ms());
+    alongside(&mut bob_peer, owner_peer.text(random, "owner only again")).await;
+}
+
+#[tokio::test]
+async fn a_joiner_names_groups_as_the_server_does_where_its_own_start_would_differ() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    // #general's group holds #random; once #general is deleted, it keeps
+    // #general's id as its name, which a device starting from the state
+    // after the deletion couldn't work out alone.
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::DeleteChannel(pb::DeleteChannel { channel: general }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.send(random, "after the deletion").await;
+
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(random)).await;
+    owner_peer.engine.send_text(random, "hello bob", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(random, "hello bob")).await;
+    bob_peer.engine.send_text(random, "hello owner", now_ms());
+    alongside(&mut bob_peer, owner_peer.text(random, "hello owner")).await;
+}
+
+#[tokio::test]
+async fn a_restored_engine_keeps_its_place_in_a_shared_group() {
+    let (server, _owner, mut owner_peer, general, random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    owner_peer.send(random, "before the reload").await;
+    alongside(&mut owner_peer, bob_peer.text(random, "before the reload")).await;
+
+    let mut bob_peer = reconnect(&server, bob_peer, 0, Double::default()).await;
+    owner_peer
+        .engine
+        .send_text(general, "after the reload", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(general, "after the reload")).await;
+    bob_peer
+        .engine
+        .send_text(random, "bob after the reload", now_ms());
+    alongside(
+        &mut bob_peer,
+        owner_peer.text(random, "bob after the reload"),
+    )
+    .await;
+    // Nothing was rejoined: the restored group carried on.
+    assert_eq!(bob_peer.claims, 0);
+}
+
+#[tokio::test]
+async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_history() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    admin.submit(entry).await.unwrap();
+    let random = owner_peer.channel_after("random").await;
+    owner_peer.ready(random).await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    owner_peer.send(random, "per channel").await;
+    alongside(&mut owner_peer, bob_peer.text(random, "per channel")).await;
+
+    // The server restarts sharing groups by readers.
+    let (owner_state, bob_state) = (owner_peer.engine.snapshot(), bob_peer.engine.snapshot());
+    drop((owner_peer, bob_peer));
+    let mut server = server;
+    let _ = server.stop.take().unwrap().send(());
+    server.task.abort();
+    let server = TestServer::start_configured(server.pool.clone(), |c| {
+        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+    })
+    .await;
+    let connect = |state: Vec<u8>| {
+        let addr = server.addr;
+        async move {
+            let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/gateway"))
+                .await
+                .unwrap();
+            Peer {
+                engine: Engine::restore(&state, DOMAIN).unwrap(),
+                socket,
+                events: Vec::new(),
+                claims: 0,
+                double: Double::default(),
+                clock_ahead_ms: 0,
+                spaces: Vec::new(),
+                space_events: Vec::new(),
+            }
+        }
+    };
+    let mut owner_peer = connect(owner_state).await;
+    let mut bob_peer = connect(bob_state).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    owner_peer.engine.send_text(random, "shared now", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(random, "shared now")).await;
+    bob_peer.engine.send_text(general, "bob, shared", now_ms());
+    alongside(&mut bob_peer, owner_peer.text(general, "bob, shared")).await;
+    // What was sent before still opens, from the keys each device kept.
+    let old = alongside(&mut owner_peer, bob_peer.text(random, "per channel")).await;
+    assert!(old.history);
+}
+
+#[tokio::test]
+async fn a_shared_group_wedged_by_a_commit_goes_on_in_a_new_group_with_every_channel() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    owner_peer.send(random, "before").await;
+    alongside(&mut owner_peer, bob_peer.text(random, "before")).await;
+    let held = bob_peer.engine.epoch_keys();
+    // #general names the group both channels share.
+    wedge_group(&server, &owner, general, general).await;
+    alongside(&mut bob_peer, owner_peer.send(random, "after")).await;
+    alongside(&mut owner_peer, bob_peer.text(random, "after")).await;
+    bob_peer.send(general, "and back").await;
+    alongside(&mut bob_peer, owner_peer.text(general, "and back")).await;
+    for peer in [&owner_peer, &bob_peer] {
+        let failed: Vec<_> = peer
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Failed { .. }))
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+    // The new group keeps every key the old one held, so history opens.
+    let now = bob_peer.engine.epoch_keys();
+    for (channel, keys) in held {
+        for (epoch, key) in keys {
+            assert_eq!(now[&channel].get(&epoch), Some(&key), "{channel} {epoch}");
+        }
+    }
 }

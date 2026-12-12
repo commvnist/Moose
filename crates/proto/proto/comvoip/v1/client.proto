@@ -29,6 +29,46 @@ message ClientState {
   // and of every channel it read: a restored engine works out no readers
   // before it (0: from the start).
   uint64 replay_from = 10;
+  // The groups this device holds, by name (from this version on; before
+  // it, each ChannelGroup with has_group held its channel's own group).
+  repeated SavedGroup saved_groups = 11;
+  // Text channels share groups by readers, as the server last said.
+  bool shared_groups = 12;
+  // With shared groups: the groups standing after the entry at
+  // `names_at`, with their channels, for a restored engine that starts
+  // working out readers there (0: none kept; the server is asked).
+  uint64 names_at = 13;
+  repeated GroupNames names = 14;
+}
+
+message GroupNames {
+  uint64 group = 1;
+  repeated uint64 channels = 2;
+}
+
+message SavedGroup {
+  uint64 name = 1;
+  // The group epoch the group started at (its MLS group id names it).
+  uint64 start = 2;
+  repeated CarriedChannel channels = 3;
+  // The group is a replacement started here (unordered) and the group it
+  // replaces, starting at previous_start, is kept until it is ordered.
+  bool has_previous = 4;
+  uint64 previous_start = 5;
+  repeated CarriedChannel previous_channels = 6;
+  // This device's commit sent and not yet answered.
+  bytes sent_commit = 7;
+  // The group was started here and its first commit isn't ordered yet.
+  bool unordered = 8;
+}
+
+// A channel a group carries: its current segment, where channel epoch
+// channel_start is group epoch group_start, and its keys by channel epoch.
+message CarriedChannel {
+  uint64 channel = 1;
+  uint64 channel_start = 2;
+  uint64 group_start = 3;
+  repeated EpochKey epoch_keys = 4;
 }
 
 message StoreEntry {
@@ -36,6 +76,10 @@ message StoreEntry {
   bytes value = 2;
 }
 
+// A channel's state beside its group: its queued texts, and the keys it
+// holds outside any group (from a replaced group, or a key change), kept
+// until a group carrying the channel holds this device. Before
+// saved_groups, it also held the channel's own group (has_group).
 message ChannelGroup {
   uint64 channel = 1;
   repeated EpochKey epoch_keys = 2;
