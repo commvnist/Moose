@@ -206,6 +206,9 @@ interface Conn {
   reached: boolean;
   /// Signed in on the current connection, so conversations can open.
   signedIn: boolean;
+  /// When a connection was last tried, and last signed in on.
+  triedAt: number;
+  signedInAt: number;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
@@ -292,6 +295,7 @@ function setConnection(c: Conn, connection: Connection) {
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
+  c.triedAt = Date.now();
   setConnection(c, "connecting");
   const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
@@ -454,6 +458,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         // perhaps its account's keys were changed while it was away.
         if (!event.member && kept && kept.intent === null) void lookForRemoval();
         c.signedIn = true;
+        c.signedInAt = Date.now();
         if (saved?.unreachable?.[c.host]) {
           delete saved.unreachable[c.host];
           void persist();
@@ -639,6 +644,8 @@ function newConn(host: string): Conn {
     joining: null,
     reached: false,
     signedIn: false,
+    triedAt: 0,
+    signedInAt: 0,
     spaces: new Map(),
     creating: [],
   };
@@ -1101,6 +1108,9 @@ function homeScreen(): HomeScreen | null {
       gone:
         shown.kind === "group" &&
         conns.get(saved.home)?.signedIn === true &&
+        // and has tried the group's server since, so a week's outage of
+        // this device's own network doesn't show it gone until it has.
+        (conns.get(s.host)?.triedAt ?? 0) > (conns.get(saved.home)?.signedInAt ?? Infinity) &&
         Date.now() - (saved.unreachable?.[s.host] ?? Infinity) >= GONE_AFTER_MS,
     };
   }
@@ -1205,6 +1215,8 @@ async function lookUp(
 /// Senders whose homes confirmed them, as `identity address`, and those
 /// whose homes didn't, with when to ask again.
 const confirmed = new Set<string>();
+/// The document version each confirmation saw, by the same key.
+const confirmedVersions = new Map<string, number>();
 const unconfirmed = new Map<string, number>();
 const unreachable = new Map<string, number>();
 const ASK_AGAIN_MS = 5 * 60 * 1000;
@@ -1225,7 +1237,9 @@ async function verified(address: string, identity: string): Promise<boolean> {
   if ((unconfirmed.get(key) ?? 0) > Date.now() || (unreachable.get(domain) ?? 0) > Date.now()) return false;
   let ok = false;
   try {
-    ok = (await lookUp(address)).identity === identity;
+    const found = await lookUp(address);
+    ok = found.identity === identity;
+    if (ok) confirmedVersions.set(key, found.version);
   } catch (e) {
     // Unreachable or unknown: not confirmed.
     if (e instanceof Problem && e.code === "UNREACHABLE") unreachable.set(domain, Date.now() + ASK_AGAIN_MS);
@@ -1233,6 +1247,12 @@ async function verified(address: string, identity: string): Promise<boolean> {
   if (ok) confirmed.add(key);
   else unconfirmed.set(key, Date.now() + ASK_AGAIN_MS);
   return ok;
+}
+
+/// The document version whose home confirmed `who`'s address, so a
+/// friend's address is never later taken from an older one.
+function confirmedVersion(who: { identity: string; address: string }): number | undefined {
+  return confirmedVersions.get(`${who.identity} ${who.address}`);
 }
 
 /// How long a home is given to answer a lookup or take an item.
@@ -1385,7 +1405,7 @@ async function befriend(
 ) {
   if (!saved || !me) return;
   await allow(who.identity, true);
-  setFriend(who.identity, { address: who.address, name: who.name });
+  setFriend(who.identity, { address: who.address, name: who.name, addressVersion: confirmedVersion(who) });
   delete saved.asked[who.identity];
   await persist();
   const iAsked = requester.hex === me.hex;
@@ -1444,9 +1464,9 @@ function startDms(): Promise<void> {
 /// what fails is tried again each time the home is reached.
 async function settleMove() {
   if (!saved?.movedFrom || !saved.token) return;
-  // The friends and conversations the old page handed over.
-  await syncVault("friends");
-  await syncVault("conversations");
+  // The friends and conversations the old page handed over: nothing is
+  // judged on lists that didn't arrive.
+  if (!(await syncVault("friends")) || !(await syncVault("conversations"))) return;
   const old = saved.movedFrom;
   let left = false;
   for (const friend of present(saved.friends)) {
@@ -1646,7 +1666,7 @@ async function inboxOnce() {
           // answers too.
           if (await verified(who.address, who.identity)) {
             await allow(who.identity, true);
-            setFriend(who.identity, { address: who.address, name: who.name });
+            setFriend(who.identity, { address: who.address, name: who.name, addressVersion: confirmedVersion(who) });
             // A direct invite settles who hosts; after a group invite the
             // answer still decides it, so the ask is kept for it.
             if (opened.kind.kind !== "group") delete saved.asked[who.identity];
@@ -1863,20 +1883,25 @@ let vaulting: Promise<void> = Promise.resolve();
 
 /// Merges this device's friends or conversations with the vault's and
 /// saves the merge to both, as `syncList` does for servers.
-function syncVault(item: "friends" | "conversations"): Promise<void> {
-  vaulting = vaulting.then(() =>
-    vaultOnce(item).catch((error: unknown) => console.warn(`comvoip: ${item} didn't sync:`, error)),
+/// Resolves whether this device's list now holds the vault's.
+function syncVault(item: "friends" | "conversations"): Promise<boolean> {
+  const done = vaulting.then(() =>
+    vaultOnce(item).catch((error: unknown) => {
+      console.warn(`comvoip: ${item} didn't sync:`, error);
+      return false;
+    }),
   );
-  return vaulting;
+  vaulting = done.then(() => undefined);
+  return done;
 }
 
-async function vaultOnce(item: "friends" | "conversations") {
-  if (!saved?.vaultKey || !saved.token || movedTo()) return;
+async function vaultOnce(item: "friends" | "conversations"): Promise<boolean> {
+  if (!saved?.vaultKey || !saved.token || movedTo()) return false;
   const vaultKey = saved.vaultKey;
   const key = item === "friends" ? "identity" : "conversation";
   type Item = { item: string; ciphertext: string; version: number };
   const listed = await account("GET", "/v1/account/vault");
-  if (!listed.ok) return;
+  if (!listed.ok) return false;
   let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === item) ?? null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const remote = current ? new TextDecoder().decode(vault_open(vaultKey, item, current.ciphertext)) : "[]";
@@ -1898,15 +1923,16 @@ async function vaultOnce(item: "friends" | "conversations") {
     }
     await persist();
     push();
-    if (merged === merge_entries(remote, "[]", key)) return;
+    if (merged === merge_entries(remote, "[]", key)) return true;
     const put = await account("PUT", `/v1/account/vault/${item}`, {
       ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(merged)),
       version: current?.version ?? 0,
     });
-    if (put.ok) return;
+    if (put.ok) return true;
     if (put.status !== 409) throw new Error(`saving ${item} answered ${put.status}`);
     current = ((await put.json()) as { current: Item | null }).current;
   }
+  return false;
 }
 
 /// Takes `list` as this device's, opening servers it adds and closing
