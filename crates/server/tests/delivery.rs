@@ -32,6 +32,7 @@ fn text(body: &str) -> pb::Content {
         kind: Some(pb::content::Kind::Text(pb::Text {
             body: body.into(),
             reply_to: vec![],
+            attachments: vec![],
         })),
     }
 }
@@ -120,6 +121,7 @@ impl Client {
             envelope,
             control,
             send_id: vec![],
+            attachments: vec![],
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m.id,
@@ -141,6 +143,7 @@ impl Client {
             envelope,
             control: false,
             send_id,
+            attachments: vec![],
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m,
@@ -1501,4 +1504,602 @@ async fn a_message_waits_for_a_commit_another_process_is_storing_and_then_is_sta
         other_process
     );
     assert_eq!(code(&sent.unwrap_err()), ErrorCode::StaleEpoch);
+}
+
+// -- Attachments ------------------------------------------------------------
+
+use comvoip_core::attachment;
+use sha2::{Digest, Sha256};
+
+/// A file sealed as an app seals it, with its read secret.
+struct File {
+    sealed: Vec<u8>,
+    secret: [u8; 32],
+}
+
+impl File {
+    fn of(plain: &[u8]) -> Self {
+        let secret: [u8; 32] = comvoip_server::random_bytes();
+        Self {
+            sealed: attachment::seal(&[3; 32], plain),
+            secret,
+        }
+    }
+
+    fn create(&self, channel: u64) -> pb::CreateUpload {
+        pb::CreateUpload {
+            channel,
+            size: self.sealed.len() as u64,
+            read_hash: Sha256::digest(self.secret).to_vec(),
+        }
+    }
+
+    fn secret(&self) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.secret)
+    }
+}
+
+impl Client {
+    async fn create_upload(&mut self, c: pb::CreateUpload) -> Result<pb::UploadReady, pb::Error> {
+        self.request(Request::CreateUpload(c))
+            .await
+            .map(|r| match r {
+                Reply::UploadReady(u) => u,
+                other => panic!("unexpected reply {other:?}"),
+            })
+    }
+
+    async fn remove_upload(&mut self, blob: &[u8]) -> Result<(), pb::Error> {
+        self.request(Request::RemoveUpload(pb::RemoveUpload {
+            blob: blob.to_vec(),
+        }))
+        .await
+        .map(|_| ())
+    }
+
+    async fn send_files(
+        &mut self,
+        channel: u64,
+        epoch: u64,
+        files: Vec<Vec<u8>>,
+    ) -> Result<u64, pb::Error> {
+        self.request(Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![0xAB; 64],
+            control: false,
+            send_id: comvoip_server::random_bytes::<16>().to_vec(),
+            attachments: files,
+        }))
+        .await
+        .map(|r| match r {
+            Reply::MessageAccepted(m) => m.id,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn media_url(server: &TestServer, blob: &[u8]) -> String {
+    format!("http://{}/v1/media/{}", server.addr, hex(blob))
+}
+
+async fn put(server: &TestServer, ready: &pb::UploadReady, body: Vec<u8>) -> u16 {
+    reqwest::Client::new()
+        .put(media_url(server, &ready.blob))
+        .bearer_auth(&ready.token)
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+async fn fetch(
+    server: &TestServer,
+    blob: &[u8],
+    secret: &str,
+    range: Option<&str>,
+) -> (u16, Vec<u8>, reqwest::header::HeaderMap) {
+    let mut request = reqwest::Client::new()
+        .get(media_url(server, blob))
+        .bearer_auth(secret);
+    if let Some(range) = range {
+        request = request.header("range", range);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    (status, response.bytes().await.unwrap().to_vec(), headers)
+}
+
+/// Uploads `file` for `channel`, returning its blob id.
+async fn uploaded(server: &TestServer, client: &mut Client, channel: u64, file: &File) -> Vec<u8> {
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    assert_eq!(put(server, &ready, file.sealed.clone()).await, 204);
+    ready.blob
+}
+
+/// PUTs `body` in two halves over a raw connection, running `between`
+/// once the server has the first half; returns the answer's status.
+async fn put_in_two(
+    server: &TestServer,
+    ready: &pb::UploadReady,
+    body: &[u8],
+    between: impl std::future::Future<Output = ()>,
+) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let head = format!(
+        "PUT /v1/media/{} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        hex(&ready.blob),
+        ready.token,
+        body.len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let (first, rest) = body.split_at(body.len() / 2);
+    socket.write_all(first).await.unwrap();
+    socket.flush().await.unwrap();
+    // The part file holds bytes once the server is reading the body.
+    let part = server
+        .app
+        .config
+        .media_dir
+        .join(format!("{}.part", hex(&ready.blob)));
+    for _ in 0..200 {
+        if std::fs::metadata(&part).is_ok_and(|m| m.len() > 0) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(part.exists(), "the upload started");
+    between.await;
+    socket.write_all(rest).await.unwrap();
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer).await.unwrap();
+    answer[9..12].parse().unwrap()
+}
+
+async fn media_bytes(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT bytes FROM media_usage")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_file_attached_to_a_message_comes_back_byte_for_byte_to_its_read_secret_alone() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let plain: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+    let file = File::of(&plain);
+    let blob = uploaded(&server, &mut client, channel, &file).await;
+
+    // Not served until a stored message names it.
+    assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 404);
+    client
+        .send_files(channel, group.epoch(), vec![blob.clone()])
+        .await
+        .unwrap();
+
+    let (status, body, headers) = fetch(&server, &blob, &file.secret(), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(attachment::open(&[3; 32], &body).unwrap(), plain);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(headers["access-control-allow-origin"], "*");
+
+    // One range resumes; several get the whole file; past the end is 416.
+    let (status, body, headers) =
+        fetch(&server, &blob, &file.secret(), Some("bytes=100-199")).await;
+    assert_eq!((status, body.as_slice()), (206, &file.sealed[100..200]));
+    assert_eq!(
+        headers["content-range"],
+        format!("bytes 100-199/{}", file.sealed.len()).as_str()
+    );
+    let (status, body, _) = fetch(&server, &blob, &file.secret(), Some("bytes=0-9, 20-29")).await;
+    assert_eq!((status, body.len()), (200, file.sealed.len()));
+    let past = format!("bytes={}-", file.sealed.len());
+    assert_eq!(
+        fetch(&server, &blob, &file.secret(), Some(&past)).await.0,
+        416
+    );
+
+    // Another secret, none, or another blob's id: the same 404.
+    let other = File::of(b"x");
+    assert_eq!(fetch(&server, &blob, &other.secret(), None).await.0, 404);
+    let (status, _, _) = {
+        let response = reqwest::Client::new()
+            .get(media_url(&server, &blob))
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), (), ())
+    };
+    assert_eq!(status, 404);
+    assert_eq!(fetch(&server, &[9; 16], &file.secret(), None).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_deletes_it() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let file = File::of(b"a picture");
+    let blob = uploaded(&server, &mut client, channel, &file).await;
+    let message = client
+        .send_files(channel, group.epoch(), vec![blob.clone()])
+        .await
+        .unwrap();
+    assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 200);
+    let stored = server.app.config.media_dir.join(hex(&blob));
+    assert!(stored.exists());
+
+    client
+        .submit_change(
+            &owner.identity,
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel,
+                message_id: message.to_be_bytes().to_vec(),
+            }),
+        )
+        .await;
+    // Gone at once, though its file waits for the sweep.
+    assert_eq!(fetch(&server, &blob, &file.secret(), None).await.0, 404);
+    assert_eq!(media_bytes(&server).await, file.sealed.len() as i64);
+    // Never attached again, even before the sweep.
+    let err = client
+        .send_files(channel, group.epoch(), vec![blob.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+
+    assert_eq!(server.app.media.sweep(now()).await.unwrap(), 1);
+    assert!(!stored.exists());
+    assert_eq!(media_bytes(&server).await, 0);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[tokio::test]
+async fn the_file_limit_admits_a_file_of_exactly_the_limit_and_refuses_a_byte_more() {
+    let (_server, owner, mut client) = founded_with(|c| c.max_file_mb = 1).await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    let read_hash = vec![0; 32];
+    let at = |size| pb::CreateUpload {
+        channel,
+        size,
+        read_hash: read_hash.clone(),
+    };
+    client
+        .create_upload(at(attachment::sealed_len(1_000_000)))
+        .await
+        .unwrap();
+    let err = client
+        .create_upload(at(attachment::sealed_len(1_000_001)))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::TooLarge);
+    assert_eq!(err.message, "Files can be up to 1 MB here.");
+    // No size, or a read hash that isn't one, is malformed.
+    assert_eq!(
+        code(&client.create_upload(at(0)).await.unwrap_err()),
+        ErrorCode::Malformed
+    );
+}
+
+#[tokio::test]
+async fn an_upload_takes_exactly_its_size_once_with_its_token() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    let file = File::of(&[5; 1000]);
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    let mut longer = file.sealed.clone();
+    longer.push(0);
+    assert_eq!(put(&server, &ready, longer).await, 413);
+    assert_eq!(put(&server, &ready, file.sealed[1..].to_vec()).await, 400);
+    let wrong = pb::UploadReady {
+        blob: ready.blob.clone(),
+        token: "not-the-token".into(),
+    };
+    assert_eq!(put(&server, &wrong, file.sealed.clone()).await, 401);
+    // A cut-off or refused body leaves nothing behind.
+    let dir = &server.app.config.media_dir;
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    assert_eq!(put(&server, &ready, file.sealed.clone()).await, 204);
+    assert_eq!(put(&server, &ready, file.sealed.clone()).await, 401);
+    assert_eq!(
+        std::fs::read(dir.join(hex(&ready.blob))).unwrap(),
+        file.sealed
+    );
+}
+
+#[tokio::test]
+async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_attached() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut client).await;
+    let (bob, mut bob_client) = {
+        client.submit_change(&owner.identity, invite(b"bob")).await;
+        let bob = Person::new();
+        let (mut bob_client, _) = Client::login(&server, &bob).await;
+        let entry = bob_client.entry(&bob.identity, join(&bob, b"bob")).await;
+        bob_client.submit(entry).await.unwrap();
+        (bob, bob_client)
+    };
+    let bob_device = device(&bob);
+    bob_client
+        .publish_packages(vec![bob_device.key_package().unwrap()])
+        .await
+        .unwrap();
+    let entries = client.entries().await.unwrap();
+    let head = entries.len() as u64 - 1;
+    let package = client.claim_package(&bob.device.public()).await.unwrap();
+    commit_to(
+        &mut client,
+        &me,
+        &mut group,
+        channel,
+        &readers_at(&entries, channel, head),
+        &[(bob.device.public(), package)].into(),
+    )
+    .await;
+    let other_channel = client
+        .submit_change(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "other".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let epoch = group.epoch();
+    let before = client.history(channel).await.unwrap().len();
+
+    let bobs = uploaded(&server, &mut bob_client, channel, &File::of(b"bob's")).await;
+    let elsewhere = uploaded(&server, &mut client, other_channel, &File::of(b"o")).await;
+    let unfinished = client
+        .create_upload(File::of(b"u").create(channel))
+        .await
+        .unwrap()
+        .blob;
+    for (what, blob) in [
+        ("another member's", bobs.clone()),
+        ("another channel's", elsewhere),
+        ("unfinished", unfinished),
+        ("unknown", vec![7; 16]),
+    ] {
+        let err = client
+            .send_files(channel, epoch, vec![blob])
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::NotFound, "{what}");
+        assert_eq!(
+            err.message,
+            "A file didn't finish uploading. Attach it again."
+        );
+    }
+    // Refused messages store nothing.
+    assert_eq!(client.history(channel).await.unwrap().len(), before);
+
+    // Bob's own attaches once.
+    bob_client
+        .send_files(channel, epoch, vec![bobs.clone()])
+        .await
+        .unwrap();
+    let err = bob_client
+        .send_files(channel, epoch, vec![bobs.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+
+    // At most 10, each 16 bytes, none twice.
+    let mine = uploaded(&server, &mut client, channel, &File::of(b"m")).await;
+    for files in [
+        vec![vec![1; 16]; 11],
+        vec![mine.clone(), mine.clone()],
+        vec![vec![1; 15]],
+    ] {
+        let err = client.send_files(channel, epoch, files).await.unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+
+    // Without Attach Files, Bob neither uploads nor attaches what he had.
+    let waiting = uploaded(&server, &mut bob_client, channel, &File::of(b"w")).await;
+    client
+        .submit_change(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(channel)),
+                subject: Some(pb::set_overwrite::Subject::Role(
+                    comvoip_core::community::EVERYONE,
+                )),
+                allow: 0,
+                deny: comvoip_core::permissions::Permissions::ATTACH_FILES.0,
+            }),
+        )
+        .await;
+    let err = bob_client
+        .create_upload(File::of(b"n").create(channel))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let err = bob_client
+        .send_files(channel, epoch, vec![waiting])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+}
+
+#[tokio::test]
+async fn twenty_waiting_uploads_are_the_most_and_removing_one_makes_room() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let file = File::of(b"f");
+    let mut readies = vec![];
+    for _ in 0..20 {
+        readies.push(client.create_upload(file.create(channel)).await.unwrap());
+    }
+    let blobs: Vec<Vec<u8>> = readies.iter().map(|r| r.blob.clone()).collect();
+    let err = client
+        .create_upload(file.create(channel))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
+    assert_eq!(err.message, "Send or remove the files you've added first.");
+    client.remove_upload(&blobs[0]).await.unwrap();
+    // Removing again succeeds again, and frees nothing more.
+    client.remove_upload(&blobs[0]).await.unwrap();
+    let last = client.create_upload(file.create(channel)).await.unwrap();
+    assert_eq!(
+        code(
+            &client
+                .create_upload(file.create(channel))
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::RateLimited
+    );
+    // A removed upload takes no body, even with its token.
+    assert_eq!(put(&server, &readies[0], file.sealed.clone()).await, 401);
+
+    // An attached one, another's, or none at all is already gone.
+    assert_eq!(put(&server, &last, file.sealed.clone()).await, 204);
+    client
+        .send_files(channel, group.epoch(), vec![last.blob.clone()])
+        .await
+        .unwrap();
+    let err = client.remove_upload(&last.blob).await.unwrap_err();
+    assert_eq!(
+        (code(&err), err.message.as_str()),
+        (ErrorCode::NotFound, "That file is already gone.")
+    );
+    assert_eq!(
+        code(&client.remove_upload(&[4; 16]).await.unwrap_err()),
+        ErrorCode::NotFound
+    );
+    // Attached ones don't count as waiting.
+    client.create_upload(file.create(channel)).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_lands_nowhere() {
+    // A cap of 1 GB with 350 MB files: two fit, a third doesn't. (The
+    // hourly allowance, 1 GiB, takes the three started.)
+    let (server, owner, mut client) = founded_with(|c| {
+        c.media_max_gb = 1;
+        c.max_file_mb = 350;
+    })
+    .await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    let big = |n: u8| pb::CreateUpload {
+        channel,
+        size: 350_000_000,
+        read_hash: vec![n; 32],
+    };
+    let first = client.create_upload(big(1)).await.unwrap();
+    let second = client.create_upload(big(2)).await.unwrap();
+    let err = client.create_upload(big(3)).await.unwrap_err();
+    assert_eq!(
+        (code(&err), err.message.as_str()),
+        (
+            ErrorCode::Unavailable,
+            "This server is out of space for files."
+        )
+    );
+    assert_eq!(media_bytes(&server).await, 700_000_000);
+
+    // Removing one makes room at once.
+    client.remove_upload(&first.blob).await.unwrap();
+    assert_eq!(media_bytes(&server).await, 350_000_000);
+    let third = client.create_upload(big(3)).await.unwrap();
+
+    // A token that lapsed with no upload is taken off by the sweep, and an
+    // upload finishing after that lands nowhere.
+    sqlx::query("UPDATE blobs SET token_expires = 0 WHERE id = $1")
+        .bind(&second.blob)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.app.media.sweep(now()).await.unwrap();
+    assert_eq!(
+        media_bytes(&server).await,
+        350_000_000,
+        "only the third counts"
+    );
+    assert_eq!(
+        put(&server, &second, vec![0; 1000]).await,
+        401,
+        "its token lapsed"
+    );
+
+    // An upload under way when its blob is marked completes nowhere: half
+    // its body arrives, the sweep's mark lands, then the rest.
+    let small = File::of(&[6; 5000]);
+    let _ = third;
+    let late = client.create_upload(small.create(channel)).await.unwrap();
+    let status = put_in_two(&server, &late, &small.sealed, async {
+        sqlx::query("UPDATE blobs SET doomed = true WHERE id = $1")
+            .bind(&late.blob)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    })
+    .await;
+    assert_eq!(status, 401);
+    let dir = &server.app.config.media_dir;
+    assert!(!dir.join(hex(&late.blob)).exists());
+    assert!(!dir.join(format!("{}.part", hex(&late.blob))).exists());
+}
+
+#[tokio::test]
+async fn an_upload_left_unattached_is_refused_after_23_hours_and_swept_after_24() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let file = File::of(b"old");
+    let blob = uploaded(&server, &mut client, channel, &file).await;
+    let started = |seconds_ago: u64| {
+        sqlx::query("UPDATE blobs SET created_at = $1 WHERE id = $2")
+            .bind((now() - seconds_ago) as i64)
+            .bind(blob.clone())
+            .execute(&server.pool)
+    };
+    started(23 * 3600 + 5).await.unwrap();
+    let err = client
+        .send_files(channel, group.epoch(), vec![blob.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    // Not yet a day: kept.
+    assert_eq!(server.app.media.sweep(now()).await.unwrap(), 0);
+    let stored = server.app.config.media_dir.join(hex(&blob));
+    assert!(stored.exists());
+    started(24 * 3600).await.unwrap();
+    assert_eq!(server.app.media.sweep(now()).await.unwrap(), 1);
+    assert!(!stored.exists());
+    assert_eq!(media_bytes(&server).await, 0);
+}
+
+#[tokio::test]
+async fn the_server_refuses_to_start_with_a_file_limit_over_the_cap_or_an_unwritable_folder() {
+    let over = TestServer::try_start(|c| {
+        c.max_file_mb = 2_000;
+        c.media_max_gb = 1;
+    })
+    .await
+    .unwrap_err();
+    assert!(over.contains("COMVOIP_MAX_FILE_MB (2000)"), "{over}");
+    let missing = TestServer::try_start(|c| c.media_dir = "/nonexistent/media".into())
+        .await
+        .unwrap_err();
+    assert!(
+        missing.contains("COMVOIP_MEDIA_DIR (/nonexistent/media"),
+        "{missing}"
+    );
 }

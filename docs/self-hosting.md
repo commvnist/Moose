@@ -36,9 +36,22 @@ or run the `curl … | sudo sh -s -- --update` form of the command above.
 Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
 and `.env` with the generated database password and LiveKit key (readable
 only by root). The data is in
-Docker volumes: `comvoip_postgres` holds the server's database, and
-`comvoip_caddy_data` holds its HTTPS certificates. Back up `comvoip_postgres`.
-Messages in it are end-to-end encrypted: the server can't read them.
+Docker volumes: `comvoip_postgres` holds the server's database,
+`comvoip_media` the files members attach, and `comvoip_caddy_data` its HTTPS
+certificates. Back up `comvoip_postgres` and `comvoip_media` together, so a
+restore brings messages back with their files. Messages and files are
+end-to-end encrypted: the server can't read them.
+
+## Files
+
+Members can attach files of up to 100 MB. To change that, set
+`COMVOIP_MAX_FILE_MB` in `/opt/comvoip/.env` and run the update command.
+All files together are capped by `COMVOIP_MEDIA_MAX_GB`, which the installer
+sets to half the disk space free when it first runs, so files never fill
+the disk the database needs. Once the cap is reached, members are told the
+server is out of space for files, and text keeps working. To allow more
+(after adding disk space, say), raise it in `.env` and run the update
+command; the installer keeps the value you set.
 
 ## More capacity
 

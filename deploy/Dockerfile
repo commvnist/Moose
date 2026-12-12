@@ -43,6 +43,8 @@ RUN npx tsc --noEmit && npx vite build && sh scripts/compress.sh
 # The server makes no outbound TLS connections, so the image needs no CA
 # certificates; it runs as an unprivileged user with no home or shell.
 FROM debian:trixie-slim AS runtime
+# Attachments' files; a volume mounted here takes this owner.
+RUN install -d -o 10001 -g 10001 /var/lib/comvoip/media
 USER 10001:10001
 ENV COMVOIP_LISTEN=0.0.0.0:8080
 EXPOSE 8080

@@ -64,6 +64,19 @@ message EntriesDelivery {
 message Text {
   string body = 1;
   bytes reply_to = 2; // the message id replied to, or empty
+  repeated Attachment attachments = 3;
+}
+
+// A file sent with a text: where it is, how to fetch it and how to open
+// it (the core's attachment module), and what it is, which the server
+// never sees.
+message Attachment {
+  bytes blob = 1;        // 16 bytes, as UploadReady gave it
+  bytes read_secret = 2; // 32 bytes; fetches the sealed bytes
+  bytes key = 3;         // 32 bytes; opens them
+  string name = 4;       // the file's name, ≤ 255 characters
+  string type = 5;       // its media type as the sender's system gave it
+  uint64 size = 6;       // its size before sealing
 }
 
 // Sent by a device new to a group: asks a member to hand over the epoch

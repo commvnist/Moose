@@ -599,6 +599,15 @@ impl Delivery {
             }
             .into());
         }
+        let files = &m.attachments;
+        let distinct: std::collections::BTreeSet<&Vec<u8>> = files.iter().collect();
+        if files.len() > crate::media::MAX_ATTACHMENTS
+            || distinct.len() != files.len()
+            || files.iter().any(|b| b.len() != 16)
+            || (m.control && !files.is_empty())
+        {
+            return Err(ApiError::malformed().into());
+        }
         let _gate = community.write_gate().await?;
         community.catch_up().await?;
         // Control messages carry keys, never text, so reading is enough.
@@ -606,6 +615,11 @@ impl Delivery {
             community.is_reader(m.channel, &session.device)
         } else {
             self.may_send(community, session, m.channel, now).await
+                && (files.is_empty()
+                    || community
+                        .channel_permissions(&session.identity, m.channel, now)
+                        .await
+                        .contains(Permissions::ATTACH_FILES))
         };
         if !allowed {
             return Err(ApiError::not_permitted().into());
@@ -666,6 +680,18 @@ impl Delivery {
                 .await?
                 .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
         };
+        if !files.is_empty() {
+            crate::media::Media::attach(
+                &mut tx,
+                community.space(),
+                m.channel,
+                &session.identity,
+                files,
+                id,
+                now,
+            )
+            .await?;
+        }
         tx.commit().await.map_err(ServerError::from)?;
         let stored = pb::StoredMessage {
             id: u(id),

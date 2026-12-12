@@ -85,6 +85,10 @@ check "calls' ports and firewall are explained" "grep -q 'UDP port 7882 open' '$
 check "livekit answers through caddy" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 check "livekit keys and address are set" "grep -Eq '^LIVEKIT_API_SECRET=[0-9a-f]{64}\$' '$WORK/stack/.env' && grep -qx 'COMVOIP_PUBLIC_IP=127.0.0.1' '$WORK/stack/.env'"
 check "the server is told where calls are" "(cd '$WORK/stack' && docker compose exec -T comvoipd env) | grep -qx 'COMVOIP_LIVEKIT_URL=wss://$DOMAIN/livekit'"
+check "a media cap is set from the disk" "grep -Eq '^COMVOIP_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"
+# comvoipd starts only once it has written a probe file there, so the
+# healthz check above also shows the volume is writable.
+check "the media volume belongs to the server's user" "[ \"\$(cd '$WORK/stack' && docker compose exec -T comvoipd stat -c %u /var/lib/comvoip/media)\" = 10001 ]"
 first="$(grep -Eo 'claim#[a-z2-9]+' "$WORK/out2")"
 
 # Running it again shows a fresh link while the server isn't set up, and
@@ -140,7 +144,10 @@ check "healthz after the refused update" "curl -fsSk https://$DOMAIN/healthz >/d
 # Updating keeps the server running, and adds a missing setting to a
 # .env edited without a final newline without joining its last line.
 pw="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$WORK/stack/.env")"
-grep -v -e '^COMVOIP_TLS=' -e '^POSTGRES_PASSWORD=' -e '^LIVEKIT_API_SECRET=' "$WORK/stack/.env" > "$WORK/env"
+grep -v -e '^COMVOIP_TLS=' -e '^POSTGRES_PASSWORD=' -e '^LIVEKIT_API_SECRET=' -e '^COMVOIP_MEDIA_MAX_GB=' "$WORK/stack/.env" > "$WORK/env"
+# A media cap the operator set by hand is kept; a server installed before
+# attachments gets one.
+echo 'COMVOIP_MAX_FILE_MB=50' >> "$WORK/env"
 printf 'POSTGRES_PASSWORD=%s' "$pw" >> "$WORK/env"
 cat "$WORK/env" > "$WORK/stack/.env"
 # An address the operator set by hand.
@@ -151,6 +158,11 @@ check "healthz after update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "update keeps the last line of .env" "grep -qx 'POSTGRES_PASSWORD=$pw' '$WORK/stack/.env' && grep -qx 'COMVOIP_TLS=internal' '$WORK/stack/.env'"
 check "update adds livekit keys a server installed before calls lacks" "grep -q '^LIVEKIT_API_SECRET=' '$WORK/stack/.env'"
 check "update keeps two server processes" "[ \"\$(cd '$WORK/stack' && docker compose ps -q comvoipd | wc -l)\" = 2 ]"
+check "update adds a media cap a server installed before files lacks" "grep -Eq '^COMVOIP_MEDIA_MAX_GB=[1-9][0-9]*\$' '$WORK/stack/.env'"
+sed -i 's/^COMVOIP_MEDIA_MAX_GB=.*/COMVOIP_MEDIA_MAX_GB=3/' "$WORK/stack/.env"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out5c" 2>&1 || { cat "$WORK/out5c"; exit 1; }
+check "update keeps a media cap set in .env" "grep -qx 'COMVOIP_MEDIA_MAX_GB=3' '$WORK/stack/.env'"
+check "the server is told the file limits" "(cd '$WORK/stack' && docker compose exec -T comvoipd env) | grep -qx 'COMVOIP_MAX_FILE_MB=50'"
 check "update keeps a call address set in .env" "grep -qx 'COMVOIP_PUBLIC_IP=198.51.100.7' '$WORK/stack/.env'"
 
 # A call address given again (as the install's warning about DNS proxies

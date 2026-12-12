@@ -37,6 +37,16 @@ pub struct Config {
     pub valkey_url: Option<String>,
     /// The call service. Unset, calls are unavailable and text works.
     pub livekit: Option<LiveKitConfig>,
+    /// Where attachments' sealed bytes are kept. Defaults to
+    /// `/var/lib/comvoip/media`, where the image makes it.
+    pub media_dir: std::path::PathBuf,
+    /// The largest file, in megabytes of 1,000,000 bytes, before sealing
+    /// (`COMVOIP_MAX_FILE_MB`, default 100).
+    pub max_file_mb: u64,
+    /// All files together, in gigabytes of 10^9 bytes, sealed
+    /// (`COMVOIP_MEDIA_MAX_GB`, default 20; the installer sets it from the
+    /// disk's free space).
+    pub media_max_gb: u64,
 }
 
 /// Where LiveKit is and the key the server signs its tokens with.
@@ -119,7 +129,16 @@ impl Config {
             .into();
         let valkey_url = lookup("COMVOIP_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
+        let media_dir = lookup("COMVOIP_MEDIA_DIR")
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "/var/lib/comvoip/media".into())
+            .into();
+        let max_file_mb = positive(&lookup, "COMVOIP_MAX_FILE_MB", 100)?;
+        let media_max_gb = positive(&lookup, "COMVOIP_MEDIA_MAX_GB", 20)?;
         Ok(Config {
+            media_dir,
+            max_file_mb,
+            media_max_gb,
             livekit,
             valkey_url,
             web_origin,
@@ -132,6 +151,24 @@ impl Config {
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,
         })
+    }
+}
+
+/// A whole number above 0, or `default` when unset or empty.
+fn positive(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: u64,
+) -> Result<u64, ConfigError> {
+    match lookup(name).filter(|v| !v.is_empty()) {
+        None => Ok(default),
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(ConfigError::Invalid(
+                name,
+                format!("{v:?} is not a whole number above 0"),
+            )),
+        },
     }
 }
 
@@ -211,6 +248,32 @@ mod tests {
         assert!(!config.behind_proxy);
         assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
         assert!(config.livekit.is_none());
+        assert_eq!(config.max_file_mb, 100);
+        assert_eq!(config.media_max_gb, 20);
+        assert_eq!(config.media_dir.to_str(), Some("/var/lib/comvoip/media"));
+    }
+
+    #[test]
+    fn file_limits_are_whole_numbers_above_zero() {
+        let base = [
+            ("COMVOIP_DOMAIN", "a.example"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+        ];
+        let with = |name: &'static str, value: &'static str| {
+            let mut pairs = base.to_vec();
+            pairs.push((name, value));
+            Config::from_lookup(lookup(&pairs))
+        };
+        assert_eq!(with("COMVOIP_MAX_FILE_MB", "250").unwrap().max_file_mb, 250);
+        assert_eq!(with("COMVOIP_MEDIA_MAX_GB", "7").unwrap().media_max_gb, 7);
+        for bad in ["0", "-1", "1.5", "lots"] {
+            let err = with("COMVOIP_MAX_FILE_MB", bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("COMVOIP_MAX_FILE_MB is invalid"),
+                "{bad}: {err}"
+            );
+        }
     }
 
     #[test]

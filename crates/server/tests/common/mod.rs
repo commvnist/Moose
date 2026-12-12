@@ -43,6 +43,17 @@ pub struct TestServer {
     pub task: tokio::task::JoinHandle<()>,
 }
 
+/// A fresh folder for a test server's files, under the system's temporary
+/// folder.
+pub fn media_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "comvoip_media_{:016x}",
+        u64::from_le_bytes(comvoip_server::random_bytes())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 pub async fn fresh_database() -> PgPool {
     let admin_url = std::env::var("COMVOIP_TEST_DATABASE_URL")
         .expect("set COMVOIP_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
@@ -85,6 +96,7 @@ impl TestServer {
             _ => None,
         })
         .unwrap();
+        config.media_dir = media_dir();
         configure(&mut config);
         let started = comvoip_server::start_with_pool(config, pool.clone())
             .await
@@ -108,6 +120,23 @@ impl TestServer {
             stop: Some(stop),
             task,
         }
+    }
+
+    /// Starts a server on a fresh database with `configure`'s settings,
+    /// or says why it refused to.
+    pub async fn try_start(configure: impl FnOnce(&mut Config)) -> Result<(), String> {
+        let mut config = Config::from_lookup(|name| match name {
+            "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
+            "COMVOIP_DATABASE_URL" => Some("unused".into()),
+            _ => None,
+        })
+        .unwrap();
+        config.media_dir = media_dir();
+        configure(&mut config);
+        comvoip_server::start_with_pool(config, fresh_database().await)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// Stops this server and starts another on the same database.

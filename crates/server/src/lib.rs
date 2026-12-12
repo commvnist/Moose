@@ -18,6 +18,7 @@ pub mod identity;
 pub mod inbox;
 pub mod limits;
 pub mod link;
+pub mod media;
 pub mod spaces;
 pub mod web;
 
@@ -170,6 +171,8 @@ pub struct App {
     pub link: link::Relay,
     /// Calls, when LiveKit is set up.
     pub calls: calls::Calls,
+    /// Attachments' sealed files.
+    pub media: media::Media,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -228,6 +231,13 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let spaces = crate::spaces::Spaces::load(pool.clone(), events.clone()).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
     let calls = calls::Calls::new(config.livekit.clone());
+    let media = media::Media::open(
+        pool.clone(),
+        config.media_dir.clone(),
+        config.max_file_mb,
+        config.media_max_gb,
+    )
+    .await?;
     let app = Arc::new(App {
         config,
         pool,
@@ -244,6 +254,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         inbox: inbox::Limits::default(),
         link: link::Relay::default(),
         calls,
+        media,
     });
     Ok(Started { app, claim_token })
 }
@@ -336,6 +347,16 @@ pub fn router(app: Arc<App>) -> Router {
                 .options(account::invite_preflight)
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
+        // Sealed files: uploads by a one-time token, fetches by the file's
+        // read secret, from the app at any origin.
+        .route(
+            "/v1/media/{blob}",
+            put(media::put)
+                .get(media::get)
+                .options(media::preflight)
+                .layer(axum::extract::DefaultBodyLimit::disable())
+                .layer(axum::middleware::map_response(media::any_origin)),
+        )
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
@@ -399,6 +420,10 @@ pub async fn serve(
                 if let Err(e) = expiring.delivery.expire(&space).await {
                     tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
                 }
+            }
+            // Last, so files of messages expired above go this hour.
+            if let Err(e) = expiring.media.sweep(gateway::now_seconds()).await {
+                tracing::warn!(error = %e, "deleting unused files failed; retrying in an hour");
             }
         }
     });

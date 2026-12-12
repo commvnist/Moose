@@ -1433,6 +1433,7 @@ fn text_content(body: &str) -> pb::Content {
         kind: Some(pb::content::Kind::Text(pb::Text {
             body: body.into(),
             reply_to: vec![],
+            attachments: vec![],
         })),
     }
 }

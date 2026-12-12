@@ -679,6 +679,20 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
+        Request::CreateUpload(c) => {
+            match app
+                .media
+                .create(community, session, &c, now_seconds())
+                .await
+            {
+                Ok(ready) => to.reply(id, Reply::UploadReady(ready)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::RemoveUpload(r) => match app.media.remove(session, &r).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
         Request::GetWelcome(w) => match app
             .delivery
             .welcome(community, session, &w, now_seconds())

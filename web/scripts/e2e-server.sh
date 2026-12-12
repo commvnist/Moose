@@ -14,6 +14,9 @@ export COMVOIP_DOMAIN="${E2E_DOMAIN:-localhost}"
 export COMVOIP_LISTEN="127.0.0.1:${E2E_PORT:-8091}"
 export COMVOIP_WEB_ORIGIN="http://$COMVOIP_DOMAIN:${E2E_PORT:-8091}"
 export COMVOIP_WEB_DIR=web/dist
+# Files in a fresh folder per server.
+export COMVOIP_MEDIA_DIR="${TMPDIR:-/tmp}/comvoip_e2e_media_$db"
+rm -rf "$COMVOIP_MEDIA_DIR" && mkdir -p "$COMVOIP_MEDIA_DIR"
 if [ -n "${E2E_LIVEKIT_PORT:-}" ]; then
   # Calls through the LiveKit that scripts/e2e-livekit.sh starts.
   export COMVOIP_LIVEKIT_URL="ws://127.0.0.1:$E2E_LIVEKIT_PORT"

@@ -2656,6 +2656,7 @@ impl Engine {
                     kind: Some(pb::content::Kind::Text(pb::Text {
                         body: text.body.clone(),
                         reply_to: vec![],
+                        attachments: vec![],
                     })),
                 },
                 text.send_id.to_vec(),
@@ -2680,6 +2681,7 @@ impl Engine {
                 envelope,
                 control,
                 send_id,
+                attachments: vec![],
             }),
         );
         Ok(())

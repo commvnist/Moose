@@ -65,12 +65,28 @@ ensure_env() {
         has POSTGRES_PASSWORD || printf 'POSTGRES_PASSWORD=%s\n' "$(random_hex)"
         has COMVOIP_TLS || printf 'COMVOIP_TLS=%s\n' "$TLS"
         has LIVEKIT_API_SECRET || printf 'LIVEKIT_API_SECRET=%s\n' "$(random_hex)"
+        has COMVOIP_MEDIA_MAX_GB || printf 'COMVOIP_MEDIA_MAX_GB=%s\n' "$(media_cap)"
         if [ -n "${COMVOIP_IMAGE:-}" ] && ! has COMVOIP_IMAGE; then
             printf 'COMVOIP_IMAGE=%s\n' "$COMVOIP_IMAGE"
         fi
     } | grep -v '^COMVOIP_PUBLIC_IP=' > "$DIR/.env.new"
     printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip" >> "$DIR/.env.new"
     mv "$DIR/.env.new" "$DIR/.env"
+}
+
+# How many gigabytes of files members may store: half the space free now
+# where Docker keeps its volumes (at least 1), so files never fill the disk
+# the database writes to. Raise COMVOIP_MEDIA_MAX_GB in .env to allow more.
+media_cap() {
+    root="$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true)"
+    [ -d "$root" ] || root="$DIR"
+    free_kb="$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    case "$free_kb" in
+        ''|*[!0-9]*) echo 20; return ;;
+    esac
+    gb=$((free_kb * 1024 / 2000000000))
+    [ "$gb" -ge 1 ] || gb=1
+    echo "$gb"
 }
 
 # Where clients send call media: COMVOIP_PUBLIC_IP, else the address the

@@ -3,7 +3,8 @@
 // virtual authenticator.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, copyFileSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
@@ -339,6 +340,13 @@ function freshDatabase(db: string) {
   ]);
 }
 
+/// A folder for the files of the server on `db`, kept across its restarts.
+function mediaDir(db: string): string {
+  const dir = `${tmpdir()}/comvoip_e2e_media_${db}`;
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 /// Starts a server a test starts and stops itself, at `domain`, listening
 /// on `port`, once it answers.
 async function startServer(db: string, domain: string, port: number): Promise<ChildProcess> {
@@ -350,6 +358,7 @@ async function startServer(db: string, domain: string, port: number): Promise<Ch
       COMVOIP_LISTEN: `127.0.0.1:${port}`,
       COMVOIP_WEB_ORIGIN: `http://${domain}:${port}`,
       COMVOIP_WEB_DIR: "dist",
+      COMVOIP_MEDIA_DIR: mediaDir(db),
     },
     stdio: "ignore",
   });

@@ -44,6 +44,8 @@ message ClientFrame {
     CreateSpace create_space = 28;
     JoinVoice join_voice = 29;
     GetVoice get_voice = 30;
+    CreateUpload create_upload = 31;
+    RemoveUpload remove_upload = 32;
   }
 }
 
@@ -287,6 +289,11 @@ message SendMessage {
   // this id from this device in this space answers with that message's
   // acceptance and stores nothing. Empty: none (keyring messages).
   bytes send_id = 5;
+  // Files uploaded for this message (CreateUpload), at most 10: each
+  // uploaded by this identity for this space and channel, complete, never
+  // attached before, and started less than 23 hours ago, else NOT_FOUND.
+  // Needs Attach Files as well as Send Messages.
+  repeated bytes attachments = 6;
 }
 
 message MessageAccepted {
@@ -353,7 +360,39 @@ message Response {
     SpaceCreated space_created = 24;
     VoiceToken voice_token = 25;
     Voice voice = 26;
+    UploadReady upload_ready = 27;
   }
+}
+
+// -- Attachments --------------------------------------------------------------
+//
+// A file is sealed by the app (the core's attachment module) and uploaded
+// over HTTPS: PUT https://{server}/v1/media/{blob as hex} with
+// "Authorization: Bearer {token}" and exactly `size` bytes. Readers fetch it
+// with GET on the same path and "Authorization: Bearer {read secret as
+// base64url}", once a stored message names it.
+
+// Starts an upload of `size` sealed bytes for `channel`, by a member whose
+// device reads it and who may send and attach files there. TOO_LARGE above
+// the server's file limit (sealed); UNAVAILABLE when the server's files fill
+// its cap; RATE_LIMITED past 20 uploads not yet attached, or past the
+// identity's hourly allowance.
+message CreateUpload {
+  uint64 channel = 1;
+  uint64 size = 2;
+  bytes read_hash = 3; // SHA-256 of the 32-byte read secret
+}
+
+message UploadReady {
+  bytes blob = 1;   // 16 bytes
+  string token = 2; // for the PUT; works once, for an hour
+}
+
+// Gives up an upload of one's own not yet attached. NOT_FOUND when the
+// blob isn't one's own, is attached, or doesn't exist; removing one
+// already removed succeeds again.
+message RemoveUpload {
+  bytes blob = 1;
 }
 
 message Empty {}
