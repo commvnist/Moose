@@ -2238,6 +2238,20 @@ async fn a_device_is_given_only_its_own_welcome_entries_and_the_tree() {
     // A reader the welcome doesn't add finds none for it.
     let err = owner_client.welcome(channel, 1).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotFound);
+
+    // A welcome stored before trees went beside it (no tree, no packages
+    // recorded) goes whole to whoever may read, as before.
+    sqlx::query("UPDATE group_commits SET tree = NULL WHERE channel = $1 AND epoch = 1")
+        .bind(channel as i64)
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM claimed_key_packages")
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    let old = owner_client.welcome(channel, 1).await.unwrap();
+    assert_eq!((old.welcome, old.tree), (sent.welcome, vec![]));
 }
 
 /// Splits an encoded commit into parts of `size` bytes, as an app does
@@ -2259,8 +2273,13 @@ fn parts(commit: &pb::SubmitCommit, size: usize) -> Vec<Request> {
 }
 
 #[tokio::test]
-async fn a_commit_sent_in_parts_is_ordered_whole_and_parts_out_of_order_are_refused() {
-    let (server, owner, mut owner_client) = founded().await;
+async fn a_commit_sent_in_parts_is_ordered_whole_by_members_holding_a_place_briefly() {
+    let (server, owner, mut owner_client) = founded_with(|c| {
+        // A part not followed within about a second lapses.
+        c.large_reply_timeout = std::time::Duration::from_secs(1);
+        c.slowest_link_bytes_per_second = u64::MAX;
+    })
+    .await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
     let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
     let commit = pb::SubmitCommit {
@@ -2276,63 +2295,88 @@ async fn a_commit_sent_in_parts_is_ordered_whole_and_parts_out_of_order_are_refu
     // each.
     let pieces = parts(&commit, commit.encoded_len() / 5 + 1);
     assert_eq!(pieces.len(), 5);
+    let is_ok = |r: Result<Reply, pb::Error>| matches!(r, Ok(Reply::Ok(_)));
 
-    // Out of order: the second part sent first is refused, and so is the
-    // last once the parts before it went missing.
+    // Out of order: a second part first is refused, and so is the last
+    // once the parts before it went missing, and a part skipped.
     let err = owner_client.request(pieces[1].clone()).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
-    let err = owner_client
-        .request(pieces[pieces.len() - 1].clone())
-        .await
-        .unwrap_err();
+    let err = owner_client.request(pieces[4].clone()).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
-    // A part skipped after a start is refused too.
-    assert!(matches!(
-        owner_client.request(pieces[0].clone()).await,
-        Ok(Reply::Ok(_))
-    ));
+    assert!(is_ok(owner_client.request(pieces[0].clone()).await));
     let err = owner_client.request(pieces[2].clone()).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
 
-    // While four commits are being assembled elsewhere, a fifth is told to
-    // wait, to its last part.
-    let mut others = Vec::new();
-    for _ in 0..4 {
-        let (mut c, _) = Client::login(&server, &owner).await;
-        c.request(pieces[0].clone()).await.unwrap();
-        others.push(c);
+    // Someone who is no member holds no place.
+    let stranger = Person::new();
+    let (mut stranger_client, _) = Client::login(&server, &stranger).await;
+    let err = stranger_client
+        .request(pieces[0].clone())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotAMember);
+
+    // One place per member: a second connection of the same member waits.
+    let mut holders = Vec::new();
+    let mut members = Vec::new();
+    for n in 0..4u8 {
+        let (person, mut c) = joined(&server, &owner, &mut owner_client, &[b'm', n]).await;
+        assert!(is_ok(c.request(pieces[0].clone()).await), "member {n}");
+        if n == 0 {
+            let (mut again, _) = Client::login(&server, &person).await;
+            let err = again.request(pieces[0].clone()).await.unwrap_err();
+            assert_eq!(code(&err), ErrorCode::RateLimited);
+        }
+        holders.push(c);
+        members.push(person);
     }
+    // Four places taken: a fifth member is told to wait, to its last part.
     for (n, piece) in pieces.iter().enumerate() {
         let err = owner_client.request(piece.clone()).await.unwrap_err();
         assert_eq!(code(&err), ErrorCode::RateLimited, "part {n}");
     }
-    // A connection that goes gives its place back.
-    drop(others.pop());
-    let mut answered = None;
-    for _ in 0..50 {
-        match owner_client.request(pieces[0].clone()).await {
-            Ok(_) => {
-                answered = Some(());
-                break;
-            }
-            Err(e) => {
-                assert_eq!(code(&e), ErrorCode::RateLimited);
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-        }
+    // Members that stop sending lose their places once the next part is
+    // overdue, though their connections stay open.
+    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+    assert!(is_ok(owner_client.request(pieces[0].clone()).await));
+    for piece in &pieces[1..4] {
+        assert!(is_ok(owner_client.request(piece.clone()).await));
     }
-    answered.expect("a place freed once a connection closed");
-    for piece in &pieces[1..pieces.len() - 1] {
+    match owner_client.request(pieces[4].clone()).await {
+        Ok(Reply::CommitAccepted(a)) => assert_eq!(a.epoch, 2),
+        other => panic!("unexpected reply {other:?}"),
+    }
+    assert_eq!(owner_client.commits(channel, 0).await.unwrap().epoch, 2);
+    drop(holders);
+}
+
+#[tokio::test]
+async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused() {
+    let (_server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
+    let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    let commit = spare_commit(&me, &mut group, &readers);
+    let limit = comvoip_server::delivery::MAX_REPLY_PART_BYTES;
+    // Under 32 MiB in all, but the welcome and the tree together would
+    // make a reply past the frame.
+    let submit = pb::SubmitCommit {
+        channel,
+        epoch: 1,
+        commit,
+        welcome: vec![1; limit / 2 + 1],
+        head_sequence: head,
+        call: false,
+        tree: vec![2; limit / 2 + 1],
+    };
+    for piece in parts(&submit, 8 * 1024 * 1024).iter().rev().skip(1).rev() {
         assert!(matches!(
             owner_client.request(piece.clone()).await,
             Ok(Reply::Ok(_))
         ));
     }
-    match owner_client.request(pieces[pieces.len() - 1].clone()).await {
-        Ok(Reply::CommitAccepted(a)) => assert_eq!(a.epoch, 2),
-        other => panic!("unexpected reply {other:?}"),
-    }
-    assert_eq!(owner_client.commits(channel, 0).await.unwrap().epoch, 2);
+    let last = parts(&submit, 8 * 1024 * 1024).pop().unwrap();
+    let err = owner_client.request(last).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::TooLarge);
 }
 
 /// `cargo test -p comvoip-server --release --test delivery creating_a_group_of_3000 -- --ignored --nocapture`

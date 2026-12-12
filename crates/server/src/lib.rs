@@ -139,6 +139,8 @@ const EVENTS: usize = 1024;
 
 /// Large replies at once: 16 of up to 16 MiB each.
 const LARGE_REPLIES: usize = 16;
+/// Commits a process assembles from parts at once.
+const ASSEMBLING: usize = 4;
 /// Large replies one member may have waiting or in flight, so no member
 /// holds the server's whole allowance.
 pub const LARGE_REPLIES_PER_MEMBER: usize = 2;
@@ -154,6 +156,12 @@ pub struct App {
     /// Replies that may each approach the 16 MiB frame limit (commits,
     /// welcomes) being built or sent at once, server-wide.
     pub large_replies: Arc<tokio::sync::Semaphore>,
+    /// Places for assembling a commit sent in parts: each holds up to
+    /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
+    /// more than 128 MiB.
+    pub assembling: Arc<tokio::sync::Semaphore>,
+    /// The identities assembling a commit now: one each.
+    pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
     pub large_by_member:
         std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
@@ -245,6 +253,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         spaces,
         delivery,
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
+        assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
+        assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         events,

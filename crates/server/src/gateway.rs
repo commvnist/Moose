@@ -27,30 +27,37 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Spaces one connection may have open.
 const MAX_OPEN_SPACES: usize = 1_000;
-/// Commits a process assembles from parts at once: each holds up to
-/// `MAX_COMMIT_BYTES`, so parts never make it buffer more than 128 MiB.
-const MAX_ASSEMBLING: usize = 4;
-static ASSEMBLING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// One of the process's places for assembling a commit from parts,
-/// given back when dropped.
-struct AssemblySlot;
+/// A place for assembling a commit from parts, held by one identity
+/// (one each), given back when dropped.
+struct AssemblySlot {
+    app: Arc<App>,
+    member: PublicKey,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
 
 impl AssemblySlot {
-    fn take() -> Option<Self> {
-        use std::sync::atomic::Ordering;
-        ASSEMBLING
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_ASSEMBLING).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| AssemblySlot)
+    fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
+        let mut by = app.assembling_by.lock().expect("assembling lock");
+        if by.contains(&member) {
+            return None;
+        }
+        let permit = app.assembling.clone().try_acquire_owned().ok()?;
+        by.insert(member);
+        Some(Self {
+            app: app.clone(),
+            member,
+            _permit: permit,
+        })
     }
 }
 
 impl Drop for AssemblySlot {
     fn drop(&mut self) {
-        ASSEMBLING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.app
+            .assembling_by
+            .lock()
+            .expect("assembling lock")
+            .remove(&self.member);
     }
 }
 
@@ -59,6 +66,9 @@ struct Assembly {
     space: u64,
     next: u32,
     bytes: Vec<u8>,
+    /// When the next part is due: past it the assembly lapses and its
+    /// place goes back, so a sender that stops can't hold it.
+    due: tokio::time::Instant,
     /// No place was free when it began: every later part, the last
     /// included, is refused the same way.
     slot: Option<AssemblySlot>,
@@ -71,8 +81,22 @@ enum Part {
     Whole(pb::SubmitCommit),
 }
 
+/// How long a part may take to arrive: as for a large reply, the
+/// allowance plus 8 MiB on the slowest link.
+fn part_bound(app: &App) -> Duration {
+    app.config.large_reply_timeout
+        + Duration::from_secs((8 * 1024 * 1024) / app.config.slowest_link_bytes_per_second.max(1))
+}
+
 /// Takes one part into the connection's assembly.
-fn take_part(assembly: &mut Option<Assembly>, to: To, id: u64, part: pb::SubmitCommitPart) -> Part {
+fn take_part(
+    app: &Arc<App>,
+    member: PublicKey,
+    assembly: &mut Option<Assembly>,
+    to: To,
+    id: u64,
+    part: pb::SubmitCommitPart,
+) -> Part {
     let busy = || {
         ApiError::new(
             ErrorCode::RateLimited,
@@ -80,11 +104,14 @@ fn take_part(assembly: &mut Option<Assembly>, to: To, id: u64, part: pb::SubmitC
         )
     };
     if part.index == 0 {
+        // A new start gives back any place the last one held first.
+        *assembly = None;
         *assembly = Some(Assembly {
             space: to.0,
             next: 0,
             bytes: Vec::new(),
-            slot: AssemblySlot::take(),
+            due: tokio::time::Instant::now(),
+            slot: AssemblySlot::take(app, member),
         });
     }
     let Some(a) = assembly
@@ -95,6 +122,7 @@ fn take_part(assembly: &mut Option<Assembly>, to: To, id: u64, part: pb::SubmitC
         return Part::Answer(to.error(id, &ApiError::malformed(), "commit part out of order"));
     };
     a.next += 1;
+    a.due = tokio::time::Instant::now() + part_bound(app);
     if a.slot.is_none() {
         if part.last {
             *assembly = None;
@@ -457,6 +485,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     let mut opened = std::collections::HashSet::from([0u64]);
     let mut assembly: Option<Assembly> = None;
     loop {
+        let due = assembly.as_ref().map(|a| a.due);
         tokio::select! {
             incoming = next_message(&mut rx) => {
                 idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
@@ -500,8 +529,18 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 };
                 let community: &CommunityService = space.as_deref().unwrap_or(&app.community);
                 let request = match request.request {
+                    // Only members send commits; anyone else is refused
+                    // before holding any of the process's places.
+                    Some(Request::SubmitCommitPart(_))
+                        if !community.is_member(&session.identity).await =>
+                    {
+                        assembly = None;
+                        let reply = to.error(request.request_id, &ApiError::not_a_member(), "commit part");
+                        tx.send(reply).await.map_err(|_| "send failed")?;
+                        continue;
+                    }
                     Some(Request::SubmitCommitPart(part)) => {
-                        match take_part(&mut assembly, to, request.request_id, part) {
+                        match take_part(&app, session.identity, &mut assembly, to, request.request_id, part) {
                             Part::Answer(reply) => {
                                 tx.send(reply).await.map_err(|_| "send failed")?;
                                 continue;
@@ -593,6 +632,15 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
             _ = resets.changed() => {
                 let _ = tx.send(WsMessage::Close(None)).await;
                 return Err("fan-out interrupted");
+            }
+            // A commit whose next part is overdue lapses.
+            () = async {
+                match due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                assembly = None;
             }
             () = &mut idle => {
                 let _ = tx.send(WsMessage::Close(None)).await;

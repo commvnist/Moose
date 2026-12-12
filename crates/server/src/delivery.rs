@@ -35,9 +35,13 @@ pub const MAX_ENVELOPE_BYTES: usize = 66 * 1024;
 /// A commit with its welcome and the tree beside it: creating a group
 /// takes about 5.6 KB a device with X-Wing keys (16.6 MB at 3,000), so this
 /// holds about 5,500. Larger than a frame, it comes in parts
-/// (`SubmitCommitPart`); a device fetches only its own welcome entries and
-/// the tree, which fit a frame.
+/// (`SubmitCommitPart`). Every reply stays within a frame: the commit
+/// alone, and the welcome with the tree, are each at most
+/// `MAX_REPLY_PART_BYTES` (8.4 MB and 8.2 MB at 3,000 devices).
 pub const MAX_COMMIT_BYTES: usize = 32 * 1024 * 1024;
+/// The most of a commit one reply carries: below the 16 MiB frame that
+/// WebSocket clients accept by default.
+pub const MAX_REPLY_PART_BYTES: usize = 15 * 1024 * 1024;
 pub const MAX_KEY_PACKAGE_BYTES: usize = 16 * 1024;
 /// Key packages kept per device; publishing more drops the oldest.
 pub const MAX_KEY_PACKAGES: i64 = 100;
@@ -230,6 +234,9 @@ impl Delivery {
             return Err(not_found("key package for that device").into());
         }
         let key = device.as_bytes().as_slice();
+        // Handing a package out and keeping its reference land together,
+        // so no package is spent unrecorded.
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let mut package: Option<Vec<u8>> = sqlx::query_scalar(
             "DELETE FROM key_packages WHERE id =
                (SELECT id FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort
@@ -239,7 +246,7 @@ impl Delivery {
         .bind(key)
         .bind(sp(community))
         .bind(call)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
         if package.is_none() {
@@ -249,7 +256,7 @@ impl Delivery {
             .bind(key)
             .bind(sp(community))
             .bind(call)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(ServerError::from)?;
         }
@@ -266,10 +273,11 @@ impl Delivery {
             .bind(sp(community))
             .bind(key)
             .bind(reference)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(ServerError::from)?;
         }
+        tx.commit().await.map_err(ServerError::from)?;
         Ok(pb::KeyPackage { package })
     }
 
@@ -285,7 +293,10 @@ impl Delivery {
         now: u64,
     ) -> Result<pb::CommitAccepted, Failure> {
         let _gate = community.write_gate().await?;
-        if c.commit.is_empty() || c.commit.len() + c.welcome.len() + c.tree.len() > MAX_COMMIT_BYTES
+        if c.commit.is_empty()
+            || c.commit.len() + c.welcome.len() + c.tree.len() > MAX_COMMIT_BYTES
+            || c.commit.len() > MAX_REPLY_PART_BYTES
+            || c.welcome.len() + c.tree.len() > MAX_REPLY_PART_BYTES
         {
             return Err(if c.commit.is_empty() {
                 ApiError::malformed()
@@ -538,17 +549,16 @@ impl Delivery {
         {
             return Err(ApiError::not_permitted().into());
         }
-        let row: Option<WelcomeRow> =
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT welcome, tree FROM {} WHERE space = $3 AND channel = $1 AND epoch = $2",
-                kind.commits()
-            )))
-            .bind(i(w.channel))
-            .bind(i(w.epoch))
-            .bind(sp(community))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
+        let row: Option<WelcomeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT welcome, tree FROM {} WHERE space = $3 AND channel = $1 AND epoch = $2",
+            kind.commits()
+        )))
+        .bind(i(w.channel))
+        .bind(i(w.epoch))
+        .bind(sp(community))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
         let missing = || Failure::from(not_found("welcome for that change"));
         let Some((Some(welcome), tree)) = row else {
             return Err(missing());
@@ -561,12 +571,24 @@ impl Delivery {
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        let welcome =
-            comvoip_core::encryption::trim_welcome(&welcome, &references).ok_or_else(missing)?;
-        Ok(pb::Welcome {
-            welcome,
-            tree: tree.unwrap_or_default(),
+        // A welcome stored before trees travelled beside it carries its
+        // tree inside, and its devices' packages were never recorded: it
+        // goes whole, as it always did.
+        let Some(tree) = tree else {
+            return Ok(pb::Welcome {
+                welcome,
+                tree: vec![],
+            });
+        };
+        // Reading a welcome of thousands of entries takes a while: off the
+        // threads that serve connections.
+        let welcome = tokio::task::spawn_blocking(move || {
+            comvoip_core::encryption::trim_welcome(&welcome, &references)
         })
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("reading a welcome: {e}")))?
+        .ok_or_else(missing)?;
+        Ok(pb::Welcome { welcome, tree })
     }
 
     /// Charges `bytes` about to be stored to the member's budget: 64 MiB at

@@ -332,9 +332,17 @@ pub enum ClientError {
 #[derive(Debug)]
 enum Pending {
     Auth,
-    /// A part of a commit too large for one frame, before its last part:
-    /// its answer says nothing; the last part's answers for the whole.
-    CommitPart,
+    /// A part of a commit too large for one frame, before its last part.
+    /// Its `Ok` sends the next part; any refusal answers for the whole, so
+    /// a refusal costs one part, not the whole upload.
+    CommitPart {
+        /// The commit's own pending and request, which the last part's
+        /// answer, or a refusal, continues.
+        whole: Box<(Pending, Request)>,
+        /// The commit encoded, and the part just sent.
+        bytes: Vec<u8>,
+        index: usize,
+    },
     CreateSpace,
     Head,
     Entries,
@@ -1236,9 +1244,22 @@ impl Engine {
                 let Some((pending, request)) = self.requests.remove(&r.request_id) else {
                     return Ok(());
                 };
-                if matches!(pending, Pending::CommitPart) {
-                    return Ok(());
-                }
+                // A part before the last: its Ok sends the next; a refusal
+                // is taken as the whole commit's.
+                let (pending, request) = match pending {
+                    Pending::CommitPart {
+                        whole,
+                        bytes,
+                        index,
+                    } => {
+                        if matches!(r.result, Some(Reply::Ok(_))) {
+                            self.send_part(whole, bytes, index + 1);
+                            return Ok(());
+                        }
+                        *whole
+                    }
+                    pending => (pending, request),
+                };
                 match r.result {
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::RateLimited as i32
@@ -1289,39 +1310,8 @@ impl Engine {
             if let Request::SubmitCommit(commit) = &request
                 && frame.encoded_len() > MAX_WHOLE_FRAME_BYTES
             {
-                let whole = commit.encode_to_vec();
-                let parts: Vec<&[u8]> = whole.chunks(COMMIT_PART_BYTES).collect();
-                for (index, bytes) in parts.iter().enumerate() {
-                    let last = index + 1 == parts.len();
-                    let part = Request::SubmitCommitPart(pb::SubmitCommitPart {
-                        index: index as u32,
-                        last,
-                        bytes: bytes.to_vec(),
-                    });
-                    let id = self.next_id;
-                    self.next_id += 1;
-                    self.out.push(
-                        pb::ClientFrame {
-                            request_id: id,
-                            space: self.space,
-                            request: Some(part),
-                        }
-                        .encode_to_vec(),
-                    );
-                    // The last part answers for the whole, which is what
-                    // is sent again after a refusal to wait.
-                    if last {
-                        self.requests.insert(id, (pending, request));
-                        break;
-                    }
-                    self.requests.insert(
-                        id,
-                        (
-                            Pending::CommitPart,
-                            Request::SubmitCommitPart(Default::default()),
-                        ),
-                    );
-                }
+                let bytes = commit.encode_to_vec();
+                self.send_part(Box::new((pending, request)), bytes, 0);
                 continue;
             }
             let id = self.next_id;
@@ -1335,6 +1325,42 @@ impl Engine {
             );
             self.requests.insert(id, (pending, request));
         }
+    }
+
+    /// Sends part `index` of a commit sent in parts: the last part is
+    /// answered for the whole, each other part's `Ok` sends the next.
+    fn send_part(&mut self, whole: Box<(Pending, Request)>, bytes: Vec<u8>, index: usize) {
+        let count = bytes.len().div_ceil(COMMIT_PART_BYTES).max(1);
+        let last = index + 1 == count;
+        let start = index * COMMIT_PART_BYTES;
+        let part = bytes[start..(start + COMMIT_PART_BYTES).min(bytes.len())].to_vec();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.out.push(
+            pb::ClientFrame {
+                request_id: id,
+                space: self.space,
+                request: Some(Request::SubmitCommitPart(pb::SubmitCommitPart {
+                    index: index as u32,
+                    last,
+                    bytes: part,
+                })),
+            }
+            .encode_to_vec(),
+        );
+        let entry = if last {
+            *whole
+        } else {
+            (
+                Pending::CommitPart {
+                    whole,
+                    bytes,
+                    index,
+                },
+                Request::SubmitCommitPart(Default::default()),
+            )
+        };
+        self.requests.insert(id, entry);
     }
 
     fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
@@ -1496,8 +1522,8 @@ impl Engine {
     fn failed(&mut self, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
         let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
         match pending {
-            // Answered before reaching here; the last part answers.
-            Pending::CommitPart => {}
+            // Taken as the whole commit's before reaching here.
+            Pending::CommitPart { .. } => {}
             Pending::Entries => {
                 self.fetching_entries = false;
                 self.fail(None, e.message);
@@ -3323,7 +3349,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_too_large_for_a_frame_goes_in_ordered_parts_answered_by_the_last() {
+    fn a_commit_too_large_for_a_frame_goes_in_parts_one_at_a_time() {
         let mut e = engine();
         let commit = pb::SubmitCommit {
             channel: 7,
@@ -3349,26 +3375,16 @@ mod tests {
             Request::SubmitCommit(small.clone()),
         );
         e.pump();
-        let (frames, _) = e.take();
-        let frames: Vec<pb::ClientFrame> = frames
-            .iter()
-            .map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap())
-            .collect();
-        assert!(frames.iter().all(|f| f.encoded_len() <= 16 * 1024 * 1024));
-        let mut whole = Vec::new();
-        let mut ids = Vec::new();
-        for (n, frame) in frames[..3].iter().enumerate() {
-            let Some(Request::SubmitCommitPart(part)) = &frame.request else {
-                panic!("part {n} is a part");
-            };
-            assert_eq!((part.index, part.last), (n as u32, n == 2));
-            whole.extend_from_slice(&part.bytes);
-            ids.push(frame.request_id);
-        }
-        assert_eq!(pb::SubmitCommit::decode(whole.as_slice()).unwrap(), commit);
-        assert_eq!(frames[3].request, Some(Request::SubmitCommit(small)));
-        // Only the last part answers for the commit; a refusal to wait
-        // sends the whole again later.
+        let decode = |frames: Vec<Vec<u8>>| -> Vec<pb::ClientFrame> {
+            frames
+                .iter()
+                .map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap())
+                .collect()
+        };
+        let part = |frame: &pb::ClientFrame| match &frame.request {
+            Some(Request::SubmitCommitPart(p)) => p.clone(),
+            other => panic!("not a part: {other:?}"),
+        };
         let answer = |id, result| {
             pb::ServerFrame {
                 frame: Some(Frame::Response(pb::Response {
@@ -3379,19 +3395,48 @@ mod tests {
             }
             .encode_to_vec()
         };
-        e.receive(&answer(ids[0], Reply::Ok(pb::Empty {})), T0)
-            .unwrap();
         let busy = pb::Error {
             code: ErrorCode::RateLimited as i32,
             ..Default::default()
         };
-        e.receive(&answer(ids[1], Reply::Error(busy.clone())), T0)
+        // Only the first part goes until it is taken.
+        let frames = decode(e.take().0);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].request, Some(Request::SubmitCommit(small)));
+        let first = part(&frames[0]);
+        assert_eq!((first.index, first.last), (0, false));
+        let mut whole = first.bytes.clone();
+        // A refusal of a part waits and sends the whole again, from part 0.
+        e.receive(&answer(frames[0].request_id, Reply::Error(busy)), T0)
             .unwrap();
-        assert!(e.queue.is_empty(), "a part's answer sends nothing again");
-        e.receive(&answer(ids[2], Reply::Error(busy)), T0).unwrap();
+        assert!(e.take().0.is_empty(), "nothing more is sent at once");
         assert!(matches!(
             e.queue.front(),
             Some((_, Pending::Commit { channel: 7 }, Request::SubmitCommit(c))) if *c == commit
+        ));
+        e.tick(T0 + RATE_LIMITED_WAIT_MS);
+        let again = decode(e.take().0);
+        assert_eq!(part(&again[0]).index, 0);
+        // Each Ok sends the next part; the last is answered for the whole.
+        let mut id = again[0].request_id;
+        for n in 1..3u32 {
+            e.receive(
+                &answer(id, Reply::Ok(pb::Empty {})),
+                T0 + RATE_LIMITED_WAIT_MS,
+            )
+            .unwrap();
+            let next = decode(e.take().0);
+            assert_eq!(next.len(), 1);
+            assert!(next[0].encoded_len() <= 16 * 1024 * 1024);
+            let p = part(&next[0]);
+            assert_eq!((p.index, p.last), (n, n == 2));
+            whole.extend_from_slice(&p.bytes);
+            id = next[0].request_id;
+        }
+        assert_eq!(pb::SubmitCommit::decode(whole.as_slice()).unwrap(), commit);
+        assert!(matches!(
+            e.requests.get(&id),
+            Some((Pending::Commit { channel: 7 }, _))
         ));
     }
 
