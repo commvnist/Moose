@@ -12,7 +12,9 @@
 //! the figure is an upper bound for the server alone on the same host.
 //! COMVOIP_LOAD_DEVICES (default 1000), COMVOIP_LOAD_SENDERS (10),
 //! COMVOIP_LOAD_RATE (messages a second, all senders together; 10) and
-//! COMVOIP_LOAD_SECONDS (60) change the load. Set COMVOIP_TEST_DATABASE_URL
+//! COMVOIP_LOAD_SECONDS (60) change the load. 10 messages a second is a
+//! busy channel in a 1,000-member community; 100 a second also passes on
+//! the reference host. Set COMVOIP_TEST_DATABASE_URL
 //! as tests/gateway.rs says.
 
 mod common;
@@ -221,9 +223,11 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
     let mut next = tokio::time::Instant::now();
     for number in 0..total {
         tokio::time::sleep_until(next).await;
+        // Timed from when it was due, so a sender woken late by an
+        // overloaded host counts against the result.
+        let sent = (next.into_std() - clock).as_micros() as u64;
         next += gap;
         let sender = (number as usize) % senders;
-        let sent = clock.elapsed().as_micros() as u64;
         let frame = pb::ClientFrame {
             request_id: number + 1,
             space: 0,
@@ -273,6 +277,11 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
     everywhere.resize(total as usize, u64::MAX);
     everywhere.sort_unstable();
     let ms = |micros: u64| micros as f64 / 1000.0;
+    assert_eq!(
+        latencies.len(),
+        expected,
+        "every online device gets every message ({total} messages to {devices} devices)"
+    );
     eprintln!(
         "{total} messages to {devices} devices: {} of {expected} deliveries; per delivery p50 {:.1} ms, p95 {:.1} ms, p99 {:.1} ms, max {:.1} ms",
         latencies.len(),
@@ -286,11 +295,6 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
         "until every device has it: p50 {:.1} ms, p95 {:.1} ms",
         ms(quantile(&everywhere, 0.50)),
         ms(p95)
-    );
-    assert_eq!(
-        latencies.len(),
-        expected,
-        "every online device gets every message"
     );
     assert!(
         p95 <= 300_000,
