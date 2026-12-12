@@ -25,6 +25,10 @@ pub struct Config {
     /// The slowest link a large reply is given time for, in bytes a
     /// second (1 Mbit/s): its bound grows by its size at this rate.
     pub slowest_link_bytes_per_second: u64,
+    /// The size of every part of a commit sent in parts but the last,
+    /// which may be smaller (8 MiB). Not read from the environment:
+    /// clients split at this size.
+    pub commit_part_bytes: usize,
     /// Where the web app runs; passkeys are bound to its host. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
@@ -150,6 +154,7 @@ impl Config {
             idle_timeout: std::time::Duration::from_secs(120),
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,
+            commit_part_bytes: 8 * 1024 * 1024,
         })
     }
 }

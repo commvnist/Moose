@@ -2274,10 +2274,12 @@ fn parts(commit: &pb::SubmitCommit, size: usize) -> Vec<Request> {
 
 #[tokio::test]
 async fn a_commit_sent_in_parts_is_ordered_whole_by_members_holding_a_place_briefly() {
+    const PART: usize = 4096;
     let (server, owner, mut owner_client) = founded_with(|c| {
-        // A part not followed within about a second lapses.
+        // An upload in parts not finished within about a second lapses.
         c.large_reply_timeout = std::time::Duration::from_secs(1);
         c.slowest_link_bytes_per_second = u64::MAX;
+        c.commit_part_bytes = PART;
     })
     .await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
@@ -2289,22 +2291,30 @@ async fn a_commit_sent_in_parts_is_ordered_whole_by_members_holding_a_place_brie
         welcome: vec![],
         head_sequence: head,
         call: false,
-        tree: vec![],
+        // Padding so the commit takes a few parts: few frames, as the
+        // connection's request allowance counts each.
+        tree: vec![7; 4 * PART],
     };
-    // Five parts: few frames, as the connection's request allowance counts
-    // each.
-    let pieces = parts(&commit, commit.encoded_len() / 5 + 1);
-    assert_eq!(pieces.len(), 5);
+    let pieces = parts(&commit, PART);
+    assert!((5..=8).contains(&pieces.len()), "{} parts", pieces.len());
+    let last = pieces.len() - 1;
     let is_ok = |r: Result<Reply, pb::Error>| matches!(r, Ok(Reply::Ok(_)));
 
     // Out of order: a second part first is refused, and so is the last
     // once the parts before it went missing, and a part skipped.
     let err = owner_client.request(pieces[1].clone()).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
-    let err = owner_client.request(pieces[4].clone()).await.unwrap_err();
+    let err = owner_client
+        .request(pieces[last].clone())
+        .await
+        .unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
     assert!(is_ok(owner_client.request(pieces[0].clone()).await));
     let err = owner_client.request(pieces[2].clone()).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    // A part short of full size, other than the last, is refused.
+    let short = parts(&commit, PART - 1);
+    let err = owner_client.request(short[0].clone()).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
 
     // Someone who is no member holds no place.
@@ -2320,29 +2330,43 @@ async fn a_commit_sent_in_parts_is_ordered_whole_by_members_holding_a_place_brie
     let mut holders = Vec::new();
     let mut members = Vec::new();
     for n in 0..4u8 {
-        let (person, mut c) = joined(&server, &owner, &mut owner_client, &[b'm', n]).await;
-        assert!(is_ok(c.request(pieces[0].clone()).await), "member {n}");
-        if n == 0 {
-            let (mut again, _) = Client::login(&server, &person).await;
-            let err = again.request(pieces[0].clone()).await.unwrap_err();
-            assert_eq!(code(&err), ErrorCode::RateLimited);
-        }
+        let (person, c) = joined(&server, &owner, &mut owner_client, &[b'm', n]).await;
         holders.push(c);
         members.push(person);
     }
+    let (mut again, _) = Client::login(&server, &members[0]).await;
+    let started = tokio::time::Instant::now();
+    for (n, c) in holders.iter_mut().enumerate() {
+        assert!(is_ok(c.request(pieces[0].clone()).await), "member {n}");
+    }
+    let err = again.request(pieces[0].clone()).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
     // Four places taken: a fifth member is told to wait, to its last part.
     for (n, piece) in pieces.iter().enumerate() {
         let err = owner_client.request(piece.clone()).await.unwrap_err();
         assert_eq!(code(&err), ErrorCode::RateLimited, "part {n}");
     }
-    // Members that stop sending lose their places once the next part is
-    // overdue, though their connections stay open.
-    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+    // Members that keep sending parts, but too slowly to finish within the
+    // whole upload's time, lose their places though their connections stay
+    // open: sending a part doesn't extend it.
+    for (step, piece) in pieces[1..4].iter().enumerate() {
+        tokio::time::sleep_until(
+            started + std::time::Duration::from_millis(500 * (step as u64 + 1)),
+        )
+        .await;
+        for (n, c) in holders.iter_mut().enumerate() {
+            let reply = c.request(piece.clone()).await;
+            if started.elapsed() < std::time::Duration::from_millis(900) {
+                assert!(is_ok(reply), "member {n} part {}", step + 1);
+            }
+        }
+    }
+    tokio::time::sleep_until(started + std::time::Duration::from_millis(1_700)).await;
     assert!(is_ok(owner_client.request(pieces[0].clone()).await));
-    for piece in &pieces[1..4] {
+    for piece in &pieces[1..last] {
         assert!(is_ok(owner_client.request(piece.clone()).await));
     }
-    match owner_client.request(pieces[4].clone()).await {
+    match owner_client.request(pieces[last].clone()).await {
         Ok(Reply::CommitAccepted(a)) => assert_eq!(a.epoch, 2),
         other => panic!("unexpected reply {other:?}"),
     }

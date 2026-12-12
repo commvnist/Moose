@@ -217,12 +217,16 @@ message SubmitCommit {
 }
 
 // A piece of an encoded SubmitCommit too large for one frame (16 MiB),
-// sent after sign-in in order on one connection: parts 0, 1, … of at most
-// 8 MiB, the last marked. The last part is answered as the SubmitCommit
-// they make; the others with Ok. A part out of order is MALFORMED and
-// drops the parts before it; RATE_LIMITED when the process is already
-// assembling as many uploads as it holds at once (the last part then says
-// so too), so the device sends the whole again later.
+// sent after sign-in in order on one connection, one commit at a time:
+// parts 0, 1, … of exactly 8 MiB but the last, which is marked and may be
+// shorter, each sent once the one before is answered Ok. The last part is
+// answered as the SubmitCommit they make. A part out of order or of
+// another size, or after the assembly lapsed, is MALFORMED and drops the
+// parts before it; NOT_A_MEMBER from a non-member; RATE_LIMITED while this
+// member already assembles a commit or the process assembles as many as it
+// holds at once (every later part, the last included, says so too), so the
+// device sends the whole again later. An assembly lapses once a large
+// reply's bound for 32 MiB has passed since its first part.
 message SubmitCommitPart {
   uint32 index = 1;
   bool last = 2;

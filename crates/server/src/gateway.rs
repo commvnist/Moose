@@ -66,8 +66,9 @@ struct Assembly {
     space: u64,
     next: u32,
     bytes: Vec<u8>,
-    /// When the next part is due: past it the assembly lapses and its
-    /// place goes back, so a sender that stops can't hold it.
+    /// When the whole upload is due, set by its first part and never
+    /// moved: past it the assembly lapses and its place goes back, so a
+    /// sender that stops or trickles can't hold it.
     due: tokio::time::Instant,
     /// No place was free when it began: every later part, the last
     /// included, is refused the same way.
@@ -81,12 +82,18 @@ enum Part {
     Whole(pb::SubmitCommit),
 }
 
-/// How long a part may take to arrive: as for a large reply, the
-/// allowance plus 8 MiB on the slowest link.
-fn part_bound(app: &App) -> Duration {
+/// How long a whole upload in parts may take: as for a large reply, the
+/// allowance plus the largest commit on the slowest link.
+fn upload_bound(app: &App) -> Duration {
     app.config.large_reply_timeout
-        + Duration::from_secs((8 * 1024 * 1024) / app.config.slowest_link_bytes_per_second.max(1))
+        + Duration::from_secs(
+            (MAX_PARTS_BYTES as u64) / app.config.slowest_link_bytes_per_second.max(1),
+        )
 }
+
+/// The most an upload in parts may hold: a little over the commit limit,
+/// for the encoding around the commit's fields.
+const MAX_PARTS_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 64 * 1024;
 
 /// Takes one part into the connection's assembly.
 fn take_part(
@@ -110,27 +117,32 @@ fn take_part(
             space: to.0,
             next: 0,
             bytes: Vec::new(),
-            due: tokio::time::Instant::now(),
+            due: tokio::time::Instant::now() + upload_bound(app),
             slot: AssemblySlot::take(app, member),
         });
     }
+    // Every part but the last is full size, so an upload can't be
+    // stretched out a few bytes at a time.
+    let sized = if part.last {
+        part.bytes.len() <= app.config.commit_part_bytes
+    } else {
+        part.bytes.len() == app.config.commit_part_bytes
+    };
     let Some(a) = assembly
         .as_mut()
-        .filter(|a| a.space == to.0 && a.next == part.index)
+        .filter(|a| sized && a.space == to.0 && a.next == part.index)
     else {
         *assembly = None;
         return Part::Answer(to.error(id, &ApiError::malformed(), "commit part out of order"));
     };
     a.next += 1;
-    a.due = tokio::time::Instant::now() + part_bound(app);
     if a.slot.is_none() {
         if part.last {
             *assembly = None;
         }
         return Part::Answer(to.error(id, &busy(), "assembling too many commits"));
     }
-    // A little over the limit, for the encoding around the commit's fields.
-    if a.bytes.len() + part.bytes.len() > crate::delivery::MAX_COMMIT_BYTES + 64 * 1024 {
+    if a.bytes.len() + part.bytes.len() > MAX_PARTS_BYTES {
         *assembly = None;
         let e = ApiError::new(ErrorCode::TooLarge, "That's too large to send.");
         return Part::Answer(to.error(id, &e, "commit parts too large"));
@@ -633,7 +645,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 let _ = tx.send(WsMessage::Close(None)).await;
                 return Err("fan-out interrupted");
             }
-            // A commit whose next part is overdue lapses.
+            // An upload in parts not finished in time lapses.
             () = async {
                 match due {
                     Some(due) => tokio::time::sleep_until(due).await,

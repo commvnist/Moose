@@ -1297,19 +1297,20 @@ impl Engine {
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
         self.refilled_ms = self.now_ms;
         while self.tokens >= 1.0 {
-            let Some(i) = self.queue.iter().position(|(at, _, _)| *at <= self.now_ms) else {
+            // A connection takes one upload in parts at a time: the next
+            // waits until the one sending has sent its last part.
+            let uploading = self
+                .requests
+                .values()
+                .any(|(pending, _)| matches!(pending, Pending::CommitPart { .. }));
+            let Some(i) = self.queue.iter().position(|(at, _, request)| {
+                *at <= self.now_ms && !(uploading && Self::in_parts(request))
+            }) else {
                 return;
             };
             let (_, pending, request) = self.queue.remove(i).expect("found above");
             self.tokens -= 1.0;
-            let frame = pb::ClientFrame {
-                request_id: 0,
-                space: self.space,
-                request: Some(request.clone()),
-            };
-            if let Request::SubmitCommit(commit) = &request
-                && frame.encoded_len() > MAX_WHOLE_FRAME_BYTES
-            {
+            if let (true, Request::SubmitCommit(commit)) = (Self::in_parts(&request), &request) {
                 let bytes = commit.encode_to_vec();
                 self.send_part(Box::new((pending, request)), bytes, 0);
                 continue;
@@ -1319,12 +1320,20 @@ impl Engine {
             self.out.push(
                 pb::ClientFrame {
                     request_id: id,
-                    ..frame
+                    space: self.space,
+                    request: Some(request.clone()),
                 }
                 .encode_to_vec(),
             );
             self.requests.insert(id, (pending, request));
         }
+    }
+
+    /// Whether a request is too large for one frame and goes in parts:
+    /// a commit whose frame, with a little for the framing around it,
+    /// would pass the whole-frame limit.
+    fn in_parts(request: &Request) -> bool {
+        matches!(request, Request::SubmitCommit(c) if c.encoded_len() + 64 > MAX_WHOLE_FRAME_BYTES)
     }
 
     /// Sends part `index` of a commit sent in parts: the last part is
@@ -3438,6 +3447,62 @@ mod tests {
             e.requests.get(&id),
             Some((Pending::Commit { channel: 7 }, _))
         ));
+    }
+
+    #[test]
+    fn a_second_commit_in_parts_waits_until_the_first_has_sent_its_last_part() {
+        let mut e = engine();
+        let large = |channel| pb::SubmitCommit {
+            channel,
+            epoch: 3,
+            commit: vec![1; 100],
+            welcome: vec![2; 12 * 1024 * 1024],
+            tree: vec![3; 8 * 1024 * 1024],
+            head_sequence: 9,
+            call: false,
+        };
+        for channel in [7, 8] {
+            e.request(
+                Pending::Commit { channel },
+                Request::SubmitCommit(large(channel)),
+            );
+        }
+        let decode = |frames: Vec<Vec<u8>>| -> Vec<(u64, pb::SubmitCommitPart)> {
+            frames
+                .iter()
+                .map(|f| {
+                    let frame = pb::ClientFrame::decode(f.as_slice()).unwrap();
+                    match frame.request {
+                        Some(Request::SubmitCommitPart(p)) => (frame.request_id, p),
+                        other => panic!("not a part: {other:?}"),
+                    }
+                })
+                .collect()
+        };
+        let ok = |id| {
+            pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id: id,
+                    result: Some(Reply::Ok(pb::Empty {})),
+                })),
+                space: 0,
+            }
+            .encode_to_vec()
+        };
+        e.pump();
+        let shape = |sent: &[(u64, pb::SubmitCommitPart)]| -> Vec<(u32, bool)> {
+            sent.iter().map(|(_, p)| (p.index, p.last)).collect()
+        };
+        // The second commit's first part goes only once the first commit's
+        // last part is out: never between its parts.
+        let sent = decode(e.take().0);
+        assert_eq!(shape(&sent), vec![(0, false)]);
+        e.receive(&ok(sent[0].0), T0).unwrap();
+        let sent = decode(e.take().0);
+        assert_eq!(shape(&sent), vec![(1, false)]);
+        e.receive(&ok(sent[0].0), T0).unwrap();
+        let sent = decode(e.take().0);
+        assert_eq!(shape(&sent), vec![(2, true), (0, false)]);
     }
 
     #[test]
