@@ -47,6 +47,9 @@ export interface CallState {
   channel: number;
   title: string;
   status: "connecting" | "connected";
+  /// The call server's signalling answered: a call that then fails to
+  /// connect couldn't reach its media ports.
+  signalled: boolean;
   /// The channel lets this member speak.
   canSpeak: boolean;
   /// The channel lets this member show video.
@@ -137,6 +140,7 @@ export class Calls {
         channel,
         title,
         status: "connecting",
+        signalled: false,
         canSpeak,
         canVideo,
         camera: false,
@@ -276,6 +280,10 @@ export class Calls {
       .on(RoomEvent.TrackMuted, () => this.roster(live))
       .on(RoomEvent.TrackUnmuted, () => this.roster(live))
       .on(RoomEvent.TrackPublished, () => this.roster(live))
+      .on(RoomEvent.SignalConnected, () => {
+        live.state.signalled = true;
+        if (this.live === live) this.changed();
+      })
       .on(RoomEvent.Disconnected, () => {
         if (this.live === live) void this.end("The call ended: the connection to the call server was lost.");
       });

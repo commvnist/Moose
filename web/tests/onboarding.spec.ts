@@ -405,15 +405,37 @@ test.describe.serial("a community from its setup link", () => {
     owner = (await person(browser)).page;
     await keepPeers(owner);
     await keepFrameKeys(owner);
-    // The call server's signalling stays shut until the test call has
-    // failed once, as a firewall blocking it would.
-    let callsBlocked = true;
+    // While __signalBlocked is set the call server's signalling is shut, as
+    // when its service is down. While __mediaBlocked is set the browser never
+    // learns the call server's media addresses, as when a firewall drops TCP
+    // 7881 and UDP 7882 but lets the signalling through on 443.
+    let signalBlocked = false;
     await owner.routeWebSocket(/\/rtc/, (page) => {
-      if (callsBlocked) return page.close();
+      if (signalBlocked) return page.close();
       const server = page.connectToServer();
       page.onMessage((message) => server.send(message));
       server.onMessage((message) => page.send(message));
     });
+    await owner.addInitScript(() => {
+      const state = globalThis as { __mediaBlocked?: boolean };
+      const strip = (sdp: string) =>
+        sdp
+          .split("\r\n")
+          .filter((line) => !line.startsWith("a=candidate"))
+          .join("\r\n");
+      const Original = RTCPeerConnection;
+      globalThis.RTCPeerConnection = class extends Original {
+        override addIceCandidate(candidate?: RTCIceCandidateInit | null) {
+          return state.__mediaBlocked ? Promise.resolve() : super.addIceCandidate(candidate ?? undefined);
+        }
+        override setRemoteDescription(description: RTCSessionDescriptionInit) {
+          if (state.__mediaBlocked && description.sdp) description = { type: description.type, sdp: strip(description.sdp) };
+          return super.setRemoteDescription(description);
+        }
+      };
+    });
+    const mediaBlocked = (on: boolean) =>
+      owner.evaluate((on) => ((globalThis as { __mediaBlocked?: boolean }).__mediaBlocked = on), on);
     await owner.goto(setupLink());
     await owner.getByLabel("Community name").fill("Book club");
     await owner.getByLabel("What should people call you?").fill("Ada");
@@ -427,13 +449,32 @@ test.describe.serial("a community from its setup link", () => {
     expect(new URL(owner.url()).pathname).toBe("/");
     await expect(owner.getByText("Save your recovery key")).toBeVisible();
 
-    // The owner checks that calls reach the server, with no microphone.
+    // "Later" puts the offer off until the next visit.
     const check = owner.getByRole("region", { name: "Server check" });
+    await check.getByRole("button", { name: "Later" }).click();
+    await expect(check).toHaveCount(0);
+    await owner.reload();
+    await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+    await expect(check).toBeVisible();
+
+    // The owner checks that calls reach the server, with no microphone.
+    // Leaving the test call part way tests nothing.
+    await mediaBlocked(true);
     await check.getByRole("button", { name: "Test a call" }).click();
-    await expect(check.getByText("Calls can't connect to this server yet.", { exact: false })).toBeVisible({ timeout: 30_000 });
-    callsBlocked = false;
+    await owner.getByRole("button", { name: "Leave call" }).click();
+    await expect(check.getByRole("button", { name: "Test a call" })).toBeEnabled();
+    await expect(check.getByRole("alert")).toHaveCount(0);
+    // The call server is down: the owner is told it doesn't answer.
+    signalBlocked = true;
+    await check.getByRole("button", { name: "Test a call" }).click();
+    await expect(check.getByRole("alert")).toContainText("The call server doesn't answer", { timeout: 30_000 });
+    signalBlocked = false;
+    // Its media ports are blocked: the owner is told which to open.
     await check.getByRole("button", { name: "Try again" }).click();
-    await expect(check.getByText("Calls work on this server.")).toBeVisible({ timeout: 30_000 });
+    await expect(check.getByRole("alert")).toContainText("allow TCP port 7881 and UDP port 7882", { timeout: 30_000 });
+    await mediaBlocked(false);
+    await check.getByRole("button", { name: "Try again" }).click();
+    await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
     await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
     await check.getByRole("button", { name: "Done" }).click();
     await expect(check).toHaveCount(0);

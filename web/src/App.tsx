@@ -1841,39 +1841,57 @@ const CALL_CHECK_MS = 25_000;
 
 /// Offers the owner who just set the server up a short call with no one,
 /// which shows whether a browser reaches the call server; a firewall that
-/// blocks its ports is the usual reason it doesn't.
+/// blocks its ports is the usual reason it doesn't. "Later" hides the offer
+/// until the next visit; "Done" and "Skip" end it.
 function CallCheck({ host, community }: { host: string; community: View["community"] }) {
   const { call, error } = useCall();
   const [state, setState] = useState<"idle" | "testing" | "works" | "failed">("idle");
+  const [hidden, setHidden] = useState(false);
   const [why, setWhy] = useState<string | null>(null);
+  /// The failed attempt reached the call server's signalling, so only its
+  /// media ports were out of reach.
+  const [signalled, setSignalled] = useState(false);
   const voice = community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null;
   const testing = state === "testing";
   /// This attempt's call has begun, so an error after it is this attempt's.
   const began = useRef(false);
+  const reached = useRef(false);
   useEffect(() => {
     if (!testing) return;
-    if (call?.where === host) began.current = true;
-    if (call?.where === host && call.status === "connected") {
+    const ours = call?.where === host;
+    if (ours) began.current = true;
+    if (ours && call.signalled) reached.current = true;
+    if (ours && call.status === "connected") {
       setState("works");
       void calls.leave();
       return;
     }
-    if (began.current && !call && error) {
+    if (began.current && !call) {
+      if (!error) {
+        // The owner left the test call: nothing was tested.
+        setState("idle");
+        return;
+      }
       setState("failed");
+      setSignalled(reached.current);
       setWhy(error);
       return;
     }
     const timer = setTimeout(() => {
       setState("failed");
+      setSignalled(reached.current);
       setWhy("The call server didn't answer in time.");
       void calls.leave();
     }, CALL_CHECK_MS);
     return () => clearTimeout(timer);
   }, [testing, call, error, host]);
-  if (!voice) return null;
+  if (!voice || hidden) return null;
   const channel = voice;
+  /// Another call is on: a test would end it.
+  const busy = !testing && call !== null;
   function start() {
     began.current = false;
+    reached.current = false;
     setState("testing");
     setWhy(null);
     // Joined muted: no microphone is asked for.
@@ -1884,7 +1902,7 @@ function CallCheck({ host, community }: { host: string; community: View["communi
     <div className="banner call-check" role="region" aria-label="Server check">
       {state === "works" ? (
         <>
-          <p>Calls work on this server.</p>
+          <p role="status">Calls work on this server.</p>
           <div className="row">
             <button className="primary" onClick={done}>
               Done
@@ -1893,13 +1911,26 @@ function CallCheck({ host, community }: { host: string; community: View["communi
         </>
       ) : state === "failed" ? (
         <>
-          <p>
-            Calls can't connect to this server yet. Its firewall may be blocking them: allow TCP port 7881 and UDP port
-            7882 to this machine, then try again.
-          </p>
-          {why && <p className="muted">{why}</p>}
+          <div role="alert">
+            {signalled ? (
+              <p>
+                Calls can't connect to this server yet. The call server answers, but the call itself can't get through:
+                allow TCP port 7881 and UDP port 7882 to this machine in its firewall, and check that COMVOIP_PUBLIC_IP in
+                the server's .env file is this machine's public address. Then try again.
+              </p>
+            ) : (
+              <>
+                <p>
+                  Calls can't connect to this server yet. The call server doesn't answer: check that its call service is
+                  running (docker compose ps on the server) and that nothing in front of the server blocks its /livekit
+                  address. Then try again.
+                </p>
+                {why && <p className="muted">{why}</p>}
+              </>
+            )}
+          </div>
           <div className="row">
-            <button className="primary" onClick={start}>
+            <button className="primary" onClick={start} disabled={busy}>
               Try again
             </button>
             <button onClick={done}>Skip</button>
@@ -1908,11 +1939,12 @@ function CallCheck({ host, community }: { host: string; community: View["communi
       ) : (
         <>
           <p>Check that people can call each other here: a short test call, with no one else and no microphone.</p>
+          {busy && <p className="muted">Leave your call first to test.</p>}
           <div className="row">
-            <button className="primary" onClick={start} disabled={testing}>
+            <button className="primary" onClick={start} disabled={testing || busy}>
               {testing ? "Testing…" : "Test a call"}
             </button>
-            <button onClick={done} disabled={testing}>
+            <button onClick={() => setHidden(true)} disabled={testing}>
               Later
             </button>
           </div>
