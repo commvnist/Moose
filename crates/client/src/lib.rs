@@ -2032,8 +2032,9 @@ impl Engine {
         };
         let effect = match applied {
             Ok(effect) => effect,
-            // Not the author's: dropped, as a made-up entry stops no one.
-            Err(EntryError::BadSignature) => return Vec::new(),
+            // Not tied to its author (no valid key, or its signature
+            // fails): dropped, as a made-up entry stops no one.
+            Err(_) if comvoip_core::community::open_entry(entry).is_err() => return Vec::new(),
             Err(e) => {
                 self.refused_entry(e);
                 return Vec::new();
@@ -3189,7 +3190,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_whose_signature_fails_is_dropped_without_failing() {
+    fn an_entry_not_tied_to_its_author_is_dropped_without_failing() {
         let built = comvoip_core::community::benchmark_log(3, 400).unwrap();
         let mut log = built.log.clone();
         let last = log.pop().unwrap();
@@ -3204,17 +3205,24 @@ mod tests {
         .encode_to_vec();
         let mut engine = Engine::restore(&state, "chat.example").unwrap();
         engine.events.clear();
+        // A signature that fails, and an author that is no key.
         let mut forged = last.clone();
         forged.signature[0] ^= 1;
-        engine.take_entry(&forged);
-        assert!(
-            !engine
-                .events
-                .iter()
-                .any(|e| matches!(e, Event::Failed { .. })),
-            "{:?}",
-            engine.events
-        );
+        let mut keyless = last.clone();
+        let mut body = pb::CommunityEntry::decode(keyless.body.as_slice()).unwrap();
+        body.author = vec![1, 2, 3];
+        keyless.body = body.encode_to_vec();
+        for entry in [&forged, &keyless] {
+            engine.take_entry(entry);
+            assert!(
+                !engine
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::Failed { .. })),
+                "{:?}",
+                engine.events
+            );
+        }
         assert_eq!(engine.log.len(), 401);
         engine.take_entry(&last);
         assert_eq!(engine.log.len(), 402);
