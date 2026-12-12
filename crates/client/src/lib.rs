@@ -882,10 +882,18 @@ impl Engine {
                     Ok((k.epoch, key))
                 })
                 .collect::<Result<BTreeMap<_, _>, ClientError>>()?;
+            // Until groups are shared, each group carries its own channel,
+            // whose epochs are the group's.
             let load = |start: u64| {
-                engine
-                    .device
-                    .load_group(&group_id(g.channel, start), keys.clone())
+                engine.device.load_group(
+                    &group_id(g.channel, start),
+                    vec![comvoip_core::encryption::CarriedChannel {
+                        channel: g.channel,
+                        channel_start: start,
+                        group_start: start,
+                        keys: keys.clone(),
+                    }],
+                )
             };
             let group = g.has_group.then(|| load(g.start)).transpose()?;
             let previous = (g.has_group && g.has_previous)

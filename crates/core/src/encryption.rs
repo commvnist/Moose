@@ -45,6 +45,10 @@ pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305
 /// The group context extension holding the log head (private-use range).
 const HEAD_EXTENSION: u16 = 0xF0C0;
 const EPOCH_KEY_LABEL: &str = "comvoip.v1 epoch-key";
+/// HKDF info prefix giving each channel its own key from a group's epoch
+/// key: a reader of one channel's history learns nothing of another
+/// channel that shared its group.
+const CHANNEL_KEY_LABEL: &[u8] = b"comvoip.v1 channel-key";
 const ENVELOPE_CONTEXT: &[u8] = b"comvoip.v1 envelope";
 const KEYRING_LABEL: &[u8] = b"comvoip.v1 keyring";
 /// Largest envelope ciphertext: the server's message limit.
@@ -70,6 +74,8 @@ pub enum EncryptionError {
     BehindLog,
     #[error("no key for epoch {0}")]
     NoEpochKey(u64),
+    #[error("the group does not carry channel {0} now")]
+    NotCarried(u64),
     #[error("the message does not open or its signature does not verify")]
     BadMessage,
     #[error("the message seals to more than 64 KiB")]
@@ -535,15 +541,30 @@ impl Device {
             .map_err(mls)
     }
 
-    /// Starts `channel`'s group with this device alone, at channel epoch
-    /// `start` and log head `head`.
+    /// Starts `channel`'s own group (one channel per group) with this
+    /// device alone, at epoch `start` and log head `head`: the group carries
+    /// the channel, whose epochs are the group's.
     pub fn create_group(
         &self,
         channel: Id,
         start: u64,
         head: Head,
     ) -> Result<Group, EncryptionError> {
-        self.build_group(&group_id(channel, start), head)
+        let mut group = self.build_group(&group_id(channel, start), head)?;
+        group.carry(channel, start, start, BTreeMap::new());
+        Ok(group)
+    }
+
+    /// Starts the group named `name` with this device alone, at group epoch
+    /// `start` and log head `head`, carrying no channel yet (see
+    /// [`Group::carry`]).
+    pub fn create_shared_group(
+        &self,
+        name: Id,
+        start: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
+        self.build_group(&group_id(name, start), head)
     }
 
     /// Starts `channel`'s call group with this device alone, at call epoch
@@ -569,17 +590,35 @@ impl Device {
             .use_ratchet_tree_extension(false)
             .build(&self.provider, &DeviceSigner(&self.key), self.credential())
             .map_err(mls)?;
-        let mut group = Group::new(mls, BTreeMap::new())?;
+        let mut group = Group::new(mls)?;
         group.keep_epoch_key(&self.provider)?;
+        Ok(group)
+    }
+
+    /// Joins a channel's own group (one channel per group) from a welcome
+    /// and the group's tree: as [`Device::join_shared`], carrying the
+    /// channel the group is named by, whose epochs are the group's.
+    pub fn join(
+        &self,
+        welcome: &[u8],
+        tree: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        let mut group = self.join_shared(welcome, tree, readers)?;
+        if !group.call {
+            let (name, start) = (group.name, group.start);
+            group.carry(name, start, start, BTreeMap::new());
+        }
         Ok(group)
     }
 
     /// Joins a group from a welcome and the group's tree (`Commit::tree`;
     /// empty for a welcome that carries its tree inside), if every member
-    /// it lists is entitled at the head the group names. `readers` is asked
-    /// for that head. A tree whose hash isn't the one the welcome's group
-    /// info commits to is refused, so whoever passes it on can't swap it.
-    pub fn join(
+    /// it lists is entitled at the head the group names, carrying no
+    /// channel yet (see [`Group::carry`]). `readers` is asked for that
+    /// head. A tree whose hash isn't the one the welcome's group info
+    /// commits to is refused, so whoever passes it on can't swap it.
+    pub fn join_shared(
         &self,
         welcome: &[u8],
         tree: &[u8],
@@ -615,7 +654,7 @@ impl Device {
             &readers,
         )?;
         let mls = staged.into_group(&self.provider).map_err(mls)?;
-        let mut group = Group::new(mls, BTreeMap::new())?;
+        let mut group = Group::new(mls)?;
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
     }
@@ -768,7 +807,8 @@ impl Device {
         Ok(())
     }
 
-    /// Seals `content` at the group's current epoch.
+    /// Seals `content` in the channel the group is named by, at its
+    /// current epoch: for a channel's own group (one channel per group).
     pub fn seal(
         &self,
         group: &Group,
@@ -776,14 +816,33 @@ impl Device {
         gossip: Option<Signed>,
         now: u64,
     ) -> Result<Vec<u8>, EncryptionError> {
-        let epoch = group.epoch();
-        let key = group
-            .epoch_keys
+        self.seal_in(group, group.name, content, gossip, now)
+    }
+
+    /// Seals `content` in `channel`, which the group carries, at the
+    /// channel's current epoch.
+    pub fn seal_in(
+        &self,
+        group: &Group,
+        channel: Id,
+        content: pb::Content,
+        gossip: Option<Signed>,
+        now: u64,
+    ) -> Result<Vec<u8>, EncryptionError> {
+        let carried = group
+            .channels
+            .get(&channel)
+            .ok_or(EncryptionError::NotCarried(channel))?;
+        let epoch = carried
+            .epoch_at(group.epoch())
+            .ok_or(EncryptionError::NotCarried(channel))?;
+        let key = carried
+            .keys
             .get(&epoch)
             .ok_or(EncryptionError::NoEpochKey(epoch))?;
         // Messages name the channel, not the group, so they open with the
-        // keys of whichever group of the channel sealed them.
-        let group_id = group.channel.to_be_bytes().to_vec();
+        // keys of whichever group carried the channel when they were sealed.
+        let group_id = channel.to_be_bytes().to_vec();
         let mut nonce = [0u8; 16];
         OsRng.fill_bytes(&mut nonce);
         let body = pb::SealedBody {
@@ -881,7 +940,12 @@ impl Device {
             .as_slice()
             .try_into()
             .map_err(|_| EncryptionError::Malformed)?;
-        let keyring = keyring_page(&group.epoch_keys, ask.before_epoch);
+        let keys = group
+            .channels
+            .get(&request.channel)
+            .map(|c| &c.keys)
+            .ok_or(EncryptionError::NotCarried(request.channel))?;
+        let keyring = keyring_page(keys, ask.before_epoch);
         if keyring.keys.is_empty() {
             return Err(EncryptionError::NothingToShare);
         }
@@ -929,6 +993,11 @@ impl Device {
             })?;
         let keyring =
             pb::Keyring::decode(keyring.as_slice()).map_err(|_| EncryptionError::Malformed)?;
+        let keys = &mut group
+            .channels
+            .get_mut(&delivery.channel)
+            .ok_or(EncryptionError::NotCarried(delivery.channel))?
+            .keys;
         let mut added = 0;
         for k in keyring.keys {
             let key: [u8; 32] = k
@@ -936,9 +1005,7 @@ impl Device {
                 .as_slice()
                 .try_into()
                 .map_err(|_| EncryptionError::Malformed)?;
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                group.epoch_keys.entry(k.epoch)
-            {
+            if let std::collections::btree_map::Entry::Vacant(slot) = keys.entry(k.epoch) {
                 slot.insert(Zeroizing::new(key));
                 added += 1;
             }
@@ -958,22 +1025,22 @@ impl Device {
         values.extend(entries);
     }
 
-    /// Loads a group from the store, with the epoch keys kept beside it.
+    /// Loads a group from the store, with the channels it carried and
+    /// their keys, kept beside it ([`Group::carried`]).
     pub fn load_group(
         &self,
         group_id: &[u8],
-        epoch_keys: BTreeMap<u64, [u8; 32]>,
+        carried: Vec<CarriedChannel>,
     ) -> Result<Group, EncryptionError> {
         let mls = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
             .map_err(mls)?
             .ok_or(EncryptionError::Malformed)?;
-        Group::new(
-            mls,
-            epoch_keys
-                .into_iter()
-                .map(|(e, k)| (e, Zeroizing::new(k)))
-                .collect(),
-        )
+        let mut group = Group::new(mls)?;
+        group.refresh_epoch_key(&self.provider)?;
+        for c in carried {
+            group.carry(c.channel, c.channel_start, c.group_start, c.keys);
+        }
+        Ok(group)
     }
 }
 
@@ -1099,19 +1166,54 @@ pub struct CallKey {
 /// The secret half of a keyring request; used once.
 pub struct KeyringSecret(x25519_dalek::StaticSecret);
 
-/// One device's view of a group, with the epoch keys it holds, by
-/// channel epoch (those of earlier groups of the channel included).
+/// One device's view of a group: the text channels it carries, each with
+/// the keys this device holds for it by channel epoch (those of earlier
+/// groups of the channel included).
 pub struct Group {
     mls: MlsGroup,
-    channel: Id,
+    /// The group's name: in a group of one channel, the channel.
+    name: Id,
     start: u64,
     call: bool,
-    epoch_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+    /// The current epoch's key, from which each carried channel's key is
+    /// derived; none in a call group, or in a replacing group's first
+    /// epoch, which seals nothing.
+    epoch_key: Option<Zeroizing<[u8; 32]>>,
+    channels: BTreeMap<Id, Carried>,
+}
+
+/// A channel a group carries: its current segment, where channel epoch
+/// `channel_start` is group epoch `group_start`, and its keys.
+struct Carried {
+    channel_start: u64,
+    group_start: u64,
+    keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+}
+
+impl Carried {
+    /// The channel's epoch at group epoch `epoch`; `None` before the
+    /// segment starts.
+    fn epoch_at(&self, epoch: u64) -> Option<u64> {
+        epoch
+            .checked_sub(self.group_start)
+            .and_then(|n| self.channel_start.checked_add(n))
+    }
+}
+
+/// A channel a group carries, as kept beside the stored group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedChannel {
+    pub channel: Id,
+    pub channel_start: u64,
+    pub group_start: u64,
+    pub keys: BTreeMap<u64, [u8; 32]>,
 }
 
 /// A message that opened and whose signature verified.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opened {
+    /// The channel it was sealed in.
+    pub channel: Id,
     pub identity: PublicKey,
     pub device: PublicKey,
     pub epoch: u64,
@@ -1123,23 +1225,108 @@ pub struct Opened {
 }
 
 impl Group {
-    fn new(
-        mls: MlsGroup,
-        epoch_keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
-    ) -> Result<Self, EncryptionError> {
+    fn new(mls: MlsGroup) -> Result<Self, EncryptionError> {
         let id = mls.group_id().as_slice();
-        let (channel, start, call) = match (parse_group_id(id), parse_call_group_id(id)) {
-            (Some((channel, start)), _) => (channel, start, false),
+        let (name, start, call) = match (parse_group_id(id), parse_call_group_id(id)) {
+            (Some((name, start)), _) => (name, start, false),
             (None, Some((channel, start))) => (channel, start, true),
             (None, None) => return Err(EncryptionError::Malformed),
         };
         Ok(Self {
             mls,
-            channel,
+            name,
             start,
             call,
-            epoch_keys,
+            epoch_key: None,
+            channels: BTreeMap::new(),
         })
+    }
+
+    /// The group's name: in a group of one channel, the channel.
+    pub fn name(&self) -> Id {
+        self.name
+    }
+
+    /// Carries `channel` from group epoch `group_start` on, where its
+    /// epoch is `channel_start`, with `keys` it held before (by channel
+    /// epoch; a key already held is kept). Its key at the current epoch is
+    /// derived at once if the segment has started. Carrying a channel
+    /// again replaces its segment and keeps its keys.
+    pub fn carry(
+        &mut self,
+        channel: Id,
+        channel_start: u64,
+        group_start: u64,
+        keys: BTreeMap<u64, [u8; 32]>,
+    ) {
+        if self.call {
+            return;
+        }
+        let carried = self.channels.entry(channel).or_insert(Carried {
+            channel_start,
+            group_start,
+            keys: BTreeMap::new(),
+        });
+        carried.channel_start = channel_start;
+        carried.group_start = group_start;
+        for (epoch, key) in keys {
+            carried
+                .keys
+                .entry(epoch)
+                .or_insert_with(|| Zeroizing::new(key));
+        }
+        self.derive_channel_keys();
+    }
+
+    /// Stops carrying `channel` (it moved to another group): returns the
+    /// keys held for it, for the group that carries it next.
+    pub fn uncarry(&mut self, channel: Id) -> Option<BTreeMap<u64, [u8; 32]>> {
+        self.channels
+            .remove(&channel)
+            .map(|c| c.keys.iter().map(|(e, k)| (*e, **k)).collect())
+    }
+
+    /// The channels the group carries.
+    pub fn channels(&self) -> Vec<Id> {
+        self.channels.keys().copied().collect()
+    }
+
+    /// `channel`'s epoch now; `None` unless the group carries it and its
+    /// segment has started.
+    pub fn channel_epoch(&self, channel: Id) -> Option<u64> {
+        self.channels.get(&channel)?.epoch_at(self.epoch())
+    }
+
+    /// Every carried channel with its segment and keys, for the caller to
+    /// keep beside the stored group ([`Device::load_group`]).
+    pub fn carried(&self) -> Vec<CarriedChannel> {
+        self.channels
+            .iter()
+            .map(|(&channel, c)| CarriedChannel {
+                channel,
+                channel_start: c.channel_start,
+                group_start: c.group_start,
+                keys: c.keys.iter().map(|(e, k)| (*e, **k)).collect(),
+            })
+            .collect()
+    }
+
+    /// Derives each carried channel's key at the current epoch from the
+    /// epoch key, keeping any key already held.
+    fn derive_channel_keys(&mut self) {
+        let Some(epoch_key) = &self.epoch_key else {
+            return;
+        };
+        let epoch = self.start + self.mls.epoch().as_u64();
+        for (&channel, carried) in &mut self.channels {
+            let Some(channel_epoch) = carried.epoch_at(epoch) else {
+                continue;
+            };
+            carried
+                .keys
+                .entry(channel_epoch)
+                .or_insert_with(|| Zeroizing::new(channel_key(epoch_key, channel)));
+        }
     }
 
     /// Whether this is a call's group, whose epochs give frame keys for
@@ -1212,21 +1399,35 @@ impl Group {
         self.mls.group_id().as_slice()
     }
 
-    /// The channel epoch this group started at.
+    /// The epoch this group started at: in a group of one channel, the
+    /// channel's.
     pub fn start(&self) -> u64 {
         self.start
     }
 
-    /// The channel epoch the group is at.
+    /// The group's epoch: its start plus its MLS epoch; in a group of one
+    /// channel, the channel's epoch.
     pub fn epoch(&self) -> u64 {
         self.start + self.mls.epoch().as_u64()
     }
 
-    /// Takes the keys of an earlier group of the channel, keeping any
-    /// this group holds already.
+    /// Takes the keys of an earlier group of the channel the group is
+    /// named by, keeping any this group holds already: for a group of one
+    /// channel.
     pub fn adopt_keys(&mut self, keys: BTreeMap<u64, [u8; 32]>) {
+        self.adopt_channel_keys(self.name, keys);
+    }
+
+    /// Takes keys of `channel` held elsewhere (an earlier group, a key
+    /// change), keeping any this group holds already. Nothing, unless the
+    /// group carries the channel.
+    pub fn adopt_channel_keys(&mut self, channel: Id, keys: BTreeMap<u64, [u8; 32]>) {
+        let Some(carried) = self.channels.get_mut(&channel) else {
+            return;
+        };
         for (epoch, key) in keys {
-            self.epoch_keys
+            carried
+                .keys
                 .entry(epoch)
                 .or_insert_with(|| Zeroizing::new(key));
         }
@@ -1251,9 +1452,18 @@ impl Group {
             .collect()
     }
 
-    /// The epoch keys, for the caller to keep with the stored group.
+    /// The keys of the channel the group is named by: for a group of one
+    /// channel.
     pub fn epoch_keys(&self) -> BTreeMap<u64, [u8; 32]> {
-        self.epoch_keys.iter().map(|(e, k)| (*e, **k)).collect()
+        self.channel_keys(self.name)
+    }
+
+    /// The keys held for `channel`, by channel epoch.
+    pub fn channel_keys(&self, channel: Id) -> BTreeMap<u64, [u8; 32]> {
+        self.channels
+            .get(&channel)
+            .map(|c| c.keys.iter().map(|(e, k)| (*e, **k)).collect())
+            .unwrap_or_default()
     }
 
     /// Applies this device's own commit once the server has ordered it.
@@ -1278,10 +1488,21 @@ impl Group {
             .map_err(mls)
     }
 
+    /// Takes the new epoch's key and each carried channel's key from it.
     fn keep_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
+        self.refresh_epoch_key(provider)?;
+        self.derive_channel_keys();
+        Ok(())
+    }
+
+    fn refresh_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
+        self.epoch_key = None;
         // A call's group seals no messages: its secrets give frame keys,
-        // which are never kept.
-        if self.call {
+        // which are never kept. A replacing group's first epoch holds only
+        // its creator and shares its epoch with the group it replaces: it
+        // gets no key, so nothing is sealed there.
+        if self.call || !self.mls.is_active() || (self.start > 0 && self.mls.epoch().as_u64() == 0)
+        {
             return Ok(());
         }
         let key = self
@@ -1289,13 +1510,7 @@ impl Group {
             .export_secret(provider.crypto(), EPOCH_KEY_LABEL, &[], 32)
             .map_err(mls)?;
         let key: [u8; 32] = key.try_into().map_err(|_| EncryptionError::Malformed)?;
-        // A replacing group's first epoch holds only its creator and shares
-        // its channel epoch with the group it replaces: it gets no key, so
-        // nothing is sealed there.
-        if self.start > 0 && self.mls.epoch().as_u64() == 0 {
-            return Ok(());
-        }
-        self.epoch_keys.insert(self.epoch(), Zeroizing::new(key));
+        self.epoch_key = Some(Zeroizing::new(key));
         Ok(())
     }
 
@@ -1313,7 +1528,7 @@ impl Group {
             return Err(EncryptionError::BehindLog);
         }
         let opened = self.open(envelope)?;
-        if opened.epoch != self.epoch() {
+        if Some(opened.epoch) != self.channel_epoch(opened.channel) {
             return Err(EncryptionError::StaleEpoch(opened.epoch));
         }
         // Only the sender's own leaf is checked, so the cost does not grow
@@ -1338,11 +1553,14 @@ impl Group {
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
         let id: [u8; 32] = Sha256::digest(envelope).into();
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
-        if envelope.group_id != self.channel.to_be_bytes() {
-            return Err(EncryptionError::BadMessage);
-        }
+        let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
+            .map(u64::from_be_bytes)
+            .map_err(|_| EncryptionError::BadMessage)?;
         let key = self
-            .epoch_keys
+            .channels
+            .get(&channel)
+            .ok_or(EncryptionError::BadMessage)?
+            .keys
             .get(&envelope.epoch)
             .ok_or(EncryptionError::NoEpochKey(envelope.epoch))?;
         if envelope.nonce.len() != 24 {
@@ -1374,6 +1592,7 @@ impl Group {
             return Err(EncryptionError::BadMessage);
         }
         Ok(Opened {
+            channel,
             identity,
             device,
             epoch: body.epoch,
@@ -1801,6 +2020,18 @@ fn keyring_page(keys: &BTreeMap<u64, Zeroizing<[u8; 32]>>, before: Option<u64>) 
             })
             .collect(),
     }
+}
+
+/// A channel's key at a group epoch: HKDF-Expand(epoch key,
+/// "comvoip.v1 channel-key" || channel id, 32).
+fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<Sha256>::from_prk(epoch_key).expect("a 32-byte key is a SHA-256 PRK");
+    let mut info = CHANNEL_KEY_LABEL.to_vec();
+    info.extend_from_slice(&channel.to_be_bytes());
+    let mut key = [0u8; 32];
+    hk.expand(&info, &mut key)
+        .expect("32 bytes is within HKDF-SHA-256's output");
+    key
 }
 
 fn envelope_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {

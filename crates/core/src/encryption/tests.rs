@@ -713,6 +713,212 @@ fn only_a_reader_entitled_to_history_and_holding_older_keys_answers_a_keyring_re
     );
 }
 
+// -- Channels sharing a group --------------------------------------------------
+
+/// A shared group named 1 of the owner and Bob, carrying `channels` from
+/// its first epoch; returns both devices and groups.
+fn shared_of(channels: &[Id]) -> (Device, Group, Device, Group, Readers) {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_shared_group(1, 0, readers.head)
+        .unwrap();
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    let mut bob_group = bob_device
+        .join_shared(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            |_| Ok(readers.clone()),
+        )
+        .unwrap();
+    for &c in channels {
+        group.carry(c, 1, 1, BTreeMap::new());
+        bob_group.carry(c, 1, 1, BTreeMap::new());
+    }
+    (owner_device, group, bob_device, bob_group, readers)
+}
+
+#[test]
+fn two_channels_of_one_group_seal_under_different_keys_and_each_opens_only_its_own() {
+    let (owner_device, group, _, bob_group, _) = shared_of(&[10, 20]);
+    let in_10 = owner_device
+        .seal_in(&group, 10, text("ten"), None, 1)
+        .unwrap();
+    let in_20 = owner_device
+        .seal_in(&group, 20, text("twenty"), None, 1)
+        .unwrap();
+    let opened = bob_group.open_live(&in_10, 0).unwrap();
+    assert_eq!((opened.channel, body(&opened)), (10, "ten"));
+    assert_eq!(bob_group.open(&in_20).unwrap().channel, 20);
+    // The same group epoch, but each channel its own key.
+    let (k10, k20) = (group.channel_keys(10), group.channel_keys(20));
+    assert_eq!(k10.keys().collect::<Vec<_>>(), vec![&1]);
+    assert_ne!(k10[&1], k20[&1]);
+    // A channel the group doesn't carry seals nothing.
+    assert_eq!(
+        owner_device
+            .seal_in(&group, 30, text("thirty"), None, 1)
+            .unwrap_err(),
+        EncryptionError::NotCarried(30)
+    );
+}
+
+#[test]
+fn a_keyring_asked_in_one_channel_opens_that_channels_history_and_not_its_neighbours() {
+    let (owner, carol) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_shared_group(1, 0, readers.head)
+        .unwrap();
+    owner_device
+        .reconcile(&mut group, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    group.carry(10, 1, 1, BTreeMap::new());
+    group.carry(20, 1, 1, BTreeMap::new());
+    let old_10 = owner_device
+        .seal_in(&group, 10, text("ten"), None, 1)
+        .unwrap();
+    let old_20 = owner_device
+        .seal_in(&group, 20, text("twenty"), None, 1)
+        .unwrap();
+
+    // Carol joins at group epoch 2: she holds both channels' keys from 2.
+    log.admit(&owner, &carol);
+    let after = log.readers(channel);
+    let carol_device = carol.device();
+    let package = carol_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &after, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    let mut carol_group = carol_device
+        .join_shared(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            |_| Ok(after.clone()),
+        )
+        .unwrap();
+    carol_group.carry(10, 1, 1, BTreeMap::new());
+    carol_group.carry(20, 1, 1, BTreeMap::new());
+    assert_eq!(carol_group.channel_epoch(10), Some(2));
+    assert!(matches!(
+        carol_group.open(&old_10),
+        Err(EncryptionError::NoEpochKey(1))
+    ));
+
+    // She asks in channel 20; the answer, sealed there, carries its keys.
+    let (secret, ask) = carol_device.keyring_request();
+    let request = group
+        .open(
+            &carol_device
+                .seal_in(&carol_group, 20, ask, None, 2)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(request.channel, 20);
+    let answer = owner_device
+        .answer_keyring(&group, &request, &after, after.head.sequence)
+        .unwrap();
+    let delivery = carol_group
+        .open(&owner_device.seal_in(&group, 20, answer, None, 3).unwrap())
+        .unwrap();
+    assert_eq!(
+        carol_device
+            .accept_keyring(&mut carol_group, &secret, &delivery, &after)
+            .unwrap(),
+        1
+    );
+    assert_eq!(body(&carol_group.open(&old_20).unwrap()), "twenty");
+    assert!(matches!(
+        carol_group.open(&old_10),
+        Err(EncryptionError::NoEpochKey(1))
+    ));
+}
+
+#[test]
+fn a_channel_placed_in_a_group_counts_its_own_epochs_and_keeps_its_keys_when_it_moves() {
+    let (owner_device, mut group, _, _, readers) = shared_of(&[10]);
+    // Channel 10 reached its epoch 7 elsewhere; it joins this group at
+    // group epoch 1 as channel epoch 8, carrying its old keys.
+    let old_key = [7u8; 32];
+    group.carry(20, 8, 1, [(7, old_key)].into());
+    assert_eq!(group.channel_epoch(20), Some(8));
+    assert_eq!(group.channel_epoch(10), Some(1));
+    let sealed = owner_device
+        .seal_in(&group, 20, text("moved"), None, 1)
+        .unwrap();
+    assert_eq!(pb::Envelope::decode(sealed.as_slice()).unwrap().epoch, 8);
+    // The next group epoch is the channel's next.
+    let mut moved = readers.clone();
+    moved.head.sequence += 1;
+    owner_device
+        .reconcile(&mut group, &moved, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    assert_eq!(group.channel_epoch(20), Some(9));
+    // Moving on, it takes every key it held, the old one included.
+    let keys = group.uncarry(20).unwrap();
+    assert_eq!(keys.keys().copied().collect::<Vec<_>>(), vec![7, 8, 9]);
+    assert_eq!(keys[&7], old_key);
+    assert_eq!(group.channel_epoch(20), None);
+    assert!(matches!(
+        group.open(&sealed),
+        Err(EncryptionError::BadMessage)
+    ));
+}
+
+#[test]
+fn a_restored_group_keeps_each_channels_segment_and_keys() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_shared_group(4, 0, readers.head)
+        .unwrap();
+    owner_device
+        .reconcile(&mut group, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    group.carry(10, 1, 1, BTreeMap::new());
+    group.carry(20, 5, 1, [(4, [4u8; 32])].into());
+    let sealed = owner_device
+        .seal_in(&group, 20, text("kept"), None, 1)
+        .unwrap();
+    let store = owner_device.export_store();
+    let carried = group.carried();
+    drop((owner_device, group));
+    let restored = owner.device();
+    restored.import_store(store);
+    let group = restored
+        .load_group(&group_id(4, 0), carried.clone())
+        .unwrap();
+    assert_eq!(group.carried(), carried);
+    assert_eq!(group.channel_epoch(20), Some(5));
+    assert_eq!(body(&group.open_live(&sealed, 0).unwrap()), "kept");
+    let _ = bob;
+}
+
 // -- State ----------------------------------------------------------------------
 
 #[test]
@@ -729,11 +935,11 @@ fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
         .unwrap();
 
     let store = bob_device.export_store();
-    let keys = bob_group.epoch_keys();
+    let carried = bob_group.carried();
     drop((bob_device, bob_group));
     let restored = bob.device();
     restored.import_store(store);
-    let group = restored.load_group(&group_id(1, 0), keys).unwrap();
+    let group = restored.load_group(&group_id(1, 0), carried).unwrap();
     assert_eq!(body(&group.open(&sealed).unwrap()), "kept");
     assert_eq!(group.members().len(), 2);
 }
