@@ -19,15 +19,21 @@
 //!    lowest channel id first, joins the group whose readers equal its own
 //!    (the lowest-named, if several), else starts a new group. A new group
 //!    is named by the lowest channel id of its class that names no group
-//!    still standing; if every one does, by one past the highest channel or
-//!    group id in the space.
+//!    still standing; if every one does, by one past the highest text
+//!    channel id or group name the assignment holds.
 //! 4. Groups whose readers have become equal merge into the lowest-named.
 //!
 //! Which class keeps a group depends only on the classes, never on the
-//! group's name, so a device that starts following a space part way (and
-//! so builds its first assignment from the state at that entry) agrees with
-//! every other from then on once it takes the names the others use
-//! ([`Assignment::rename`]).
+//! group's name: the class with the most channels keeps it, so a split
+//! moves as few channels as it can (each move costs its new group a commit
+//! and the channel a new segment), whichever channel names the group. Names
+//! then come loose from channels, which is why rule 3 needs a fallback.
+//!
+//! The groups (which channels share one) follow from the state alone; only
+//! their names depend on the space's history. A device that starts
+//! following a space part way builds its first assignment from the state at
+//! that entry and then takes the names the others use
+//! ([`Assignment::rename`]), after which it agrees with every other.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,7 +102,15 @@ pub struct Assignment {
     /// Each channel's groups, by the sequence it was placed at, oldest
     /// first.
     history: BTreeMap<Id, Vec<(u64, Id)>>,
+    /// How many entries it has taken in.
+    updates: u64,
 }
+
+/// The highest group name [`Assignment::rename`] takes. Names a space's own
+/// history makes are channel ids (entry sequences) or one past the highest
+/// name held, far below it; a higher name from a server could only bring
+/// the fallback name near the end of the range.
+const MAX_NAME: Id = 1 << 62;
 
 impl Assignment {
     pub fn new(mode: GroupMode) -> Self {
@@ -106,6 +120,7 @@ impl Assignment {
             group_of: BTreeMap::new(),
             digests: BTreeMap::new(),
             history: BTreeMap::new(),
+            updates: 0,
         }
     }
 
@@ -152,6 +167,7 @@ impl Assignment {
         changed: &[Id],
     ) -> AssignmentChange {
         let sequence = after.head_sequence;
+        self.updates += 1;
         let mut out = AssignmentChange::default();
         let text: BTreeSet<Id> = after
             .channels
@@ -275,6 +291,7 @@ impl Assignment {
                 Some(name) => name,
                 None => {
                     let name = self.new_name(&channels);
+                    debug_assert!(!self.groups.contains_key(&name), "a new name");
                     self.groups.insert(
                         name,
                         SharedGroup {
@@ -322,11 +339,16 @@ impl Assignment {
 
     /// Takes the names the other devices of a space use for the groups this
     /// assignment holds, given as each group's name and channels; every
-    /// group must be named, with exactly its channels. For a device that
-    /// started following the space part way, whose first assignment named
-    /// each group by its lowest channel.
+    /// group must be named, with exactly its channels, no higher than
+    /// 2^62. For a device that started following the space part way, right
+    /// after its first entry, whose groups it named by their lowest channels;
+    /// refused after any later entry, as past placements of groups since
+    /// ended would keep their old names.
     pub fn rename(&mut self, named: &BTreeMap<Id, BTreeSet<Id>>) -> Result<(), NamesMismatch> {
-        if named.len() != self.groups.len() {
+        if self.updates != 1
+            || named.len() != self.groups.len()
+            || named.keys().any(|&name| name > MAX_NAME)
+        {
             return Err(NamesMismatch);
         }
         let mut renames: BTreeMap<Id, Id> = BTreeMap::new();
@@ -374,12 +396,15 @@ impl Assignment {
             Some(last) if last.0 == sequence => last.1 = to,
             _ => history.push((sequence, to)),
         }
-        // A channel moved out and back within one entry stays where it was.
+        // A channel placed twice in one entry (moved, then its new group
+        // merged) is reported once, from where it started. It never ends
+        // back where it started: a split-off class's readers differ from
+        // the group it left, whose readers don't change again that entry.
         match out.placed.iter().position(|p| p.channel == channel) {
-            Some(i) if out.placed[i].from == Some(to) => {
-                out.placed.remove(i);
+            Some(i) => {
+                debug_assert_ne!(out.placed[i].from, Some(to), "moved out and back");
+                out.placed[i].to = to;
             }
-            Some(i) => out.placed[i].to = to,
             None => out.placed.push(Placement { channel, from, to }),
         }
     }
@@ -400,8 +425,12 @@ impl Assignment {
                 .find(|c| !self.groups.contains_key(c))
                 .copied()
                 .unwrap_or_else(|| {
+                    // Below 2^62 + the groups started since: never near the
+                    // end of the range.
                     let highest = self.groups.keys().chain(self.group_of.keys()).max();
-                    highest.map_or(0, |h| h + 1)
+                    highest.map_or(0, |h| {
+                        h.checked_add(1).expect("names stay far below u64::MAX")
+                    })
                 }),
         }
     }

@@ -2063,7 +2063,6 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
 /// assignment.
 struct Assigning {
     owner: Person,
-    bob: Person,
     log: Log,
     tracker: ReaderTracker,
     assignment: Assignment,
@@ -2079,7 +2078,6 @@ impl Assigning {
         tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
         Assigning {
             owner,
-            bob,
             log,
             tracker,
             assignment: Assignment::new(GroupMode::Shared),
@@ -2216,9 +2214,8 @@ fn groups_whose_readers_become_equal_merge_into_the_lower_named() {
         a.groups(),
         vec![(general, vec![general]), (staff, vec![staff, vault])]
     );
-    // Bob leaves; then a role letting Bob view general... instead: hiding
-    // general makes its readers equal staff's: general's group, the lower
-    // named, takes staff and vault in.
+    // Hiding general makes its readers equal staff's: general's group,
+    // the lower named, takes staff and vault in.
     let change = a.view(general, false);
     assert_eq!(a.groups(), vec![(general, vec![general, staff, vault])]);
     assert_eq!(
@@ -2230,7 +2227,6 @@ fn groups_whose_readers_become_equal_merge_into_the_lower_named() {
     );
     assert_eq!(change.ended, vec![staff]);
     assert_eq!(change.changed, vec![general]);
-    let _ = &a.bob;
 }
 
 #[test]
@@ -2267,19 +2263,29 @@ fn a_device_given_names_that_dont_match_its_groups_refuses_them() {
             .map(|(n, c)| (*n, c.iter().copied().collect()))
             .collect()
     };
-    let mut renamed = a.assignment.clone();
+    // A device that starts here: its groups are named by their lowest
+    // channels until it takes the others' names.
+    let all: Vec<Id> = a.log.state.channels.keys().copied().collect();
+    let started = || {
+        let mut fresh = Assignment::new(GroupMode::Shared);
+        fresh.update(&a.log.state, &a.tracker, &all);
+        fresh
+    };
+    let mut renamed = started();
     for wrong in [
         named(&[(general, &[general, staff])]),
         named(&[(general, &[general]), (staff, &[])]),
         named(&[(general, &[general]), (staff, &[staff]), (99, &[staff])]),
         named(&[(1, &[general]), (2, &[general])]),
+        // Names no history makes, which would bring the next fallback name
+        // to the end of the range.
+        named(&[(general, &[general]), ((1 << 62) + 1, &[staff])]),
     ] {
         assert_eq!(renamed.rename(&wrong), Err(NamesMismatch), "{wrong:?}");
-        assert_eq!(renamed, a.assignment);
+        assert_eq!(renamed, started());
     }
-    renamed
-        .rename(&named(&[(7, &[general]), (general, &[staff])]))
-        .unwrap();
+    let right = named(&[(7, &[general]), (general, &[staff])]);
+    renamed.rename(&right).unwrap();
     assert_eq!(
         groups_of(&renamed),
         vec![(general, vec![staff]), (7, vec![general])]
@@ -2288,6 +2294,19 @@ fn a_device_given_names_that_dont_match_its_groups_refuses_them() {
         renamed.group_at(staff, a.log.state.head_sequence),
         Some(general)
     );
+    // Once it has taken in a later entry, names are no longer taken.
+    let mut later = started();
+    let applied = a
+        .log
+        .by(&a.owner, deny_everyone(general, Permissions::VIEW_CHANNEL));
+    let changed = a.tracker.observe(&a.log.state, &applied.effect, &|_| None);
+    later.update(&a.log.state, &a.tracker, &changed);
+    let names = later
+        .groups()
+        .iter()
+        .map(|(&n, g)| (n, g.channels.clone()))
+        .collect();
+    assert_eq!(later.rename(&names), Err(NamesMismatch));
 }
 
 #[test]
