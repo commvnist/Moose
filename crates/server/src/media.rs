@@ -448,7 +448,17 @@ impl Media {
         if counts != Some(true) {
             return Ok(false);
         }
-        tokio::fs::rename(part, self.path(&id)).await?;
+        let to = self.path(&id);
+        tokio::fs::rename(part, &to).await.map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "moving upload {} into place at {}: {e}",
+                    hex(&id),
+                    to.display()
+                ),
+            )
+        })?;
         sqlx::query("UPDATE blobs SET complete = true WHERE id = $1")
             .bind(id.as_slice())
             .execute(&mut *tx)

@@ -131,7 +131,8 @@ impl TestServer {
             _ => None,
         })
         .unwrap();
-        config.media_dir = media_dir();
+        let made = media_dir();
+        config.media_dir = made.clone();
         configure(&mut config);
         let dir = config.media_dir.clone();
         let started = comvoip_server::start_with_pool(config, fresh_database().await)
@@ -139,6 +140,7 @@ impl TestServer {
             .map(|_| ())
             .map_err(|e| e.to_string());
         let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(made);
         started
     }
 

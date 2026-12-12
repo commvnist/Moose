@@ -1935,6 +1935,38 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::NotPermitted);
+    // Attach Files without Send Messages uploads nothing either.
+    client
+        .submit_change(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(channel)),
+                subject: Some(pb::set_overwrite::Subject::Role(
+                    comvoip_core::community::EVERYONE,
+                )),
+                allow: comvoip_core::permissions::Permissions::ATTACH_FILES.0,
+                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+            }),
+        )
+        .await;
+    let err = bob_client
+        .create_upload(File::of(b"s").create(channel))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+}
+
+#[tokio::test]
+async fn an_upload_that_cant_be_moved_into_place_is_a_server_error_and_leaves_no_part_file() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    let file = File::of(b"blocked");
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    // A folder where the blob's file belongs makes the rename fail.
+    let dir = &server.app.config.media_dir;
+    std::fs::create_dir(dir.join(hex(&ready.blob))).unwrap();
+    assert_eq!(put(&server, &ready, file.sealed.clone()).await, 500);
+    assert!(!dir.join(format!("{}.part", hex(&ready.blob))).exists());
 }
 
 #[tokio::test]
