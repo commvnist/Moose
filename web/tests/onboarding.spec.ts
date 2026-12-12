@@ -2189,6 +2189,21 @@ test.describe.serial("a community from its setup link", () => {
       await expect(chatsOf(fay).getByRole("button", { name: /^Moss talk/ })).toBeVisible({ timeout: 60_000 });
       await friendsOf(uma);
 
+      // Her new home's vault listing at first hides the friends list, as
+      // a failed read would, so nothing the old home hosted is judged on
+      // a list that didn't arrive.
+      let hideFriends = true;
+      await context.route(
+        (url) => url.hostname === "localhost" && url.pathname === "/v1/account/vault",
+        async (route) => {
+          if (!hideFriends || route.request().method() !== "GET") return route.fallback();
+          const response = await route.fetch({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) });
+          const body = (await response.json()) as { items: { item: string; ciphertext: string }[] };
+          for (const i of body.items) if (i.item === "friends") i.ciphertext = "AAAA";
+          return route.fulfill({ response, json: body });
+        },
+      );
+
       // Uma moves home to the first server.
       await uma.getByRole("button", { name: "Move home…" }).click();
       const dialog = uma.getByRole("dialog", { name: "Move home" });
@@ -2213,6 +2228,14 @@ test.describe.serial("a community from its setup link", () => {
       await leftBehind.getByRole("button", { name: "Start group" }).click();
       await expect(leftBehind.getByRole("alert")).toContainText("Your account moved to uma@localhost.");
       await leftBehind.getByRole("button", { name: "Close" }).click();
+
+      // The old home's direct conversation with Gus stays while her
+      // friends list hasn't arrived, and is replaced once it has.
+      await toHome(moving);
+      await expect(chatsOf(moving).getByRole("button", { name: /^Moss talk/ })).toBeVisible({ timeout: 60_000 });
+      await expect(chatsOf(moving).getByRole("button", { name: "chat", exact: true })).toHaveCount(2);
+      hideFriends = false;
+      await moving.reload();
 
       // The laptop, opened at her old home, says where she went and signs
       // in there, finding her servers.

@@ -206,8 +206,8 @@ interface Conn {
   reached: boolean;
   /// Signed in on the current connection, so conversations can open.
   signedIn: boolean;
-  /// When a connection was last tried, and last signed in on.
-  triedAt: number;
+  /// When a connection last failed, and last signed in.
+  failedAt: number;
   signedInAt: number;
   /// Conversations hosted on this server, by key.
   spaces: Map<string, Space>;
@@ -295,7 +295,6 @@ function setConnection(c: Conn, connection: Connection) {
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
-  c.triedAt = Date.now();
   setConnection(c, "connecting");
   const ws = new WebSocket(socketUrl(c.host));
   ws.binaryType = "arraybuffer";
@@ -327,6 +326,7 @@ function connect(c: Conn) {
       fail(c, `${serverName(c.host)} can't be reached right now. Try again later.`);
       return;
     }
+    c.failedAt = Date.now();
     if (saved && !saved.unreachable?.[c.host]) {
       (saved.unreachable ??= {})[c.host] = Date.now();
       // Shown offline once kept, so what the page shows is what a reload finds.
@@ -644,7 +644,7 @@ function newConn(host: string): Conn {
     joining: null,
     reached: false,
     signedIn: false,
-    triedAt: 0,
+    failedAt: 0,
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
@@ -1108,9 +1108,10 @@ function homeScreen(): HomeScreen | null {
       gone:
         shown.kind === "group" &&
         conns.get(saved.home)?.signedIn === true &&
-        // and has tried the group's server since, so a week's outage of
-        // this device's own network doesn't show it gone until it has.
-        (conns.get(s.host)?.triedAt ?? 0) > (conns.get(saved.home)?.signedInAt ?? Infinity) &&
+        // and has failed to reach the group's server since, so a week's
+        // outage of this device's own network doesn't show it gone before
+        // that server had its chance.
+        (conns.get(s.host)?.failedAt ?? 0) > (conns.get(saved.home)?.signedInAt ?? Infinity) &&
         Date.now() - (saved.unreachable?.[s.host] ?? Infinity) >= GONE_AFTER_MS,
     };
   }
