@@ -153,6 +153,9 @@ impl Assignment {
     /// The sequence of the entry that placed `channel` in the group it is
     /// in now.
     pub fn placed_at(&self, channel: Id) -> Option<u64> {
+        if self.deleted.contains_key(&channel) {
+            return None;
+        }
         self.history.get(&channel)?.last().map(|(at, _)| *at)
     }
 

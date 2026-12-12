@@ -739,18 +739,24 @@ impl Delivery {
         g: &pb::GetSegments,
     ) -> Result<pb::Segments, Failure> {
         if g.group != 0 {
-            let reads = community
+            let Some(view) = community
                 .group(g.group)
-                .is_some_and(|v| v.readers.devices.contains_key(&session.device));
-            if !reads {
+                .filter(|v| v.readers.devices.contains_key(&session.device))
+            else {
                 return Err(ApiError::not_permitted().into());
-            }
+            };
+            // Only the channels it carries now: one that moved out keeps an
+            // open segment here until its new group commits, and its
+            // readers may no longer include the asker.
+            let channels: Vec<i64> = view.channels.iter().map(|&c| i(c)).collect();
             let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
                 "SELECT channel, channel_start, group_start FROM group_segments
-                 WHERE space = $1 AND group_name = $2 AND ended_at_head IS NULL ORDER BY channel",
+                 WHERE space = $1 AND group_name = $2 AND ended_at_head IS NULL
+                 AND channel = ANY($3) ORDER BY channel",
             )
             .bind(sp(community))
             .bind(i(g.group))
+            .bind(&channels)
             .fetch_all(&self.pool)
             .await
             .map_err(ServerError::from)?;

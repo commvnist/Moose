@@ -2644,6 +2644,12 @@ async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_s
     // Hiding random moves it to a group of its own: until that group's
     // first commit, a message there is behind, at any epoch.
     let moved = client.submit_change(&owner.identity, hide(random)).await;
+    // general's group no longer carries random, whose segment there runs
+    // on until its new group's first commit.
+    assert_eq!(
+        group_segments(&mut client, general).await,
+        vec![(general, 1, general, 1)]
+    );
     let behind = client
         .send(random, 1, b"sealed".to_vec())
         .await
