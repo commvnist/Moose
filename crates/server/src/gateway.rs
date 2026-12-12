@@ -682,7 +682,7 @@ async fn handle(
         Request::CreateUpload(c) => {
             match app
                 .media
-                .create(community, session, &c, now_seconds())
+                .create(&app.delivery, community, session, &c, now_seconds())
                 .await
             {
                 Ok(ready) => to.reply(id, Reply::UploadReady(ready)),

@@ -133,10 +133,13 @@ impl TestServer {
         .unwrap();
         config.media_dir = media_dir();
         configure(&mut config);
-        comvoip_server::start_with_pool(config, fresh_database().await)
+        let dir = config.media_dir.clone();
+        let started = comvoip_server::start_with_pool(config, fresh_database().await)
             .await
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        let _ = std::fs::remove_dir_all(dir);
+        started
     }
 
     /// Stops this server and starts another on the same database.
@@ -144,6 +147,13 @@ impl TestServer {
         let _ = self.stop.take().unwrap().send(());
         self.task.abort();
         Self::start_on(self.pool.clone()).await
+    }
+}
+
+impl Drop for TestServer {
+    /// Removes the server's media folder, so test runs leave no files.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.app.config.media_dir);
     }
 }
 

@@ -128,7 +128,9 @@ impl Media {
                  lower the first or raise the second"
             )));
         }
-        let probe = dir.join(".probe");
+        // A name of its own, so processes starting together on one folder
+        // never delete each other's probe.
+        let probe = dir.join(format!(".probe-{}", hex(&crate::random_bytes::<8>())));
         let written = async {
             tokio::fs::write(&probe, b"probe").await?;
             tokio::fs::remove_file(&probe).await
@@ -165,6 +167,7 @@ impl Media {
     /// the size, the cap, the member's unattached uploads and allowance.
     pub async fn create(
         &self,
+        delivery: &crate::delivery::Delivery,
         community: &CommunityService,
         session: &Session,
         c: &pb::CreateUpload,
@@ -173,11 +176,11 @@ impl Media {
         if c.read_hash.len() != 32 || c.size == 0 {
             return Err(ApiError::malformed().into());
         }
-        let may = community.is_reader(c.channel, &session.device)
+        let may = delivery.may_send(community, session, c.channel, now).await
             && community
                 .channel_permissions(&session.identity, c.channel, now)
                 .await
-                .contains(Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES);
+                .contains(Permissions::ATTACH_FILES);
         if !may {
             return Err(ApiError::not_permitted().into());
         }
@@ -434,7 +437,7 @@ impl Media {
 
     /// Renames the part file into place and marks the blob complete, under
     /// the blob's row lock, only if it is neither removed nor marked.
-    async fn complete(&self, id: [u8; 16], part: &Path) -> Result<bool, sqlx::Error> {
+    async fn complete(&self, id: [u8; 16], part: &Path) -> Result<bool, ServerError> {
         let mut tx = self.pool.begin().await?;
         let counts: Option<bool> = sqlx::query_scalar(
             "SELECT NOT removed AND NOT doomed AND NOT complete FROM blobs WHERE id = $1 FOR UPDATE",
@@ -445,10 +448,7 @@ impl Media {
         if counts != Some(true) {
             return Ok(false);
         }
-        if let Err(e) = tokio::fs::rename(part, self.path(&id)).await {
-            tracing::warn!(error = %e, "an upload's part file couldn't be renamed");
-            return Ok(false);
-        }
+        tokio::fs::rename(part, self.path(&id)).await?;
         sqlx::query("UPDATE blobs SET complete = true WHERE id = $1")
             .bind(id.as_slice())
             .execute(&mut *tx)
@@ -635,7 +635,10 @@ pub async fn preflight() -> impl IntoResponse {
         StatusCode::NO_CONTENT,
         [
             (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PUT"),
-            (header::ACCESS_CONTROL_ALLOW_HEADERS, "authorization, range"),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization, range, content-type",
+            ),
             (header::ACCESS_CONTROL_MAX_AGE, "86400"),
         ],
     )

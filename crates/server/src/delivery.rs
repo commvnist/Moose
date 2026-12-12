@@ -547,7 +547,7 @@ impl Delivery {
     }
 
     /// Whether this device reads `channel` and its member may send there.
-    async fn may_send(
+    pub(crate) async fn may_send(
         &self,
         community: &CommunityService,
         session: &Session,

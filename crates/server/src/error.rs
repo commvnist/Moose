@@ -77,6 +77,9 @@ pub enum ServerError {
     Corrupt(String),
     #[error("Valkey at COMVOIP_VALKEY_URL: {0}")]
     Valkey(String),
+    /// Attachments' files on disk.
+    #[error("file storage: {0}")]
+    Files(#[from] std::io::Error),
     /// Settings that can't work together, or a folder that can't be used.
     #[error("{0}")]
     Config(String),

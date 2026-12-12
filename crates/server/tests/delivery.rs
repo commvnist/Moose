@@ -1969,7 +1969,7 @@ async fn twenty_waiting_uploads_are_the_most_and_removing_one_makes_room() {
     // A removed upload takes no body, even with its token.
     assert_eq!(put(&server, &readies[0], file.sealed.clone()).await, 401);
 
-    // An attached one, another's, or none at all is already gone.
+    // An attached one, or none at all, is already gone.
     assert_eq!(put(&server, &last, file.sealed.clone()).await, 204);
     client
         .send_files(channel, group.epoch(), vec![last.blob.clone()])
@@ -2102,4 +2102,17 @@ async fn the_server_refuses_to_start_with_a_file_limit_over_the_cap_or_an_unwrit
         missing.contains("COMVOIP_MEDIA_DIR (/nonexistent/media"),
         "{missing}"
     );
+}
+
+#[tokio::test]
+async fn processes_starting_together_on_one_media_folder_all_start() {
+    let dir = media_dir();
+    let pool = PgPool::connect_lazy("postgres://unused/unused").unwrap();
+    for _ in 0..300 {
+        let open = || comvoip_server::media::Media::open(pool.clone(), dir.clone(), 100, 20);
+        let (a, b) = tokio::join!(tokio::spawn(open()), tokio::spawn(open()));
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
