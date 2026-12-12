@@ -2039,6 +2039,18 @@ test.describe.serial("a community from its setup link", () => {
       await expect(left.getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
       await expect.poll(() => served(atE), { timeout: 30_000 }).not.toBe(removal);
       expect(await document(atE)).toContain("eve@localhost");
+      // Book club's log, on the new home, carries the merged document,
+      // before any device at the new home could have put it there.
+      const merged = Buffer.from(await served(atE), "base64").toString("hex");
+      const logged = () =>
+        execFileSync("psql", [
+          databaseUrl(DB),
+          "-tAc",
+          `SELECT count(*) FROM governance_log WHERE position('\\x${merged}'::bytea IN entry) > 0`,
+        ])
+          .toString()
+          .trim();
+      await expect.poll(logged, { timeout: 30_000 }).toBe("1");
 
       // The page at the new home takes it too, and her new home serves it.
       const here = await context.newPage();
