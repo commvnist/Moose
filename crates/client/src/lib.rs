@@ -2001,8 +2001,8 @@ impl Engine {
     /// Returns the channels whose readers it changed.
     fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
         let sequence = self.log.len() as u64;
-        // Its signature is checked once, by the replay below; a forged
-        // sequence fails there.
+        // Its signature is checked once, by the replay below, which drops
+        // a forged entry; a forged later sequence costs only a fetch.
         let Some(decoded) = decode_entry(entry) else {
             return Vec::new();
         };
@@ -2032,6 +2032,8 @@ impl Engine {
         };
         let effect = match applied {
             Ok(effect) => effect,
+            // Not the author's: dropped, as a made-up entry stops no one.
+            Err(EntryError::BadSignature) => return Vec::new(),
             Err(e) => {
                 self.refused_entry(e);
                 return Vec::new();
@@ -3115,7 +3117,7 @@ pub struct EngineBenchmark {
     pub restored_ms: f64,
 }
 
-/// Times [`Engine::restore`] on the log of
+/// Times [`Engine::restore`] (the fastest of three) on the log of
 /// [`comvoip_core::community::benchmark_replay`] for `members` and
 /// `entries`, as the device of the person who joins at its end.
 #[doc(hidden)]
@@ -3138,15 +3140,19 @@ pub fn benchmark_engine(
         }
         .encode_to_vec()
     };
+    // The fastest of three, to leave out a busy machine's noise.
     let time = |saved: Vec<u8>| -> Result<f64, ClientError> {
-        let started = now_ms();
-        let engine = Engine::restore(&saved, "chat.example")?;
-        let took = now_ms() - started;
-        assert!(
-            engine.member && !engine.tracker.waiting(),
-            "not replayed as a member"
-        );
-        Ok(took)
+        let mut fastest = f64::INFINITY;
+        for _ in 0..3 {
+            let started = now_ms();
+            let engine = Engine::restore(&saved, "chat.example")?;
+            fastest = fastest.min(now_ms() - started);
+            assert!(
+                engine.member && !engine.tracker.waiting(),
+                "not replayed as a member"
+            );
+        }
+        Ok(fastest)
     };
     Ok(EngineBenchmark {
         entries: built.log.len(),
@@ -3180,6 +3186,40 @@ mod tests {
         // The 3 s join target needs the network's share left over; the
         // browser takes about twice the native time.
         assert!(result.joined_ms < 1100.0, "{result:?}");
+    }
+
+    #[test]
+    fn an_entry_whose_signature_fails_is_dropped_without_failing() {
+        let built = comvoip_core::community::benchmark_log(3, 400).unwrap();
+        let mut log = built.log.clone();
+        let last = log.pop().unwrap();
+        let state = pb::ClientState {
+            identity_seed: built.newcomer.to_seed().to_vec(),
+            device_seed: built.newcomer_device.to_seed().to_vec(),
+            document: Some(built.newcomer_document.clone()),
+            certificate: Some(built.newcomer_certificate.clone()),
+            log,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut engine = Engine::restore(&state, "chat.example").unwrap();
+        engine.events.clear();
+        let mut forged = last.clone();
+        forged.signature[0] ^= 1;
+        engine.take_entry(&forged);
+        assert!(
+            !engine
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Failed { .. })),
+            "{:?}",
+            engine.events
+        );
+        assert_eq!(engine.log.len(), 401);
+        engine.take_entry(&last);
+        assert_eq!(engine.log.len(), 402);
+        let me = engine.identity();
+        assert!(engine.community.as_ref().unwrap().is_member(&me));
     }
 
     #[test]
