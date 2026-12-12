@@ -5,3 +5,7 @@ pub mod v1 {
 }
 
 pub use prost::Message;
+
+/// The size of every part of a `SubmitCommitPart` upload but the last:
+/// the server refuses any other, so clients split at exactly this.
+pub const COMMIT_PART_BYTES: usize = 8 * 1024 * 1024;

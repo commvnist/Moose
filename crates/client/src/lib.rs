@@ -29,6 +29,7 @@ use comvoip_core::encryption::{
 };
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
 use comvoip_core::permissions::Permissions;
+use comvoip_proto::COMMIT_PART_BYTES;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
@@ -49,11 +50,12 @@ const REQUESTS_PER_SECOND: f64 = 15.0;
 const REQUEST_BURST: f64 = 40.0;
 /// How long a request the server refused as too fast waits to go again.
 const RATE_LIMITED_WAIT_MS: u64 = 1_000;
+/// The longest an upload in parts waits for a place before trying again.
+const PARTS_REFUSED_MAX_WAIT_MS: u64 = 60_000;
 /// A frame the server takes whole: 16 MiB, less room for framing. A
 /// larger commit (a new group of thousands of devices) goes in parts.
 const MAX_WHOLE_FRAME_BYTES: usize = 15 * 1024 * 1024;
 /// The size of each part of a commit sent in parts.
-const COMMIT_PART_BYTES: usize = 8 * 1024 * 1024;
 /// An identity update is caught up and sent again this many times in a
 /// row when other entries land first; a server that keeps saying so while
 /// supplying none is past that.
@@ -559,6 +561,9 @@ pub struct Engine {
     queue: VecDeque<(u64, Pending, Request)>,
     tokens: f64,
     refilled_ms: u64,
+    /// Uploads in parts refused for want of a place since one was taken:
+    /// each refusal doubles the wait before the next 8 MiB first part.
+    parts_refused: u32,
     uploads: u64,
     /// Devices whose key package request found none, with when (ms).
     unclaimable: HashMap<PublicKey, u64>,
@@ -630,6 +635,7 @@ impl Engine {
             queue: VecDeque::new(),
             tokens: REQUEST_BURST,
             refilled_ms: 0,
+            parts_refused: 0,
             uploads: 0,
             unclaimable: HashMap::new(),
             next_id: 1,
@@ -1253,6 +1259,7 @@ impl Engine {
                         index,
                     } => {
                         if matches!(r.result, Some(Reply::Ok(_))) {
+                            self.parts_refused = 0;
                             self.send_part(whole, bytes, index + 1);
                             return Ok(());
                         }
@@ -1265,9 +1272,18 @@ impl Engine {
                         if e.code == ErrorCode::RateLimited as i32
                             && !matches!(pending, Pending::Auth) =>
                     {
-                        // Sent again once the server's allowance refills.
+                        // Sent again once the server's allowance refills; an
+                        // upload in parts waits longer each time no place is
+                        // free, up to a minute, as each try sends 8 MiB.
                         self.tokens = 0.0;
-                        let at = self.now_ms + RATE_LIMITED_WAIT_MS;
+                        let wait = if Self::in_parts(&request) {
+                            let doubled = RATE_LIMITED_WAIT_MS << self.parts_refused.min(6);
+                            self.parts_refused += 1;
+                            doubled.min(PARTS_REFUSED_MAX_WAIT_MS)
+                        } else {
+                            RATE_LIMITED_WAIT_MS
+                        };
+                        let at = self.now_ms + wait;
                         self.queue.push_back((at, pending, request));
                         Ok(())
                     }
@@ -3503,6 +3519,63 @@ mod tests {
         e.receive(&ok(sent[0].0), T0).unwrap();
         let sent = decode(e.take().0);
         assert_eq!(shape(&sent), vec![(2, true), (0, false)]);
+    }
+
+    #[test]
+    fn an_upload_in_parts_waits_longer_each_time_no_place_is_free() {
+        let mut e = engine();
+        e.request(
+            Pending::Commit { channel: 7 },
+            Request::SubmitCommit(pb::SubmitCommit {
+                channel: 7,
+                epoch: 3,
+                commit: vec![1; 100],
+                welcome: vec![2; 12 * 1024 * 1024],
+                tree: vec![3; 8 * 1024 * 1024],
+                head_sequence: 9,
+                call: false,
+            }),
+        );
+        let answer = |id, result| {
+            pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id: id,
+                    result: Some(result),
+                })),
+                space: 0,
+            }
+            .encode_to_vec()
+        };
+        let busy = || {
+            Reply::Error(pb::Error {
+                code: ErrorCode::RateLimited as i32,
+                ..Default::default()
+            })
+        };
+        let first_id = |e: &mut Engine| {
+            let frames = e.take().0;
+            assert_eq!(frames.len(), 1);
+            pb::ClientFrame::decode(frames[0].as_slice())
+                .unwrap()
+                .request_id
+        };
+        e.pump();
+        let mut now = T0;
+        // 1 s, 2 s, 4 s ... between tries, up to a minute.
+        for wait in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+            let id = first_id(&mut e);
+            e.receive(&answer(id, busy()), now).unwrap();
+            assert_eq!(e.queue.front().map(|(at, _, _)| *at), Some(now + wait));
+            now += wait;
+            e.tick(now);
+        }
+        // A part taken starts the waits again from a second.
+        let id = first_id(&mut e);
+        e.receive(&answer(id, Reply::Ok(pb::Empty {})), now)
+            .unwrap();
+        let id = first_id(&mut e);
+        e.receive(&answer(id, busy()), now).unwrap();
+        assert_eq!(e.queue.front().map(|(at, _, _)| *at), Some(now + 1_000));
     }
 
     #[test]

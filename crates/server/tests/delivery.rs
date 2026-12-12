@@ -2392,13 +2392,20 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
         call: false,
         tree: vec![2; limit / 2 + 1],
     };
-    for piece in parts(&submit, 8 * 1024 * 1024).iter().rev().skip(1).rev() {
+    for piece in parts(&submit, comvoip_proto::COMMIT_PART_BYTES)
+        .iter()
+        .rev()
+        .skip(1)
+        .rev()
+    {
         assert!(matches!(
             owner_client.request(piece.clone()).await,
             Ok(Reply::Ok(_))
         ));
     }
-    let last = parts(&submit, 8 * 1024 * 1024).pop().unwrap();
+    let last = parts(&submit, comvoip_proto::COMMIT_PART_BYTES)
+        .pop()
+        .unwrap();
     let err = owner_client.request(last).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::TooLarge);
 }
@@ -2459,7 +2466,7 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
     println!("create_ms {create_ms} bytes {size}");
     // Over the 15 MiB an app sends whole, and the old commit limit.
     assert!(size > 15 * 1024 * 1024, "{size}");
-    let pieces = parts(&submit, 8 * 1024 * 1024);
+    let pieces = parts(&submit, comvoip_proto::COMMIT_PART_BYTES);
     for piece in &pieces[..pieces.len() - 1] {
         assert!(matches!(
             owner_client.request(piece.clone()).await,
