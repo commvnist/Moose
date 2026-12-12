@@ -993,6 +993,9 @@ impl Device {
             })?;
         let keyring =
             pb::Keyring::decode(keyring.as_slice()).map_err(|_| EncryptionError::Malformed)?;
+        // Only history: a key for the channel's current epoch or a later
+        // one is this device's own to derive.
+        let now = group.channel_epoch(delivery.channel);
         let keys = &mut group
             .channels
             .get_mut(&delivery.channel)
@@ -1005,6 +1008,9 @@ impl Device {
                 .as_slice()
                 .try_into()
                 .map_err(|_| EncryptionError::Malformed)?;
+            if now.is_some_and(|now| k.epoch >= now) {
+                continue;
+            }
             if let std::collections::btree_map::Entry::Vacant(slot) = keys.entry(k.epoch) {
                 slot.insert(Zeroizing::new(key));
                 added += 1;
@@ -1312,7 +1318,8 @@ impl Group {
     }
 
     /// Derives each carried channel's key at the current epoch from the
-    /// epoch key, keeping any key already held.
+    /// epoch key, replacing any key held for that epoch: a key this device
+    /// seals under is never one another device chose.
     fn derive_channel_keys(&mut self) {
         let Some(epoch_key) = &self.epoch_key else {
             return;
@@ -1322,10 +1329,10 @@ impl Group {
             let Some(channel_epoch) = carried.epoch_at(epoch) else {
                 continue;
             };
-            carried
-                .keys
-                .entry(channel_epoch)
-                .or_insert_with(|| Zeroizing::new(channel_key(epoch_key, channel)));
+            carried.keys.insert(
+                channel_epoch,
+                Zeroizing::new(channel_key(epoch_key, channel)),
+            );
         }
     }
 

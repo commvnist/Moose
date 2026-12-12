@@ -1,13 +1,15 @@
 syntax = "proto3";
 
 // End-to-end encrypted messages. The server stores and relays envelopes;
-// everything inside them is visible only to holders of the group's epoch
-// key, which members derive from MLS and hand to new readers as keyrings.
+// everything inside them is visible only to holders of the channel's key
+// for the epoch, which members derive from the group's MLS epoch key and
+// hand to new readers as keyrings.
 package comvoip.v1;
 
 import "comvoip/v1/identity.proto";
 
-// What the server sees: the group, the epoch whose key sealed it, and
+// What the server sees: the channel (`group_id`, its id, 8 bytes
+// big-endian), the channel epoch whose key sealed it, and
 // XChaCha20-Poly1305 ciphertext whose associated data is
 // `"comvoip.v1 envelope" || group_id || epoch (8 bytes, big-endian)`.
 message Envelope {

@@ -852,6 +852,62 @@ fn a_keyring_asked_in_one_channel_opens_that_channels_history_and_not_its_neighb
 }
 
 #[test]
+fn a_key_a_keyring_carries_for_an_epoch_not_yet_reached_never_seals_there() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let next = owner_group.epoch() + 1;
+    // Bob plants a key of his choosing for the next epoch.
+    bob_group.adopt_keys([(next, [0x42u8; 32])].into());
+    let (secret, ask) = carol_device.keyring_request();
+    let request = bob_group
+        .open(&carol_device.seal(&carol_group, ask, None, 1).unwrap())
+        .unwrap();
+    let answer = bob_device
+        .answer_keyring(&bob_group, &request, &readers, readers.head.sequence)
+        .unwrap();
+    let delivery = carol_group
+        .open(&bob_device.seal(&bob_group, answer, None, 2).unwrap())
+        .unwrap();
+    carol_device
+        .accept_keyring(&mut carol_group, &secret, &delivery, &readers)
+        .unwrap();
+    assert!(!carol_group.epoch_keys().contains_key(&next));
+    // Planted beside the keyring all the same, the derived key wins.
+    carol_group.adopt_keys([(next, [0x42u8; 32])].into());
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    assert_eq!(carol_group.epoch(), next);
+    let sealed = carol_device
+        .seal(&carol_group, text("after bob"), None, 6000)
+        .unwrap();
+    assert!(
+        bob_group.open(&sealed).is_err(),
+        "a removed device read a message sealed after its removal"
+    );
+    assert_eq!(body(&owner_group.open(&sealed).unwrap()), "after bob");
+}
+
+#[test]
 fn a_channel_placed_in_a_group_counts_its_own_epochs_and_keeps_its_keys_when_it_moves() {
     let (owner_device, mut group, _, _, readers) = shared_of(&[10]);
     // Channel 10 reached its epoch 7 elsewhere; it joins this group at
