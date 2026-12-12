@@ -1235,6 +1235,9 @@ async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers
         })
         .await;
     assert_eq!(announced.channel, general);
+    // Ranked as any change is, among the devices that can add her: not
+    // hers, which no group holds yet.
+    assert_eq!(announced.ranked, vec![owner.device.public().to_vec()]);
 
     // Later ones are no news, even once the others are claimed away.
     owner_client.events.clear();

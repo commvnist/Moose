@@ -71,6 +71,15 @@ const IDENTITY_RACES: u32 = 10;
 /// a document but never connected to this server) is left out of the
 /// devices to add, so each sync doesn't ask for it again.
 const UNCLAIMABLE_WAIT_MS: u64 = 60_000;
+/// How long a device the server ranked r > 0 for a group's change waits
+/// for another's commit before committing it: this plus
+/// [`TURN_STEP_MS`] × r (and a device given no rank, by its place among
+/// the group's readers). Rank 0 and a device about to send commit at once.
+const TURN_WAIT_MS: u64 = 10_000;
+const TURN_STEP_MS: u64 = 3_000;
+/// How long a device the server told another holds a change waits before
+/// trying for it again: a claim lasts 60 s on the server.
+const LEASE_WAIT_MS: u64 = 60_000;
 /// How many of a group's newest commits are searched for a welcome that
 /// adds this device.
 const WELCOME_SEARCH: u64 = 20;
@@ -389,6 +398,12 @@ enum Pending {
     Segments {
         slot: Id,
     },
+    /// Taking the change the slot's group needs at `head` before
+    /// committing it.
+    Lease {
+        slot: Id,
+        head: u64,
+    },
     Groups,
     History {
         channel: Id,
@@ -441,6 +456,17 @@ impl Pending {
 }
 
 /// Something to seal and send in a channel.
+/// What [`Engine::my_turn`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    /// This device commits the change now.
+    Now,
+    /// Another device's commit is awaited, or a claim another holds.
+    Later,
+    /// The server's claim on the change is asked for.
+    Claiming,
+}
+
 enum Outgoing {
     /// A person's text, shown once the server accepts it.
     Text(Queued),
@@ -506,6 +532,18 @@ struct Slot {
     /// this group's commits or segments. A refusal is taken as this device
     /// being behind once per head; a second at the same head is told.
     refused_at: Option<u64>,
+    /// The devices the server ranked to commit the change at this head,
+    /// in order, from its latest `GroupBehind` for the group.
+    ranked: Option<(u64, Vec<PublicKey>)>,
+    /// The change (by the head it must cover) this device found the group
+    /// needs, and when: its turn to commit counts from then.
+    waiting: Option<(u64, u64)>,
+    /// When this device next looks whether it is its turn to commit.
+    turn_at: Option<u64>,
+    /// The log head whose change this device holds the server's claim on.
+    lease: Option<u64>,
+    /// Another device holds the claim: not tried for again before then.
+    lease_held_until: Option<u64>,
 }
 
 /// A channel's messages: what waits to be sent, and what was shown.
@@ -1390,6 +1428,7 @@ impl Engine {
             .chain(self.trust_wakeup())
             .chain(self.calls_wakeup())
             .chain(self.names_retry_at)
+            .chain(self.slots.values().filter_map(|s| s.turn_at))
             .min()
     }
 
@@ -1402,6 +1441,19 @@ impl Engine {
         if self.names_retry_at.is_some_and(|at| self.now_ms >= at) {
             self.names_retry_at = None;
             self.ask_names();
+        }
+        let now_ms = self.now_ms;
+        let turns: Vec<Id> = self
+            .slots
+            .iter_mut()
+            .filter(|(_, s)| s.turn_at.is_some_and(|at| now_ms >= at))
+            .map(|(&slot, s)| {
+                s.turn_at = None;
+                slot
+            })
+            .collect();
+        for slot in turns {
+            self.sync_slot(slot);
         }
         self.pump();
     }
@@ -1709,6 +1761,14 @@ impl Engine {
             (Pending::Segments { slot }, Reply::Segments(list)) => {
                 self.segments(slot, list.segments)?;
             }
+            (Pending::Lease { slot, head }, Reply::CommitLease(_)) => {
+                // Synced again from the start: the group and log may have
+                // moved while the claim was under way.
+                let s = self.slots.entry(slot).or_default();
+                s.lease = Some(head);
+                s.again = true;
+                self.idle(slot);
+            }
             (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
             (Pending::Upload { handle }, Reply::UploadReady(u)) => {
                 self.events.push(Event::UploadReady {
@@ -1907,6 +1967,27 @@ impl Engine {
                 self.idle(slot);
                 self.group_refused(slot, code, e.message);
             }
+            Pending::Lease { slot, .. } => match code {
+                // Another device holds the change, or made it: the sync
+                // fetches a commit made, and the claim is tried for again
+                // once the holder's would have lapsed.
+                ErrorCode::AlreadyDone => {
+                    let until = self.now_ms + LEASE_WAIT_MS;
+                    let s = self.slots.entry(slot).or_default();
+                    s.lease_held_until = Some(until);
+                    s.again = true;
+                    self.idle(slot);
+                }
+                // The log moved past what this device has replayed.
+                ErrorCode::StaleHead => {
+                    self.idle(slot);
+                    self.fetch_entries();
+                }
+                _ => {
+                    self.idle(slot);
+                    self.group_refused(slot, code, e.message);
+                }
+            },
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).
@@ -2559,6 +2640,20 @@ impl Engine {
                 if self.community.as_ref().map(|c| c.head_sequence) < Some(b.head_sequence) {
                     self.fetch_entries();
                 }
+                let slot = if self.shared() && b.group != 0 {
+                    Some(b.group)
+                } else {
+                    self.slot_of(b.channel)
+                };
+                // A notice that only names a device to add ranks no one.
+                if let Some(slot) = slot.filter(|_| !b.ranked.is_empty()) {
+                    let ranked = b
+                        .ranked
+                        .iter()
+                        .filter_map(|k| PublicKey::from_bytes(k).ok())
+                        .collect();
+                    self.slots.entry(slot).or_default().ranked = Some((b.head_sequence, ranked));
+                }
                 self.sync_group(b.group, b.channel);
             }
             Some(E::Commit(c)) if c.call => self.sync_call(c.channel),
@@ -2937,6 +3032,78 @@ impl Engine {
         }
     }
 
+    /// Whether this device commits the change the slot's group needs now.
+    /// One about to send does, at once; else the device the server ranked
+    /// first does at once, the one ranked r after 10 s + 3 s × r, and one
+    /// given no rank after 10 s + 3 s × its place among the group's readers
+    /// by the same order, so a silent first choice hands over to one device
+    /// at a time. A change that moves the group to a newer head (`claim`)
+    /// is made only under the server's claim on it, so no two devices
+    /// compute it; adding a device that has since published packages moves
+    /// no head and needs none.
+    fn my_turn(&mut self, slot: Id, claim: bool) -> Turn {
+        if self.sending(slot) {
+            return Turn::Now;
+        }
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            return Turn::Later;
+        };
+        let head = readers.head.sequence;
+        let newest = self.slot_newest(slot);
+        let me = self.device.device_key();
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        if s.lease == Some(head) {
+            return Turn::Now;
+        }
+        let since = match s.waiting {
+            Some((h, since)) if h == newest => since,
+            _ => {
+                s.waiting = Some((newest, now));
+                now
+            }
+        };
+        let rank = match &s.ranked {
+            Some((h, ranked)) if *h == newest => ranked.iter().position(|d| *d == me),
+            _ => None,
+        };
+        let wait = match rank {
+            Some(0) => 0,
+            Some(r) => TURN_WAIT_MS + TURN_STEP_MS * r as u64,
+            None => {
+                let order =
+                    |d: &PublicKey| comvoip_core::encryption::committer_order(slot, newest, d);
+                let mine = order(&me);
+                let place = readers.devices.keys().filter(|d| order(d) < mine).count();
+                TURN_WAIT_MS + TURN_STEP_MS * place as u64
+            }
+        };
+        let at = (since + wait).max(s.lease_held_until.unwrap_or(0));
+        if now < at {
+            s.turn_at = Some(at);
+            return Turn::Later;
+        }
+        if !claim {
+            return Turn::Now;
+        }
+        self.request(
+            Pending::Lease { slot, head },
+            Request::ClaimCommit(pb::ClaimCommit {
+                group: slot,
+                head_sequence: head,
+            }),
+        );
+        Turn::Claiming
+    }
+
+    /// Whether this device has texts or keyring messages queued in a
+    /// channel the slot carries: they wait on the group being current.
+    fn sending(&self, slot: Id) -> bool {
+        self.slot_channels(slot)
+            .iter()
+            .any(|c| self.channels.get(c).is_some_and(|ch| !ch.outbox.is_empty()))
+    }
+
     /// Whether this device may send in `channel`.
     fn may_send(&self, channel: Id) -> bool {
         let me = self.identity();
@@ -3024,10 +3191,19 @@ impl Engine {
     /// Starts the slot's group here, committed under the log's first entry
     /// so the server orders it; another device starting it first wins.
     fn start_group(&mut self, slot: Id) -> Result<(), ClientError> {
-        let Some(first) = self.log.first() else {
+        if self.log.is_empty() {
             self.idle(slot);
             return Ok(());
-        };
+        }
+        match self.my_turn(slot, true) {
+            Turn::Now => {}
+            Turn::Later => {
+                self.idle(slot);
+                return Ok(());
+            }
+            Turn::Claiming => return Ok(()),
+        }
+        let first = &self.log[0];
         let start = Head {
             sequence: 0,
             hash: entry_hash(first),
@@ -3164,6 +3340,22 @@ impl Engine {
         let extra = members.iter().any(|d| !readers.devices.contains_key(d));
         let behind = group.head().is_none_or(|h| h.sequence < newest);
         if s.unordered || extra || behind || !missing.is_empty() {
+            // A group started here commits its first epoch at once: its
+            // turn was taken before it was made.
+            if !s.unordered {
+                match self.my_turn(slot, behind || extra) {
+                    Turn::Now => {}
+                    // Meanwhile a group behind on no entry reads and sends
+                    // as it is: only a device to add awaits the commit.
+                    Turn::Later if !behind && !extra => return self.in_step(slot),
+                    Turn::Later => {
+                        self.idle(slot);
+                        return Ok(());
+                    }
+                    Turn::Claiming => return Ok(()),
+                }
+            }
+            let s = self.slots.get_mut(&slot).expect("synced slot");
             if missing.is_empty() {
                 return self.commit(slot, &readers);
             }
@@ -3183,6 +3375,12 @@ impl Engine {
             }
             return Ok(());
         }
+        // Nothing awaits a commit: the next change's turn counts afresh.
+        let s = self.slots.get_mut(&slot).expect("synced slot");
+        s.waiting = None;
+        s.turn_at = None;
+        s.lease = None;
+        s.lease_held_until = None;
         self.in_step(slot)
     }
 

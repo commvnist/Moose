@@ -402,13 +402,27 @@ impl CommunityService {
     /// added now: sent when a device first publishes key packages, so a
     /// listed device that connects after members found it had none is
     /// added at once rather than at their next change.
-    pub fn announce_device(&self, device: &PublicKey) {
+    /// The devices ranked to add it are this process's, as for any change;
+    /// the device itself, which no group holds yet, is never one.
+    pub async fn announce_device(&self, device: &PublicKey) {
+        let guard = self.state.read().await;
+        if let Some(state) = guard.as_ref() {
+            self.announce_in(state, device);
+        }
+    }
+
+    /// [`Self::announce_device`] where the caller holds the state.
+    fn announce_in(&self, state: &Community, device: &PublicKey) {
+        let now = crate::gateway::now_seconds();
         let views = self.views.read().expect("views lock");
         for (&group, g) in views.groups.groups() {
             let Some(readers) = views.groups.readers(&views.tracker, group) else {
                 continue;
             };
             if readers.devices.contains_key(device) {
+                let mut others = readers.clone();
+                others.devices.remove(device);
+                let ranked = self.rank(state, group, &g.channels, &others, None, now);
                 self.events.send(Outgoing::to_readers(
                     self.space,
                     readers,
@@ -416,7 +430,7 @@ impl CommunityService {
                         channel: g.channels.first().copied().unwrap_or(group),
                         head_sequence: g.newest,
                         group,
-                        ranked: Vec::new(),
+                        ranked,
                     }),
                 ));
             }
@@ -1009,7 +1023,7 @@ impl CommunityService {
                     if let (true, Some(p)) = (own, packages)
                         && c.is_member(author)
                     {
-                        self.publish_repeat_packages(device, p).await?;
+                        self.publish_repeat_packages(c, device, p).await?;
                     }
                     Ok(accepted)
                 }
@@ -1198,6 +1212,7 @@ impl CommunityService {
     /// package: members told of the entry before found it unclaimable.
     async fn publish_repeat_packages(
         &self,
+        state: &Community,
         device: &PublicKey,
         p: &pb::PublishKeyPackages,
     ) -> Result<(), Failure> {
@@ -1223,7 +1238,7 @@ impl CommunityService {
         .map_err(ServerError::from)?;
         tx.commit().await.map_err(ServerError::from)?;
         if !had && !p.last_resort.is_empty() {
-            self.announce_device(device);
+            self.announce_in(state, device);
         }
         Ok(())
     }

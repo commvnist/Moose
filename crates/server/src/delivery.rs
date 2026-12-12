@@ -239,7 +239,7 @@ impl Delivery {
         // reader ask again at will. Call packages only serve calls, which
         // add devices as they join.
         if !call && !had && !last_resort.is_empty() {
-            community.announce_device(&session.device);
+            community.announce_device(&session.device).await;
         }
         Ok(())
     }

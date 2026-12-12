@@ -101,6 +101,11 @@ struct Double {
     /// Requests for channel groups' commits are refused NOT_PERMITTED
     /// without reaching the server.
     refuse_commits: bool,
+    /// Claims on a change the device asked for.
+    leases_asked: usize,
+    /// Claims are answered ALREADY_DONE, as when another device holds
+    /// the change, without reaching the server.
+    refuse_leases: bool,
 }
 
 impl Double {
@@ -255,6 +260,18 @@ impl Peer {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
                 Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
+                Some(Request::ClaimCommit(_)) => {
+                    self.double.leases_asked += 1;
+                    if self.double.refuse_leases {
+                        self.engine
+                            .receive(
+                                &refuse(ErrorCode::AlreadyDone).encode_to_vec(),
+                                self.clock(),
+                            )
+                            .unwrap();
+                        continue;
+                    }
+                }
                 Some(Request::GetCommits(_)) if self.double.refuse_commits => {
                     self.engine
                         .receive(
@@ -342,6 +359,27 @@ impl Peer {
                 tokio::time::Instant::now() < deadline,
                 "no matching event within 20 s; seen {:?}",
                 self.events
+            );
+            self.step(deadline).await;
+        }
+    }
+
+    /// Runs the connection until the engine has replayed the log up to
+    /// `sequence`; fails after 20 s.
+    async fn at_head(&mut self, sequence: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            self.flush().await;
+            if self
+                .engine
+                .community()
+                .is_some_and(|c| c.head_sequence >= sequence)
+            {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the log not replayed to {sequence} within 20 s"
             );
             self.step(deadline).await;
         }
@@ -1317,7 +1355,11 @@ async fn devices_that_never_connected_are_not_asked_for_on_every_message() {
         alice_peer.engine.send_text(general, &body, now_ms());
         alongside(&mut alice_peer, owner_peer.text(general, &body)).await;
     }
-    assert_eq!((owner_peer.claims, alice_peer.claims), before);
+    // The owner asked when adding Alice; Alice, whom the owner added, asks
+    // once for her other devices when she first commits (sending), and not
+    // again on later messages.
+    assert_eq!(owner_peer.claims, before.0);
+    assert_eq!(alice_peer.claims - before.1, others.len());
 }
 
 #[tokio::test]
@@ -2523,7 +2565,10 @@ async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_
         deny: view,
     });
     let entry = admin.entry(&owner.identity, change).await;
-    admin.submit(entry).await.unwrap();
+    let denied = admin.submit(entry).await.unwrap().sequence;
+    // The owner sends once its log shows Bob gone, so its commit removes
+    // him first.
+    alongside(&mut bob_peer, owner_peer.at_head(denied)).await;
     alongside(&mut bob_peer, owner_peer.send(general, "without bob")).await;
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
     let wrong: Vec<_> = bob_peer
@@ -2551,12 +2596,13 @@ async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_
     alongside(&mut bob_peer, owner_peer.send(general, "welcome back")).await;
     alongside(&mut owner_peer, bob_peer.text(general, "welcome back")).await;
     // Re-added to the group, the channel is ready again and its history
-    // loads afresh.
-    assert!(
-        bob_peer
-            .events
-            .contains(&Event::ChannelReady { channel: general })
-    );
+    // loads afresh (a message can open just before, once the group is
+    // joined).
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| *e == Event::ChannelReady { channel: general }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -4202,4 +4248,107 @@ async fn a_server_that_keeps_refusing_a_shared_groups_commits_is_told_not_asked_
     assert!(failed > 0, "the standing refusal is told");
     let fetched = bob_peer.double.entries_asked - entries_before;
     assert!(fetched <= 4, "entries fetched {fetched} times");
+}
+
+#[tokio::test]
+async fn a_join_is_committed_by_the_device_ranked_first_alone_and_at_once() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut bob_peer, carol_peer.ready(general)),
+    )
+    .await;
+    let commits =
+        |a: &Peer, b: &Peer, c: &Peer| a.double.commits + b.double.commits + c.double.commits;
+    let before = commits(&owner_peer, &bob_peer, &carol_peer);
+
+    let dave = Person::new();
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    let started = std::time::Instant::now();
+    alongside(
+        &mut owner_peer,
+        alongside(
+            &mut bob_peer,
+            alongside(&mut carol_peer, dave_peer.ready(general)),
+        ),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    alongside(
+        &mut owner_peer,
+        alongside(&mut bob_peer, carol_peer.run_for(Duration::from_secs(3))),
+    )
+    .await;
+    assert_eq!(commits(&owner_peer, &bob_peer, &carol_peer) - before, 1);
+}
+
+#[tokio::test]
+async fn a_silent_first_choice_hands_the_commit_to_the_next_device_after_its_wait() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    // Carol's join is the next entry: the server ranks its committers by
+    // SHA-256 over the group, that head and each device key.
+    let head = owner_peer.engine.community().unwrap().head_sequence + 1;
+    let order =
+        |p: &Peer| comvoip_core::encryption::committer_order(general, head, &p.engine.device_key());
+    let owner_first = order(&owner_peer) < order(&bob_peer);
+    let (silent, next) = if owner_first {
+        (&mut owner_peer, &mut bob_peer)
+    } else {
+        (&mut bob_peer, &mut owner_peer)
+    };
+    let silent_before = silent.double.commits;
+    let next_before = next.double.commits;
+
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    let started = std::time::Instant::now();
+    // The first choice stays connected but does nothing, as a frozen page.
+    alongside(next, carol_peer.ready(general)).await;
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(10), "{waited:?}");
+    assert_eq!(next.double.commits - next_before, 1);
+    assert_eq!(silent.double.commits, silent_before);
+}
+
+#[tokio::test]
+async fn a_device_told_another_holds_the_change_leaves_it_to_that_device() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let head = owner_peer.engine.community().unwrap().head_sequence + 1;
+    let order =
+        |p: &Peer| comvoip_core::encryption::committer_order(general, head, &p.engine.device_key());
+    let (first, next) = if order(&owner_peer) < order(&bob_peer) {
+        (&mut owner_peer, &mut bob_peer)
+    } else {
+        (&mut bob_peer, &mut owner_peer)
+    };
+    // The first choice hears that another device holds the change.
+    first.double.refuse_leases = true;
+    let (first_commits, next_commits) = (first.double.commits, next.double.commits);
+    let first_leases = first.double.leases_asked;
+
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(first, alongside(next, carol_peer.ready(general))).await;
+    assert_eq!(
+        first.double.leases_asked - first_leases,
+        1,
+        "asked once, then waits"
+    );
+    assert_eq!(first.double.commits, first_commits);
+    assert_eq!(next.double.commits - next_commits, 1);
 }
