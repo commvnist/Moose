@@ -112,6 +112,13 @@ export interface Saved {
   outbox: OutboxItem[];
   /// Friends whose direct conversation this side is to start and hasn't.
   dmsToStart: string[];
+  /// On a move's new home's device: the old home's host, kept until every
+  /// friend may reach this account here and each direct conversation the
+  /// old home hosted is started again here.
+  movedFrom?: string;
+  /// Hosts by when a connection there was last lost and none signed in
+  /// since: a group whose host stays out of reach a week is shown as gone.
+  unreachable?: Record<string, number>;
   /// Whether direct conversations with new friends should be hosted on
   /// this account's server.
   dmsAtHome: boolean;

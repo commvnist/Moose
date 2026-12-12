@@ -99,6 +99,9 @@ export type Request =
   | { op: "cancelRequest"; identity: string }
   /// Starts a group conversation with up to 9 friends.
   | { op: "startGroup"; identities: string[]; name: string }
+  /// Starts a group again with the same friends, on this account's home,
+  /// in place of `key`, whose server is gone.
+  | { op: "restartGroup"; key: string }
   | { op: "settings"; dmsAtHome: boolean }
   | { op: "removeDevice"; device: string }
   /// What a key change must make: a new password when the account has one.
@@ -222,6 +225,8 @@ export interface View {
     /// Highest first; @everyone last.
     roles: Role[];
     bans: { id: string; name?: string | null; reason: string }[];
+    /// Hex identities the log holds an invite bound to.
+    invited: string[];
     /// This member's permissions across the community.
     permissions: number;
     /// `channel`: one overwrites can change.
@@ -351,6 +356,8 @@ export interface ConversationScreen {
   ready: number[];
   notice: string | null;
   banner: string | null;
+  /// A group whose server has been out of reach for a week.
+  gone: boolean;
 }
 
 export interface HomeScreen {
@@ -365,6 +372,10 @@ export interface HomeScreen {
   devices: { device: string; label: string; issuedAt: number; current: boolean }[];
   /// This account's address, which names its home.
   address: string;
+  /// Where the account moved, when its address names another server than
+  /// this device's home: the device stops writing there and shows how to
+  /// sign in at the new home.
+  moved: { address: string; host: string } | null;
   notice: string | null;
 }
 

@@ -219,11 +219,15 @@ async function undecoded(page: Page, ms = 3_000): Promise<number> {
 /// connections to servers never open, as if they were out of reach; while
 /// `__gateway.mute` is set, the server is heard but nothing sent reaches it.
 /// Connections whose address holds one of the strings in `self.__away`,
-/// set before it runs, never open.
+/// set before it runs, never open. The worker's clock runs
+/// `__gateway.skew` milliseconds off.
 const GATEWAY_CUT = `(() => {
   const Original = WebSocket;
   const sockets = new Set();
+  const now = Date.now.bind(Date);
+  Date.now = () => now() + self.__gateway.skew;
   self.__gateway = {
+    skew: 0,
     cut: false,
     offline: false,
     mute: false,
@@ -282,7 +286,7 @@ async function browserOfBea(browser: Browser, prepare?: (page: Page) => Promise<
 
 /// Serves `page` the app's engine worker with GATEWAY_CUT before it, and
 /// `away` as the servers it never reaches.
-async function cuttable(page: Page, away: string[] = []) {
+async function cuttable(page: Page | BrowserContext, away: string[] = []) {
   await page.route(ENGINE_WORKER, async (route) => {
     // The test's own lookups don't resolve the second server's name.
     const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
@@ -2065,6 +2069,219 @@ test.describe.serial("a community from its setup link", () => {
       await laptopContext.close();
     } finally {
       await stop(serverE);
+    }
+  });
+
+  test("friends reach an account that moved home, its group on the gone home starts again, and a device left there points to the new one", async ({
+    browser,
+  }) => {
+    test.setTimeout(300_000);
+    // Uma's home is a fifth server this test starts and stops.
+    const portM = PORT + 4;
+    const domainM = "m.localhost";
+    const originM = `http://${domainM}:${portM}`;
+    const dbM = `${DB}_m`;
+    freshDatabase(dbM);
+    const toHome = (page: Page) =>
+      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    const friendsOf = async (page: Page) => {
+      await toHome(page);
+      await page.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+      return page.getByRole("region", { name: "Your friends" });
+    };
+    const signIn = async (page: Page, origin: string, password: string) => {
+      await page.goto(origin);
+      await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+      const switcher = page.getByRole("button", { name: "Use your password instead" });
+      await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
+      if (await switcher.isVisible()) await switcher.click();
+      await page.getByLabel("Your name here").fill("uma");
+      await page.getByLabel("Password").fill(password);
+      await page.getByRole("button", { name: "Sign in" }).click();
+    };
+    const directOn = (db: string) =>
+      Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim());
+    let serverM = await startServer(dbM, domainM, portM);
+    try {
+      // Uma founds Moss club at her home and joins Book club on the first
+      // server, whose names her browser reaches at their ports.
+      const context = await browser.newContext();
+      await context.route(
+        (url) => url.host === "localhost",
+        (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+      );
+      // Each of her pages' engines can have its clock set off.
+      await cuttable(context);
+      const uma = await context.newPage();
+      await uma.goto(setupLink(dbM, domainM, originM));
+      await uma.getByLabel("Community name").fill("Moss club");
+      await uma.getByLabel("What should people call you?").fill("Uma");
+      const instead = uma.getByRole("button", { name: "Use a password instead" });
+      if (await instead.isVisible()) await instead.click();
+      await uma.getByLabel("Choose a password").fill("correct horse battery");
+      await uma.getByRole("button", { name: "Create community" }).click();
+      await expect(uma.getByRole("heading", { name: "Moss club" })).toBeVisible({ timeout: 30_000 });
+      const rail = uma.getByRole("navigation", { name: "Servers" });
+      await rail.getByRole("button", { name: "Add a server" }).click();
+      await uma.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
+      await uma.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+      await uma.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
+      await expect(uma.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+
+      // Her laptop signs in at her home too, then goes off.
+      const laptopContext = await browser.newContext();
+      let laptop = await laptopContext.newPage();
+      await signIn(laptop, originM, "correct horse battery");
+      await expect(laptop.getByRole("heading", { name: "Moss club" })).toBeVisible({ timeout: 30_000 });
+      await laptop.close();
+
+      // Fay and Gus, at home on the first server, become her friends: Uma
+      // asks Fay, so their conversation is on Fay's server; Gus asks Uma,
+      // so theirs is on Uma's.
+      const join = async (name: string) => {
+        const { page } = await person(browser);
+        await page.goto(invite);
+        await page.getByLabel("What should people call you?").fill(name);
+        await page.getByRole("button", { name: "Join Book club" }).click();
+        await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+        await page.context().route(
+          (url) => url.host === domainM,
+          (route) => route.continue({ url: route.request().url().replace(`http://${domainM}/`, `${originM}/`) }),
+        );
+        await page.context().route(
+          (url) => url.host === "localhost",
+          (route) => route.continue({ url: route.request().url().replace("http://localhost/", `${ORIGIN}/`) }),
+        );
+        return page;
+      };
+      const fay = await join("Fay");
+      const gus = await join("Gus");
+      const directBefore = directOn(DB);
+      const ask = async (from: Page, to: Page, address: string) => {
+        await toHome(from);
+        await from.getByLabel("Add a friend by their address").fill(address);
+        await from.getByRole("button", { name: "Send request" }).click();
+        await toHome(to);
+        await to.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+        await to.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+      };
+      await ask(uma, fay, "fay@localhost");
+      await ask(gus, uma, "uma@m.localhost");
+      const umaFriends = await friendsOf(uma);
+      await expect(umaFriends.getByRole("button", { name: "Message" })).toHaveCount(2, { timeout: 60_000 });
+      // Her page knows of the laptop before she moves, as a move starts
+      // from the newest document.
+      await expect(uma.getByRole("region", { name: "Your devices" }).getByRole("listitem")).toHaveCount(2, { timeout: 30_000 });
+      await expect.poll(() => directOn(DB), { timeout: 30_000 }).toBe(directBefore + 1);
+      await expect.poll(() => directOn(dbM), { timeout: 30_000 }).toBe(1);
+      // And a group of the three, on her home.
+      await toHome(uma);
+      await uma.getByRole("button", { name: "Start a group" }).click();
+      const mossTalk = uma.getByRole("dialog", { name: "Start a group" });
+      await mossTalk.getByLabel("Group name").fill("Moss talk");
+      await mossTalk.getByLabel("Fay").check();
+      await mossTalk.getByLabel("Gus").check();
+      await mossTalk.getByRole("button", { name: "Start group" }).click();
+      await expect(mossTalk).toHaveCount(0, { timeout: 30_000 });
+      const chatsOf = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
+      await toHome(fay);
+      await expect(chatsOf(fay).getByRole("button", { name: /^Moss talk/ })).toBeVisible({ timeout: 60_000 });
+      await friendsOf(uma);
+
+      // Uma moves home to the first server.
+      await uma.getByRole("button", { name: "Move home…" }).click();
+      const dialog = uma.getByRole("dialog", { name: "Move home" });
+      const [moving] = await Promise.all([
+        context.waitForEvent("page"),
+        dialog.getByRole("button", { name: "Make this my home" }).click(),
+      ]);
+      await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
+      const insteadHere = moving.getByRole("button", { name: "Use a password instead" });
+      if (await insteadHere.isVisible()) await insteadHere.click();
+      await moving.getByLabel("Choose a password").fill("correct horse battery staple");
+      await moving.getByRole("button", { name: "Move here" }).click();
+      await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
+      await expect(dialog.getByRole("status")).toContainText("It's uma@localhost now.", { timeout: 30_000 });
+      await dialog.getByRole("button", { name: "Done" }).click();
+
+      // The laptop, opened at her old home, says where she went and signs
+      // in there, finding her servers.
+      laptop = await laptopContext.newPage();
+      await laptop.goto(originM);
+      const banner = laptop.getByRole("region", { name: "Your account moved" });
+      await expect(banner).toContainText("Your account moved to uma@localhost.", { timeout: 60_000 });
+      await banner.getByRole("button", { name: "Sign in at localhost" }).click();
+      await expect(laptop).toHaveURL(`${ORIGIN}/`);
+      await signIn(laptop, ORIGIN, "correct horse battery staple");
+      const laptopRail = laptop.getByRole("navigation", { name: "Servers" });
+      await expect(laptopRail.getByRole("button", { name: /^Book club/ })).toBeVisible({ timeout: 30_000 });
+      await expect(laptopRail.getByRole("button", { name: /^Moss club/ })).toBeVisible({ timeout: 30_000 });
+      await laptopContext.close();
+
+      // Her old home goes down, and stays down a week (her new page's
+      // clock is set back while it goes, so it was lost a week ago): the
+      // group it hosted is shown as gone, and starts again on her new
+      // home with the same friends.
+      await toHome(moving);
+      await chatsOf(moving).getByRole("button", { name: /^Moss talk/ }).click({ timeout: 60_000 });
+      await expect(moving.getByRole("log", { name: "Messages in Moss talk" })).toBeVisible({ timeout: 30_000 });
+      const reconnecting = moving.getByText(/^(Offline\. Reconnecting…|Connecting…)$/);
+      await expect(reconnecting).toHaveCount(0, { timeout: 30_000 });
+      const skew = (ms: number) =>
+        gatewayOf(moving).evaluate((ms) => {
+          (globalThis as unknown as { __gateway: { skew: number } }).__gateway.skew = ms;
+        }, ms);
+      await skew(-8 * 24 * 3600 * 1000);
+      await uma.close();
+      await stop(serverM);
+      await expect(reconnecting).toBeVisible({ timeout: 30_000 });
+      await skew(0);
+      // Reopened, it still counts from when the server was first lost.
+      await moving.reload();
+      await toHome(moving);
+      await chatsOf(moving).getByRole("button", { name: /^Moss talk/ }).click({ timeout: 60_000 });
+      const gone = moving.getByRole("region", { name: "This conversation's server is gone" });
+      await expect(gone).toBeVisible({ timeout: 60_000 });
+      await gone.getByRole("button", { name: "Start a new group" }).click();
+      await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("Say hello!")).toBeVisible({
+        timeout: 60_000,
+      });
+      await expect(gone).toHaveCount(0);
+      await expect(chatsOf(moving).getByRole("button", { name: /^Moss talk/ })).toHaveCount(1);
+      await expect(chatsOf(fay).getByRole("button", { name: /^Moss talk/ })).toHaveCount(2, { timeout: 60_000 });
+
+      // Gus's conversation with her, which her old home hosted, starts
+      // again on her new home, and they talk there.
+      await expect(await friendsOf(gus)).toContainText("uma@localhost", { timeout: 60_000 });
+      await expect.poll(() => directOn(DB), { timeout: 30_000 }).toBe(directBefore + 2);
+      await gus.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click();
+      await expect(gus.getByRole("log", { name: "Messages in Uma" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+      await gus.getByRole("textbox", { name: "Message Uma" }).fill("found you");
+      await gus.getByRole("textbox", { name: "Message Uma" }).press("Enter");
+      await toHome(moving);
+      await moving.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Gus/ }).click({ timeout: 60_000 });
+      await expect(moving.getByRole("log", { name: "Messages in Gus" }).getByText("found you")).toBeVisible({ timeout: 30_000 });
+      // The new conversation replaced the old one on both sides.
+      await expect(chatsOf(gus).getByRole("button", { name: /^(Uma|chat)/ })).toHaveCount(1);
+      await expect(moving.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Gus/ })).toHaveCount(1);
+
+      // Fay learns her new address from their conversation, and her new
+      // home takes Fay's invite, as it lets every friend reach her.
+      await expect(await friendsOf(fay)).toContainText("uma@localhost", { timeout: 60_000 });
+      await fay.getByRole("button", { name: "Start a group" }).click();
+      const group = fay.getByRole("dialog", { name: "Start a group" });
+      await group.getByLabel("Group name").fill("Moving day");
+      await group.getByLabel("Uma").check();
+      await group.getByRole("button", { name: "Start group" }).click();
+      await expect(group).toHaveCount(0, { timeout: 30_000 });
+      await expect(moving.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Moving day/ })).toBeVisible({
+        timeout: 60_000,
+      });
+      await context.close();
+      await fay.context().close();
+      await gus.context().close();
+    } finally {
+      await stop(serverM);
     }
   });
 

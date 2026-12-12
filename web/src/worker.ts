@@ -220,7 +220,7 @@ interface Space {
   session: Session | null;
   restored: boolean;
   wakeTimer: ReturnType<typeof setTimeout> | null;
-  screen: Omit<ConversationScreen, "name" | "kind" | "connection"> & { failures: number };
+  screen: Omit<ConversationScreen, "name" | "kind" | "connection" | "gone"> & { failures: number };
   unread: boolean;
 }
 
@@ -324,6 +324,10 @@ function connect(c: Conn) {
       return;
     }
     setConnection(c, "offline");
+    if (saved && !saved.unreachable?.[c.host]) {
+      (saved.unreachable ??= {})[c.host] = Date.now();
+      void persist();
+    }
     if (c.closed || c.halted) return;
     // Back off, with jitter, so a restarted server isn't met by every
     // client at once.
@@ -446,6 +450,10 @@ function handle(c: Conn, events: EngineEvent[]) {
         // perhaps its account's keys were changed while it was away.
         if (!event.member && kept && kept.intent === null) void lookForRemoval();
         c.signedIn = true;
+        if (saved?.unreachable?.[c.host]) {
+          delete saved.unreachable[c.host];
+          void persist();
+        }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
         if (c.host === saved?.home) {
           void syncInbox();
@@ -531,6 +539,7 @@ function handle(c: Conn, events: EngineEvent[]) {
   }
   if (!changed || !c.session) return;
   screen.view = JSON.parse(c.session.view(Date.now())) as View;
+  learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
     // keys it would inherit needed.
@@ -929,6 +938,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   if (!changed || !s.session || !saved || !kept) return;
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept.intent) {
     kept.intent = null;
     delete kept.inherit;
@@ -941,10 +951,13 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     const { addedAt: _a, removedAt: _r, ...listed } = entry;
     listConversation({ ...listed, root });
   }
-  if (screen.view.member && root && kept.invites.length > 0) {
-    // Founded: invite each person it was started with, through their
-    // home inboxes.
-    for (const invite of kept.invites) {
+  const invited = screen.view.community?.invited ?? [];
+  const ready = kept.invites.filter((i) => invited.includes(hexOf(i.identity)));
+  if (screen.view.member && root && ready.length > 0) {
+    // Founded, and the log holds their invites: invite each person it was
+    // started with, through their home inboxes. Told sooner, they could
+    // try to join before their invite is there, which the server refuses.
+    for (const invite of ready) {
       enqueue(invite.address, invite.identity, {
         type: "conversationInvite",
         host: s.host,
@@ -955,10 +968,15 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         name: entry?.name ?? "",
       });
     }
-    kept.invites = [];
+    kept.invites = kept.invites.filter((i) => !ready.includes(i));
     void persist();
   }
   push();
+}
+
+/// An identity's key as hex, as views name members.
+function hexOf(identity: string): string {
+  return [...unb64(identity)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function present<T extends { addedAt: number; removedAt?: number }>(list: T[]): T[] {
@@ -1071,6 +1089,7 @@ function homeScreen(): HomeScreen | null {
       name: title(shown, s),
       kind: shown.kind,
       connection: conns.get(s.host)?.screen.connection ?? "offline",
+      gone: shown.kind === "group" && Date.now() - (saved.unreachable?.[s.host] ?? Infinity) >= GONE_AFTER_MS,
     };
   }
   return {
@@ -1106,8 +1125,25 @@ function homeScreen(): HomeScreen | null {
     dmsAtHome: saved.dmsAtHome,
     devices: devices(saved),
     address: info(keysOf(saved).document).address,
+    moved: movedTo(),
     notice: homeNotice,
   };
+}
+
+/// How long a group's server is out of reach before the group is shown as
+/// gone, with a way to start it again.
+const GONE_AFTER_MS = 7 * 24 * 3600 * 1000;
+
+/// Where this account moved, when its newest document names another
+/// server than this device's home, with the host this device reaches that
+/// server at.
+function movedTo(): { address: string; host: string } | null {
+  if (!saved) return null;
+  const address = info(keysOf(saved).document).address;
+  const domain = domainOf(address);
+  if (!domain || domain === serverName(saved.home)) return null;
+  const host = present(saved.list).find((e) => serverName(e.server) === domain)?.server ?? domain;
+  return { address, host };
 }
 
 // -- Friends and the inbox ------------------------------------------------------
@@ -1116,6 +1152,11 @@ function homeScreen(): HomeScreen | null {
 async function account(method: string, path: string, body?: unknown): Promise<Response> {
   const token = saved?.token;
   if (!token) throw new Problem("Sign in again on this device to use friends.");
+  // The old home of an account that moved keeps nothing new of it.
+  const moved = movedTo();
+  if (moved && method !== "GET") {
+    throw new Problem(`Your account moved to ${moved.address}. Sign in there to keep using it on this device.`);
+  }
   return authed(token, method, path, body);
 }
 
@@ -1357,7 +1398,8 @@ let startingDms: Promise<void> = Promise.resolve();
 /// after befriending, and again each time the home server is reached.
 function startDms(): Promise<void> {
   startingDms = startingDms.then(async () => {
-    if (!saved) return;
+    if (!saved || movedTo()) return;
+    await settleMove();
     for (const identity of [...saved.dmsToStart]) {
       const friend = present(saved.friends).find((f) => f.identity === identity);
       if (friend && !friend.dm) {
@@ -1380,6 +1422,91 @@ function startDms(): Promise<void> {
   return startingDms;
 }
 
+/// On a move's new home's device, once signed in there: lets every friend
+/// reach this account here, and starts each direct conversation the old
+/// home hosted again here, as the old home may be gone, which the friend's
+/// app takes in place of the old one. Kept until all of it is done, so
+/// what fails is tried again each time the home is reached.
+async function settleMove() {
+  if (!saved?.movedFrom || !saved.token) return;
+  // The friends and conversations the old page handed over.
+  await syncVault("friends");
+  await syncVault("conversations");
+  const old = saved.movedFrom;
+  let left = false;
+  for (const friend of present(saved.friends)) {
+    try {
+      await allow(friend.identity, true);
+    } catch {
+      left = true;
+      continue;
+    }
+    const was = friend.dm;
+    if (was && hostOf(was) === old) {
+      try {
+        await startConversation("direct", [friend], "chat");
+        dropConversation(was);
+      } catch {
+        left = true;
+      }
+    }
+  }
+  if (!left) {
+    delete saved.movedFrom;
+    await persist();
+  }
+}
+
+/// The host of conversation `key`.
+function hostOf(key: string): string {
+  return key.slice(0, key.lastIndexOf("/"));
+}
+
+/// Stops conversation `key` and takes it off the shared list: a direct
+/// conversation another one replaced.
+function dropConversation(key: string) {
+  if (!saved) return;
+  saved.conversations = JSON.parse(
+    mark_entry(JSON.stringify(saved.conversations), "conversation", key, false, Date.now(), "{}"),
+  ) as ConversationEntry[];
+  delete saved.spaces[key];
+  const s = findSpace(key);
+  if (s) {
+    if (s.wakeTimer) clearTimeout(s.wakeTimer);
+    s.session?.free();
+    conns.get(s.host)?.spaces.delete(key);
+  }
+  if (selected === key) selected = null;
+  void persist();
+  void syncVault("conversations");
+  push();
+}
+
+/// Takes the address a friend's own signed item or log entry gives for
+/// them once their home confirms it: a friend who moved home. Returns
+/// whether it changed.
+async function friendMoved(identity: string, address: string): Promise<boolean> {
+  const friend = present(saved?.friends ?? []).find((f) => f.identity === identity);
+  if (!friend || friend.address === address || !(await verified(address, identity))) return false;
+  setFriend(identity, { address });
+  return true;
+}
+
+/// Members whose address differs from the one kept for them as a friend:
+/// each is looked up (at most once at a time) and followed.
+const followingAddress = new Set<string>();
+function learnAddresses(members: { id: string; address: string }[]) {
+  if (!saved) return;
+  for (const friend of present(saved.friends)) {
+    const member = members.find((m) => m.id === hexOf(friend.identity));
+    if (!member || member.address === friend.address || followingAddress.has(friend.identity)) continue;
+    followingAddress.add(friend.identity);
+    void friendMoved(friend.identity, member.address)
+      .then((moved) => moved && push())
+      .finally(() => followingAddress.delete(friend.identity));
+  }
+}
+
 let inboxing: Promise<void> = Promise.resolve();
 
 /// Reads this account's inbox and handles what can be handled at once:
@@ -1393,7 +1520,7 @@ function syncInbox(): Promise<void> {
 }
 
 async function inboxOnce() {
-  if (!saved?.token || !me) return;
+  if (!saved?.token || !me || movedTo()) return;
   await followKeyChanges();
   const response = await account("GET", "/v1/inbox");
   if (!response.ok) return;
@@ -1460,7 +1587,22 @@ async function inboxOnce() {
         break;
       case "conversationInvite":
         if (friend) {
+          await friendMoved(who.identity, who.address);
+          const was = friend.dm;
           joinConversation(friend, opened.kind);
+          // A friend who moved home starts the direct conversation their
+          // old home hosted again, which replaces that one: a direct
+          // conversation hosted neither here nor at the friend's home now.
+          const now = present(saved.friends).find((f) => f.identity === who.identity);
+          const hostName = was ? serverName(hostOf(was)) : null;
+          if (
+            was &&
+            now?.dm !== was &&
+            hostName !== serverName(saved.home) &&
+            hostName !== domainOf(now?.address ?? who.address)
+          ) {
+            dropConversation(was);
+          }
           await drop(id);
         } else if (asked) {
           // Someone asked, whose invite overtook their answer: the invite
@@ -1641,7 +1783,7 @@ function syncList(): Promise<void> {
 }
 
 async function syncOnce() {
-  if (!saved) return;
+  if (!saved || movedTo()) return;
   if (!saved.vaultKey || !saved.token) {
     listWarning = LIST_UNSAVED;
     push();
@@ -1692,7 +1834,7 @@ function syncVault(item: "friends" | "conversations"): Promise<void> {
 }
 
 async function vaultOnce(item: "friends" | "conversations") {
-  if (!saved?.vaultKey || !saved.token) return;
+  if (!saved?.vaultKey || !saved.token || movedTo()) return;
   const vaultKey = saved.vaultKey;
   const key = item === "friends" ? "identity" : "conversation";
   type Item = { item: string; ciphertext: string; version: number };
@@ -2825,6 +2967,7 @@ function movedAccount(name: string) {
     recovery: null,
     recoveryMadeAt: 0,
     ...socialDefaults(),
+    movedFrom: new URL(moving!.from).host,
   };
   return { document: made.document, vaultKey, items, state };
 }
@@ -3149,6 +3292,22 @@ async function serve(request: Request): Promise<unknown> {
       if (chosen.length === 0) throw new Problem("Choose at least one friend.");
       if (chosen.length > 9) throw new Problem("A group holds up to 10 people, you included.");
       const key = await startConversation("group", chosen, request.name.trim());
+      atHome = true;
+      selected = key;
+      push();
+      return key;
+    }
+    case "restartGroup": {
+      if (!saved || !me) throw new Problem("Make an account first.");
+      const entry = present(saved.conversations).find((e) => e.conversation === request.key);
+      if (!entry) throw new Problem("That conversation is gone already.");
+      const members = findSpace(request.key)?.screen.view?.community?.members ?? [];
+      const chosen = present(saved.friends).filter((f) =>
+        members.some((m) => m.id === hexOf(f.identity) && m.id !== me!.hex),
+      );
+      if (chosen.length === 0) throw new Problem("No one else in this group is your friend, so there's no one to invite.");
+      const key = await startConversation("group", chosen.slice(0, 9), entry.name || title(entry, findSpace(request.key)));
+      dropConversation(request.key);
       atHome = true;
       selected = key;
       push();

@@ -1066,6 +1066,14 @@ impl Session {
                 "members": members,
                 "roles": manage::roles(c),
                 "bans": bans,
+                // Who the log holds an invite bound to, hex: a person
+                // invited is told only once theirs is there.
+                "invited": c
+                    .invites
+                    .values()
+                    .filter(|i| !i.revoked)
+                    .filter_map(|i| i.invitee.as_ref().map(hex))
+                    .collect::<Vec<_>>(),
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
             })

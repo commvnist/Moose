@@ -1267,6 +1267,7 @@ function Chat({ screen }: { screen: Screen }) {
           </div>
         )}
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {screen.warning && (
           <div className="banner" role="status">
             {screen.warning}
@@ -1771,6 +1772,54 @@ function Me({ screen, members }: { screen: Screen; members: Map<string, Member> 
   );
 }
 
+/// A group whose server has been out of reach for a week: it can be
+/// started again here with the same friends.
+function GoneBanner({ conversation }: { conversation: string }) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="banner" role="region" aria-label="This conversation's server is gone">
+      <p>This conversation's server is gone: it hasn't been reachable for a week.</p>
+      <div className="row">
+        <button
+          className="primary"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            setError(null);
+            client
+              .request({ op: "restartGroup", key: conversation })
+              .catch((e: Error) => setError(e.message))
+              .finally(() => setBusy(false));
+          }}
+        >
+          Start a new group
+        </button>
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/// On a device whose account moved to another server: it keeps nothing
+/// new here, and signing in at the new home goes on with the account.
+function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
+  return (
+    <div className="banner" role="region" aria-label="Your account moved">
+      <p>Your account moved to {moved.address}. Sign in there to keep using it on this device.</p>
+      <div className="row">
+        <button className="primary" onClick={() => location.assign(originOf(moved.host))}>
+          Sign in at {moved.address.slice(moved.address.lastIndexOf("@") + 1)}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function RecoveryBanner({ recovery }: { recovery: string }) {
   const [open, setOpen] = useState(false);
   const [hidden, setHidden] = useState(false);
@@ -2065,6 +2114,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           </div>
         )}
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+        {open?.gone && <GoneBanner conversation={open.key} />}
         {open ? (
           <ConversationPane
             conversation={open}
