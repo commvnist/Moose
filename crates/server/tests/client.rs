@@ -93,6 +93,11 @@ struct Double {
     publishes: usize,
     /// Entries the device submitted.
     submits: usize,
+    /// Requests for this channel's commits never reach the server, so the
+    /// device never joins its group.
+    ignore_commits_of: Option<u64>,
+    /// Commits to channel groups the device sent to the server.
+    commits: usize,
 }
 
 impl Double {
@@ -247,6 +252,11 @@ impl Peer {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
                 Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
+                Some(Request::GetCommits(g))
+                    if self.double.ignore_commits_of == Some(g.channel) =>
+                {
+                    continue;
+                }
                 Some(Request::GetEntries(_)) if !self.double.fail_entries => {
                     self.double.entries_asked += 1;
                 }
@@ -279,6 +289,7 @@ impl Peer {
                     continue;
                 }
                 Some(Request::SubmitCommit(c)) if c.call => self.double.call_commits += 1,
+                Some(Request::SubmitCommit(_)) => self.double.commits += 1,
                 Some(Request::SubmitEntry(s)) if s.relay.is_some() => {
                     self.double.relays += 1;
                     if self.double.reveal_on_relay {
@@ -1563,6 +1574,127 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         .engine
         .send_text(general, "welcome back", now_ms());
     alongside(&mut owner_peer, alice_peer.text(general, "welcome back")).await;
+}
+
+#[tokio::test]
+async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_groups() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+
+    // A second channel whose welcome Alice never reads...
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "second".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    let second = owner_peer.channel_after("second").await;
+    alice_peer.double.ignore_commits_of = Some(second);
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    // ...while #general's group moves on to a later head, adding Bob.
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(second)).await;
+    owner_peer.send(general, "after bob").await;
+    alongside(&mut owner_peer, alice_peer.text(general, "after bob")).await;
+
+    // Restored, Alice still judges the welcome by the readers at its head.
+    let state = alice_peer.engine.snapshot();
+    alice_peer.socket.close(None).await.unwrap();
+    drop(alice_peer);
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut alice_peer = Peer {
+        engine,
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double: Double::default(),
+        clock_ahead_ms: 0,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
+    };
+    alongside(&mut owner_peer, alice_peer.ready(second)).await;
+    owner_peer.send(second, "in second").await;
+    alongside(&mut owner_peer, alice_peer.text(second, "in second")).await;
+}
+
+#[tokio::test]
+async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "second".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    let second = owner_peer.channel_after("second").await;
+    alongside(&mut owner_peer, alice_peer.ready(second)).await;
+
+    // Bob joins; Alice takes #second's commit adding him but not
+    // #general's, and #second's group then moves on past it.
+    alice_peer.double.ignore_commits_of = Some(general);
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(second)).await;
+    owner_peer.send(second, "with bob").await;
+    alongside(&mut owner_peer, alice_peer.text(second, "with bob")).await;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(second)),
+                subject: Some(pb::set_overwrite::Subject::Member(bob.id().to_vec())),
+                allow: 0,
+                deny: comvoip_core::permissions::Permissions::VIEW_CHANNEL.0,
+            }),
+        )
+        .await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    owner_peer.send(second, "without bob").await;
+    alongside(&mut owner_peer, alice_peer.text(second, "without bob")).await;
+
+    // Restored, Alice judges #general's waiting commit by the readers at
+    // the head it names, older than #second's group.
+    let state = alice_peer.engine.snapshot();
+    alice_peer.socket.close(None).await.unwrap();
+    drop(alice_peer);
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    let mut alice_peer = Peer {
+        engine,
+        socket,
+        events: Vec::new(),
+        claims: 0,
+        double: Double::default(),
+        clock_ahead_ms: 0,
+        spaces: Vec::new(),
+        space_events: Vec::new(),
+    };
+    owner_peer.send(general, "in general").await;
+    alongside(&mut owner_peer, alice_peer.text(general, "in general")).await;
+    // It followed the owner's commit rather than starting a group anew.
+    assert_eq!(alice_peer.double.commits, 0);
 }
 
 #[tokio::test]

@@ -144,29 +144,63 @@ impl Readers {
         channel: Id,
         documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) -> Self {
-        Self::of_channel_noting(community, channel, documents, |_, _| {})
+        Self::of_channel_noting(
+            community,
+            channel,
+            documents,
+            &mut OpenPermissions::default(),
+            |_, _| {},
+        )
     }
 
-    /// [`Readers::of_channel`], telling `note` each member's access.
+    /// [`Readers::of_channel`], telling `note` each member's access, with
+    /// members' permissions in channels no overwrite touches kept in `open`
+    /// across calls on the same state.
     fn of_channel_noting(
         community: &Community,
         channel: Id,
         documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        open: &mut OpenPermissions,
         mut note: impl FnMut(PublicKey, Access),
     ) -> Self {
-        let mut readers = Self {
-            head: Head::of(community),
-            devices: BTreeMap::new(),
-            history: BTreeSet::new(),
-        };
-        // add_member keeps only those who may view the channel.
+        let untouched = community
+            .channels
+            .get(&channel)
+            .is_some_and(|c| community.overwrites_of(c).is_empty());
+        let mut devices = Vec::new();
+        let mut history = Vec::new();
         for &identity in community.members.keys() {
-            note(
-                identity,
-                readers.add_member(community, channel, identity, documents),
-            );
+            let permissions = if untouched {
+                *open
+                    .0
+                    .entry(identity)
+                    .or_insert_with(|| community.channel_permissions(&identity, channel, 0))
+            } else {
+                community.channel_permissions(&identity, channel, 0)
+            };
+            let access = match member_devices(community, identity, documents) {
+                Some(keys) if permissions.contains(Permissions::VIEW_CHANNEL) => {
+                    devices.extend(keys.into_iter().map(|device| (device, identity)));
+                    let history_too = permissions.contains(Permissions::READ_MESSAGE_HISTORY);
+                    if history_too {
+                        history.push(identity);
+                    }
+                    Access {
+                        views: true,
+                        history: history_too,
+                    }
+                }
+                _ => Access::default(),
+            };
+            note(identity, access);
         }
-        readers
+        // Built in bulk; a device two members list goes to the later one,
+        // as inserting in member order would.
+        Self {
+            head: Head::of(community),
+            devices: devices.into_iter().collect(),
+            history: history.into_iter().collect(),
+        }
     }
 
     /// The devices of the members who may join `channel`'s call at `now`
@@ -224,6 +258,11 @@ impl Readers {
         }
     }
 }
+
+/// Members' permissions in a channel no overwrite touches, which are the
+/// same in every such channel of one state.
+#[derive(Default)]
+struct OpenPermissions(BTreeMap<PublicKey, Permissions>);
 
 /// One identity's devices in `channel`'s readers and whether it may read
 /// history, or None if it may not view the channel.
@@ -1281,6 +1320,17 @@ pub struct ReaderTracker {
     /// Whether `changes` is kept: only a tracker asked for readers at an
     /// earlier head needs it (a client); the server reads only the newest.
     history: bool,
+    /// While set, entries are taken in without reader work: see
+    /// [`ReaderTracker::waiting_for`].
+    wait: Option<Wait>,
+}
+
+/// When a tracker that skips reader work starts it.
+#[derive(Clone, Debug)]
+struct Wait {
+    identity: PublicKey,
+    device: PublicKey,
+    from: u64,
 }
 
 /// Whether a member may view a channel, and read its history there.
@@ -1399,6 +1449,27 @@ impl ReaderTracker {
         }
     }
 
+    /// This tracker, skipping all reader work until the log lists `device`
+    /// among `identity`'s devices, as a member, at sequence `from` or later;
+    /// it then works out every channel's readers whole at that entry.
+    ///
+    /// Readers before that entry are not known ([`ReaderTracker::readers_at`]
+    /// answers None), and every channel's newest change is that entry. Both
+    /// hold for what `device` reads, given `from` is at most the head of
+    /// every group it holds: a commit or welcome that `device` judges names
+    /// a head no older than the one its group stands at, or than the entry
+    /// that made `device` a reader; and the entry that lists `device` changes
+    /// the readers of every channel `identity` views, so a channel `device`
+    /// reads changed there.
+    pub fn waiting_for(mut self, identity: PublicKey, device: PublicKey, from: u64) -> Self {
+        self.wait = Some(Wait {
+            identity,
+            device,
+            from,
+        });
+        self
+    }
+
     /// `channel`'s readers as they stood at log sequence `sequence`, or
     /// None if the channel didn't exist then (or no longer does). The head
     /// is left at the newest entry this tracker took in: the caller, who
@@ -1429,6 +1500,16 @@ impl ReaderTracker {
         self.newest_change
             .retain(|id, _| after.channels.contains_key(id));
         self.changes.retain(|id, _| after.channels.contains_key(id));
+        if let Some(wait) = &self.wait {
+            let listed = after.head_sequence >= wait.from
+                && member_devices(after, wait.identity, documents)
+                    .is_some_and(|keys| keys.contains(&wait.device));
+            if !listed {
+                return Vec::new();
+            }
+            self.wait = None;
+            return self.recompute(after, documents, |_, _| true);
+        }
         let members: Vec<PublicKey> = match effect {
             Effect::None | Effect::MessageDeleted { .. } => vec![],
             Effect::MemberJoined(m) | Effect::IdentityDisputed(m) | Effect::MemberChanged(m) => {
@@ -1556,24 +1637,39 @@ impl ReaderTracker {
         whole: impl Fn(Id, bool) -> bool,
     ) -> Vec<Id> {
         let mut changed = Vec::new();
+        let mut open = OpenPermissions::default();
         for &channel in after.channels.keys() {
             let tracked = self.readers.contains_key(&channel);
             if tracked && !whole(channel, tracked) {
                 continue;
             }
             let seen = &mut self.seen;
-            let now = Readers::of_channel_noting(after, channel, documents, |m, access| {
-                let entry = seen.entry(m).or_default();
-                if access.views {
-                    entry.access.insert(channel, access);
-                } else {
-                    entry.access.remove(&channel);
-                }
-            });
-            let change =
-                ReadersChange::between(after.head_sequence, self.readers.get(&channel), &now);
+            let now =
+                Readers::of_channel_noting(after, channel, documents, &mut open, |m, access| {
+                    let entry = seen.entry(m).or_default();
+                    if access.views {
+                        entry.access.insert(channel, access);
+                    } else {
+                        entry.access.remove(&channel);
+                    }
+                });
+            // A new channel's first change is never undone (before it the
+            // channel had no readers to find), so it records only when.
+            let change = match self.readers.get(&channel) {
+                Some(before) => ReadersChange::between(after.head_sequence, Some(before), &now),
+                None => ReadersChange {
+                    sequence: after.head_sequence,
+                    ..Default::default()
+                },
+            };
             // A device already among the readers was placed when it came.
-            for &(device, owner) in &change.added {
+            let added = if tracked {
+                Box::new(change.added.iter().map(|(d, o)| (d, o)))
+                    as Box<dyn Iterator<Item = (&PublicKey, &PublicKey)>>
+            } else {
+                Box::new(now.devices.iter())
+            };
+            for (&device, &owner) in added {
                 self.seen.entry(owner).or_default().placed.insert(device);
             }
             if !tracked || !change.is_empty() {
@@ -1586,6 +1682,12 @@ impl ReaderTracker {
             self.readers.insert(channel, now);
         }
         changed
+    }
+
+    /// Whether this tracker still skips reader work
+    /// ([`ReaderTracker::waiting_for`]).
+    pub fn waiting(&self) -> bool {
+        self.wait.is_some()
     }
 
     /// The sequence a channel's group must be committed at, at least.

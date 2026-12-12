@@ -25,6 +25,10 @@ message ClientState {
   // The space this engine follows: 0 for the community, else a
   // conversation hosted beside it.
   uint64 space = 9;
+  // A log sequence at or below the head of every group this device held
+  // and of every channel it read: a restored engine works out no readers
+  // before it (0: from the start).
+  uint64 replay_from = 10;
 }
 
 message StoreEntry {

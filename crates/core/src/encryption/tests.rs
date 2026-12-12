@@ -1477,7 +1477,7 @@ fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Ch
         {
             seen.clear();
         }
-        seen.push((log.state.head_sequence, now));
+        seen.push((log.state.head_sequence, now.clone()));
         for (sequence, then) in seen.iter() {
             for &channel in log.state.channels.keys() {
                 let found = tracker.readers_at(channel, *sequence);
@@ -1495,6 +1495,78 @@ fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Ch
             }
         }
     });
+
+    // Trackers that skipped reader work until a device was listed agree
+    // with the full one from then on, for every channel that device reads.
+    WAITERS.with(|waiters| {
+        for w in waiters.borrow_mut().iter_mut() {
+            let was_waiting = w.tracker.waiting();
+            let mut changed = w.tracker.observe(&log.state, &applied.effect, &|_| None);
+            if was_waiting && !w.tracker.waiting() {
+                // Every channel is new to it, for the engine to follow.
+                changed.sort();
+                assert_eq!(changed, now.keys().copied().collect::<Vec<_>>());
+            }
+            if w.tracker.waiting() {
+                assert!(
+                    !log.state.members.contains_key(&w.identity)
+                        || log.state.head_sequence < w.from
+                        || !now.values().any(|r| r.devices.contains_key(&w.device)),
+                    "a tracker still waits for a device that reads"
+                );
+                continue;
+            }
+            let rebuilt = *w.rebuilt.get_or_insert(log.state.head_sequence);
+            for (&channel, readers) in &now {
+                assert_eq!(w.tracker.readers[&channel], *readers, "channel {channel}");
+                if !readers.devices.contains_key(&w.device) {
+                    continue;
+                }
+                let (full, skipped) = (tracker.newest(channel), w.tracker.newest(channel));
+                if w.from == 0 {
+                    assert_eq!(skipped, full, "newest of channel {channel}");
+                } else {
+                    // Never older than the true newest change: a group is
+                    // never taken as up to date when it isn't.
+                    assert!(skipped >= full, "newest of channel {channel}");
+                }
+                SEEN.with(|seen| {
+                    for (sequence, then) in seen.borrow().iter() {
+                        let found = w.tracker.readers_at(channel, *sequence);
+                        if *sequence < rebuilt {
+                            assert!(found.is_none(), "channel {channel} at {sequence}");
+                        } else if let Some(expected) = then.get(&channel) {
+                            let found = found.expect("readers since the rebuild");
+                            assert_eq!(found.devices, expected.devices);
+                            assert_eq!(found.history, expected.history);
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// A tracker that skips reader work until `device` is listed.
+struct Waiter {
+    identity: PublicKey,
+    device: PublicKey,
+    from: u64,
+    tracker: ReaderTracker,
+    /// The sequence at which it stopped waiting.
+    rebuilt: Option<u64>,
+}
+
+impl Waiter {
+    fn new(identity: PublicKey, device: PublicKey, from: u64) -> Self {
+        Waiter {
+            identity,
+            device,
+            from,
+            tracker: ReaderTracker::with_history().waiting_for(identity, device, from),
+            rebuilt: None,
+        }
+    }
 }
 
 thread_local! {
@@ -1502,6 +1574,8 @@ thread_local! {
     /// sequence, in the test running on this thread.
     static SEEN: std::cell::RefCell<Vec<(u64, BTreeMap<Id, Readers>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Trackers `track` also feeds, in the test running on this thread.
+    static WAITERS: std::cell::RefCell<Vec<Waiter>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[test]
@@ -1518,6 +1592,16 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
     let general = log.channel(&owner);
     tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    // A joining device, a device added later, and a restored device whose
+    // groups all stand at sequence 12 or later.
+    let phone = SigningKey::generate().public();
+    WAITERS.with(|w| {
+        *w.borrow_mut() = vec![
+            Waiter::new(erin.id(), erin.device_key(), 0),
+            Waiter::new(erin.id(), phone, 0),
+            Waiter::new(owner.id(), owner.device_key(), 12),
+        ]
+    });
     let code = |p: &Person| p.id().to_vec();
     for p in [&bob, &carol, &dave, &erin] {
         track(
@@ -1676,7 +1760,6 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         ),
     );
     track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
-    let phone = SigningKey::generate().public();
     let certificate = issue_device_certificate(&erin.identity, phone, "Phone", 2);
     let listing = crate::identity::next_document(&erin.identity, &erin.document(), |c| {
         crate::identity::add_device(c, &certificate)
@@ -1779,6 +1862,10 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         Change::DeleteChannel(pb::DeleteChannel { channel: staff }),
     );
     assert!(tracker.newest(staff).is_none());
+    WAITERS.with(|w| {
+        let rebuilt: Vec<Option<u64>> = w.borrow().iter().map(|w| w.rebuilt).collect();
+        assert!(rebuilt.iter().all(Option::is_some), "{rebuilt:?}");
+    });
 }
 
 #[test]

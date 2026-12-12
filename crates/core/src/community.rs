@@ -1441,7 +1441,8 @@ pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
 /// channel permission changes, and role changes up to `entries` entries
 /// in all. It times the replay alone, and the replay as a joining device
 /// does it, tracking each channel's readers and what each entry changed
-/// in them.
+/// in them, from the start, from a joining device's listing, and from the
+/// head (a restored device).
 #[doc(hidden)]
 pub fn benchmark_replay(
     members: usize,
@@ -1562,20 +1563,57 @@ pub fn benchmark_replay(
         add(&mut state, &owner, change)?;
         n += 1;
     }
+    // And one more person joins at the end.
+    let newcomer = SigningKey::generate();
+    let code = newcomer.public().to_vec();
+    let invite = PbChange::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(&code).to_vec(),
+        ..Default::default()
+    });
+    add(&mut state, &owner, invite)?;
+    let join = PbChange::Join(pb::Join {
+        invite_code: code,
+        identity_document: Some(document(&newcomer)),
+    });
+    add(&mut state, &newcomer, join)?;
+    let device_of = |identity: &SigningKey| {
+        state.members[&identity.public()]
+            .identity
+            .document()
+            .devices[0]
+            .device_key
+    };
+    let (owner_device, newcomer_device) = (device_of(&owner), device_of(&newcomer));
     let build_ms = now_ms() - started;
     let started = now_ms();
     let replayed = Community::replay(&log).map_err(|(_, e)| e)?;
     let replay_ms = now_ms() - started;
     assert_eq!(replayed.head_hash, state.head_hash, "the replay diverged");
-    let started = now_ms();
-    let (mut tracked, _) = Community::found(&log[0])?;
-    let mut tracker = crate::encryption::ReaderTracker::with_history();
-    tracker.observe(&tracked, &Effect::AccessChanged, &|_| None);
-    for entry in &log[1..] {
-        let applied = tracked.apply(entry)?;
-        tracker.observe(&tracked, &applied.effect, &|_| None);
-    }
-    let tracked_ms = now_ms() - started;
+    let track = |tracker: crate::encryption::ReaderTracker| {
+        let mut tracker = tracker;
+        let started = now_ms();
+        let (mut tracked, _) = Community::found(&log[0])?;
+        tracker.observe(&tracked, &Effect::AccessChanged, &|_| None);
+        for entry in &log[1..] {
+            let applied = tracked.apply(entry)?;
+            tracker.observe(&tracked, &applied.effect, &|_| None);
+        }
+        Ok::<_, EntryError>((now_ms() - started, tracker))
+    };
+    let with_history = crate::encryption::ReaderTracker::with_history;
+    let (tracked_ms, tracker) = track(with_history())?;
+    let (joined_ms, joined) =
+        track(with_history().waiting_for(newcomer.public(), newcomer_device, 0))?;
+    let (restored_ms, restored) =
+        track(with_history().waiting_for(owner.public(), owner_device, state.head_sequence))?;
+    assert_eq!(
+        joined.readers, tracker.readers,
+        "the joining device differs"
+    );
+    assert_eq!(
+        restored.readers, tracker.readers,
+        "the restored device differs"
+    );
     let devices = tracker.readers.values().map(|r| r.devices.len()).max();
     Ok(ReplayBenchmark {
         entries: log.len(),
@@ -1584,6 +1622,8 @@ pub fn benchmark_replay(
         build_ms,
         replay_ms,
         tracked_ms,
+        joined_ms,
+        restored_ms,
     })
 }
 
@@ -1598,8 +1638,15 @@ pub struct ReplayBenchmark {
     pub build_ms: f64,
     /// Replaying the whole log from its founding entry.
     pub replay_ms: f64,
-    /// The same, tracking each channel's readers, as a joining device does.
+    /// The same, tracking each channel's readers from the start, as a
+    /// device listed from the start does with no saved state.
     pub tracked_ms: f64,
+    /// The same as a device that joins at the end does: it tracks readers
+    /// only from the entry that lists it.
+    pub joined_ms: f64,
+    /// The same as a restored device whose groups all stand at the head
+    /// does.
+    pub restored_ms: f64,
 }
 
 #[cfg(test)]

@@ -1547,7 +1547,7 @@ fn replay_benchmark_a_year_of_a_1000_member_community() {
     let start = std::time::Instant::now();
     let result = benchmark_replay(1000, 4000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
     println!("{result:?}");
-    assert_eq!((result.entries, result.members), (4000, 1001));
+    assert_eq!((result.entries, result.members), (4002, 1002));
     // About 3,000 devices read the channels nobody is kept from.
     assert!(result.devices >= 3000, "{result:?}");
     // Under the 3 s join-time target, which the network also needs; the
@@ -1560,5 +1560,5 @@ fn replay_benchmark_a_year_of_a_1000_member_community() {
 fn the_replay_benchmark_runs_on_a_small_log() {
     let start = std::time::Instant::now();
     let result = benchmark_replay(3, 400, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
-    assert_eq!((result.entries, result.members), (400, 4));
+    assert_eq!((result.entries, result.members), (402, 5));
 }

@@ -585,6 +585,7 @@ impl Engine {
             SigningKey::from_seed(&keys.device.to_seed()),
             keys.certificate.clone(),
         )?;
+        let (identity, device_key) = (keys.identity.public(), keys.device.public());
         Ok(Self {
             keys,
             device,
@@ -605,7 +606,9 @@ impl Engine {
             presence_asked: false,
             log: Vec::new(),
             community: None,
-            tracker: ReaderTracker::with_history(),
+            // Readers matter only once this device is one: a device
+            // joining a long log skips the work before it is listed.
+            tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
             channels: BTreeMap::new(),
             requests: HashMap::new(),
             queue: VecDeque::new(),
@@ -769,8 +772,43 @@ impl Engine {
             groups,
             pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
             space: self.space,
+            replay_from: self.replay_from(),
         }
         .encode_to_vec()
+    }
+
+    /// The oldest log sequence a commit or welcome this device may yet
+    /// judge can name: the head of each group it holds (a commit never winds
+    /// a group back), or 0 if it reads a channel it holds no group for (a
+    /// welcome there may name any head since it was listed) or holds no
+    /// group at all.
+    fn replay_from(&self) -> u64 {
+        let device = self.device.device_key();
+        let text = |channel: &Id| {
+            self.community
+                .as_ref()
+                .and_then(|c| c.channels.get(channel))
+                .is_some_and(|ch| ch.kind == comvoip_core::community::ChannelKind::Text)
+        };
+        // Voice channels hold no group (their calls' groups aren't kept).
+        let groupless = self.tracker.readers.iter().any(|(channel, r)| {
+            text(channel)
+                && r.devices.contains_key(&device)
+                && self
+                    .channels
+                    .get(channel)
+                    .is_none_or(|ch| ch.group.is_none())
+        });
+        if groupless {
+            return 0;
+        }
+        self.channels
+            .values()
+            .flat_map(|ch| [ch.group.as_ref(), ch.previous.as_ref()])
+            .flatten()
+            .map(|g| g.head().map_or(0, |h| h.sequence))
+            .min()
+            .unwrap_or(0)
     }
 
     /// An engine from a [`Engine::snapshot`], for `server_name`, to sign
@@ -789,6 +827,11 @@ impl Engine {
             certificate: state.certificate.ok_or(ClientError::Malformed)?,
         };
         let mut engine = Self::new(keys, server_name, Intent::SignIn)?;
+        engine.tracker = ReaderTracker::with_history().waiting_for(
+            engine.identity(),
+            engine.device.device_key(),
+            state.replay_from,
+        );
         engine.space = state.space;
         if !state.pinned_root.is_empty() {
             let root = state
