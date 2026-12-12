@@ -832,6 +832,52 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Close" }).click();
   });
 
+  test("a third member joins a community whose channels share encryption groups, and every channel they may read opens", async ({
+    browser,
+  }) => {
+    // #general and the private #road-map have the same readers (Ada and
+    // Erin, a moderator), so they share one group; #chess, which
+    // moderators may not view, is Ada's alone. Cy joins: #general's group
+    // adds him once, and #chess, now Ada's and his, moves to a group of
+    // their own. #road-map stays hidden from him.
+    const cy = (await person(browser)).page;
+    await cy.goto(invite);
+    await cy.getByLabel("What should people call you?").fill("Cy");
+    await cy.getByRole("button", { name: "Join Book club" }).click();
+    await expect(log(cy).getByText("welcome, Erin")).toBeVisible({ timeout: 30_000 });
+    const nav = cy.getByRole("navigation", { name: "Channels" });
+    await expect(nav.getByRole("button", { name: "chess", exact: true })).toBeVisible();
+    await expect(nav.getByRole("button", { name: "road-map", exact: true })).toHaveCount(0);
+
+    await send(owner, "hello Cy");
+    await expect(log(cy).getByText("hello Cy")).toBeVisible({ timeout: 30_000 });
+    await expect(log(erin).getByText("hello Cy")).toBeVisible({ timeout: 30_000 });
+    await send(cy, "hi all");
+    await expect(log(owner).getByText("hi all")).toBeVisible({ timeout: 30_000 });
+    await expect(log(erin).getByText("hi all")).toBeVisible({ timeout: 30_000 });
+
+    const chess = (page: Page) => page.getByRole("log", { name: "Messages in chess" });
+    const ownerNav = owner.getByRole("navigation", { name: "Channels" });
+    await ownerNav.getByRole("button", { name: "chess", exact: true }).click();
+    await owner.getByRole("textbox", { name: "Message #chess" }).fill("your move, Cy");
+    await owner.getByRole("textbox", { name: "Message #chess" }).press("Enter");
+    await nav.getByRole("button", { name: "chess", exact: true }).click();
+    await expect(chess(cy).getByText("your move, Cy")).toBeVisible({ timeout: 30_000 });
+    await cy.getByRole("textbox", { name: "Message #chess" }).fill("e4");
+    await cy.getByRole("textbox", { name: "Message #chess" }).press("Enter");
+    await expect(chess(owner).getByText("e4")).toBeVisible({ timeout: 30_000 });
+    await expect(cy.locator(".message.pending")).toHaveCount(0);
+    await ownerNav.getByRole("button", { name: "general", exact: true }).click();
+
+    // Cy leaves again, so the community is as the later tests expect.
+    cy.once("dialog", (d) => d.accept());
+    await cy.getByRole("button", { name: "Leave Book club" }).click();
+    await expect(
+      owner.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Cy/ }),
+    ).toHaveCount(0, { timeout: 30_000 });
+    await cy.context().close();
+  });
+
   test("someone with an account joins a community on another server from its invite, and leaves it", async ({ browser }) => {
     // Bea sets up a community on a second server.
     bea = (await person(browser)).page;

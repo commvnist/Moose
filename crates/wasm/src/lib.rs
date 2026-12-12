@@ -1368,6 +1368,32 @@ pub fn benchmark_engine(members: usize, entries: usize) -> Result<String, JsErro
     ))
 }
 
+/// Runs the whole-join benchmark and returns its result as JSON:
+/// `{"replay_ms":…,"add_ms":…,"upload_ms":…,"download_ms":…,"join_ms":…,"apply_ms":…,"add_bytes":[…],"total_ms":…}`.
+#[wasm_bindgen]
+pub fn benchmark_join(
+    members: usize,
+    entries: usize,
+    devices: usize,
+    mbit: f64,
+) -> Result<String, JsError> {
+    let r = comvoip_client::benchmark_join(members, entries, devices, mbit, &js_sys::Date::now)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        "{{\"replay_ms\":{:.1},\"add_ms\":{:.1},\"upload_ms\":{:.1},\"download_ms\":{:.1},\"join_ms\":{:.1},\"apply_ms\":{:.1},\"add_bytes\":[{},{},{}],\"total_ms\":{:.1}}}",
+        r.replay_ms,
+        r.add_ms,
+        r.upload_ms,
+        r.download_ms,
+        r.join_ms,
+        r.apply_ms,
+        r.add_bytes[0],
+        r.add_bytes[1],
+        r.add_bytes[2],
+        r.total_ms()
+    ))
+}
+
 /// Runs the log replay benchmark and returns its result as JSON:
 /// `{"entries":…,"members":…,"devices":…,"build_ms":…,"replay_ms":…,"tracked_ms":…,"joined_ms":…,"restored_ms":…}`.
 #[wasm_bindgen]

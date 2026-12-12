@@ -2130,7 +2130,20 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
         sequence: 3,
         hash: [3; 32],
     };
-    let (add_ms, _) = step(&readers)?;
+    // The add, kept apart so its welcome can be joined by.
+    let started = now_ms();
+    let commit = first
+        .reconcile(&mut group, &readers, &lookup, false)?
+        .ok_or(EncryptionError::Malformed)?;
+    group.merge_own_commit(first)?;
+    let add_ms = now_ms() - started;
+    second.process_commit(&mut joined, &commit.commit, |_| Ok(readers.clone()))?;
+    let add_welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
+    let add_tree = commit.tree.ok_or(EncryptionError::Malformed)?;
+    let add_bytes = [commit.commit.len(), add_welcome.len(), add_tree.len()];
+    let started = now_ms();
+    devices[size].join(&add_welcome, &add_tree, |_| Ok(readers.clone()))?;
+    let added_join_ms = now_ms() - started;
     let message = first.seal(&group, text_content("benchmark"), None, 0)?;
     let started = now_ms();
     joined.open_live(&message, readers.head.sequence)?;
@@ -2143,6 +2156,8 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
         join_ms,
         remove_ms,
         add_ms,
+        add_bytes,
+        added_join_ms,
         process_ms,
         open_ms,
     })
@@ -2174,6 +2189,11 @@ pub struct Benchmark {
     pub remove_ms: f64,
     /// Committing an add, welcome included.
     pub add_ms: f64,
+    /// The add's commit, its welcome (for the one device added) and the
+    /// tree uploaded beside it.
+    pub add_bytes: [usize; 3],
+    /// The added device joining by that welcome and tree.
+    pub added_join_ms: f64,
     /// Another member applying the removal.
     pub process_ms: f64,
     /// Opening one arriving message as another member.

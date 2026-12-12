@@ -4156,6 +4156,65 @@ pub fn benchmark_engine(
     })
 }
 
+/// The parts of a whole join, in milliseconds: from the joining device's
+/// join entry being ordered until its first channel opens, short of the
+/// events, the claim, ordering and round trips.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct JoinBenchmark {
+    /// The joining device replaying the community's log.
+    pub replay_ms: f64,
+    /// The committer computing the add.
+    pub add_ms: f64,
+    /// The committer uploading the commit and the tree beside it.
+    pub upload_ms: f64,
+    /// The joining device downloading its welcome and the tree.
+    pub download_ms: f64,
+    /// The joining device joining by them.
+    pub join_ms: f64,
+    /// Each other device applying the add, once per shared group the
+    /// joiner enters.
+    pub apply_ms: f64,
+    /// The add's commit, welcome and tree, in bytes.
+    pub add_bytes: [usize; 3],
+}
+
+impl JoinBenchmark {
+    /// The sum of the parts that run one after another.
+    pub fn total_ms(&self) -> f64 {
+        self.replay_ms.max(self.add_ms + self.upload_ms) + self.download_ms + self.join_ms
+    }
+}
+
+/// Times a whole join into a community of `members` (three devices each,
+/// as [`benchmark_engine`]'s log, with `entries` entries) whose text
+/// channels share one group of `devices` devices, over links of `mbit`
+/// Mbit/s: the joiner's replay runs while the committer computes and
+/// uploads the add, then the joiner fetches its welcome and the tree and
+/// joins.
+#[doc(hidden)]
+pub fn benchmark_join(
+    members: usize,
+    entries: usize,
+    devices: usize,
+    mbit: f64,
+    now_ms: &dyn Fn() -> f64,
+) -> Result<JoinBenchmark, ClientError> {
+    let replay = benchmark_engine(members, entries, now_ms)?;
+    let group = comvoip_core::encryption::benchmark(devices, now_ms)?;
+    let transfer = |bytes: usize| bytes as f64 * 8.0 / (mbit * 1_000_000.0) * 1000.0;
+    let [commit, welcome, tree] = group.add_bytes;
+    Ok(JoinBenchmark {
+        replay_ms: replay.joined_ms,
+        add_ms: group.add_ms,
+        upload_ms: transfer(commit + welcome + tree),
+        download_ms: transfer(welcome + tree),
+        join_ms: group.added_join_ms,
+        apply_ms: group.process_ms,
+        add_bytes: group.add_bytes,
+    })
+}
+
 /// An entry's content, decoded without checking its signature: only for
 /// an entry the community's replay checks before anything acts on it.
 fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
@@ -4222,6 +4281,34 @@ mod tests {
         assert_eq!(engine.log.len(), 402);
         let me = engine.identity();
         assert!(engine.community.as_ref().unwrap().is_member(&me));
+    }
+
+    /// `cargo test --release -p comvoip-client join_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore = "takes a minute; run by hand with --release"]
+    fn join_benchmark_a_1000_member_community_of_3000_devices() {
+        let start = std::time::Instant::now();
+        let result = benchmark_join(1000, 4000, 3000, 50.0, &|| {
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .unwrap();
+        println!("{result:?} total_ms {:.0}", result.total_ms());
+        // #general opens within 8 s in the browser, which takes about twice
+        // the native time, with 1.3 s left for events, the claim, ordering
+        // and round trips: 3.35 s natively.
+        assert!(result.total_ms() < 3_350.0, "{result:?}");
+        // Each other device applies one commit per shared group entered:
+        // about 0.2 s natively.
+        assert!(result.apply_ms < 400.0, "{result:?}");
+    }
+
+    #[test]
+    fn the_join_benchmark_runs_on_a_small_community() {
+        let start = std::time::Instant::now();
+        let result =
+            benchmark_join(3, 400, 4, 50.0, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+        assert!(result.add_bytes.iter().all(|&b| b > 0), "{result:?}");
+        assert!(result.total_ms() >= result.download_ms + result.join_ms);
     }
 
     #[test]
