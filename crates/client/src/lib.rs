@@ -531,10 +531,9 @@ pub struct Engine {
     /// The log, entry `i` at sequence `i`, and its replay.
     log: Vec<Signed>,
     community: Option<Community>,
+    /// Each channel's readers, and what each entry changed in them, so a
+    /// commit's readers can be found for the head it names.
     tracker: ReaderTracker,
-    /// Each channel's readers after every entry that changed them, oldest
-    /// first, so a commit's readers can be found for the head it names.
-    readers: BTreeMap<Id, Vec<Readers>>,
     channels: BTreeMap<Id, Channel>,
     /// Requests sent and not yet answered, kept whole to send again if the
     /// server refuses one as too fast.
@@ -607,7 +606,6 @@ impl Engine {
             log: Vec::new(),
             community: None,
             tracker: ReaderTracker::default(),
-            readers: BTreeMap::new(),
             channels: BTreeMap::new(),
             requests: HashMap::new(),
             queue: VecDeque::new(),
@@ -2025,10 +2023,6 @@ impl Engine {
         }
         let c = self.community.as_ref().expect("applied above");
         let changed = self.tracker.observe(c, &effect, &|_| None);
-        for channel in &changed {
-            let readers = self.tracker.readers[channel].clone();
-            self.readers.entry(*channel).or_default().push(readers);
-        }
         self.events.push(Event::CommunityChanged);
         changed
     }
@@ -2108,13 +2102,7 @@ impl Engine {
     /// The readers of `channel` at log sequence `sequence`.
     fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
         let entry = self.log.get(usize::try_from(sequence).ok()?)?;
-        let mut readers = self
-            .readers
-            .get(&channel)?
-            .iter()
-            .rev()
-            .find(|r| r.head.sequence <= sequence)?
-            .clone();
+        let mut readers = self.tracker.readers_at(channel, sequence)?;
         readers.head = Head {
             sequence,
             hash: entry_hash(entry),

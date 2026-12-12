@@ -1436,12 +1436,12 @@ pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
 }
 
 /// Times replaying a log the size of a year in a community of the target
-/// size: `members` joins (an invite and a join each), 200 channels, 50
-/// roles, 100 channel permission changes, and role changes up to
-/// `entries` entries in all. It times the replay alone, and the replay as
-/// a joining device does it, tracking each channel's readers. `now_ms` reads a
-/// clock in milliseconds (the platform's own, so this runs in WebAssembly
-/// too).
+/// size: `members` members with three devices each joining (an invite and
+/// a join each) while 200 channels are made among them, 50 roles, 100
+/// channel permission changes, and role changes up to `entries` entries
+/// in all. It times the replay alone, and the replay as a joining device
+/// does it, tracking each channel's readers and what each entry changed
+/// in them.
 #[doc(hidden)]
 pub fn benchmark_replay(
     members: usize,
@@ -1449,16 +1449,24 @@ pub fn benchmark_replay(
     now_ms: &dyn Fn() -> f64,
 ) -> Result<ReplayBenchmark, EntryError> {
     use crate::address::Address;
-    use crate::identity::{DocumentContent, RecoveryKey, sign_document};
+    use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+    const DEVICES: usize = 3;
+    const CHANNELS: usize = 200;
     let started = now_ms();
     let document = |key: &SigningKey| {
+        let devices = (0..DEVICES)
+            .map(|n| {
+                let device = SigningKey::generate().public();
+                issue_device_certificate(key, device, "Device", n as u64)
+            })
+            .collect();
         sign_document(
             key,
             &DocumentContent {
                 recovery: RecoveryKey::generate().public(),
                 address: Address::parse("someone@home.example").expect("a valid address"),
                 display_name: "Someone".into(),
-                devices: vec![],
+                devices,
                 revoked: vec![],
                 version: 1,
             },
@@ -1490,8 +1498,31 @@ pub fn benchmark_replay(
         log.push(signed);
         applied.map(|_| state.head_sequence)
     };
+    let mut roles = Vec::with_capacity(50);
+    for n in 0..50 {
+        let role = PbChange::CreateRole(pb::CreateRole {
+            name: format!("role-{n}"),
+            permissions: Permissions::SEND_MESSAGES.0,
+            ..Default::default()
+        });
+        roles.push(add(&mut state, &owner, role)?);
+    }
+    // Members join over the year while channels are made among them.
+    let every = (members / CHANNELS).max(1);
     let mut people = Vec::with_capacity(members);
-    for _ in 0..members {
+    let mut channels = Vec::with_capacity(CHANNELS);
+    for n in 0..members.max(CHANNELS * every) {
+        if n % every == 0 && channels.len() < CHANNELS {
+            let channel = PbChange::CreateChannel(pb::CreateChannel {
+                kind: pb::ChannelKind::Text as i32,
+                name: format!("channel-{}", channels.len()),
+                ..Default::default()
+            });
+            channels.push(add(&mut state, &owner, channel)?);
+        }
+        if n >= members {
+            continue;
+        }
         let person = SigningKey::generate();
         let code = person.public().to_vec();
         let invite = PbChange::CreateInvite(pb::CreateInvite {
@@ -1506,24 +1537,6 @@ pub fn benchmark_replay(
         add(&mut state, &person, join)?;
         people.push(person);
     }
-    for n in 0..200 {
-        let channel = PbChange::CreateChannel(pb::CreateChannel {
-            kind: pb::ChannelKind::Text as i32,
-            name: format!("channel-{n}"),
-            ..Default::default()
-        });
-        add(&mut state, &owner, channel)?;
-    }
-    let mut roles = Vec::with_capacity(50);
-    for n in 0..50 {
-        let role = PbChange::CreateRole(pb::CreateRole {
-            name: format!("role-{n}"),
-            permissions: Permissions::SEND_MESSAGES.0,
-            ..Default::default()
-        });
-        roles.push(add(&mut state, &owner, role)?);
-    }
-    let channels: Vec<Id> = state.channels.keys().copied().collect();
     for n in 0..100 {
         let overwrite = PbChange::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Channel(
@@ -1563,9 +1576,11 @@ pub fn benchmark_replay(
         tracker.observe(&tracked, &applied.effect, &|_| None);
     }
     let tracked_ms = now_ms() - started;
+    let devices = tracker.readers.values().map(|r| r.devices.len()).max();
     Ok(ReplayBenchmark {
         entries: log.len(),
         members: replayed.members.len(),
+        devices: devices.unwrap_or(0),
         build_ms,
         replay_ms,
         tracked_ms,
@@ -1578,6 +1593,8 @@ pub struct ReplayBenchmark {
     pub entries: usize,
     /// Members in the replayed state, the owner included.
     pub members: usize,
+    /// The most devices any channel's readers hold at the end.
+    pub devices: usize,
     pub build_ms: f64,
     /// Replaying the whole log from its founding entry.
     pub replay_ms: f64,

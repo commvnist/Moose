@@ -1460,6 +1460,48 @@ fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Ch
     }
     assert_eq!(changed, expected);
     assert_eq!(tracker.readers.len(), log.state.channels.len());
+
+    // Every channel's readers at every earlier head are found again, as a
+    // commit or welcome naming that head needs them.
+    let now: BTreeMap<Id, Readers> = log
+        .state
+        .channels
+        .keys()
+        .map(|&c| (c, log.readers(c)))
+        .collect();
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen
+            .last()
+            .is_some_and(|(s, _)| *s >= log.state.head_sequence)
+        {
+            seen.clear();
+        }
+        seen.push((log.state.head_sequence, now));
+        for (sequence, then) in seen.iter() {
+            for &channel in log.state.channels.keys() {
+                let found = tracker.readers_at(channel, *sequence);
+                match then.get(&channel) {
+                    None => assert!(found.is_none(), "channel {channel} at {sequence}"),
+                    Some(expected) => {
+                        let found = found.expect("readers at an earlier head");
+                        assert_eq!(
+                            (&found.devices, &found.history),
+                            (&expected.devices, &expected.history),
+                            "channel {channel} at {sequence}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+}
+
+thread_local! {
+    /// Each channel's readers after every entry `track` took in, by
+    /// sequence, in the test running on this thread.
+    static SEEN: std::cell::RefCell<Vec<(u64, BTreeMap<Id, Readers>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[test]

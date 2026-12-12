@@ -1548,8 +1548,12 @@ fn replay_benchmark_a_year_of_a_1000_member_community() {
     let result = benchmark_replay(1000, 4000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
     println!("{result:?}");
     assert_eq!((result.entries, result.members), (4000, 1001));
-    // Well under the 3 s join-time target, which the network also needs.
-    assert!(result.tracked_ms < 1000.0, "{result:?}");
+    // About 3,000 devices read the channels nobody is kept from.
+    assert!(result.devices >= 3000, "{result:?}");
+    // Under the 3 s join-time target, which the network also needs; the
+    // bound catches a return of per-entry work that grows with the
+    // community (it was 165 s before).
+    assert!(result.tracked_ms < 2000.0, "{result:?}");
 }
 
 #[test]
