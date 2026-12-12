@@ -1,4 +1,5 @@
-# Checks every pushed change; on main, also publishes the server image.
+# Checks every pushed change. On main, also publishes the server image as
+# latest; on a version tag (v0.1.0, say), as that version.
 name: ci
 
 on:
@@ -135,7 +136,9 @@ jobs:
       - run: sudo env "PATH=$PATH" "HOME=$HOME" sh scripts/install-test.sh
 
   image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [check, web, install]
     runs-on: ubuntu-24.04
     permissions:
@@ -156,6 +159,19 @@ jobs:
           git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           git checkout -q FETCH_HEAD
+      # main moves latest; a version tag names its own image and leaves
+      # latest alone, so tagging an older commit never rolls latest back.
+      - name: Image tag
+        id: tag
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            case "$GITHUB_REF_NAME" in
+              *[!A-Za-z0-9_.-]*) echo "::error::$GITHUB_REF_NAME can't be an image tag"; exit 1 ;;
+            esac
+            echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=latest" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -169,7 +185,7 @@ jobs:
           target: release
           push: true
           tags: |
-            ghcr.io/commvnist/comvoip:latest
+            ghcr.io/commvnist/comvoip:${{ steps.tag.outputs.name }}
             ghcr.io/commvnist/comvoip:${{ github.sha }}
       # Self-hosters pull without signing in: fail here, not in their
       # installs, if the published image can't be pulled that way.
