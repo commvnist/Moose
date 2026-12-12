@@ -1767,8 +1767,10 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
         .ok_or(EncryptionError::Malformed)?;
     group.merge_own_commit(first)?;
     let welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
-    let mut joined = second.join(&welcome, |_| Ok(readers.clone()))?;
     let setup_ms = now_ms() - started;
+    let started = now_ms();
+    let mut joined = second.join(&welcome, |_| Ok(readers.clone()))?;
+    let join_ms = now_ms() - started;
 
     let mut step = |readers: &Readers| -> Result<(f64, f64), EncryptionError> {
         let started = now_ms();
@@ -1802,6 +1804,7 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
     Ok(Benchmark {
         size,
         setup_ms,
+        join_ms,
         remove_ms,
         add_ms,
         process_ms,
@@ -1824,6 +1827,8 @@ fn text_content(body: &str) -> pb::Content {
 pub struct Benchmark {
     pub size: usize,
     pub setup_ms: f64,
+    /// Joining by a welcome, as a new device does in each channel.
+    pub join_ms: f64,
     /// Committing a removal.
     pub remove_ms: f64,
     /// Committing an add, welcome included.
