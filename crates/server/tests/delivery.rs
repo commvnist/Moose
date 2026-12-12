@@ -2888,7 +2888,7 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
     );
     let err = claim(&mut bob_client, channel, head_now).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::AlreadyDone);
-    // The holder's commit ends it.
+    // The holder's commit ends it, and the change it made needs no one.
     let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
     let commit = spare_commit(&me, &mut group, &readers);
     owner_client
@@ -2904,12 +2904,23 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
         })
         .await
         .unwrap();
+    let leases: i64 = sqlx::query_scalar("SELECT count(*) FROM commit_leases")
+        .fetch_one(&server.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+    let err = claim(&mut bob_client, channel, head_now).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+
+    // Carol joins: the next change.
+    let (_carol, _carol_client) = joined(&server, &owner, &mut owner_client, b"carol").await;
+    let head_now = owner_client.head().await.sequence;
     assert!(claim(&mut bob_client, channel, head_now).await.is_ok());
     let err = claim(&mut owner_client, channel, head_now)
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::AlreadyDone);
-    // So does a refusal of the holder's commit.
+    // A refusal of the holder's commit ends it too.
     let refused = bob_client
         .commit(pb::SubmitCommit {
             group: 0,
@@ -2925,17 +2936,21 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
         .unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Malformed);
     assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
-    sqlx::query("UPDATE commit_leases SET expires_at = 0")
-        .execute(&server.app.pool)
+    // A lapsed claim is anyone's but its holder's, who waits one more
+    // lease while others take their turn.
+    let lapse = |ago: i64| {
+        sqlx::query("UPDATE commit_leases SET expires_at = extract(epoch from now())::bigint - $1")
+            .bind(ago)
+            .execute(&server.app.pool)
+    };
+    lapse(1).await.unwrap();
+    let err = claim(&mut owner_client, channel, head_now)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
     assert!(claim(&mut bob_client, channel, head_now).await.is_ok());
-    // A lapsed claim is anyone's.
-    sqlx::query("UPDATE commit_leases SET expires_at = 0")
-        .execute(&server.app.pool)
-        .await
-        .unwrap();
-    assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
+    lapse(61).await.unwrap();
+    assert!(claim(&mut bob_client, channel, head_now).await.is_ok());
     // Someone who can't read the group can't claim it.
     let hidden = owner_client
         .submit_change(&owner.identity, text_channel("staff"))

@@ -636,6 +636,8 @@ impl Delivery {
         c: &pb::ClaimCommit,
         now: u64,
     ) -> Result<pb::CommitLease, Failure> {
+        // A head another process stored is known here before it is judged.
+        community.catch_up().await?;
         let Some(view) = community.group(c.group) else {
             return Err(not_found("group").into());
         };
@@ -657,16 +659,35 @@ impl Delivery {
             )
             .into());
         }
+        // A change the group already carries needs no one.
+        let committed: Option<i64> = sqlx::query_scalar(
+            "SELECT head_sequence FROM groups WHERE space = $1 AND channel = $2",
+        )
+        .bind(sp(community))
+        .bind(i(c.group))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if committed.is_some_and(|h| u(h) >= c.head_sequence) {
+            return Err(ApiError::new(
+                ErrorCode::AlreadyDone,
+                "This change has already been made. The app will fetch it.",
+            )
+            .into());
+        }
         let expires_at = now + COMMIT_LEASE_SECONDS;
         // Taken when none is held or the holder's lapsed. The holder asking
-        // again keeps its lease as it is: a lease is never stretched past
-        // its 60 s, so no device can hold a change for good.
+        // again keeps its lease as it is, and one whose lease lapsed waits
+        // out one more lease while other devices take their turn: so no
+        // device can hold a change for good.
         let taken: Option<i64> = sqlx::query_scalar(
             "INSERT INTO commit_leases (space, group_name, head_sequence, device_key, expires_at)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (space, group_name) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
                  device_key = EXCLUDED.device_key, expires_at = EXCLUDED.expires_at
              WHERE commit_leases.expires_at <= $6
+                 AND (commit_leases.device_key <> EXCLUDED.device_key
+                      OR commit_leases.expires_at <= $6 - $7)
              RETURNING expires_at",
         )
         .bind(sp(community))
@@ -675,6 +696,7 @@ impl Delivery {
         .bind(session.device.as_bytes().as_slice())
         .bind(i(expires_at))
         .bind(i(now))
+        .bind(i(COMMIT_LEASE_SECONDS))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -690,12 +712,18 @@ impl Delivery {
         .await
         .map_err(ServerError::from)?;
         let (lapses, holder) = held.unwrap_or_default();
-        if holder == session.device.as_bytes() {
-            return Ok(pb::CommitLease {
-                expires_at: u(lapses),
-            });
-        }
         let lapses = u(lapses);
+        if holder == session.device.as_bytes() {
+            if lapses > now {
+                return Ok(pb::CommitLease { expires_at: lapses });
+            }
+            let turn = lapses + COMMIT_LEASE_SECONDS;
+            return Err(ApiError::new(
+                ErrorCode::AlreadyDone,
+                format!("Your claim lapsed; other devices may make this change until {turn}."),
+            )
+            .into());
+        }
         Err(ApiError::new(
             ErrorCode::AlreadyDone,
             format!("Another device is making this change; its claim lapses at {lapses}."),
