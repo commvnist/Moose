@@ -1810,6 +1810,11 @@ fn envelope_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
     aad
 }
 
+mod assignment;
+pub use assignment::{
+    Assignment, AssignmentChange, GroupMode, NamesMismatch, Placement, SharedGroup,
+};
+
 #[cfg(test)]
 mod tests;
 

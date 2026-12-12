@@ -85,6 +85,18 @@ impl Log {
         self.state.apply(&signed).unwrap()
     }
 
+    /// Whether the log would take `change` by `author` next.
+    fn accepts(&self, author: &Person, change: &Change) -> bool {
+        let signed = sign_entry(
+            &author.identity,
+            self.state.head_sequence + 1,
+            Some(self.state.head_hash),
+            self.time + 10,
+            change.clone(),
+        );
+        self.state.clone().apply(&signed).is_ok()
+    }
+
     fn admit(&mut self, owner: &Person, person: &Person) {
         let code = person.id().to_vec();
         self.by(
@@ -1476,6 +1488,7 @@ fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Ch
     let applied = log.by(author, change);
     let mut changed = tracker.observe(&log.state, &applied.effect, &|_| None);
     changed.sort();
+    ASSIGNED.with(|a| a.borrow_mut().take_in(log, tracker, &changed));
     let mut expected = Vec::new();
     for &channel in log.state.channels.keys() {
         let now = log.readers(channel);
@@ -1544,6 +1557,28 @@ fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Ch
                 continue;
             }
             let rebuilt = *w.rebuilt.get_or_insert(log.state.head_sequence);
+            // Its assignment, built from the state where it stopped waiting,
+            // agrees with the full one once it takes the others' names.
+            let first = w.assignment.is_none();
+            let assignment = w
+                .assignment
+                .get_or_insert_with(|| Assignment::new(GroupMode::Shared));
+            assignment.update(&log.state, &w.tracker, &changed);
+            ASSIGNED.with(|a| {
+                let full = &a.borrow().shared;
+                if first {
+                    let names = full
+                        .groups()
+                        .iter()
+                        .map(|(&name, g)| (name, g.channels.clone()))
+                        .collect();
+                    assignment.rename(&names).expect("the same groups");
+                }
+                assert_eq!(groups_of(assignment), groups_of(full));
+                for (&name, g) in full.groups() {
+                    assert!(assignment.group(name).unwrap().newest >= g.newest);
+                }
+            });
             for (&channel, readers) in &now {
                 assert_eq!(w.tracker.readers[&channel], *readers, "channel {channel}");
                 if !readers.devices.contains_key(&w.device) {
@@ -1574,6 +1609,15 @@ fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Ch
     });
 }
 
+/// Starts `track`'s assignments from the entry `log` stands at.
+fn start_assigned(log: &Log, tracker: &ReaderTracker, changed: &[Id]) {
+    ASSIGNED.with(|a| {
+        let mut a = a.borrow_mut();
+        *a = Assigned::default();
+        a.take_in(log, tracker, changed);
+    });
+}
+
 /// A tracker that skips reader work until `device` is listed.
 struct Waiter {
     identity: PublicKey,
@@ -1582,6 +1626,122 @@ struct Waiter {
     tracker: ReaderTracker,
     /// The sequence at which it stopped waiting.
     rebuilt: Option<u64>,
+    /// Its shared assignment, from when it stopped waiting.
+    assignment: Option<Assignment>,
+}
+
+/// Each group's name and channels.
+fn groups_of(a: &Assignment) -> Vec<(Id, Vec<Id>)> {
+    a.groups()
+        .iter()
+        .map(|(&name, g)| (name, g.channels.iter().copied().collect()))
+        .collect()
+}
+
+/// The assignments `track` keeps beside its tracker: shared and
+/// per-channel ones told only the channels whose readers changed, and a
+/// shared one told every channel after every entry.
+struct Assigned {
+    shared: Assignment,
+    full: Assignment,
+    per_channel: Assignment,
+}
+
+impl Default for Assigned {
+    fn default() -> Self {
+        Assigned {
+            shared: Assignment::new(GroupMode::Shared),
+            full: Assignment::new(GroupMode::Shared),
+            per_channel: Assignment::new(GroupMode::PerChannel),
+        }
+    }
+}
+
+impl Assigned {
+    /// Takes in the entry `log` just applied, and checks the assignments.
+    fn take_in(&mut self, log: &Log, tracker: &ReaderTracker, changed: &[Id]) {
+        let state = &log.state;
+        let text: Vec<Id> = state
+            .channels
+            .iter()
+            .filter(|(_, c)| c.kind == crate::community::ChannelKind::Text)
+            .map(|(&id, _)| id)
+            .collect();
+        let before = self.shared.clone();
+        let change = self.shared.update(state, tracker, changed);
+        let all: Vec<Id> = state.channels.keys().copied().collect();
+        self.full.update(state, tracker, &all);
+        self.per_channel.update(state, tracker, changed);
+
+        // One group per channel, named by it, committed at the channel's
+        // newest change, as before shared groups.
+        assert_eq!(self.per_channel.groups().len(), text.len());
+        for &channel in &text {
+            assert_eq!(self.per_channel.group_of(channel), Some(channel));
+            assert_eq!(
+                Some(self.per_channel.group(channel).unwrap().newest),
+                tracker.newest(channel),
+                "channel {channel}"
+            );
+        }
+
+        // Every text channel in exactly one group; a group's channels read
+        // by the same devices; no two groups read by the same devices; a
+        // group committed no earlier than any of its channels' changes.
+        let mut seen = BTreeSet::new();
+        let mut reader_sets = Vec::new();
+        for (&name, g) in self.shared.groups() {
+            assert!(!g.channels.is_empty());
+            let readers = &tracker.readers[g.channels.first().unwrap()].devices;
+            for &channel in &g.channels {
+                assert!(seen.insert(channel), "channel {channel} twice");
+                assert_eq!(self.shared.group_of(channel), Some(name));
+                assert_eq!(&tracker.readers[&channel].devices, readers);
+                assert!(Some(g.newest) >= tracker.newest(channel));
+            }
+            assert!(
+                !reader_sets.contains(&readers),
+                "two groups, one reader set"
+            );
+            reader_sets.push(readers);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), text);
+
+        // Told every channel, or only those that changed: the same.
+        assert_eq!(groups_of(&self.full), groups_of(&self.shared));
+        for &channel in &text {
+            for sequence in 0..=state.head_sequence {
+                assert_eq!(
+                    self.full.group_at(channel, sequence),
+                    self.shared.group_at(channel, sequence)
+                );
+            }
+        }
+
+        // What it reports is what changed.
+        for &channel in &text {
+            let (was, now) = (before.group_of(channel), self.shared.group_of(channel));
+            let placed = change.placed.iter().find(|p| p.channel == channel);
+            if was == now {
+                assert!(placed.is_none(), "channel {channel} reported placed");
+            } else {
+                let placed = placed.expect("a placement reported");
+                assert_eq!((placed.from, Some(placed.to)), (was, now));
+                assert_eq!(self.shared.group_at(channel, state.head_sequence), now);
+                assert!(change.changed.contains(&placed.to));
+            }
+        }
+        for name in &change.started {
+            assert!(before.group(*name).is_none() && self.shared.group(*name).is_some());
+        }
+        for name in before.groups().keys() {
+            assert_eq!(
+                self.shared.group(*name).is_none(),
+                change.ended.contains(name),
+                "group {name}"
+            );
+        }
+    }
 }
 
 impl Waiter {
@@ -1592,6 +1752,7 @@ impl Waiter {
             from,
             tracker: ReaderTracker::with_history().waiting_for(identity, device, from),
             rebuilt: None,
+            assignment: None,
         }
     }
 }
@@ -1603,6 +1764,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     /// Trackers `track` also feeds, in the test running on this thread.
     static WAITERS: std::cell::RefCell<Vec<Waiter>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Assignments `track` also feeds, in the test running on this thread.
+    static ASSIGNED: std::cell::RefCell<Assigned> = std::cell::RefCell::new(Assigned::default());
 }
 
 #[test]
@@ -1618,7 +1781,8 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     let mut tracker = ReaderTracker::with_history();
     tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
     let general = log.channel(&owner);
-    tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    start_assigned(&log, &tracker, &changed);
     // A joining device, a device added later, and a restored device whose
     // groups all stand at sequence 12 or later.
     let phone = SigningKey::generate().public();
@@ -1893,6 +2057,319 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         let rebuilt: Vec<Option<u64>> = w.borrow().iter().map(|w| w.rebuilt).collect();
         assert!(rebuilt.iter().all(Option::is_some), "{rebuilt:?}");
     });
+}
+
+/// A log with Bob and Carol admitted, followed by a tracker and a shared
+/// assignment.
+struct Assigning {
+    owner: Person,
+    bob: Person,
+    log: Log,
+    tracker: ReaderTracker,
+    assignment: Assignment,
+}
+
+impl Assigning {
+    fn new() -> Self {
+        let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+        let mut log = Log::found(&owner);
+        log.admit(&owner, &bob);
+        log.admit(&owner, &carol);
+        let mut tracker = ReaderTracker::default();
+        tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+        Assigning {
+            owner,
+            bob,
+            log,
+            tracker,
+            assignment: Assignment::new(GroupMode::Shared),
+        }
+    }
+
+    fn by_owner(&mut self, change: Change) -> AssignmentChange {
+        let applied = self.log.by(&self.owner, change);
+        let changed = self
+            .tracker
+            .observe(&self.log.state, &applied.effect, &|_| None);
+        self.assignment
+            .update(&self.log.state, &self.tracker, &changed)
+    }
+
+    fn text(&mut self, name: &str) -> Id {
+        self.by_owner(Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: name.into(),
+            ..Default::default()
+        }));
+        self.log.state.head_sequence
+    }
+
+    fn view(&mut self, channel: Id, open: bool) -> AssignmentChange {
+        let deny = if open {
+            Permissions(0)
+        } else {
+            Permissions::VIEW_CHANNEL
+        };
+        self.by_owner(deny_everyone(channel, deny))
+    }
+
+    fn groups(&self) -> Vec<(Id, Vec<Id>)> {
+        groups_of(&self.assignment)
+    }
+}
+
+fn placed(channel: Id, from: Option<Id>, to: Id) -> Placement {
+    Placement { channel, from, to }
+}
+
+#[test]
+fn channels_read_by_the_same_devices_share_a_group_and_split_when_one_is_hidden() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let random = a.text("random");
+    let staff = a.text("staff");
+    // A new channel with the same readers joins the group, without a new one.
+    assert_eq!(a.groups(), vec![(general, vec![general, random, staff])]);
+
+    // Hiding staff: the two channels still open keep the group, and staff
+    // starts its own, named by itself.
+    let change = a.view(staff, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general, random]), (staff, vec![staff])]
+    );
+    assert_eq!(change.placed, vec![placed(staff, Some(general), staff)]);
+    assert_eq!(change.started, vec![staff]);
+    assert_eq!(change.changed, vec![general, staff]);
+    let hid = a.log.state.head_sequence;
+    assert_eq!(a.assignment.group_at(staff, hid - 1), Some(general));
+    assert_eq!(a.assignment.group_at(staff, hid), Some(staff));
+
+    // Hiding random too moves it into staff's group: equal readers, no
+    // new group.
+    let change = a.view(random, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general]), (staff, vec![random, staff])]
+    );
+    assert_eq!(change.placed, vec![placed(random, Some(general), staff)]);
+    assert!(change.started.is_empty() && change.ended.is_empty());
+
+    // Opening staff again: it moves back to general's group. Opening
+    // random leaves staff's group with no channel, and it ends.
+    let change = a.view(staff, true);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general, staff]), (staff, vec![random])]
+    );
+    assert_eq!(change.placed, vec![placed(staff, Some(staff), general)]);
+    let change = a.view(random, true);
+    assert_eq!(a.groups(), vec![(general, vec![general, random, staff])]);
+    assert_eq!(change.ended, vec![staff]);
+    assert_eq!(change.changed, vec![general]);
+}
+
+#[test]
+fn the_larger_class_keeps_a_group_whatever_its_name_and_a_deleted_anchor_keeps_naming_it() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let random = a.text("random");
+    let staff = a.text("staff");
+    // Hiding the channel the group is named by: the two others keep it,
+    // still named general.
+    let change = a.view(general, false);
+    // general names a group still standing, so its own new group takes the
+    // next free name: one past the highest id in the space.
+    assert_eq!(change.started, vec![staff + 1]);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![random, staff]), (staff + 1, vec![general])]
+    );
+
+    // Deleting general: its group ends; the group it named stands.
+    let change = a.by_owner(Change::DeleteChannel(pb::DeleteChannel {
+        channel: general,
+    }));
+    assert_eq!(change.ended, vec![staff + 1]);
+    assert_eq!(a.groups(), vec![(general, vec![random, staff])]);
+    assert_eq!(a.assignment.group_of(general), None);
+
+    // A tie between classes of one channel each: the lower channel keeps it.
+    let change = a.view(staff, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![random]), (staff, vec![staff])]
+    );
+    assert_eq!(change.placed, vec![placed(staff, Some(general), staff)]);
+}
+
+#[test]
+fn groups_whose_readers_become_equal_merge_into_the_lower_named() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let staff = a.text("staff");
+    let vault = a.text("vault");
+    a.view(staff, false);
+    // vault hidden: it joins staff's group.
+    a.view(vault, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general]), (staff, vec![staff, vault])]
+    );
+    // Bob leaves; then a role letting Bob view general... instead: hiding
+    // general makes its readers equal staff's: general's group, the lower
+    // named, takes staff and vault in.
+    let change = a.view(general, false);
+    assert_eq!(a.groups(), vec![(general, vec![general, staff, vault])]);
+    assert_eq!(
+        change.placed,
+        vec![
+            placed(staff, Some(staff), general),
+            placed(vault, Some(staff), general)
+        ]
+    );
+    assert_eq!(change.ended, vec![staff]);
+    assert_eq!(change.changed, vec![general]);
+    let _ = &a.bob;
+}
+
+#[test]
+fn per_channel_mode_gives_each_text_channel_its_own_group_and_voice_none() {
+    let mut a = Assigning::new();
+    a.assignment = Assignment::new(GroupMode::PerChannel);
+    let general = a.text("general");
+    let random = a.text("random");
+    a.by_owner(Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Voice as i32,
+        name: "talk".into(),
+        ..Default::default()
+    }));
+    let talk = a.log.state.head_sequence;
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general]), (random, vec![random])]
+    );
+    assert_eq!(a.assignment.group_of(talk), None);
+    let change = a.view(random, false);
+    assert!(change.placed.is_empty());
+    assert_eq!(change.changed, vec![random]);
+}
+
+#[test]
+fn a_device_given_names_that_dont_match_its_groups_refuses_them() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let staff = a.text("staff");
+    a.view(staff, false);
+    let named = |pairs: &[(Id, &[Id])]| -> BTreeMap<Id, BTreeSet<Id>> {
+        pairs
+            .iter()
+            .map(|(n, c)| (*n, c.iter().copied().collect()))
+            .collect()
+    };
+    let mut renamed = a.assignment.clone();
+    for wrong in [
+        named(&[(general, &[general, staff])]),
+        named(&[(general, &[general]), (staff, &[])]),
+        named(&[(general, &[general]), (staff, &[staff]), (99, &[staff])]),
+        named(&[(1, &[general]), (2, &[general])]),
+    ] {
+        assert_eq!(renamed.rename(&wrong), Err(NamesMismatch), "{wrong:?}");
+        assert_eq!(renamed, a.assignment);
+    }
+    renamed
+        .rename(&named(&[(7, &[general]), (general, &[staff])]))
+        .unwrap();
+    assert_eq!(
+        groups_of(&renamed),
+        vec![(general, vec![staff]), (7, vec![general])]
+    );
+    assert_eq!(
+        renamed.group_at(staff, a.log.state.head_sequence),
+        Some(general)
+    );
+}
+
+#[test]
+fn shared_assignment_holds_its_rules_through_random_changes() {
+    for seed in 1..=24u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+        let mut log = Log::found(&owner);
+        log.admit(&owner, &bob);
+        log.admit(&owner, &carol);
+        let mut tracker = ReaderTracker::with_history();
+        let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+        // Restored devices whose groups stand later in the log: they build
+        // their first assignment there, mid-way through the changes.
+        WAITERS.with(|w| {
+            *w.borrow_mut() = vec![
+                Waiter::new(owner.id(), owner.device_key(), 20),
+                Waiter::new(bob.id(), bob.device_key(), 35),
+            ]
+        });
+        SEEN.with(|s| s.borrow_mut().clear());
+        start_assigned(&log, &tracker, &changed);
+        log.by(
+            &owner,
+            Change::CreateRole(pb::CreateRole {
+                name: "staff".into(),
+                ..Default::default()
+            }),
+        );
+        let role = log.state.head_sequence;
+        let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+        ASSIGNED.with(|a| a.borrow_mut().take_in(&log, &tracker, &changed));
+        for step in 0..40 {
+            let channels: Vec<Id> = log.state.channels.keys().copied().collect();
+            let pick = |n: u64| channels[n as usize % channels.len().max(1)];
+            let change = match (next(7), channels.is_empty()) {
+                (0, _) | (_, true) => Change::CreateChannel(pb::CreateChannel {
+                    kind: if next(4) == 0 {
+                        pb::ChannelKind::Voice
+                    } else {
+                        pb::ChannelKind::Text
+                    } as i32,
+                    name: format!("c{step}"),
+                    ..Default::default()
+                }),
+                (1, _) => deny_everyone(pick(next(64)), Permissions::VIEW_CHANNEL),
+                (2, _) => deny_everyone(pick(next(64)), Permissions(0)),
+                (3, _) => Change::SetOverwrite(pb::SetOverwrite {
+                    target: Some(pb::set_overwrite::Target::Channel(pick(next(64)))),
+                    subject: Some(pb::set_overwrite::Subject::Role(role)),
+                    allow: Permissions::VIEW_CHANNEL.0,
+                    deny: 0,
+                }),
+                (4, _) => Change::SetMemberRoles(pb::SetMemberRoles {
+                    member: if next(2) == 0 { &bob } else { &carol }.id().to_vec(),
+                    roles: if next(2) == 0 { vec![role] } else { vec![] },
+                }),
+                (5, _) => Change::DeleteChannel(pb::DeleteChannel {
+                    channel: pick(next(64)),
+                }),
+                _ => Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text as i32,
+                    name: format!("t{step}"),
+                    ..Default::default()
+                }),
+            };
+            // Changes the log refuses (one that changes nothing) are skipped.
+            if log.accepts(&owner, &change) {
+                track(&mut log, &mut tracker, &owner, change);
+            }
+        }
+        ASSIGNED.with(|a| {
+            let a = a.borrow();
+            assert!(!a.shared.groups().is_empty(), "seed {seed}");
+        });
+    }
 }
 
 #[test]
