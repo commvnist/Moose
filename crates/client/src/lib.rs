@@ -359,21 +359,21 @@ enum Pending {
     /// This identity's newest document, sent for the server to push.
     PublishIdentity,
     Commits {
-        channel: Id,
+        slot: Id,
         searching: bool,
     },
     /// The welcome of `candidate`'s commit; `rest` are other candidates.
     Welcome {
-        channel: Id,
+        slot: Id,
         candidate: Candidate,
         rest: Vec<Candidate>,
     },
     Claim {
-        channel: Id,
+        slot: Id,
         device: PublicKey,
     },
     Commit {
-        channel: Id,
+        slot: Id,
     },
     Send {
         channel: Id,
@@ -458,9 +458,10 @@ impl Queued {
 /// Files a message may carry, as the server allows.
 pub const MAX_ATTACHMENTS: usize = 10;
 
-/// A channel's group and the work queued on it.
+/// A group and the work on it: the group carries the channels
+/// [`Engine::slot_channels`] names.
 #[derive(Default)]
-struct Channel {
+struct Slot {
     group: Option<Group>,
     /// While `group` replaces it (unordered): the group it replaces, kept
     /// in case another commit is ordered first.
@@ -475,7 +476,7 @@ struct Channel {
     /// add it as they would any new device.
     inherited: bool,
     /// The group that replaced this device's admits it nowhere: the next
-    /// page of commits starts another group at the channel's epoch.
+    /// page of commits starts another group at the slot's epoch.
     orphan: bool,
     /// The group was created here and its first commit isn't ordered yet;
     /// losing that race drops it.
@@ -490,6 +491,11 @@ struct Channel {
     sent_commit: Option<Vec<u8>>,
     /// Key packages claimed for the commit being prepared.
     claims: BTreeMap<PublicKey, Option<Vec<u8>>>,
+}
+
+/// A channel's messages: what waits to be sent, and what was shown.
+#[derive(Default)]
+struct Channel {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first.
     outbox: VecDeque<Outgoing>,
@@ -504,6 +510,8 @@ struct Channel {
     keyring_claimed: BTreeSet<u64>,
     /// Messages that arrived before the group could open them.
     early: Vec<pb::StoredMessage>,
+    /// The group carrying the channel follows the log; its history was
+    /// asked for.
     ready: bool,
     /// Message ids already shown.
     seen: BTreeSet<u64>,
@@ -552,6 +560,8 @@ pub struct Engine {
     /// Each channel's readers, and what each entry changed in them, so a
     /// commit's readers can be found for the head it names.
     tracker: ReaderTracker,
+    /// Groups, by the name of the group in each.
+    slots: BTreeMap<Id, Slot>,
     channels: BTreeMap<Id, Channel>,
     /// Requests sent and not yet answered, kept whole to send again if the
     /// server refuses one as too fast.
@@ -630,6 +640,7 @@ impl Engine {
             // Readers matter only once this device is one: a device
             // joining a long log skips the work before it is listed.
             tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
+            slots: BTreeMap::new(),
             channels: BTreeMap::new(),
             requests: HashMap::new(),
             queue: VecDeque::new(),
@@ -701,14 +712,14 @@ impl Engine {
     /// [`Engine::inherit_keys`], so history it could read stays readable.
     /// Secret: the caller sends it nowhere.
     pub fn epoch_keys(&self) -> BTreeMap<Id, BTreeMap<u64, [u8; 32]>> {
-        self.channels
+        self.slots
             .iter()
-            .map(|(&channel, ch)| {
-                let mut keys = ch.kept_keys.clone();
-                if let Some(group) = &ch.group {
+            .map(|(&slot, s)| {
+                let mut keys = s.kept_keys.clone();
+                if let Some(group) = &s.group {
                     keys.extend(group.epoch_keys());
                 }
-                (channel, keys)
+                (self.lead(slot), keys)
             })
             .filter(|(_, keys)| !keys.is_empty())
             .collect()
@@ -721,14 +732,15 @@ impl Engine {
     /// sealed.
     pub fn inherit_keys(&mut self, keys: BTreeMap<Id, BTreeMap<u64, [u8; 32]>>) {
         for (channel, keys) in keys {
-            let ch = self.channels.entry(channel).or_default();
-            if ch.group.is_some() {
+            let slot = self.slot_of(channel);
+            let s = self.slots.entry(slot).or_default();
+            if s.group.is_some() {
                 continue;
             }
-            if ch.kept_keys.is_empty() {
-                ch.inherited = true;
+            if s.kept_keys.is_empty() {
+                s.inherited = true;
             }
-            ch.kept_keys.extend(keys);
+            s.kept_keys.extend(keys);
         }
     }
 
@@ -737,28 +749,43 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        let groups = self
-            .channels
-            .iter()
-            .filter(|(_, ch)| {
-                ch.group.is_some() || !ch.outbox.is_empty() || !ch.kept_keys.is_empty()
+        let empty_slot = Slot::default();
+        let empty_channel = Channel::default();
+        let ids: BTreeSet<Id> = self
+            .slots
+            .keys()
+            .chain(self.channels.keys())
+            .copied()
+            .collect();
+        let groups = ids
+            .into_iter()
+            .map(|channel| {
+                let s = self
+                    .slots
+                    .get(&self.slot_of(channel))
+                    .unwrap_or(&empty_slot);
+                let ch = self.channels.get(&channel).unwrap_or(&empty_channel);
+                (channel, s, ch)
             })
-            .map(|(&channel, ch)| pb::ChannelGroup {
+            .filter(|(_, s, ch)| {
+                s.group.is_some() || !ch.outbox.is_empty() || !s.kept_keys.is_empty()
+            })
+            .map(|(channel, s, ch)| pb::ChannelGroup {
                 channel,
                 // A replacement's keys include those of the group it replaces.
-                epoch_keys: ch
+                epoch_keys: s
                     .group
                     .as_ref()
-                    .map_or_else(|| ch.kept_keys.clone(), Group::epoch_keys)
+                    .map_or_else(|| s.kept_keys.clone(), Group::epoch_keys)
                     .into_iter()
                     .map(|(epoch, key)| pb::EpochKey {
                         epoch,
                         key: key.to_vec(),
                     })
                     .collect(),
-                start: ch.group.as_ref().map_or(0, Group::start),
-                has_previous: ch.previous.is_some(),
-                previous_start: ch.previous.as_ref().map_or(0, Group::start),
+                start: s.group.as_ref().map_or(0, Group::start),
+                has_previous: s.previous.is_some(),
+                previous_start: s.previous.as_ref().map_or(0, Group::start),
                 // Keyring messages aren't kept: a restored device asks again.
                 outbox: vec![],
                 queued: ch
@@ -773,10 +800,10 @@ impl Engine {
                         Outgoing::Control(_) => None,
                     })
                     .collect(),
-                sent_commit: ch.sent_commit.clone().unwrap_or_default(),
-                unordered: ch.unordered,
-                has_group: ch.group.is_some(),
-                inherited: ch.group.is_none() && ch.inherited,
+                sent_commit: s.sent_commit.clone().unwrap_or_default(),
+                unordered: s.unordered,
+                has_group: s.group.is_some(),
+                inherited: s.group.is_none() && s.inherited,
             })
             .collect();
         pb::ClientState {
@@ -817,16 +844,16 @@ impl Engine {
             text(channel)
                 && r.devices.contains_key(&device)
                 && self
-                    .channels
-                    .get(channel)
-                    .is_none_or(|ch| ch.group.is_none())
+                    .slots
+                    .get(&self.slot_of(*channel))
+                    .is_none_or(|s| s.group.is_none())
         });
         if groupless {
             return 0;
         }
-        self.channels
+        self.slots
             .values()
-            .flat_map(|ch| [ch.group.as_ref(), ch.previous.as_ref()])
+            .flat_map(|s| [s.group.as_ref(), s.previous.as_ref()])
             .flatten()
             .map(|g| g.head().map_or(0, |h| h.sequence))
             .min()
@@ -900,15 +927,21 @@ impl Engine {
                 .then(|| load(g.previous_start))
                 .transpose()?;
             let kept_keys = if g.has_group { BTreeMap::new() } else { keys };
-            engine.channels.insert(
-                g.channel,
-                Channel {
+            engine.slots.insert(
+                engine.slot_of(g.channel),
+                Slot {
                     group,
                     previous,
                     kept_keys,
                     inherited: !g.has_group && g.inherited,
                     unordered: g.unordered,
                     sent_commit: (!g.sent_commit.is_empty()).then_some(g.sent_commit),
+                    ..Slot::default()
+                },
+            );
+            engine.channels.insert(
+                g.channel,
+                Channel {
                     outbox: g
                         .outbox
                         .into_iter()
@@ -1074,9 +1107,11 @@ impl Engine {
         self.gossip = Gossip::default();
         self.attestations.reconnected();
         self.calls_disconnected();
+        for slot in self.slots.values_mut() {
+            slot.busy = false;
+            slot.claims.clear();
+        }
         for channel in self.channels.values_mut() {
-            channel.busy = false;
-            channel.claims.clear();
             // Keyring requests and answers belong to this connection's
             // view; history is asked for again on the next one.
             channel.outbox.retain(|o| matches!(o, Outgoing::Text(_)));
@@ -1478,38 +1513,39 @@ impl Engine {
             }
             (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
             (Pending::Publish | Pending::PublishIdentity, Reply::Ok(_)) => {}
-            (Pending::Commits { channel, searching }, Reply::Commits(c)) => {
-                self.commits(channel, searching, c)?;
+            (Pending::Commits { slot, searching }, Reply::Commits(c)) => {
+                self.commits(slot, searching, c)?;
             }
             (
                 Pending::Welcome {
-                    channel,
+                    slot,
                     candidate,
                     rest,
                 },
                 Reply::Welcome(w),
             ) => {
-                self.welcome(channel, candidate, rest, &w.welcome, &w.tree)?;
+                self.welcome(slot, candidate, rest, &w.welcome, &w.tree)?;
             }
-            (Pending::Claim { channel, device }, Reply::KeyPackage(p)) => {
-                self.claimed(channel, device, Some(p.package))?;
+            (Pending::Claim { slot, device }, Reply::KeyPackage(p)) => {
+                self.claimed(slot, device, Some(p.package))?;
             }
-            (Pending::Commit { channel }, Reply::CommitAccepted(_)) => {
-                let ch = self.channels.entry(channel).or_default();
-                if let Some(group) = &mut ch.group {
+            (Pending::Commit { slot }, Reply::CommitAccepted(_)) => {
+                let s = self.slots.entry(slot).or_default();
+                if let Some(group) = &mut s.group {
                     group.merge_own_commit(&self.device)?;
                 }
-                if let Some(previous) = ch.previous.take() {
+                if let Some(previous) = s.previous.take() {
                     previous.delete(&self.device)?;
                 }
-                ch.sent_commit = None;
-                ch.unordered = false;
-                ch.busy = false;
-                self.sync_channel(channel);
+                s.sent_commit = None;
+                s.unordered = false;
+                s.busy = false;
+                self.sync_slot(slot);
             }
             (Pending::Send { channel }, Reply::MessageAccepted(a)) => {
+                let slot = self.slot_of(channel);
+                self.slots.entry(slot).or_default().busy = false;
                 let ch = self.channels.entry(channel).or_default();
-                ch.busy = false;
                 if let Some(Outgoing::Text(Queued {
                     body: text,
                     attachments,
@@ -1647,11 +1683,15 @@ impl Engine {
                     }
                 }
             }
-            Pending::Commits { channel, .. } | Pending::History { channel } => {
-                self.idle(channel);
+            Pending::Commits { slot, .. } => {
+                self.idle(slot);
+                self.fail(Some(self.lead(slot)), e.message);
+            }
+            Pending::History { channel } => {
+                self.idle(self.slot_of(channel));
                 self.fail(Some(channel), e.message);
             }
-            Pending::Welcome { channel, rest, .. } => self.try_welcomes(channel, rest),
+            Pending::Welcome { slot, rest, .. } => self.try_welcomes(slot, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
             // Asked again on the next connection; a refused attestation is
             // made again at the next hourly one or on reconnecting.
@@ -1667,49 +1707,50 @@ impl Engine {
             // Another reader answers it (ALREADY_DONE), or the request is
             // gone: nothing for this device to do.
             Pending::KeyringClaim { .. } => {}
-            Pending::Claim { channel, device } => self.claimed(channel, device, None)?,
+            Pending::Claim { slot, device } => self.claimed(slot, device, None)?,
             p @ (Pending::CallPublish { .. }
             | Pending::CallToken { .. }
             | Pending::CallCommits { .. }
             | Pending::CallWelcome { .. }
             | Pending::CallClaim { .. }
             | Pending::CallCommit { .. }) => return self.call_failed(p, e),
-            Pending::Commit { channel } => {
-                let ch = self.channels.entry(channel).or_default();
-                ch.sent_commit = None;
-                if let Some(group) = &mut ch.group {
+            Pending::Commit { slot } => {
+                let s = self.slots.entry(slot).or_default();
+                s.sent_commit = None;
+                if let Some(group) = &mut s.group {
                     group.discard_own_commit(&self.device)?;
                 }
-                if ch.unordered {
+                if s.unordered {
                     // Another commit was ordered first.
-                    self.drop_unordered(channel)?;
+                    self.drop_unordered(slot)?;
                 }
-                let ch = self.channels.entry(channel).or_default();
-                ch.busy = false;
+                self.slots.entry(slot).or_default().busy = false;
                 match code {
                     ErrorCode::StaleEpoch | ErrorCode::StaleHead => {
                         if code == ErrorCode::StaleHead {
                             self.fetch_entries();
                         }
-                        self.sync_channel(channel);
+                        self.sync_slot(slot);
                     }
                     _ => {
-                        self.idle(channel);
-                        self.fail(Some(channel), e.message);
+                        self.idle(slot);
+                        self.fail(Some(self.lead(slot)), e.message);
                     }
                 }
             }
             Pending::Send { channel } => {
-                let ch = self.channels.entry(channel).or_default();
-                ch.busy = false;
+                let slot = self.slot_of(channel);
+                let s = self.slots.entry(slot).or_default();
+                s.busy = false;
                 match code {
                     // The group moved or must follow the log first; the
                     // text stays queued and is sealed again.
                     ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
-                        ch.again = true;
+                        s.again = true;
                         self.sync_channel(channel);
                     }
                     _ => {
+                        let ch = self.channels.entry(channel).or_default();
                         if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
                             self.give_up_files(&text);
                             self.fail(Some(channel), e.message);
@@ -2343,42 +2384,86 @@ impl Engine {
 
     // -- Channel groups -------------------------------------------------------
 
-    /// Brings `channel`'s group in step with the server and the log, then
-    /// sends what is queued. One step runs at a time per channel.
+    /// The group slot that carries `channel`. Each channel has a group of
+    /// its own, named by the channel's id.
+    fn slot_of(&self, channel: Id) -> Id {
+        channel
+    }
+
+    /// The channels the group in `slot` carries, in id order.
+    fn slot_channels(&self, slot: Id) -> Vec<Id> {
+        vec![slot]
+    }
+
+    /// The channel whose readers stand for the slot's: every channel a
+    /// group carries has the same readers.
+    fn lead(&self, slot: Id) -> Id {
+        self.slot_channels(slot).first().copied().unwrap_or(slot)
+    }
+
+    /// The newest log sequence that changed the readers of any channel the
+    /// slot carries.
+    fn slot_newest(&self, slot: Id) -> u64 {
+        self.slot_channels(slot)
+            .into_iter()
+            .filter_map(|c| self.tracker.newest(c))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether this device may send in a channel the slot carries, and so
+    /// move its group.
+    fn may_commit(&self, slot: Id) -> bool {
+        self.slot_channels(slot)
+            .into_iter()
+            .any(|c| self.may_send(c))
+    }
+
+    /// Brings the group carrying `channel` in step with the server and the
+    /// log, then sends what is queued.
     fn sync_channel(&mut self, channel: Id) {
+        let slot = self.slot_of(channel);
+        self.sync_slot(slot);
+    }
+
+    /// Brings the group in `slot` in step with the server and the log,
+    /// then sends what is queued. One step runs at a time per slot.
+    fn sync_slot(&mut self, slot: Id) {
         if !self.member || !self.signed_in {
             return;
         }
         // Voice channels carry no messages; their call keys come later.
-        let text = self
-            .community
-            .as_ref()
-            .and_then(|c| c.channels.get(&channel))
-            .is_some_and(|ch| ch.kind == comvoip_core::community::ChannelKind::Text);
-        if !text {
+        let text = |channel: &Id| {
+            self.community
+                .as_ref()
+                .and_then(|c| c.channels.get(channel))
+                .is_some_and(|ch| ch.kind == comvoip_core::community::ChannelKind::Text)
+        };
+        let channels = self.slot_channels(slot);
+        if !channels.iter().any(text) {
             return;
         }
-        if !self.can_read(channel) {
+        if !channels.iter().any(|&c| self.can_read(c)) {
             // Its group is kept: a later entry may give the view back
             // before any member's commit removes this device.
             return;
         }
-        let ch = self.channels.entry(channel).or_default();
-        if ch.busy {
-            ch.again = true;
+        let s = self.slots.entry(slot).or_default();
+        if s.busy {
+            s.again = true;
             return;
         }
-        ch.busy = true;
-        ch.again = false;
-        let from_epoch = ch.group.as_ref().map_or(0, Group::epoch);
+        s.busy = true;
+        s.again = false;
+        let from_epoch = s.group.as_ref().map_or(0, Group::epoch);
         self.request(
             Pending::Commits {
-                channel,
+                slot,
                 searching: false,
             },
             Request::GetCommits(pb::GetCommits {
                 group: 0,
-                channel,
+                channel: slot,
                 from_epoch,
                 limit: 0,
                 call: false,
@@ -2387,42 +2472,41 @@ impl Engine {
     }
 
     /// The step ended: runs another sync if one was asked for meanwhile.
-    fn idle(&mut self, channel: Id) {
-        let ch = self.channels.entry(channel).or_default();
-        ch.busy = false;
-        if ch.again {
-            self.sync_channel(channel);
+    fn idle(&mut self, slot: Id) {
+        let s = self.slots.entry(slot).or_default();
+        s.busy = false;
+        if s.again {
+            self.sync_slot(slot);
         }
     }
 
-    fn commits(
-        &mut self,
-        channel: Id,
-        searching: bool,
-        page: pb::Commits,
-    ) -> Result<(), ClientError> {
-        let has_group = self
-            .channels
-            .get(&channel)
-            .is_some_and(|c| c.group.is_some());
+    /// Marks each channel of the slot not ready: its group is gone.
+    fn unready(&mut self, slot: Id) {
+        for channel in self.slot_channels(slot) {
+            self.channels.entry(channel).or_default().ready = false;
+        }
+    }
+
+    fn commits(&mut self, slot: Id, searching: bool, page: pb::Commits) -> Result<(), ClientError> {
+        let has_group = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
         if !has_group {
             if page.epoch == 0 {
-                return self.start_group(channel);
+                return self.start_group(slot);
             }
-            if std::mem::take(&mut self.channels.entry(channel).or_default().orphan) {
-                return self.restart_group(channel, page.epoch);
+            if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
+                return self.restart_group(slot, page.epoch);
             }
             if !searching && page.epoch > WELCOME_SEARCH {
                 // Look among the newest commits for the one that added
                 // this device.
                 self.request(
                     Pending::Commits {
-                        channel,
+                        slot,
                         searching: true,
                     },
                     Request::GetCommits(pb::GetCommits {
                         group: 0,
-                        channel,
+                        channel: slot,
                         from_epoch: page.epoch - WELCOME_SEARCH,
                         limit: 0,
                         call: false,
@@ -2436,24 +2520,25 @@ impl Engine {
                 .filter(|c| c.has_welcome)
                 .filter_map(Candidate::of)
                 .collect();
-            self.try_welcomes(channel, candidates);
+            self.try_welcomes(slot, candidates);
             return Ok(());
         }
         let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        let lead = self.lead(slot);
         let mut last = None;
         for commit in &page.commits {
-            let ch = &self.channels[&channel];
-            let group = ch.group.as_ref().expect("checked above");
+            let s = &self.slots[&slot];
+            let group = s.group.as_ref().expect("checked above");
             if commit.epoch < group.epoch() {
                 continue;
             }
-            if let Some(sent) = self.channels[&channel].sent_commit.clone() {
+            if let Some(sent) = self.slots[&slot].sent_commit.clone() {
                 // The answer to this device's commit was lost with a
                 // connection: it either landed here or lost to this one.
-                let ch = self.channels.get_mut(&channel).expect("present");
-                ch.sent_commit = None;
-                let unordered = std::mem::take(&mut ch.unordered);
-                let group = ch.group.as_mut().expect("checked above");
+                let s = self.slots.get_mut(&slot).expect("present");
+                s.sent_commit = None;
+                let unordered = std::mem::take(&mut s.unordered);
+                let group = s.group.as_mut().expect("checked above");
                 if sent == commit.commit {
                     group.merge_own_commit(&self.device)?;
                     last = Some(commit.epoch);
@@ -2461,84 +2546,81 @@ impl Engine {
                 }
                 group.discard_own_commit(&self.device)?;
                 if unordered {
-                    self.drop_unordered(channel)?;
-                    self.channels.get_mut(&channel).expect("present").again = true;
-                    self.idle(channel);
+                    self.drop_unordered(slot)?;
+                    self.slots.get_mut(&slot).expect("present").again = true;
+                    self.idle(slot);
                     return Ok(());
                 }
             }
-            let start = self.channels[&channel]
+            let start = self.slots[&slot]
                 .group
                 .as_ref()
                 .expect("checked above")
                 .start();
-            if replaces(channel, commit) && commit.epoch != start {
-                return self.group_replaced(channel, commit);
+            if replaces(slot, commit) && commit.epoch != start {
+                return self.group_replaced(slot, commit);
             }
             if commit.head_sequence > head {
                 // The commit names entries this device hasn't replayed yet.
                 self.fetch_entries();
-                self.channels.get_mut(&channel).expect("present").again = true;
-                self.idle(channel);
+                self.slots.get_mut(&slot).expect("present").again = true;
+                self.idle(slot);
                 return Ok(());
             }
             // Taken out while the commit is judged, which reads the log.
             let mut group = self
-                .channels
-                .get_mut(&channel)
-                .and_then(|c| c.group.take())
+                .slots
+                .get_mut(&slot)
+                .and_then(|s| s.group.take())
                 .expect("checked above");
             let result = self.device.process_commit(&mut group, &commit.commit, |h| {
-                self.readers_at(channel, h.sequence)
+                self.readers_at(lead, h.sequence)
                     .ok_or(EncryptionError::UnknownHead)
             });
-            let ch = self.channels.get_mut(&channel).expect("present");
-            ch.group = Some(group);
+            let s = self.slots.get_mut(&slot).expect("present");
+            s.group = Some(group);
             if let Err(e) = result {
                 // A group that replaced this one later on is joined; else
                 // this device replaces it, if it may send.
                 if let Some(later) = page
                     .commits
                     .iter()
-                    .rfind(|c| c.epoch > commit.epoch && replaces(channel, c))
+                    .rfind(|c| c.epoch > commit.epoch && replaces(slot, c))
                 {
-                    return self.group_replaced(channel, later);
+                    return self.group_replaced(slot, later);
                 }
-                if self.may_send(channel) {
-                    return self.replace_group(channel, page.epoch);
+                if self.may_commit(slot) {
+                    return self.replace_group(slot, page.epoch);
                 }
-                self.idle(channel);
+                self.idle(slot);
                 self.fail(
-                    Some(channel),
+                    Some(lead),
                     format!("A change to this channel's encryption was refused ({e})."),
                 );
                 return Ok(());
             }
             last = Some(commit.epoch);
-            if !ch.group.as_ref().is_some_and(Group::is_active) {
+            if !s.group.as_ref().is_some_and(Group::is_active) {
                 // Removed from the group: it can't be read until re-added,
                 // and a welcome back to the same group id needs the old
                 // one gone from the store.
-                if let Some(group) = ch.group.take() {
+                if let Some(group) = s.group.take() {
                     group.delete(&self.device)?;
                 }
-                ch.ready = false;
+                self.unready(slot);
                 break;
             }
         }
-        let epoch = self.channels[&channel]
-            .group
-            .as_ref()
-            .map_or(0, Group::epoch);
+        let epoch = self.slots[&slot].group.as_ref().map_or(0, Group::epoch);
         if page.epoch > epoch && last.is_some() {
             self.request(
                 Pending::Commits {
-                    channel,
+                    slot,
                     searching: false,
                 },
                 Request::GetCommits(pb::GetCommits {
                     group: 0,
-                    channel,
+                    channel: slot,
                     from_epoch: epoch,
                     limit: 0,
                     call: false,
@@ -2546,28 +2628,28 @@ impl Engine {
             );
             return Ok(());
         }
-        self.follow_log(channel)
+        self.follow_log(slot)
     }
 
     /// Drops a group started here whose first commit another commit beat
     /// to the server, going back to the group it would have replaced.
-    fn drop_unordered(&mut self, channel: Id) -> Result<(), ClientError> {
-        let ch = self.channels.entry(channel).or_default();
-        ch.unordered = false;
-        if let Some(group) = ch.group.take() {
-            if ch.previous.is_none() && group.start() > 0 {
+    fn drop_unordered(&mut self, slot: Id) -> Result<(), ClientError> {
+        let s = self.slots.entry(slot).or_default();
+        s.unordered = false;
+        if let Some(group) = s.group.take() {
+            if s.previous.is_none() && group.start() > 0 {
                 // It replaced no group of this device's (a restart after
                 // being left out): its keys are the ones kept from the
                 // group replaced before.
-                ch.kept_keys.extend(group.epoch_keys());
+                s.kept_keys.extend(group.epoch_keys());
             }
             group.delete(&self.device)?;
         }
-        ch.group = ch.previous.take();
+        s.group = s.previous.take();
         Ok(())
     }
 
-    /// Whether this device may send in `channel`, and so move its group.
+    /// Whether this device may send in `channel`.
     fn may_send(&self, channel: Id) -> bool {
         let me = self.identity();
         self.can_read(channel)
@@ -2578,97 +2660,97 @@ impl Engine {
     }
 
     /// Every device refused an ordered commit (this one did): a new group
-    /// replaces the channel's, starting at the server's epoch `at` under
-    /// the log's current head, with every device the log entitles. It
-    /// keeps the old group's epoch keys, so history still opens.
-    fn replace_group(&mut self, channel: Id, at: u64) -> Result<(), ClientError> {
-        let Some(readers) = self.readers_with_me(channel) else {
-            self.idle(channel);
+    /// replaces the slot's, starting at the server's epoch `at` under the
+    /// log's current head, with every device the log entitles. It keeps
+    /// the old group's epoch keys, so history still opens.
+    fn replace_group(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            self.idle(slot);
             return Ok(());
         };
-        let mut group = self.device.create_group(channel, at, readers.head)?;
-        let ch = self.channels.get_mut(&channel).expect("synced channel");
-        let previous = ch.group.take().expect("a group to replace");
+        let mut group = self.device.create_group(slot, at, readers.head)?;
+        let s = self.slots.get_mut(&slot).expect("synced slot");
+        let previous = s.group.take().expect("a group to replace");
         group.adopt_keys(previous.epoch_keys());
-        ch.previous = Some(previous);
-        ch.group = Some(group);
-        ch.unordered = true;
-        self.follow_log(channel)
+        s.previous = Some(previous);
+        s.group = Some(group);
+        s.unordered = true;
+        self.follow_log(slot)
     }
 
-    /// Starts a group at the channel's epoch `at` for a device that a
+    /// Starts a group at the slot's epoch `at` for a device that a
     /// replacing group left out, keeping the epoch keys it held.
-    fn restart_group(&mut self, channel: Id, at: u64) -> Result<(), ClientError> {
-        let Some(readers) = self.readers_with_me(channel) else {
-            self.idle(channel);
+    fn restart_group(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            self.idle(slot);
             return Ok(());
         };
-        let mut group = self.device.create_group(channel, at, readers.head)?;
-        let ch = self.channels.get_mut(&channel).expect("synced channel");
-        group.adopt_keys(std::mem::take(&mut ch.kept_keys));
-        ch.inherited = false;
-        ch.group = Some(group);
-        ch.unordered = true;
-        self.follow_log(channel)
+        let mut group = self.device.create_group(slot, at, readers.head)?;
+        let s = self.slots.get_mut(&slot).expect("synced slot");
+        group.adopt_keys(std::mem::take(&mut s.kept_keys));
+        s.inherited = false;
+        s.group = Some(group);
+        s.unordered = true;
+        self.follow_log(slot)
     }
 
-    /// Another device replaced the channel's group by `commit`: this device
+    /// Another device replaced the slot's group by `commit`: this device
     /// leaves its group, keeps its epoch keys, and joins the new one by that
     /// commit's welcome (or waits to be added).
-    fn group_replaced(&mut self, channel: Id, commit: &pb::GroupCommit) -> Result<(), ClientError> {
-        let ch = self.channels.get_mut(&channel).expect("synced channel");
-        if let Some(group) = ch.group.take() {
-            ch.kept_keys.extend(group.epoch_keys());
+    fn group_replaced(&mut self, slot: Id, commit: &pb::GroupCommit) -> Result<(), ClientError> {
+        let s = self.slots.get_mut(&slot).expect("synced slot");
+        if let Some(group) = s.group.take() {
+            s.kept_keys.extend(group.epoch_keys());
             group.delete(&self.device)?;
         }
-        ch.ready = false;
-        self.try_welcomes(channel, Candidate::of(commit).into_iter().collect());
+        self.unready(slot);
+        self.try_welcomes(slot, Candidate::of(commit).into_iter().collect());
         Ok(())
     }
 
-    /// Starts the channel's group here, committed under the log's current
-    /// head so the server orders it; another device starting it first wins.
-    fn start_group(&mut self, channel: Id) -> Result<(), ClientError> {
+    /// Starts the slot's group here, committed under the log's first entry
+    /// so the server orders it; another device starting it first wins.
+    fn start_group(&mut self, slot: Id) -> Result<(), ClientError> {
         let Some(first) = self.log.first() else {
-            self.idle(channel);
+            self.idle(slot);
             return Ok(());
         };
         let start = Head {
             sequence: 0,
             hash: entry_hash(first),
         };
-        let group = self.device.create_group(channel, 0, start)?;
-        let ch = self.channels.entry(channel).or_default();
-        ch.group = Some(group);
-        ch.unordered = true;
-        self.follow_log(channel)
+        let group = self.device.create_group(slot, 0, start)?;
+        let s = self.slots.entry(slot).or_default();
+        s.group = Some(group);
+        s.unordered = true;
+        self.follow_log(slot)
     }
 
-    fn try_welcomes(&mut self, channel: Id, mut candidates: Vec<Candidate>) {
+    fn try_welcomes(&mut self, slot: Id, mut candidates: Vec<Candidate>) {
         let Some(candidate) = candidates.pop() else {
-            let ch = self.channels.entry(channel).or_default();
-            let left_out = ch.group.is_none() && !ch.kept_keys.is_empty() && !ch.inherited;
+            let lead = self.lead(slot);
+            let s = self.slots.entry(slot).or_default();
+            let left_out = s.group.is_none() && !s.kept_keys.is_empty() && !s.inherited;
             // No other device may read here, so none will ever add this
             // one: an identity that was the channel's only reader moved
             // to new keys, say.
-            let alone = ch.group.is_none()
+            let alone = s.group.is_none()
                 && self
-                    .readers_with_me(channel)
+                    .readers_with_me(lead)
                     .is_some_and(|r| r.devices.len() == 1);
-            if (left_out || alone) && self.may_send(channel) {
+            if (left_out || alone) && self.may_commit(slot) {
                 // A group replaced this device's yet admits it nowhere, and
                 // perhaps no one, or no other device could ever add it:
-                // this device starts one, at the channel's epoch the next
-                // page gives.
-                self.channels.get_mut(&channel).expect("present").orphan = true;
+                // this device starts one, at the epoch the next page gives.
+                self.slots.get_mut(&slot).expect("present").orphan = true;
                 self.request(
                     Pending::Commits {
-                        channel,
+                        slot,
                         searching: false,
                     },
                     Request::GetCommits(pb::GetCommits {
                         group: 0,
-                        channel,
+                        channel: slot,
                         from_epoch: 0,
                         limit: 1,
                         call: false,
@@ -2678,19 +2760,19 @@ impl Engine {
             }
             // Not added yet: a member adds this device when it next brings
             // the group in step.
-            return self.idle(channel);
+            return self.idle(slot);
         };
         let epoch = candidate.epoch;
         self.request(
             Pending::Welcome {
-                channel,
+                slot,
                 candidate,
                 rest: candidates,
             },
             Request::GetWelcome(pb::GetWelcome {
                 group: 0,
                 open: false,
-                channel,
+                channel: slot,
                 epoch,
                 call: false,
             }),
@@ -2699,16 +2781,17 @@ impl Engine {
 
     fn welcome(
         &mut self,
-        channel: Id,
+        slot: Id,
         candidate: Candidate,
         rest: Vec<Candidate>,
         welcome: &[u8],
         tree: &[u8],
     ) -> Result<(), ClientError> {
+        let lead = self.lead(slot);
         let joined = {
             let this = &*self;
             this.device.join(welcome, tree, |head| {
-                this.readers_at(channel, head.sequence)
+                this.readers_at(lead, head.sequence)
                     .filter(|r| r.head == head)
                     .ok_or(EncryptionError::UnknownHead)
             })
@@ -2721,19 +2804,19 @@ impl Engine {
                 if group.epoch() != candidate.epoch + 1 || group.group_id() != candidate.group =>
             {
                 group.delete(&self.device)?;
-                self.try_welcomes(channel, rest);
+                self.try_welcomes(slot, rest);
             }
             Ok(mut group) => {
-                let ch = self.channels.entry(channel).or_default();
-                group.adopt_keys(std::mem::take(&mut ch.kept_keys));
-                ch.inherited = false;
-                ch.group = Some(group);
-                ch.unordered = false;
-                ch.busy = false;
+                let s = self.slots.entry(slot).or_default();
+                group.adopt_keys(std::mem::take(&mut s.kept_keys));
+                s.inherited = false;
+                s.group = Some(group);
+                s.unordered = false;
+                s.busy = false;
                 // Catch up with the commits after the one that added it.
-                self.sync_channel(channel);
+                self.sync_slot(slot);
             }
-            Err(_) => self.try_welcomes(channel, rest),
+            Err(_) => self.try_welcomes(slot, rest),
         }
         Ok(())
     }
@@ -2741,14 +2824,14 @@ impl Engine {
     /// With the group at the server's epoch: commits it to the log's
     /// readers if they changed, claiming key packages for devices to add;
     /// otherwise sends what is queued.
-    fn follow_log(&mut self, channel: Id) -> Result<(), ClientError> {
-        let Some(readers) = self.readers_with_me(channel) else {
-            self.idle(channel);
+    fn follow_log(&mut self, slot: Id) -> Result<(), ClientError> {
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            self.idle(slot);
             return Ok(());
         };
-        let newest = self.tracker.newest(channel).unwrap_or(0);
-        let ch = self.channels.get_mut(&channel).expect("synced channel");
-        let group = ch.group.as_ref().expect("a group to follow");
+        let newest = self.slot_newest(slot);
+        let s = self.slots.get_mut(&slot).expect("synced slot");
+        let group = s.group.as_ref().expect("a group to follow");
         let members: BTreeSet<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
         let now_ms = self.now_ms;
         let unclaimable = &self.unclaimable;
@@ -2765,18 +2848,18 @@ impl Engine {
             .collect();
         let extra = members.iter().any(|d| !readers.devices.contains_key(d));
         let behind = group.head().is_none_or(|h| h.sequence < newest);
-        if ch.unordered || extra || behind || !missing.is_empty() {
+        if s.unordered || extra || behind || !missing.is_empty() {
             if missing.is_empty() {
-                return self.commit(channel, &readers);
+                return self.commit(slot, &readers);
             }
-            ch.claims.clear();
+            s.claims.clear();
             for device in missing {
-                ch.claims.insert(device, None);
+                s.claims.insert(device, None);
             }
-            let devices: Vec<PublicKey> = ch.claims.keys().copied().collect();
+            let devices: Vec<PublicKey> = s.claims.keys().copied().collect();
             for device in devices {
                 self.request(
-                    Pending::Claim { channel, device },
+                    Pending::Claim { slot, device },
                     Request::ClaimKeyPackage(pb::ClaimKeyPackage {
                         device_key: device.to_vec(),
                         call: false,
@@ -2785,36 +2868,38 @@ impl Engine {
             }
             return Ok(());
         }
-        self.in_step(channel)
+        self.in_step(slot)
     }
 
     /// The group follows the log (as far as devices with packages go):
-    /// the channel is ready, its history loads, messages that waited open,
-    /// and queued texts go out.
-    fn in_step(&mut self, channel: Id) -> Result<(), ClientError> {
-        let ch = self.channels.get_mut(&channel).expect("synced channel");
-        if !ch.ready {
-            ch.ready = true;
-            self.events.push(Event::ChannelReady { channel });
-            self.request(
-                Pending::History { channel },
-                Request::GetHistory(pb::GetHistory {
-                    channel,
-                    before: 0,
-                    limit: HISTORY_PAGE,
-                }),
-            );
+    /// each channel it carries is ready, its history loads, messages that
+    /// waited open, and queued texts go out.
+    fn in_step(&mut self, slot: Id) -> Result<(), ClientError> {
+        for channel in self.slot_channels(slot) {
+            let ch = self.channels.entry(channel).or_default();
+            if !ch.ready {
+                ch.ready = true;
+                self.events.push(Event::ChannelReady { channel });
+                self.request(
+                    Pending::History { channel },
+                    Request::GetHistory(pb::GetHistory {
+                        channel,
+                        before: 0,
+                        limit: HISTORY_PAGE,
+                    }),
+                );
+            }
+            let early = std::mem::take(&mut self.channels.entry(channel).or_default().early);
+            for m in early {
+                self.arrived(m, false);
+            }
         }
-        let early = std::mem::take(&mut self.channels.get_mut(&channel).expect("present").early);
-        for m in early {
-            self.arrived(m, false);
-        }
-        self.send_next(channel)
+        self.send_next(slot)
     }
 
     fn claimed(
         &mut self,
-        channel: Id,
+        slot: Id,
         device: PublicKey,
         package: Option<Vec<u8>>,
     ) -> Result<(), ClientError> {
@@ -2822,42 +2907,42 @@ impl Engine {
             Some(_) => self.unclaimable.remove(&device),
             None => self.unclaimable.insert(device, self.now_ms),
         };
-        let ch = self.channels.entry(channel).or_default();
-        if let Some(slot) = ch.claims.get_mut(&device) {
+        let s = self.slots.entry(slot).or_default();
+        if let Some(claim) = s.claims.get_mut(&device) {
             // A device with no package left is added later.
-            *slot = Some(package.unwrap_or_default());
+            *claim = Some(package.unwrap_or_default());
         }
-        if ch.claims.values().any(Option::is_none) {
+        if s.claims.values().any(Option::is_none) {
             return Ok(());
         }
-        match self.readers_with_me(channel) {
-            Some(readers) => self.commit(channel, &readers),
+        match self.readers_with_me(self.lead(slot)) {
+            Some(readers) => self.commit(slot, &readers),
             None => {
-                self.idle(channel);
+                self.idle(slot);
                 Ok(())
             }
         }
     }
 
-    fn commit(&mut self, channel: Id, readers: &Readers) -> Result<(), ClientError> {
-        let ch = self.channels.get_mut(&channel).expect("synced channel");
-        let claims = std::mem::take(&mut ch.claims);
-        let group = ch.group.as_mut().expect("a group to commit");
+    fn commit(&mut self, slot: Id, readers: &Readers) -> Result<(), ClientError> {
+        let s = self.slots.get_mut(&slot).expect("synced slot");
+        let claims = std::mem::take(&mut s.claims);
+        let group = s.group.as_mut().expect("a group to commit");
         let epoch = group.epoch();
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
         // A group started here is committed even alone, so the server
         // orders it.
         match self
             .device
-            .reconcile(group, readers, &packages, ch.unordered)?
+            .reconcile(group, readers, &packages, s.unordered)?
         {
             Some(commit) => {
-                ch.sent_commit = Some(commit.commit.clone());
+                s.sent_commit = Some(commit.commit.clone());
                 self.request(
-                    Pending::Commit { channel },
+                    Pending::Commit { slot },
                     Request::SubmitCommit(pb::SubmitCommit {
                         group: 0,
-                        channel,
+                        channel: slot,
                         epoch,
                         commit: commit.commit,
                         welcome: commit.welcome.unwrap_or_default(),
@@ -2871,7 +2956,7 @@ impl Engine {
             // Nothing changes: the devices to add have no packages (a
             // listed device that never connected here); they are added
             // once they publish some.
-            None => self.in_step(channel),
+            None => self.in_step(slot),
         }
     }
 
@@ -2903,38 +2988,46 @@ impl Engine {
         }
     }
 
-    /// Seals and sends the oldest queued item, if the group is ready.
-    fn send_next(&mut self, channel: Id) -> Result<(), ClientError> {
+    /// Seals and sends the oldest item queued in a channel the slot
+    /// carries (the first such channel by id), if the group is ready.
+    fn send_next(&mut self, slot: Id) -> Result<(), ClientError> {
+        let queued = self
+            .slot_channels(slot)
+            .into_iter()
+            .find(|c| self.channels.get(c).is_some_and(|ch| !ch.outbox.is_empty()));
+        let has_group = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
+        let (true, Some(channel)) = (has_group, queued) else {
+            self.idle(slot);
+            return Ok(());
+        };
+        if self.slots[&slot].again {
+            self.idle(slot);
+            return Ok(());
+        }
         let gossip = self.log.last().cloned();
         let held = self.sending_held();
         let paused = self.paused_for_moderator(channel);
         let awaiting = self.awaiting_trust(channel);
-        let ch = self.channels.get_mut(&channel).expect("synced channel");
-        let (Some(group), Some(next)) = (&ch.group, ch.outbox.front()) else {
-            self.idle(channel);
-            return Ok(());
-        };
-        if ch.again {
-            self.idle(channel);
-            return Ok(());
-        }
+        let group = self.slots[&slot].group.as_ref().expect("checked above");
+        let ch = self.channels.get_mut(&channel).expect("checked above");
+        let next = ch.outbox.front().expect("checked above");
         if self.gossip.hiding {
             if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
                 self.give_up_files(&text);
                 self.fail(Some(channel), HIDING);
             }
-            return self.send_next(channel);
+            return self.send_next(slot);
         }
-        if paused && matches!(ch.outbox.front(), Some(Outgoing::Text(_))) {
+        if paused && matches!(next, Outgoing::Text(_)) {
             if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
                 self.give_up_files(&text);
             }
             self.fail(Some(channel), PAUSED);
-            return self.send_next(channel);
+            return self.send_next(slot);
         }
         if held || awaiting {
             // Sent once the server's state is settled.
-            self.idle(channel);
+            self.idle(slot);
             return Ok(());
         }
         let control = matches!(next, Outgoing::Control(_));
@@ -2962,7 +3055,7 @@ impl Engine {
                     self.give_up_files(&text);
                 }
                 self.fail(Some(channel), "That message is too long to send.");
-                return self.send_next(channel);
+                return self.send_next(slot);
             }
             Err(e) => return Err(e.into()),
         };
@@ -2988,11 +3081,13 @@ impl Engine {
     fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
         let channel = m.channel;
         let newest = self.tracker.newest(channel).unwrap_or(0);
+        let slot = self.slot_of(channel);
+        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
         let ch = self.channels.entry(channel).or_default();
         if ch.seen.contains(&m.id) {
             return;
         }
-        let Some(group) = &ch.group else {
+        let Some(group) = group else {
             keep_early(&mut ch.early, m);
             return self.sync_channel(channel);
         };
@@ -3064,8 +3159,10 @@ impl Engine {
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
+        let slot = self.slot_of(channel);
+        let group = self.slots.get_mut(&slot).and_then(|s| s.group.as_mut());
         let ch = self.channels.entry(channel).or_default();
-        let (Some(group), Some(readers)) = (&mut ch.group, readers) else {
+        let (Some(group), Some(readers)) = (group, readers) else {
             return;
         };
         match &opened.content.kind {
@@ -3113,8 +3210,11 @@ impl Engine {
         let may_read_history = self
             .current_readers(channel)
             .is_some_and(|r| r.history.contains(&me));
+        let slot = self.slot_of(channel);
+        let Some(group) = self.slots.get(&slot).and_then(|s| s.group.as_ref()) else {
+            return;
+        };
         let ch = self.channels.entry(channel).or_default();
-        let Some(group) = &ch.group else { return };
         let mut opened = Vec::new();
         // Some text was sealed before this device's oldest key, so only
         // another member's keyring opens it.
@@ -3191,8 +3291,10 @@ impl Engine {
                 self.keyring_content(channel, id, &request, newest);
             }
         }
+        let Some(group) = self.slots.get(&slot).and_then(|s| s.group.as_ref()) else {
+            return;
+        };
         let ch = self.channels.entry(channel).or_default();
-        let Some(group) = &ch.group else { return };
         if missing_older && may_read_history && !ch.asked_keyring {
             ch.asked_keyring = true;
             let oldest = group.epoch_keys().keys().next().copied();
@@ -3402,7 +3504,7 @@ mod tests {
             call: false,
         };
         e.request(
-            Pending::Commit { channel: 7 },
+            Pending::Commit { slot: 7 },
             Request::SubmitCommit(commit.clone()),
         );
         // A small one goes whole.
@@ -3412,7 +3514,7 @@ mod tests {
             ..commit.clone()
         };
         e.request(
-            Pending::Commit { channel: 8 },
+            Pending::Commit { slot: 8 },
             Request::SubmitCommit(small.clone()),
         );
         e.pump();
@@ -3453,7 +3555,7 @@ mod tests {
         assert!(e.take().0.is_empty(), "nothing more is sent at once");
         assert!(matches!(
             e.queue.front(),
-            Some((_, Pending::Commit { channel: 7 }, Request::SubmitCommit(c))) if *c == commit
+            Some((_, Pending::Commit { slot: 7 }, Request::SubmitCommit(c))) if *c == commit
         ));
         e.tick(T0 + RATE_LIMITED_WAIT_MS);
         let again = decode(e.take().0);
@@ -3477,7 +3579,7 @@ mod tests {
         assert_eq!(pb::SubmitCommit::decode(whole.as_slice()).unwrap(), commit);
         assert!(matches!(
             e.requests.get(&id),
-            Some((Pending::Commit { channel: 7 }, _))
+            Some((Pending::Commit { slot: 7 }, _))
         ));
     }
 
@@ -3496,7 +3598,7 @@ mod tests {
         };
         for channel in [7, 8] {
             e.request(
-                Pending::Commit { channel },
+                Pending::Commit { slot: channel },
                 Request::SubmitCommit(large(channel)),
             );
         }
@@ -3542,7 +3644,7 @@ mod tests {
     fn an_upload_in_parts_waits_longer_each_time_no_place_is_free() {
         let mut e = engine();
         e.request(
-            Pending::Commit { channel: 7 },
+            Pending::Commit { slot: 7 },
             Request::SubmitCommit(pb::SubmitCommit {
                 group: 0,
                 channel: 7,
