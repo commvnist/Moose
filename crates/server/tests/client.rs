@@ -2594,6 +2594,7 @@ async fn a_text_sent_before_a_pause_is_known_is_refused_once_it_is() {
 async fn group_epoch(client: &mut Client, channel: u64) -> u64 {
     let Ok(Reply::Commits(page)) = client
         .request(Request::GetCommits(pb::GetCommits {
+            group: 0,
             channel,
             from_epoch: 0,
             limit: 0,
@@ -2634,6 +2635,7 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
     };
     let reply = client
         .request(Request::SubmitCommit(pb::SubmitCommit {
+            group: 0,
             channel,
             epoch,
             commit,
@@ -2708,6 +2710,7 @@ async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
     assert!(commit.welcome.is_none());
     let reply = client
         .request(Request::SubmitCommit(pb::SubmitCommit {
+            group: 0,
             channel: general,
             epoch,
             commit: commit.commit,
@@ -2814,6 +2817,7 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
         .unwrap();
     let reply = client
         .request(Request::SubmitCommit(pb::SubmitCommit {
+            group: 0,
             channel: general,
             epoch,
             commit: commit.commit,
@@ -3436,6 +3440,7 @@ async fn a_removal_the_server_never_orders_makes_the_group_replaced() {
     let page = loop {
         let page = match admin
             .request(Request::GetCommits(pb::GetCommits {
+                group: 0,
                 channel: voice,
                 from_epoch: 0,
                 limit: 0,

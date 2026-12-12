@@ -144,6 +144,12 @@ impl Assignment {
             .map(|(_, group)| *group)
     }
 
+    /// The sequence of the entry that placed `channel` in the group it is
+    /// in now.
+    pub fn placed_at(&self, channel: Id) -> Option<u64> {
+        self.history.get(&channel)?.last().map(|(at, _)| *at)
+    }
+
     pub fn group(&self, group: Id) -> Option<&SharedGroup> {
         self.groups.get(&group)
     }
@@ -221,9 +227,6 @@ impl Assignment {
         for &channel in &updated {
             touched.insert(self.group_of[&channel]);
         }
-        for &group in &touched {
-            self.note(group, sequence, &mut out);
-        }
 
         // Classes to place: (readers, channels, the group they leave).
         let mut moving: Vec<([u8; 32], BTreeSet<Id>, Option<Id>)> = Vec::new();
@@ -232,6 +235,7 @@ impl Assignment {
                 for &group in &touched {
                     let g = self.groups.get_mut(&group).expect("touched groups stand");
                     g.readers = self.digests[&group];
+                    self.note(group, sequence, &mut out);
                 }
                 for &channel in &fresh {
                     moving.push((self.digests[&channel], BTreeSet::from([channel]), None));
@@ -262,6 +266,11 @@ impl Assignment {
                             g.channels.remove(channel);
                         }
                         moving.push((readers, channels, Some(group)));
+                    }
+                    // Committed again only for a change to a channel it
+                    // keeps: one that leaves ends its segment here alone.
+                    if g.channels.iter().any(|c| updated.contains(c)) {
+                        self.note(group, sequence, &mut out);
                     }
                 }
                 // New channels, by readers.
@@ -443,5 +452,18 @@ fn digest(readers: &Readers) -> [u8; 32] {
         hash.update(device.as_bytes());
         hash.update(owner.as_bytes());
     }
+    hash.finalize().into()
+}
+
+/// The key devices are ordered by to commit a change to `group` made at
+/// `head`, lowest first: the server lists the devices connected to it in
+/// this order, and a device it doesn't list waits by its place in this
+/// order among the group's leaves.
+pub fn committer_order(group: Id, head: u64, device: &crate::keys::PublicKey) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"comvoip.v1 committer");
+    hash.update(group.to_be_bytes());
+    hash.update(head.to_be_bytes());
+    hash.update(device.as_bytes());
     hash.finalize().into()
 }

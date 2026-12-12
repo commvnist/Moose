@@ -29,6 +29,9 @@ pub struct Config {
     /// which may be smaller (`COMMIT_PART_BYTES`, 8 MiB). Not read from
     /// the environment: clients split at that size.
     pub commit_part_bytes: usize,
+    /// How text channels are given MLS groups: one each, or one per set
+    /// of readers. Not read from the environment.
+    pub group_mode: comvoip_core::encryption::GroupMode,
     /// Where the web app runs; passkeys are bound to its host. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
@@ -155,6 +158,7 @@ impl Config {
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,
             commit_part_bytes: comvoip_proto::COMMIT_PART_BYTES,
+            group_mode: comvoip_core::encryption::GroupMode::PerChannel,
         })
     }
 }

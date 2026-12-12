@@ -318,6 +318,7 @@ impl Engine {
         self.request(
             Pending::CallCommits { channel },
             Request::GetCommits(pb::GetCommits {
+                group: 0,
                 channel,
                 from_epoch,
                 limit: 0,
@@ -616,6 +617,8 @@ impl Engine {
                 rest: candidates,
             },
             Request::GetWelcome(pb::GetWelcome {
+                group: 0,
+                open: false,
                 channel,
                 epoch,
                 call: true,
@@ -836,6 +839,7 @@ impl Engine {
                 self.request(
                     Pending::CallCommit { channel },
                     Request::SubmitCommit(pb::SubmitCommit {
+                        group: 0,
                         channel,
                         epoch,
                         commit: commit.commit,

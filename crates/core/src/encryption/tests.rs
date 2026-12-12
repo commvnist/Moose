@@ -2138,7 +2138,8 @@ fn channels_read_by_the_same_devices_share_a_group_and_split_when_one_is_hidden(
     );
     assert_eq!(change.placed, vec![placed(staff, Some(general), staff)]);
     assert_eq!(change.started, vec![staff]);
-    assert_eq!(change.changed, vec![general, staff]);
+    // general's group keeps its readers: only the new group needs a commit.
+    assert_eq!(change.changed, vec![staff]);
     let hid = a.log.state.head_sequence;
     assert_eq!(a.assignment.group_at(staff, hid - 1), Some(general));
     assert_eq!(a.assignment.group_at(staff, hid), Some(staff));

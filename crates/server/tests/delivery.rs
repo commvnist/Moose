@@ -69,6 +69,7 @@ impl Client {
 
     async fn commits(&mut self, channel: u64, from_epoch: u64) -> Result<pb::Commits, pb::Error> {
         let request = Request::GetCommits(pb::GetCommits {
+            group: 0,
             channel,
             from_epoch,
             limit: 0,
@@ -135,6 +136,8 @@ impl Client {
 
     async fn welcome(&mut self, channel: u64, epoch: u64) -> Result<pb::Welcome, pb::Error> {
         let request = Request::GetWelcome(pb::GetWelcome {
+            group: 0,
+            open: false,
             channel,
             epoch,
             call: false,
@@ -202,6 +205,7 @@ async fn commit_to(
         .unwrap()
         .expect("the group needs a commit");
     let submit = pb::SubmitCommit {
+        group: 0,
         channel,
         epoch: group.epoch(),
         commit: commit.commit,
@@ -599,6 +603,7 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
         .unwrap();
     owner_client
         .commit(pb::SubmitCommit {
+            group: 0,
             channel: general,
             epoch: 0,
             commit: commit.commit,
@@ -690,6 +695,7 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
             .unwrap()
             .commit;
         let commit = pb::SubmitCommit {
+            group: 0,
             channel,
             epoch: 0,
             commit,
@@ -843,6 +849,7 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     .unwrap();
     owner_client
         .commit(pb::SubmitCommit {
+            group: 0,
             channel,
             epoch: 1,
             commit: adding.commit,
@@ -866,6 +873,8 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     // The owner opens connections that ask for the welcome and never read.
     let welcome = || {
         Request::GetWelcome(pb::GetWelcome {
+            group: 0,
+            open: false,
             channel,
             epoch: 1,
             call: false,
@@ -913,6 +922,8 @@ async fn someone_who_is_no_member_is_refused_without_waiting_for_a_large_reply_s
     let stranger = Person::new();
     let (mut stranger_client, _) = Client::login(&server, &stranger).await;
     let asked = stranger_client.request(Request::GetWelcome(pb::GetWelcome {
+        group: 0,
+        open: false,
         channel,
         epoch: 0,
         call: false,
@@ -969,6 +980,7 @@ async fn a_member_stores_at_most_its_budget_of_commits_and_messages() {
         let welcome = vec![0; room.min(15 * 1024 * 1024 - commit.commit.len())];
         used += commit.commit.len() + welcome.len();
         let submit = pb::SubmitCommit {
+            group: 0,
             channel,
             epoch: group.epoch(),
             commit: commit.commit,
@@ -1444,6 +1456,7 @@ async fn a_group_is_replaced_only_by_a_new_group_starting_at_the_channels_epoch(
         (group, commit.commit)
     };
     let submit = |epoch: u64, commit: Vec<u8>| pb::SubmitCommit {
+        group: 0,
         channel,
         epoch,
         commit,
@@ -2285,6 +2298,7 @@ async fn a_commit_sent_in_parts_is_ordered_whole_by_members_holding_a_place_brie
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
     let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
     let commit = pb::SubmitCommit {
+        group: 0,
         channel,
         epoch: 1,
         commit: spare_commit(&me, &mut group, &readers),
@@ -2384,6 +2398,7 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
     // Under 32 MiB in all, but the welcome and the tree together would
     // make a reply past the frame.
     let submit = pb::SubmitCommit {
+        group: 0,
         channel,
         epoch: 1,
         commit,
@@ -2454,6 +2469,7 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
         .unwrap();
     let create_ms = started.elapsed().as_millis();
     let submit = pb::SubmitCommit {
+        group: 0,
         channel,
         epoch: group.epoch(),
         commit: commit.commit,
@@ -2489,4 +2505,385 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
         .join(&w.welcome, &w.tree, |_| Ok(readers.clone()))
         .unwrap();
     assert_eq!(bob_group.epoch(), group.epoch());
+}
+
+// -- Groups shared by readers ----------------------------------------------
+
+async fn segments(client: &mut Client, channel: u64) -> Vec<(u64, u64, u64, u64)> {
+    match client
+        .request(Request::GetSegments(pb::GetSegments { channel }))
+        .await
+        .unwrap()
+    {
+        Reply::Segments(s) => s
+            .segments
+            .iter()
+            .map(|s| (s.channel_start, s.group, s.group_start, s.ended_at_head))
+            .collect(),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+async fn claim(client: &mut Client, group: u64, head: u64) -> Result<u64, pb::Error> {
+    client
+        .request(Request::ClaimCommit(pb::ClaimCommit {
+            group,
+            head_sequence: head,
+        }))
+        .await
+        .map(|r| match r {
+            Reply::CommitLease(l) => l.expires_at,
+            other => panic!("unexpected reply {other:?}"),
+        })
+}
+
+fn text_channel(name: &str) -> Change {
+    Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text as i32,
+        name: name.into(),
+        ..Default::default()
+    })
+}
+
+fn hide(channel: u64) -> Change {
+    Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(channel)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            comvoip_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: comvoip_core::permissions::Permissions::VIEW_CHANNEL.0,
+    })
+}
+
+/// A commit starting `group_name`'s MLS group at its first epoch, for the
+/// readers of `channel` at the log's head, sent naming the group.
+async fn start_shared_group(
+    owner: &Person,
+    client: &mut Client,
+    group_name: u64,
+    channel: u64,
+    packages: &std::collections::BTreeMap<PublicKey, Vec<u8>>,
+) -> (Device, Group, u64) {
+    let me = device(owner);
+    let entries = client.entries().await.unwrap();
+    let head = entries.len() as u64 - 1;
+    let readers = readers_at(&entries, channel, head);
+    let mut group = me.create_group(group_name, 0, readers.head).unwrap();
+    let mut moved = readers.clone();
+    moved.head.sequence = head;
+    let commit = me
+        .reconcile(&mut group, &moved, &|d| packages.get(d).cloned(), true)
+        .unwrap()
+        .expect("a first commit");
+    let submit = pb::SubmitCommit {
+        group: group_name,
+        channel,
+        epoch: 0,
+        commit: commit.commit,
+        welcome: commit.welcome.unwrap_or_default(),
+        head_sequence: head,
+        call: false,
+        tree: commit.tree.unwrap_or_default(),
+    };
+    assert_eq!(client.commit(submit).await.unwrap(), 1);
+    group.merge_own_commit(&me).unwrap();
+    (me, group, head)
+}
+
+#[tokio::test]
+async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_segment() {
+    let (server, owner, mut client) = founded_with(|c| {
+        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+    })
+    .await;
+    let general = client
+        .submit_change(&owner.identity, text_channel("general"))
+        .await;
+    let random = client
+        .submit_change(&owner.identity, text_channel("random"))
+        .await;
+    let (bob, _bob_client) = joined(&server, &owner, &mut client, b"bob").await;
+    let packages = [(bob.device.public(), device(&bob).key_package().unwrap())].into();
+    // Both open to everyone: one group, named by general, carries both.
+    let (me, mut group, _) =
+        start_shared_group(&owner, &mut client, general, general, &packages).await;
+    assert_eq!(
+        segments(&mut client, random).await,
+        vec![(1, general, 1, 0)]
+    );
+    client.send(random, 1, b"sealed".to_vec()).await.unwrap();
+    let groups = match client
+        .request(Request::GetGroups(pb::GetGroups {}))
+        .await
+        .unwrap()
+    {
+        Reply::Groups(g) => g.groups,
+        other => panic!("unexpected reply {other:?}"),
+    };
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        (groups[0].group, groups[0].channels.clone()),
+        (general, vec![general, random])
+    );
+
+    // Hiding random moves it to a group of its own: until that group's
+    // first commit, a message there is behind, at any epoch.
+    let moved = client.submit_change(&owner.identity, hide(random)).await;
+    let behind = client
+        .send(random, 1, b"sealed".to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&behind), ErrorCode::GroupBehind);
+    client.send(general, 1, b"sealed".to_vec()).await.unwrap();
+    // general's group moves on to epoch 2 meanwhile: random's last epoch
+    // there.
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, general, moved);
+    let commit = spare_commit(&me, &mut group, &readers);
+    let submit = pb::SubmitCommit {
+        group: general,
+        channel: general,
+        epoch: 1,
+        commit,
+        welcome: vec![],
+        head_sequence: moved,
+        call: false,
+        tree: vec![],
+    };
+    assert_eq!(client.commit(submit).await.unwrap(), 2);
+
+    // The commit that starts it starts random's next segment, one channel
+    // epoch past its last in general's group; the old one ends at the move.
+    start_shared_group(&owner, &mut client, random, random, &Default::default()).await;
+    assert_eq!(
+        segments(&mut client, random).await,
+        vec![(1, general, 1, moved), (3, random, 1, 0)]
+    );
+    let stale = client
+        .send(random, 2, b"sealed".to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&stale), ErrorCode::StaleEpoch);
+    client.send(random, 3, b"sealed".to_vec()).await.unwrap();
+    client.send(general, 2, b"sealed".to_vec()).await.unwrap();
+    // general's group stands as it was.
+    assert_eq!(
+        segments(&mut client, general).await,
+        vec![(1, general, 1, 0)]
+    );
+}
+
+#[tokio::test]
+async fn a_group_whose_named_channel_is_deleted_still_orders_its_other_channel_after_the_sweep() {
+    let (server, owner, mut client) = founded_with(|c| {
+        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+    })
+    .await;
+    let general = client
+        .submit_change(&owner.identity, text_channel("general"))
+        .await;
+    let random = client
+        .submit_change(&owner.identity, text_channel("random"))
+        .await;
+    let (me, mut group, _) =
+        start_shared_group(&owner, &mut client, general, general, &Default::default()).await;
+    client
+        .submit_change(
+            &owner.identity,
+            Change::DeleteChannel(pb::DeleteChannel { channel: general }),
+        )
+        .await;
+    server
+        .app
+        .delivery
+        .expire(&server.app.community)
+        .await
+        .unwrap();
+    client.send(random, 1, b"sealed".to_vec()).await.unwrap();
+    // A commit to the group, sent from random, still names general's group.
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, random, entries.len() as u64 - 1);
+    let commit = spare_commit(&me, &mut group, &readers);
+    let accepted = client
+        .commit(pb::SubmitCommit {
+            group: 0,
+            channel: random,
+            epoch: 1,
+            commit,
+            welcome: vec![],
+            head_sequence: readers.head.sequence,
+            call: false,
+            tree: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(accepted, 2);
+    client.send(random, 2, b"sealed".to_vec()).await.unwrap();
+    let page = client.commits(random, 0).await.unwrap();
+    assert_eq!((page.epoch, page.commits.len()), (2, 2));
+    assert!(page.commits.iter().all(|c| c.group == general));
+}
+
+#[tokio::test]
+async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
+    let (bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
+    let head_now = owner_client.head().await.sequence;
+    assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
+    // Asked again by its holder, it is renewed; by anyone else, refused.
+    assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
+    let err = claim(&mut bob_client, channel, head_now).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    // The holder's commit ends it.
+    let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
+    let commit = spare_commit(&me, &mut group, &readers);
+    owner_client
+        .commit(pb::SubmitCommit {
+            group: 0,
+            channel,
+            epoch: 1,
+            commit,
+            welcome: vec![],
+            head_sequence: head_now,
+            call: false,
+            tree: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(claim(&mut bob_client, channel, head_now).await.is_ok());
+    let err = claim(&mut owner_client, channel, head_now)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    // A lapsed claim is anyone's.
+    sqlx::query("UPDATE commit_leases SET expires_at = 0")
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
+    // Someone who can't read the group can't claim it.
+    let hidden = owner_client
+        .submit_change(&owner.identity, text_channel("staff"))
+        .await;
+    owner_client
+        .submit_change(&owner.identity, hide(hidden))
+        .await;
+    let err = claim(&mut bob_client, hidden, head_now).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    drop(bob);
+}
+
+#[tokio::test]
+async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_send() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _me, _group, _head) = channel_with_group(&owner, &mut owner_client).await;
+    let (bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
+    let (carol, mut carol_client) = joined(&server, &owner, &mut owner_client, b"carol").await;
+    // Carol may read but not send there.
+    owner_client
+        .submit_change(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(channel)),
+                subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
+                allow: 0,
+                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+            }),
+        )
+        .await;
+    // Dave joins: the change to the channel's readers is ranked among the
+    // devices connected here that read it before and after and may send:
+    // never Dave, never Carol.
+    let (dave, mut dave_client) = joined(&server, &owner, &mut owner_client, b"dave").await;
+    let head = owner_client.head().await.sequence;
+    let ranked = owner_client
+        .event_where(|e| match e {
+            pb::event::Event::GroupBehind(g) if g.head_sequence == head => Some(g),
+            _ => None,
+        })
+        .await;
+    assert_eq!((ranked.group, ranked.channel), (channel, channel));
+    let mut expected = [owner.device.public(), bob.device.public()];
+    expected.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+    let expected: Vec<Vec<u8>> = expected.iter().map(|d| d.to_vec()).collect();
+    assert_eq!(ranked.ranked, expected);
+    // Every reader is told the same order, the joiner too.
+    for c in [&mut bob_client, &mut carol_client, &mut dave_client] {
+        let told = c
+            .event_where(|e| match e {
+                pb::event::Event::GroupBehind(g) if g.head_sequence == head => Some(g),
+                _ => None,
+            })
+            .await;
+        assert_eq!(told.ranked, expected);
+    }
+    // A reader not connected here isn't ranked.
+    drop(bob_client);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"erin"))
+        .await;
+    let erin = Person::new();
+    let (mut erin_client, _) = Client::login(&server, &erin).await;
+    let entry = erin_client
+        .entry(&erin.identity, join(&erin, b"erin"))
+        .await;
+    let head = erin_client.submit(entry).await.unwrap().sequence;
+    let ranked = owner_client
+        .event_where(|e| match e {
+            pb::event::Event::GroupBehind(g) if g.head_sequence == head => Some(g),
+            _ => None,
+        })
+        .await;
+    let mut expected = [owner.device.public(), dave.device.public()];
+    expected.sort_by_key(|d| comvoip_core::encryption::committer_order(channel, head, d));
+    let expected: Vec<Vec<u8>> = expected.iter().map(|d| d.to_vec()).collect();
+    assert_eq!(ranked.ranked, expected);
+}
+
+#[tokio::test]
+async fn a_welcome_for_a_channel_shown_now_is_served_while_other_welcomes_wait() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut owner_client).await;
+    let (bob, mut first) = joined(&server, &owner, &mut owner_client, b"bob").await;
+    let (mut second, _) = Client::login(&server, &bob).await;
+    // Every large reply in use.
+    let held = server
+        .app
+        .large_replies
+        .clone()
+        .acquire_many_owned(16)
+        .await
+        .unwrap();
+    let ask = |open| {
+        Request::GetWelcome(pb::GetWelcome {
+            channel,
+            epoch: 99,
+            call: false,
+            group: 0,
+            open,
+        })
+    };
+    // Events still arrive meanwhile; only the reply waits.
+    async fn response(client: &mut Client) -> pb::Response {
+        loop {
+            if let Frame::Response(r) = client.frame().await {
+                return r;
+            }
+        }
+    }
+    send_only(&mut first, ask(false)).await;
+    let waiting =
+        tokio::time::timeout(std::time::Duration::from_millis(500), response(&mut first)).await;
+    assert!(
+        waiting.is_err(),
+        "answered while every slot was held: {waiting:?}"
+    );
+    let shown = second.request(ask(true)).await.unwrap_err();
+    assert_eq!(code(&shown), ErrorCode::NotFound);
+    drop(held);
+    let answered = response(&mut first).await;
+    assert_eq!(answered.request_id, 9_999);
 }

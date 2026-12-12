@@ -61,6 +61,48 @@ impl Drop for AssemblySlot {
     }
 }
 
+/// The spaces a connection opened (the community from the start), each
+/// counted as connected for its device while the connection lasts.
+struct Opened {
+    events: Arc<crate::bus::Events>,
+    device: PublicKey,
+    spaces: std::collections::HashSet<u64>,
+}
+
+impl Opened {
+    fn new(events: Arc<crate::bus::Events>, device: PublicKey) -> Self {
+        let mut opened = Opened {
+            events,
+            device,
+            spaces: std::collections::HashSet::new(),
+        };
+        opened.open(0);
+        opened
+    }
+
+    fn open(&mut self, space: u64) {
+        if self.spaces.insert(space) {
+            self.events.device_opened(space, self.device);
+        }
+    }
+
+    fn contains(&self, space: &u64) -> bool {
+        self.spaces.contains(space)
+    }
+
+    fn len(&self) -> usize {
+        self.spaces.len()
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        for &space in &self.spaces {
+            self.events.device_closed(space, self.device);
+        }
+    }
+}
+
 /// A commit arriving in parts on one connection (`SubmitCommitPart`).
 struct Assembly {
     space: u64,
@@ -234,8 +276,20 @@ impl LargeReply {
         })
     }
 
-    async fn acquire(mut self) -> Result<Self, &'static str> {
-        let permit = self.app.large_replies.clone().acquire_owned().await;
+    /// Waits for a server-wide permit. A welcome for a channel the app
+    /// shows now (`open`) may also take one of the few kept for those, so
+    /// it isn't queued behind every other device's welcomes.
+    async fn acquire(mut self, open: bool) -> Result<Self, &'static str> {
+        let large = self.app.large_replies.clone();
+        let permit = if open {
+            let reserved = self.app.open_replies.clone();
+            tokio::select! {
+                p = large.acquire_owned() => p,
+                p = reserved.acquire_owned() => p,
+            }
+        } else {
+            large.acquire_owned().await
+        };
         self._permit = Some(permit.map_err(|_| "server stopping")?);
         Ok(self)
     }
@@ -494,7 +548,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     tokio::pin!(idle);
     // The spaces whose events this connection gets: the community, and
     // each conversation opened since.
-    let mut opened = std::collections::HashSet::from([0u64]);
+    let mut opened = Opened::new(app.events.clone(), session.device);
     let mut assembly: Option<Assembly> = None;
     loop {
         let due = assembly.as_ref().map(|a| a.due);
@@ -572,7 +626,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                         let e = ApiError::new(ErrorCode::RateLimited, "Too many conversations open at once on this connection.");
                         to.error(request.request_id, &e, "open spaces")
                     } else {
-                        opened.insert(request.space);
+                        opened.open(request.space);
                         let ready = pb::Ready {
                             session: session_id.to_vec(),
                             member: community.is_member(&session.identity).await,
@@ -593,8 +647,9 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     Some(Request::GetCommits(_) | Request::GetWelcome(_))
                         if community.is_member(&session.identity).await =>
                     {
+                        let open = matches!(&request.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
                         match LargeReply::reserve(&app, session.identity) {
-                            Some(slot) => Some(slot.acquire().await?),
+                            Some(slot) => Some(slot.acquire(open).await?),
                             None => {
                                 let busy = ApiError::new(
                                     ErrorCode::RateLimited,
@@ -871,6 +926,29 @@ async fn handle(
             Ok(welcome) => to.reply(id, Reply::Welcome(welcome)),
             Err(f) => to.failure(id, f),
         },
+        Request::ClaimCommit(c) => match app
+            .delivery
+            .claim_commit(community, session, &c, now_seconds())
+            .await
+        {
+            Ok(lease) => to.reply(id, Reply::CommitLease(lease)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetSegments(g) => match app.delivery.segments(community, session, &g).await {
+            Ok(segments) => to.reply(id, Reply::Segments(segments)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetGroups(_) => {
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "groups by non-member");
+            }
+            let (groups, _) = community.groups().await;
+            let groups = groups
+                .into_iter()
+                .map(|(group, channels)| pb::GroupChannels { group, channels })
+                .collect();
+            to.reply(id, Reply::Groups(pb::Groups { groups }))
+        }
         Request::GetHistory(h) => match app.delivery.history(community, session, &h).await {
             Ok(messages) => to.reply(id, Reply::Messages(messages)),
             Err(f) => to.failure(id, f),

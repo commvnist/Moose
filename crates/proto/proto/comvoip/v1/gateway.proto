@@ -47,6 +47,9 @@ message ClientFrame {
     CreateUpload create_upload = 31;
     RemoveUpload remove_upload = 32;
     SubmitCommitPart submit_commit_part = 33;
+    ClaimCommit claim_commit = 34;
+    GetSegments get_segments = 35;
+    GetGroups get_groups = 36;
   }
 }
 
@@ -214,6 +217,10 @@ message SubmitCommit {
   // devices join with (a welcome carries none inside). Empty when the
   // commit adds no one. Commit, welcome and tree ≤ 32 MiB together.
   bytes tree = 7;
+  // The text channels' group the commit moves (its framing names it),
+  // which must hold `channel` now; 0: `channel`'s group. A channel group's
+  // `epoch` counts the group's epochs. Ignored for a call group.
+  uint64 group = 8;
 }
 
 // A piece of an encoded SubmitCommit too large for one frame (16 MiB),
@@ -245,6 +252,9 @@ message GetCommits {
   uint64 from_epoch = 2;
   uint32 limit = 3;
   bool call = 4;              // the call group's, for devices that may join the call
+  // A group of text channels standing now, for a device that reads its
+  // channels (`channel` is then ignored); 0: `channel`'s group.
+  uint64 group = 5;
 }
 
 // A commit as the server orders it. Its welcome, which carries the whole
@@ -257,6 +267,7 @@ message GroupCommit {
   uint64 head_sequence = 5;
   bool has_welcome = 6;
   bool call = 7;
+  uint64 group = 8;         // the group of text channels it moves
 }
 
 // The welcome of the commit that started at `epoch`. NOT_FOUND when that
@@ -265,6 +276,10 @@ message GetWelcome {
   uint64 channel = 1;
   uint64 epoch = 2;
   bool call = 3;
+  uint64 group = 4; // as for GetCommits
+  // The app shows one of the group's channels now: served ahead of other
+  // welcomes while the server is busy serving them.
+  bool open = 5;
 }
 
 // The welcome cut to the asking device's own entries (those sealed to
@@ -286,6 +301,7 @@ message CommitOrdered {
   // A call group's commit: sent to the devices that may join the call,
   // not to every reader.
   bool call = 5;
+  uint64 group = 6; // the group of text channels it moves
 }
 
 message Commits {
@@ -361,8 +377,63 @@ message ClaimKeyringRequest {
 // its group must be committed at `head_sequence` before messages there are
 // accepted.
 message GroupBehind {
-  uint64 channel = 1;
+  uint64 channel = 1;          // one of the group's channels
   uint64 head_sequence = 2;
+  uint64 group = 3;            // the group of text channels
+  // Up to 8 devices connected to the process sending this that can commit
+  // the change (readers of the group before and after the entry, allowed
+  // to send in one of its channels), in the order they try: the first
+  // commits at once, the one at index r once 10 s + 3 s × r pass with no
+  // commit. A device not listed waits 10 s + 3 s × its rank by
+  // SHA-256("comvoip.v1 committer" || group || head || device key) among
+  // the group's leaves, the same order this list follows.
+  repeated bytes ranked = 4;
+}
+
+// Before committing a change to a group of text channels: takes the
+// change for 60 s, so no other device computes it meanwhile. ALREADY_DONE
+// while another device holds it (its message says when it lapses); the
+// holder's commit, or the server's refusal of it, ends the lease. For a
+// device that reads the group's channels and may send in one.
+message ClaimCommit {
+  uint64 group = 1;
+  uint64 head_sequence = 2;
+}
+
+message CommitLease {
+  uint64 expires_at = 1; // unix seconds
+}
+
+// A text channel's segments: the groups its epochs ran in, oldest first.
+// The channel's epoch at group epoch g in a segment is
+// channel_start + (g - group_start). For a device that reads the channel.
+message GetSegments {
+  uint64 channel = 1;
+}
+
+message Segment {
+  uint64 channel_start = 1;
+  uint64 group = 2;
+  uint64 group_start = 3;
+  uint64 ended_at_head = 4; // 0 while current
+}
+
+message Segments {
+  repeated Segment segments = 1;
+}
+
+// Each group of text channels standing now with its channels, for a
+// device that starts replaying the log part way and so can't name them.
+// For members.
+message GetGroups {}
+
+message GroupChannels {
+  uint64 group = 1;
+  repeated uint64 channels = 2;
+}
+
+message Groups {
+  repeated GroupChannels groups = 1;
 }
 
 message Response {
@@ -387,6 +458,9 @@ message Response {
     VoiceToken voice_token = 25;
     Voice voice = 26;
     UploadReady upload_ready = 27;
+    CommitLease commit_lease = 28;
+    Segments segments = 29;
+    Groups groups = 30;
   }
 }
 

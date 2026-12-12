@@ -93,6 +93,7 @@ fn reconcile(me: &Device, group: &mut Group, readers: &Readers, others: &[&Devic
 
 fn submit(channel: u64, epoch: u64, commit: &Commit, head: u64, call: bool) -> Request {
     Request::SubmitCommit(pb::SubmitCommit {
+        group: 0,
         channel,
         epoch,
         commit: commit.commit.clone(),
@@ -106,6 +107,7 @@ fn submit(channel: u64, epoch: u64, commit: &Commit, head: u64, call: bool) -> R
 async fn commits(client: &mut Client, channel: u64, call: bool) -> Result<pb::Commits, pb::Error> {
     client
         .request(Request::GetCommits(pb::GetCommits {
+            group: 0,
             channel,
             from_epoch: 0,
             limit: 0,
@@ -121,6 +123,8 @@ async fn commits(client: &mut Client, channel: u64, call: bool) -> Result<pb::Co
 async fn welcome(client: &mut Client, channel: u64, epoch: u64) -> Result<pb::Welcome, pb::Error> {
     client
         .request(Request::GetWelcome(pb::GetWelcome {
+            group: 0,
+            open: false,
             channel,
             epoch,
             call: true,
@@ -265,9 +269,10 @@ async fn a_call_groups_commits_are_ordered_from_and_told_to_only_members_who_may
         ErrorCode::NotPermitted
     );
 
-    // The channel's own group is untouched by the call's.
-    let channel_page = commits(&mut owner_client, lounge, false).await.unwrap();
-    assert_eq!((channel_page.epoch, channel_page.commits.len()), (0, 0));
+    // A voice channel has no group of its own for messages: its call's
+    // commits never pass for one.
+    let err = commits(&mut owner_client, lounge, false).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotPermitted as i32);
 }
 
 #[tokio::test]

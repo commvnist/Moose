@@ -2369,6 +2369,7 @@ impl Engine {
                 searching: false,
             },
             Request::GetCommits(pb::GetCommits {
+                group: 0,
                 channel,
                 from_epoch,
                 limit: 0,
@@ -2412,6 +2413,7 @@ impl Engine {
                         searching: true,
                     },
                     Request::GetCommits(pb::GetCommits {
+                        group: 0,
                         channel,
                         from_epoch: page.epoch - WELCOME_SEARCH,
                         limit: 0,
@@ -2527,6 +2529,7 @@ impl Engine {
                     searching: false,
                 },
                 Request::GetCommits(pb::GetCommits {
+                    group: 0,
                     channel,
                     from_epoch: epoch,
                     limit: 0,
@@ -2656,6 +2659,7 @@ impl Engine {
                         searching: false,
                     },
                     Request::GetCommits(pb::GetCommits {
+                        group: 0,
                         channel,
                         from_epoch: 0,
                         limit: 1,
@@ -2676,6 +2680,8 @@ impl Engine {
                 rest: candidates,
             },
             Request::GetWelcome(pb::GetWelcome {
+                group: 0,
+                open: false,
                 channel,
                 epoch,
                 call: false,
@@ -2842,6 +2848,7 @@ impl Engine {
                 self.request(
                     Pending::Commit { channel },
                     Request::SubmitCommit(pb::SubmitCommit {
+                        group: 0,
                         channel,
                         epoch,
                         commit: commit.commit,
@@ -3377,6 +3384,7 @@ mod tests {
     fn a_commit_too_large_for_a_frame_goes_in_parts_one_at_a_time() {
         let mut e = engine();
         let commit = pb::SubmitCommit {
+            group: 0,
             channel: 7,
             epoch: 3,
             commit: vec![1; 100],
@@ -3469,6 +3477,7 @@ mod tests {
     fn a_second_commit_in_parts_waits_until_the_first_has_sent_its_last_part() {
         let mut e = engine();
         let large = |channel| pb::SubmitCommit {
+            group: 0,
             channel,
             epoch: 3,
             commit: vec![1; 100],
@@ -3527,6 +3536,7 @@ mod tests {
         e.request(
             Pending::Commit { channel: 7 },
             Request::SubmitCommit(pb::SubmitCommit {
+                group: 0,
                 channel: 7,
                 epoch: 3,
                 commit: vec![1; 100],

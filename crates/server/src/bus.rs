@@ -83,6 +83,13 @@ const HEADER: usize = 1 + 16 + 8;
 /// shares the community with other processes, to theirs.
 pub struct Events {
     local: broadcast::Sender<Arc<Outgoing>>,
+    /// How spaces loaded in this process give text channels groups.
+    group_mode: std::sync::OnceLock<comvoip_core::encryption::GroupMode>,
+    /// Devices with a connection to this process that opened each space,
+    /// counted per connection: who a `GroupBehind` here may rank.
+    connected: std::sync::Mutex<
+        std::collections::HashMap<u64, std::collections::HashMap<PublicKey, usize>>,
+    >,
     /// Bumped when connections must reconnect to catch up.
     resets: watch::Sender<u64>,
     shared: Option<Shared>,
@@ -106,9 +113,59 @@ impl Events {
         let (resets, _) = watch::channel(0);
         Self {
             local,
+            group_mode: std::sync::OnceLock::new(),
+            connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             resets,
             shared,
         }
+    }
+
+    /// Sets how spaces loaded from now on give text channels groups; once,
+    /// before any is loaded. Per channel when never set.
+    pub fn set_group_mode(&self, mode: comvoip_core::encryption::GroupMode) {
+        let _ = self.group_mode.set(mode);
+    }
+
+    pub fn group_mode(&self) -> comvoip_core::encryption::GroupMode {
+        self.group_mode
+            .get()
+            .copied()
+            .unwrap_or(comvoip_core::encryption::GroupMode::PerChannel)
+    }
+
+    /// A connection to this process opened `space` as `device`.
+    pub fn device_opened(&self, space: u64, device: PublicKey) {
+        let mut connected = self.connected.lock().expect("connected lock");
+        *connected
+            .entry(space)
+            .or_default()
+            .entry(device)
+            .or_default() += 1;
+    }
+
+    /// A connection that opened `space` as `device` closed.
+    pub fn device_closed(&self, space: u64, device: PublicKey) {
+        let mut connected = self.connected.lock().expect("connected lock");
+        if let Some(devices) = connected.get_mut(&space) {
+            if let Some(count) = devices.get_mut(&device) {
+                *count -= 1;
+                if *count == 0 {
+                    devices.remove(&device);
+                }
+            }
+            if devices.is_empty() {
+                connected.remove(&space);
+            }
+        }
+    }
+
+    /// Whether a connection to this process has `space` open as `device`.
+    pub fn is_connected(&self, space: u64, device: &PublicKey) -> bool {
+        self.connected
+            .lock()
+            .expect("connected lock")
+            .get(&space)
+            .is_some_and(|d| d.contains_key(device))
     }
 
     /// Whether other processes serve this community too.

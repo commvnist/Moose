@@ -143,6 +143,7 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
             .unwrap()
             .expect("a commit adding the batch");
         let request = Request::SubmitCommit(pb::SubmitCommit {
+            group: 0,
             channel: general,
             epoch: group.epoch(),
             commit: commit.commit,

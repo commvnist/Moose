@@ -11,7 +11,7 @@
 use std::net::IpAddr;
 
 use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
-use comvoip_core::encryption::{ReaderTracker, Readers};
+use comvoip_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
 use comvoip_core::identity::KnownIdentity;
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message;
@@ -33,6 +33,75 @@ pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
 const BAN_PREFIX_DAYS: i32 = 30;
 const CLAIM_TOKEN: &str = "claim_token_sha256";
+/// The most devices one `GroupBehind` ranks.
+const RANKED: usize = 8;
+
+/// A log's readers and groups, as it replays.
+struct Views {
+    tracker: ReaderTracker,
+    groups: Assignment,
+}
+
+impl Views {
+    fn new(mode: GroupMode) -> Self {
+        Views {
+            tracker: ReaderTracker::default(),
+            groups: Assignment::new(mode),
+        }
+    }
+
+    /// Takes in one more entry; returns the groups it left behind, each
+    /// with the readers its channels had before the entry.
+    fn observe(&mut self, state: &Community, effect: &Effect) -> Vec<(Id, Option<Readers>)> {
+        // Who read each group before: kept only for an entry that can
+        // change readers, one reader set per group.
+        let before: std::collections::BTreeMap<Id, Readers> = match effect {
+            Effect::None | Effect::MessageDeleted { .. } => Default::default(),
+            _ => self
+                .groups
+                .groups()
+                .iter()
+                .filter_map(|(&name, g)| {
+                    let channel = g.channels.first()?;
+                    Some((name, self.tracker.readers.get(channel)?.clone()))
+                })
+                .collect(),
+        };
+        let was: std::collections::BTreeMap<Id, Id> = if before.is_empty() {
+            Default::default()
+        } else {
+            self.groups
+                .groups()
+                .iter()
+                .flat_map(|(&name, g)| g.channels.iter().map(move |&c| (c, name)))
+                .collect()
+        };
+        let changed = self.tracker.observe(state, effect, &|_| None);
+        let change = self.groups.update(state, &self.tracker, &changed);
+        change
+            .changed
+            .into_iter()
+            .map(|group| {
+                // The readers its channels had: those of the group any of
+                // them was in, which held equal readers.
+                let earlier = self.groups.group(group).and_then(|g| {
+                    g.channels
+                        .iter()
+                        .find_map(|c| was.get(c))
+                        .and_then(|old| before.get(old).cloned())
+                });
+                (group, earlier)
+            })
+            .collect()
+    }
+}
+
+/// A group of text channels as it stands.
+pub struct GroupView {
+    pub channels: std::collections::BTreeSet<Id>,
+    pub newest: u64,
+    pub readers: Readers,
+}
 
 pub struct CommunityService {
     pool: PgPool,
@@ -43,10 +112,10 @@ pub struct CommunityService {
     /// space, the only one that may found it, and the kind it was made for.
     creator: Option<(PublicKey, pb::SpaceKind)>,
     state: RwLock<Option<Community>>,
-    /// Who may read each channel, and the newest entry that changed it.
-    /// Written only under the state's write lock, so it never runs ahead
-    /// of or behind the state for long.
-    views: std::sync::RwLock<ReaderTracker>,
+    /// Who may read each channel, the newest entry that changed it, and
+    /// each text channel's group. Written only under the state's write
+    /// lock, so it never runs ahead of or behind the state for long.
+    views: std::sync::RwLock<Views>,
     events: Arc<Events>,
     /// Set, under the state's write lock, once the sweep deleted this
     /// space; a request that still holds the service finds it gone.
@@ -139,13 +208,13 @@ impl CommunityService {
         space: u64,
         creator: Option<(PublicKey, pb::SpaceKind)>,
     ) -> Result<Self, ServerError> {
-        let (state, tracker) = replay(&pool, space).await?;
+        let (state, views) = replay(&pool, space, events.group_mode()).await?;
         Ok(Self {
             pool,
             space,
             creator,
             state: RwLock::new(state),
-            views: std::sync::RwLock::new(tracker),
+            views: std::sync::RwLock::new(views),
             events,
             deleted: std::sync::atomic::AtomicBool::new(false),
             purged: std::sync::atomic::AtomicBool::new(false),
@@ -229,6 +298,8 @@ impl CommunityService {
         for delete in [
             "DELETE FROM messages WHERE space = $1",
             "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM group_segments WHERE space = $1",
+            "DELETE FROM commit_leases WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
@@ -251,24 +322,73 @@ impl CommunityService {
     }
 
     /// Takes in a state after one more entry and announces, to each
-    /// channel's new readers, that its group must be committed at this
-    /// head before messages there open.
+    /// group's new readers, that it must be committed at this head before
+    /// messages in its channels open, ranking who commits it.
     fn track(&self, state: &Community, effect: &Effect) {
         let mut views = self.views.write().expect("views lock");
-        for channel in views.observe(state, effect, &|_| None) {
-            let Some(readers) = views.readers.get(&channel) else {
+        let now = crate::gateway::now_seconds();
+        for (group, before) in views.observe(state, effect) {
+            let Some(g) = views.groups.group(group) else {
                 continue;
             };
-            // Every process derives this from the log itself.
+            let Some(readers) = views.groups.readers(&views.tracker, group) else {
+                continue;
+            };
+            let ranked = self.rank(state, group, &g.channels, readers, before.as_ref(), now);
+            // Every process derives this from the log itself, ranking the
+            // devices connected to it.
             self.events.send_here(Outgoing::to_readers(
                 self.space,
                 readers,
                 pb::event::Event::GroupBehind(pb::GroupBehind {
-                    channel,
+                    channel: g.channels.first().copied().unwrap_or(group),
                     head_sequence: state.head_sequence,
+                    group,
+                    ranked,
                 }),
             ));
         }
+    }
+
+    /// Up to [`RANKED`] devices connected to this process that can commit
+    /// a change to `group`: readers before (`before`; None: none could) and
+    /// after, allowed to send in one of its channels, in committer order.
+    fn rank(
+        &self,
+        state: &Community,
+        group: Id,
+        channels: &std::collections::BTreeSet<Id>,
+        readers: &Readers,
+        before: Option<&Readers>,
+        now: u64,
+    ) -> Vec<Vec<u8>> {
+        // A group whose channels no one read before (a new channel's) may
+        // be started by any of its readers.
+        let before = before.unwrap_or(readers);
+        let mut candidates: Vec<([u8; 32], PublicKey, PublicKey)> = readers
+            .devices
+            .iter()
+            .filter(|(device, owner)| before.devices.get(device) == Some(owner))
+            .filter(|(device, _)| self.events.is_connected(self.space, device))
+            .map(|(device, owner)| {
+                let order =
+                    comvoip_core::encryption::committer_order(group, state.head_sequence, device);
+                (order, *device, *owner)
+            })
+            .collect();
+        candidates.sort_unstable();
+        candidates
+            .into_iter()
+            .filter(|(_, _, owner)| {
+                channels.iter().any(|&c| {
+                    state
+                        .channel_permissions(owner, c, now)
+                        .contains(comvoip_core::permissions::Permissions::SEND_MESSAGES)
+                })
+            })
+            .take(RANKED)
+            .map(|(_, device, _)| device.to_vec())
+            .collect()
     }
 
     /// Tells the readers of each channel `device` may read that it can be
@@ -277,14 +397,19 @@ impl CommunityService {
     /// added at once rather than at their next change.
     pub fn announce_device(&self, device: &PublicKey) {
         let views = self.views.read().expect("views lock");
-        for (&channel, readers) in &views.readers {
+        for (&group, g) in views.groups.groups() {
+            let Some(readers) = views.groups.readers(&views.tracker, group) else {
+                continue;
+            };
             if readers.devices.contains_key(device) {
                 self.events.send(Outgoing::to_readers(
                     self.space,
                     readers,
                     pb::event::Event::GroupBehind(pb::GroupBehind {
-                        channel,
-                        head_sequence: views.newest(channel).unwrap_or(0),
+                        channel: g.channels.first().copied().unwrap_or(group),
+                        head_sequence: g.newest,
+                        group,
+                        ranked: Vec::new(),
                     }),
                 ));
             }
@@ -350,6 +475,8 @@ impl CommunityService {
         for delete in [
             "DELETE FROM messages WHERE space = $1",
             "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM group_segments WHERE space = $1",
+            "DELETE FROM commit_leases WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
@@ -444,6 +571,7 @@ impl CommunityService {
         self.views
             .read()
             .expect("views lock")
+            .tracker
             .readers
             .get(&channel)
             .cloned()
@@ -454,6 +582,7 @@ impl CommunityService {
         self.views
             .read()
             .expect("views lock")
+            .tracker
             .readers
             .get(&channel)
             .is_some_and(|r| r.devices.contains_key(device))
@@ -462,7 +591,56 @@ impl CommunityService {
     /// The sequence of the newest entry that changed who may read a
     /// channel: its group must be committed at least there.
     pub fn newest_change(&self, channel: Id) -> Option<u64> {
-        self.views.read().expect("views lock").newest(channel)
+        self.views
+            .read()
+            .expect("views lock")
+            .tracker
+            .newest(channel)
+    }
+
+    /// The group `channel` is in now, if it is a text channel.
+    pub fn group_of(&self, channel: Id) -> Option<Id> {
+        self.views
+            .read()
+            .expect("views lock")
+            .groups
+            .group_of(channel)
+    }
+
+    /// A group standing now: its channels, the newest entry its commits
+    /// must carry, and its readers.
+    pub fn group(&self, group: Id) -> Option<GroupView> {
+        let views = self.views.read().expect("views lock");
+        let g = views.groups.group(group)?;
+        Some(GroupView {
+            channels: g.channels.clone(),
+            newest: g.newest,
+            readers: views.groups.readers(&views.tracker, group)?.clone(),
+        })
+    }
+
+    /// When `channel` was placed in the group it is in now.
+    pub fn placed_at(&self, channel: Id) -> Option<u64> {
+        self.views
+            .read()
+            .expect("views lock")
+            .groups
+            .placed_at(channel)
+    }
+
+    /// Every group standing now with its channels, and the head they stand
+    /// at.
+    pub async fn groups(&self) -> (Vec<(Id, Vec<Id>)>, u64) {
+        let guard = self.state.read().await;
+        let head = guard.as_ref().map_or(0, |c| c.head_sequence);
+        let views = self.views.read().expect("views lock");
+        let groups = views
+            .groups
+            .groups()
+            .iter()
+            .map(|(&name, g)| (name, g.channels.iter().copied().collect()))
+            .collect();
+        (groups, head)
     }
 
     /// A member's permissions in a channel at `now`.
@@ -1305,15 +1483,16 @@ async fn record_presence(
 async fn replay(
     pool: &PgPool,
     space: u64,
-) -> Result<(Option<Community>, ReaderTracker), ServerError> {
+    mode: GroupMode,
+) -> Result<(Option<Community>, Views), ServerError> {
     let rows: Vec<Vec<u8>> =
         sqlx::query_scalar("SELECT entry FROM governance_log WHERE space = $1 ORDER BY sequence")
             .bind(space as i64)
             .fetch_all(pool)
             .await?;
-    let mut tracker = ReaderTracker::default();
+    let mut views = Views::new(mode);
     let Some((first, rest)) = rows.split_first() else {
-        return Ok((None, tracker));
+        return Ok((None, views));
     };
     let decode =
         |b: &Vec<u8>| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()));
@@ -1321,14 +1500,14 @@ async fn replay(
         ServerError::Corrupt(format!("stored entry {index} does not replay: {e}"))
     };
     let (mut community, applied) = Community::found(&decode(first)?).map_err(|e| corrupt(0, e))?;
-    tracker.observe(&community, &applied.effect, &|_| None);
+    views.observe(&community, &applied.effect);
     for (index, row) in rest.iter().enumerate() {
         let applied = community
             .apply(&decode(row)?)
             .map_err(|e| corrupt(index + 1, e))?;
-        tracker.observe(&community, &applied.effect, &|_| None);
+        views.observe(&community, &applied.effect);
     }
-    Ok((Some(community), tracker))
+    Ok((Some(community), views))
 }
 
 fn gone() -> ApiError {

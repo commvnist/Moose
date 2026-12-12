@@ -139,6 +139,8 @@ const EVENTS: usize = 1024;
 
 /// Large replies at once: 16 of up to 16 MiB each.
 const LARGE_REPLIES: usize = 16;
+/// Large replies kept for welcomes of channels shown now.
+const OPEN_REPLIES: usize = 4;
 /// Commits a process assembles from parts at once.
 const ASSEMBLING: usize = 4;
 /// Large replies one member may have waiting or in flight, so no member
@@ -156,6 +158,9 @@ pub struct App {
     /// Replies that may each approach the 16 MiB frame limit (commits,
     /// welcomes) being built or sent at once, server-wide.
     pub large_replies: Arc<tokio::sync::Semaphore>,
+    /// Kept for welcomes of channels the app shows now (`GetWelcome.open`),
+    /// beside `large_replies`.
+    pub open_replies: Arc<tokio::sync::Semaphore>,
     /// Places for assembling a commit sent in parts: each holds up to
     /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
     /// more than 128 MiB.
@@ -229,6 +234,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         }
         None => (None, bus::Events::local(EVENTS)),
     };
+    events.set_group_mode(config.group_mode);
     let community = CommunityService::load(pool.clone(), events.clone()).await?;
     let claim_token = if community.is_founded().await {
         None
@@ -253,6 +259,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         spaces,
         delivery,
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
+        open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
