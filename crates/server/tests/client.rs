@@ -98,6 +98,9 @@ struct Double {
     ignore_commits_of: Option<u64>,
     /// Commits to channel groups the device sent to the server.
     commits: usize,
+    /// Requests for channel groups' commits are refused NOT_PERMITTED
+    /// without reaching the server.
+    refuse_commits: bool,
 }
 
 impl Double {
@@ -252,6 +255,15 @@ impl Peer {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
                 Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
+                Some(Request::GetCommits(_)) if self.double.refuse_commits => {
+                    self.engine
+                        .receive(
+                            &refuse(ErrorCode::NotPermitted).encode_to_vec(),
+                            self.clock(),
+                        )
+                        .unwrap();
+                    continue;
+                }
                 Some(Request::GetCommits(g))
                     if self.double.ignore_commits_of == Some(g.channel) =>
                 {
@@ -4167,4 +4179,27 @@ async fn a_channel_merging_into_a_group_a_member_is_not_in_waits_for_that_member
             .collect();
         assert!(failed.is_empty(), "{failed:?}");
     }
+}
+
+#[tokio::test]
+async fn a_server_that_keeps_refusing_a_shared_groups_commits_is_told_not_asked_without_end() {
+    let (server, owner, mut owner_peer, general, _random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    bob_peer.double.refuse_commits = true;
+    let entries_before = bob_peer.double.entries_asked;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("news")).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.channel_after("news").await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
+    let failed = bob_peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Failed { .. }))
+        .count();
+    assert!(failed > 0, "the standing refusal is told");
+    let fetched = bob_peer.double.entries_asked - entries_before;
+    assert!(fetched <= 4, "entries fetched {fetched} times");
 }

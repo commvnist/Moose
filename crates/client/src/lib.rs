@@ -36,8 +36,9 @@ use comvoip_proto::v1::{
     response::Result as Reply, server_frame::Frame,
 };
 
-/// The first pause (ms) before asking again for the groups' names after a
-/// refusal; it doubles with each refusal, up to the most.
+/// Half the pause (ms) before asking again for the groups' names after the
+/// first refusal (2 s); the pause doubles with each refusal in a row, up to
+/// NAMES_RETRY_MAX_MS.
 const NAMES_RETRY_MS: u64 = 1_000;
 const NAMES_RETRY_MAX_MS: u64 = 60_000;
 /// Refusals in a row after which the person is told.
@@ -501,6 +502,10 @@ struct Slot {
     /// it: until a commit names that entry or a later one, no device holds
     /// the group, and one that may send in it starts it.
     started_at: Option<u64>,
+    /// With shared groups: the log head at which the server last refused
+    /// this group's commits or segments. A refusal is taken as this device
+    /// being behind once per head; a second at the same head is told.
+    refused_at: Option<u64>,
 }
 
 /// A channel's messages: what waits to be sent, and what was shown.
@@ -1823,11 +1828,7 @@ impl Engine {
             }
             Pending::Commits { slot, .. } => {
                 self.idle(slot);
-                if self.behind_on_groups(code) {
-                    self.fetch_entries();
-                } else {
-                    self.fail(Some(self.lead(slot)), e.message);
-                }
+                self.group_refused(slot, code, e.message);
             }
             Pending::History { channel } => {
                 if let Some(slot) = self.slot_of(channel) {
@@ -1904,11 +1905,7 @@ impl Engine {
             }
             Pending::Segments { slot } => {
                 self.idle(slot);
-                if self.behind_on_groups(code) {
-                    self.fetch_entries();
-                } else {
-                    self.fail(Some(self.lead(slot)), e.message);
-                }
+                self.group_refused(slot, code, e.message);
             }
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
@@ -1961,6 +1958,9 @@ impl Engine {
         });
         if ready.member {
             self.fetch_entries();
+            // A pause left from before the connection dropped would ask a
+            // second time.
+            self.names_retry_at = None;
             self.ask_names();
             return;
         }
@@ -2919,6 +2919,22 @@ impl Engine {
     /// stands before this device does.
     fn behind_on_groups(&self, code: ErrorCode) -> bool {
         self.shared() && matches!(code, ErrorCode::NotPermitted | ErrorCode::NotFound)
+    }
+
+    /// A refusal of a group's commits or segments: caught up from once per
+    /// log head where it may mean this device is behind, else told, so a
+    /// refusal that stands doesn't send requests without end unseen.
+    fn group_refused(&mut self, slot: Id, code: ErrorCode, message: String) {
+        let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        let first = self
+            .slots
+            .get_mut(&slot)
+            .is_none_or(|s| s.refused_at.replace(head) != Some(head));
+        if first && self.behind_on_groups(code) {
+            self.fetch_entries();
+        } else {
+            self.fail(Some(self.lead(slot)), message);
+        }
     }
 
     /// Whether this device may send in `channel`.
