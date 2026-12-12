@@ -51,11 +51,18 @@ impl Views {
     }
 
     /// Takes in one more entry; returns the groups it left behind, each
-    /// with the readers its channels had before the entry.
-    fn observe(&mut self, state: &Community, effect: &Effect) -> Vec<(Id, Option<Readers>)> {
+    /// with the readers its channels had before the entry when `live` (a
+    /// replay at start-up ranks no one, so it keeps none).
+    fn observe(
+        &mut self,
+        state: &Community,
+        effect: &Effect,
+        live: bool,
+    ) -> Vec<(Id, Option<Readers>)> {
         // Who read each group before: kept only for an entry that can
         // change readers, one reader set per group.
         let before: std::collections::BTreeMap<Id, Readers> = match effect {
+            _ if !live => Default::default(),
             Effect::None | Effect::MessageDeleted { .. } => Default::default(),
             _ => self
                 .groups
@@ -327,7 +334,7 @@ impl CommunityService {
     fn track(&self, state: &Community, effect: &Effect) {
         let mut views = self.views.write().expect("views lock");
         let now = crate::gateway::now_seconds();
-        for (group, before) in views.observe(state, effect) {
+        for (group, before) in views.observe(state, effect, true) {
             let Some(g) = views.groups.group(group) else {
                 continue;
             };
@@ -1500,12 +1507,12 @@ async fn replay(
         ServerError::Corrupt(format!("stored entry {index} does not replay: {e}"))
     };
     let (mut community, applied) = Community::found(&decode(first)?).map_err(|e| corrupt(0, e))?;
-    views.observe(&community, &applied.effect);
+    views.observe(&community, &applied.effect, false);
     for (index, row) in rest.iter().enumerate() {
         let applied = community
             .apply(&decode(row)?)
             .map_err(|e| corrupt(index + 1, e))?;
-        views.observe(&community, &applied.effect);
+        views.observe(&community, &applied.effect, false);
     }
     Ok((Some(community), views))
 }

@@ -320,6 +320,33 @@ impl Delivery {
         c: &pb::SubmitCommit,
         now: u64,
     ) -> Result<pb::CommitAccepted, Failure> {
+        let result = self.order_commit(community, session, c, now).await;
+        if result.is_err() && !c.call {
+            // A refused commit ends its sender's lease on the change, so the
+            // next device need not wait the lease out.
+            if let Some(group) = named_group(community, c.channel, c.group)
+                && let Err(e) = sqlx::query(
+                    "DELETE FROM commit_leases WHERE space = $1 AND group_name = $2 AND device_key = $3",
+                )
+                .bind(sp(community))
+                .bind(i(group))
+                .bind(session.device.as_bytes().as_slice())
+                .execute(&self.pool)
+                .await
+            {
+                tracing::warn!(error = ?e, group, "ending the lease of a refused commit failed");
+            }
+        }
+        result
+    }
+
+    async fn order_commit(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        c: &pb::SubmitCommit,
+        now: u64,
+    ) -> Result<pb::CommitAccepted, Failure> {
         let _gate = community.write_gate().await?;
         if c.commit.is_empty()
             || c.commit.len() + c.welcome.len() + c.tree.len() > MAX_COMMIT_BYTES
@@ -523,7 +550,8 @@ impl Delivery {
     /// carry: a channel placed in the group at or before `head` whose
     /// current segment is in another group, or in this group before a
     /// replacement (`frame_start` past `start`), or that has none. The
-    /// segment before it ends at the entry that placed the channel.
+    /// segment before it ends at the entry that placed the channel, or for
+    /// a replacement at the head the replacing commit names.
     #[allow(clippy::too_many_arguments)]
     async fn record_segments(
         &self,
@@ -565,6 +593,10 @@ impl Delivery {
                         .map_err(ServerError::from)?
                     };
                     let last = channel_start + u(old_epoch.unwrap_or(0)).saturating_sub(old_start);
+                    // A channel that moved left at the entry that moved it;
+                    // one whose group is replaced was used in the old group
+                    // until the replacing commit's head.
+                    let ended = if old_group == group { head } else { placed };
                     sqlx::query(
                         "UPDATE group_segments SET ended_at_head = $4
                          WHERE space = $1 AND channel = $2 AND channel_start = $3",
@@ -572,7 +604,7 @@ impl Delivery {
                     .bind(space)
                     .bind(i(channel))
                     .bind(i(channel_start))
-                    .bind(i(placed))
+                    .bind(i(ended))
                     .execute(&mut *tx)
                     .await
                     .map_err(ServerError::from)?;
@@ -617,14 +649,24 @@ impl Delivery {
         if !may || !view.readers.devices.contains_key(&session.device) {
             return Err(ApiError::not_permitted().into());
         }
+        let log_head = community.head().await.map_or(0, |h| h.sequence);
+        if c.head_sequence < view.newest || c.head_sequence > log_head {
+            return Err(ApiError::new(
+                ErrorCode::StaleHead,
+                "That isn't the change this group needs now. The app will catch up and try again.",
+            )
+            .into());
+        }
         let expires_at = now + COMMIT_LEASE_SECONDS;
-        // Taken when none is held, the holder's lapsed, or the asker holds it.
+        // Taken when none is held or the holder's lapsed. The holder asking
+        // again keeps its lease as it is: a lease is never stretched past
+        // its 60 s, so no device can hold a change for good.
         let taken: Option<i64> = sqlx::query_scalar(
             "INSERT INTO commit_leases (space, group_name, head_sequence, device_key, expires_at)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (space, group_name) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
                  device_key = EXCLUDED.device_key, expires_at = EXCLUDED.expires_at
-             WHERE commit_leases.expires_at <= $6 OR commit_leases.device_key = EXCLUDED.device_key
+             WHERE commit_leases.expires_at <= $6
              RETURNING expires_at",
         )
         .bind(sp(community))
@@ -639,15 +681,21 @@ impl Delivery {
         if taken.is_some() {
             return Ok(pb::CommitLease { expires_at });
         }
-        let held: Option<i64> = sqlx::query_scalar(
-            "SELECT expires_at FROM commit_leases WHERE space = $1 AND group_name = $2",
+        let held: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT expires_at, device_key FROM commit_leases WHERE space = $1 AND group_name = $2",
         )
         .bind(sp(community))
         .bind(i(c.group))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        let lapses = u(held.unwrap_or(0));
+        let (lapses, holder) = held.unwrap_or_default();
+        if holder == session.device.as_bytes() {
+            return Ok(pb::CommitLease {
+                expires_at: u(lapses),
+            });
+        }
+        let lapses = u(lapses);
         Err(ApiError::new(
             ErrorCode::AlreadyDone,
             format!("Another device is making this change; its claim lapses at {lapses}."),
@@ -1193,25 +1241,39 @@ impl Delivery {
         // for deleted.
         let (channels, head) = community.channel_ids().await;
         let channels: Vec<i64> = channels.into_iter().map(i).collect();
+        // Every text channel that ever held a message has segments, so the
+        // deleted ones are found there rather than by scanning messages.
+        let gone: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT channel FROM group_segments
+             WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
+        )
+        .bind(&channels)
+        .bind(i(head))
+        .bind(sp(community))
+        .fetch_all(&self.pool)
+        .await?;
         for delete in [
-            "DELETE FROM messages WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
-            "DELETE FROM group_segments WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
+            "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)",
+            "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
         ] {
             sqlx::query(delete)
-                .bind(&channels)
-                .bind(i(head))
+                .bind(&gone)
                 .bind(sp(community))
                 .execute(&self.pool)
                 .await?;
         }
-        // A group goes once no channel belongs to it (deleting the channel
-        // it is named by alone keeps it) and no channel's current segment
-        // is still in it. A group started after the names were read was
+        // A group's commits go once no channel belongs to it (deleting the
+        // channel it is named by alone keeps them) and no channel's current
+        // segment is still in it. Its row stays, so a group given the same
+        // name later starts at the epoch this one reached and never reuses
+        // an MLS group id. A group started after the names were read was
         // committed under a later head, so it is never taken for gone.
         let (groups, head) = community.groups().await;
         let names: Vec<i64> = groups.into_iter().map(|(name, _)| i(name)).collect();
         sqlx::query(
-            "DELETE FROM groups g WHERE g.space = $3 AND g.channel <> ALL($1) AND g.head_sequence <= $2
+            "DELETE FROM group_commits c USING groups g
+             WHERE c.space = g.space AND c.channel = g.channel
+             AND g.space = $3 AND g.channel <> ALL($1) AND g.head_sequence <= $2
              AND NOT EXISTS (SELECT 1 FROM group_segments s WHERE s.space = g.space
                              AND s.group_name = g.channel AND s.ended_at_head IS NULL)",
         )

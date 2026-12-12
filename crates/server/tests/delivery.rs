@@ -757,10 +757,13 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
         }
     };
     assert_eq!(per_channel("groups", next).await, 1, "a new channel kept");
-    for table in ["messages", "groups", "group_commits"] {
+    for table in ["messages", "group_commits"] {
         assert_eq!(per_channel(table, channels[0]).await, 1, "{table} kept");
         assert_eq!(per_channel(table, channels[1]).await, 0, "{table} dropped");
     }
+    // A deleted channel's group row stays, so its name never starts a
+    // group at an epoch already used.
+    assert_eq!(per_channel("groups", channels[1]).await, 1, "groups kept");
     let packages = "SELECT count(*) FROM key_packages WHERE device_key = $1";
     assert_eq!(count(packages, carol.device.public().to_vec()).await, 0);
     assert_eq!(count(packages, owner.device.public().to_vec()).await, 1);
@@ -2556,6 +2559,17 @@ fn hide(channel: u64) -> Change {
     })
 }
 
+fn show(channel: u64) -> Change {
+    Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(channel)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            comvoip_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: 0,
+    })
+}
+
 /// A commit starting `group_name`'s MLS group at its first epoch, for the
 /// readers of `channel` at the log's head, sent naming the group.
 async fn start_shared_group(
@@ -2726,14 +2740,152 @@ async fn a_group_whose_named_channel_is_deleted_still_orders_its_other_channel_a
 }
 
 #[tokio::test]
+async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped() {
+    let (server, owner, mut client) = founded_with(|c| {
+        c.group_mode = comvoip_core::encryption::GroupMode::Shared;
+    })
+    .await;
+    let general = client
+        .submit_change(&owner.identity, text_channel("general"))
+        .await;
+    let random = client
+        .submit_change(&owner.identity, text_channel("random"))
+        .await;
+    // Bob reads general but, once it is hidden, not random.
+    let (bob, _bob_client) = joined(&server, &owner, &mut client, b"bob").await;
+    let packages = [(bob.device.public(), device(&bob).key_package().unwrap())].into();
+    let (me, mut group, _) =
+        start_shared_group(&owner, &mut client, general, general, &packages).await;
+    // Hidden, random gets a group of its own, named by it.
+    client.submit_change(&owner.identity, hide(random)).await;
+    start_shared_group(&owner, &mut client, random, random, &Default::default()).await;
+    // Shown again, it merges back into general's group, and its own
+    // group is gone once general's group carries it.
+    let shown = client.submit_change(&owner.identity, show(random)).await;
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, general, shown);
+    let commit = spare_commit(&me, &mut group, &readers);
+    let merged = pb::SubmitCommit {
+        group: general,
+        channel: general,
+        epoch: 1,
+        commit,
+        welcome: vec![],
+        head_sequence: shown,
+        call: false,
+        tree: vec![],
+    };
+    assert_eq!(client.commit(merged).await.unwrap(), 2);
+    server
+        .app
+        .delivery
+        .expire(&server.app.community)
+        .await
+        .unwrap();
+    let kept: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT channel, epoch FROM groups WHERE channel = $1")
+            .bind(random as i64)
+            .fetch_all(&server.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, vec![(random as i64, 1)]);
+    let commits: i64 = sqlx::query_scalar("SELECT count(*) FROM group_commits WHERE channel = $1")
+        .bind(random as i64)
+        .fetch_one(&server.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(commits, 0);
+
+    // Hidden again, random's group takes its old name, so it starts at
+    // the epoch the old group reached: never again at MLS group id
+    // (random, 0).
+    let hidden = client.submit_change(&owner.identity, hide(random)).await;
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, random, hidden);
+    let first = |start: u64| {
+        let mut group = me.create_group(random, start, readers.head).unwrap();
+        let mut moved = readers.clone();
+        moved.head.sequence = hidden;
+        let commit = me
+            .reconcile(&mut group, &moved, &|_| None, true)
+            .unwrap()
+            .unwrap();
+        pb::SubmitCommit {
+            group: random,
+            channel: random,
+            epoch: start,
+            commit: commit.commit,
+            welcome: vec![],
+            head_sequence: hidden,
+            call: false,
+            tree: commit.tree.unwrap_or_default(),
+        }
+    };
+    let err = client.commit(first(0)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleEpoch);
+    assert_eq!(client.commit(first(1)).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, me, old, _) = channel_with_group(&owner, &mut client).await;
+    // A message after a later entry, in the group about to be replaced.
+    let later = client
+        .submit_change(&owner.identity, text_channel("other"))
+        .await;
+    let at = old.epoch();
+    client.send(channel, at, b"sealed".to_vec()).await.unwrap();
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, channel, later);
+    let mut group = me.create_group(channel, at, readers.head).unwrap();
+    let commit = me
+        .reconcile(&mut group, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    let replacing = pb::SubmitCommit {
+        group: 0,
+        channel,
+        epoch: at,
+        commit: commit.commit,
+        welcome: vec![],
+        head_sequence: later,
+        call: false,
+        tree: commit.tree.unwrap_or_default(),
+    };
+    assert_eq!(client.commit(replacing).await.unwrap(), at + 1);
+    assert_eq!(
+        segments(&mut client, channel).await,
+        vec![(1, channel, 1, later), (at + 1, channel, at + 1, 0)]
+    );
+}
+
+#[tokio::test]
 async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
     let (bob, mut bob_client) = joined(&server, &owner, &mut owner_client, b"bob").await;
     let head_now = owner_client.head().await.sequence;
+    // Only the change the group needs now can be claimed.
+    let err = claim(&mut owner_client, channel, head_now - 1)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleHead);
     assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
-    // Asked again by its holder, it is renewed; by anyone else, refused.
-    assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
+    // Asked again by its holder, it is the same lease, never stretched;
+    // by anyone else, refused.
+    sqlx::query("UPDATE commit_leases SET expires_at = expires_at - 30")
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    let held: i64 = sqlx::query_scalar("SELECT expires_at FROM commit_leases")
+        .fetch_one(&server.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        claim(&mut owner_client, channel, head_now).await.unwrap(),
+        held as u64
+    );
     let err = claim(&mut bob_client, channel, head_now).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::AlreadyDone);
     // The holder's commit ends it.
@@ -2757,6 +2909,27 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::AlreadyDone);
+    // So does a refusal of the holder's commit.
+    let refused = bob_client
+        .commit(pb::SubmitCommit {
+            group: 0,
+            channel,
+            epoch: 2,
+            commit: b"not a commit".to_vec(),
+            welcome: vec![],
+            head_sequence: head_now,
+            call: false,
+            tree: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Malformed);
+    assert!(claim(&mut owner_client, channel, head_now).await.is_ok());
+    sqlx::query("UPDATE commit_leases SET expires_at = 0")
+        .execute(&server.app.pool)
+        .await
+        .unwrap();
+    assert!(claim(&mut bob_client, channel, head_now).await.is_ok());
     // A lapsed claim is anyone's.
     sqlx::query("UPDATE commit_leases SET expires_at = 0")
         .execute(&server.app.pool)
@@ -2821,7 +2994,11 @@ async fn a_change_is_ranked_among_connected_readers_before_and_after_who_may_sen
     }
     // A reader not connected here isn't ranked.
     drop(bob_client);
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let gone = std::time::Instant::now();
+    while server.app.events.is_connected(0, &bob.device.public()) {
+        assert!(gone.elapsed() < std::time::Duration::from_secs(5));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     owner_client
         .submit_change(&owner.identity, invite(b"erin"))
         .await;
