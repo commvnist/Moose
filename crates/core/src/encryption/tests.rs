@@ -710,7 +710,7 @@ fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
     assert_eq!(group.members().len(), 2);
 }
 
-/// `cargo test --release -p comvoip-core benchmark -- --ignored --nocapture`
+/// `cargo test --release -p comvoip-core benchmark_3000_leaves -- --ignored --nocapture`
 #[test]
 #[ignore = "takes minutes; run by hand with --release"]
 fn benchmark_3000_leaves() {
@@ -1464,15 +1464,20 @@ fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Ch
 
 #[test]
 fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
-    let (owner, bob, mut carol, dave) =
-        (Person::new(), Person::new(), Person::new(), Person::new());
+    let (owner, bob, mut carol, dave, erin) = (
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+    );
     let mut log = Log::found(&owner);
     let mut tracker = ReaderTracker::default();
     tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
     let general = log.channel(&owner);
     tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
     let code = |p: &Person| p.id().to_vec();
-    for p in [&bob, &carol, &dave] {
+    for p in [&bob, &carol, &dave, &erin] {
         track(
             &mut log,
             &mut tracker,
@@ -1591,6 +1596,109 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             .contains_key(&rotated.device_key())
     );
     track(&mut log, &mut tracker, &dave, Change::Leave(pb::Leave {}));
+
+    // A role that lets its holders into the staff channel, given to Erin,
+    // then a device added to her identity, then the role taken away.
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateRole(pb::CreateRole {
+            name: "staff".into(),
+            permissions: Permissions::SEND_MESSAGES.0,
+            ..Default::default()
+        }),
+    );
+    let role = log.state.head_sequence;
+    let allow_role = |target: pb::set_overwrite::Target, allow: Permissions| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(target),
+            subject: Some(pb::set_overwrite::Subject::Role(role)),
+            allow: allow.0,
+            deny: 0,
+        })
+    };
+    let set_roles = |roles: Vec<Id>| {
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: erin.id().to_vec(),
+            roles,
+        })
+    };
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        allow_role(
+            pb::set_overwrite::Target::Channel(staff),
+            Permissions::VIEW_CHANNEL,
+        ),
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
+    let phone = SigningKey::generate().public();
+    let certificate = issue_device_certificate(&erin.identity, phone, "Phone", 2);
+    let listing = crate::identity::next_document(&erin.identity, &erin.document(), |c| {
+        crate::identity::add_device(c, &certificate)
+    })
+    .unwrap();
+    track(
+        &mut log,
+        &mut tracker,
+        &erin,
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(listing),
+        }),
+    );
+    assert_eq!(
+        tracker.readers[&staff].devices.get(&phone),
+        Some(&erin.id())
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![]));
+
+    // A category whose overwrites reach only its synced channels, and a
+    // channel moved into it.
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateCategory(pb::CreateCategory {
+            name: "private".into(),
+            position: 0,
+        }),
+    );
+    let category = log.state.head_sequence;
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: "inside".into(),
+            category,
+            ..Default::default()
+        }),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Category(category)),
+            subject: Some(pb::set_overwrite::Subject::Role(crate::community::EVERYONE)),
+            allow: 0,
+            deny: Permissions::VIEW_CHANNEL.0,
+        }),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::EditChannel(pb::EditChannel {
+            channel: general,
+            category: Some(category),
+            synced_with_category: Some(true),
+            ..Default::default()
+        }),
+    );
     track(
         &mut log,
         &mut tracker,

@@ -1549,12 +1549,12 @@ fn replay_benchmark_a_year_of_a_1000_member_community() {
     println!("{result:?}");
     assert_eq!((result.entries, result.members), (4000, 1001));
     // Well under the 3 s join-time target, which the network also needs.
-    assert!(result.replay_ms < 1000.0, "{result:?}");
+    assert!(result.tracked_ms < 1000.0, "{result:?}");
 }
 
 #[test]
 fn the_replay_benchmark_runs_on_a_small_log() {
     let start = std::time::Instant::now();
-    let result = benchmark_replay(3, 300, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
-    assert_eq!((result.entries, result.members), (300, 4));
+    let result = benchmark_replay(3, 400, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    assert_eq!((result.entries, result.members), (400, 4));
 }

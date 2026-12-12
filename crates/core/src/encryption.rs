@@ -192,42 +192,43 @@ impl Readers {
         identity: PublicKey,
         documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
     ) {
-        let permissions = community.channel_permissions(&identity, channel, 0);
-        if !permissions.contains(Permissions::VIEW_CHANNEL) {
-            return;
-        }
-        let keys = documents(&identity).unwrap_or_else(|| {
-            let document = community.members[&identity].identity.document();
-            document
-                .devices
-                .iter()
-                .filter(|d| !document.revoked.contains(&d.device_key))
-                .map(|d| d.device_key)
-                .collect()
-        });
-        for device in keys {
-            self.devices.insert(device, identity);
-        }
-        if permissions.contains(Permissions::READ_MESSAGE_HISTORY) {
-            self.history.insert(identity);
+        if let Some((keys, history)) = member_part(community, channel, identity, documents) {
+            for device in keys {
+                self.devices.insert(device, identity);
+            }
+            if history {
+                self.history.insert(identity);
+            }
         }
     }
+}
 
-    /// Recomputes one identity's part, at `community`'s head.
-    fn update_member(
-        &mut self,
-        community: &Community,
-        channel: Id,
-        identity: PublicKey,
-        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
-    ) {
-        self.head = Head::of(community);
-        self.devices.retain(|_, owner| *owner != identity);
-        self.history.remove(&identity);
-        if community.members.contains_key(&identity) {
-            self.add_member(community, channel, identity, documents);
-        }
+/// One identity's devices in `channel`'s readers and whether it may read
+/// history, or None if it may not view the channel.
+fn member_part(
+    community: &Community,
+    channel: Id,
+    identity: PublicKey,
+    documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+) -> Option<(Vec<PublicKey>, bool)> {
+    let member = community.members.get(&identity)?;
+    let permissions = community.channel_permissions(&identity, channel, 0);
+    if !permissions.contains(Permissions::VIEW_CHANNEL) {
+        return None;
     }
+    let keys = documents(&identity).unwrap_or_else(|| {
+        let document = member.identity.document();
+        document
+            .devices
+            .iter()
+            .filter(|d| !document.revoked.contains(&d.device_key))
+            .map(|d| d.device_key)
+            .collect()
+    });
+    Some((
+        keys,
+        permissions.contains(Permissions::READ_MESSAGE_HISTORY),
+    ))
 }
 
 /// The device key as OpenMLS's signer.
@@ -1237,6 +1238,10 @@ impl Group {
 pub struct ReaderTracker {
     pub readers: BTreeMap<Id, Readers>,
     pub newest_change: BTreeMap<Id, u64>,
+    /// Every device key any channel's readers ever gave each identity: a
+    /// superset of its devices in any one channel, so one member's part
+    /// is found without reading every channel's whole reader list.
+    placed: BTreeMap<PublicKey, BTreeSet<PublicKey>>,
 }
 
 impl ReaderTracker {
@@ -1255,22 +1260,54 @@ impl ReaderTracker {
             .retain(|id, _| after.channels.contains_key(id));
         let members: Vec<PublicKey> = match effect {
             Effect::None | Effect::MessageDeleted { .. } => vec![],
-            Effect::MemberJoined(m) | Effect::IdentityDisputed(m) => vec![*m],
+            Effect::MemberJoined(m) | Effect::IdentityDisputed(m) | Effect::MemberChanged(m) => {
+                vec![*m]
+            }
             Effect::MemberRemoved { member, .. } => vec![*member],
             Effect::IdentityRotated { old, new } => vec![*old, *new],
             Effect::AccessChanged => {
-                return self.recompute(after, documents, |_| true);
+                return self.recompute(after, documents, |_, _| true);
+            }
+            Effect::ChannelsChanged(channels) => {
+                let changed = self.recompute(after, documents, |id, tracked| {
+                    !tracked || channels.contains(&id)
+                });
+                for readers in self.readers.values_mut() {
+                    readers.head = Head::of(after);
+                }
+                return changed;
             }
         };
-        let mut changed = self.recompute(after, documents, |tracked| !tracked);
+        let mut changed = self.recompute(after, documents, |_, tracked| !tracked);
         for &channel in after.channels.keys() {
             let readers = self.readers.get_mut(&channel).expect("recomputed above");
-            let before = readers.clone();
-            for &m in &members {
-                readers.update_member(after, channel, m, documents);
-            }
             readers.head = Head::of(after);
-            if readers.changed_since(&before) {
+            let mut differs = false;
+            for &m in &members {
+                let placed = self.placed.entry(m).or_default();
+                let before: BTreeSet<PublicKey> = placed
+                    .iter()
+                    .filter(|d| readers.devices.get(d) == Some(&m))
+                    .copied()
+                    .collect();
+                let had_history = readers.history.contains(&m);
+                for device in &before {
+                    readers.devices.remove(device);
+                }
+                readers.history.remove(&m);
+                let (now, history) = member_part(after, channel, m, documents).unwrap_or_default();
+                let now: BTreeSet<PublicKey> = now.into_iter().collect();
+                for &device in &now {
+                    // A device another identity already holds stays its.
+                    readers.devices.entry(device).or_insert(m);
+                }
+                if history {
+                    readers.history.insert(m);
+                }
+                differs |= before != now || had_history != history;
+                placed.extend(now);
+            }
+            if differs {
                 self.newest_change.insert(channel, after.head_sequence);
                 if !changed.contains(&channel) {
                     changed.push(channel);
@@ -1280,19 +1317,19 @@ impl ReaderTracker {
         changed
     }
 
-    /// Recomputes whole every channel `whole` picks (given whether the
-    /// channel is already tracked: new channels are always computed), and
+    /// Recomputes whole every channel `whole` picks (given the channel and
+    /// whether it is already tracked: new channels are always computed), and
     /// returns those whose readers changed.
     fn recompute(
         &mut self,
         after: &Community,
         documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
-        whole: impl Fn(bool) -> bool,
+        whole: impl Fn(Id, bool) -> bool,
     ) -> Vec<Id> {
         let mut changed = Vec::new();
         for &channel in after.channels.keys() {
             let tracked = self.readers.contains_key(&channel);
-            if tracked && !whole(tracked) {
+            if tracked && !whole(channel, tracked) {
                 continue;
             }
             let now = Readers::of_channel(after, channel, documents);
@@ -1303,6 +1340,9 @@ impl ReaderTracker {
             if differs {
                 self.newest_change.insert(channel, after.head_sequence);
                 changed.push(channel);
+            }
+            for (&device, &owner) in &now.devices {
+                self.placed.entry(owner).or_default().insert(device);
             }
             self.readers.insert(channel, now);
         }

@@ -165,6 +165,12 @@ pub enum Effect {
     None,
     /// Who can view channels may have changed.
     AccessChanged,
+    /// One member's roles or devices changed, so who can view channels
+    /// may have changed for that member alone.
+    MemberChanged(PublicKey),
+    /// Who can view these channels alone may have changed (a deleted
+    /// channel is gone from the state, so it is named by none).
+    ChannelsChanged(Vec<Id>),
     MemberJoined(PublicKey),
     MemberRemoved {
         member: PublicKey,
@@ -713,7 +719,7 @@ impl Community {
                         overwrites: BTreeMap::new(),
                     },
                 );
-                Ok(Effect::AccessChanged)
+                Ok(Effect::ChannelsChanged(vec![cx.sequence]))
             }
             PbChange::EditChannel(c) => {
                 self.require(&author, Permissions::MANAGE_CHANNELS)?;
@@ -754,7 +760,7 @@ impl Community {
                 }
                 let changed = access_before != (channel.category, channel.synced);
                 Ok(if changed {
-                    Effect::AccessChanged
+                    Effect::ChannelsChanged(vec![c.channel])
                 } else {
                     Effect::None
                 })
@@ -764,7 +770,7 @@ impl Community {
                 self.channels
                     .remove(&c.channel)
                     .ok_or(EntryError::NotFound("channel"))?;
-                Ok(Effect::AccessChanged)
+                Ok(Effect::ChannelsChanged(vec![]))
             }
             PbChange::CreateRole(c) => {
                 self.require(&author, Permissions::MANAGE_ROLES)?;
@@ -887,7 +893,7 @@ impl Community {
                     self.require_above(&author, &member)?;
                 }
                 self.members.get_mut(&member).expect("checked").roles = wanted;
-                Ok(Effect::AccessChanged)
+                Ok(Effect::MemberChanged(member))
             }
             PbChange::SetOverwrite(c) => {
                 let allow = Permissions::from_bits(c.allow);
@@ -923,7 +929,8 @@ impl Community {
                         Subject::Member(member)
                     }
                 };
-                let overwrites = match c.target.ok_or(EntryError::Malformed)? {
+                let target = c.target.ok_or(EntryError::Malformed)?;
+                let overwrites = match target {
                     pb::set_overwrite::Target::Channel(id) => {
                         let channel = self
                             .channels
@@ -955,7 +962,17 @@ impl Community {
                 } else {
                     overwrites.insert(subject, Overwrite { allow, deny });
                 }
-                Ok(Effect::AccessChanged)
+                // The channels that take these overwrites: the one named, or the
+                // category's synced channels.
+                Ok(Effect::ChannelsChanged(match target {
+                    pb::set_overwrite::Target::Channel(id) => vec![id],
+                    pb::set_overwrite::Target::Category(id) => self
+                        .channels
+                        .iter()
+                        .filter(|(_, ch)| ch.synced && ch.category == Some(id))
+                        .map(|(&ch, _)| ch)
+                        .collect(),
+                }))
             }
             PbChange::CreateInvite(c) => {
                 self.require(&author, Permissions::CREATE_INVITE)?;
@@ -1238,7 +1255,7 @@ impl Community {
                 match known.offer_document(document)? {
                     identity::Change::Updated => {
                         member.identity = known;
-                        Ok(Effect::AccessChanged)
+                        Ok(Effect::MemberChanged(subject))
                     }
                     _ => Err(EntryError::Invalid("the document changes nothing")),
                 }
@@ -1420,7 +1437,9 @@ pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
 
 /// Times replaying a log the size of a year in a community of the target
 /// size: `members` joins (an invite and a join each), 200 channels, 50
-/// roles, and role changes up to `entries` entries in all. `now_ms` reads a
+/// roles, 100 channel permission changes, and role changes up to
+/// `entries` entries in all. It times the replay alone, and the replay as
+/// a joining device does it, tracking each channel's readers. `now_ms` reads a
 /// clock in milliseconds (the platform's own, so this runs in WebAssembly
 /// too).
 #[doc(hidden)]
@@ -1504,6 +1523,18 @@ pub fn benchmark_replay(
         });
         roles.push(add(&mut state, &owner, role)?);
     }
+    let channels: Vec<Id> = state.channels.keys().copied().collect();
+    for n in 0..100 {
+        let overwrite = PbChange::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(
+                channels[n % channels.len()],
+            )),
+            subject: Some(pb::set_overwrite::Subject::Role(roles[n % roles.len()])),
+            allow: 0,
+            deny: Permissions::VIEW_CHANNEL.0,
+        });
+        add(&mut state, &owner, overwrite)?;
+    }
     let mut n = 0;
     while (state.head_sequence as usize) + 1 < entries && !people.is_empty() {
         let member = &people[n % people.len()];
@@ -1522,12 +1553,22 @@ pub fn benchmark_replay(
     let started = now_ms();
     let replayed = Community::replay(&log).map_err(|(_, e)| e)?;
     let replay_ms = now_ms() - started;
-    debug_assert_eq!(replayed.head_hash, state.head_hash);
+    assert_eq!(replayed.head_hash, state.head_hash, "the replay diverged");
+    let started = now_ms();
+    let (mut tracked, _) = Community::found(&log[0])?;
+    let mut tracker = crate::encryption::ReaderTracker::default();
+    tracker.observe(&tracked, &Effect::AccessChanged, &|_| None);
+    for entry in &log[1..] {
+        let applied = tracked.apply(entry)?;
+        tracker.observe(&tracked, &applied.effect, &|_| None);
+    }
+    let tracked_ms = now_ms() - started;
     Ok(ReplayBenchmark {
         entries: log.len(),
         members: replayed.members.len(),
         build_ms,
         replay_ms,
+        tracked_ms,
     })
 }
 
@@ -1540,6 +1581,8 @@ pub struct ReplayBenchmark {
     pub build_ms: f64,
     /// Replaying the whole log from its founding entry.
     pub replay_ms: f64,
+    /// The same, tracking each channel's readers, as a joining device does.
+    pub tracked_ms: f64,
 }
 
 #[cfg(test)]
