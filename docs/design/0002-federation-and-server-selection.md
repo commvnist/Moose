@@ -14,7 +14,7 @@ Signals, with readings now:
 
 - History kept after the host is gone: 0% of messages (no copy exists elsewhere).
 - Gateway acknowledgements within 300 ms (record 0001's serving signal): measured per server; across servers, unknown.
-- Call packet loss for callers far from the host: unknown; LiveKit's per-participant loss is already exported.
+- Call packet loss for callers far from the host: unknown (design 0001 plans exporting LiveKit's per-participant loss; it is not configured in deploy/ yet).
 
 Non-goals:
 
@@ -26,7 +26,7 @@ Non-goals:
 
 ## Requirements and acceptance criteria
 
-R1 to R6 come from the owner's messages of 2026-12-12; R7 to R9 are proposed by this plan.
+The behaviours in R1 to R6 come from the owner's messages of 2026-12-12; their figures (20 minutes, 30% and 40 ms, one invite, within a minute) are proposed by this plan. R7 to R9 are proposed by this plan.
 
 - **R1. Bob keeps what he saw.** A device shows every message it has received with no server reachable.
   - Bob reads a DM, goes offline, and Alice's server is deleted: Bob's app still shows the whole conversation, marked "read-only: its server is gone".
@@ -41,7 +41,7 @@ R1 to R6 come from the owner's messages of 2026-12-12; R7 to R9 are proposed by 
   - Edge: B's load card says it is full. B is skipped, whatever its round trips.
 - **R5. Calls run near the callers.** A call uses the LiveKit server, among those its space may use, that minimises the worst caller's round trip.
   - Two callers near B in a space hubbed on A: the call's media goes through B.
-  - Edge: no candidate has LiveKit configured. The call says "Voice is unavailable on this server right now", as today.
+  - Edge: no candidate has LiveKit configured. The call says "Voice isn't available on this server right now. Text keeps working.", as today.
 - **R6. Servers form networks.** A self-hoster joins a network by pasting one invite; a space's admins turn on "keep copies on my network" with one switch.
   - Two servers list each other. A community on one turns the switch on, and the other holds a replica within a minute.
 - **R7 (proposed). One connection per device for replicated spaces.** A device whose home replicates a space sends and receives that space's traffic through its home.
@@ -54,6 +54,7 @@ Quality targets:
 - Replication lag: under 5 seconds at 100,000 messages a day per space (record 0005 assumption 1).
 - Relay through a home adds under 30 ms at the 95th percentile to send acknowledgement, between servers 20 ms apart.
 - A hub move of a 1,000-member space with a year of history (about 36 million messages, about 20 GB ciphertext at 0.5 KB each) completes in under 2 hours between servers with 50 Mbit/s spare; the space stays usable on the old hub until the switch.
+- Hub egress for a new replica: at most one copy of recent history (the last 30 days); older history comes from other replicas or on demand.
 - Peer request limits: a server accepts at most 50 requests a second from one peer by default, and serves no space to a peer the log does not name.
 
 ## Options and decision
@@ -69,7 +70,7 @@ The drivers, the four options and the evidence are in record 0005. In brief:
 | Small, scales | smallest | one new protocol | largest | no new protocol |
 | Rough size | ~3,000 lines | ~10,000 lines | well beyond option 2 | configuration |
 
-Chosen: option 2, in stages. Stages S1 to S3 are option 1's parts and are worth shipping alone; stopping there is option 1.
+Recommended (awaiting the owner's choice): option 2, in stages. S1 and S2 are option 1's parts and worth shipping alone; stopping there is a sturdier option 1. S3 starts the server-to-server protocol and is the point of no return.
 
 ## Design
 
@@ -104,10 +105,10 @@ All new messages join `comvoip.v1` as added fields and messages; nothing is renu
 3. **Probe** `GET /v1/probe` → 204, no body, no logging of the caller beyond rate limits. Clients time 5 probes over a warm connection and keep the median.
 4. **Signed peer request.** Header `ComVOIP-Peer: domain, time, signature(method ‖ path ‖ sha256(body) ‖ time)`. Refused with `PEER_UNKNOWN` (no card), `PEER_CLOCK` (over 5 minutes off), `PEER_NOT_NAMED` (the log names the peer in no role for this space), `RATE_LIMITED`.
 5. **Replication** (peer to hub): `GET /v1/peer/spaces/{space}/log?after={seq}`, `.../events?after={cursor}`, `.../messages?after={id}&limit≤1000`, `.../blobs/{id}`. Responses are the stored signed or encrypted bytes, unchanged. Idempotent; a repeat returns the same bytes.
-6. **Relay** (replica to hub): `POST /v1/peer/spaces/{space}/submit` carrying the device's own signed request (`SendMessage`, `Commit`, log entry) and the device's session proof. The hub checks the device as if it had connected directly; the reply goes back the same way. `send_id` makes repeats store once.
-7. **New log entries** (record 0003's log, signed by members): `HubMove { space, to_domain, reason: placement|failover|manual, base_seq }`, `ReplicaSet { add: [domain], remove: [domain], homes: on|off }`, `PlacementPolicy { auto: on|off }` (communities only; conversations are always auto).
+6. **Relay** (replica to hub): `POST /v1/peer/spaces/{space}/submit` carrying the device's request (`SendMessage`, `Commit`, log entry, `JoinVoice`, history read, acknowledgement) signed by the device key over the hub's domain, the space, the request and a fresh nonce. The hub checks that signature and the device as if it had connected directly, and refuses `RELAY_UNSIGNED` without it; the reply goes back the same way. `send_id` makes repeats store once.
+7. **New log entries** (record 0003's log, signed by members): `HubMove { space, to_domain, reason: placement|failover|manual, base_seq, reachability: [signed report] }` (followed only if `base_seq` is the client's own latest replayed entry and the signer is entitled there; a failover without reports from most members counts against the weekly limit), `ReplicaSet { add: [domain], remove: [domain], homes: on|off }`, `PlacementPolicy { auto: on|off }` (communities only; conversations are always auto).
 8. **Inside the MLS group** (application messages, invisible to servers): `Measurements { at, rtt_ms: {domain: ms}, activity_weight }`, each member device at most hourly while active.
-9. **Call ticket** (hub to device, device to the chosen call server): `JoinVoice { channel, via: domain }` at the hub → `CallTicket { space, call_group, identity, device, via, expires (2 min), signature by hub server key }`; the device presents it at `via`'s `POST /v1/calls/ticket` → `VoiceToken` as today. Refused with `TICKET_EXPIRED`, `TICKET_FORGED`, `CALLS_FULL` (the app then tries the next candidate). Media keys still come only from the call's MLS group.
+9. **Call ticket** (hub to device, device to the chosen call server): `JoinVoice { channel, via: domain }` at the hub → `CallTicket { space, call_group, identity, device, via, expires (2 min), signature by hub server key }`; the device presents it at `via`'s `POST /v1/calls/ticket` → `VoiceToken` as today. `via` issues a token only when the ticket's identity is one of its own home accounts or members, or (from S4 and S8) when it holds the space in a role or shares a network with the hub. Refused with `TICKET_EXPIRED`, `TICKET_FORGED`, `TICKET_NOT_SERVED`, `CALLS_FULL` (the app then tries the next candidate). Media keys still come only from the call's MLS group.
 10. **Network invite**: `comvoip-network:{network_id}#{list_url}`; the list is a signed `Network { id, servers: [domain], version }`, and a server is in the network only while its own card names `network_id` and the list names it.
 
 Errors a person meets: "This conversation moved to bob.example." (informational), "Its server is gone. You can read it, and it will move to another server when someone in it is online." , "Copies of this server's history are kept on: …" (admin screen).
@@ -153,8 +154,8 @@ New boundaries: server ↔ peer server; client ↔ candidate server (probe, load
 - **Spoofing.** A server claiming to be another: refused, requests are signed with the key in its card, fetched from its own domain under record 0002's fetch rules. A server making itself hub: refused, clients follow only `HubMove` entries signed by an entitled member. A peer reading a space it has no role in: `PEER_NOT_NAMED`.
 - **Tampering.** A replica altering stored data: every message is AEAD under an epoch key and signed by its sender; commits are MLS-authenticated; log entries are signed and hash-linked. Clients reject each.
 - **Repudiation.** Hub moves and replica changes are signed log entries with an author, so admins see who moved what.
-- **Information disclosure.** Replicas and member homes see the space's membership, timing and sizes. Load cards are public by design and carry only aggregates. Measurements travel inside the MLS group, so no server learns which servers a member can reach. A server advertising false spare capacity to attract hosting gains only metadata, and only for spaces whose members already use it: candidates are limited to member homes, the space's replicas and its networks.
-- **Denial of service.** A peer flooding requests: per-peer rate limits, and work only for spaces naming it. A member forcing moves: one move a week except failover, and failover needs the hub out of reach for most reporting members. A hostile hub withholding: a member moves the hub away, which today is impossible.
+- **Information disclosure.** Replicas and member homes see the space's signed log in full (name, channels, roles, nicknames, membership) and message timing and sizes. Load cards are public by design and carry only aggregates. Measurements travel inside the MLS group, so no server learns which servers a member can reach. A server advertising false spare capacity to attract hosting gains only metadata, and only for spaces whose members already use it: candidates are limited to member homes, the space's replicas and its networks.
+- **Denial of service.** A peer flooding requests: per-peer rate limits, and work only for spaces naming it. A member forcing moves: one move a week; a failover is exempt only with signed reachability reports from most members. A removed member backdating a move: refused, since a move must build on the follower's latest entry. A server running calls on a stranger's LiveKit: refused with `TICKET_NOT_SERVED`. A home relaying requests its user never made: refused, every relayed request carries the device's own signature. A hostile hub withholding: a member moves the hub away, which today is impossible.
 - **Elevation of privilege.** The permission to move a hub or set replicas is a new permission bit, checked by the server and by every client's log replay, like every other permission.
 
 ### Personal data
@@ -173,7 +174,7 @@ New boundaries: server ↔ peer server; client ↔ candidate server (probe, load
 
 ## Test strategy
 
-- Fork and failover (R2's edge): a three-server integration test with a cuttable link, as the move-home tests already do with `cuttable`; S6.
+- Fork and failover (R2's edge): a three-server integration test with a cuttable link, as the move-home tests already do with `cuttable`, including a kick on the losing side and a kicked member's backdated move; S6.
 - Tampering by a replica (R8): server integration test with a replica double that alters bytes; client unit tests already reject bad signatures, so only the path through a replica is new; S5.
 - `PEER_NOT_NAMED` and signature checks: server unit tests on the peer module; S4.
 - Placement margins (R4): pure function tests over simulated round trips and load cards in the Rust core, with a clock; S7.
@@ -188,10 +189,10 @@ Each stage ships behind its own server setting and app flag, default off until i
 
 ## Steps
 
-S1. feat: choose each call's LiveKit server by callers' round trips; the hub signs a short-lived call ticket (space, call, identity) that the chosen server checks against the hub's server card before issuing a LiveKit token — delivers R5 and the server card — proven by a two-server browser test and a forged-ticket test — after none — ~800 lines — way back: flag off; calls return to the hub's LiveKit
-S2. feat(web): keep received messages on the device, encrypted at rest — delivers R1 — proven by a browser test that deletes the host and reloads — after none — ~700 lines — way back: flag off; local copies deleted
-S3. feat: move a space to another server by a signed hub-move entry, history copied server to server — delivers R3 and the server-key, peer-request and replication-pull parts of R8 — proven by a two-server integration test and a forged-move test — after S2 — ~2,500 lines — way back: none once released; see Rollout — worth shipping alone
-S4. feat(server): replicas on members' homes, pulled continuously — delivers R2 (without failover), R9 — proven by integration tests for lag, `PEER_NOT_NAMED`, and history served after the hub stops — after S3 — ~2,000 lines — way back: `ReplicaSet homes: off`
+S1. feat: choose each call's LiveKit server by callers' round trips; the hub signs a short-lived call ticket (space, call, identity) that the chosen server checks against the hub's server card before issuing a LiveKit token — delivers R5 and the server card — proven by a two-server browser test, a forged-ticket test and a stranger's-ticket test — after none — ~800 lines — way back: flag off; calls return to the hub's LiveKit
+S2. feat(web): keep received messages on the device, encrypted at rest — delivers R1 — proven by a browser test that deletes the host and reloads — after none — ~700 lines — way back: flag off; local copies deleted — worth shipping alone
+S3. feat: move a space to another server by a signed hub-move entry, history copied server to server — delivers R3 and the server-key, peer-request and replication-pull parts of R8 — proven by a two-server integration test and a forged-move test — after S2 — ~2,500 lines — way back: none once released; see Rollout
+S4. feat(server): replicas on members' homes, pulled continuously from the hub or the nearest replica — delivers R2 (without failover), R9 — proven by integration tests for lag, `PEER_NOT_NAMED`, and history served after the hub stops — after S3 — ~2,000 lines — way back: `ReplicaSet homes: off`
 S5. feat: relay a device's space traffic through its home — delivers R7, R8 — proven by integration tests for relay and replica tampering — after S4 — ~1,500 lines — way back: clients connect to the hub directly again
 S6. feat: fail over to a replica when the hub is out of reach — delivers R2 — proven by the three-server partition test — after S5 — ~1,200 lines — way back: failover setting off; manual moves remain
 S7. feat: place hubs by measured round trips and load cards — delivers R4, conversations on shared servers — proven by core placement tests and a two-server test — after S3 — ~1,500 lines — way back: `PlacementPolicy auto: off`
