@@ -51,6 +51,9 @@ struct Double {
     refuse_first: Option<usize>,
     /// Hiding stops once the device gives an entry back.
     reveal_on_relay: bool,
+    /// Hiding stops once the device has submitted this many entries, at
+    /// that submit, however fast it retries.
+    reveal_after_submits: Option<usize>,
     /// Live messages arrive with their server time lowered by this much
     /// (seconds).
     backdate_s: u64,
@@ -236,6 +239,9 @@ impl Peer {
             };
             if matches!(decoded.request, Some(Request::SubmitEntry(_))) {
                 self.double.submits += 1;
+                if self.double.reveal_after_submits == Some(self.double.submits) {
+                    self.double.hide_from = None;
+                }
             }
             match &decoded.request {
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
@@ -863,11 +869,13 @@ async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
         Intent::SignIn,
         Double {
             hide_from: Some(listing),
+            reveal_after_submits: Some(3),
             ..Double::default()
         },
     )
     .await;
-    // Refused, caught up to what it can see, and refused again.
+    // Refused, caught up to what it can see, and refused again; the third
+    // try is the last the server hides the laptop's entry from.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while phone.double.submits < 3 {
         assert!(
@@ -882,7 +890,7 @@ async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
         )
         .await;
     }
-    phone.double.hide_from = None;
+    assert_eq!(phone.double.hide_from, None);
 
     // The phone drops its own entry and publishes its key packages alone,
     // so members can add it.
