@@ -3805,6 +3805,15 @@ mod tests {
     }
 
     #[test]
+    fn inherited_keys_of_a_channel_with_no_group_survive_a_restore() {
+        let mut e = engine();
+        let keys = BTreeMap::from([(4, [7; 32]), (5, [8; 32])]);
+        e.inherit_keys(BTreeMap::from([(3, keys.clone())]));
+        let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
+        assert_eq!(restored.epoch_keys(), BTreeMap::from([(3, keys)]));
+    }
+
+    #[test]
     fn queued_texts_keep_their_send_ids_across_a_restore_and_older_saves_gain_some() {
         let mut e = engine();
         let texts = [

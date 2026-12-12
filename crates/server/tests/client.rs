@@ -2524,6 +2524,7 @@ async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_
         })
         .collect();
     assert!(wrong.is_empty(), "{wrong:?}");
+    bob_peer.events.clear();
     // Given the view back, Bob reads again.
     let change = Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(general)),
@@ -2537,6 +2538,13 @@ async fn a_member_who_loses_view_while_online_says_nothing_and_reads_again_once_
     admin.submit(entry).await.unwrap();
     alongside(&mut bob_peer, owner_peer.send(general, "welcome back")).await;
     alongside(&mut owner_peer, bob_peer.text(general, "welcome back")).await;
+    // Re-added to the group, the channel is ready again and its history
+    // loads afresh.
+    assert!(
+        bob_peer
+            .events
+            .contains(&Event::ChannelReady { channel: general })
+    );
 }
 
 #[tokio::test]
