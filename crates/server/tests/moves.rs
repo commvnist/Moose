@@ -330,6 +330,14 @@ async fn a_server_copies_only_for_a_member_and_only_where_a_member_is_at_home() 
 
     // Whether a copy is complete is told only to the server it came from.
     let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    // The old hub takes a move only to a member's home, even one that
+    // says it holds a complete copy.
+    let mut chat = chat;
+    let elsewhere = move_entry(&mut chat.at_a_bob, &chat.bob.identity, C, id).await;
+    let refused = chat.at_a_bob.submit(elsewhere).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+
     let path = format!("/v1/peer/moves/{id}?from={}", chat.space);
     let host = Host::parse(B).unwrap();
     let ready: pb::PeerMoveReady = peer::pull(&a.app, &host, &path, Duration::from_secs(10), 1024)

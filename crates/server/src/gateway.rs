@@ -864,7 +864,7 @@ async fn handle(
                 return to.error(id, &ApiError::malformed(), "no entry");
             };
             if community.space() != 0
-                && let Err(f) = crate::moves::check_ready(app, community.space(), &entry).await
+                && let Err(f) = crate::moves::check_ready(app, community, &entry).await
             {
                 return to.failure(id, f);
             }

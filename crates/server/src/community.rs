@@ -298,6 +298,12 @@ impl CommunityService {
         c.hub_moved_at
     }
 
+    /// The sequence of the latest entry that moved this conversation, to
+    /// or from here, if it ever moved.
+    pub async fn last_moved_at(&self) -> Option<u64> {
+        self.state.read().await.as_ref()?.hub_moved_at
+    }
+
     pub async fn is_founded(&self) -> bool {
         self.state.read().await.is_some()
     }

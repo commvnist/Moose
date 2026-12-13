@@ -61,6 +61,8 @@ const GRACE: Duration = Duration::from_secs(2);
 /// since it was last answered for: its old hub has then deleted what it
 /// stored of the conversation besides the log.
 const KEPT_SECONDS: i32 = 3600;
+/// A conversation moves at most once in this many days.
+const MOVE_EVERY_DAYS: i32 = 7;
 /// The longest log a conversation copied here may have.
 const MAX_ENTRIES: u64 = 100_000;
 /// The most messages a conversation copied here may have.
@@ -1338,9 +1340,61 @@ pub async fn ready(
     }))
 }
 
-/// At the old hub, before it takes `entry`, a move: whether the server it
-/// names holds a complete copy up to the entry before it.
-pub async fn check_ready(app: &App, space: u64, entry: &Signed) -> Result<(), Failure> {
+/// Refuses a move of `conversation` within `MOVE_EVERY_DAYS` of its last,
+/// as this server stored that one (a move made elsewhere is stored here
+/// when copied, seconds after), so members can't bounce it between
+/// servers. A failover (S6) is to be exempt here only with signed
+/// reachability reports from most members; until then the core takes
+/// manual moves alone.
+async fn once_a_week(
+    app: &App,
+    conversation: &crate::community::CommunityService,
+) -> Result<(), Failure> {
+    let Some(last) = conversation.last_moved_at().await else {
+        return Ok(());
+    };
+    let left: Option<f64> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM appended_at + make_interval(days => $3) - now())::float8
+         FROM governance_log WHERE space = $1 AND sequence = $2",
+    )
+    .bind(i(conversation.space()))
+    .bind(i(last))
+    .bind(MOVE_EVERY_DAYS)
+    .fetch_optional(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    match left {
+        Some(left) if left > 0.0 => Err(refused(
+            ErrorCode::NotPermitted,
+            &format!(
+                "This conversation moved less than a week ago. It can move again {}.",
+                in_time_to_come(left)
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `seconds` from now, for people: "in 3 days", "in 5 hours".
+fn in_time_to_come(seconds: f64) -> String {
+    let hours = (seconds / 3600.0).ceil().max(1.0) as u64;
+    if hours <= 24 {
+        let s = if hours == 1 { "" } else { "s" };
+        return format!("in {hours} hour{s}");
+    }
+    let days = (seconds / 86400.0).ceil() as u64;
+    format!("in {days} days")
+}
+
+/// At the old hub, before it takes `entry`, a move of `conversation`:
+/// whether the server it names is the home of one of its members and
+/// holds a complete copy up to the entry before it.
+pub async fn check_ready(
+    app: &App,
+    conversation: &crate::community::CommunityService,
+    entry: &Signed,
+) -> Result<(), Failure> {
+    let space = conversation.space();
     let Ok((entry, _)) = community::open_entry(entry) else {
         // Refused as it is when submitted.
         return Ok(());
@@ -1363,6 +1417,13 @@ pub async fn check_ready(app: &App, space: u64, entry: &Signed) -> Result<(), Fa
             "This conversation is already on this server.",
         ));
     }
+    if !conversation.is_member_home(&to).await {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "A conversation moves only to the home server of one of its members.",
+        ));
+    }
+    once_a_week(app, conversation).await?;
     let path = format!("/v1/peer/moves/{}?from={space}", m.space);
     let not_ready = || {
         refused(
