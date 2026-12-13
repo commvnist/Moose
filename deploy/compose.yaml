@@ -55,6 +55,9 @@ services:
       COMVOIP_LIVEKIT_API_URL: http://livekit:7880
       COMVOIP_LIVEKIT_API_KEY: comvoip
       COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}
+      # Whether calls may run on a nearer server, and this one's call
+      # service for others' calls.
+      COMVOIP_FEDERATED_CALLS: ${COMVOIP_FEDERATED_CALLS:-true}
       # Attachments: the largest file (MB) and all files together (GB).
       COMVOIP_MAX_FILE_MB: ${COMVOIP_MAX_FILE_MB:-100}
       COMVOIP_MEDIA_MAX_GB: ${COMVOIP_MEDIA_MAX_GB:-20}

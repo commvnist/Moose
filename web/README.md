@@ -19,7 +19,9 @@ The tests start two servers on fresh databases (`scripts/e2e-server.sh`)
 and a LiveKit server for calls (`scripts/e2e-livekit.sh`; the binary at the
 version `deploy/compose.yaml` names, copied from its image), with the first
 server reaching LiveKit's room service through `scripts/e2e-livekit-api.mjs`,
-which a test can make hostile, and drive Chromium with a virtual passkey authenticator and a fake microphone. Each main screen is checked
+which a test can make hostile. The test of choosing a call's server starts
+two more servers with a LiveKit each (ports `E2E_PORT`+6 and +7, and the
+first LiveKit's port +10 and +20). The tests drive Chromium with a virtual passkey authenticator and a fake microphone. Each main screen is checked
 against WCAG 2.2 A and AA with axe (`@axe-core/playwright`); `E2E_SHOTS=<folder>`
 saves screenshots of those screens.
 

@@ -46,7 +46,7 @@ pub struct Config {
     /// The call service. Unset, calls are unavailable and text works.
     pub livekit: Option<LiveKitConfig>,
     /// Whether calls may run on another server's call service, and this
-    /// one's on others' behalf (`COMVOIP_FEDERATED_CALLS`, default off):
+    /// one's on others' behalf (`COMVOIP_FEDERATED_CALLS`, default on):
     /// off, every call of this server's spaces uses its own LiveKit, and
     /// no other server's ticket is redeemed here.
     pub federated_calls: bool,
@@ -147,7 +147,7 @@ impl Config {
             .into();
         let valkey_url = lookup("COMVOIP_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
-        let federated_calls = switch(&lookup, "COMVOIP_FEDERATED_CALLS", false)?;
+        let federated_calls = switch(&lookup, "COMVOIP_FEDERATED_CALLS", true)?;
         let peer_origins = peer_origins(&lookup)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
             .filter(|d| !d.is_empty())
@@ -328,7 +328,7 @@ mod tests {
         assert!(!config.behind_proxy);
         assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
         assert!(config.livekit.is_none());
-        assert!(!config.federated_calls);
+        assert!(config.federated_calls);
         assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);

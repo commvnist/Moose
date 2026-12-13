@@ -4,7 +4,7 @@
 - Owner: Nick
 - Approvers: Nick
 - Decision record: docs/adr/0005-federation-with-movable-hubs-and-measured-server-choice.md (proposed)
-- Changes: 2026-12-12 first draft.
+- Changes: 2026-12-12 first draft. 2026-12-13 open question 5 settled, and S1 as built.
 
 ## Problem
 
@@ -198,6 +198,15 @@ S6. feat: fail over to a replica when the hub is out of reach — delivers R2 �
 S7. feat: place hubs by measured round trips and load cards — delivers R4, conversations on shared servers — proven by core placement tests and a two-server test — after S3 — ~1,500 lines — way back: `PlacementPolicy auto: off`
 S8. feat: server networks and "keep copies on my network" — delivers R6 — proven by a two-server integration test — after S4 — ~1,000 lines — way back: leave the network; replicas removed by `ReplicaSet`
 
+S1 as built (2026-12-13):
+
+- Only conversations choose; a community's calls stay on its server's LiveKit. The device that starts a call times 5 probes to the conversation's host and to each member's home that serves every member (their home, or a community there they all belong to, as the device's copy of its log says), and picks a home only when its median is more than 10 ms faster. `Measurements` (contract 8) are not built: each caller's own probes decide.
+- The first device to join names the call's server at the hub; later joiners get that server's ticket whatever they ask for. The hub takes only the home of one of the conversation's members, as its log gives their addresses, and names itself for anything else and for every community call; a device leaves a call whose ticket names a server that is neither the hub nor such a home. The naming device may name another while no one is in and no other device has been given the call's ticket, so its app tries the host's LiveKit when the chosen server refuses the ticket. Presenting tickets and probing are rate-limited per client network, and a server whose card couldn't be read isn't asked again for a minute.
+- The hub can't read a room on another server's LiveKit, so the roster of a call held elsewhere comes from its devices: each reports itself every minute and is dropped after 150 seconds without a report, or at once when the log no longer admits it. The hub cannot remove anyone from the other server's room; the call's MLS group, which the hub commits as before, still decides who hears it.
+- The ticket carries the issuing hub, `via`, space, channel, identity, device, the sources the device may publish, and an expiry of 2 minutes; the presentation adds the time and a 16-byte nonce, kept 10 minutes. `CALLS_FULL` is not built.
+- Server keys are kept in the database, generated on first start; a card read at `via` is cached an hour and read again on a signature that fails, if older than 5 minutes. Cards are fetched over HTTPS from public addresses only, with no redirects.
+- The server setting is `COMVOIP_FEDERATED_CALLS` (on), and the app flag `VITE_COMVOIP_CALL_CHOICE` (on unless `0`).
+
 Line counts are rough, judged against the current server (about 10,400 lines) and client engine (about 5,600). The whole is about as much code again as the server.
 
 ## Open questions
@@ -206,4 +215,4 @@ Line counts are rough, judged against the current server (about 10,400 lines) an
 2. Who may move a conversation's hub? Recommended: any member, by the placement rule or manually, since a conversation has no admins and either member may need to rescue it. Owner decides.
 3. Should a server operator be able to refuse to host conversations for non-home members (item 8 of record 0005)? Recommended: allowed by default only for servers that turn it on, since hosting costs the operator bandwidth. Owner decides.
 4. How large is a year of a busy community's history in practice? Settled by S3's test on a scaled copy; the move target above rests on it.
-5. How does a call server name the LiveKit room for a ticket another server signed? Today rooms are named `{space}.{channel}` from the server's own numbering (crates/server/src/calls.rs). Recommended: name outside tickets' rooms by the signer's domain, space and call group, never by local numbers, and in the network branch honour only a signer acting as the space's hub, so a peer cannot join a local room. Settled in S1's design before code.
+5. How does a call server name the LiveKit room for a ticket another server signed? Today rooms are named `{space}.{channel}` from the server's own numbering (crates/server/src/calls.rs). Recommended: name outside tickets' rooms by the signer's domain, space and call group, never by local numbers, and in the network branch honour only a signer acting as the space's hub, so a peer cannot join a local room. Settled in S1 as recommended: an outside ticket's room is `{signer domain}/{space}/{channel}` (a call's group is its channel's), a name the server's own `{space}.{channel}` rooms can never take, and its sweep and webhook leave such rooms alone.

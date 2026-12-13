@@ -4,6 +4,7 @@
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
@@ -357,8 +358,8 @@ function mediaDir(db: string): string {
 }
 
 /// Starts a server a test starts and stops itself, at `domain`, listening
-/// on `port`, once it answers.
-async function startServer(db: string, domain: string, port: number): Promise<ChildProcess> {
+/// on `port`, once it answers; `env` adds to or overrides its settings.
+async function startServer(db: string, domain: string, port: number, env: Record<string, string> = {}): Promise<ChildProcess> {
   const server = spawn("../target/debug/comvoipd", ["serve"], {
     env: {
       ...process.env,
@@ -368,6 +369,7 @@ async function startServer(db: string, domain: string, port: number): Promise<Ch
       COMVOIP_WEB_ORIGIN: `http://${domain}:${port}`,
       COMVOIP_WEB_DIR: "dist",
       COMVOIP_MEDIA_DIR: mediaDir(db),
+      ...env,
     },
     stdio: "ignore",
   });
@@ -377,11 +379,11 @@ async function startServer(db: string, domain: string, port: number): Promise<Ch
   return server;
 }
 
-function stop(server: ChildProcess) {
+function stop(server: ChildProcess, signal: NodeJS.Signals = "SIGTERM") {
   return new Promise<void>((done) => {
     if (server.exitCode !== null) return done();
     server.once("exit", () => done());
-    server.kill();
+    server.kill(signal);
   });
 }
 
@@ -2868,5 +2870,178 @@ test("a community founded from its setup link gets its channels and invite after
     await context.close();
   } finally {
     await stop(server);
+  }
+});
+
+/// Starts a LiveKit of a test's own at `port`, posting its webhooks to the
+/// server on `serverPort`, once it answers.
+async function startLiveKit(port: number, serverPort: number): Promise<ChildProcess> {
+  const livekit = spawn("sh", ["scripts/e2e-livekit.sh"], {
+    env: { ...process.env, E2E_LIVEKIT_PORT: String(port), E2E_PORT: String(serverPort) },
+    stdio: "ignore",
+  });
+  await expect
+    .poll(() => fetch(`http://127.0.0.1:${port}/`).then((r) => r.ok, () => false), { timeout: 30_000 })
+    .toBe(true);
+  return livekit;
+}
+
+/// The rooms of the LiveKit at `port` and who is in each, read through its
+/// room service as its owner would.
+async function liveKitRooms(port: number): Promise<Record<string, number>> {
+  const call = async (method: string, body: object, grant: object) => {
+    const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const now = Math.floor(Date.now() / 1000);
+    const unsigned = `${part({ alg: "HS256", typ: "JWT" })}.${part({ iss: "comvoip", nbf: now - 10, exp: now + 60, video: grant })}`;
+    const signature = createHmac("sha256", "e2e-livekit-secret-of-at-least-32-characters").update(unsigned).digest("base64url");
+    const reply = await fetch(`http://127.0.0.1:${port}/twirp/livekit.RoomService/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${unsigned}.${signature}` },
+      body: JSON.stringify(body),
+    });
+    expect(reply.status).toBe(200);
+    return reply.json();
+  };
+  const { rooms = [] } = (await call("ListRooms", {}, { roomList: true })) as { rooms?: { name: string }[] };
+  const found: Record<string, number> = {};
+  for (const { name } of rooms) {
+    const { participants = [] } = (await call("ListParticipants", { room: name }, { roomAdmin: true, room: name })) as {
+      participants?: unknown[];
+    };
+    found[name] = participants.length;
+  }
+  return found;
+}
+
+test("a conversation's call runs on the server nearest its callers, which admits each by the host's ticket", async ({ browser }) => {
+  // Two servers and two LiveKits of its own, and two accounts.
+  test.setTimeout(300_000);
+  // Hana's home hosts their conversation; Vera's home, which also hosts a
+  // community they both belong to, is the nearer of the two to Vera. Each
+  // server runs its own LiveKit.
+  const portH = PORT + 6;
+  const portV = PORT + 7;
+  const domainH = "h.localhost";
+  const domainV = "v.localhost";
+  const originH = `http://${domainH}:${portH}`;
+  const originV = `http://${domainV}:${portV}`;
+  const liveKitH = LIVEKIT_PORT + 10;
+  const liveKitV = LIVEKIT_PORT + 20;
+  const dbH = `${DB}_h`;
+  const dbV = `${DB}_v`;
+  const calls = (livekit: number) => ({
+    COMVOIP_FEDERATED_CALLS: "true",
+    COMVOIP_LIVEKIT_URL: `ws://127.0.0.1:${livekit}`,
+    COMVOIP_LIVEKIT_API_URL: `http://127.0.0.1:${livekit}`,
+    COMVOIP_LIVEKIT_API_KEY: "comvoip",
+    COMVOIP_LIVEKIT_API_SECRET: "e2e-livekit-secret-of-at-least-32-characters",
+  });
+  freshDatabase(dbH);
+  freshDatabase(dbV);
+  const servers: ChildProcess[] = [];
+  const liveKits: ChildProcess[] = [];
+  const contexts: BrowserContext[] = [];
+  try {
+    liveKits.push(await startLiveKit(liveKitH, portH), await startLiveKit(liveKitV, portV));
+    servers.push(await startServer(dbH, domainH, portH, calls(liveKitH)));
+    // Here Hana's home answers at a port; anywhere else, at its domain.
+    servers.push(await startServer(dbV, domainV, portV, { ...calls(liveKitV), COMVOIP_PEER_ORIGINS: `${domainH}=http://127.0.0.1:${portH}` }));
+
+    // Each home would answer at its domain alone; here each has a port.
+    const reach = async (context: BrowserContext) => {
+      for (const [domain, origin] of [
+        [domainH, originH],
+        [domainV, originV],
+      ]) {
+        await context.route(
+          (url) => url.host === domain,
+          (route) => {
+            const to = route.request().url().replace(`http://${domain}/`, `${origin}/`);
+            return route.request().isNavigationRequest()
+              ? route.fulfill({ status: 302, headers: { location: to } })
+              : route.continue({ url: to });
+          },
+        );
+      }
+    };
+    const hana = await person(browser);
+    const vera = await person(browser);
+    contexts.push(hana.context, vera.context);
+    await reach(hana.context);
+    await reach(vera.context);
+
+    await vera.page.goto(setupLink(dbV, domainV, originV));
+    await vera.page.getByLabel("Community name").fill("Valley");
+    await vera.page.getByLabel("What should people call you?").fill("Vera");
+    await vera.page.getByRole("button", { name: "Create community" }).click();
+    await expect(vera.page.getByRole("heading", { name: "Valley" })).toBeVisible({ timeout: 30_000 });
+    await vera.page.getByRole("button", { name: "Invite people" }).click();
+    const invite = await vera.page.getByLabel("Community invite link").inputValue();
+    await vera.page.getByRole("button", { name: "Close" }).click();
+
+    await hana.page.goto(setupLink(dbH, domainH, originH));
+    await hana.page.getByLabel("Community name").fill("Harbour");
+    await hana.page.getByLabel("What should people call you?").fill("Hana");
+    await hana.page.getByRole("button", { name: "Create community" }).click();
+    await expect(hana.page.getByRole("heading", { name: "Harbour" })).toBeVisible({ timeout: 30_000 });
+    await hana.page.goto(invite);
+    await hana.page.getByRole("button", { name: "Already have a ComVOIP account?" }).click();
+    await hana.page.getByLabel("Your address").fill(`hana@${domainH}`);
+    await hana.page.getByRole("button", { name: "Continue" }).click();
+    const join = hana.page.getByRole("dialog", { name: "Join Valley" });
+    await join.getByRole("button", { name: "Join Valley" }).click();
+    await expect(join).toHaveCount(0, { timeout: 30_000 });
+    await expect(vera.page.getByRole("complementary", { name: "Members" }).locator(`button[title="hana@${domainH}"]`)).toBeVisible({
+      timeout: 30_000,
+    });
+
+    // Vera asks Hana to be friends; Hana accepts, so their conversation
+    // is on Hana's home.
+    const home = (page: Page) => page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ });
+    await home(vera.page).click();
+    await vera.page.getByLabel("Add a friend by their address").fill(`hana@${domainH}`);
+    await vera.page.getByRole("button", { name: "Send request" }).click();
+    await home(hana.page).click({ timeout: 30_000 });
+    await hana.page.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+    const veraFriends = vera.page.getByRole("region", { name: "Your friends" });
+    await veraFriends.getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
+    await expect(vera.page.getByRole("log", { name: "Messages in Hana" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    const spaces = (db: string) => execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim();
+    expect([spaces(dbH), spaces(dbV)]).toEqual(["1", "0"]);
+
+    // From Vera, Hana's home answers 200 ms later than her own.
+    await vera.context.route(
+      (url) => url.hostname === domainH && url.pathname === "/v1/probe",
+      async (route) => {
+        await new Promise((done) => setTimeout(done, 200));
+        await route.fallback();
+      },
+    );
+    await vera.page.getByRole("button", { name: "Call", exact: true }).click();
+    await expect(vera.page.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+    const ring = hana.page.getByRole("region", { name: "Incoming call" });
+    await ring.getByRole("button", { name: "Join" }).click({ timeout: 30_000 });
+    await expect(hana.page.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
+
+    // Each hears the other, still only through the call's own keys.
+    const people = (page: Page) => page.getByRole("list", { name: "In this call" });
+    await expect(people(vera.page).locator("li.speaking", { hasText: "Hana" })).toBeVisible({ timeout: 30_000 });
+    await expect(people(hana.page).locator("li.speaking", { hasText: "Vera" })).toBeVisible({ timeout: 30_000 });
+    await expect(hana.page.getByRole("region", { name: "Call" })).toContainText("End-to-end encrypted");
+    // Both are in Vera's home's LiveKit, in a room named by the host: its
+    // domain, the conversation and the call. Hana's home's LiveKit holds
+    // no one.
+    const space = execFileSync("psql", [databaseUrl(dbH), "-tAc", "SELECT id FROM spaces WHERE kind = 1"]).toString().trim();
+    await expect
+      .poll(async () => Object.entries(await liveKitRooms(liveKitV)).map(([name, n]) => [name.replace(/\/\d+$/, "/call"), n]), {
+        timeout: 30_000,
+      })
+      .toEqual([[`${domainH}/${space}/call`, 2]]);
+    expect(await liveKitRooms(liveKitH)).toEqual({});
+  } finally {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+    // LiveKit drains its rooms before it stops for SIGTERM.
+    for (const livekit of liveKits) await stop(livekit, "SIGKILL");
   }
 });

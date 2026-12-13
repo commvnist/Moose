@@ -4,6 +4,19 @@ Notable changes to ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/); each release is published as
 the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
+## [Unreleased]
+
+### Added
+
+- **Calls on the nearest server.** A conversation's call can run on one of
+  its members' home servers when that answers its callers sooner than the
+  server hosting the conversation. The host vouches for each caller with a
+  short-lived ticket signed by its new server key, which the other server
+  checks against the host's published server card
+  (`/.well-known/comvoip/server`). Calls stay end-to-end encrypted with
+  keys only the callers hold. Operators can turn this off with
+  `COMVOIP_FEDERATED_CALLS=false`.
+
 ## [0.1.0] - 2026-12-13
 
 The first release: a self-hosted, end-to-end encrypted voice and text

@@ -451,8 +451,9 @@ function callEvent(where: string, event: EngineEvent): boolean {
 // -- Choosing a call's server -------------------------------------------------
 
 /// Whether a conversation's call may run on a server nearer its callers
-/// than its host (`VITE_COMVOIP_CALL_CHOICE=1` when building the app).
-const CHOOSE_CALL_SERVER = import.meta.env.VITE_COMVOIP_CALL_CHOICE === "1";
+/// than its host (on unless the app is built with
+/// `VITE_COMVOIP_CALL_CHOICE=0`).
+const CHOOSE_CALL_SERVER = import.meta.env.VITE_COMVOIP_CALL_CHOICE !== "0";
 /// Round trips timed per server; the median counts.
 const PROBES = 5;
 /// The whole of a server's card and probes, and a ticket's redeem.

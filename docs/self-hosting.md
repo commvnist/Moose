@@ -81,6 +81,17 @@ server is out of space for files, and text keeps working. To allow more
 (after adding disk space, say), raise it in `.env` and run the update
 command; the installer keeps the value you set.
 
+## Calls for other servers
+
+A conversation's call can run on the call service of one of its members'
+homes when that is nearer to them than the server hosting the
+conversation. Your server answers such calls only for its own accounts and
+the members of its community, and only for calls another server vouches
+for with its server key; the call's encryption keys still come from its
+callers alone. To keep every call of your server on your own call service
+and run none for other servers, set `COMVOIP_FEDERATED_CALLS=false` in
+`/opt/comvoip/.env` and run the update command.
+
 ## More capacity
 
 To spread the load over several server processes, set `COMVOIP_PROCESSES=2`
