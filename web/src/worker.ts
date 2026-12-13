@@ -2078,6 +2078,14 @@ async function settleMove() {
 
 /// How long a move may take, from asking for the copy to the move landing.
 const MOVE_TIMEOUT_MS = 120_000;
+/// How long one ask for a copy waits for the server's answer.
+const ASK_TIMEOUT_MS = 15_000;
+/// `promise`'s value, or `otherwise` if it hasn't settled within `ms`.
+function within<T, U = null>(promise: Promise<T>, ms: number, otherwise: U = null as U): Promise<T | U> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<U>((done) => (timer = setTimeout(() => done(otherwise), ms)));
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 /// Whether the app offers to move conversations (on unless the app is
 /// built with `VITE_COMVOIP_HUB_MOVES=0`). A move another member makes is
 /// followed either way.
@@ -2154,11 +2162,21 @@ async function moveConversation(key: string, to: string) {
         await later(500);
         continue;
       }
-      const answer = await new Promise<MoveAnswer>((done) => {
-        target.moving.push(done);
-        target.session!.ask_move(from, s.space, root, Date.now());
-        after(target);
-      });
+      // An answer lost with a dropped connection is asked for again.
+      let answered: ((answer: MoveAnswer) => void) | null = null;
+      const answer = await within(
+        new Promise<MoveAnswer>((done) => {
+          answered = done;
+          target.moving.push(done);
+          target.session!.ask_move(from, s.space, root, Date.now());
+          after(target);
+        }),
+        Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
+      );
+      if (answer === null) {
+        target.moving = target.moving.filter((waiting) => waiting !== answered);
+        continue;
+      }
       if (answer.type === "moveRefused") throw new Problem(answer.message);
       if (answer.stage === "moved") return;
       if (answer.stage === "ready") copy = answer.to;
@@ -2168,15 +2186,23 @@ async function moveConversation(key: string, to: string) {
     const at = findSpace(key);
     if (!at?.session) throw new Problem("The conversation closed. Try again.");
     if (serverName(at.host) === to) return;
-    const refused = await new Promise<{ message: string; again: boolean } | null>((done) => {
-      at.moving = done;
-      if (!at.session!.move_hub(to, copy!, Date.now())) {
-        at.moving = null;
-        done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
-        return;
-      }
-      afterSpace(conns.get(at.host)!, at);
-    });
+    const refused = await within(
+      new Promise<{ message: string; again: boolean } | null>((done) => {
+        at.moving = done;
+        if (!at.session!.move_hub(to, copy!, Date.now())) {
+          at.moving = null;
+          done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
+          return;
+        }
+        afterSpace(conns.get(at.host)!, at);
+      }),
+      Math.max(0, deadline - Date.now()),
+      "late" as const,
+    );
+    if (refused === "late") {
+      at.moving = null;
+      throw late();
+    }
     if (refused === null) return;
     if (!refused.again || signed >= 5 || Date.now() > deadline) throw new Problem(refused.message);
     await later(1000);
