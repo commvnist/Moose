@@ -2791,3 +2791,82 @@ test.describe.serial("a community from its setup link", () => {
     await context.close();
   });
 });
+
+test("a community founded from its setup link gets its channels and invite after a reload that cut them off", async ({ browser }) => {
+  // A server of its own, whose setup link is unused.
+  const portF = PORT + 5;
+  const domainF = "f.localhost";
+  const originF = `http://${domainF}:${portF}`;
+  const dbF = `${DB}_f`;
+  freshDatabase(dbF);
+  const server = await startServer(dbF, domainF, portF);
+  try {
+    const { context, page } = await person(browser);
+    await cuttable(page);
+    const link = setupLink(dbF, domainF, originF);
+    await page.goto(link);
+    await page.getByLabel("Community name").fill("Pottery club");
+    await page.getByLabel("What should people call you?").fill("Pia");
+    // Once the founding entry (the frame carrying the setup link's claim
+    // token) has gone out, the community's later entries never reach the
+    // server: "#general", the voice channel and the invite stay unsent,
+    // as when the tab closes right after the founding lands.
+    await expect.poll(() => page.workers().some((w) => ENGINE_WORKER.test(w.url())), { timeout: 30_000 }).toBe(true);
+    await gatewayOf(page).evaluate((token) => {
+      const g = (globalThis as unknown as { __gateway: { held?: number } }).__gateway;
+      g.held = 0;
+      const claim = new TextEncoder().encode(token);
+      const holds = (bytes: Uint8Array, part: Uint8Array) =>
+        bytes.some((_, i) => part.every((b, j) => bytes[i + j] === b));
+      // A ClientFrame (gateway.proto): request_id (field 1), then, for the
+      // community rather than a space (field 2), its request: 0x6a starts
+      // submit_entry (field 13).
+      const submitsToCommunity = (bytes: Uint8Array) => {
+        let i = 1;
+        while (bytes[i] & 0x80) i++;
+        return bytes[0] === 0x08 && bytes[i + 1] === 0x6a;
+      };
+      let founded = false;
+      const proto = (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket.prototype;
+      const send = proto.send;
+      proto.send = function (data) {
+        // The app sends each frame as a Uint8Array.
+        const bytes = data instanceof Uint8Array ? data : null;
+        if (bytes && founded && submitsToCommunity(bytes)) {
+          g.held! += 1;
+          return;
+        }
+        if (bytes && holds(bytes, claim)) founded = true;
+        send.call(this, data);
+      };
+    }, new URL(link).hash.slice(1));
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Pottery club" })).toBeVisible({ timeout: 30_000 });
+    // The app saves its state before it sends, so once a later entry is
+    // held, the founding has landed and is saved.
+    await expect
+      .poll(() => gatewayOf(page).evaluate(() => (globalThis as unknown as { __gateway: { held: number } }).__gateway.held), {
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(0);
+
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Pottery club" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("button", { name: "general", exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("button", { name: "Join General", exact: true })).toBeVisible();
+    // The invite link admits people: the server previews its community.
+    await page.getByRole("button", { name: "Invite people" }).click();
+    const invite = await page.getByLabel("Community invite link").inputValue();
+    const code = new URL(invite).hash.slice(1).split(".")[0];
+    const preview = await fetch(`http://127.0.0.1:${portF}/v1/invite`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ invite_code: code }),
+    });
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({ name: "Pottery club" });
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});
