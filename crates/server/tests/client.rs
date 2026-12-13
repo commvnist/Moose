@@ -4851,6 +4851,35 @@ impl Peer {
             self.run_for(Duration::from_millis(200)).await;
         }
     }
+
+    /// Asks this server, the device's home, to keep a replica of `space`
+    /// at `from` until it is complete; its space here.
+    async fn replica_ready(&mut self, from: &str, space: u64, root: [u8; 32]) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = self.clock();
+            self.engine.ask_replica(from, space, root, now);
+            let progress = self
+                .until(|e| {
+                    matches!(
+                        e,
+                        Event::ReplicaProgress { .. } | Event::ReplicaRefused { .. }
+                    )
+                })
+                .await;
+            match progress {
+                Event::ReplicaProgress {
+                    stage: comvoip_client::MoveStage::Ready,
+                    to,
+                    ..
+                } => return to,
+                Event::ReplicaProgress { .. } => {}
+                refused => panic!("{refused:?}"),
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no replica in 30 s");
+            self.run_for(Duration::from_millis(200)).await;
+        }
+    }
 }
 
 /// Alice, homed at a.example, starts a direct conversation there with
@@ -5085,27 +5114,7 @@ async fn history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it() {
     let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
     make_home_account(&all[1], &bob, "bob").await;
     let root = engine.root_hash().unwrap();
-    let replica = loop {
-        let now = bob_b.clock();
-        bob_b.engine.ask_replica(HOME_A, space, root, now);
-        let progress = bob_b
-            .until(|e| {
-                matches!(
-                    e,
-                    Event::ReplicaProgress { .. } | Event::ReplicaRefused { .. }
-                )
-            })
-            .await;
-        match progress {
-            Event::ReplicaProgress {
-                stage: comvoip_client::MoveStage::Ready,
-                to,
-                ..
-            } => break to,
-            Event::ReplicaProgress { .. } => bob_b.run_for(Duration::from_millis(200)).await,
-            refused => panic!("{refused:?}"),
-        }
-    };
+    let replica = bob_b.replica_ready(HOME_A, space, root).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let held: bool = sqlx::query_scalar(

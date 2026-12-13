@@ -9,6 +9,7 @@ mod common;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use common::kept::*;
 use common::*;
 use comvoip_core::address::Host;
 use comvoip_server::peer::{self, PullError};
@@ -16,123 +17,6 @@ use comvoip_server::peer::{self, PullError};
 const A: &str = "a.example";
 const B: &str = "b.example";
 const C: &str = "c.example";
-
-/// A conversation on `a` that Alice (homed at a.example) started with
-/// Bob (homed at b.example), with a text channel; each connected to `a`.
-struct Conversation {
-    space: u64,
-    root: Vec<u8>,
-    channel: u64,
-    alice: Person,
-    bob: Person,
-    at_a_alice: Client,
-}
-
-async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
-    let alice = Person::new();
-    let (mut at_a_alice, _) =
-        Client::login_with(a, &alice, alice.document_at("alice@a.example", 1)).await;
-    make_home_account(a, &alice, "alice").await;
-    let space = at_a_alice.create_space(kind).await.unwrap();
-    at_a_alice.open_space(space).await.unwrap();
-    let found = sign_entry(
-        &alice.identity,
-        0,
-        None,
-        now(),
-        Change::Found(pb::Found {
-            name: "Chat".into(),
-            owner_document: Some(alice.document_at("alice@a.example", 1)),
-            kind: kind.into(),
-        }),
-    );
-    let root = entry_hash(&found).to_vec();
-    at_a_alice.submit(found).await.unwrap();
-    let text = Change::CreateChannel(pb::CreateChannel {
-        kind: pb::ChannelKind::Text.into(),
-        name: "chat".into(),
-        ..Default::default()
-    });
-    let entry = at_a_alice.entry(&alice.identity, text).await;
-    let channel = at_a_alice.submit(entry).await.unwrap().sequence;
-    let bob = Person::new();
-    join(a, &mut at_a_alice, &alice, &bob, "bob@b.example").await;
-    Conversation {
-        space,
-        root,
-        channel,
-        alice,
-        bob,
-        at_a_alice,
-    }
-}
-
-/// `person`, at `address`, joins the conversation `inviter` has open on
-/// `a` by an invite made for them.
-async fn join(
-    a: &TestServer,
-    inviter_client: &mut Client,
-    inviter: &Person,
-    person: &Person,
-    address: &str,
-) {
-    let code = person.id().as_bytes()[..8].to_vec();
-    let entry = inviter_client
-        .entry(&inviter.identity, invite_for(&code, person))
-        .await;
-    inviter_client.submit(entry).await.unwrap();
-    let (mut client, _) = Client::login_with(a, person, person.document_at(address, 1)).await;
-    client.open_space(inviter_client.space).await.unwrap();
-    let joined = Change::Join(pb::Join {
-        invite_code: code,
-        identity_document: Some(person.document_at(address, 1)),
-    });
-    let entry = client.entry(&person.identity, joined).await;
-    client.submit(entry).await.unwrap();
-}
-
-/// `person` signed in at `server`, their home, where they have an account.
-async fn at_home(server: &TestServer, person: &Person, address: &str) -> Client {
-    let (client, _) = Client::login_with(server, person, person.document_at(address, 1)).await;
-    let name = address.split('@').next().unwrap();
-    make_home_account(server, person, name).await;
-    client
-}
-
-/// `KeepReplica` on space 0 of `client`'s server.
-async fn keep(
-    client: &mut Client,
-    from: &str,
-    space: u64,
-    root: &[u8],
-) -> Result<pb::ReplicaState, pb::Error> {
-    client.space = 0;
-    let request = Request::KeepReplica(pb::KeepReplica {
-        from: from.into(),
-        space,
-        root_hash: root.to_vec(),
-    });
-    client.request(request).await.map(|r| match r {
-        Reply::ReplicaState(s) => s,
-        other => panic!("unexpected reply {other:?}"),
-    })
-}
-
-/// Asks until the replica is complete; its id at the client's server.
-async fn until_kept(client: &mut Client, from: &str, space: u64, root: &[u8]) -> u64 {
-    let started = Instant::now();
-    loop {
-        let state = keep(client, from, space, root).await.unwrap();
-        if state.state == pb::replica_state::State::Ready as i32 {
-            return state.space;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the replica wasn't complete within 30 seconds: {state:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
 
 /// Stores a message in `channel` of `space` on `server`, as delivery
 /// would; its id.
@@ -157,23 +41,6 @@ async fn stored(server: &TestServer, space: u64) -> Vec<Stored> {
         .fetch_all(&server.pool)
         .await
         .unwrap()
-}
-
-/// Waits until `check` holds, for at most 30 seconds.
-async fn until<F: std::future::Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
-    let started = Instant::now();
-    while !check().await {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "{what} didn't happen within 30 seconds"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-fn stop(server: &mut TestServer) {
-    let _ = server.stop.take().unwrap().send(());
-    server.task.abort();
 }
 
 /// The design's load is about 100,000 messages a day (about 1.2 a second)
@@ -456,7 +323,7 @@ async fn another_members_home_cannot_alter_a_new_replica() {
     let (a, b, c) = (&all[0], &all[1], &all[2]);
     let mut chat = conversation(a, pb::SpaceKind::Group).await;
     let carol = Person::new();
-    join(
+    join_by_invite(
         a,
         &mut chat.at_a_alice,
         &chat.alice,

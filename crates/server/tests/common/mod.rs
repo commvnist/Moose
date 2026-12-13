@@ -25,6 +25,8 @@ pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 pub use comvoip_core::encryption::{Device, Group, Head, Readers};
 
+pub mod kept;
+
 pub const DOMAIN: &str = "chat.example";
 
 pub fn now() -> u64 {
