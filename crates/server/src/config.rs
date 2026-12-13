@@ -50,6 +50,11 @@ pub struct Config {
     /// off, every call of this server's spaces uses its own LiveKit, and
     /// no other server's ticket is redeemed here.
     pub federated_calls: bool,
+    /// Whether conversations may move between this server and others
+    /// (`COMVOIP_HUB_MOVES`, default off): off, no other server's request
+    /// is answered, no conversation moves here, and none hosted here
+    /// moves away.
+    pub hub_moves: bool,
     /// For tests and development only: where to reach named servers
     /// (`COMVOIP_PEER_ORIGINS`, as `domain=http://127.0.0.1:8092,...`),
     /// instead of `https://{domain}` at a public address. Empty in any
@@ -148,6 +153,7 @@ impl Config {
         let valkey_url = lookup("COMVOIP_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
         let federated_calls = switch(&lookup, "COMVOIP_FEDERATED_CALLS", true)?;
+        let hub_moves = switch(&lookup, "COMVOIP_HUB_MOVES", false)?;
         let peer_origins = peer_origins(&lookup)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
             .filter(|d| !d.is_empty())
@@ -171,6 +177,7 @@ impl Config {
             media_max_gb,
             livekit,
             federated_calls,
+            hub_moves,
             peer_origins,
             valkey_url,
             web_origin,
@@ -329,6 +336,7 @@ mod tests {
         assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
         assert!(config.livekit.is_none());
         assert!(config.federated_calls);
+        assert!(!config.hub_moves);
         assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);

@@ -947,6 +947,51 @@ impl CommunityService {
         })
     }
 
+    /// Up to `limit` stored entries from sequence `first`, as stored, and
+    /// the head; for a server this space's log names.
+    pub async fn stored_entries(
+        &self,
+        first: u64,
+        limit: i64,
+    ) -> Result<(Vec<Signed>, Option<pb::Head>), ServerError> {
+        let head = self.head().await;
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT entry FROM governance_log WHERE space = $3 AND sequence >= $1 ORDER BY sequence LIMIT $2",
+        )
+        .bind(i64::try_from(first).unwrap_or(i64::MAX))
+        .bind(limit)
+        .bind(self.sql_space())
+        .fetch_all(&self.pool)
+        .await?;
+        let entries = rows
+            .iter()
+            .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())))
+            .collect::<Result<_, _>>()?;
+        Ok((entries, head))
+    }
+
+    /// Every member's latest attestation, as stored; for a server this
+    /// space's log names.
+    pub async fn stored_attestations(&self) -> Result<Vec<pb::AttestationEvent>, ServerError> {
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT signer, attestation FROM attestations WHERE space = $1 ORDER BY signer",
+        )
+        .bind(self.sql_space())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(signer, encoded)| {
+                Ok(pb::AttestationEvent {
+                    signer,
+                    attestation: Some(
+                        Signed::decode(encoded.as_slice())
+                            .map_err(|e| ServerError::Corrupt(e.to_string()))?,
+                    ),
+                })
+            })
+            .collect()
+    }
+
     /// Checks an entry with the shared core and, if it replays, stores it.
     /// `author` is the signed-in identity, which must have signed it, and
     /// `device` its device; `packages`, that device's key packages, are

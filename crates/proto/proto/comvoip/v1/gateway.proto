@@ -539,6 +539,9 @@ enum ErrorCode {
   ERROR_CODE_TICKET_EXPIRED = 19;    // a call ticket past its time, or presented at a time more than 5 minutes off
   ERROR_CODE_TICKET_FORGED = 20;     // a call ticket or its presentation not signed as it must be, or presented twice
   ERROR_CODE_TICKET_NOT_SERVED = 21; // a call ticket for another server, or for an identity this one doesn't serve
+  ERROR_CODE_PEER_UNKNOWN = 22;      // a server's request whose sender's card couldn't be read, or whose signature its card's key doesn't verify
+  ERROR_CODE_PEER_CLOCK = 23;        // a server's request signed more than 5 minutes from now
+  ERROR_CODE_PEER_NOT_NAMED = 24;    // a server's request about a space whose log names that server in no role here, or that isn't here
 }
 
 message Event {

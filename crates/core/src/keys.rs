@@ -25,6 +25,7 @@ pub enum Purpose {
     ServerCard,
     CallTicket,
     TicketPresentation,
+    PeerRequest,
 }
 
 impl Purpose {
@@ -44,6 +45,7 @@ impl Purpose {
             Purpose::ServerCard => b"comvoip.v1 server-card",
             Purpose::CallTicket => b"comvoip.v1 call-ticket",
             Purpose::TicketPresentation => b"comvoip.v1 ticket-presentation",
+            Purpose::PeerRequest => b"comvoip.v1 peer-request",
         }
     }
 

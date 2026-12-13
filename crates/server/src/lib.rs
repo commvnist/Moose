@@ -19,6 +19,7 @@ pub mod inbox;
 pub mod limits;
 pub mod link;
 pub mod media;
+pub mod peer;
 pub mod servers;
 pub mod spaces;
 pub mod tickets;
@@ -186,6 +187,11 @@ pub struct App {
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
+    /// Other servers' requests per sending network, before their
+    /// signature is checked (which may read the sender's card).
+    pub peer_ip_limits: Limiter<String>,
+    /// Other servers' requests per sending server, once verified.
+    pub peer_limits: Limiter<comvoip_core::address::Host>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
     /// The link relay's limits and wake-ups.
@@ -283,6 +289,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
         probe_limits: Limiter::new(2.0, 60.0),
+        peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
+        peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         accounts,
         inbox: inbox::Limits::default(),
         link: link::Relay::default(),
@@ -410,6 +418,8 @@ pub fn router(app: Arc<App>) -> Router {
                 ))
                 .layer(axum::middleware::map_response(account::any_origin)),
         )
+        // Other servers, each request signed with its server key.
+        .merge(peer_routes(&app.config))
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
@@ -420,6 +430,15 @@ pub fn router(app: Arc<App>) -> Router {
         Some(web) => api.merge(web),
         None => api,
     }
+}
+
+/// What other servers may ask of this one: nothing while hub moves are
+/// off (`COMVOIP_HUB_MOVES`), so their paths are unknown here.
+fn peer_routes(config: &Config) -> Router<Arc<App>> {
+    if !config.hub_moves {
+        return Router::new();
+    }
+    Router::new().route("/v1/peer/spaces/{space}/log", get(peer::log))
 }
 
 async fn health(State(app): State<Arc<App>>) -> StatusCode {

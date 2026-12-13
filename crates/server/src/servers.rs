@@ -280,15 +280,51 @@ impl Peers {
         Ok(key)
     }
 
-    async fn read(&self, domain: &Host) -> Result<PublicKey, String> {
-        let path = "/.well-known/comvoip/server";
-        let (client, url) = match self.origins.get(domain) {
+    /// The client and URL that reach `path` (with its query) at `domain`.
+    fn locate(&self, domain: &Host, path: &str) -> (&reqwest::Client, String) {
+        match self.origins.get(domain) {
             Some(origin) => (
                 &self.listed,
                 format!("{}{}", origin.as_str().trim_end_matches('/'), path),
             ),
             None => (&self.public, format!("https://{domain}{path}")),
-        };
+        }
+    }
+
+    /// `GET path` at `domain` with the `ComVOIP-Peer` header `signature`,
+    /// under the same fetch rules as cards: HTTPS to a public address (or
+    /// the origin `COMVOIP_PEER_ORIGINS` names), no redirects. The whole
+    /// call (connecting, the answer and its body) has `timeout`; a body
+    /// past `max_bytes` fails it. Answers the status and the body.
+    pub async fn get(
+        &self,
+        domain: &Host,
+        path: &str,
+        signature: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+        let (client, url) = self.locate(domain, path);
+        let mut response = client
+            .get(&url)
+            .header(crate::peer::HEADER, signature)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            if body.len() + chunk.len() > max_bytes {
+                return Err(format!("{url} answered more than {max_bytes} bytes"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((response.status(), body))
+    }
+
+    async fn read(&self, domain: &Host) -> Result<PublicKey, String> {
+        let path = "/.well-known/comvoip/server";
+        let (client, url) = self.locate(domain, path);
         let mut response = client.get(&url).send().await.map_err(|e| e.to_string())?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(format!("{url} answered {}", response.status()));

@@ -91,6 +91,17 @@ impl TestServer {
     }
 
     pub async fn start_configured(pool: PgPool, configure: impl FnOnce(&mut Config)) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_listening(listener, pool, configure).await
+    }
+
+    /// As [`TestServer::start_configured`], on `listener`: servers that
+    /// must reach each other are each given the other's address first.
+    pub async fn start_listening(
+        listener: tokio::net::TcpListener,
+        pool: PgPool,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
         let mut config = Config::from_lookup(|name| match name {
             "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
             "COMVOIP_DATABASE_URL" => Some("unused".into()),
@@ -103,7 +114,6 @@ impl TestServer {
         let started = comvoip_server::start_with_pool(config, pool.clone())
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let app = started.app.clone();

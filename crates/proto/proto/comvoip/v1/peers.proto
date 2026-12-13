@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+// Requests one server makes of another, and the copies of a space they
+// carry. Every request is signed by the sending server's key, as its card
+// (servers.proto) publishes it; a server answers only about spaces whose
+// log names the sender in a role (a member's home, or the hub). Answers
+// carry the stored bytes unchanged, so the receiver checks each signature
+// and hash itself, and a repeat returns the same bytes.
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+import "comvoip/v1/gateway.proto";
+
+// Signed by `from`'s server key for one request to `to`. Sent in the
+// `ComVOIP-Peer` header as `{from} {time} {signature as base64url}`; the
+// receiver rebuilds the rest from the request itself, so a signature
+// covers exactly the method, path (with its query), body and time it came
+// with. Refused PEER_CLOCK more than 5 minutes from the receiver's clock,
+// PEER_UNKNOWN when `from`'s card can't be read or its key didn't sign it.
+message PeerRequest {
+  string from = 1;
+  string to = 2;
+  string method = 3;
+  string path = 4;        // as sent, with its query
+  bytes body_sha256 = 5;
+  uint64 time = 6;        // Unix seconds
+}
+
+// GET /v1/peer/spaces/{space}/log?after={sequence}: entries after
+// `sequence` (from the founding entry without it), up to 500, in order;
+// the head now; and the latest attestation of each member that signed one.
+message PeerLog {
+  repeated Signed entries = 1;
+  Head head = 2;
+  repeated AttestationEvent attestations = 3;
+}
