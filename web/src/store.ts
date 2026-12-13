@@ -23,6 +23,11 @@ export interface SavedServer {
   /// The community was founded from this device and its owner hasn't yet
   /// checked that calls reach the server.
   callCheck?: boolean;
+  /// The founding intent (`{"found": ...}`, without its spent claim token)
+  /// of a community founded from this device, until its log holds the
+  /// channels and invite that follow the founding: a session restored
+  /// before then is given it again (`Session.resume_setup`).
+  setup?: string;
 }
 
 /// An entry of the server list every device of the account shares (the

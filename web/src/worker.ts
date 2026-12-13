@@ -471,6 +471,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         // No longer a member where this device was one: perhaps removed,
         // perhaps its account's keys were changed while it was away.
         if (!event.member && kept && kept.intent === null) void lookForRemoval();
+        if (event.member && c.restored && kept?.setup) c.session?.resume_setup(kept.setup);
         c.signedIn = true;
         c.signedInAt = Date.now();
         if (saved?.unreachable?.[c.host]) {
@@ -570,6 +571,10 @@ function handle(c: Conn, events: EngineEvent[]) {
     // keys it would inherit needed.
     kept.intent = null;
     delete kept.inherit;
+    void persist();
+  }
+  if (kept?.setup && screen.view.member && c.session.is_set_up(kept.setup)) {
+    delete kept.setup;
     void persist();
   }
   const root = screen.view.community?.root;
@@ -1146,7 +1151,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
           startSpace(c, s, null, kept.intent);
           return;
         }
-        if (event.member && s.restored && kept && kept.invites.length > 0) resumeStart(s, kept.invites);
+        if (event.member && s.restored && kept && kept.invites.length > 0) resumeSetup(s, kept.invites);
         changed = true;
         break;
       case "ready":
@@ -1227,11 +1232,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
 /// Started here, and restored before its log held every invite: what a
 /// restart cut off after the founding landed (its channel, the invites)
 /// is added, as the start that founded it asked.
-function resumeStart(s: Space, invites: SavedSpace["invites"]) {
+function resumeSetup(s: Space, invites: SavedSpace["invites"]) {
   const entry = saved?.conversations.find((e) => e.conversation === s.key);
   if (!entry) return;
   const invitees = invites.map((i) => ({ identity: i.identity, inviteCode: i.code }));
-  s.session?.resume_start(JSON.stringify({ start: { kind: entry.kind, name: entry.name, invitees } }));
+  s.session?.resume_setup(JSON.stringify({ start: { kind: entry.kind, name: entry.name, invitees } }));
 }
 
 /// An identity's key as hex, as views name members.
@@ -3155,11 +3160,12 @@ function newAccount(
   ];
   let intent: unknown;
   let inviteLink: string | null = null;
+  let setup: string | undefined;
   if ("claimToken" in admission) {
     const code = b64(crypto.getRandomValues(new Uint8Array(16)));
-    intent = {
-      found: { claimToken: admission.claimToken, name: communityName || "My community", inviteCode: code },
-    };
+    const found = { name: communityName || "My community", inviteCode: code };
+    intent = { found: { claimToken: admission.claimToken, ...found } };
+    setup = JSON.stringify({ found });
     inviteLink = `${location.origin}/invite#${code}`;
   } else {
     intent = joinIntent(admission.inviteCode);
@@ -3174,7 +3180,12 @@ function newAccount(
     home: host,
     identity: JSON.stringify(keys),
     servers: {
-      [host]: { snapshot: null, intent: JSON.stringify(intent), inviteLink, ...("claimToken" in admission ? { callCheck: true } : {}) },
+      [host]: {
+        snapshot: null,
+        intent: JSON.stringify(intent),
+        inviteLink,
+        ...("claimToken" in admission ? { callCheck: true, setup } : {}),
+      },
     },
     list: [{ server: host, addedAt }],
     vaultKey,

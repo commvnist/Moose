@@ -859,13 +859,20 @@ impl Session {
         })
     }
 
-    /// Gives a session restored as a member the `{"start": ...}` intent of
-    /// the conversation it started, while invites of it are still to send:
-    /// once caught up, it adds the channel and invites the log lacks (see
-    /// [`Engine::resume_start`]).
-    pub fn resume_start(&mut self, intent: &str) -> Result<(), JsError> {
-        self.engine.resume_start(intent_of(intent)?.0);
+    /// Gives a session restored as a member the `{"found": ...}` or
+    /// `{"start": ...}` intent that founded its community or conversation,
+    /// while its setup isn't yet seen done: once caught up, it adds the
+    /// channels and invites the log lacks (see [`Engine::resume_setup`]).
+    pub fn resume_setup(&mut self, intent: &str) -> Result<(), JsError> {
+        self.engine.resume_setup(intent_of(intent)?.0);
         Ok(())
+    }
+
+    /// Whether the log holds all that the founding `intent`, as
+    /// [`Session::resume_setup`] takes it, adds after it (see
+    /// [`Engine::is_set_up`]).
+    pub fn is_set_up(&self, intent: &str) -> Result<bool, JsError> {
+        Ok(self.engine.is_set_up(&intent_of(intent)?.0))
     }
 
     /// Display names from the log, read on from where the last call

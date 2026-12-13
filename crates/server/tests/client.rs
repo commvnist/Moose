@@ -605,6 +605,72 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     assert_eq!(first.sender, owner.id());
 }
 
+/// The owner's page closes once the community's founding lands, before
+/// "#general", the voice channel and the invite, which were queued in
+/// memory only, are sent. Reopened from its snapshot and given the setup
+/// again, as the app does until the log holds all of it, the engine adds
+/// all three, and the invite admits Alice. Reopened once more after they
+/// landed, it adds nothing twice.
+#[tokio::test]
+async fn a_community_reopened_right_after_its_founding_still_gets_its_channels_and_invite() {
+    let server = TestServer::start().await;
+    let owner = Person::new();
+    let setup = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: b"welcome".to_vec(),
+    };
+    let mut owner_peer = Peer::of(&server, &owner, setup.clone()).await;
+    // Nothing is sent after the frame that lands the founding.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !owner_peer.engine.is_member() {
+        owner_peer.flush().await;
+        owner_peer.step(deadline).await;
+    }
+
+    let reopen = async |peer: Peer| {
+        let state = peer.engine.snapshot();
+        let mut socket = peer.socket;
+        socket.close(None).await.unwrap();
+        let mut engine = Engine::restore(&state, DOMAIN).unwrap();
+        engine.resume_setup(setup.clone());
+        Peer::connect_engine(&server, engine, Double::default()).await
+    };
+    let mut owner_peer = reopen(owner_peer).await;
+    // The invite is the last of the setup to land.
+    while owner_peer.engine.community().unwrap().invites.is_empty() {
+        owner_peer.until(|e| *e == Event::CommunityChanged).await;
+    }
+    let general = owner_peer.channel("general");
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    assert!(owner_peer.engine.is_set_up(&setup));
+
+    let mut owner_peer = reopen(owner_peer).await;
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    let c = owner_peer.engine.community().unwrap();
+    let kinds: Vec<_> = c
+        .channels
+        .values()
+        .map(|ch| (ch.name.as_str(), ch.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("general", comvoip_core::community::ChannelKind::Text),
+            ("General", comvoip_core::community::ChannelKind::Voice),
+        ]
+    );
+    assert_eq!(c.invites.len(), 1);
+    let failed = |e: &Event| matches!(e, Event::Failed { .. });
+    assert!(
+        !owner_peer.events.iter().any(failed),
+        "{:?}",
+        owner_peer.events
+    );
+}
+
 #[tokio::test]
 async fn history_reaches_a_later_member_through_a_member_who_got_it_by_keyring() {
     let (server, owner, mut owner_peer, general) = set_up().await;
@@ -3449,7 +3515,7 @@ async fn a_conversation_reopened_right_after_its_founding_still_invites_its_peop
         peer.spaces.push(restored);
         peer.until_in(space, |e| *e == Event::SignedIn { member: true })
             .await;
-        peer.in_space(space).resume_start(start.clone());
+        peer.in_space(space).resume_setup(start.clone());
         peer
     };
     let mut owner_peer = reopen(owner_peer).await;
