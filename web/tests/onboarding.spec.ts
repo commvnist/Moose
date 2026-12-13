@@ -5,6 +5,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
@@ -2681,15 +2682,17 @@ test.describe.serial("a community from its setup link", () => {
     // not the one kept, even before its worker is in place. The browser
     // fetches the worker's script past the test's routes, so the server's
     // files change on disk as a release changes them: a new name for the
-    // page's script.
-    const dist = new URL("../dist/", import.meta.url);
+    // page's script. They are this server's own copy of the app
+    // (scripts/e2e-server.sh), which no other run serves.
+    const dist = pathToFileURL(`${tmpdir()}/comvoip_e2e_web_${DB}_b/`);
     const workerFile = new URL("sw.js", dist);
-    const released = readFileSync(workerFile, "utf8");
+    const builtWorker = readFileSync(workerFile);
+    const released = builtWorker.toString("utf8");
     // Each change is dated a later second than the one before, as files of
     // separate releases are.
     let dated = Date.now();
-    const serveWorker = (text: string) => {
-      writeFileSync(workerFile, text);
+    const serveWorker = (bytes: string | Buffer) => {
+      writeFileSync(workerFile, bytes);
       dated = Math.max(Date.now(), dated) + 2_000;
       utimesSync(workerFile, new Date(dated), new Date(dated));
     };
@@ -2761,7 +2764,8 @@ test.describe.serial("a community from its setup link", () => {
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await expect(page.getByText("A new version is ready.")).toBeVisible({ timeout: 30_000 });
     } finally {
-      serveWorker(released);
+      // The release as built, byte for byte.
+      serveWorker(builtWorker);
       rmSync(renamed, { force: true });
       await context.unroute(isPage);
     }

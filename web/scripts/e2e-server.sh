@@ -1,6 +1,6 @@
 #!/bin/sh
-# Starts a server for the browser tests on a fresh database, serving the
-# built app from web/dist. E2E_DOMAIN, E2E_PORT and E2E_DB name a second
+# Starts a server for the browser tests on a fresh database, serving a
+# copy of the built app in web/dist. E2E_DOMAIN, E2E_PORT and E2E_DB name a second
 # server (browsers take any *.localhost to be this machine). Needs COMVOIP_TEST_DATABASE_URL (a PostgreSQL
 # server the tests may create databases on) and target/debug/comvoipd.
 set -eu
@@ -13,8 +13,11 @@ export COMVOIP_DATABASE_URL="$base/$db"
 export COMVOIP_DOMAIN="${E2E_DOMAIN:-localhost}"
 export COMVOIP_LISTEN="127.0.0.1:${E2E_PORT:-8091}"
 export COMVOIP_WEB_ORIGIN="http://$COMVOIP_DOMAIN:${E2E_PORT:-8091}"
-export COMVOIP_WEB_DIR=web/dist
-# Files in a fresh folder per server.
+# The built app and files, each in a fresh folder per server: a test that
+# changes the app's files on disk, as a release does, changes only its own
+# server's copy, never web/dist that other runs serve.
+export COMVOIP_WEB_DIR="${TMPDIR:-/tmp}/comvoip_e2e_web_$db"
+rm -rf "$COMVOIP_WEB_DIR" && cp -R web/dist "$COMVOIP_WEB_DIR"
 export COMVOIP_MEDIA_DIR="${TMPDIR:-/tmp}/comvoip_e2e_media_$db"
 rm -rf "$COMVOIP_MEDIA_DIR" && mkdir -p "$COMVOIP_MEDIA_DIR"
 if [ -n "${E2E_LIVEKIT_PORT:-}" ]; then
