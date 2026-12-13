@@ -4,7 +4,7 @@ Notable changes to ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/); each release is published as
 the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-13
 
 The first release: a self-hosted, end-to-end encrypted voice and text
 platform, with a web app, a desktop app and an Android app.
