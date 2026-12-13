@@ -6,10 +6,29 @@
 //! signature key is its device key, and its MLS credential is its device
 //! certificate, so every leaf chains to an identity key.
 //!
-//! Membership follows the community log: a commit carries, in a group
-//! context extension, the log head it was made under, and a device accepts
-//! a commit or a welcome only if its own replay at that head entitles every
-//! device in the resulting group (see [`Readers`]).
+//! Membership follows the community log: a commit carries the log head it
+//! was made under, and a device accepts a commit or a welcome only if its
+//! own replay at that head entitles every device in the resulting group
+//! (see [`Readers`]); a commit naming a head older than the group's is
+//! refused. A commit that removes a device, or changes nothing but the
+//! head, sets the head in a group context extension; MLS gives such a
+//! commit an update path, whose size grows with the tree's blank nodes
+//! (about 3.5 MB at 3,000 devices in a group formed by one commit). A
+//! commit that only adds proposes no context change and so carries no path
+//! (about 3 KB at that size): its head travels in the commit's
+//! authenticated data, inside the committer's signature, and each group
+//! keeps its head beside the MLS state ([`Group::head`]).
+//!
+//! A device joining by such a commit's welcome cannot check that signature
+//! (it holds no key of the epoch before), so it takes the head the commit's
+//! framing names as an unverified hint ([`commit_head_hint`]), only when no
+//! older than the group context's head, and judges every member at it by
+//! its own replay. A false hint admits no device that replay doesn't
+//! entitle: it fails the join, or names a later head at which every member
+//! is entitled, after which the device may refuse honest commits naming an
+//! earlier one. An add without a path leaves the committer's path keys as
+//! they were, so that epoch heals nothing of their compromise; the next
+//! commit with a path does.
 //!
 //! Messages are not MLS application messages. Each epoch yields a 32-byte
 //! epoch key (the MLS exporter, label `comvoip.v1 epoch-key`); a message is
