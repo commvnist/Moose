@@ -118,6 +118,9 @@ export type Request =
   /// Takes `key` off the list, deleting what each device kept of it: a
   /// conversation that was replaced, or a group whose server is gone.
   | { op: "removeConversation"; key: string }
+  /// Moves conversation `key` to `to`, a server one of its members calls
+  /// home: copied there, then followed by every member's app.
+  | { op: "moveConversation"; key: string; to: string }
   /// Shows the messages this device kept of `channel` before those shown.
   | { op: "earlier"; channel: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
@@ -426,6 +429,10 @@ export interface ConversationScreen {
   gone: boolean;
   /// Another conversation took its place: kept listed until removed.
   replaced: boolean;
+  /// The server it is on now, by name, and the others it may move to:
+  /// its members' homes.
+  host: string;
+  moveTo: string[];
 }
 
 export interface HomeScreen {

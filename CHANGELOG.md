@@ -8,6 +8,17 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
+- **Move a conversation to another server.** Any member can move a
+  conversation to the home server of one of its members, for example
+  when the server hosting it is slow for them: open the conversation and
+  choose "Move it…". The new server copies the conversation's encrypted
+  history from the old one, server to server; once a member signs the
+  move in the conversation's log, everyone's app follows it there, and
+  the old server takes no more messages. A conversation moves at most
+  once a week, and a server copies one only when one of its members has
+  an account there. Servers can't move a conversation on their own, and
+  a copied message altered on the way is refused by the apps. Operators
+  can turn this off with `COMVOIP_HUB_MOVES=false`.
 - **Calls on the nearest server.** A conversation's call can run on one of
   its members' home servers when that answers its callers sooner than the
   server hosting the conversation. The host vouches for each caller with a
@@ -22,6 +33,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   readable, marked read-only; a group can still be started again, and
   the old one stays readable beside the new one until removed from the
   list. "Show earlier messages" pages back through what the device kept.
+
+### Upgrade and operation notes
+
+- **This release can't be moved back to 0.1.0.** Its database keys each
+  message by its conversation as well as its id, so a moved conversation
+  keeps its messages' ids; 0.1.0 can then no longer store members' key
+  requests. To go back, restore a backup taken before the update, which
+  loses everything written since (see
+  [docs/self-hosting.md](docs/self-hosting.md#pinning-a-release)).
 
 ## [0.1.0] - 2026-12-13
 

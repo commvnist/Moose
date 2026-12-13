@@ -1852,6 +1852,56 @@ function GoneBanner({
   );
 }
 
+/// Which server a conversation is on, and moving it to the home of one of
+/// its members, where everyone's app follows it.
+function MoveConversation({ conversation, host, moveTo }: { conversation: string; host: string; moveTo: string[] }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const move = (to: string) => {
+    setBusy(to);
+    setError(null);
+    client
+      .request({ op: "moveConversation", key: conversation, to })
+      .then(() => setOpen(false))
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
+  return (
+    <div className="banner" role="region" aria-label="Conversation's server">
+      <p>This conversation is on {host}.</p>
+      {!open && (
+        <div className="row">
+          <button onClick={() => setOpen(true)}>Move it…</button>
+        </div>
+      )}
+      {open && (
+        <>
+          <p>
+            Moving it copies its messages to the new server, then everyone's app follows it there. Do this if {host} is slow or
+            unreliable.
+          </p>
+          <div className="row">
+            {moveTo.map((to) => (
+              <button key={to} disabled={busy !== null} onClick={() => move(to)}>
+                {busy === to ? `Moving to ${to}…` : `Move this conversation to ${to}`}
+              </button>
+            ))}
+            <button disabled={busy !== null} onClick={() => setOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /// On a device whose account moved to another server: it keeps nothing
 /// new here, and signing in at the new home goes on with the account.
 function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
@@ -2635,6 +2685,9 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
+        {open && !open.gone && open.moveTo.length > 0 && (
+          <MoveConversation key={open.key} conversation={open.key} host={open.host} moveTo={open.moveTo} />
+        )}
         {open ? (
           <ConversationPane
             conversation={open}

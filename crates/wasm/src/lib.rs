@@ -13,7 +13,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys, Notice, Trust};
+use comvoip_client::{Engine, Event, Intent, Keys, MoveStage, Notice, Trust};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::attachment;
@@ -817,6 +817,53 @@ impl Session {
         Ok(())
     }
 
+    /// Asks this server (a space 0 session) to copy the conversation
+    /// `space` hosted at `from`, whose founding entry's hash is `root`
+    /// (base64url), for a move here; `moveProgress` events say how far it
+    /// got, `moveRefused` why not.
+    pub fn ask_move(
+        &mut self,
+        from: &str,
+        space: &str,
+        root: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        let root: [u8; 32] = unb64(root)?
+            .try_into()
+            .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
+        self.engine.ask_move(from, space, root, now_ms as u64);
+        Ok(())
+    }
+
+    /// Signs and submits the move of this conversation to `domain`, where
+    /// its copy is ready as `space`: a `moved` event follows once it
+    /// lands, a `moveRefused` one if it doesn't.
+    pub fn move_hub(&mut self, domain: &str, space: &str, now_ms: f64) -> Result<bool, JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        Ok(self.engine.move_hub(domain, space, now_ms as u64))
+    }
+
+    /// Follows this conversation to the hub its log names (a `moved`
+    /// event's `domain` and `space`); open it on that server's connection
+    /// next.
+    pub fn move_to(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        self.engine.move_to(domain, space).map_err(err)
+    }
+
+    /// The founding entry's hash of this session's log (base64url), once
+    /// it has one.
+    pub fn root_hash(&self) -> Option<String> {
+        self.engine.root_hash().map(|r| b64(&r))
+    }
+
     fn make(identity: &str, server: &str, space: &str, intent: &str) -> Result<Session, JsError> {
         let space: u64 = space
             .parse()
@@ -1325,6 +1372,28 @@ fn event_json(event: &Event) -> Value {
         Event::SpaceRefused { message } => json!({"type": "spaceRefused", "message": message}),
         Event::SpaceCreated { space } => {
             json!({"type": "spaceCreated", "space": space.to_string()})
+        }
+        Event::Moved { domain, space } => {
+            json!({"type": "moved", "domain": domain, "space": space.to_string()})
+        }
+        Event::MoveProgress {
+            from,
+            space,
+            stage,
+            to,
+        } => json!({
+            "type": "moveProgress",
+            "from": from,
+            "space": space.to_string(),
+            "stage": match stage {
+                MoveStage::Copying => "copying",
+                MoveStage::Ready => "ready",
+                MoveStage::Moved => "moved",
+            },
+            "to": to.to_string(),
+        }),
+        Event::MoveRefused { message, again } => {
+            json!({"type": "moveRefused", "message": message, "again": again})
         }
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})

@@ -57,6 +57,10 @@ sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.1.0/d
 To follow `main` again, delete the `COMVOIP_IMAGE` line from `.env` and run
 the update command without `COMVOIP_SOURCE`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
+A server updated past 0.1.0 can't move back to 0.1.0: its database no
+longer has a key 0.1.0 needs to store members' key requests. To go back,
+restore the backup of `comvoip_postgres` and `comvoip_media` taken before
+the update, which loses everything written since.
 
 ## Where things live
 
@@ -90,6 +94,20 @@ the members of its community, and only for calls another server vouches
 for with its server key; the call's encryption keys still come from its
 callers alone. To keep every call of your server on your own call service
 and run none for other servers, set `COMVOIP_FEDERATED_CALLS=false` in
+`/opt/comvoip/.env` and run the update command.
+
+A member of a conversation can move it to the home server of one of its
+members, for example when the server hosting it is slow for them. Your
+server then copies the conversation, still encrypted, from the server
+hosting it, and serves it once a member signs the move; a conversation
+hosted on your server can move away the same way, and your server keeps
+what it stored of it for a week after it moved. Your server takes a
+conversation only when one of its members has an account on your server,
+one conversation at a time for each such account, and at most a tenth of
+`COMVOIP_MEDIA_MAX_GB` for each conversation, messages and files together.
+It answers other servers only about conversations whose members it is home
+to, and a conversation moves at most once a week. To keep
+conversations where they were started, set `COMVOIP_HUB_MOVES=false` in
 `/opt/comvoip/.env` and run the update command.
 
 ## More capacity

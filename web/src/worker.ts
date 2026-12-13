@@ -230,9 +230,13 @@ interface Conn {
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
   creating: { resolve: (space: string) => void; reject: (e: Problem) => void }[];
+  /// Copies asked for, for a move here, answered in order.
+  moving: ((answer: MoveAnswer) => void)[];
   keptFor: Session | null;
   dropped: Set<string>;
 }
+
+type MoveAnswer = Extract<EngineEvent, { type: "moveProgress" } | { type: "moveRefused" }>;
 
 /// A conversation's session, on its host's connection.
 interface Space {
@@ -242,10 +246,12 @@ interface Space {
   session: Session | null;
   restored: boolean;
   wakeTimer: ReturnType<typeof setTimeout> | null;
-  screen: Omit<ConversationScreen, "name" | "kind" | "connection" | "gone" | "replaced"> & { failures: number };
+  screen: Omit<ConversationScreen, "name" | "kind" | "connection" | "gone" | "replaced" | "host" | "moveTo"> & { failures: number };
   unread: boolean;
   keptFor: Session | null;
   dropped: Set<string>;
+  /// A move of this conversation signed and not yet landed or refused.
+  moving: ((refused: { message: string; again: boolean } | null) => void) | null;
 }
 
 const conns = new Map<string, Conn>();
@@ -423,6 +429,9 @@ type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
+  | { type: "moved"; domain: string; space: string }
+  | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
+  | { type: "moveRefused"; message: string; again: boolean }
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
@@ -631,6 +640,10 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "spaceCreated":
         c.creating.shift()?.resolve(event.space);
+        break;
+      case "moveProgress":
+      case "moveRefused":
+        c.moving.shift()?.(event);
         break;
       case "spaceRefused":
         c.creating.shift()?.reject(new Problem(event.message));
@@ -952,6 +965,7 @@ function newConn(host: string): Conn {
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
+    moving: [],
     keptFor: null,
     dropped: new Set(),
   };
@@ -1265,7 +1279,7 @@ function removeBlob(u: Upload) {
 /// unasked is at most 20 MB), and no more than that is read.
 async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
   const f = fileSecrets.get(where, channel, message, index);
-  const host = where.includes("/") ? where.slice(0, where.lastIndexOf("/")) : where;
+  const host = where.includes("/") ? hostOf(where) : where;
   if (!f) throw new Problem(UNOPENABLE);
   let response: Response;
   try {
@@ -1298,8 +1312,7 @@ function spaceKey(host: string, space: string): string {
 }
 
 function findSpace(key: string): Space | null {
-  const host = key.slice(0, key.lastIndexOf("/"));
-  return conns.get(host)?.spaces.get(key) ?? null;
+  return conns.get(hostOf(key))?.spaces.get(key) ?? null;
 }
 
 /// Starts the session of conversation `key` from what this device keeps.
@@ -1307,9 +1320,8 @@ function openSpace(key: string) {
   if (!saved || findSpace(key)) return;
   const kept = saved.spaces[key];
   if (!kept) return;
-  const cut = key.lastIndexOf("/");
-  const host = key.slice(0, cut);
-  const space = key.slice(cut + 1);
+  const host = hostOf(key);
+  const space = kept.at?.space ?? key.slice(key.lastIndexOf("/") + 1);
   const c = connFor(host);
   const s: Space = {
     key,
@@ -1333,6 +1345,7 @@ function openSpace(key: string) {
     unread: false,
     keptFor: null,
     dropped: new Set(),
+    moving: null,
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? restore(kept.snapshot, host) : null, kept.intent);
@@ -1456,6 +1469,13 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "deleted":
         deleted(s.key, s, event.channel, event.id);
         changed = true;
+        break;
+      case "moved":
+        followMove(c, s, event.domain, event.space);
+        return;
+      case "moveRefused":
+        s.moving?.({ message: event.message, again: event.again });
+        s.moving = null;
         break;
       case "failed":
       case "admissionRefused":
@@ -1646,6 +1666,8 @@ function homeScreen(): HomeScreen | null {
       connection: conns.get(s.host)?.screen.connection ?? "offline",
       replaced: shown.replaced === true,
       gone: isGone(shown),
+      host: serverName(s.host),
+      moveTo: moveCandidates(s),
     };
   }
   return {
@@ -1704,8 +1726,8 @@ function isGone(e: ConversationEntry): boolean {
     // and has failed to reach the conversation's server since, so a
     // week's outage of this device's own network doesn't show it gone
     // before that server had its chance.
-    (conns.get(e.host)?.failedAt ?? 0) > home.signedInAt &&
-    Date.now() - (saved.unreachable?.[e.host] ?? Infinity) >= GONE_AFTER_MS
+    (conns.get(hostOf(e.conversation))?.failedAt ?? 0) > home.signedInAt &&
+    Date.now() - (saved.unreachable?.[hostOf(e.conversation)] ?? Infinity) >= GONE_AFTER_MS
   );
 }
 
@@ -2052,9 +2074,119 @@ async function settleMove() {
   }
 }
 
-/// The host of conversation `key`.
+// -- Moving a conversation to another server ---------------------------------------
+
+/// How long a move may take, from asking for the copy to the move landing.
+const MOVE_TIMEOUT_MS = 120_000;
+/// Whether the app offers to move conversations (on unless the app is
+/// built with `VITE_COMVOIP_HUB_MOVES=0`). A move another member makes is
+/// followed either way.
+const OFFER_MOVES = import.meta.env.VITE_COMVOIP_HUB_MOVES !== "0";
+
+/// The servers conversation `s` may move to: its members' homes, but the
+/// one it is on.
+function moveCandidates(s: Space): string[] {
+  if (!OFFER_MOVES) return [];
+  const members = s.screen.view?.community?.members ?? [];
+  const here = serverName(s.host);
+  const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== here);
+  return [...new Set(homes)].sort();
+}
+
+/// The host this app reaches server `domain` at: one it already uses for
+/// that server (a development server answers at a port), else the domain.
+function hostFor(domain: string): string | null {
+  const known = [...conns.keys(), ...Object.keys(saved?.servers ?? {})].find((h) => serverName(h) === domain);
+  return known ?? parseHost(domain);
+}
+
+/// Follows conversation `s`, whose log names `domain` as its hub now, as
+/// `space` there: its session goes to that server's connection, its key
+/// stays.
+function followMove(from: Conn, s: Space, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.spaces[s.key];
+  if (!host || !s.session || !kept) return;
+  try {
+    s.session.move_to(domain, space);
+  } catch (e) {
+    console.error("comvoip: couldn't follow a conversation's move:", e);
+    return;
+  }
+  kept.at = { host, space };
+  kept.snapshot = b64(s.session.snapshot());
+  void persist();
+  from.spaces.delete(s.key);
+  s.host = host;
+  s.space = space;
+  const to = connFor(host);
+  to.spaces.set(s.key, s);
+  s.moving?.(null);
+  s.moving = null;
+  if (to.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(to, s);
+  }
+  push();
+}
+
+/// Moves conversation `key` to `to`: asks that server for a copy until it
+/// is complete, then signs the move at the conversation's server, and
+/// settles once the move lands there, so this device follows it.
+async function moveConversation(key: string, to: string) {
+  const s = findSpace(key);
+  const root = s?.session?.root_hash();
+  if (!s || !root) throw new Problem("Open the conversation first.");
+  if (!moveCandidates(s).includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
+  const from = serverName(s.host);
+  const host = hostFor(to);
+  if (!host) throw new Problem(`${to} isn't a server's name.`);
+  const target = connFor(host);
+  const deadline = Date.now() + MOVE_TIMEOUT_MS;
+  const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const late = () => new Problem(`${to} didn't take the conversation in time. Try again later.`);
+  for (let signed = 0; ; signed++) {
+    // The copy, asked for until it is complete.
+    let copy: string | null = null;
+    while (copy === null) {
+      if (Date.now() > deadline) throw late();
+      if (!target.signedIn || !target.session) {
+        await later(500);
+        continue;
+      }
+      const answer = await new Promise<MoveAnswer>((done) => {
+        target.moving.push(done);
+        target.session!.ask_move(from, s.space, root, Date.now());
+        after(target);
+      });
+      if (answer.type === "moveRefused") throw new Problem(answer.message);
+      if (answer.stage === "moved") return;
+      if (answer.stage === "ready") copy = answer.to;
+      else await later(1000);
+    }
+    // The move, signed on the conversation's log at its server.
+    const at = findSpace(key);
+    if (!at?.session) throw new Problem("The conversation closed. Try again.");
+    if (serverName(at.host) === to) return;
+    const refused = await new Promise<{ message: string; again: boolean } | null>((done) => {
+      at.moving = done;
+      if (!at.session!.move_hub(to, copy!, Date.now())) {
+        at.moving = null;
+        done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
+        return;
+      }
+      afterSpace(conns.get(at.host)!, at);
+    });
+    if (refused === null) return;
+    if (!refused.again || signed >= 5 || Date.now() > deadline) throw new Problem(refused.message);
+    await later(1000);
+  }
+}
+
+/// The host of conversation `key` now: the one its key names, or the one
+/// its log moved it to.
 function hostOf(key: string): string {
-  return key.slice(0, key.lastIndexOf("/"));
+  return saved?.spaces[key]?.at?.host ?? key.slice(0, key.lastIndexOf("/"));
 }
 
 /// Takes conversation `key` off the shared list, and off this device with
@@ -2882,7 +3014,7 @@ async function takeNewKeys(change: KeptKeyChange) {
     }
   };
   for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, host, kept.snapshot);
-  for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, key.slice(0, key.lastIndexOf("/")), kept.snapshot);
+  for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, kept.at?.host ?? key.slice(0, key.lastIndexOf("/")), kept.snapshot);
   for (const c of [...conns.values()]) close(c);
   const rotate = (root: string | undefined) =>
     JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}) });
@@ -3690,7 +3822,7 @@ async function serve(request: Request): Promise<unknown> {
       else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else session.leave_call(request.channel, Date.now());
       if (c) after(c);
-      else if (s) afterSpace(conns.get(request.where.slice(0, request.where.lastIndexOf("/")))!, s);
+      else if (s) afterSpace(conns.get(hostOf(request.where))!, s);
       return null;
     }
     case "init": {
@@ -4001,6 +4133,11 @@ async function serve(request: Request): Promise<unknown> {
       selected = key;
       push();
       return key;
+    }
+    case "moveConversation": {
+      await moveConversation(request.key, request.to);
+      push();
+      return null;
     }
     case "removeConversation": {
       if (!saved) return null;

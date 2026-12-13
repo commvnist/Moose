@@ -93,6 +93,9 @@ export interface SavedSpace {
   invites: { identity: string; address: string; code: string }[];
   /// As `SavedServer.inherit`.
   inherit?: string;
+  /// Where the conversation is hosted now, once its log moved it from the
+  /// server and space its key names; its key stays as it was.
+  at?: { host: string; space: string };
 }
 
 /// An item waiting to reach another account's home inbox. It is signed

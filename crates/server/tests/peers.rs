@@ -186,6 +186,7 @@ async fn with_hub_moves_off_a_server_answers_no_peer() {
     let b = &all[1];
     let off = TestServer::start_configured(fresh_database().await, |c| {
         c.domain = Host::parse(A).unwrap();
+        c.hub_moves = false;
     })
     .await;
     let (space, _) = conversation_with_bob(&off).await;
