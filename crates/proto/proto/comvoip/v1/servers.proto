@@ -15,7 +15,7 @@ message ServerCard {
   string domain = 1;     // as addresses and tickets name the server
   bytes server_key = 2;  // Ed25519 public key, 32 bytes
   uint64 version = 3;    // increases when the card changes
-  repeated string networks = 4;
+  repeated string networks = 4; // the id of each network it joined (Network)
   ServerAccepts accepts = 5;
 }
 
@@ -24,6 +24,19 @@ message ServerAccepts {
   bool replicas = 2; // keeps copies of spaces hosted elsewhere
   bool calls = 3;    // runs calls for spaces hosted elsewhere (tickets)
   bool members = 4;  // hosts conversations all of whose members belong to its community
+}
+
+// GET https://{domain}/.well-known/comvoip/network answers a `Signed`
+// Network, the list of a server network, signed by the key its id names:
+// the server that keeps the list, whose own server key that is. A server
+// joins by its invite, `comvoip-network:{id}#{keeper domain}`, which its
+// operator pastes; it is in the network while the list names it and its
+// card names the id. Servers in one network keep copies of each other's
+// conversations whose logs name them (ReplicaSet).
+message Network {
+  string id = 1;              // the keeper's server key, base64url without padding
+  repeated string servers = 2; // domains, the keeper's among them
+  uint64 version = 3;         // Unix seconds when signed; a newer list replaces an older one
 }
 
 // GET https://{domain}/.well-known/comvoip/load answers a `Signed`

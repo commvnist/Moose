@@ -76,11 +76,19 @@ const MAX_MESSAGES: u64 = 1_000_000;
 /// How long a copy may take to complete before its move: the old hub
 /// can't keep one going by sending slowly.
 const COPY_WITHIN: Duration = Duration::from_secs(6 * 3600);
-/// How long asking again for a copy refused as too large is answered
-/// with that refusal, rather than copying it again.
+/// How long a member asking again for a copy refused as too large is
+/// answered with that refusal, rather than copying it again; and how long
+/// a network peer's copy whose log doesn't replay here waits, since a newer
+/// version of this server may replay it.
 const REFUSAL_KEPT_SECONDS: i32 = 3600;
+/// As `REFUSAL_KEPT_SECONDS`, for a copy a network peer lists refused for
+/// a lasting reason (a conversation too large, a log that isn't the
+/// conversation named): asked for again every 30 seconds by each process,
+/// so copying it again sooner would mostly copy it to drop it again.
+pub(crate) const NETWORK_REFUSAL_KEPT_SECONDS: i32 = 7 * 24 * 3600;
 pub(crate) const TOO_LARGE: &str =
     "This conversation is larger than this server takes from another server.";
+const COULD_NOT_COPY: &str = "This server couldn't copy the conversation from its server.";
 const TOO_SLOW: &str = "Copying this conversation from its server took too long. Try again later.";
 /// How long one request to the old hub may take, and one file's: each
 /// ends within the lease its copier renewed just before it, with time
@@ -207,19 +215,7 @@ pub(crate) async fn start(
     if let Some(state) = current(app, &from, space, &root).await? {
         return Ok(state);
     }
-    let refusal: Option<String> = sqlx::query_scalar(
-        "SELECT reason FROM move_refusals WHERE moved_from = $1 AND moved_space = $2
-           AND refused_at > now() - make_interval(secs => $3)",
-    )
-    .bind(from.to_string())
-    .bind(i(space))
-    .bind(f64::from(REFUSAL_KEPT_SECONDS))
-    .fetch_optional(&app.pool)
-    .await
-    .map_err(ServerError::from)?;
-    if let Some(reason) = refusal {
-        return Err(refused(ErrorCode::NotPermitted, &reason));
-    }
+    refused_lately(app, &from, space, REFUSAL_KEPT_SECONDS).await?;
     // First asking: the log is read and judged now, so a refusal reaches
     // the member who asked.
     let source = Source {
@@ -230,39 +226,10 @@ pub(crate) async fn start(
         replica,
         grant,
     };
-    let (entries, state) = read_log(app, &source, root).await.map_err(|e| match e {
-        Copying::Unreachable(e) => {
-            tracing::warn!(error = %e, from = %source.from, "a conversation's hub couldn't be read for a copy");
-            refused(
-                ErrorCode::Unavailable,
-                "The conversation's server can't be reached. Try again in a minute.",
-            )
-        }
-        Copying::Refused(e) => {
-            tracing::info!(error = %e, from = %source.from, "a conversation's hub refused a copy");
-            refused(
-                ErrorCode::NotPermitted,
-                "This server couldn't copy the conversation from its server.",
-            )
-        }
-        Copying::TooLarge(reason) => refused(ErrorCode::NotPermitted, reason),
-        Copying::Stuck => refused(ErrorCode::NotPermitted, TOO_LARGE),
-        Copying::Stopped => refused(
-            ErrorCode::Unavailable,
-            "The conversation's server can't be reached. Try again in a minute.",
-        ),
-        Copying::Server(e) => Failure::Server(e),
-    })?;
-    let hub = state.hub.clone().unwrap_or(Hub {
-        domain: source.from.clone(),
-        space: source.space,
-    });
-    if hub.domain != source.from || hub.space != source.space {
-        return Err(refused(
-            ErrorCode::NotFound,
-            "This conversation has already moved from there.",
-        ));
-    }
+    let (entries, state) = read_log(app, &source, root)
+        .await
+        .map_err(|e| unread(e, &source))?;
+    still_there(&state, &source)?;
     if !state.is_member(&session.identity) {
         return Err(ApiError::not_a_member().into());
     }
@@ -310,6 +277,139 @@ pub(crate) async fn start(
             ));
         }
     };
+    begin(app, account, source, &root, &state, &entries).await
+}
+
+/// Starts keeping a replica of the conversation network peer `peer`
+/// hosts as `space`, founded by the entry `root` names, on first asking:
+/// only while its log names this server among those keeping copies. It is
+/// charged to `peer` (its server key stands for an account), within the
+/// same 500 and the same bounds as a member's home keeps.
+pub(crate) async fn keep_for_network(
+    app: &Arc<App>,
+    peer: &Host,
+    space: u64,
+    root: [u8; 32],
+) -> Result<Asked, Failure> {
+    if space == 0 || i64::try_from(space).is_err() {
+        return Err(ApiError::malformed().into());
+    }
+    if let Some(state) = current(app, peer, space, &root).await? {
+        return Ok(state);
+    }
+    refused_lately(app, peer, space, NETWORK_REFUSAL_KEPT_SECONDS).await?;
+    let source = Source {
+        id: 0,
+        from: peer.clone(),
+        space,
+        copier: crate::random_bytes(),
+        replica: true,
+        grant: None,
+    };
+    let (entries, state) = match read_log(app, &source, root).await {
+        Ok(read) => read,
+        Err(e) => {
+            let kept = match &e {
+                Copying::TooLarge(reason) => Some((*reason, NETWORK_REFUSAL_KEPT_SECONDS)),
+                Copying::Invalid(_) => Some((COULD_NOT_COPY, NETWORK_REFUSAL_KEPT_SECONDS)),
+                Copying::Unreplayable(_) => Some((COULD_NOT_COPY, REFUSAL_KEPT_SECONDS)),
+                _ => None,
+            };
+            if let Some((reason, seconds)) = kept {
+                keep_refusal(app, &source, reason, seconds).await;
+            }
+            return Err(unread(e, &source));
+        }
+    };
+    still_there(&state, &source)?;
+    if !state.replica_servers.contains(&app.config.domain) {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "This conversation's log doesn't name this server to keep a copy.",
+        ));
+    }
+    let key = app.peers.key(peer, false).await.map_err(|e| {
+        tracing::info!(error = %e, peer = %peer, "a network peer's card couldn't be read for a copy");
+        refused(
+            ErrorCode::Unavailable,
+            "The conversation's server can't be reached. Try again in a minute.",
+        )
+    })?;
+    begin(app, key.as_bytes(), source, &root, &state, &entries).await
+}
+
+/// Refuses a copy of `from`'s `space` refused within the last `seconds`,
+/// or the time that refusal was kept for if shorter, with why.
+async fn refused_lately(app: &App, from: &Host, space: u64, seconds: i32) -> Result<(), Failure> {
+    let refusal: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM move_refusals WHERE moved_from = $1 AND moved_space = $2
+           AND refused_at > now() - make_interval(secs => least(kept_seconds, $3))",
+    )
+    .bind(from.to_string())
+    .bind(i(space))
+    .bind(f64::from(seconds))
+    .fetch_optional(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    match refusal {
+        Some(reason) => Err(refused(ErrorCode::NotPermitted, &reason)),
+        None => Ok(()),
+    }
+}
+
+/// What the member asking for a copy is told when its hub's log couldn't
+/// be read or judged.
+fn unread(e: Copying, source: &Source) -> Failure {
+    match e {
+        Copying::Unreachable(e) => {
+            tracing::warn!(error = %e, from = %source.from, "a conversation's hub couldn't be read for a copy");
+            refused(
+                ErrorCode::Unavailable,
+                "The conversation's server can't be reached. Try again in a minute.",
+            )
+        }
+        Copying::Refused(e) | Copying::Invalid(e) | Copying::Unreplayable(e) => {
+            tracing::info!(error = %e, from = %source.from, "a conversation's hub refused a copy");
+            refused(ErrorCode::NotPermitted, COULD_NOT_COPY)
+        }
+        Copying::TooLarge(reason) => refused(ErrorCode::NotPermitted, reason),
+        Copying::Stuck => refused(ErrorCode::NotPermitted, TOO_LARGE),
+        Copying::Stopped => refused(
+            ErrorCode::Unavailable,
+            "The conversation's server can't be reached. Try again in a minute.",
+        ),
+        Copying::Server(e) => Failure::Server(e),
+    }
+}
+
+/// Refuses a copy of a conversation whose log says it moved from
+/// `source`'s server.
+fn still_there(state: &Community, source: &Source) -> Result<(), Failure> {
+    let there = state
+        .hub
+        .as_ref()
+        .is_none_or(|hub| hub.domain == source.from && hub.space == source.space);
+    if !there {
+        return Err(refused(
+            ErrorCode::NotFound,
+            "This conversation has already moved from there.",
+        ));
+    }
+    Ok(())
+}
+
+/// Starts the copy `source` names for home account `account` (or the
+/// network peer whose key that is), within the process's copy places and
+/// the account's 500.
+async fn begin(
+    app: &Arc<App>,
+    account: &[u8],
+    source: Source,
+    root: &[u8; 32],
+    state: &Community,
+    entries: &[Signed],
+) -> Result<Asked, Failure> {
+    let replica = source.replica;
     let Ok(permit) = app.copies.clone().try_acquire_owned() else {
         return Err(refused(
             ErrorCode::RateLimited,
@@ -333,9 +433,9 @@ pub(crate) async fn start(
             },
         ));
     }
-    let Some(id) = insert(app, account, &source, &root, &state, &entries).await? else {
+    let Some(id) = insert(app, account, &source, root, state, entries).await? else {
         // Another request started it first.
-        return Ok(current(app, &source.from, source.space, &root)
+        return Ok(current(app, &source.from, source.space, root)
             .await?
             .unwrap_or(Asked {
                 id: 0,
@@ -521,6 +621,14 @@ pub(crate) enum Copying {
     /// dropped.
     #[error("{0}")]
     Refused(String),
+    /// The log the old hub sent isn't the conversation named: as
+    /// `Refused`, and for good, since a log only grows.
+    #[error("{0}")]
+    Invalid(String),
+    /// The log the old hub sent doesn't replay on this server's version: as
+    /// `Refused`; a newer version may replay it.
+    #[error("{0}")]
+    Unreplayable(String),
     /// Past this server's bounds for a copy: dropped, and the reason, a
     /// sentence for people, given to whoever asks for it for an hour.
     #[error("{0}")]
@@ -561,24 +669,24 @@ pub(crate) async fn read_log(
 ) -> Result<(Vec<Signed>, Community), Copying> {
     let first: pb::PeerLog = pull(app, source, &source.path("log")).await?;
     let Some(founding) = first.entries.first() else {
-        return Err(Copying::Refused("the log is empty".into()));
+        return Err(Copying::Invalid("the log is empty".into()));
     };
     if community::entry_hash(founding) != root {
-        return Err(Copying::Refused(
+        return Err(Copying::Invalid(
             "the log isn't the conversation named".into(),
         ));
     }
     let (mut state, _) = Community::found(founding)
-        .map_err(|e| Copying::Refused(format!("the founding entry doesn't replay: {e}")))?;
+        .map_err(|e| Copying::Unreplayable(format!("the founding entry doesn't replay: {e}")))?;
     if !state.is_conversation() {
-        return Err(Copying::Refused("only conversations move".into()));
+        return Err(Copying::Invalid("only conversations move".into()));
     }
     let mut entries = vec![founding.clone()];
     let mut page = first.entries[1..].to_vec();
     loop {
         for signed in &page {
             state.apply(signed).map_err(|e| {
-                Copying::Refused(format!("entry {} doesn't replay: {e}", entries.len()))
+                Copying::Unreplayable(format!("entry {} doesn't replay: {e}", entries.len()))
             })?;
             entries.push(signed.clone());
         }
@@ -658,7 +766,7 @@ async fn run(app: Arc<App>, source: Source, _permit: tokio::sync::OwnedSemaphore
                 tracing::warn!(error = %e, from = %source.from, space = source.id, "a conversation's hub stayed unreachable for 10 minutes; its copy here is given up");
                 None
             }
-            Err(Copying::Refused(e)) => {
+            Err(Copying::Refused(e) | Copying::Invalid(e) | Copying::Unreplayable(e)) => {
                 tracing::warn!(error = %e, from = %source.from, space = source.id, "a conversation's copy here is given up");
                 None
             }
@@ -764,7 +872,7 @@ async fn give_up(app: &Arc<App>, source: &Source, refusal: Option<&'static str>)
         }
     }
     if let Some(reason) = refusal {
-        refuse_for_an_hour(app, source, reason).await;
+        keep_refusal(app, source, reason, NETWORK_REFUSAL_KEPT_SECONDS).await;
     }
     drop_copy(app, source).await;
     Settled::Done
@@ -1436,6 +1544,7 @@ pub(crate) async fn land(app: &App, source: &Source, state: &Community) -> Resul
     if landed == 0 {
         return Err(Copying::Stopped);
     }
+    crate::community::store_replica_servers(&mut tx, id, &state.replica_servers).await?;
     sqlx::query(
         "SELECT setval('messages_id_seq', greatest(
              (SELECT last_value FROM messages_id_seq),
@@ -1449,15 +1558,19 @@ pub(crate) async fn land(app: &App, source: &Source, state: &Community) -> Resul
     Ok(())
 }
 
-/// Answers asking again for `source`'s copy with `reason` for an hour.
-pub(crate) async fn refuse_for_an_hour(app: &App, source: &Source, reason: &str) {
+/// Answers asking again for `source`'s copy with `reason` for `seconds`:
+/// a member's asking for at most an hour, a network peer's listing for all
+/// of it.
+pub(crate) async fn keep_refusal(app: &App, source: &Source, reason: &str, seconds: i32) {
     let kept = sqlx::query(
-        "INSERT INTO move_refusals (moved_from, moved_space, reason) VALUES ($1, $2, $3)
-         ON CONFLICT (moved_from, moved_space) DO UPDATE SET reason = $3, refused_at = now()",
+        "INSERT INTO move_refusals (moved_from, moved_space, reason, kept_seconds) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (moved_from, moved_space)
+         DO UPDATE SET reason = $3, refused_at = now(), kept_seconds = $4",
     )
     .bind(source.from.to_string())
     .bind(i(source.space))
     .bind(reason)
+    .bind(seconds)
     .execute(&app.pool)
     .await;
     if let Err(e) = kept {
@@ -1514,10 +1627,11 @@ pub async fn sweep(app: &Arc<App>) -> Result<(), ServerError> {
     for id in stale {
         resume(app, u(id)).await?;
     }
-    sqlx::query("DELETE FROM move_refusals WHERE refused_at < now() - make_interval(secs => $1)")
-        .bind(f64::from(REFUSAL_KEPT_SECONDS))
-        .execute(&app.pool)
-        .await?;
+    sqlx::query(
+        "DELETE FROM move_refusals WHERE refused_at < now() - make_interval(secs => kept_seconds)",
+    )
+    .execute(&app.pool)
+    .await?;
     Ok(())
 }
 

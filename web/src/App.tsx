@@ -1855,19 +1855,25 @@ function GoneBanner({
 /// Which server a conversation is on, and moving it to the home of one of
 /// its members, where everyone's app follows it; whether its members'
 /// homes keep copies of it (`copies`, null where none could; `keptAtHome`
-/// once this account's does), which any member turns on or off for all.
+/// once this account's does), and the servers of its server's network
+/// (`network`) besides, those named (`named`) keeping them: any member
+/// turns either on or off for all.
 function MoveConversation({
   conversation,
   host,
   moveTo,
   copies,
   keptAtHome,
+  network,
+  named,
 }: {
   conversation: string;
   host: string;
   moveTo: string[];
   copies: boolean | null;
   keptAtHome: boolean;
+  network: string[];
+  named: string[];
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -1877,6 +1883,14 @@ function MoveConversation({
     setError(null);
     client
       .request({ op: "setReplicas", key: conversation, on })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
+  const setNetworkCopies = (on: boolean) => {
+    setBusy("copies");
+    setError(null);
+    client
+      .request({ op: "setNetworkCopies", key: conversation, on })
       .catch((e: Error) => setError(e.message))
       .finally(() => setBusy(null));
   };
@@ -1908,6 +1922,24 @@ function MoveConversation({
           <p>Its history depends on {host} alone: no member's home server keeps a copy.</p>
           <button disabled={busy !== null} onClick={() => setCopies(true)}>
             Keep copies on members' servers
+          </button>
+        </div>
+      )}
+      {named.length > 0 && (
+        <div className="row">
+          <p>Copies are also kept on {named.join(", ")}.</p>
+          <button disabled={busy !== null} onClick={() => setNetworkCopies(false)}>
+            Stop keeping copies on the network
+          </button>
+        </div>
+      )}
+      {named.length === 0 && network.length > 0 && (
+        <div className="row">
+          <p>
+            {host} is in a network with {network.join(", ")}, which can keep copies of its history.
+          </p>
+          <button disabled={busy !== null} onClick={() => setNetworkCopies(true)}>
+            Keep copies on {host}'s network
           </button>
         </div>
       )}
@@ -2734,16 +2766,23 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             {open.reading} is back.
           </div>
         )}
-        {open && !open.gone && (open.moveTo.length > 0 || open.homes.length > 0) && (
-          <MoveConversation
-            key={open.key}
-            conversation={open.key}
-            host={open.host}
-            moveTo={open.moveTo}
-            copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
-            keptAtHome={open.keptAtHome}
-          />
-        )}
+        {open &&
+          !open.gone &&
+          (open.moveTo.length > 0 ||
+            open.homes.length > 0 ||
+            open.network.length > 0 ||
+            (open.view?.community?.replicaServers.length ?? 0) > 0) && (
+            <MoveConversation
+              key={open.key}
+              conversation={open.key}
+              host={open.host}
+              moveTo={open.moveTo}
+              copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
+              keptAtHome={open.keptAtHome}
+              network={open.network}
+              named={open.view?.community?.replicaServers ?? []}
+            />
+          )}
         {open ? (
           <ConversationPane
             conversation={open}

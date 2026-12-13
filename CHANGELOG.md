@@ -22,6 +22,16 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   connects to the hosting server directly again. Operators can turn
   this off with `COMVOIP_RELAY=false`; apps built with
   `VITE_COMVOIP_RELAY=0` don't relay.
+- **Server networks.** Self-hosters can join their servers into a
+  network: one operator lists the others (`COMVOIP_NETWORK_SERVERS`) and
+  prints an invite (`comvoipd network-invite`), which each other operator
+  pastes into `COMVOIP_NETWORK`. Any member of a conversation hosted on a
+  server in a network can then turn on "Keep copies on the network" (the
+  button names the server): the network's servers are named in the
+  conversation's signed log, each copies its encrypted history within a
+  minute and keeps it up to date, and turning it off deletes their
+  copies. A server keeps copies only for servers in its network, and only
+  of conversations whose log names it.
 - **Read a conversation while its server is down.** Each member's home
   server keeps a copy of the conversations hosted elsewhere that the
   member is in, copied from the server hosting it and followed within

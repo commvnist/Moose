@@ -249,7 +249,17 @@ interface Space {
   wakeTimer: ReturnType<typeof setTimeout> | null;
   screen: Omit<
     ConversationScreen,
-    "name" | "kind" | "connection" | "gone" | "replaced" | "host" | "moveTo" | "homes" | "keptAtHome" | "reading"
+    | "name"
+    | "kind"
+    | "connection"
+    | "gone"
+    | "replaced"
+    | "host"
+    | "moveTo"
+    | "homes"
+    | "keptAtHome"
+    | "network"
+    | "reading"
   > & { failures: number };
   unread: boolean;
   keptFor: Session | null;
@@ -1719,6 +1729,7 @@ function homeScreen(): HomeScreen | null {
       moveTo: readOnly(s) ? [] : moveCandidates(s),
       homes: readOnly(s) ? [] : otherHomes(s),
       keptAtHome: saved.spaces[s.key]?.replica !== undefined,
+      network: readOnly(s) ? [] : networkOf(hubOf(s).host),
       reading: readOnly(s) ? serverName(hubOf(s).host) : null,
     };
   }
@@ -2655,6 +2666,58 @@ function setReplicas(key: string, on: boolean) {
   const s = findSpace(key);
   if (!s?.session || readOnly(s)) throw new Problem("Open the conversation first.");
   if (!s.session.set_replicas_on_homes(on, Date.now())) {
+    throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
+  }
+  afterSpace(conns.get(s.host)!, s);
+}
+
+/// How long a server's network peers, as it lists them, are shown
+/// before it is asked again: a server it can't read the card of yet is
+/// left out for a minute.
+const NETWORK_KEPT_MS = 60 * 1000;
+/// Each server's network peers as it last listed them (`/v1/network`), by
+/// its connection's host, and when; asked once at a time.
+const networks = new Map<string, { at: number; servers: string[] }>();
+const networksAsked = new Set<string>();
+
+/// The servers in a network with `host`, as it last listed them; asks it
+/// again, showing the answer once it comes, when that is over a minute old.
+function networkOf(host: string): string[] {
+  const kept = networks.get(host);
+  if ((!kept || Date.now() - kept.at > NETWORK_KEPT_MS) && !networksAsked.has(host)) {
+    networksAsked.add(host);
+    void (async () => {
+      let servers = kept?.servers ?? [];
+      try {
+        const response = await fetch(`${originOf(host)}/v1/network`, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+        });
+        if (response.ok) servers = ((await response.json()) as { servers: string[] }).servers;
+      } catch (e) {
+        console.warn(`comvoip: couldn't read ${host}'s network:`, e);
+      }
+      networks.set(host, { at: Date.now(), servers });
+      networksAsked.delete(host);
+      push();
+    })();
+  }
+  return kept?.servers ?? [];
+}
+
+/// Names the servers in a network with conversation `key`'s server in its
+/// log to keep copies of it (`on`), up to 16 named in all, or stops naming
+/// every server named.
+function setNetworkCopies(key: string, on: boolean) {
+  const s = findSpace(key);
+  if (!s?.session || s.reading) throw new Problem("Open the conversation first.");
+  const named = s.screen.view?.community?.replicaServers ?? [];
+  const add = on ? networkOf(s.host).filter((d) => !named.includes(d)).slice(0, 16 - named.length) : [];
+  const remove = on ? [] : named;
+  if (add.length === 0 && remove.length === 0) {
+    throw new Problem(on ? "No other server is in a network with this one now." : "No copies are kept on other servers.");
+  }
+  if (!s.session.set_replica_servers(add, remove, Date.now())) {
     throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
   }
   afterSpace(conns.get(s.host)!, s);
@@ -4612,6 +4675,11 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "setReplicas": {
       setReplicas(request.key, request.on);
+      push();
+      return null;
+    }
+    case "setNetworkCopies": {
+      setNetworkCopies(request.key, request.on);
       push();
       return null;
     }

@@ -1,19 +1,26 @@
 //! Replicas: copies of conversations hosted on other servers, kept here
 //! for this server's home accounts among their members, so they read
-//! its history here when its hub can't be reached.
+//! its history here when its hub can't be reached, and for the hub's
+//! server network (network.rs) when its log names this server among those
+//! keeping copies.
 //!
-//! A member's app asks its home to keep one (`KeepReplica`, space 0). The
-//! home copies the conversation as a move does (moves.rs), under the same
-//! rules (only for a member, only where a member has an account, within
-//! the same bounds), from the hub alone: another member's home could
-//! alter what it passed on. Once complete it is served read-only (writes
-//! are refused `SPACE_MOVED`), and every
-//! process follows the replicas whose lease lapsed: each second it asks
-//! each hub how far its spaces got (`/v1/peer/heads`) and pulls what moved,
-//! from the hub. It follows the conversation to a hub its log names next,
-//! lands it if that hub is this server, and deletes the copy once the log
-//! turns copies on homes off (`ReplicaSet`), no member is at home here any
-//! more, or this server stops keeping replicas (`COMVOIP_REPLICAS`).
+//! A member's app asks its home to keep one (`KeepReplica`, space 0); a
+//! network peer lists those its log names this server for. This server
+//! copies the conversation as a move does (moves.rs), under the same
+//! rules (only for a member, only where a member has an account, or only
+//! for a network peer hosting it; within the same bounds), from the hub
+//! alone: another member's home could alter what it passed on. Once
+//! complete it is served read-only (writes are refused `SPACE_MOVED`), and
+//! every process follows the replicas whose lease lapsed: each second it
+//! asks each hub how far its spaces got (`/v1/peer/heads`) and pulls what
+//! moved, from the hub. It follows the conversation to a hub its log names
+//! next, lands it if that hub is this server, and deletes the copy once
+//! neither reason holds: kept for members, until the log turns copies on
+//! homes off (`ReplicaSet`) or no member is at home here any more; kept
+//! for the network, until the log stops naming this server or the hub is
+//! no longer a network peer (asked hourly, and whenever the log moves).
+//! Either way it goes once this server stops keeping replicas
+//! (`COMVOIP_REPLICAS`).
 //!
 //! A hub that refuses or doesn't answer is tried again with a growing
 //! wait, up to 5 minutes; the copy is kept, since keeping it through its
@@ -24,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use comvoip_core::address::Host;
+use comvoip_core::community::Community;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use futures_util::StreamExt;
 
@@ -45,9 +53,6 @@ const AT_ONCE: usize = 16;
 const HEADS_PAGE: usize = 100;
 /// The longest wait before a hub that failed is asked again.
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
-/// How often what a replica holds is counted again, so files and messages
-/// expired since don't count against its bounds.
-const RECOUNT: Duration = Duration::from_secs(3600);
 const PULL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Answers `KeepReplica`: starts the copy on first asking, and says how
@@ -274,7 +279,10 @@ async fn round(
                         continue;
                     }
                 };
-                if behind || f.settled(now).is_some() || f.counted_at.elapsed() >= RECOUNT {
+                if behind
+                    || f.settled(now).is_some()
+                    || f.counted_at.elapsed() >= app.config.recount_every
+                {
                     due.push(*id);
                 }
             }
@@ -299,7 +307,8 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     let now = Instant::now();
     // What the hub said moved, unless the copy is counted again first.
     let mut moved = f.head.take();
-    if f.counted_at.elapsed() >= RECOUNT {
+    let recount = f.counted_at.elapsed() >= app.config.recount_every;
+    if recount {
         moved = None;
         match moves::load(app, id).await {
             Ok(copied) => {
@@ -357,11 +366,17 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
                 space = id,
                 "a replica grew past this server's bounds; deleted"
             );
-            moves::refuse_for_an_hour(app, &f.source, reason).await;
+            moves::keep_refusal(app, &f.source, reason, moves::NETWORK_REFUSAL_KEPT_SECONDS).await;
             moves::drop_copy(app, &f.source).await;
             return None;
         }
-        Err(e @ (Copying::Unreachable(_) | Copying::Refused(_) | Copying::Stuck)) => {
+        Err(
+            e @ (Copying::Unreachable(_)
+            | Copying::Refused(_)
+            | Copying::Invalid(_)
+            | Copying::Unreplayable(_)
+            | Copying::Stuck),
+        ) => {
             if f.failures == 0 {
                 tracing::warn!(error = %e, hub = %f.source.from, space = id, "a replica couldn't be brought up to date; kept, and tried again later");
             }
@@ -376,7 +391,9 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
     }
     // Entries taken before a later pull failed count too: the one that
     // stopped the log naming this server is the last its hub sends here.
-    if f.copied.state.head_sequence != head {
+    // At each recount, whether it is still kept is asked again as well:
+    // this server, or its hub, may have left the network.
+    if f.copied.state.head_sequence != head || recount {
         return settle(app, landing, f).await;
     }
     Some(f)
@@ -467,8 +484,39 @@ async fn settle(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Fo
 
 async fn next(app: &App, f: &Followed) -> Result<Next, sqlx::Error> {
     let state = &f.copied.state;
+    // Kept for the hub's network while its log names this server among
+    // those keeping copies; a hub whose card can't be read now (down,
+    // perhaps for good) is no reason to delete it.
+    let hub = state.hub.as_ref().map_or(&f.source.from, |h| &h.domain);
+    let named = state.replica_servers.contains(&app.config.domain);
+    let for_network = named && app.network.shares(app, hub).await != crate::network::Shared::No;
+    if !for_network && let Some(why) = not_kept_at_home(app, state).await? {
+        return Ok(Next::Drop(if named {
+            "its hub is no longer in this server's network"
+        } else {
+            why
+        }));
+    }
+    Ok(match &state.hub {
+        Some(hub) if *hub == f.copied.here => Next::Land,
+        Some(hub) if hub.domain == app.config.domain => {
+            Next::Drop("the conversation is hosted here under another id")
+        }
+        Some(hub) if hub.domain != f.source.from || hub.space != f.source.space => {
+            Next::Follow(hub.clone())
+        }
+        _ => Next::Keep,
+    })
+}
+
+/// Why this server keeps no copy of `state` for its members at home here,
+/// if it doesn't.
+async fn not_kept_at_home(
+    app: &App,
+    state: &Community,
+) -> Result<Option<&'static str>, sqlx::Error> {
     if !state.replicas_on_homes {
-        return Ok(Next::Drop("its log turned copies on members' homes off"));
+        return Ok(Some("its log turned copies on members' homes off"));
     }
     let members: Vec<&[u8]> = state
         .members
@@ -482,23 +530,12 @@ async fn next(app: &App, f: &Followed) -> Result<Next, sqlx::Error> {
     .fetch_one(&app.pool)
     .await?;
     if !at_home {
-        return Ok(Next::Drop(
-            "none of its members has an account here any more",
-        ));
+        return Ok(Some("none of its members has an account here any more"));
     }
     // An account outlives its owner's moving home elsewhere: the log, as
     // the hub reads it, decides whether a member is still at home here.
     if !crate::community::names_member_home(state, &app.config.domain) {
-        return Ok(Next::Drop("its log names no member at home here any more"));
+        return Ok(Some("its log names no member at home here any more"));
     }
-    Ok(match &state.hub {
-        Some(hub) if *hub == f.copied.here => Next::Land,
-        Some(hub) if hub.domain == app.config.domain => {
-            Next::Drop("the conversation is hosted here under another id")
-        }
-        Some(hub) if hub.domain != f.source.from || hub.space != f.source.space => {
-            Next::Follow(hub.clone())
-        }
-        _ => Next::Keep,
-    })
+    Ok(None)
 }

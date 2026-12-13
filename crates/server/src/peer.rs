@@ -14,10 +14,11 @@
 //! 3. by the key the card at `from`'s own domain gives (`PEER_UNKNOWN`),
 //!    read as call tickets read it (servers.rs);
 //! 4. within `from`'s own rate limit: 50 requests a second;
-//! 5. about a space whose log names `from` in a role here, or that one of
-//!    its members granted `from` a copy of (`PEER_NOT_NAMED`, also for a
-//!    space that isn't here, so a peer learns nothing of spaces it has no
-//!    part in).
+//! 5. about a space whose log names `from` in a role here (a member's
+//!    home, or a server keeping copies that shares a network with this
+//!    one), or that one of its members granted `from` a copy of
+//!    (`PEER_NOT_NAMED`, also for a space that isn't here, so a peer
+//!    learns nothing of spaces it has no part in).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -190,8 +191,11 @@ pub async fn signed_by(
 }
 
 /// The space `space` if it is here and its log names `peer` in a role
-/// (the home of one of its members), or `grant` (the `ComVOIP-Grant`
-/// header's) lets `peer` copy it.
+/// (the home of one of its members, or a server keeping copies that
+/// shares a network with this one), or `grant` (the `ComVOIP-Grant`
+/// header's) lets `peer` copy it. A server named to keep copies stays
+/// named after the member who named it leaves: outside this server's
+/// network it is served nothing.
 pub async fn space_naming(
     app: &App,
     space: u64,
@@ -204,7 +208,10 @@ pub async fn space_naming(
         .await
         .map_err(Failure::from)?
         .ok_or_else(|| not_named("no such space"))?;
-    if !service.is_member_home(peer).await {
+    let named = service.is_member_home(peer).await
+        || (service.names_keeper(peer).await
+            && app.network.shares(app, peer).await == crate::network::Shared::Yes);
+    if !named {
         let granted = match grant {
             Some(g) => granted(app, &service, peer, g).await,
             None => false,
@@ -273,10 +280,12 @@ pub struct After {
 
 /// `GET /v1/peer/spaces/{space}/log?after={sequence}`: up to 500 entries
 /// after `sequence` (from the founding entry without it), the head, and
-/// each signer's latest attestation. A server the log no longer names
-/// as a member's home, but did at `sequence`, gets the entries through
-/// the one that stopped naming it, and neither head nor attestations, so
-/// its replica sees that it is to go.
+/// each signer's latest attestation. A server the log no longer names in
+/// a role, but did at `sequence`, gets the entries through the one that
+/// stopped naming it, and neither head nor attestations, so its replica
+/// sees that it is to go: as a member's home always, as a server keeping
+/// copies only while it shares a network with this one, as `space_naming`
+/// serves it while named.
 pub async fn log(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -298,7 +307,16 @@ pub async fn log(
             let Some(service) = app.spaces.get(space).await.map_err(Failure::from)? else {
                 return Err(refused);
             };
-            let Some(through) = service.stopped_naming(&peer, after) else {
+            let home = service.stopped_naming_home(&peer, after);
+            let keeper = match service.stopped_naming_keeper(&peer, after) {
+                Some(through)
+                    if app.network.shares(&app, &peer).await == crate::network::Shared::Yes =>
+                {
+                    Some(through)
+                }
+                _ => None,
+            };
+            let Some(through) = home.max(keeper) else {
                 return Err(refused);
             };
             let limit = LOG_PAGE.min(i64::try_from(through - after).unwrap_or(LOG_PAGE));

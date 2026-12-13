@@ -1055,6 +1055,25 @@ impl Engine {
         )
     }
 
+    /// Signs the change that adds `add` to the servers keeping copies of
+    /// this conversation besides its members' homes, and removes `remove`
+    /// (any member may); copies on homes stay as they are. A server added
+    /// copies it only if it shares a network with the hub.
+    pub fn set_replica_servers(&mut self, add: &[String], remove: &[String], now_ms: u64) -> bool {
+        let homes = match self.community.as_ref().map(|c| c.replicas_on_homes) {
+            Some(false) => pb::ReplicaHomes::Off,
+            _ => pb::ReplicaHomes::On,
+        };
+        self.change(
+            Change::ReplicaSet(pb::ReplicaSet {
+                add: add.to_vec(),
+                remove: remove.to_vec(),
+                homes: homes.into(),
+            }),
+            now_ms,
+        )
+    }
+
     /// Follows this conversation to the hub its log names, `server_name`
     /// and `space` there, keeping its log, groups and keys: call
     /// [`Engine::open_space`] on that server's connection next. Refused

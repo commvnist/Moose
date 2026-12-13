@@ -128,7 +128,9 @@ impl ServerIdentity {
             domain: config.domain.to_string(),
             server_key: key.public().to_vec(),
             version: 1,
-            networks: vec![],
+            networks: crate::network::id_of(config, &key.public())
+                .into_iter()
+                .collect(),
             accepts: Some(pb::ServerAccepts {
                 hosting: true,
                 replicas: config.replicas,
@@ -313,6 +315,14 @@ pub struct PeerError {
     cause: String,
 }
 
+/// What another server's card says, as this server uses it.
+#[derive(Clone, Debug)]
+pub struct Card {
+    pub key: PublicKey,
+    /// The ids of the networks it joined.
+    pub networks: Vec<String>,
+}
+
 /// Other servers' keys, read from their cards.
 pub struct Peers {
     /// For `https://{domain}`, at public addresses only.
@@ -320,7 +330,7 @@ pub struct Peers {
     /// For the origins `COMVOIP_PEER_ORIGINS` names, as given.
     listed: reqwest::Client,
     origins: BTreeMap<Host, Url>,
-    cards: Mutex<HashMap<Host, (PublicKey, Instant)>>,
+    cards: Mutex<HashMap<Host, (Card, Instant)>>,
     /// Domains whose card read failed, and when.
     failed: Mutex<HashMap<Host, Instant>>,
 }
@@ -352,10 +362,15 @@ impl Peers {
     /// read again, for a signature that failed with the key it gave. A
     /// domain whose read failed in the last minute fails at once.
     pub async fn key(&self, domain: &Host, again: bool) -> Result<PublicKey, PeerError> {
-        if let Some((key, at)) = self.cards.lock().expect("cards lock").get(domain).copied() {
+        Ok(self.card(domain, again).await?.key)
+    }
+
+    /// `domain`'s card, read as [`Peers::key`] reads it.
+    pub async fn card(&self, domain: &Host, again: bool) -> Result<Card, PeerError> {
+        if let Some((card, at)) = self.cards.lock().expect("cards lock").get(domain).cloned() {
             let age = at.elapsed();
             if age < CARD_KEPT && !(again && age > CARD_RECHECK) {
-                return Ok(key);
+                return Ok(card);
             }
         }
         let failed_at = self
@@ -370,8 +385,8 @@ impl Peers {
                 cause: "its last read failed under a minute ago; not read again yet".into(),
             });
         }
-        let key = match self.read(domain).await {
-            Ok(key) => key,
+        let card = match self.read(domain).await {
+            Ok(card) => card,
             Err(cause) => {
                 let mut failed = self.failed.lock().expect("failed lock");
                 let now = Instant::now();
@@ -390,8 +405,8 @@ impl Peers {
         if cards.len() >= CARDS_KEPT {
             cards.clear();
         }
-        cards.insert(domain.clone(), (key, Instant::now()));
-        Ok(key)
+        cards.insert(domain.clone(), (card.clone(), Instant::now()));
+        Ok(card)
     }
 
     /// The client and URL that reach `path` (with its query) at `domain`.
@@ -425,19 +440,7 @@ impl Peers {
         if let Some(grant) = grant {
             request = request.header(crate::peer::GRANT_HEADER, grant);
         }
-        let mut response = request
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-            if body.len() + chunk.len() > max_bytes {
-                return Err(format!("{url} answered more than {max_bytes} bytes"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok((response.status(), body))
+        body_within(request.timeout(timeout), &url, max_bytes).await
     }
 
     /// `POST path` at `domain` with `body` and the `ComVOIP-Peer` header
@@ -498,19 +501,25 @@ impl Peers {
             .map_err(|e| e.to_string())
     }
 
-    async fn read(&self, domain: &Host) -> Result<PublicKey, String> {
+    /// `GET path` at `domain`, unsigned, under the same fetch rules as
+    /// [`Peers::get`]: what a server publishes to anyone.
+    pub async fn get_public(
+        &self,
+        domain: &Host,
+        path: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+        let (client, url) = self.locate(domain, path);
+        body_within(client.get(&url).timeout(timeout), &url, max_bytes).await
+    }
+
+    async fn read(&self, domain: &Host) -> Result<Card, String> {
         let path = "/.well-known/comvoip/server";
         let (client, url) = self.locate(domain, path);
-        let mut response = client.get(&url).send().await.map_err(|e| e.to_string())?;
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(format!("{url} answered {}", response.status()));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-            if body.len() + chunk.len() > CARD_MAX_BYTES {
-                return Err(format!("{url} answered more than {CARD_MAX_BYTES} bytes"));
-            }
-            body.extend_from_slice(&chunk);
+        let (status, body) = body_within(client.get(&url), &url, CARD_MAX_BYTES).await?;
+        if status != reqwest::StatusCode::OK {
+            return Err(format!("{url} answered {status}"));
         }
         let signed = pb::Signed::decode(body.as_slice()).map_err(|e| e.to_string())?;
         let card = pb::ServerCard::decode(signed.body.as_slice()).map_err(|e| e.to_string())?;
@@ -520,8 +529,29 @@ impl Peers {
         if Host::parse(&card.domain).ok().as_ref() != Some(domain) {
             return Err(format!("the card names {:?}", card.domain));
         }
-        Ok(key)
+        Ok(Card {
+            key,
+            networks: card.networks,
+        })
     }
+}
+
+/// Sends `request` to `url`: the status and the body, failing past
+/// `max_bytes`.
+async fn body_within(
+    request: reqwest::RequestBuilder,
+    url: &str,
+    max_bytes: usize,
+) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+    let mut response = request.send().await.map_err(|e| e.to_string())?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(format!("{url} answered more than {max_bytes} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((response.status(), body))
 }
 
 #[cfg(test)]

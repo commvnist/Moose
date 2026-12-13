@@ -48,6 +48,8 @@ const MAX_NICKNAME: usize = 32;
 const MAX_ROLES: usize = 250;
 const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
 const MAX_MEMBERS: usize = 10_000;
+/// The most servers a conversation's log names to keep copies of it.
+pub const MAX_REPLICA_SERVERS: usize = 16;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EntryError {
@@ -184,8 +186,9 @@ pub enum Effect {
     IdentityDisputed(PublicKey),
     /// The space's hub is now `Hub`: its old hub takes no more writes.
     HubMoved(Hub),
-    /// Whether members' homes keep copies changed: to `on`.
-    ReplicasOnHomes(bool),
+    /// Where copies are kept changed: on members' homes, or on the
+    /// servers named (the state holds both).
+    ReplicasChanged,
     MessageDeleted {
         channel: Id,
         message_id: Vec<u8>,
@@ -247,6 +250,9 @@ pub struct Community {
     /// Whether members' home servers keep copies of this conversation
     /// (`ReplicaSet`): on until a member turns it off.
     pub replicas_on_homes: bool,
+    /// The servers that keep copies of this conversation besides its
+    /// members' homes, as `ReplicaSet` entries added and removed them.
+    pub replica_servers: BTreeSet<Host>,
 }
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -385,6 +391,7 @@ impl Community {
             hub: None,
             hub_moved_at: None,
             replicas_on_homes: true,
+            replica_servers: BTreeSet::new(),
         };
         let applied = Applied {
             sequence: 0,
@@ -1330,21 +1337,41 @@ impl Community {
                 }
                 // As for a move: a conversation has no admins.
                 self.require_member(&author)?;
-                if !c.add.is_empty() || !c.remove.is_empty() {
-                    return Err(EntryError::Invalid(
-                        "copies are kept only on members' home servers",
-                    ));
-                }
                 let on = match pb::ReplicaHomes::try_from(c.homes) {
                     Ok(pb::ReplicaHomes::On) => true,
                     Ok(pb::ReplicaHomes::Off) => false,
                     _ => return Err(EntryError::Malformed),
                 };
-                if on == self.replicas_on_homes {
+                let named = |d: &String| {
+                    Host::parse(d).map_err(|_| {
+                        EntryError::Invalid("copies are kept on servers named by domain")
+                    })
+                };
+                let mut servers = self.replica_servers.clone();
+                for removed in &c.remove {
+                    if !servers.remove(&named(removed)?) {
+                        return Err(EntryError::Invalid(
+                            "only a server keeping copies is removed",
+                        ));
+                    }
+                }
+                for added in &c.add {
+                    let added = named(added)?;
+                    if !servers.insert(added) {
+                        return Err(EntryError::Invalid(
+                            "a server is added only while it keeps no copies",
+                        ));
+                    }
+                }
+                if servers.len() > MAX_REPLICA_SERVERS {
+                    return Err(EntryError::Invalid("copies are kept on at most 16 servers"));
+                }
+                if on == self.replicas_on_homes && servers == self.replica_servers {
                     return Err(EntryError::Invalid("the copies change nothing"));
                 }
                 self.replicas_on_homes = on;
-                Ok(Effect::ReplicasOnHomes(on))
+                self.replica_servers = servers;
+                Ok(Effect::ReplicasChanged)
             }
         }
     }

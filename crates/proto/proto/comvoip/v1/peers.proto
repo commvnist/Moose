@@ -3,9 +3,10 @@ syntax = "proto3";
 // Requests one server makes of another, and the copies of a space they
 // carry. Every request is signed by the sending server's key, as its card
 // (servers.proto) publishes it; a server answers only about spaces whose
-// log names the sender in a role (a member's home, or the hub). Answers
-// carry the stored bytes unchanged, so the receiver checks each signature
-// and hash itself, and a repeat returns the same bytes.
+// log names the sender in a role (a member's home, a server keeping
+// copies that shares a network with the answering server, or the hub).
+// Answers carry the stored bytes unchanged, so the receiver checks each
+// signature and hash itself, and a repeat returns the same bytes.
 package comvoip.v1;
 
 import "comvoip/v1/identity.proto";
@@ -178,4 +179,18 @@ message PeerHead {
 message PeerRelay {
   Signed request = 1;            // a HubRequest, signed by its device key
   Signed identity_document = 2;  // the device's identity, listing it
+}
+
+// GET /v1/peer/replicas: the conversations the asking server's network
+// peer hosts whose log names the asker among the servers keeping copies
+// (ReplicaSet), up to 1,000, by their id there and founding entry's hash;
+// the asker copies each it doesn't hold yet as a replica. Refused
+// PEER_NOT_NAMED to a server that isn't in the answering server's network.
+message PeerReplicas {
+  repeated PeerReplica replicas = 1;
+}
+
+message PeerReplica {
+  uint64 space = 1;
+  bytes root_hash = 2;
 }

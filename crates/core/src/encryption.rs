@@ -1971,7 +1971,7 @@ impl ReaderTracker {
             Effect::None
             | Effect::MessageDeleted { .. }
             | Effect::HubMoved(_)
-            | Effect::ReplicasOnHomes(_) => vec![],
+            | Effect::ReplicasChanged => vec![],
             Effect::MemberJoined(m) | Effect::IdentityDisputed(m) | Effect::MemberChanged(m) => {
                 vec![*m]
             }

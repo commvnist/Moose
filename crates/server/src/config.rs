@@ -75,6 +75,20 @@ pub struct Config {
     /// reach those hubs directly. Relaying for its own accounts needs
     /// `replicas`.
     pub relay: bool,
+    /// The server network this server is in, if any: the one it keeps the
+    /// list of (`COMVOIP_NETWORK_SERVERS`, the other servers' domains,
+    /// comma-separated), or the one it joined by the invite pasted into
+    /// `COMVOIP_NETWORK`. Servers in one network keep copies of each
+    /// other's conversations whose logs name them (network.rs).
+    pub network: Option<NetworkConfig>,
+    /// How often a server in a network asks its peers which conversations
+    /// to copy (30 seconds). Not read from the environment.
+    pub network_every: std::time::Duration,
+    /// How often what each replica holds is counted again, so files and
+    /// messages expired since don't count against its bounds, and whether
+    /// it is still kept here is asked again: this server, or its hub, may
+    /// have left the network (an hour). Not read from the environment.
+    pub recount_every: std::time::Duration,
     /// For tests and development only: where to reach named servers
     /// (`COMVOIP_PEER_ORIGINS`, as `domain=http://127.0.0.1:8092,...`),
     /// instead of `https://{domain}` at a public address. Empty in any
@@ -104,6 +118,16 @@ pub struct Config {
     /// it stores the move once the writes under way when it asked finish.
     /// Not read from the environment.
     pub move_answer_window: std::time::Duration,
+}
+
+/// The network a server is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkConfig {
+    /// This server keeps the network's list, naming these servers besides
+    /// itself; the network's id is this server's key.
+    Keep(std::collections::BTreeSet<Host>),
+    /// This server joined the network `id`, whose list `keeper` keeps.
+    Join(crate::network::Invite),
 }
 
 /// Where LiveKit is and the key the server signs its tokens with.
@@ -192,6 +216,7 @@ impl Config {
         let host_for_members = switch(&lookup, "COMVOIP_HOST_FOR_MEMBERS", false)?;
         let relay = switch(&lookup, "COMVOIP_RELAY", true)?;
         let peer_origins = peer_origins(&lookup)?;
+        let network = network(&lookup, &domain)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| "/var/lib/comvoip/media".into())
@@ -221,6 +246,9 @@ impl Config {
             replicas,
             host_for_members,
             relay,
+            network,
+            network_every: std::time::Duration::from_secs(30),
+            recount_every: std::time::Duration::from_secs(3600),
             peer_origins,
             valkey_url,
             web_origin,
@@ -282,6 +310,45 @@ fn peer_origins(
         origins.insert(domain, origin);
     }
     Ok(origins)
+}
+
+/// The network to keep (`COMVOIP_NETWORK_SERVERS`) or to join
+/// (`COMVOIP_NETWORK`), at most one of them; none when both are unset or
+/// empty.
+fn network(
+    lookup: &impl Fn(&str) -> Option<String>,
+    domain: &Host,
+) -> Result<Option<NetworkConfig>, ConfigError> {
+    const KEEP: &str = "COMVOIP_NETWORK_SERVERS";
+    const JOIN: &str = "COMVOIP_NETWORK";
+    let keep = lookup(KEEP).filter(|v| !v.trim().is_empty());
+    let join = lookup(JOIN).filter(|v| !v.trim().is_empty());
+    match (keep, join) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(ConfigError::Invalid(
+            JOIN,
+            format!("a server keeps a network ({KEEP}) or joins one, not both"),
+        )),
+        (None, Some(invite)) => crate::network::Invite::parse(&invite)
+            .map(|i| Some(NetworkConfig::Join(i)))
+            .ok_or_else(|| {
+                ConfigError::Invalid(
+                    JOIN,
+                    "not an invite: paste the comvoip-network:… line the keeping server's operator gave".into(),
+                )
+            }),
+        (Some(servers), None) => {
+            let mut listed = std::collections::BTreeSet::new();
+            for server in servers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let host = Host::parse(server)
+                    .map_err(|e| ConfigError::Invalid(KEEP, format!("{server:?}: {e}")))?;
+                if host != *domain {
+                    listed.insert(host);
+                }
+            }
+            Ok(Some(NetworkConfig::Keep(listed)))
+        }
+    }
 }
 
 /// A whole number above 0, or `default` when unset or empty.

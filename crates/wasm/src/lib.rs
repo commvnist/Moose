@@ -973,6 +973,18 @@ impl Session {
         self.engine.set_replicas_on_homes(on, now_ms as u64)
     }
 
+    /// Signs the change that adds `add` to the servers keeping copies of
+    /// this conversation and removes `remove` (domains).
+    pub fn set_replica_servers(
+        &mut self,
+        add: Vec<String>,
+        remove: Vec<String>,
+        now_ms: f64,
+    ) -> bool {
+        self.engine
+            .set_replica_servers(&add, &remove, now_ms as u64)
+    }
+
     /// The founding entry's hash of this session's log (base64url), once
     /// it has one.
     pub fn root_hash(&self) -> Option<String> {
@@ -1384,6 +1396,7 @@ impl Session {
                     .filter_map(|i| i.invitee.as_ref().map(hex))
                     .collect::<Vec<_>>(),
                 "replicasOnHomes": c.replicas_on_homes,
+                "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
             })

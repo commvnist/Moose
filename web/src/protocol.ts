@@ -124,6 +124,9 @@ export type Request =
   /// Turns the copies of conversation `key` that its members' home servers
   /// keep on or off, for every member.
   | { op: "setReplicas"; key: string; on: boolean }
+  /// Turns copies of conversation `key` on the servers of its server's
+  /// network on (naming each of them in its log) or off (naming none).
+  | { op: "setNetworkCopies"; key: string; on: boolean }
   /// Shows the messages this device kept of `channel` before those shown.
   | { op: "earlier"; channel: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
@@ -256,6 +259,8 @@ export interface View {
     invited: string[];
     /// A conversation's members' home servers keep copies of it.
     replicasOnHomes: boolean;
+    /// The servers its log names to keep copies of it besides members' homes.
+    replicaServers: string[];
     /// This member's permissions across the community.
     permissions: number;
     /// `channel`: one overwrites can change.
@@ -446,6 +451,9 @@ export interface ConversationScreen {
   /// This account's home keeps a copy of it, read while its server can't
   /// be reached.
   keptAtHome: boolean;
+  /// The servers in a network with the server it is on, which can keep
+  /// copies of it once its log names them.
+  network: string[];
   /// While its server (this name) can't be reached: its history is read
   /// from the copy this account's home keeps, and nothing can be sent.
   reading: string | null;

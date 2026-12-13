@@ -20,6 +20,7 @@ pub mod limits;
 pub mod link;
 pub mod media;
 pub mod moves;
+pub mod network;
 pub mod peer;
 pub mod relay;
 pub mod replicas;
@@ -219,6 +220,8 @@ pub struct App {
     pub peers: servers::Peers,
     /// Places for copying conversations moving here (moves.rs).
     pub copies: Arc<tokio::sync::Semaphore>,
+    /// The server network this server is in, if any.
+    pub network: network::Network,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -281,6 +284,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
     let peers = servers::Peers::new(config.peer_origins.clone());
+    let network = network::Network::load(&pool, &config, &server).await?;
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
@@ -319,6 +323,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         server,
         peers,
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
+        network,
     });
     Ok(Started { app, claim_token })
 }
@@ -430,6 +435,14 @@ pub fn router(app: Arc<App>) -> Router {
             get(servers::load_card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
+            "/.well-known/comvoip/network",
+            get(network::list).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/v1/network",
+            get(network::servers).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
             "/v1/probe",
             get(servers::probe).layer(axum::middleware::map_response(account::any_origin)),
         )
@@ -484,6 +497,7 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         )
         .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
         .route("/v1/peer/heads", get(peer::heads))
+        .route("/v1/peer/replicas", get(network::replicas))
         .merge(relayed);
     if config.hub_moves {
         routes.route("/v1/peer/moves/{space}", get(moves::ready))
@@ -570,6 +584,8 @@ pub async fn serve(
     });
     // Replicas kept here, followed by every process.
     let replicas = tokio::spawn(replicas::follow(app.clone()));
+    // The network's list, and the conversations network peers ask to copy.
+    let networking = tokio::spawn(network::follow(app.clone()));
     // The load card, measured a second after start, then each minute.
     let measuring = app.clone();
     let load = tokio::spawn(async move {
@@ -597,6 +613,7 @@ pub async fn serve(
     expiry.abort();
     copies.abort();
     replicas.abort();
+    networking.abort();
     load.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();

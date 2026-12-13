@@ -166,6 +166,24 @@ impl TestServer {
     }
 }
 
+impl TestServer {
+    /// Stops this server, its background work included, and starts
+    /// another on the same database, address and settings, changed by
+    /// `configure`.
+    pub async fn restart_with(mut self, configure: impl FnOnce(&mut Config)) -> Self {
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task)
+            .await
+            .expect("the server stops within 10 seconds")
+            .unwrap();
+        let mut config = self.app.config.clone();
+        config.media_dir = media_dir();
+        configure(&mut config);
+        let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
+        Self::start_listening(listener, self.pool.clone(), |c| *c = config).await
+    }
+}
+
 impl Drop for TestServer {
     /// Removes the server's media folder, so test runs leave no files.
     fn drop(&mut self) {
@@ -531,6 +549,15 @@ pub async fn servers_with(
     domains: &[&str],
     configure: impl Fn(&mut Config) + Clone,
 ) -> Vec<TestServer> {
+    servers_each(domains, |_, _, c| configure(c)).await
+}
+
+/// As [`servers`], started in order, the `i`th also configured by
+/// `configure(i, the servers started before it, its config)`.
+pub async fn servers_each(
+    domains: &[&str],
+    configure: impl Fn(usize, &[TestServer], &mut Config),
+) -> Vec<TestServer> {
     let mut listeners = Vec::new();
     for _ in domains {
         listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -546,21 +573,17 @@ pub async fn servers_with(
             )
         })
         .collect();
-    let mut started = Vec::new();
-    for (domain, listener) in domains.iter().zip(listeners) {
+    let mut started: Vec<TestServer> = Vec::new();
+    for (i, (domain, listener)) in domains.iter().zip(listeners).enumerate() {
         let origins = origins.clone();
-        started.push(
-            TestServer::start_listening(listener, fresh_database().await, {
-                let configure = configure.clone();
-                move |c| {
-                    c.domain = comvoip_core::address::Host::parse(domain).unwrap();
-                    c.hub_moves = true;
-                    c.peer_origins = origins.into_iter().collect();
-                    configure(c);
-                }
-            })
-            .await,
-        );
+        let server = TestServer::start_listening(listener, fresh_database().await, |c| {
+            c.domain = comvoip_core::address::Host::parse(domain).unwrap();
+            c.hub_moves = true;
+            c.peer_origins = origins.into_iter().collect();
+            configure(i, &started, c);
+        })
+        .await;
+        started.push(server);
     }
     started
 }

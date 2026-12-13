@@ -1,6 +1,8 @@
 //! `comvoipd`: the server. `comvoipd claim-link` prints a fresh link that
-//! finishes setting the server up; `comvoipd healthcheck` exits 0 when the
-//! running server answers its health check (for container health checks).
+//! finishes setting the server up; `comvoipd network-invite` prints the
+//! invite to the server network this server keeps (`COMVOIP_NETWORK_SERVERS`);
+//! `comvoipd healthcheck` exits 0 when the running server answers its
+//! health check (for container health checks).
 
 use comvoip_server::config::Config;
 
@@ -22,9 +24,12 @@ async fn main() -> std::process::ExitCode {
     match std::env::args().nth(1).as_deref() {
         None | Some("serve") => serve(config).await,
         Some("claim-link") => claim_link(&config).await,
+        Some("network-invite") => network_invite(&config).await,
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
-            eprintln!("comvoipd: unknown command {other:?}; use serve, claim-link or healthcheck");
+            eprintln!(
+                "comvoipd: unknown command {other:?}; use serve, claim-link, network-invite or healthcheck"
+            );
             std::process::ExitCode::from(2)
         }
     }
@@ -97,6 +102,25 @@ async fn claim_link(config: &Config) -> std::process::ExitCode {
         }
         Err(e) => {
             eprintln!("comvoipd: could not make a link: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn network_invite(config: &Config) -> std::process::ExitCode {
+    match comvoip_server::network::invite(config).await {
+        Ok(Some(invite)) => {
+            println!("{invite}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            eprintln!(
+                "comvoipd: this server keeps no network; list the servers to invite in COMVOIP_NETWORK_SERVERS first"
+            );
+            std::process::ExitCode::from(3)
+        }
+        Err(e) => {
+            eprintln!("comvoipd: could not make the invite: {e}");
             std::process::ExitCode::FAILURE
         }
     }

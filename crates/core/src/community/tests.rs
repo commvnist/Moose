@@ -1628,15 +1628,6 @@ fn only_a_member_turns_a_conversations_copies_on_homes_off_or_on() {
             .unwrap_err(),
         EntryError::NotAMember
     );
-    let named = PbChange::ReplicaSet(pb::ReplicaSet {
-        add: vec!["c.example".into()],
-        remove: vec![],
-        homes: pb::ReplicaHomes::Off as i32,
-    });
-    assert_eq!(
-        log.try_by(&bob, named).unwrap_err(),
-        EntryError::Invalid("copies are kept only on members' home servers")
-    );
     assert_eq!(
         log.try_by(&bob, replica_homes(pb::ReplicaHomes::On))
             .unwrap_err(),
@@ -1645,7 +1636,7 @@ fn only_a_member_turns_a_conversations_copies_on_homes_off_or_on() {
     assert!(log.state.replicas_on_homes);
 
     let applied = log.by(&bob, replica_homes(pb::ReplicaHomes::Off));
-    assert_eq!(applied.effect, Effect::ReplicasOnHomes(false));
+    assert_eq!(applied.effect, Effect::ReplicasChanged);
     assert!(!log.state.replicas_on_homes);
     log.by(&owner, replica_homes(pb::ReplicaHomes::On));
     assert!(log.state.replicas_on_homes);
@@ -1656,6 +1647,82 @@ fn only_a_member_turns_a_conversations_copies_on_homes_off_or_on() {
             .try_by(&owner, replica_homes(pb::ReplicaHomes::Off))
             .unwrap_err(),
         EntryError::Invalid("a community keeps no copies on other servers")
+    );
+}
+
+fn replica_servers(add: &[&str], remove: &[&str]) -> PbChange {
+    PbChange::ReplicaSet(pb::ReplicaSet {
+        add: add.iter().map(|d| d.to_string()).collect(),
+        remove: remove.iter().map(|d| d.to_string()).collect(),
+        homes: pb::ReplicaHomes::On as i32,
+    })
+}
+
+/// Any member names the servers keeping copies besides members' homes,
+/// each once and at most 16, and removes only one named; a server can't.
+#[test]
+fn a_member_names_the_servers_keeping_copies_of_a_conversation() {
+    let owner = Person::new();
+    let bob = Person::new();
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Direct);
+    log.admit(&owner, &bob);
+
+    let server = SigningKey::generate();
+    assert_eq!(
+        log.try_key(&server, replica_servers(&["c.example"], &[]))
+            .unwrap_err(),
+        EntryError::NotAMember
+    );
+    log.by(&bob, replica_servers(&["C.example", "d.example"], &[]));
+    let named = |log: &Log| -> Vec<String> {
+        log.state
+            .replica_servers
+            .iter()
+            .map(|h| h.to_string())
+            .collect()
+    };
+    assert_eq!(named(&log), ["c.example", "d.example"]);
+    for (add, remove, why) in [
+        (
+            &["c.example"][..],
+            &[][..],
+            "a server is added only while it keeps no copies",
+        ),
+        (
+            &["e.example", "e.example"][..],
+            &[][..],
+            "a server is added only while it keeps no copies",
+        ),
+        (
+            &[][..],
+            &["e.example"][..],
+            "only a server keeping copies is removed",
+        ),
+        (
+            &["not a domain"][..],
+            &[][..],
+            "copies are kept on servers named by domain",
+        ),
+        (&[][..], &[][..], "the copies change nothing"),
+    ] {
+        assert_eq!(
+            log.try_by(&owner, replica_servers(add, remove))
+                .unwrap_err(),
+            EntryError::Invalid(why),
+            "{add:?} {remove:?}"
+        );
+    }
+    log.by(&owner, replica_servers(&["e.example"], &["c.example"]));
+    assert_eq!(named(&log), ["d.example", "e.example"]);
+
+    let more: Vec<String> = (0..14).map(|n| format!("s{n}.example")).collect();
+    let more: Vec<&str> = more.iter().map(String::as_str).collect();
+    log.by(&owner, replica_servers(&more, &[]));
+    assert_eq!(log.state.replica_servers.len(), 16);
+    assert_eq!(
+        log.try_by(&owner, replica_servers(&["f.example"], &[]))
+            .unwrap_err(),
+        EntryError::Invalid("copies are kept on at most 16 servers")
     );
 }
 

@@ -29,6 +29,7 @@ pub enum Purpose {
     PeerRequest,
     CopyGrant,
     HubRequest,
+    NetworkList,
 }
 
 impl Purpose {
@@ -52,6 +53,7 @@ impl Purpose {
             Purpose::PeerRequest => b"comvoip.v1 peer-request",
             Purpose::CopyGrant => b"comvoip.v1 copy-grant",
             Purpose::HubRequest => b"comvoip.v1 hub-request",
+            Purpose::NetworkList => b"comvoip.v1 network-list",
         }
     }
 

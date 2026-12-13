@@ -39,33 +39,54 @@ const CLAIM_TOKEN: &str = "claim_token_sha256";
 /// The most devices one `GroupBehind` ranks.
 const RANKED: usize = 8;
 
-/// A log's readers and groups, and when it named each member's home, as
-/// it replays.
+/// A log's readers and groups, and when it named each server in a role,
+/// as it replays.
 struct Views {
     tracker: ReaderTracker,
     groups: Assignment,
     homes: HomeSpans,
 }
 
-/// For each host a conversation's log ever named as a member's home, the
-/// spans of entries that named it: from the entry that started naming it
-/// to the one that stopped (none while it still does), oldest first.
+/// When a conversation's log named each host in each role, a member's home
+/// apart from a server keeping copies: a member's home is served the
+/// entries it was named across, a server keeping copies only while it
+/// shares a network with this one.
 #[derive(Default)]
-struct HomeSpans(std::collections::BTreeMap<Host, Vec<(u64, Option<u64>)>>);
+struct HomeSpans {
+    member_homes: Spans,
+    keepers: Spans,
+}
 
 impl HomeSpans {
     /// Takes in the state after one more entry.
     fn observe(&mut self, state: &Community) {
         let at = state.head_sequence;
-        let named: std::collections::BTreeSet<&Host> = if state.is_conversation() {
-            state
-                .members
-                .values()
-                .map(|m| m.identity.document().address.host())
-                .collect()
+        let (homes, keepers) = if state.is_conversation() {
+            (
+                state
+                    .members
+                    .values()
+                    .map(|m| m.identity.document().address.host())
+                    .collect(),
+                state.replica_servers.iter().collect(),
+            )
         } else {
             Default::default()
         };
+        self.member_homes.observe(at, homes);
+        self.keepers.observe(at, keepers);
+    }
+}
+
+/// For each host a log ever named in one role, the spans of entries that
+/// named it: from the entry that started naming it to the one that
+/// stopped (none while it still does), oldest first.
+#[derive(Default)]
+struct Spans(std::collections::BTreeMap<Host, Vec<(u64, Option<u64>)>>);
+
+impl Spans {
+    /// Takes in the hosts named after entry `at`.
+    fn observe(&mut self, at: u64, named: std::collections::BTreeSet<&Host>) {
         for (host, spans) in &mut self.0 {
             if let Some(last @ (_, None)) = spans.last_mut()
                 && !named.contains(host)
@@ -994,14 +1015,15 @@ impl CommunityService {
     }
 
     /// The entry that stopped the log naming `host` as a member's home,
-    /// where entry `after` still named it; `None` where it didn't, or no
+    /// where entry `after` still named it so; `None` where it didn't, or no
     /// entry since stopped naming it. Read from the spans kept as the log
     /// applies, so a host never named costs a map lookup.
-    pub fn stopped_naming(&self, host: &Host, after: u64) -> Option<u64> {
+    pub fn stopped_naming_home(&self, host: &Host, after: u64) -> Option<u64> {
         self.views
             .read()
             .expect("views lock")
             .homes
+            .member_homes
             .stopped_after(host, after)
     }
 
@@ -1015,6 +1037,27 @@ impl CommunityService {
             .members
             .get(identity)
             .map(|m| m.identity.document().address.host().clone())
+    }
+
+    /// As `stopped_naming_home`, for `host` named among the servers keeping
+    /// copies.
+    pub fn stopped_naming_keeper(&self, host: &Host, after: u64) -> Option<u64> {
+        self.views
+            .read()
+            .expect("views lock")
+            .homes
+            .keepers
+            .stopped_after(host, after)
+    }
+
+    /// Whether this space is a conversation whose log names `host` among
+    /// the servers keeping copies of it.
+    pub async fn names_keeper(&self, host: &Host) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.is_conversation() && c.replica_servers.contains(host))
     }
 
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
@@ -1303,7 +1346,14 @@ impl CommunityService {
             .filter(|_| own && next.is_member(author))
             .map(|p| (device, p));
         match self
-            .store_entry(signed, &applied, author, packages, ip)
+            .store_entry(
+                signed,
+                &applied,
+                &next.replica_servers,
+                author,
+                packages,
+                ip,
+            )
             .await
         {
             Err(Failure::Refused(e)) => Err(e.into()),
@@ -1354,6 +1404,7 @@ impl CommunityService {
         &self,
         signed: &Signed,
         applied: &community::Applied,
+        replica_servers: &std::collections::BTreeSet<Host>,
         author: &PublicKey,
         packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
         ip: IpAddr,
@@ -1421,6 +1472,17 @@ impl CommunityService {
                     .await?;
                 if new == author.as_bytes().as_slice() {
                     record_presence(&mut tx, self.space, author, ip).await?;
+                }
+            }
+            // The servers named to keep copies, as an index for network
+            // peers asking which to copy: none once it moved away.
+            Effect::ReplicasChanged | Effect::HubMoved(_) => {
+                sqlx::query("DELETE FROM space_replicas WHERE space = $1")
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                if matches!(applied.effect, Effect::ReplicasChanged) {
+                    store_replica_servers(&mut tx, self.space, replica_servers).await?;
                 }
             }
             Effect::MessageDeleted {
@@ -1798,6 +1860,25 @@ async fn replay(
         views.observe(&community, &applied.effect, false);
     }
     Ok((Some(community), views))
+}
+
+/// Stores `servers` as those conversation `space` names to keep copies of
+/// it, for network peers asking which to copy.
+pub(crate) async fn store_replica_servers(
+    tx: &mut sqlx::PgConnection,
+    space: u64,
+    servers: &std::collections::BTreeSet<Host>,
+) -> Result<(), sqlx::Error> {
+    let domains: Vec<String> = servers.iter().map(Host::to_string).collect();
+    sqlx::query(
+        "INSERT INTO space_replicas (space, domain) SELECT $1, d FROM unnest($2::text[]) d
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(space as i64)
+    .bind(&domains)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 /// Whether `state` is a conversation that names `host` as the home of one

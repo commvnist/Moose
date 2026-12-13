@@ -245,10 +245,12 @@ message HubMove {
 }
 
 // Where copies of a conversation's history are kept besides its hub. A
-// member's home keeps one for its members unless `homes` is OFF; any
-// member may sign one (communities keep no copies elsewhere). Servers
-// named by `add` and `remove` come with networks: for now both are empty.
-// A server whose copy this turns off deletes it.
+// member's home keeps one for its members unless `homes` is OFF; each
+// server `add` names keeps one, if it shares a network with the hub,
+// until an entry's `remove` names it (at most 16 named at once; each
+// added while not named, each removed while named). Any member may sign
+// one (communities keep no copies elsewhere). A server whose copy this
+// turns off deletes it.
 message ReplicaSet {
   repeated string add = 1;
   repeated string remove = 2;

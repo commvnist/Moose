@@ -3602,6 +3602,87 @@ test("a member's app reaches a conversation hosted elsewhere through their home,
   }
 });
 
+test("a conversation keeps copies on its server's network once a member turns them on", async ({ browser }) => {
+  test.setTimeout(240_000);
+  // Alice's home keeps a network listing Bob's home, whose operator
+  // pastes its invite; their conversation is on Alice's home.
+  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
+  const [x, y] = [at(50, "u"), at(51, "v")];
+  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
+  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const keeps = { ...peers, COMVOIP_NETWORK_SERVERS: y.domain };
+  freshDatabase(x.db);
+  freshDatabase(y.db);
+  const servers = [await startServer(x.db, x.domain, x.port, keeps)];
+  const contexts: BrowserContext[] = [];
+  try {
+    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
+      env: { ...process.env, COMVOIP_DATABASE_URL: databaseUrl(x.db), COMVOIP_DOMAIN: x.domain, ...keeps },
+    })
+      .toString()
+      .trim();
+    expect(invite).toMatch(/^comvoip-network:[A-Za-z0-9_-]{43}#u\.localhost$/);
+    servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_NETWORK: invite }));
+    // Alice's home reads Bob's card again a minute after it found him down.
+    await expect
+      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
+      .toEqual({ servers: [y.domain] });
+    const browserFor = async () => {
+      const context = await browser.newContext();
+      contexts.push(context);
+      for (const s of [x, y]) {
+        await context.route(
+          (url) => url.host === s.domain,
+          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
+        );
+      }
+      return context.newPage();
+    };
+    const found = async (page: Page, s: typeof x, community: string, name: string) => {
+      await page.goto(setupLink(s.db, s.domain, origin(s)));
+      await page.getByLabel("Community name").fill(community);
+      await page.getByLabel("What should people call you?").fill(name);
+      const instead = page.getByRole("button", { name: "Use a password instead" });
+      if (await instead.isVisible()) await instead.click();
+      await page.getByLabel("Choose a password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Create community" }).click();
+      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+    };
+    const toHome = (page: Page) =>
+      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    const alice = await browserFor();
+    await found(alice, x, "Lantern club", "Alice");
+    const bob = await browserFor();
+    await found(bob, y, "Harbour club", "Bob");
+    await toHome(bob);
+    await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
+    await bob.getByRole("button", { name: "Send request" }).click();
+    await toHome(alice);
+    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
+    await expect(alice.getByRole("log", { name: "Messages in Bob" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
+
+    // Alice turns copies on the network on; both apps say where they are
+    // kept, and the log names Bob's home. Bob turns them off again.
+    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
+    await expect(where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 60_000 });
+    await where(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
+    await expect(where(bob)).toContainText(`Copies are also kept on ${y.domain}.`, { timeout: 30_000 });
+    await expect(where(alice)).toContainText(`Copies are also kept on ${y.domain}.`);
+    const named = () =>
+      execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT string_agg(domain, ',') FROM space_replicas"]).toString().trim();
+    expect(named()).toBe(y.domain);
+    await where(bob).getByRole("button", { name: "Stop keeping copies on the network" }).click();
+    await expect(where(alice)).toContainText(`${x.domain} is in a network with ${y.domain}`, { timeout: 30_000 });
+    expect(named()).toBe("");
+  } finally {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+  }
+});
+
 /// Prepended to the engine worker's script: its clock reads
 /// `self.__shift` milliseconds from the real one, so a test can let the
 /// app measure at other hours of the day.

@@ -159,6 +159,49 @@ counts against the member who asked for it as one of the 500
 conversations an account may keep, one copy at a time, within the same
 size bounds.
 
+## Server networks
+
+Servers can join into a network so that each keeps copies of the others'
+conversations, still encrypted, and their history outlives any one of
+them. One server keeps the network's list. Its operator lists the other
+servers in `/opt/comvoip/.env`, comma-separated, and runs the update
+command:
+
+```sh
+COMVOIP_NETWORK_SERVERS=friend.example.net,other.example.com
+```
+
+then prints the network's invite and sends it to the other operators:
+
+```sh
+cd /opt/comvoip && sudo docker compose exec comvoipd comvoipd network-invite
+```
+
+Each other operator pastes the invite into their own `.env` and runs the
+update command:
+
+```sh
+COMVOIP_NETWORK=comvoip-network:…#chat.example.org
+```
+
+A server is in the network while the keeping server lists it and its own
+`.env` names the invite; servers notice a change within the hour. Members
+of a conversation hosted on a server in a network then see "Keep copies on
+chat.example.org's network" (naming that server) under the conversation's
+server: any member turns it on, which names the network's servers in the
+conversation's signed log, and each of them copies it within a minute and
+keeps it up to date, as a member's home does (the same bounds, at most 500
+for each server hosting them). Any member can turn it off again ("Stop keeping copies on the
+network"), and those servers then delete their copies. They see who is in
+those conversations and when messages are sent, as the hosting server
+does, but not what they say.
+
+To leave a network, remove `COMVOIP_NETWORK` (or, on the keeping server,
+the server from `COMVOIP_NETWORK_SERVERS`) and run the update command: the
+copies kept for the network are deleted within about 70 minutes. Your server
+can't make other servers delete theirs. A server keeps no copies for its
+network while `COMVOIP_REPLICAS=false`.
+
 ## More capacity
 
 To spread the load over several server processes, set `COMVOIP_PROCESSES=2`
