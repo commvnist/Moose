@@ -125,6 +125,23 @@ does, but not what they say. To keep no copies, set
 `COMVOIP_REPLICAS=false` in `/opt/comvoip/.env` and run the update
 command: the copies your server holds are then deleted.
 
+For the conversations it keeps a copy of, your server also passes its
+accounts' traffic on to the server hosting each one, so their apps need
+one connection, to your server, rather than one to every server their
+conversations are on. Each request is signed by the member's device for
+the hosting server, which checks it as if the device had connected
+directly, so your server can't make or repeat a request its members
+didn't; it sees what the hosting server would see of them (who sends
+when, and how much), not what they say. In the same way, the servers
+your members are at home on pass their traffic on to the conversations
+your server hosts, at up to 20 requests a second for each device and up
+to 10,000 open conversations for each of those servers at once, in each
+server process (past that, their apps connect directly). Files and calls
+still go to the hosting server directly. To have apps connect
+to every conversation's server themselves, and to take no traffic
+passed on by other servers, set `COMVOIP_RELAY=false` in
+`/opt/comvoip/.env` and run the update command.
+
 Apps move a conversation by themselves to the server nearest its members
 once it has been clearly nearer for a day, among the servers that would
 take it. Your server publishes how busy it is at

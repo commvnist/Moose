@@ -8,6 +8,20 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
+- **One connection for conversations hosted elsewhere.** When a member's
+  home server keeps a copy of a conversation hosted on another server,
+  the app sends and receives that conversation through the home server,
+  so a device needs no connection of its own to every server its
+  conversations are on. The device signs each request for the server
+  hosting the conversation, which takes it only from that member's own
+  home, only once and only within 5 minutes of when it was signed, and
+  checks it as if the device had connected directly; the home passes on
+  only encrypted messages, and the app checks everything that comes back
+  as it does from the conversation's own server. Files and calls still
+  go to the hosting server directly. When relaying fails, the app
+  connects to the hosting server directly again. Operators can turn
+  this off with `COMVOIP_RELAY=false`; apps built with
+  `VITE_COMVOIP_RELAY=0` don't relay.
 - **Read a conversation while its server is down.** Each member's home
   server keeps a copy of the conversations hosted elsewhere that the
   member is in, copied from the server hosting it and followed within
