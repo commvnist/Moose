@@ -57,6 +57,8 @@ const REQUESTS_PER_SECOND: f64 = 15.0;
 const REQUEST_BURST: f64 = 40.0;
 /// How long a request the server refused as too fast waits to go again.
 const RATE_LIMITED_WAIT_MS: u64 = 1_000;
+/// How long to wait before opening again a conversation being moved here.
+const MOVING_RETRY_MS: u64 = 1_000;
 /// The longest an upload in parts waits for a place before trying again.
 const PARTS_REFUSED_MAX_WAIT_MS: u64 = 60_000;
 /// A frame the server takes whole: 16 MiB, less room for framing. A
@@ -237,6 +239,29 @@ pub enum Event {
     SpaceRefused {
         message: String,
     },
+    /// This conversation's log names another hub: `domain`, where it is
+    /// space `space`. Nothing more is taken from this server; follow it
+    /// with [`Engine::move_to`] and open it there.
+    Moved {
+        domain: String,
+        space: u64,
+    },
+    /// How far this server's copy of the conversation `space` at `from`
+    /// has got ([`Engine::ask_move`]); `to` is its space here.
+    MoveProgress {
+        from: String,
+        space: u64,
+        stage: MoveStage,
+        to: u64,
+    },
+    /// A move was refused: by the server asked for a copy
+    /// ([`Engine::ask_move`]), or by the hub ([`Engine::move_hub`]).
+    /// `again` when asking again shortly may succeed (the copy wasn't
+    /// complete yet).
+    MoveRefused {
+        message: String,
+        again: bool,
+    },
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.
@@ -315,6 +340,16 @@ pub enum Event {
     },
 }
 
+/// How far a copy for a move has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveStage {
+    Copying,
+    /// Complete: the move may be signed.
+    Ready,
+    /// The move landed: the server serves the conversation.
+    Moved,
+}
+
 /// What head gossip found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
@@ -380,6 +415,11 @@ enum Pending {
         index: usize,
     },
     CreateSpace,
+    /// A copy of the conversation `space` at `from`, for a move here.
+    MoveSpace {
+        from: String,
+        space: u64,
+    },
     Head,
     Entries,
     Submit(Signed),
@@ -796,13 +836,93 @@ impl Engine {
     }
 
     /// Opens this engine's space on a connection space 0's engine has
-    /// signed in on; its answer signs this engine in.
+    /// signed in on; its answer signs this engine in. A conversation whose
+    /// log names another hub raises [`Event::Moved`] instead.
     pub fn open_space(&mut self, now_ms: u64) {
         self.set_time(now_ms);
+        if let Some(hub) = self.moved_away() {
+            self.events.push(Event::Moved {
+                domain: hub.domain.to_string(),
+                space: hub.space,
+            });
+            return;
+        }
         if self.space != 0 {
             self.request(Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
             self.pump();
         }
+    }
+
+    /// The hub this conversation's log names, if it isn't this engine's
+    /// server and space.
+    fn moved_away(&self) -> Option<comvoip_core::community::Hub> {
+        let hub = self.community.as_ref()?.hub.clone()?;
+        let here = comvoip_core::address::Host::parse(&self.server_name).ok();
+        (here.as_ref() != Some(&hub.domain) || hub.space != self.space).then_some(hub)
+    }
+
+    /// Follows this conversation to the hub its log names, `server_name`
+    /// and `space` there, keeping its log, groups and keys: call
+    /// [`Engine::open_space`] on that server's connection next. Refused
+    /// for any other server or space, since only the log says where it is.
+    pub fn move_to(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
+        let hub = self.moved_away().ok_or(ClientError::Malformed)?;
+        let named = comvoip_core::address::Host::parse(server_name).ok();
+        if named.as_ref() != Some(&hub.domain) || space != hub.space {
+            return Err(ClientError::Malformed);
+        }
+        self.disconnected();
+        self.server_name = hub.domain.to_string();
+        self.space = space;
+        Ok(())
+    }
+
+    /// Asks this server (space 0's engine) to copy the conversation
+    /// hosted at `from` as `space`, whose founding entry is `root`, for a
+    /// move here; [`Event::MoveProgress`] says how far it got. Ask again
+    /// until it is ready.
+    pub fn ask_move(
+        &mut self,
+        from: &str,
+        space: u64,
+        root: comvoip_core::community::Hash,
+        now_ms: u64,
+    ) {
+        self.set_time(now_ms);
+        self.request(
+            Pending::MoveSpace {
+                from: from.to_owned(),
+                space,
+            },
+            Request::MoveSpace(pb::MoveSpace {
+                from: from.to_owned(),
+                space,
+                root_hash: root.to_vec(),
+            }),
+        );
+        self.pump();
+    }
+
+    /// Signs and submits the move of this conversation to `domain`, where
+    /// a copy is ready as `space` ([`Engine::ask_move`]). Once it lands,
+    /// [`Event::Moved`] follows; a refusal raises [`Event::MoveRefused`].
+    pub fn move_hub(&mut self, domain: &str, space: u64, now_ms: u64) -> bool {
+        let base = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        self.change(
+            Change::HubMove(pb::HubMove {
+                space,
+                to_domain: domain.to_owned(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence: base,
+                reachability: vec![],
+            }),
+            now_ms,
+        )
+    }
+
+    /// The founding entry's hash of this engine's log, once it has one.
+    pub fn root_hash(&self) -> Option<comvoip_core::community::Hash> {
+        self.community.as_ref().map(|c| c.root_hash)
     }
 
     /// Asks the server for an empty space to found a conversation of
@@ -1589,6 +1709,14 @@ impl Engine {
                 }
             }
             Some(Frame::Event(e)) => {
+                // A server the log no longer names as the hub is followed
+                // only for log entries: messages, commits and the rest
+                // come from the hub alone.
+                if self.moved_away().is_some()
+                    && !matches!(e.event, Some(pb::event::Event::EntryAppended(_)))
+                {
+                    return Ok(());
+                }
                 self.event(e.event);
                 Ok(())
             }
@@ -1724,6 +1852,19 @@ impl Engine {
         }
         match (pending, reply) {
             (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
+            (Pending::MoveSpace { from, space }, Reply::MoveState(m)) => {
+                let stage = match pb::move_state::State::try_from(m.state) {
+                    Ok(pb::move_state::State::Ready) => MoveStage::Ready,
+                    Ok(pb::move_state::State::Moved) => MoveStage::Moved,
+                    _ => MoveStage::Copying,
+                };
+                self.events.push(Event::MoveProgress {
+                    from,
+                    space,
+                    stage,
+                    to: m.space,
+                })
+            }
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
                 self.events.push(Event::SpaceCreated {
                     space: created.space,
@@ -1863,6 +2004,25 @@ impl Engine {
                 self.entries_failed_for_catch_up();
             }
             Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
+            Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {
+                message: e.message,
+                again: false,
+            }),
+            // Being moved here: opened once its move lands.
+            Pending::Auth if code == ErrorCode::SpaceMoving => {
+                let at = self.now_ms + MOVING_RETRY_MS;
+                self.queue
+                    .push_back((at, Pending::Auth, Request::OpenSpace(pb::OpenSpace {})));
+            }
+            Pending::Submit(entry) if matches!(open_change(&entry), Some(Change::HubMove(_))) => {
+                self.submitting = false;
+                self.retried = false;
+                self.events.push(Event::MoveRefused {
+                    message: e.message,
+                    again: code == ErrorCode::SpaceMoving || code == ErrorCode::StaleHead,
+                });
+                self.submit_next();
+            }
             Pending::Upload { handle } => self.events.push(Event::UploadRefused {
                 handle,
                 message: e.message,
@@ -2266,6 +2426,14 @@ impl Engine {
             self.changes.push_front(change);
             return;
         };
+        let change = match change {
+            // A move builds on the entry it is signed after.
+            Change::HubMove(m) => Change::HubMove(pb::HubMove {
+                base_sequence: c.head_sequence,
+                ..m
+            }),
+            other => other,
+        };
         let entry = sign_entry(
             &self.keys.identity,
             c.head_sequence + 1,
@@ -2579,6 +2747,14 @@ impl Engine {
             self.events.push(Event::MessageDeleted {
                 channel: *channel,
                 id: u64::from_be_bytes(id),
+            });
+        }
+        if let Effect::HubMoved(_) = &effect
+            && let Some(hub) = self.moved_away()
+        {
+            self.events.push(Event::Moved {
+                domain: hub.domain.to_string(),
+                space: hub.space,
             });
         }
         let c = self.community.as_ref().expect("applied above");

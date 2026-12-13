@@ -3379,6 +3379,11 @@ impl Peer {
 /// conversation inviting Bob, who is no member of the community; both
 /// reach its channel. Returns the space and the channel.
 async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64) {
+    group_conversation_with(&Person::new()).await
+}
+
+/// As [`group_conversation`], with `bob` as Bob.
+async fn group_conversation_with(bob: &Person) -> (TestServer, Person, Peer, u64, Peer, u64, u64) {
     let (server, owner, mut owner_peer, general) = set_up().await;
     make_home_account(&server, &owner, "owner").await;
     let now = owner_peer.clock();
@@ -3389,7 +3394,6 @@ async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64)
     else {
         unreachable!()
     };
-    let bob = Person::new();
     let start = Intent::Start {
         kind: pb::SpaceKind::Group,
         name: "chat".into(),
@@ -3402,11 +3406,11 @@ async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64)
     else {
         unreachable!()
     };
-    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    let mut bob_peer = Peer::of(&server, bob, Intent::SignIn).await;
     let join = Intent::Join {
         invite_code: b"for-bob".to_vec(),
     };
-    bob_peer.open(&bob, space, join);
+    bob_peer.open(bob, space, join);
     let ready = Event::ChannelReady { channel: chat };
     alongside(&mut owner_peer, bob_peer.until_in(space, |e| *e == ready)).await;
     (server, owner, owner_peer, general, bob_peer, space, chat)
@@ -4771,4 +4775,281 @@ async fn a_slow_answer_for_the_log_is_waited_for_not_taken_for_hiding() {
         "{:?}",
         bob_peer.events
     );
+}
+
+// -- Moving a conversation to another server ----------------------------------
+
+const HOME_A: &str = "a.example";
+const HOME_B: &str = "b.example";
+
+impl Peer {
+    /// Signs `person` in at `server`, named `domain`, with a document
+    /// giving `address`.
+    async fn at(server: &TestServer, domain: &str, person: &Person, address: &str) -> Self {
+        let keys = keys_for(person, &person.device, person.document_at(address, 1));
+        let engine = Engine::new(keys, domain, Intent::SignIn).unwrap();
+        Self::connect_engine(server, engine, Double::default()).await
+    }
+
+    /// Opens `space` on this connection, to `domain`, for `person` with
+    /// the document giving `address`.
+    fn open_at(
+        &mut self,
+        domain: &str,
+        person: &Person,
+        address: &str,
+        space: u64,
+        intent: Intent,
+    ) {
+        let keys = keys_for(person, &person.device, person.document_at(address, 1));
+        let mut engine = Engine::in_space(keys, domain, space, intent).unwrap();
+        engine.open_space(self.clock());
+        self.spaces.push(engine);
+    }
+
+    /// Takes `space`'s engine off this connection.
+    fn take_space(&mut self, space: u64) -> Engine {
+        let i = self
+            .spaces
+            .iter()
+            .position(|e| e.space() == space)
+            .unwrap_or_else(|| panic!("space {space} not opened"));
+        self.space_events.retain(|(s, _)| *s != space);
+        self.spaces.remove(i)
+    }
+
+    /// Follows a conversation that moved to `domain` as `space`: its
+    /// engine `engine`, moved there, opened on this connection.
+    async fn follow(&mut self, mut engine: Engine, domain: &str, space: u64) {
+        engine.move_to(domain, space).unwrap();
+        engine.open_space(self.clock());
+        self.spaces.push(engine);
+        self.until_in(space, |e| *e == Event::SignedIn { member: true })
+            .await;
+    }
+
+    /// Asks this server for a copy of `space` at `from` until it is
+    /// complete; its space here.
+    async fn copy_ready(&mut self, from: &str, space: u64, root: [u8; 32]) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = self.clock();
+            self.engine.ask_move(from, space, root, now);
+            let progress = self
+                .until(|e| matches!(e, Event::MoveProgress { .. } | Event::MoveRefused { .. }))
+                .await;
+            match progress {
+                Event::MoveProgress {
+                    stage: comvoip_client::MoveStage::Ready,
+                    to,
+                    ..
+                } => return to,
+                Event::MoveProgress { .. } => {}
+                other => panic!("the copy was refused: {other:?}"),
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no copy in 30 s");
+            self.run_for(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Alice, homed at a.example, starts a direct conversation there with
+/// Bob, homed at b.example; both reach its channel through their engines
+/// on a.example. Returns both servers, both people and peers, the space
+/// and the channel.
+async fn conversation_across_homes() -> (Vec<TestServer>, Person, Peer, Person, Peer, u64, u64) {
+    let all = servers(&[HOME_A, HOME_B]).await;
+    let a = &all[0];
+    let alice = Person::new();
+    let mut alice_a = Peer::at(a, HOME_A, &alice, "alice@a.example").await;
+    make_home_account(a, &alice, "alice").await;
+    let now = alice_a.clock();
+    alice_a.engine.create_space(pb::SpaceKind::Direct, now);
+    let Event::SpaceCreated { space } = alice_a
+        .until(|e| matches!(e, Event::SpaceCreated { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let bob = Person::new();
+    let start = Intent::Start {
+        kind: pb::SpaceKind::Direct,
+        name: "chat".into(),
+        invitees: vec![(bob.id(), b"for-bob".to_vec())],
+    };
+    alice_a.open_at(HOME_A, &alice, "alice@a.example", space, start);
+    let Event::ChannelReady { channel: chat } = alice_a
+        .until_in(space, |e| matches!(e, Event::ChannelReady { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let mut bob_a = Peer::at(a, HOME_A, &bob, "bob@b.example").await;
+    let join = Intent::Join {
+        invite_code: b"for-bob".to_vec(),
+    };
+    bob_a.open_at(HOME_A, &bob, "bob@b.example", space, join);
+    let ready = Event::ChannelReady { channel: chat };
+    alongside(&mut alice_a, bob_a.until_in(space, |e| *e == ready)).await;
+    (all, alice, alice_a, bob, bob_a, space, chat)
+}
+
+/// Bob moves the conversation to his home: both members follow it there
+/// and keep its history and membership, the next message goes through the
+/// new hub, and a device that was away follows it from the old hub's log;
+/// a copied message altered at the new hub is shown to no one.
+#[tokio::test]
+async fn a_conversation_moved_to_a_members_home_keeps_its_history_and_members() {
+    let (all, alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across_homes().await;
+    let b = &all[1];
+    // Bob's state now, as a device of his that goes away would keep it.
+    let away = bob_a.in_space(space).snapshot();
+    for body in ["before one", "before two"] {
+        let now = alice_a.clock();
+        alice_a.in_space(space).send_text(chat, body, now);
+        alongside(&mut alice_a, bob_a.text_in(space, chat, body)).await;
+    }
+    let before = bob_a.in_space(space).log().len();
+
+    let mut bob_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
+    make_home_account(b, &bob, "bob").await;
+    let root = bob_a.in_space(space).root_hash().unwrap();
+    let to = bob_b.copy_ready(HOME_A, space, root).await;
+    let now = bob_a.clock();
+    assert!(bob_a.in_space(space).move_hub(HOME_B, to, now));
+    let moved = Event::Moved {
+        domain: HOME_B.into(),
+        space: to,
+    };
+    bob_a.until_in(space, |e| *e == moved).await;
+    alongside(&mut bob_a, alice_a.until_in(space, |e| *e == moved)).await;
+
+    // Both follow it to b.example, as members with the whole log.
+    let engine = bob_a.take_space(space);
+    bob_b.follow(engine, HOME_B, to).await;
+    let mut alice_b = Peer::at(b, HOME_B, &alice, "alice@a.example").await;
+    let engine = alice_a.take_space(space);
+    alongside(&mut bob_b, alice_b.follow(engine, HOME_B, to)).await;
+    let c = bob_b.in_space(to).community().unwrap();
+    assert_eq!(c.members.len(), 2);
+    assert_eq!(bob_b.in_space(to).log().len(), before + 1);
+
+    // The next message goes through the new hub.
+    let now = alice_b.clock();
+    alice_b.in_space(to).send_text(chat, "after", now);
+    alongside(&mut alice_b, bob_b.text_in(to, chat, "after")).await;
+
+    // At the new hub, the first copied message is altered.
+    let first: i64 =
+        sqlx::query_scalar("SELECT min(id) FROM messages WHERE space = $1 AND NOT control")
+            .bind(to as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE messages SET envelope = set_byte(envelope, length(envelope) - 1,
+           get_byte(envelope, length(envelope) - 1) # 1) WHERE space = $1 AND id = $2",
+    )
+    .bind(to as i64)
+    .bind(first)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+
+    // Bob's device that was away comes back to the old hub, whose log
+    // sends it on; at the new hub it reads what it missed, but for the
+    // altered copy.
+    let a = &all[0];
+    let mut back = Peer::at(a, HOME_A, &bob, "bob@b.example").await;
+    let mut engine = Engine::restore(&away, HOME_A).unwrap();
+    engine.open_space(back.clock());
+    back.spaces.push(engine);
+    back.until_in(space, |e| *e == moved).await;
+    let engine = back.take_space(space);
+    let mut back_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
+    back_b.follow(engine, HOME_B, to).await;
+    back_b.text_in(to, chat, "before two").await;
+    back_b.text_in(to, chat, "after").await;
+    back_b.run_for(Duration::from_secs(1)).await;
+    assert!(
+        !back_b
+            .space_events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Message(m) if m.text == "before one")),
+        "an altered copy is shown to no one"
+    );
+}
+
+/// A move entry signed by a server's key, or by a member already removed
+/// naming the head from before their removal, is followed by no engine.
+#[tokio::test]
+async fn a_move_signed_by_anyone_but_a_member_is_followed_by_no_one() {
+    let bob = Person::new();
+    let (_server, _owner, mut owner_peer, _general, _bob_peer, space, _chat) =
+        group_conversation_with(&bob).await;
+    let before_kick = owner_peer
+        .in_space(space)
+        .community()
+        .unwrap()
+        .head_sequence;
+    let now = owner_peer.clock();
+    let kick = Change::Kick(pb::Kick {
+        member: bob.id().to_vec(),
+    });
+    assert!(owner_peer.in_space(space).change(kick, now));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while owner_peer
+        .in_space(space)
+        .community()
+        .unwrap()
+        .is_member(&bob.id())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Bob not removed in 20 s"
+        );
+        owner_peer.run_for(Duration::from_millis(100)).await;
+    }
+    let c = owner_peer.in_space(space).community().unwrap().clone();
+    let forged = |author: &SigningKey, base: u64| {
+        let entry = sign_entry(
+            author,
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            now / 1000,
+            Change::HubMove(pb::HubMove {
+                space: 9,
+                to_domain: "elsewhere.example".into(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence: base,
+                reachability: vec![],
+            }),
+        );
+        pb::ServerFrame {
+            space,
+            frame: Some(Frame::Event(pb::Event {
+                event: Some(pb::event::Event::EntryAppended(entry)),
+            })),
+        }
+        .encode_to_vec()
+    };
+    let server_key = SigningKey::generate();
+    for frame in [
+        forged(&server_key, c.head_sequence),
+        forged(&bob.identity, before_kick),
+    ] {
+        let now = owner_peer.clock();
+        owner_peer.in_space(space).receive(&frame, now).unwrap();
+    }
+    owner_peer.run_for(Duration::from_millis(300)).await;
+    assert!(
+        !owner_peer
+            .space_events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Moved { .. })),
+        "no forged move is followed"
+    );
+    let after = owner_peer.in_space(space).community().unwrap();
+    assert_eq!(after.hub, None);
+    assert_eq!(after.head_sequence, c.head_sequence);
 }
