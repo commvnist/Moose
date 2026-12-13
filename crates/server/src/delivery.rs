@@ -1083,8 +1083,8 @@ impl Delivery {
             return Err(stale_epoch(epoch).into());
         }
         // A repeat is answered from the stored message and costs nothing;
-        // anything else is charged once stored, and a refused charge rolls
-        // the row back.
+        // anything else is charged once stored with its files, and a refused
+        // charge rolls the row back.
         if let Some(accepted) = self.sent_before(community, session, m).await? {
             return Ok(accepted);
         }
@@ -1113,7 +1113,6 @@ impl Delivery {
                 .await?
                 .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
         };
-        self.charge(session, m.envelope.len())?;
         if !files.is_empty() {
             crate::media::Media::attach(
                 &mut tx,
@@ -1126,6 +1125,7 @@ impl Delivery {
             )
             .await?;
         }
+        self.charge(session, m.envelope.len())?;
         tx.commit().await.map_err(ServerError::from)?;
         let stored = pb::StoredMessage {
             id: u(id),
