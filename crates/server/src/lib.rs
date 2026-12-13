@@ -19,6 +19,7 @@ pub mod inbox;
 pub mod limits;
 pub mod link;
 pub mod media;
+pub mod moves;
 pub mod peer;
 pub mod servers;
 pub mod spaces;
@@ -204,6 +205,8 @@ pub struct App {
     pub server: servers::ServerIdentity,
     /// Other servers' keys, from their cards.
     pub peers: servers::Peers,
+    /// Places for copying conversations moving here (moves.rs).
+    pub copies: Arc<tokio::sync::Semaphore>,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -260,7 +263,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         community.new_claim_token().await?
     };
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
-    let spaces = crate::spaces::Spaces::load(pool.clone(), events.clone()).await?;
+    let spaces =
+        crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
     let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
@@ -298,6 +302,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         media,
         server,
         peers,
+        copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
     });
     Ok(Started { app, claim_token })
 }
@@ -443,8 +448,12 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
         .route("/v1/peer/spaces/{space}/events", get(peer::events))
         .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
-        .route("/v1/peer/spaces/{space}/message-ids", get(peer::message_ids))
+        .route(
+            "/v1/peer/spaces/{space}/message-ids",
+            get(peer::message_ids),
+        )
         .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
+        .route("/v1/peer/moves/{space}", get(moves::ready))
 }
 
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
@@ -508,6 +517,18 @@ pub async fn serve(
             }
         }
     });
+    // Copies of moving conversations whose copier stopped, resumed here
+    // at start and then as soon as their lease lapses.
+    let copying = app.clone();
+    let copies = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(moves::LEASE_SECONDS as u64));
+        loop {
+            tick.tick().await;
+            if let Err(e) = moves::sweep(&copying).await {
+                tracing::warn!(error = %e, "resuming copies of moving conversations failed; retrying in 90 seconds");
+            }
+        }
+    });
     let result = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
@@ -516,6 +537,7 @@ pub async fn serve(
     .await;
     bus::leave(&app_for_leave).await;
     expiry.abort();
+    copies.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();
     }

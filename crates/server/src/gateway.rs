@@ -582,7 +582,17 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                     match app.spaces.get(request.space).await {
                         Ok(Some(space)) => Some(space),
                         Ok(None) => {
-                            tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
+                            // One being moved here is served once its move lands.
+                            let refusal = match app.spaces.is_landing(request.space).await {
+                                Ok(true) => {
+                                    if let Err(e) = crate::moves::resume(&app, request.space).await {
+                                        tracing::warn!(error = %e, space = request.space, "resuming a conversation's copy failed");
+                                    }
+                                    ApiError::new(ErrorCode::SpaceMoving, "This conversation is moving to this server. The app will open it here in a moment.")
+                                }
+                                _ => not_open(),
+                            };
+                            tx.send(to.error(request.request_id, &refusal, "no such space")).await.map_err(|_| "send failed")?;
                             continue;
                         }
                         Err(e) => {
@@ -721,7 +731,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
 }
 
 async fn respond(
-    app: &App,
+    app: &Arc<App>,
     community: &CommunityService,
     session: &Session,
     ip: IpAddr,
@@ -763,7 +773,7 @@ async fn next_frame(
 /// Answers one request about `community`'s space (the community, or a
 /// conversation the connection opened).
 async fn handle(
-    app: &App,
+    app: &Arc<App>,
     community: &CommunityService,
     to: To,
     session: &Session,
@@ -774,10 +784,39 @@ async fn handle(
     let Some(request) = request else {
         return to.error(id, &ApiError::malformed(), "empty request");
     };
+    // A conversation that moved to another server is read here, never
+    // written: its members follow it to the hub its log names.
+    if to.0 != 0
+        && !matches!(
+            request,
+            Request::GetHead(_)
+                | Request::GetEntries(_)
+                | Request::GetAttestations(_)
+                | Request::GetCommits(_)
+                | Request::GetWelcome(_)
+                | Request::GetSegments(_)
+                | Request::GetGroups(_)
+                | Request::GetHistory(_)
+                | Request::GetPresence(_)
+                | Request::GetVoice(_)
+        )
+        && let Some(hub) = community.moved_to().await
+    {
+        return to.error(id, &crate::community::moved(&hub), "moved away");
+    }
     match request {
         Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
         Request::SubmitCommitPart(_) => {
             to.error(id, &ApiError::malformed(), "commit part handled above")
+        }
+        Request::MoveSpace(m) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "move space outside space 0");
+            }
+            match crate::moves::ask(app, session, &m).await {
+                Ok(state) => to.reply(id, Reply::MoveState(state)),
+                Err(f) => to.failure(id, f),
+            }
         }
         Request::CreateSpace(c) => {
             if to.0 != 0 {
@@ -824,6 +863,11 @@ async fn handle(
             let Some(entry) = s.entry else {
                 return to.error(id, &ApiError::malformed(), "no entry");
             };
+            if community.space() != 0
+                && let Err(f) = crate::moves::check_ready(app, community.space(), &entry).await
+            {
+                return to.failure(id, f);
+            }
             let was_member = community.is_member(&session.identity).await;
             let result = community
                 .submit(

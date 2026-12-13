@@ -1,0 +1,1381 @@
+//! Moving a conversation to this server from its hub, server to server.
+//!
+//! A member asks here (`MoveSpace`, space 0) for a copy of a conversation
+//! hosted at another server. This server reads its log there, as a
+//! member's home (peer.rs), checks that it replays from the founding entry
+//! the member named, that the member is in it and that one of its members
+//! has an account here, then copies its groups, commits, messages, files
+//! and attestations under a space id of its own, as stored, without
+//! serving them (`spaces.landed` false). The copy is that account's: one
+//! at a time, bounded in size and, until its move, in time. Once complete (READY), a member signs a
+//! `HubMove` naming this server and that id, and submits it at the old
+//! hub, which first asks here whether the copy is complete
+//! (`GET /v1/peer/moves/{space}`). The copier sees the move in the log,
+//! takes the last of what the old hub stored, fetches any message its
+//! list of ids shows the copy lacks, and serves the space.
+//!
+//! One copier copies a space at a time: the one holding its lease, renewed
+//! before each request to the old hub (`spaces.progress_at`) and lapsing
+//! after 90 seconds, by the token it drew when it took the copy
+//! (`spaces.copier`); every process resumes, every 90 seconds and so at
+//! start, copies whose copier stopped. Each write to the copy checks the
+//! token in its own transaction, holding the space's row shared
+//! ([`begin_write`]), so a copier stalled past its lease writes nothing once
+//! another has taken the copy over or landed it.
+//! A copy that no move follows within 10 minutes of being complete, or
+//! whose log moves elsewhere, is dropped, but never while a move may name
+//! it ([`give_up`]), unless its old hub can't be read for a week after.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use comvoip_core::address::Host;
+use comvoip_core::community::{self, Community, Effect, Hub};
+use comvoip_core::keys::PublicKey;
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use serde::Deserialize;
+
+use crate::App;
+use crate::community::Failure;
+use crate::error::{ApiError, ServerError};
+use crate::identity::Session;
+use crate::peer::{self, PullError};
+
+/// Copies one process runs at once.
+pub const COPIES_AT_ONCE: usize = 4;
+/// A copier silent this long has stopped; the next to ask takes over.
+pub const LEASE_SECONDS: i32 = 90;
+/// How often a complete copy reads the old hub's log for the move.
+const POLL: Duration = Duration::from_secs(2);
+/// How long after the move the copier waits before its last pass, for a
+/// write the old hub let past its checks just before the move.
+const GRACE: Duration = Duration::from_secs(2);
+/// How long a copy kept because its fate couldn't be settled waits before
+/// it is tried again. It is dropped once `MOVED_KEPT_DAYS` have passed
+/// since it was last answered for: its old hub has then deleted what it
+/// stored of the conversation besides the log.
+const KEPT_SECONDS: i32 = 3600;
+/// The longest log a conversation copied here may have.
+const MAX_ENTRIES: u64 = 100_000;
+/// The most messages a conversation copied here may have.
+const MAX_MESSAGES: u64 = 1_000_000;
+/// How long a copy may take to complete before its move: the old hub
+/// can't keep one going by sending slowly.
+const COPY_WITHIN: Duration = Duration::from_secs(6 * 3600);
+/// How long asking again for a copy refused as too large is answered
+/// with that refusal, rather than copying it again.
+const REFUSAL_KEPT_SECONDS: i32 = 3600;
+const TOO_LARGE: &str = "This conversation is larger than this server takes from another server.";
+const TOO_SLOW: &str = "Copying this conversation from its server took too long. Try again later.";
+/// How long one request to the old hub may take, and one file's: each
+/// ends within the lease its copier renewed just before it, with time
+/// left to store what it brought.
+const PULL_TIMEOUT: Duration = Duration::from_secs(30);
+const FILE_TIMEOUT: Duration = Duration::from_secs(60);
+const _: () = assert!(FILE_TIMEOUT.as_secs() < LEASE_SECONDS as u64);
+/// The most one answer may be: a page is at most 8 MiB, with framing.
+const PULL_BYTES: usize = 24 * 1024 * 1024;
+
+fn i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn refused(code: ErrorCode, message: &str) -> Failure {
+    ApiError::new(code, message).into()
+}
+
+/// The space `from` hosts as `space`, copied here under `id` by the
+/// copier holding token `copier`.
+struct Source {
+    id: u64,
+    from: Host,
+    space: u64,
+    copier: [u8; 16],
+}
+
+impl Source {
+    fn path(&self, rest: &str) -> String {
+        format!("/v1/peer/spaces/{}/{rest}", self.space)
+    }
+}
+
+/// Answers `MoveSpace`: starts the copy on first asking, and says how far
+/// it got.
+pub async fn ask(
+    app: &Arc<App>,
+    session: &Session,
+    m: &pb::MoveSpace,
+) -> Result<pb::MoveState, Failure> {
+    if !app.config.hub_moves {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "This server doesn't take conversations from other servers.",
+        ));
+    }
+    let from = Host::parse(&m.from).map_err(|_| ApiError::malformed())?;
+    let root: [u8; 32] = m
+        .root_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| ApiError::malformed())?;
+    if from == app.config.domain || m.space == 0 || i64::try_from(m.space).is_err() {
+        return Err(ApiError::malformed().into());
+    }
+    if let Some(state) = current(app, &from, m.space, &root).await? {
+        return Ok(state);
+    }
+    let refusal: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM move_refusals WHERE moved_from = $1 AND moved_space = $2
+           AND refused_at > now() - make_interval(secs => $3)",
+    )
+    .bind(from.to_string())
+    .bind(i(m.space))
+    .bind(f64::from(REFUSAL_KEPT_SECONDS))
+    .fetch_optional(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    if let Some(reason) = refusal {
+        return Err(refused(ErrorCode::NotPermitted, &reason));
+    }
+    // First asking: the log is read and judged now, so a refusal reaches
+    // the member who asked.
+    let source = Source {
+        id: 0,
+        from,
+        space: m.space,
+        copier: crate::random_bytes(),
+    };
+    let (entries, state) = read_log(app, &source, root).await.map_err(|e| match e {
+        Copying::Unreachable(e) => {
+            tracing::warn!(error = %e, from = %source.from, "a conversation's hub couldn't be read for a move");
+            refused(
+                ErrorCode::Unavailable,
+                "The conversation's server can't be reached. Try again in a minute.",
+            )
+        }
+        Copying::Refused(e) => {
+            tracing::info!(error = %e, from = %source.from, "a conversation's hub refused a move's copy");
+            refused(
+                ErrorCode::NotPermitted,
+                "This server couldn't copy the conversation from its server.",
+            )
+        }
+        Copying::TooLarge(reason) => refused(ErrorCode::NotPermitted, reason),
+        Copying::Stuck => refused(ErrorCode::NotPermitted, TOO_LARGE),
+        Copying::Stopped => refused(
+            ErrorCode::Unavailable,
+            "The conversation's server can't be reached. Try again in a minute.",
+        ),
+        Copying::Server(e) => Failure::Server(e),
+    })?;
+    let hub = state.hub.clone().unwrap_or(Hub {
+        domain: source.from.clone(),
+        space: source.space,
+    });
+    if hub.domain != source.from || hub.space != source.space {
+        return Err(refused(
+            ErrorCode::NotFound,
+            "This conversation has already moved from there.",
+        ));
+    }
+    if !state.is_member(&session.identity) {
+        return Err(ApiError::not_a_member().into());
+    }
+    // The copy is a home account's: the asker's if they have one here,
+    // else another member's. An identity document naming this server is
+    // only its holder's claim.
+    let members: Vec<&[u8]> = state
+        .members
+        .keys()
+        .map(|k| k.as_bytes().as_slice())
+        .collect();
+    let homes: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT identity_key FROM home_accounts WHERE identity_key = ANY($1) ORDER BY identity_key",
+    )
+    .bind(&members)
+    .fetch_all(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    let asker = session.identity.as_bytes().as_slice();
+    let Some(account) = homes
+        .iter()
+        .find(|k| k.as_slice() == asker)
+        .or(homes.first())
+    else {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "No one in this conversation has an account on this server.",
+        ));
+    };
+    let Ok(permit) = app.copies.clone().try_acquire_owned() else {
+        return Err(refused(
+            ErrorCode::RateLimited,
+            "This server is moving several conversations now. Try again in a minute.",
+        ));
+    };
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces WHERE creator = $1")
+        .bind(account)
+        .fetch_one(&app.pool)
+        .await
+        .map_err(ServerError::from)?;
+    if made >= crate::spaces::MAX_SPACES_PER_CREATOR {
+        return Err(refused(
+            ErrorCode::RateLimited,
+            "500 conversations were started or moved to this server for this account, the most it keeps.",
+        ));
+    }
+    let Some(id) = insert(app, account, &source, &root, &state, &entries).await? else {
+        // Another request started it first.
+        return Ok(current(app, &source.from, source.space, &root)
+            .await?
+            .unwrap_or(pb::MoveState {
+                state: pb::move_state::State::Copying as i32,
+                space: 0,
+            }));
+    };
+    let source = Source { id, ..source };
+    tokio::spawn(run(app.clone(), source, permit));
+    Ok(pb::MoveState {
+        state: pb::move_state::State::Copying as i32,
+        space: id,
+    })
+}
+
+/// How far a copy already asked for has got, taking over its copying if
+/// its copier stopped; `None` if none was asked for.
+async fn current(
+    app: &Arc<App>,
+    from: &Host,
+    space: u64,
+    root: &[u8; 32],
+) -> Result<Option<pb::MoveState>, Failure> {
+    let row: Option<(i64, bool, bool, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT id, landed, copied_at IS NOT NULL, moved_root FROM spaces
+         WHERE moved_from = $1 AND moved_space = $2",
+    )
+    .bind(from.to_string())
+    .bind(i(space))
+    .fetch_optional(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    let Some((id, landed, copied, moved_root)) = row else {
+        return Ok(None);
+    };
+    if moved_root.as_deref() != Some(root.as_slice()) {
+        return Err(refused(
+            ErrorCode::NotFound,
+            "Another conversation is being moved here from there.",
+        ));
+    }
+    let id = u(id);
+    let state = if landed {
+        pb::move_state::State::Moved
+    } else {
+        resume(app, id).await?;
+        if copied {
+            pb::move_state::State::Ready
+        } else {
+            pb::move_state::State::Copying
+        }
+    };
+    Ok(Some(pb::MoveState {
+        state: state as i32,
+        space: id,
+    }))
+}
+
+/// Takes over copying space `id` if its copier stopped and a copy may
+/// start here now.
+pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
+    let Ok(permit) = app.copies.clone().try_acquire_owned() else {
+        return Ok(());
+    };
+    let copier: [u8; 16] = crate::random_bytes();
+    let claimed: Option<(String, i64)> = sqlx::query_as(
+        "UPDATE spaces SET progress_at = now(), copier = $3
+         WHERE id = $1 AND NOT landed
+           AND (progress_at IS NULL OR progress_at < now() - make_interval(secs => $2))
+         RETURNING moved_from, moved_space",
+    )
+    .bind(i(id))
+    .bind(f64::from(LEASE_SECONDS))
+    .bind(copier.as_slice())
+    .fetch_optional(&app.pool)
+    .await?;
+    if let Some((from, space)) = claimed {
+        let from = Host::parse(&from)
+            .map_err(|_| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
+        let source = Source {
+            id,
+            from,
+            space: u(space),
+            copier,
+        };
+        tokio::spawn(run(app.clone(), source, permit));
+    }
+    Ok(())
+}
+
+/// Stores the space's row, under the id it has at its hub if that is free
+/// here, with the log read so far, for home account `account`. `None` if
+/// another request stored one for the same space first; refused while
+/// another copy for the account is under way (`spaces_one_copy`).
+async fn insert(
+    app: &App,
+    account: &[u8],
+    source: &Source,
+    root: &[u8; 32],
+    state: &Community,
+    entries: &[Signed],
+) -> Result<Option<u64>, Failure> {
+    let mut id = source.space;
+    loop {
+        let mut tx = app.pool.begin().await.map_err(ServerError::from)?;
+        let inserted: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+            "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root, progress_at, copier)
+             VALUES ($1, $2, $3, false, $4, $5, $6, now(), $7)
+             ON CONFLICT (id) DO NOTHING RETURNING id",
+        )
+        .bind(i(id))
+        .bind(account)
+        .bind(state.kind as i32 as i16)
+        .bind(source.from.to_string())
+        .bind(i(source.space))
+        .bind(root.as_slice())
+        .bind(source.copier.as_slice())
+        .fetch_optional(&mut *tx)
+        .await;
+        let index = |e: &sqlx::Error| {
+            e.as_database_error()
+                .filter(|d| d.is_unique_violation())
+                .and_then(|d| d.constraint().map(str::to_owned))
+        };
+        let inserted = match inserted {
+            Err(e) if index(&e).as_deref() == Some("spaces_moved") => return Ok(None),
+            Err(e) if index(&e).as_deref() == Some("spaces_one_copy") => {
+                return Err(refused(
+                    ErrorCode::RateLimited,
+                    "Another conversation is moving to this server for the same account. Try again once it has moved.",
+                ));
+            }
+            inserted => inserted.map_err(ServerError::from)?,
+        };
+        if inserted.is_none() {
+            // The id is another space's here: any free one does.
+            id = u64::from_be_bytes(crate::random_bytes::<8>()) >> 1;
+            continue;
+        }
+        for (sequence, signed) in entries.iter().enumerate() {
+            store_entry(&mut tx, id, sequence as u64, signed).await?;
+        }
+        tx.commit().await.map_err(ServerError::from)?;
+        return Ok(Some(id));
+    }
+}
+
+/// Why a copy stopped.
+#[derive(Debug, thiserror::Error)]
+enum Copying {
+    /// The old hub didn't answer: tried again.
+    #[error("{0}")]
+    Unreachable(String),
+    /// The old hub refused, or what it sent doesn't replay: the copy is
+    /// dropped.
+    #[error("{0}")]
+    Refused(String),
+    /// Past this server's bounds for a copy: dropped, and the reason, a
+    /// sentence for people, given to whoever asks for it for an hour.
+    #[error("{0}")]
+    TooLarge(&'static str),
+    /// Past twice those bounds after its move named this server: kept
+    /// unserved, as a copy is whose fate can't be settled ([`keep`]).
+    #[error("past twice this server's bounds for a copy after its move")]
+    Stuck,
+    /// The copy landed, was dropped, or was taken over by another copier
+    /// after this one's lease lapsed: this one writes nothing more.
+    #[error("the copy is no longer this copier's")]
+    Stopped,
+    #[error("{0}")]
+    Server(#[from] ServerError),
+}
+
+impl From<PullError> for Copying {
+    fn from(e: PullError) -> Self {
+        match e {
+            PullError::Unreachable(e) => Copying::Unreachable(e),
+            refused @ PullError::Refused { .. } => Copying::Refused(refused.to_string()),
+        }
+    }
+}
+
+impl From<sqlx::Error> for Copying {
+    fn from(e: sqlx::Error) -> Self {
+        Copying::Server(e.into())
+    }
+}
+
+/// Reads the whole log from `source`, checking that it replays from the
+/// founding entry `root` names.
+async fn read_log(
+    app: &App,
+    source: &Source,
+    root: [u8; 32],
+) -> Result<(Vec<Signed>, Community), Copying> {
+    let first: pb::PeerLog = pull(app, source, &source.path("log")).await?;
+    let Some(founding) = first.entries.first() else {
+        return Err(Copying::Refused("the log is empty".into()));
+    };
+    if community::entry_hash(founding) != root {
+        return Err(Copying::Refused(
+            "the log isn't the conversation named".into(),
+        ));
+    }
+    let (mut state, _) = Community::found(founding)
+        .map_err(|e| Copying::Refused(format!("the founding entry doesn't replay: {e}")))?;
+    if !state.is_conversation() {
+        return Err(Copying::Refused("only conversations move".into()));
+    }
+    let mut entries = vec![founding.clone()];
+    let mut page = first.entries[1..].to_vec();
+    loop {
+        for signed in &page {
+            state.apply(signed).map_err(|e| {
+                Copying::Refused(format!("entry {} doesn't replay: {e}", entries.len()))
+            })?;
+            entries.push(signed.clone());
+        }
+        if entries.len() as u64 > MAX_ENTRIES {
+            return Err(Copying::TooLarge(TOO_LARGE));
+        }
+        if page.is_empty() {
+            return Ok((entries, state));
+        }
+        let path = format!("{}?after={}", source.path("log"), state.head_sequence);
+        page = pull::<pb::PeerLog>(app, source, &path).await?.entries;
+    }
+}
+
+async fn pull<T: comvoip_proto::Message + Default>(
+    app: &App,
+    source: &Source,
+    path: &str,
+) -> Result<T, PullError> {
+    peer::pull(app, &source.from, path, PULL_TIMEOUT, PULL_BYTES).await
+}
+
+/// As [`pull`], for the copier: its lease renewed first, which the pull
+/// ends within.
+async fn pull_held<T: comvoip_proto::Message + Default>(
+    app: &App,
+    source: &Source,
+    copied: &Copied,
+    path: &str,
+) -> Result<T, Copying> {
+    progress(app, source, copied).await?;
+    Ok(pull(app, source, path).await?)
+}
+
+/// Stores one entry of the copy, as it came, and what it removes.
+async fn store_entry(
+    tx: &mut sqlx::PgConnection,
+    id: u64,
+    sequence: u64,
+    signed: &Signed,
+) -> Result<(), ServerError> {
+    sqlx::query(
+        "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (space, sequence) DO NOTHING",
+    )
+    .bind(i(id))
+    .bind(i(sequence))
+    .bind(community::entry_hash(signed).as_slice())
+    .bind(signed.encode_to_vec())
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Copies space `source.id` until its move lands or the copy is dropped,
+/// holding one of the process's copy places.
+async fn run(app: Arc<App>, source: Source, _permit: tokio::sync::OwnedSemaphorePermit) {
+    let mut unreachable_since: Option<std::time::Instant> = None;
+    loop {
+        let refusal = match copy(&app, &source).await {
+            Ok(()) => return,
+            Err(Copying::Unreachable(e)) => {
+                let since = *unreachable_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() <= app.config.move_wait {
+                    tracing::info!(error = %e, from = %source.from, space = source.id, "a conversation's hub couldn't be read; trying again in 5 seconds");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                tracing::warn!(error = %e, from = %source.from, space = source.id, "a conversation's hub stayed unreachable for 10 minutes; its copy here is given up");
+                None
+            }
+            Err(Copying::Refused(e)) => {
+                tracing::warn!(error = %e, from = %source.from, space = source.id, "a conversation's copy here is given up");
+                None
+            }
+            Err(Copying::TooLarge(reason)) => {
+                tracing::warn!(reason, from = %source.from, space = source.id, "a conversation's copy here is past this server's bounds; given up");
+                Some(reason)
+            }
+            Err(Copying::Stopped) => {
+                tracing::info!(from = %source.from, space = source.id, "a copy landed, was dropped or was taken over elsewhere; its copier here stops");
+                return;
+            }
+            Err(Copying::Stuck) => {
+                tracing::error!(from = %source.from, space = source.id, "a conversation whose move names this server sent more than twice this server's bounds for a copy; kept unserved, and tried again in an hour");
+                keep(&app, &source).await;
+                return;
+            }
+            Err(Copying::Server(e)) => {
+                // Taken over by the next sweep once the lease lapses.
+                tracing::error!(error = %e, space = source.id, "copying a conversation here failed; it resumes within 2 minutes");
+                return;
+            }
+        };
+        match give_up(&app, &source, refusal).await {
+            Settled::Land => unreachable_since = None,
+            Settled::Done => return,
+        }
+    }
+}
+
+/// What a copy given up comes to.
+enum Settled {
+    /// Its move named it after all: the copy goes on, to land.
+    Land,
+    /// Dropped, kept for later, or already landed or gone.
+    Done,
+}
+
+/// Drops a copy that won't land, unless a move may name it. The old hub
+/// takes a move only once this server answers that the copy is complete
+/// (`ready`, which notes when in `ready_at`). So the answer is withdrawn
+/// first (`copied_at` cleared, which `ready` requires); a copy never
+/// answered for is dropped at once. Otherwise, once a move that answer
+/// let through would be stored (`move_answer_window`), the old hub's log is
+/// read again: the copy lands if it names it, is dropped if not, and is
+/// kept ([`keep`]) if it can't be read. `refusal`, if
+/// any, is what asking again is told for an hour once it is dropped.
+async fn give_up(app: &Arc<App>, source: &Source, refusal: Option<&'static str>) -> Settled {
+    let withdrawn: Result<Option<Option<f64>>, sqlx::Error> = sqlx::query_scalar(
+        "UPDATE spaces SET copied_at = NULL WHERE id = $1 AND NOT landed AND copier = $2
+         RETURNING extract(epoch FROM now() - ready_at)::float8",
+    )
+    .bind(i(source.id))
+    .bind(source.copier.as_slice())
+    .fetch_optional(&app.pool)
+    .await;
+    let answered_ago = match withdrawn {
+        Ok(None) => return Settled::Done,
+        Ok(Some(ago)) => ago,
+        Err(e) => {
+            tracing::error!(error = %e, space = source.id, "a copy given up couldn't be withdrawn; it resumes within 2 minutes");
+            return Settled::Done;
+        }
+    };
+    if let Some(ago) = answered_ago {
+        let window = app
+            .config
+            .move_answer_window
+            .saturating_sub(Duration::from_secs_f64(ago.max(0.0)));
+        let until = std::time::Instant::now() + window;
+        while std::time::Instant::now() < until {
+            tokio::time::sleep(POLL.min(until - std::time::Instant::now())).await;
+            // Still this copier's.
+            let held = sqlx::query(
+                "UPDATE spaces SET progress_at = now() WHERE id = $1 AND NOT landed AND copier = $2",
+            )
+            .bind(i(source.id))
+            .bind(source.copier.as_slice())
+            .execute(&app.pool)
+            .await;
+            if held.is_ok_and(|r| r.rows_affected() == 0) {
+                return Settled::Done;
+            }
+        }
+        let named = async {
+            let mut copied = load(app, source.id).await?;
+            // It was complete when answered for: no time bound applies.
+            copied.complete = true;
+            pass_log(app, source, &mut copied).await?;
+            Ok::<_, Copying>(copied.state.hub.as_ref() == Some(&copied.here))
+        };
+        match named.await {
+            Ok(true) => {
+                tracing::info!(from = %source.from, space = source.id, "a copy given up is named by its move after all; landing it");
+                return Settled::Land;
+            }
+            Ok(false) => {}
+            Err(Copying::Stopped) => return Settled::Done,
+            Err(e) => {
+                tracing::warn!(error = %e, from = %source.from, space = source.id, "whether a move names a copy given up couldn't be read; kept, and tried again in an hour");
+                keep(app, source).await;
+                return Settled::Done;
+            }
+        }
+    }
+    if let Some(reason) = refusal {
+        refuse_for_an_hour(app, source, reason).await;
+    }
+    drop_copy(app, source).await;
+    Settled::Done
+}
+
+/// Leaves a copy whose fate couldn't be settled to the sweep in an hour,
+/// its answer that it is complete withdrawn; or drops it once
+/// `MOVED_KEPT_DAYS` have passed since it was last answered for (since it
+/// was asked for, if never). Until then it is still its account's copy
+/// (`spaces_one_copy`), so the account can't park another beside it.
+async fn keep(app: &App, source: &Source) {
+    // Whether it is still within its week; no row if it is no longer
+    // this copier's.
+    let kept: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
+        "UPDATE spaces SET copied_at = NULL, progress_at = CASE
+                 WHEN coalesce(ready_at, created_at) > now() - make_interval(days => $4)
+                 THEN now() + make_interval(secs => $2) ELSE progress_at END
+         WHERE id = $1 AND NOT landed AND copier = $3
+         RETURNING coalesce(ready_at, created_at) > now() - make_interval(days => $4)",
+    )
+    .bind(i(source.id))
+    .bind(f64::from(KEPT_SECONDS - LEASE_SECONDS))
+    .bind(source.copier.as_slice())
+    .bind(crate::community::MOVED_KEPT_DAYS)
+    .fetch_optional(&app.pool)
+    .await;
+    match kept {
+        Ok(None) => {
+            tracing::info!(from = %source.from, space = source.id, "a copy to be kept was taken over or landed meanwhile; its copier here stops");
+        }
+        Ok(Some(false)) => {
+            tracing::warn!(from = %source.from, space = source.id, "a copy kept a week after it was last answered for is still unsettled; dropped");
+            drop_copy(app, source).await;
+        }
+        Ok(Some(true)) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, space = source.id, "a kept copy is tried again within 2 minutes instead of an hour");
+        }
+    }
+}
+
+/// What a copy holds so far.
+struct Copied {
+    state: Community,
+    messages_after: u64,
+    commits_after: HashMap<u64, u64>,
+    /// Bytes stored: log entries, commits, messages and files.
+    bytes: u64,
+    messages: u64,
+    /// When the copy was asked for, and whether it was ever complete.
+    started: std::time::SystemTime,
+    complete: bool,
+    /// Where it lands: once the log names it, the old hub takes no more
+    /// writes, and what it stored before is copied whole.
+    here: Hub,
+}
+
+impl Copied {
+    /// Counts what was just stored, refusing past the bounds: those of a
+    /// copy, or twice them once its move names this server, so writes
+    /// made while the copy waited for its move still land and a hub
+    /// sending without end still stops.
+    fn charge(&mut self, max_bytes: u64, bytes: u64, messages: u64) -> Result<(), Copying> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.messages = self.messages.saturating_add(messages);
+        let named = self.state.hub.as_ref() == Some(&self.here);
+        let factor = if named { 2 } else { 1 };
+        if self.bytes > max_bytes.saturating_mul(factor)
+            || self.messages > MAX_MESSAGES * factor
+            || self.state.head_sequence >= MAX_ENTRIES * factor
+        {
+            return Err(if named {
+                Copying::Stuck
+            } else {
+                Copying::TooLarge(TOO_LARGE)
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuses a copy still incomplete `COPY_WITHIN` after it was asked
+    /// for, unless its move already names this server.
+    fn in_time(&self) -> Result<(), Copying> {
+        let late = self.started.elapsed().unwrap_or_default() > COPY_WITHIN;
+        if late && !self.complete && self.state.hub.as_ref() != Some(&self.here) {
+            return Err(Copying::TooLarge(TOO_SLOW));
+        }
+        Ok(())
+    }
+}
+
+/// One copy, from what is stored here so far to the move landing.
+async fn copy(app: &Arc<App>, source: &Source) -> Result<(), Copying> {
+    let mut copied = load(app, source.id).await?;
+    pass(app, source, &mut copied).await?;
+    // Marked complete, unless its answer was withdrawn (`give_up`), which
+    // is never given again: a kept copy's week ([`keep`]) counts from its
+    // last answer, and an old hub asking again can't extend it.
+    let marked = sqlx::query(
+        "UPDATE spaces SET copied_at = CASE WHEN ready_at IS NULL THEN coalesce(copied_at, now())
+                                            ELSE copied_at END
+         WHERE id = $1 AND NOT landed AND copier = $2",
+    )
+    .bind(i(source.id))
+    .bind(source.copier.as_slice())
+    .execute(&app.pool)
+    .await?
+    .rows_affected();
+    if marked == 0 {
+        return Err(Copying::Stopped);
+    }
+    copied.complete = true;
+    let here = copied.here.clone();
+    let waited = std::time::Instant::now();
+    loop {
+        match &copied.state.hub {
+            Some(hub) if *hub == here => break,
+            Some(hub) if hub.domain != source.from || hub.space != source.space => {
+                return Err(Copying::Refused(format!(
+                    "the conversation moved to {} instead",
+                    hub.domain
+                )));
+            }
+            _ => {}
+        }
+        if waited.elapsed() > app.config.move_wait {
+            return Err(Copying::Refused(
+                "no move followed the copy within 10 minutes".into(),
+            ));
+        }
+        tokio::time::sleep(POLL).await;
+        pass(app, source, &mut copied).await?;
+    }
+    tokio::time::sleep(GRACE).await;
+    pass(app, source, &mut copied).await?;
+    fill_gaps(app, source, &mut copied).await?;
+    land(app, source, &copied.state).await?;
+    tracing::info!(from = %source.from, space = source.id, "a conversation moved here");
+    Ok(())
+}
+
+/// Replays what a copy stored so far.
+async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
+    let rows: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT entry FROM governance_log WHERE space = $1 ORDER BY sequence")
+            .bind(i(id))
+            .fetch_all(&app.pool)
+            .await?;
+    let decode = |b: &Vec<u8>| {
+        Signed::decode(b.as_slice())
+            .map_err(|e| Copying::Server(ServerError::Corrupt(e.to_string())))
+    };
+    let Some((first, rest)) = rows.split_first() else {
+        return Err(Copying::Refused("the copy holds no log".into()));
+    };
+    let corrupt = |e| Copying::Server(ServerError::Corrupt(format!("copied space {id}: {e}")));
+    let (mut state, _) = Community::found(&decode(first)?).map_err(corrupt)?;
+    for row in rest {
+        state.apply(&decode(row)?).map_err(corrupt)?;
+    }
+    let messages_after: Option<i64> =
+        sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1")
+            .bind(i(id))
+            .fetch_one(&app.pool)
+            .await?;
+    let commits: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT channel, max(epoch) FROM group_commits WHERE space = $1 GROUP BY channel",
+    )
+    .bind(i(id))
+    .fetch_all(&app.pool)
+    .await?;
+    let (bytes, messages, started, complete): (i64, i64, i64, bool) = sqlx::query_as(
+        "SELECT ((SELECT coalesce(sum(length(entry)), 0) FROM governance_log WHERE space = s.id)
+              + (SELECT coalesce(sum(length(commit) + coalesce(length(welcome), 0)
+                   + coalesce(length(tree), 0)), 0) FROM group_commits WHERE space = s.id)
+              + (SELECT coalesce(sum(length(envelope)), 0) FROM messages WHERE space = s.id)
+              + (SELECT coalesce(sum(size), 0) FROM blobs WHERE space = s.id))::bigint,
+                (SELECT count(*) FROM messages WHERE space = s.id),
+                extract(epoch FROM created_at)::bigint, copied_at IS NOT NULL
+         FROM spaces s WHERE id = $1",
+    )
+    .bind(i(id))
+    .fetch_one(&app.pool)
+    .await?;
+    Ok(Copied {
+        state,
+        messages_after: messages_after.map_or(0, u),
+        commits_after: commits.into_iter().map(|(g, e)| (u(g), u(e))).collect(),
+        bytes: u(bytes),
+        messages: u(messages),
+        started: std::time::UNIX_EPOCH + Duration::from_secs(u(started)),
+        complete,
+        here: Hub {
+            domain: app.config.domain.clone(),
+            space: id,
+        },
+    })
+}
+
+/// Renews this copier's lease, if the copy is still within its time and
+/// still this copier's to copy: another copier that took over after the
+/// lease lapsed may hold it, or have landed or dropped it.
+async fn progress(app: &App, source: &Source, copied: &Copied) -> Result<(), Copying> {
+    copied.in_time()?;
+    let marked = sqlx::query(
+        "UPDATE spaces SET progress_at = now() WHERE id = $1 AND NOT landed AND copier = $2",
+    )
+    .bind(i(source.id))
+    .bind(source.copier.as_slice())
+    .execute(&app.pool)
+    .await?
+    .rows_affected();
+    if marked == 0 {
+        return Err(Copying::Stopped);
+    }
+    Ok(())
+}
+
+/// Begins a transaction that writes to the copy, holding the space's row
+/// shared while the copy is still this copier's: a copier taking it over
+/// ([`resume`]) or landing it ([`land`]) waits for the write in flight,
+/// and once either has, this copier writes nothing more. The lease alone
+/// can't fence it: a copier can stall past its lease between renewing it
+/// and writing what it pulled.
+async fn begin_write(
+    app: &App,
+    source: &Source,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Copying> {
+    let mut tx = app.pool.begin().await?;
+    let mine: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM spaces WHERE id = $1 AND NOT landed AND copier = $2 FOR SHARE",
+    )
+    .bind(i(source.id))
+    .bind(source.copier.as_slice())
+    .fetch_optional(&mut *tx)
+    .await?;
+    if mine.is_none() {
+        return Err(Copying::Stopped);
+    }
+    Ok(tx)
+}
+
+/// Takes the log entries the old hub stored since the last pass, each
+/// checked by replay before it is stored, and its attestations.
+async fn pass_log(app: &App, source: &Source, copied: &mut Copied) -> Result<(), Copying> {
+    let id = source.id;
+    let max_bytes = app.config.move_max_bytes;
+    loop {
+        let path = format!(
+            "{}?after={}",
+            source.path("log"),
+            copied.state.head_sequence
+        );
+        let page: pb::PeerLog = pull_held(app, source, copied, &path).await?;
+        if page.entries.is_empty() {
+            store_attestations(app, source, &copied.state, &page.attestations).await?;
+            return Ok(());
+        }
+        let mut tx = begin_write(app, source).await?;
+        for signed in &page.entries {
+            let applied = copied.state.apply(signed).map_err(|e| {
+                Copying::Refused(format!(
+                    "entry {} doesn't replay: {e}",
+                    copied.state.head_sequence + 1
+                ))
+            })?;
+            store_entry(&mut tx, id, applied.sequence, signed).await?;
+            copied.charge(max_bytes, signed.encoded_len() as u64, 0)?;
+            if let Effect::MessageDeleted {
+                channel,
+                message_id,
+            } = &applied.effect
+                && let Ok(message) = <[u8; 8]>::try_from(message_id.as_slice())
+            {
+                sqlx::query("DELETE FROM messages WHERE space = $1 AND channel = $2 AND id = $3")
+                    .bind(i(id))
+                    .bind(i(*channel))
+                    .bind(i(u64::from_be_bytes(message)))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+    }
+}
+
+/// Takes everything the old hub stored since the last pass: the log, the
+/// groups and their commits, the messages with their files, and the
+/// attestations.
+async fn pass(app: &App, source: &Source, copied: &mut Copied) -> Result<(), Copying> {
+    let id = source.id;
+    let max_bytes = app.config.move_max_bytes;
+    pass_log(app, source, copied).await?;
+    // The groups, as the old hub holds them now.
+    let groups: pb::PeerGroups = pull_held(app, source, copied, &source.path("groups")).await?;
+    let mut tx = begin_write(app, source).await?;
+    let names: Vec<i64> = groups.groups.iter().map(|g| i(g.name)).collect();
+    // A group gone there goes here, with its commits.
+    sqlx::query("DELETE FROM groups WHERE space = $1 AND NOT channel = ANY($2)")
+        .bind(i(id))
+        .bind(&names)
+        .execute(&mut *tx)
+        .await?;
+    for g in &groups.groups {
+        sqlx::query(
+            "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
+               head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch",
+        )
+        .bind(i(id))
+        .bind(i(g.name))
+        .bind(i(g.epoch))
+        .bind(i(g.head_sequence))
+        .bind(i(g.start_epoch))
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DELETE FROM group_segments WHERE space = $1")
+        .bind(i(id))
+        .execute(&mut *tx)
+        .await?;
+    for s in &groups.segments {
+        sqlx::query(
+            "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start, ended_at_head)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(i(id))
+        .bind(i(s.channel))
+        .bind(i(s.channel_start))
+        .bind(i(s.group_name))
+        .bind(i(s.group_start))
+        .bind(s.ended.then_some(i(s.ended_at_head)))
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    copied
+        .commits_after
+        .retain(|g, _| groups.groups.iter().any(|x| x.name == *g));
+    // Each group's commits since the last pass.
+    for g in &groups.groups {
+        loop {
+            let after = copied.commits_after.get(&g.name);
+            let path = match after {
+                Some(a) => format!("{}?group={}&after={a}", source.path("events"), g.name),
+                None => format!("{}?group={}", source.path("events"), g.name),
+            };
+            let page: pb::PeerCommits = pull_held(app, source, copied, &path).await?;
+            let Some(last) = page.commits.last().map(|c| c.epoch) else {
+                break;
+            };
+            let mut tx = begin_write(app, source).await?;
+            for c in &page.commits {
+                let stored = sqlx::query(
+                    "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8))
+                     ON CONFLICT (space, channel, epoch) DO NOTHING",
+                )
+                .bind(i(id))
+                .bind(i(g.name))
+                .bind(i(c.epoch))
+                .bind(&c.commit)
+                .bind(c.has_welcome.then_some(&c.welcome))
+                .bind(c.has_tree.then_some(&c.tree))
+                .bind(i(c.head_sequence))
+                .bind(c.created_at as f64)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if stored > 0 {
+                    let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
+                    copied.charge(max_bytes, bytes as u64, 0)?;
+                }
+            }
+            tx.commit().await?;
+            copied.commits_after.insert(g.name, last);
+        }
+    }
+    // Messages since the last pass, then the files they carry.
+    loop {
+        let path = format!(
+            "{}?after={}",
+            source.path("messages"),
+            copied.messages_after
+        );
+        let page: pb::PeerMessages = pull_held(app, source, copied, &path).await?;
+        if page.through <= copied.messages_after {
+            break;
+        }
+        store_messages(app, source, copied, &page).await?;
+        copied.messages_after = page.through;
+    }
+    Ok(())
+}
+
+/// Stores a page of messages as they came, then the files they carry.
+async fn store_messages(
+    app: &App,
+    source: &Source,
+    copied: &mut Copied,
+    page: &pb::PeerMessages,
+) -> Result<(), Copying> {
+    let max_bytes = app.config.move_max_bytes;
+    let mut tx = begin_write(app, source).await?;
+    for m in &page.messages {
+        let stored = sqlx::query(
+            "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (space, id) DO NOTHING",
+        )
+        .bind(i(source.id))
+        .bind(i(m.id))
+        .bind(i(m.channel))
+        .bind(&m.sender_device)
+        .bind(i(m.epoch))
+        .bind(&m.envelope)
+        .bind(i(m.server_time))
+        .bind(m.control)
+        .bind((!m.send_id.is_empty()).then_some(&m.send_id))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        copied.charge(max_bytes, m.envelope.len() as u64 * stored, stored)?;
+    }
+    tx.commit().await?;
+    for blob in &page.blobs {
+        copied.charge(max_bytes, blob.size, 0)?;
+        progress(app, source, copied).await?;
+        copy_blob(app, source, blob).await?;
+    }
+    Ok(())
+}
+
+/// Fetches each message the old hub holds that the copy lacks. Passes
+/// read messages after the highest id copied, but ids come from one
+/// sequence while writes on several processes commit in any order, so a
+/// message can be stored there under a lower id after a pass read a
+/// higher one. Run once the old hub takes no more writes, against its
+/// list of ids by range.
+async fn fill_gaps(app: &App, source: &Source, copied: &mut Copied) -> Result<(), Copying> {
+    let mut after = 0;
+    loop {
+        let path = format!("{}?after={after}", source.path("message-ids"));
+        let page: pb::PeerMessageIds = pull_held(app, source, copied, &path).await?;
+        if page.through <= after {
+            return Ok(());
+        }
+        let ordered = page.ids.windows(2).all(|w| w[0] < w[1])
+            && page.ids.first().is_some_and(|f| *f > after)
+            && page.ids.last() == Some(&page.through);
+        if !ordered {
+            return Err(Copying::Refused(
+                "the list of message ids isn't in order".into(),
+            ));
+        }
+        let held: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM messages WHERE space = $1 AND id > $2 AND id <= $3")
+                .bind(i(source.id))
+                .bind(i(after))
+                .bind(i(page.through))
+                .fetch_all(&app.pool)
+                .await?;
+        let held: std::collections::HashSet<u64> = held.into_iter().map(u).collect();
+        // Each run of ids missing here, fetched as one page from the id
+        // before it.
+        let mut listed = page.ids.iter().peekable();
+        while let Some(&first) = listed.next() {
+            if held.contains(&first) {
+                continue;
+            }
+            let mut run = 1u32;
+            while listed.next_if(|id| !held.contains(id)).is_some() {
+                run += 1;
+            }
+            fetch_run(app, source, copied, first, run).await?;
+        }
+        after = page.through;
+    }
+}
+
+/// Fetches `run` messages from id `first` on, as the old hub lists them.
+async fn fetch_run(
+    app: &App,
+    source: &Source,
+    copied: &mut Copied,
+    first: u64,
+    run: u32,
+) -> Result<(), Copying> {
+    let mut after = first - 1;
+    let mut left = run;
+    while left > 0 {
+        let limit = left.min(peer::MESSAGES_PAGE);
+        let path = format!("{}?after={after}&limit={limit}", source.path("messages"));
+        let page: pb::PeerMessages = pull_held(app, source, copied, &path).await?;
+        let got = u32::try_from(page.messages.len()).unwrap_or(u32::MAX);
+        if got == 0 || page.through <= after {
+            // Gone there since it was listed (expired): nothing to copy.
+            return Ok(());
+        }
+        store_messages(app, source, copied, &page).await?;
+        after = page.through;
+        left = left.saturating_sub(got);
+    }
+    Ok(())
+}
+
+/// Copies one file a copied message carries.
+async fn copy_blob(app: &App, source: &Source, blob: &pb::PeerBlob) -> Result<(), Copying> {
+    if blob.id.len() != 16 || blob.size == 0 || blob.size > app.media.max_sealed() {
+        return Err(Copying::Refused(
+            "a file is larger than this server takes".into(),
+        ));
+    }
+    let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
+    let path = source.path(&format!("blobs/{hex}"));
+    let max = usize::try_from(blob.size).unwrap_or(usize::MAX);
+    let bytes = peer::pull_bytes(app, &source.from, &path, FILE_TIMEOUT, max).await?;
+    if bytes.len() as u64 != blob.size {
+        return Err(Copying::Refused("a file isn't the size listed".into()));
+    }
+    if !app.media.store_copy(source.id, blob, &bytes).await? {
+        return Err(Copying::Refused(
+            "this server is out of space for files".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Replaces the copy's attestations with those the old hub holds that
+/// verify against the copy's log.
+async fn store_attestations(
+    app: &App,
+    source: &Source,
+    state: &Community,
+    attestations: &[pb::AttestationEvent],
+) -> Result<(), Copying> {
+    let id = source.id;
+    let mut tx = begin_write(app, source).await?;
+    sqlx::query("DELETE FROM attestations WHERE space = $1")
+        .bind(i(id))
+        .execute(&mut *tx)
+        .await?;
+    for a in attestations {
+        let (Ok(signer), Some(signed)) = (PublicKey::from_bytes(&a.signer), &a.attestation) else {
+            continue;
+        };
+        let Ok(attested) = community::verify_attestation(state, &signer, signed) else {
+            continue;
+        };
+        if attested.head_sequence > state.head_sequence {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(i(id))
+        .bind(signer.as_bytes().as_slice())
+        .bind(i(attested.head_sequence))
+        .bind(i(attested.created_at))
+        .bind(signed.encode_to_vec())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Serves the copy: its messages' ids stay as they were, so ids given out
+/// here from now on come after them.
+async fn land(app: &App, source: &Source, state: &Community) -> Result<(), Copying> {
+    let id = source.id;
+    let mut tx = app.pool.begin().await?;
+    let landed = sqlx::query(
+        "UPDATE spaces SET landed = true, kind = $2 WHERE id = $1 AND NOT landed AND copier = $3",
+    )
+    .bind(i(id))
+    .bind(state.kind as i32 as i16)
+    .bind(source.copier.as_slice())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if landed == 0 {
+        return Err(Copying::Stopped);
+    }
+    sqlx::query(
+        "SELECT setval('messages_id_seq', greatest(
+             (SELECT last_value FROM messages_id_seq),
+             (SELECT coalesce(max(id), 1) FROM messages WHERE space = $1)))",
+    )
+    .bind(i(id))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    app.spaces.land(id).await?;
+    Ok(())
+}
+
+/// Answers asking again for `source`'s copy with `reason` for an hour.
+async fn refuse_for_an_hour(app: &App, source: &Source, reason: &str) {
+    let kept = sqlx::query(
+        "INSERT INTO move_refusals (moved_from, moved_space, reason) VALUES ($1, $2, $3)
+         ON CONFLICT (moved_from, moved_space) DO UPDATE SET reason = $3, refused_at = now()",
+    )
+    .bind(source.from.to_string())
+    .bind(i(source.space))
+    .bind(reason)
+    .execute(&app.pool)
+    .await;
+    if let Err(e) = kept {
+        tracing::warn!(error = %e, space = source.id, "why a copy was refused couldn't be kept; asking again copies it again");
+    }
+}
+
+/// Deletes a copy that won't land, with everything stored for it.
+async fn drop_copy(app: &App, source: &Source) {
+    let id = source.id;
+    let dropped = async {
+        let mut tx = app.pool.begin().await?;
+        let gone: Option<i64> = sqlx::query_scalar(
+            "DELETE FROM spaces WHERE id = $1 AND NOT landed AND copier = $2 RETURNING id",
+        )
+        .bind(i(id))
+        .bind(source.copier.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if gone.is_some() {
+            for delete in [
+                "DELETE FROM messages WHERE space = $1",
+                "DELETE FROM groups WHERE space = $1",
+                "DELETE FROM group_segments WHERE space = $1",
+                "DELETE FROM attestations WHERE space = $1",
+                "DELETE FROM governance_log WHERE space = $1",
+            ] {
+                sqlx::query(delete).bind(i(id)).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = dropped {
+        tracing::warn!(error = %e, space = id, "a dropped copy couldn't be deleted; the sweep resumes it, to be given up again");
+    }
+}
+
+/// Resumes copies whose copier stopped (a process that ended, a failure),
+/// as many as this process has places for: each then lands, or is given
+/// up as [`give_up`] says. Run every 90 seconds, and so at start.
+pub async fn sweep(app: &Arc<App>) -> Result<(), ServerError> {
+    let stale: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM spaces WHERE NOT landed
+           AND (progress_at IS NULL OR progress_at < now() - make_interval(secs => $1))",
+    )
+    .bind(f64::from(LEASE_SECONDS))
+    .fetch_all(&app.pool)
+    .await?;
+    for id in stale {
+        resume(app, u(id)).await?;
+    }
+    sqlx::query("DELETE FROM move_refusals WHERE refused_at < now() - make_interval(secs => $1)")
+        .bind(f64::from(REFUSAL_KEPT_SECONDS))
+        .execute(&app.pool)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct MovedFrom {
+    from: u64,
+}
+
+/// `GET /v1/peer/moves/{space}?from={id}`: whether the copy of the
+/// asking server's space `from`, held here as `space`, is complete and its
+/// copier alive; answered only to that server, and noted (`ready_at`).
+pub async fn ready(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(q): Query<MovedFrom>,
+    uri: axum::http::Uri,
+) -> Result<Response, crate::account::Failure> {
+    let ip = crate::gateway::client_ip(app.config.behind_proxy, addr, &headers);
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = peer::authenticate(&app, ip, "GET", path, &headers, &[]).await?;
+    // Noted, so the copy is never dropped while a move this answer lets
+    // through may yet be stored (`give_up`).
+    let head: Option<Option<i64>> = sqlx::query_scalar(
+        "UPDATE spaces s SET ready_at = now()
+         WHERE id = $1 AND moved_from = $2 AND moved_space = $3 AND copied_at IS NOT NULL
+           AND (landed OR progress_at > now() - make_interval(secs => $4))
+         RETURNING (SELECT max(sequence) FROM governance_log g WHERE g.space = s.id)",
+    )
+    .bind(i(space))
+    .bind(peer.to_string())
+    .bind(i(q.from))
+    .bind(f64::from(LEASE_SECONDS))
+    .fetch_optional(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    let Some(Some(head)) = head else {
+        return Err(peer::not_named("no complete copy of that space"));
+    };
+    Ok(peer::answer(pb::PeerMoveReady {
+        head_sequence: u(head),
+    }))
+}
+
+/// At the old hub, before it takes `entry`, a move: whether the server it
+/// names holds a complete copy up to the entry before it.
+pub async fn check_ready(app: &App, space: u64, entry: &Signed) -> Result<(), Failure> {
+    let Ok((entry, _)) = community::open_entry(entry) else {
+        // Refused as it is when submitted.
+        return Ok(());
+    };
+    let Some(pb::community_entry::Change::HubMove(m)) = entry.change else {
+        return Ok(());
+    };
+    if !app.config.hub_moves {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "Moving conversations is turned off on this server.",
+        ));
+    }
+    let Ok(to) = Host::parse(&m.to_domain) else {
+        return Ok(());
+    };
+    if to == app.config.domain {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "This conversation is already on this server.",
+        ));
+    }
+    let path = format!("/v1/peer/moves/{}?from={space}", m.space);
+    let not_ready = || {
+        refused(
+            ErrorCode::SpaceMoving,
+            "The new server hasn't finished copying this conversation yet. The app will try again.",
+        )
+    };
+    match peer::pull::<pb::PeerMoveReady>(app, &to, &path, PULL_TIMEOUT, 1024).await {
+        Ok(r) if r.head_sequence.checked_add(1) == Some(entry.sequence) => Ok(()),
+        Ok(_) => Err(not_ready()),
+        Err(e) => {
+            tracing::info!(error = %e, to = %to, space, "a move's new server isn't ready");
+            Err(not_ready())
+        }
+    }
+}

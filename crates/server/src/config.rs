@@ -70,6 +70,20 @@ pub struct Config {
     /// (`COMVOIP_MEDIA_MAX_GB`, default 20; the installer sets it from the
     /// disk's free space).
     pub media_max_gb: u64,
+    /// The most one conversation moved here from another server may
+    /// store, in bytes: its log, commits, messages and files together. A
+    /// tenth of `media_max_gb`, not a setting of its own.
+    pub move_max_bytes: u64,
+    /// How long a complete copy of a conversation moving here waits for
+    /// the move naming it, and its old hub may stay unreachable, before
+    /// it is given up (10 minutes). Not read from the environment.
+    pub move_wait: std::time::Duration,
+    /// How long after this server last told a conversation's old hub that
+    /// its copy is complete a move naming the copy may still be stored
+    /// there (2 minutes): the old hub's ask is bounded by 30 seconds, and
+    /// it stores the move once the writes under way when it asked finish.
+    /// Not read from the environment.
+    pub move_answer_window: std::time::Duration,
 }
 
 /// Where LiveKit is and the key the server signs its tokens with.
@@ -175,6 +189,9 @@ impl Config {
             media_dir,
             max_file_mb,
             media_max_gb,
+            move_max_bytes: media_max_gb.saturating_mul(100_000_000),
+            move_wait: std::time::Duration::from_secs(600),
+            move_answer_window: std::time::Duration::from_secs(120),
             livekit,
             federated_calls,
             hub_moves,

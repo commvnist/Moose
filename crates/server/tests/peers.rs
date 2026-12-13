@@ -14,36 +14,6 @@ const A: &str = "a.example";
 const B: &str = "b.example";
 const C: &str = "c.example";
 
-/// Servers named `domains`, with hub moves on, each reaching the others
-/// at their test addresses.
-async fn servers(domains: &[&str]) -> Vec<TestServer> {
-    let mut listeners = Vec::new();
-    for _ in domains {
-        listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
-    }
-    let origins: Vec<(Host, webauthn_rs::prelude::Url)> = domains
-        .iter()
-        .zip(&listeners)
-        .map(|(d, l)| {
-            let origin = format!("http://{}", l.local_addr().unwrap());
-            (Host::parse(d).unwrap(), origin.parse().unwrap())
-        })
-        .collect();
-    let mut started = Vec::new();
-    for (domain, listener) in domains.iter().zip(listeners) {
-        let origins = origins.clone();
-        started.push(
-            TestServer::start_listening(listener, fresh_database().await, |c| {
-                c.domain = Host::parse(domain).unwrap();
-                c.hub_moves = true;
-                c.peer_origins = origins.into_iter().collect();
-            })
-            .await,
-        );
-    }
-    started
-}
-
 /// On `server`, a direct conversation Alice (homed there) started with
 /// Bob, homed at b.example, who joined it.
 async fn conversation_with_bob(server: &TestServer) -> (u64, Vec<Signed>) {
@@ -232,76 +202,6 @@ async fn with_hub_moves_off_a_server_answers_no_peer() {
         ask(&off, &log_path(space), &header).await,
         (404, "NOT_FOUND".into())
     );
-}
-
-/// Stores, for `space` on `server`, a group with two commits (one with a
-/// welcome and a tree), a segment, three messages from `first_id` on (one
-/// carrying a file) and the file itself, as delivery would have.
-async fn stored_traffic(server: &TestServer, space: u64, first_id: i64, tag: u8) {
-    let pool = &server.pool;
-    let space = space as i64;
-    sqlx::query("INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 5, 2, 3, 0)")
-        .bind(space)
-        .execute(pool)
-        .await
-        .unwrap();
-    for (epoch, welcome, tree) in [
-        (1i64, None, None),
-        (2, Some(vec![tag, 2]), Some(vec![tag, 3])),
-    ] {
-        sqlx::query(
-            "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence)
-             VALUES ($1, 5, $2, $3, $4, $5, 3)",
-        )
-        .bind(space)
-        .bind(epoch)
-        .bind(vec![tag, epoch as u8])
-        .bind(welcome)
-        .bind(tree)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
-         VALUES ($1, 5, 0, 5, 0)",
-    )
-    .bind(space)
-    .execute(pool)
-    .await
-    .unwrap();
-    for n in 0..3 {
-        sqlx::query(
-            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control, send_id)
-             VALUES ($1, $2, 5, $3, 2, $4, $5, $6, $7)",
-        )
-        .bind(first_id + n)
-        .bind(space)
-        .bind(vec![tag; 32])
-        .bind(vec![tag, n as u8, 9])
-        .bind(1_700_000_000 + n)
-        .bind(n == 1)
-        .bind((n == 0).then(|| vec![tag; 16]))
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-    let blob = [tag; 16];
-    sqlx::query(
-        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash,
-                            complete, message, attached_at, created_at)
-         VALUES ($1, $2, 5, $3, 4, '\\x00', 0, $4, true, $5, 1700000001, 1700000000)",
-    )
-    .bind(blob.as_slice())
-    .bind(space)
-    .bind(vec![tag; 32])
-    .bind(vec![tag; 32])
-    .bind(first_id)
-    .execute(pool)
-    .await
-    .unwrap();
-    let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::write(server.app.config.media_dir.join(hex), [tag, 1, 2, 3]).unwrap();
 }
 
 async fn pull<T: Message + Default>(from: &TestServer, path: &str) -> T {

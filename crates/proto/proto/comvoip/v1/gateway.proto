@@ -52,6 +52,7 @@ message ClientFrame {
     GetSegments get_segments = 35;
     GetGroups get_groups = 36;
     CallPresence call_presence = 37;
+    MoveSpace move_space = 38;
   }
 }
 
@@ -474,6 +475,7 @@ message Response {
     Segments segments = 29;
     Groups groups = 30;
     CallTicketIssued call_ticket = 31;
+    MoveState move_state = 32;
   }
 }
 
@@ -542,6 +544,8 @@ enum ErrorCode {
   ERROR_CODE_PEER_UNKNOWN = 22;      // a server's request whose sender's card couldn't be read, or whose signature its card's key doesn't verify
   ERROR_CODE_PEER_CLOCK = 23;        // a server's request signed more than 5 minutes from now
   ERROR_CODE_PEER_NOT_NAMED = 24;    // a server's request about a space whose log names that server in no role here, or that isn't here
+  ERROR_CODE_SPACE_MOVED = 25;       // a write to a space that moved to another server: its log names where
+  ERROR_CODE_SPACE_MOVING = 26;      // a space being moved here, not served until its move lands; or a move whose new server isn't ready
 }
 
 message Event {
@@ -580,6 +584,31 @@ message CreateSpace {
 
 message SpaceCreated {
   uint64 space = 1;
+}
+
+// Space 0, at the server a conversation is to move to: copy the
+// conversation `space` hosted at `from` here, from its hub, server to
+// server. Asked again, it answers how far the copy got. Once READY, a
+// member signs a HubMove naming this server and `MoveState.space` and
+// submits it at the old hub, which accepts it only while this server
+// holds the copy ready; this server then takes the last of it and serves
+// it. A copy no move follows within 10 minutes is dropped.
+// NOT_PERMITTED when this server doesn't take the conversation: moves are
+// off here, or no member of it calls this server home.
+message MoveSpace {
+  string from = 1;
+  uint64 space = 2;
+  bytes root_hash = 3; // the conversation's founding entry's hash
+}
+
+message MoveState {
+  enum State {
+    STATE_COPYING = 0;
+    STATE_READY = 1;   // copied: sign the move
+    STATE_MOVED = 2;   // the move landed and this server serves it
+  }
+  State state = 1;
+  uint64 space = 2;    // its id here
 }
 
 message Online {

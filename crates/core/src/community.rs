@@ -28,6 +28,7 @@ use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
 use sha2::{Digest, Sha256};
 
+use crate::address::Host;
 use crate::identity::{self, IdentityError, KnownIdentity};
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
 use crate::permissions::{self, Evaluation, Overwrite, Permissions};
@@ -181,10 +182,20 @@ pub enum Effect {
         new: PublicKey,
     },
     IdentityDisputed(PublicKey),
+    /// The space's hub is now `Hub`: its old hub takes no more writes.
+    HubMoved(Hub),
     MessageDeleted {
         channel: Id,
         message_id: Vec<u8>,
     },
+}
+
+/// The server that orders a space, and the space's id there, as a
+/// `HubMove` entry named it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hub {
+    pub domain: Host,
+    pub space: u64,
 }
 
 /// A verified entry and what it did.
@@ -226,6 +237,11 @@ pub struct Community {
     /// Every identity key rotated away from here. Its holder may have been
     /// a thief, so none of them may join again or be rotated to.
     pub retired: BTreeSet<PublicKey>,
+    /// The hub the latest `HubMove` named; `None` while the space is on
+    /// the server it was founded on, which no entry names.
+    pub hub: Option<Hub>,
+    /// The sequence of the entry that named `hub`.
+    pub hub_moved_at: Option<u64>,
 }
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -361,6 +377,8 @@ impl Community {
             invites: BTreeMap::new(),
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
+            hub: None,
+            hub_moved_at: None,
         };
         let applied = Applied {
             sequence: 0,
@@ -1259,6 +1277,39 @@ impl Community {
                     }
                     _ => Err(EntryError::Invalid("the document changes nothing")),
                 }
+            }
+            PbChange::HubMove(c) => {
+                if !self.is_conversation() {
+                    return Err(EntryError::Invalid(
+                        "a community can't move to another server",
+                    ));
+                }
+                // Any member may move a conversation: it has no admins, and
+                // any member may need to rescue it from a hub gone bad.
+                self.require_member(&author)?;
+                if c.base_sequence.checked_add(1) != Some(cx.sequence) {
+                    return Err(EntryError::Invalid("a move builds on the entry before it"));
+                }
+                if c.reason != pb::MoveReason::Manual as i32 || !c.reachability.is_empty() {
+                    return Err(EntryError::Invalid("only a move made by hand is taken"));
+                }
+                let domain = Host::parse(&c.to_domain)
+                    .map_err(|_| EntryError::Invalid("a move names a server by its domain"))?;
+                if c.space == 0 {
+                    return Err(EntryError::Invalid(
+                        "a moved conversation's space is never 0",
+                    ));
+                }
+                let hub = Hub {
+                    domain,
+                    space: c.space,
+                };
+                if self.hub.as_ref() == Some(&hub) {
+                    return Err(EntryError::Invalid("the conversation is already there"));
+                }
+                self.hub = Some(hub.clone());
+                self.hub_moved_at = Some(cx.sequence);
+                Ok(Effect::HubMoved(hub))
             }
         }
     }

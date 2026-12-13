@@ -10,7 +10,8 @@
 
 use std::net::IpAddr;
 
-use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
+use comvoip_core::address::Host;
+use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
 use comvoip_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
 use comvoip_core::identity::KnownIdentity;
 use comvoip_core::keys::PublicKey;
@@ -32,6 +33,8 @@ use crate::error::{ApiError, ServerError};
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
 const BAN_PREFIX_DAYS: i32 = 30;
+/// Days a conversation that moved away keeps what it stored here.
+pub const MOVED_KEPT_DAYS: i32 = 7;
 const CLAIM_TOKEN: &str = "claim_token_sha256";
 /// The most devices one `GroupBehind` ranks.
 const RANKED: usize = 8;
@@ -118,6 +121,9 @@ pub struct CommunityService {
     /// For a conversation, the home account's identity that made the
     /// space, the only one that may found it, and the kind it was made for.
     creator: Option<(PublicKey, pb::SpaceKind)>,
+    /// This server's domain, for a conversation: a hub its log names
+    /// other than this server and this space means it moved away.
+    here: Option<Host>,
     state: RwLock<Option<Community>>,
     /// Who may read each channel, the newest entry that changed it, and
     /// each text channel's group. Written only under the state's write
@@ -204,22 +210,25 @@ fn head_of(c: &Community) -> pb::Head {
 impl CommunityService {
     /// Replays the community's stored log (space 0).
     pub async fn load(pool: PgPool, events: Arc<Events>) -> Result<Self, ServerError> {
-        Self::load_space(pool, events, 0, None).await
+        Self::load_space(pool, events, 0, None, None).await
     }
 
     /// Replays a space's stored log; `creator` names who made a
-    /// conversation's space and for which kind.
+    /// conversation's space and for which kind, `here` this server's
+    /// domain.
     pub async fn load_space(
         pool: PgPool,
         events: Arc<Events>,
         space: u64,
         creator: Option<(PublicKey, pb::SpaceKind)>,
+        here: Option<Host>,
     ) -> Result<Self, ServerError> {
         let (state, views) = replay(&pool, space, events.group_mode()).await?;
         Ok(Self {
             pool,
             space,
             creator,
+            here,
             state: RwLock::new(state),
             views: std::sync::RwLock::new(views),
             events,
@@ -250,12 +259,43 @@ impl CommunityService {
     /// Holds off the sweep's delete until dropped: take it before a
     /// write's access check and keep it through the insert. Refused once
     /// the space is deleted.
+    /// Refused too once the space moved to another server: a move is
+    /// stored holding the gate exclusively, so no write passes this check
+    /// and lands after the move.
     pub async fn write_gate(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ApiError> {
         let gate = self.writes.read().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone());
         }
+        if let Some(hub) = self.moved_to().await {
+            return Err(moved(&hub));
+        }
         Ok(gate)
+    }
+
+    /// Where this conversation moved, once its log names a hub other than
+    /// this server and this space.
+    pub async fn moved_to(&self) -> Option<Hub> {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .and_then(|c| self.moved_in(c))
+    }
+
+    fn moved_in(&self, c: &Community) -> Option<Hub> {
+        let hub = c.hub.as_ref()?;
+        let here = self.here.as_ref()?;
+        (hub.domain != *here || hub.space != self.space).then(|| hub.clone())
+    }
+
+    /// The sequence of the entry that moved this conversation away, if it
+    /// moved.
+    pub async fn moved_at(&self) -> Option<u64> {
+        let guard = self.state.read().await;
+        let c = guard.as_ref()?;
+        self.moved_in(c)?;
+        c.hub_moved_at
     }
 
     pub async fn is_founded(&self) -> bool {
@@ -516,6 +556,47 @@ impl CommunityService {
         Ok(())
     }
 
+    /// Deletes what this conversation stored here besides its log, a week
+    /// after it moved to another server: its members have had that long to
+    /// follow it, and the log still tells any late one where it went.
+    pub async fn purge_if_moved_long_ago(&self) -> Result<(), ServerError> {
+        let Some(sequence) = self.moved_at().await else {
+            return Ok(());
+        };
+        let long_ago: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = $2
+               AND appended_at < now() - make_interval(days => $3))",
+        )
+        .bind(self.sql_space())
+        .bind(sequence as i64)
+        .bind(MOVED_KEPT_DAYS)
+        .fetch_one(&self.pool)
+        .await?;
+        if !long_ago {
+            return Ok(());
+        }
+        let _writes = self.writes.write().await;
+        let mut tx = self.pool.begin().await?;
+        for delete in [
+            "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM group_segments WHERE space = $1",
+            "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM key_packages WHERE space = $1",
+            "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM call_rooms WHERE space = $1",
+            "DELETE FROM call_groups WHERE space = $1",
+            "DELETE FROM call_servers WHERE space = $1",
+        ] {
+            sqlx::query(delete)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Whether what writes here stored for this deleted space is gone.
     pub fn is_purged(&self) -> bool {
         self.purged.load(std::sync::atomic::Ordering::Relaxed)
@@ -535,6 +616,9 @@ impl CommunityService {
             if self.is_deleted() {
                 return Err(gone().into());
             }
+        }
+        if let Some(hub) = self.moved_to().await {
+            return Err(moved(&hub).into());
         }
         Ok(())
     }
@@ -1048,12 +1132,21 @@ impl CommunityService {
             hash: hash.to_vec(),
         };
 
+        // A move waits for every write past its check to land, and holds
+        // off the rest until it is stored: each then finds it moved.
+        let _moving = match entry.change {
+            Some(Change::HubMove(_)) => Some(self.writes.write().await),
+            _ => None,
+        };
         let mut guard = self.state.write().await;
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }
         if self.events.is_shared() {
             self.sync_locked(&mut guard).await?;
+        }
+        if let Some(hub) = guard.as_ref().and_then(|c| self.moved_in(c)) {
+            return Err(moved(&hub).into());
         }
         let Some(c) = guard.as_mut() else {
             let packages = packages.filter(|_| own).map(|p| (device, p));
@@ -1606,6 +1699,17 @@ async fn replay(
         views.observe(&community, &applied.effect, false);
     }
     Ok((Some(community), views))
+}
+
+/// The refusal of a write to a conversation that moved to `hub`.
+pub fn moved(hub: &Hub) -> ApiError {
+    ApiError::new(
+        ErrorCode::SpaceMoved,
+        format!(
+            "This conversation moved to {}. The app will follow it there.",
+            hub.domain
+        ),
+    )
 }
 
 fn gone() -> ApiError {

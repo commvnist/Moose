@@ -560,6 +560,72 @@ impl Media {
         }
     }
 
+    /// The largest sealed file this server takes.
+    pub fn max_sealed(&self) -> u64 {
+        self.max_sealed
+    }
+
+    /// Keeps a copy of a file one of a moving conversation's messages
+    /// carries, as its hub stored it, counted against the media cap. A
+    /// file already here stays as it is. `Ok(false)` when the cap is full.
+    pub async fn store_copy(
+        &self,
+        space: u64,
+        blob: &pb::PeerBlob,
+        bytes: &[u8],
+    ) -> Result<bool, ServerError> {
+        let part = self.part(&blob.id);
+        tokio::fs::write(&part, bytes).await?;
+        let stored = async {
+            let mut tx = self.pool.begin().await?;
+            let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
+                .fetch_one(&mut *tx)
+                .await?;
+            if (used as u64).saturating_add(blob.size) > self.cap {
+                tracing::warn!(
+                    used,
+                    cap = self.cap,
+                    "a moving conversation's file was refused: the media cap is full"
+                );
+                return Ok(false);
+            }
+            // No upload token: a copy is complete, and never uploaded to.
+            let inserted = sqlx::query(
+                "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                   read_hash, complete, message, attached_at, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, true, $8, $9, $10)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(&blob.id)
+            .bind(i(space))
+            .bind(i(blob.channel))
+            .bind(&blob.uploader)
+            .bind(i(blob.size))
+            .bind([0u8; 32].as_slice())
+            .bind(&blob.read_hash)
+            .bind(i(blob.message))
+            .bind(i(blob.attached_at))
+            .bind(i(blob.created_at))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if inserted == 1 {
+                sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
+                    .bind(i(blob.size))
+                    .execute(&mut *tx)
+                    .await?;
+                tokio::fs::rename(&part, self.path(&blob.id)).await?;
+            }
+            tx.commit().await?;
+            Ok::<_, ServerError>(true)
+        }
+        .await;
+        if tokio::fs::try_exists(&part).await.unwrap_or(true) {
+            discard(&part).await;
+        }
+        stored
+    }
+
     /// Marks for deletion, in one transaction, the blobs whose message is
     /// gone, the removed ones, those never attached within 24 hours and
     /// those whose token lapsed with no completed upload, taking them off

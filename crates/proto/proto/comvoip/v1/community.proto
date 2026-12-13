@@ -42,6 +42,7 @@ message CommunityEntry {
     RotateIdentity rotate_identity = 34;
     ChangeRecovery change_recovery = 35;
     UpdateIdentity update_identity = 36;
+    HubMove hub_move = 37;
   }
 }
 
@@ -226,6 +227,26 @@ message ChangeRecovery {
 // Carries a newer identity document of a member (new devices, revocations).
 message UpdateIdentity {
   Signed document = 1;
+}
+
+// Names the server that orders a conversation from the next entry on, and
+// the space's id there: its hub. Before any, the hub is the server the
+// conversation was founded on. Any member may sign one (communities don't
+// move). Clients take traffic only from the hub their own replay names;
+// the old hub takes no write after it, and the new one holds a complete
+// copy before the old one accepts it.
+message HubMove {
+  uint64 space = 1;          // the space's id at `to_domain`, never 0
+  string to_domain = 2;      // as the new hub's card and addresses name it
+  MoveReason reason = 3;     // MANUAL only, for now
+  uint64 base_sequence = 4;  // the entry it builds on: its own sequence less one
+  repeated Signed reachability = 5; // none, for now (failover)
+}
+
+enum MoveReason {
+  MOVE_REASON_MANUAL = 0;
+  MOVE_REASON_PLACEMENT = 1;
+  MOVE_REASON_FAILOVER = 2;
 }
 
 // Signed by a member's identity key: the head of the log they hold.

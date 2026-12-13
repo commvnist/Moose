@@ -1540,6 +1540,70 @@ fn a_communitys_owner_still_cannot_leave() {
     );
 }
 
+fn hub_move(to: &str, space: u64, base_sequence: u64) -> PbChange {
+    PbChange::HubMove(pb::HubMove {
+        space,
+        to_domain: to.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence,
+        reachability: vec![],
+    })
+}
+
+#[test]
+fn a_conversation_moves_only_by_a_member_building_on_the_entry_before() {
+    let owner = Person::new();
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let member_until = log.state.head_sequence;
+    log.by(&owner, kick(&bob));
+    let head = log.state.head_sequence;
+
+    // A server's own key, or anyone else outside the conversation.
+    let server = SigningKey::generate();
+    assert_eq!(
+        log.try_key(&server, hub_move("b.example", 7, head))
+            .unwrap_err(),
+        EntryError::NotAMember
+    );
+    // A removed member, naming the head from while they were a member.
+    assert_eq!(
+        log.try_by(&bob, hub_move("b.example", 7, member_until))
+            .unwrap_err(),
+        EntryError::NotAMember
+    );
+    // A member's move built on an earlier head.
+    assert_eq!(
+        log.try_by(&carol, hub_move("b.example", 7, head - 1))
+            .unwrap_err(),
+        EntryError::Invalid("a move builds on the entry before it")
+    );
+    assert!(log.state.hub.is_none());
+
+    let applied = log.by(&carol, hub_move("b.example", 7, head));
+    let hub = Hub {
+        domain: Host::parse("b.example").unwrap(),
+        space: 7,
+    };
+    assert_eq!(applied.effect, Effect::HubMoved(hub.clone()));
+    assert_eq!(log.state.hub, Some(hub));
+    assert_eq!(log.state.hub_moved_at, Some(head + 1));
+}
+
+#[test]
+fn a_community_never_moves() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let head = log.state.head_sequence;
+    assert_eq!(
+        log.try_by(&owner, hub_move("b.example", 7, head))
+            .unwrap_err(),
+        EntryError::Invalid("a community can't move to another server")
+    );
+}
+
 /// `cargo test --release -p comvoip-core replay_benchmark -- --ignored --nocapture`
 #[test]
 #[ignore = "run by hand with --release"]

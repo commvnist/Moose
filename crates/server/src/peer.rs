@@ -189,7 +189,7 @@ pub async fn space_naming(
 }
 
 /// A protobuf answer, which a repeat of the request gets again unchanged.
-fn answer(message: impl comvoip_proto::Message) -> Response {
+pub(crate) fn answer(message: impl comvoip_proto::Message) -> Response {
     (
         StatusCode::OK,
         [
@@ -528,6 +528,18 @@ pub async fn pull<T: comvoip_proto::Message + Default>(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
+    let body = pull_bytes(app, domain, path, timeout, max_bytes).await?;
+    T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
+}
+
+/// As [`pull`], the answer's bytes as they came.
+pub async fn pull_bytes(
+    app: &App,
+    domain: &Host,
+    path: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PullError> {
     let signature = sign(app, domain, "GET", path, &[], now_seconds());
     let (status, body) = app
         .peers
@@ -545,5 +557,5 @@ pub async fn pull<T: comvoip_proto::Message + Default>(
             None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
         });
     }
-    T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
+    Ok(body)
 }

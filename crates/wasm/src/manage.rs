@@ -270,6 +270,7 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
                 Change::RotateIdentity(_) => ("moved to a new identity key", None),
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
                 Change::UpdateIdentity(_) => ("updated their devices", None),
+                Change::HubMove(_) => ("moved the conversation to another server", None),
             };
             let mut v = json!({
                 "sequence": entry.sequence,

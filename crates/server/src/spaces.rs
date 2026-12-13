@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use comvoip_core::address::Host;
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sqlx::PgPool;
@@ -23,6 +24,8 @@ const UNFOUNDED_HOURS: i32 = 24;
 pub struct Spaces {
     pool: PgPool,
     events: Arc<Events>,
+    /// This server's domain.
+    here: Host,
     map: RwLock<HashMap<u64, Arc<CommunityService>>>,
 }
 
@@ -30,6 +33,7 @@ pub struct Spaces {
 async fn load_one(
     pool: &PgPool,
     events: &Arc<Events>,
+    here: &Host,
     space: u64,
     creator: &[u8],
     kind: i16,
@@ -38,7 +42,14 @@ async fn load_one(
         .map_err(|_| ServerError::Corrupt(format!("space {space} has a bad creator")))?;
     let kind = kind_of(kind)
         .ok_or_else(|| ServerError::Corrupt(format!("space {space} has a bad kind")))?;
-    CommunityService::load_space(pool.clone(), events.clone(), space, Some((creator, kind))).await
+    CommunityService::load_space(
+        pool.clone(),
+        events.clone(),
+        space,
+        Some((creator, kind)),
+        Some(here.clone()),
+    )
+    .await
 }
 
 fn kind_of(stored: i16) -> Option<pb::SpaceKind> {
@@ -48,21 +59,22 @@ fn kind_of(stored: i16) -> Option<pb::SpaceKind> {
 }
 
 impl Spaces {
-    /// Replays every stored space.
-    pub async fn load(pool: PgPool, events: Arc<Events>) -> Result<Self, ServerError> {
+    /// Replays every stored space, but those still being moved here.
+    pub async fn load(pool: PgPool, events: Arc<Events>, here: Host) -> Result<Self, ServerError> {
         let rows: Vec<(i64, Vec<u8>, i16)> =
-            sqlx::query_as("SELECT id, creator, kind FROM spaces ORDER BY id")
+            sqlx::query_as("SELECT id, creator, kind FROM spaces WHERE landed ORDER BY id")
                 .fetch_all(&pool)
                 .await?;
         let mut map = HashMap::new();
         for (id, creator, kind) in rows {
             let space = id as u64;
-            let service = load_one(&pool, &events, space, &creator, kind).await?;
+            let service = load_one(&pool, &events, &here, space, &creator, kind).await?;
             map.insert(space, Arc::new(service));
         }
         Ok(Self {
             pool,
             events,
+            here,
             map: RwLock::new(map),
         })
     }
@@ -84,17 +96,49 @@ impl Spaces {
         if !self.events.is_shared() {
             return Ok(None);
         }
+        self.load_locked(&mut map, space).await
+    }
+
+    /// Loads a stored space, landed, into `map`.
+    async fn load_locked(
+        &self,
+        map: &mut HashMap<u64, Arc<CommunityService>>,
+        space: u64,
+    ) -> Result<Option<Arc<CommunityService>>, ServerError> {
         let row: Option<(Vec<u8>, i16)> =
-            sqlx::query_as("SELECT creator, kind FROM spaces WHERE id = $1")
+            sqlx::query_as("SELECT creator, kind FROM spaces WHERE id = $1 AND landed")
                 .bind(space as i64)
                 .fetch_optional(&self.pool)
                 .await?;
         let Some((creator, kind)) = row else {
             return Ok(None);
         };
-        let service = Arc::new(load_one(&self.pool, &self.events, space, &creator, kind).await?);
+        let service =
+            Arc::new(load_one(&self.pool, &self.events, &self.here, space, &creator, kind).await?);
         map.insert(space, service.clone());
         Ok(Some(service))
+    }
+
+    /// Serves a space whose move here just landed.
+    pub async fn land(&self, space: u64) -> Result<(), ServerError> {
+        let mut map = self.map.write().await;
+        if !map.contains_key(&space) {
+            self.load_locked(&mut map, space).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether `space` is being moved here and isn't served yet.
+    pub async fn is_landing(&self, space: u64) -> Result<bool, ServerError> {
+        let Ok(id) = i64::try_from(space) else {
+            return Ok(false);
+        };
+        Ok(
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM spaces WHERE id = $1 AND NOT landed)")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
     /// Catches up every space loaded here with entries other processes
@@ -201,6 +245,7 @@ impl Spaces {
             self.events.clone(),
             space,
             Some((*creator, kind)),
+            Some(self.here.clone()),
         )
         .await?;
         map.insert(space, Arc::new(service));
@@ -215,7 +260,7 @@ impl Spaces {
             // Spaces other processes made since this one started, which
             // no client here opened, are judged here too: the process that
             // made one may have stopped for good.
-            let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces")
+            let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces WHERE landed")
                 .fetch_all(&self.pool)
                 .await?;
             for id in ids {
@@ -232,6 +277,9 @@ impl Spaces {
         .await?;
         let mut map = self.map.write().await;
         let mut gone = Vec::new();
+        for service in map.values() {
+            service.purge_if_moved_long_ago().await?;
+        }
         for (&space, service) in map.iter() {
             if service
                 .delete_if_unused(stale.contains(&(space as i64)))
