@@ -5,6 +5,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
@@ -90,11 +91,18 @@ async function send(page: Page, text: string) {
   await box.press("Enter");
 }
 
-/// Saves a screenshot when E2E_SHOTS names a folder, for looking at the
-/// screens; the tests pass or fail the same either way.
-async function shot(page: Page, name: string) {
+/// Checks one of the app's screens against WCAG 2.2 A and AA with axe,
+/// and saves a screenshot of it when E2E_SHOTS names a folder. A failed
+/// check is soft, so the test goes on to the screens after it and each
+/// one's failures are reported.
+async function screen(page: Page, name: string) {
   const dir = process.env.E2E_SHOTS;
   if (dir) await page.screenshot({ path: `${dir}/${name}.png` });
+  const { violations } = await new AxeBuilder({ page })
+    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    .analyze();
+  const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
+  expect.soft(found, `accessibility of ${name}`).toEqual([]);
 }
 
 function log(page: Page) {
@@ -439,7 +447,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.goto(setupLink());
     await owner.getByLabel("Community name").fill("Book club");
     await owner.getByLabel("What should people call you?").fill("Ada");
-    await shot(owner, "1-setup");
+    await screen(owner, "1-setup");
     await owner.getByRole("button", { name: "Create community" }).click();
 
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -484,6 +492,7 @@ test.describe.serial("a community from its setup link", () => {
 
     await owner.getByRole("button", { name: "Invite people" }).click();
     invite = await owner.getByLabel("Community invite link").inputValue();
+    await screen(owner, "1a-invite");
     // The link names the community's root, so no server can pass off
     // another community as this one.
     expect(invite).toMatch(new RegExp(`^${ORIGIN}/invite#[\\w-]+\\.[\\w-]{43}$`));
@@ -522,7 +531,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("heading", { name: "Book club" })).toBeVisible();
     await expect(erin.getByText("1 member", { exact: true })).toBeVisible();
     await erin.getByLabel("What should people call you?").fill("Erin");
-    await shot(erin, "2-invite");
+    await screen(erin, "2-invite");
     await erin.getByRole("button", { name: "Join Book club" }).click();
 
     // What was said before she joined reaches her too.
@@ -539,7 +548,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(owner).getByText("Erin", { exact: true })).toBeVisible();
     await send(owner, "welcome, Erin");
     await expect(log(erin).getByText("welcome, Erin")).toBeVisible({ timeout: 30_000 });
-    await shot(erin, "3-chat");
+    await screen(erin, "3-chat");
 
     const members = erin.getByRole("complementary", { name: "Members" });
     await expect(members.getByText("Ada")).toBeVisible();
@@ -666,7 +675,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(got.length).toBe(notes.length);
     expect(got.equals(notes)).toBe(true);
     expect(await erin.evaluate(() => (globalThis as { madeTypes?: string[] }).madeTypes)).toEqual(["application/octet-stream"]);
-    await shot(erin, "3b-files");
+    await screen(erin, "3b-files");
 
     // A server that changes a stored file can't pass it off as the sender's.
     const dir = mediaDir(DB);
@@ -689,7 +698,7 @@ test.describe.serial("a community from its setup link", () => {
     await sam.getByLabel("What should people call you?").fill("Erin");
     await sam.getByRole("button", { name: "Join Book club" }).click();
     await expect(sam.getByLabel("Choose a password")).toBeVisible({ timeout: 30_000 });
-    await shot(sam, "4-password");
+    await screen(sam, "4-password");
     await sam.getByLabel("Choose a password").fill("correct horse battery");
     await sam.getByRole("button", { name: "Join Book club" }).click();
     await send(sam, "hi, it's the other Erin");
@@ -703,6 +712,7 @@ test.describe.serial("a community from its setup link", () => {
     await page.goto(`${ORIGIN}/invite#AAAAAAAAAAAAAAAAAAAAAA`);
     await expect(page.getByRole("heading", { name: "This invite doesn't work" })).toBeVisible();
     await expect(page.getByText("Ask whoever sent it for a new link.")).toBeVisible();
+    await screen(page, "4a-wrong-invite");
   });
 
   test("a used setup link is refused", async ({ browser }) => {
@@ -713,6 +723,7 @@ test.describe.serial("a community from its setup link", () => {
     await page.getByRole("button", { name: "Create community" }).click();
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Book club" })).toHaveCount(0);
+    await screen(page, "4b-used-setup-link");
   });
 
   test("the owner arranges channels and roles, makes a channel private and removes a member, all from the app", async () => {
@@ -735,6 +746,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Create channel" }).last().click();
     await owner.getByRole("button", { name: "Edit #chess" }).click();
     await owner.getByRole("combobox", { name: "Category" }).selectOption({ label: "Projects" });
+    await screen(owner, "4c-channel");
     await owner.getByRole("button", { name: "Close" }).click();
     const projects = (page: Page) =>
       page.getByRole("navigation", { name: "Channels" }).locator("section", { has: page.getByRole("heading", { name: "Projects" }) });
@@ -768,13 +780,14 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Create", exact: true }).click();
     await owner.getByRole("button", { name: "Moderator" }).click();
     await owner.getByRole("checkbox", { name: "Kick Members" }).check();
-    await shot(owner, "5-roles");
+    await screen(owner, "5-roles");
     await owner.getByRole("button", { name: "Close" }).click();
     const members = owner.getByRole("complementary", { name: "Members" });
     await expect(members.getByRole("heading", { name: /^Online/ })).toBeVisible();
     // Two members go by Erin; the first has the address erin@localhost.
     await members.locator('button[title="erin@localhost"]').click();
     await owner.getByRole("checkbox", { name: "Moderator" }).check();
+    await screen(owner, "6a-member");
     await owner.getByRole("button", { name: "Close" }).click();
 
     // Private: Erin loses the channel, then gets it back through her role.
@@ -785,7 +798,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByLabel("Role to add").selectOption({ label: "Moderator" });
     await owner.getByRole("button", { name: "Add", exact: true }).click();
     await owner.getByRole("radiogroup", { name: "View Channel for Moderator" }).getByText("Allow").click();
-    await shot(owner, "6-channel-permissions");
+    await screen(owner, "6-channel-permissions");
     await owner.getByRole("button", { name: "Close" }).click();
     await expect(erin.getByRole("button", { name: "road-map", exact: true })).toBeVisible({ timeout: 30_000 });
     // The member list shows who can see the channel open.
@@ -828,7 +841,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(audit).toContainText("Ada changed a channel's permissions");
     await expect(audit).toContainText("Ada kicked Erin");
     await expect(audit).toContainText("Ada deleted a message");
-    await shot(owner, "7-audit");
+    await screen(owner, "7-audit");
     await owner.getByRole("button", { name: "Close" }).click();
   });
 
@@ -910,7 +923,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join Go club" });
     await expect(join).toContainText("has 1 member");
-    await shot(owner, "8-join");
+    await screen(owner, "8-join");
     expect(new URL(owner.url()).hash).toBe("");
     expect(new URL(owner.url()).pathname).toBe("/");
     await join.getByRole("button", { name: "Join Go club" }).click();
@@ -923,7 +936,7 @@ test.describe.serial("a community from its setup link", () => {
     await send(owner, "hello from another server");
     await expect(log(bea).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
     await expect(bea.getByRole("complementary", { name: "Members" }).locator('button[title="ada@localhost"]')).toBeVisible();
-    await shot(owner, "9-two-servers");
+    await screen(owner, "9-two-servers");
 
     // News on the server not shown marks it in the rail.
     await send(erin, "news in the book club");
@@ -1055,7 +1068,7 @@ test.describe.serial("a community from its setup link", () => {
     await beaRail.getByRole("button", { name: "Home, news" }).click({ timeout: 30_000 });
     const asks = bea.getByRole("region", { name: "Friend requests" });
     await expect(asks).toContainText("erin@localhost");
-    await shot(bea, "10-friend-request");
+    await screen(bea, "10-friend-request");
     // Erin's home turns away Bea's answer once; the conversation invite
     // queued after it waits for it rather than arriving first.
     let answers = 0;
@@ -1090,7 +1103,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("hello from the Go club's server")).toBeVisible({
       timeout: 30_000,
     });
-    await shot(erin, "11-direct");
+    await screen(erin, "11-direct");
     // Neither asked to keep direct messages at home, so the conversation
     // is on the server of Bea, who accepted.
     const directOn = (db: string) =>
@@ -1111,6 +1124,7 @@ test.describe.serial("a community from its setup link", () => {
     const group = erin.getByRole("dialog", { name: "Start a group" });
     await group.getByLabel("Group name").fill("Weekend plans");
     await group.getByLabel("Bea").check();
+    await screen(erin, "11a-start-group");
     await group.getByRole("button", { name: "Start group" }).click();
     await expect(group).toHaveCount(0, { timeout: 30_000 });
     const erinGroupBox = erin.getByRole("textbox", { name: "Message Weekend plans" });
@@ -1155,7 +1169,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Bea, new messages" })).toBeVisible({
       timeout: 30_000,
     });
-    await shot(bea, "12-group");
+    await screen(bea, "12-group");
 
     // A request whose sender's home doesn't confirm the address it claims
     // isn't shown, and a home that never answers holds nothing else up;
@@ -1223,6 +1237,7 @@ test.describe.serial("a community from its setup link", () => {
     await bea2.getByLabel("Password").fill("wrong horse battery");
     await bea2.getByRole("button", { name: "Sign in" }).click();
     await expect(bea2.getByRole("alert")).toContainText("That name and password don't match an account here.");
+    await screen(bea2, "12a-sign-in");
 
     const homeVersion = () =>
       execFileSync("psql", [
@@ -1305,7 +1320,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("Bea here, on my laptop")).toBeVisible({
       timeout: 60_000,
     });
-    await shot(bea2, "13-second-device");
+    await screen(bea2, "13-second-device");
 
     // Her first browser learns of the new devices without a reload.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
@@ -1562,7 +1577,7 @@ test.describe.serial("a community from its setup link", () => {
     await send(fresh, "Bea on a linked device");
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
     await expect(log(bea).getByText("Bea on a linked device")).toBeVisible({ timeout: 60_000 });
-    await shot(fresh, "14-linked-device");
+    await screen(fresh, "14-linked-device");
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     await bea.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
     await expect(devices.getByRole("listitem")).toHaveCount(5, { timeout: 30_000 });
@@ -1606,7 +1621,7 @@ test.describe.serial("a community from its setup link", () => {
     }
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 5_000 });
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
-    await shot(owner, "14-voice");
+    await screen(owner, "14-voice");
 
     // Ada shows her camera: Erin's browser shows it once the call's group
     // holds Ada's device and the track is sent encrypted (callMedia.ts),
@@ -1623,7 +1638,7 @@ test.describe.serial("a community from its setup link", () => {
         return video.videoWidth > 0 && video.currentTime > before;
       });
     await expect.poll(playing, { timeout: 30_000 }).toBe(true);
-    await shot(erin, "15-video");
+    await screen(erin, "15-video");
     await owner.getByRole("button", { name: "Camera" }).click();
     await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
 
@@ -1754,7 +1769,7 @@ test.describe.serial("a community from its setup link", () => {
 
     const ring = (page: Page) => page.getByRole("region", { name: "Incoming call" });
     await expect(ring(bea)).toContainText("Erin is calling Weekend plans", { timeout: 30_000 });
-    await shot(bea, "16-ringing");
+    await screen(bea, "16-ringing");
     await ring(bea).getByRole("button", { name: "Join" }).click();
     await expect(ring(bea)).toHaveCount(0);
     await expect(bea.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
@@ -1764,7 +1779,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(people(erin).locator("li.speaking", { hasText: "Bea" })).toBeVisible({ timeout: 30_000 });
     await expect(people(bea).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
     await expect(bea.getByRole("region", { name: "Call" })).toContainText("End-to-end encrypted");
-    await shot(bea, "17-group-call");
+    await screen(bea, "17-group-call");
     await bea.getByRole("button", { name: "Leave call" }).click();
     await expect(people(erin).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
 
@@ -1888,7 +1903,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(bea.getByText("Your keys were changed.")).toBeVisible();
     await expect(devices.getByRole("listitem")).toHaveCount(1);
     await expect(devices.getByRole("listitem")).toContainText("This device");
-    await shot(bea, "18-keys-changed");
+    await screen(bea, "18-keys-changed");
 
     // The phone hears of it from the community's log at once: it keeps
     // nothing and says so.
@@ -2126,7 +2141,7 @@ test.describe.serial("a community from its setup link", () => {
       ]);
       await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
       await expect(moving.getByText("ana@c.localhost moves here from c.localhost")).toBeVisible();
-      await shot(moving, "20-move-here");
+      await screen(moving, "20-move-here");
       const instead = moving.getByRole("button", { name: "Use a password instead" });
       if (await instead.isVisible()) await instead.click();
       await moving.getByLabel("Choose a password").fill("correct horse battery staple");

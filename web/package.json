@@ -15,6 +15,7 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "@livekit/protocol": "1.56.0",
     "@playwright/test": "1.63.0",
     "@types/node": "22.20.7",
