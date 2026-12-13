@@ -312,6 +312,7 @@ impl CommunityService {
             "DELETE FROM member_presence WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
+            "DELETE FROM call_servers WHERE space = $1",
             "DELETE FROM ban_prefixes WHERE space = $1",
             "DELETE FROM governance_log WHERE space = $1",
             "DELETE FROM spaces WHERE id = $1",
@@ -503,6 +504,7 @@ impl CommunityService {
             "DELETE FROM member_presence WHERE space = $1",
             "DELETE FROM call_rooms WHERE space = $1",
             "DELETE FROM call_groups WHERE space = $1",
+            "DELETE FROM call_servers WHERE space = $1",
         ] {
             sqlx::query(delete)
                 .bind(self.sql_space())
@@ -819,6 +821,17 @@ impl CommunityService {
             .filter(|k| c.is_member(k))
             .copied()
             .collect()
+    }
+
+    /// Whether this space is a conversation and `host` is the home of one
+    /// of its members, as the log's copy of their identity documents says.
+    pub async fn is_member_home(&self, host: &comvoip_core::address::Host) -> bool {
+        self.state.read().await.as_ref().is_some_and(|c| {
+            c.is_conversation()
+                && c.members
+                    .values()
+                    .any(|m| m.identity.document().address.host() == host)
+        })
     }
 
     pub async fn is_member(&self, identity: &PublicKey) -> bool {

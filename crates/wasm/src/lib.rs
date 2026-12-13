@@ -977,10 +977,12 @@ impl Session {
         Ok(())
     }
 
-    /// Joins `channel`'s call: a `callToken` event follows, then
-    /// `callKeys` events as its group moves.
-    pub fn join_call(&mut self, channel: f64, now_ms: f64) {
-        self.engine.join_call(channel as Id, now_ms as u64);
+    /// Joins `channel`'s call, preferring `via`'s LiveKit (a server's
+    /// name; this server's own for none other): a `callToken` event
+    /// follows, or a `callTicket` to redeem at the server the call is
+    /// held on, then `callKeys` events as its group moves.
+    pub fn join_call(&mut self, channel: f64, via: &str, now_ms: f64) {
+        self.engine.join_call(channel as Id, via, now_ms as u64);
     }
 
     /// LiveKit's participants in the call's room, as the JSON array of
@@ -1340,6 +1342,13 @@ fn event_json(event: &Event) -> Value {
             room,
         } => {
             json!({"type": "callToken", "channel": channel, "url": url, "token": token, "room": room})
+        }
+        Event::CallTicket {
+            channel,
+            via,
+            redeem,
+        } => {
+            json!({"type": "callTicket", "channel": channel, "via": via, "redeem": b64(redeem)})
         }
         // Devices as LiveKit names its participants (unpadded base64url);
         // keys likewise.

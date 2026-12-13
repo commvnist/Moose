@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+// What servers say of themselves, and the tickets one server signs for a
+// call held on another. Every signed structure travels as `Signed` (the
+// exact bytes signed plus the signature), as in identity.proto.
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+
+// GET https://{domain}/.well-known/comvoip/server answers a `Signed`
+// ServerCard, signed by its own `server_key`. The card's key is trusted
+// because it came from `domain` over HTTPS; the signature lets a later
+// card show it was made with the same key.
+message ServerCard {
+  string domain = 1;     // as addresses and tickets name the server
+  bytes server_key = 2;  // Ed25519 public key, 32 bytes
+  uint64 version = 3;    // increases when the card changes
+  repeated string networks = 4;
+  ServerAccepts accepts = 5;
+}
+
+message ServerAccepts {
+  bool hosting = 1;  // hosts conversations its home accounts start
+  bool replicas = 2; // keeps copies of spaces hosted elsewhere
+  bool calls = 3;    // runs calls for spaces hosted elsewhere (tickets)
+}
+
+// Signed by the server key of `issuer`, the server hosting the space: the
+// device `device` of `identity` may join the call of `channel` in `space`
+// on `via`'s call service, publishing `publish` (LiveKit's source names),
+// until `expires`. `via` admits it to the room named by issuer, space and
+// channel, never to one of its own rooms.
+message CallTicket {
+  string issuer = 1;
+  string via = 2;
+  uint64 space = 3;
+  uint64 channel = 4; // with `space`, names the call and its call group
+  bytes identity = 5;
+  bytes device = 6;
+  repeated string publish = 7;
+  uint64 expires = 8; // Unix seconds
+}
+
+// Signed by the ticket's device key: the device presents `ticket` to
+// `via` at `time`. `via` refuses a time more than 5 minutes off and a
+// nonce it has already seen.
+message TicketPresentation {
+  Signed ticket = 1;
+  string via = 2;
+  uint64 time = 3;  // Unix seconds
+  bytes nonce = 4;  // 16 random bytes
+}
+
+// POST https://{via}/v1/calls/ticket, as protobuf: answers the VoiceToken
+// as JSON ({livekit_url, token, room}), or an error as JSON
+// ({code, message, reference}): TICKET_EXPIRED, TICKET_FORGED (no valid
+// signature of the issuer's or of the device's, or a nonce seen before),
+// TICKET_NOT_SERVED (the ticket names another server, or an identity that
+// is neither a home account nor a member here), UNAVAILABLE.
+message RedeemTicket {
+  Signed presentation = 1;      // a TicketPresentation
+  Signed identity_document = 2; // the device's own, listing it
+}

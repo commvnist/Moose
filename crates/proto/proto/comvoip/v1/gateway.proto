@@ -15,6 +15,7 @@ package comvoip.v1;
 
 import "comvoip/v1/identity.proto";
 import "comvoip/v1/community.proto";
+import "comvoip/v1/servers.proto";
 
 // Every frame names the space it is about: 0 is the server's community,
 // any other a conversation hosted beside it. A connection signs in once
@@ -50,6 +51,7 @@ message ClientFrame {
     ClaimCommit claim_commit = 34;
     GetSegments get_segments = 35;
     GetGroups get_groups = 36;
+    CallPresence call_presence = 37;
   }
 }
 
@@ -471,6 +473,7 @@ message Response {
     CommitLease commit_lease = 28;
     Segments segments = 29;
     Groups groups = 30;
+    CallTicketIssued call_ticket = 31;
   }
 }
 
@@ -533,6 +536,9 @@ enum ErrorCode {
   ERROR_CODE_ALREADY_DONE = 16;
   ERROR_CODE_TOO_LARGE = 17;
   ERROR_CODE_UNAVAILABLE = 18; // a service this server relies on (calls) isn't set up or answering
+  ERROR_CODE_TICKET_EXPIRED = 19;    // a call ticket past its time, or presented at a time more than 5 minutes off
+  ERROR_CODE_TICKET_FORGED = 20;     // a call ticket or its presentation not signed as it must be, or presented twice
+  ERROR_CODE_TICKET_NOT_SERVED = 21; // a call ticket for another server, or for an identity this one doesn't serve
 }
 
 message Event {
@@ -593,8 +599,34 @@ message AttestationEvent {
 // conversation's text channel. Needs View Channel and Connect there; what
 // the token may publish follows Speak, Video and Share Screen. UNAVAILABLE
 // when this server has no call service.
+//
+// `via` names the server whose call service the device would rather use
+// (empty: this one). The first device to join a call names its server;
+// every later one gets that server, whatever it names. Only a
+// conversation's call goes elsewhere, and only to the home of one of its
+// members; any other `via` names this server. Where the call is
+// on this server the answer is a VoiceToken, as before; where it is on
+// another, a CallTicket for that server (a server that doesn't run calls
+// for others answers as if `via` were empty).
 message JoinVoice {
   uint64 channel = 1;
+  string via = 2;
+}
+
+// A CallTicket for `via`, which the device presents there
+// (RedeemTicket, servers.proto) for its VoiceToken.
+message CallTicketIssued {
+  Signed ticket = 1;
+  string via = 2;
+}
+
+// A device in a call held on another server says it is in the room
+// (`here`), every 60 seconds while it stays, and when it leaves. Whoever
+// hasn't said so for 150 seconds is taken to have left. Only for a call
+// whose JoinVoice answered a CallTicket; NOT_FOUND otherwise.
+message CallPresence {
+  uint64 channel = 1;
+  bool here = 2;
 }
 
 message VoiceToken {

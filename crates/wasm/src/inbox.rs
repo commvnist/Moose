@@ -137,6 +137,23 @@ pub fn open_inbox_item(item: &str) -> Result<String, JsError> {
     .to_string())
 }
 
+/// A server card as `/.well-known/comvoip/server` serves it, signed by the
+/// key it gives, as JSON `{domain, calls}`: the server's name, and whether
+/// it runs calls for spaces hosted elsewhere.
+#[wasm_bindgen]
+pub fn server_card(card: &[u8]) -> Result<String, JsError> {
+    use comvoip_core::keys::Purpose;
+    let signed = Signed::decode(card).map_err(err)?;
+    let body = pb::ServerCard::decode(signed.body.as_slice()).map_err(err)?;
+    let key = PublicKey::from_bytes(&body.server_key).map_err(err)?;
+    key.verify(Purpose::ServerCard, &signed).map_err(err)?;
+    Ok(json!({
+        "domain": body.domain,
+        "calls": body.accepts.is_some_and(|a| a.calls),
+    })
+    .to_string())
+}
+
 /// An identity document as a home server's `/.well-known/comvoip/id/{name}`
 /// serves it, checked, as JSON `{identity, hex, address, name}`.
 #[wasm_bindgen]

@@ -3589,7 +3589,7 @@ impl Peer {
 
     /// Joins the call and waits for its token.
     async fn join_call(&mut self, channel: u64) {
-        self.engine.join_call(channel, self.clock());
+        self.engine.join_call(channel, "", self.clock());
         self.until(|e| matches!(e, Event::CallToken { channel: c, .. } if *c == channel))
             .await;
     }

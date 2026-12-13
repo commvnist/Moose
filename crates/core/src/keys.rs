@@ -22,6 +22,9 @@ pub enum Purpose {
     Message,
     InboxItem,
     MoveProof,
+    ServerCard,
+    CallTicket,
+    TicketPresentation,
 }
 
 impl Purpose {
@@ -38,6 +41,9 @@ impl Purpose {
             Purpose::Message => b"comvoip.v1 message",
             Purpose::InboxItem => b"comvoip.v1 inbox-item",
             Purpose::MoveProof => b"comvoip.v1 move-proof",
+            Purpose::ServerCard => b"comvoip.v1 server-card",
+            Purpose::CallTicket => b"comvoip.v1 call-ticket",
+            Purpose::TicketPresentation => b"comvoip.v1 ticket-presentation",
         }
     }
 

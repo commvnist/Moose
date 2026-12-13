@@ -19,7 +19,9 @@ pub mod inbox;
 pub mod limits;
 pub mod link;
 pub mod media;
+pub mod servers;
 pub mod spaces;
+pub mod tickets;
 pub mod web;
 
 use std::net::SocketAddr;
@@ -178,6 +180,12 @@ pub struct App {
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
+    /// Call tickets presented here per client network: 30 a minute, 30
+    /// at once. Each costs reads, and may cost reading the issuer's card.
+    pub ticket_limits: Limiter<String>,
+    /// Probes per client network: 2 a second, 60 at once (an app times 5
+    /// per server it weighs for a call).
+    pub probe_limits: Limiter<String>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
     /// The link relay's limits and wake-ups.
@@ -186,6 +194,10 @@ pub struct App {
     pub calls: calls::Calls,
     /// Attachments' sealed files.
     pub media: media::Media,
+    /// This server's key and card.
+    pub server: servers::ServerIdentity,
+    /// Other servers' keys, from their cards.
+    pub peers: servers::Peers,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -244,7 +256,9 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let spaces = crate::spaces::Spaces::load(pool.clone(), events.clone()).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
-    let calls = calls::Calls::new(config.livekit.clone());
+    let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
+    let server = servers::ServerIdentity::load(&pool, &config).await?;
+    let peers = servers::Peers::new(config.peer_origins.clone());
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
@@ -267,11 +281,15 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         events,
         bus,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
+        ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
+        probe_limits: Limiter::new(2.0, 60.0),
         accounts,
         inbox: inbox::Limits::default(),
         link: link::Relay::default(),
         calls,
         media,
+        server,
+        peers,
     });
     Ok(Started { app, claim_token })
 }
@@ -374,6 +392,24 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
+        .route(
+            "/.well-known/comvoip/server",
+            get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/v1/probe",
+            get(servers::probe).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        // Apps redeem call tickets from whichever server's page they run.
+        .route(
+            "/v1/calls/ticket",
+            post(tickets::redeem)
+                .options(account::invite_preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    tickets::MAX_REDEEM_BYTES,
+                ))
+                .layer(axum::middleware::map_response(account::any_origin)),
+        )
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
@@ -426,6 +462,9 @@ pub async fn serve(
             }
             if let Err(e) = inbox::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring inbox items failed; retrying in an hour");
+            }
+            if let Err(e) = tickets::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring call ticket nonces failed; retrying in an hour");
             }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");

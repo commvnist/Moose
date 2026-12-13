@@ -270,6 +270,14 @@ pub enum Event {
         token: String,
         room: String,
     },
+    /// `channel`'s call is held on `via`: POST `redeem` (an encoded
+    /// `RedeemTicket`) to `https://{via}/v1/calls/ticket` for the LiveKit
+    /// token, then report LiveKit's room as for any call.
+    CallTicket {
+        channel: Id,
+        via: String,
+        redeem: Vec<u8>,
+    },
     /// The call group moved to `epoch` (0 with `keys` empty: this device
     /// holds no group now). `keys` holds every member's frame key, this
     /// device's own included; the members are who is in the call.
@@ -429,6 +437,7 @@ enum Pending {
     CallToken {
         channel: Id,
     },
+    CallPresence,
     CallCommits {
         channel: Id,
     },
@@ -457,6 +466,7 @@ impl Pending {
             self,
             Pending::CallPublish { .. }
                 | Pending::CallToken { .. }
+                | Pending::CallPresence
                 | Pending::CallCommits { .. }
                 | Pending::CallWelcome { .. }
                 | Pending::CallClaim { .. }
@@ -1966,6 +1976,7 @@ impl Engine {
             Pending::Claim { slot, device } => self.claimed(slot, device, None)?,
             p @ (Pending::CallPublish { .. }
             | Pending::CallToken { .. }
+            | Pending::CallPresence
             | Pending::CallCommits { .. }
             | Pending::CallWelcome { .. }
             | Pending::CallClaim { .. }
@@ -5082,5 +5093,64 @@ mod tests {
             "{told:?}"
         );
         assert_eq!(e.next_wakeup(), Some(T0 + 14_000));
+    }
+
+    #[test]
+    fn a_call_ticket_for_a_server_no_member_calls_home_is_not_presented() {
+        // A conversation whose other member, Ann, has her home at
+        // near.example.
+        let ann = SigningKey::generate();
+        let ann_device = SigningKey::generate();
+        let document = sign_document(
+            &ann,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("ann@near.example").unwrap(),
+                display_name: "Ann".into(),
+                devices: vec![issue_device_certificate(
+                    &ann,
+                    ann_device.public(),
+                    "Laptop",
+                    1,
+                )],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        let found = sign_entry(
+            &ann,
+            0,
+            None,
+            1,
+            Change::Found(pb::Found {
+                name: "Chat".into(),
+                owner_document: Some(document),
+                kind: pb::SpaceKind::Group.into(),
+            }),
+        );
+        let mut e = engine();
+        e.community = Some(Community::found(&found).unwrap().0);
+        let mut issue = |via: &str| {
+            e.calls.entry(2).or_default();
+            e.call_answered(
+                Pending::CallToken { channel: 2 },
+                Reply::CallTicket(pb::CallTicketIssued {
+                    ticket: Some(Signed::default()),
+                    via: via.into(),
+                }),
+            )
+            .unwrap();
+            std::mem::take(&mut e.events)
+        };
+        let sent = issue("evil.example");
+        assert!(
+            matches!(&sent[..], [Event::CallLeft { channel: 2, .. }]),
+            "{sent:?}"
+        );
+        let sent = issue("near.example");
+        assert!(
+            matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "near.example"),
+            "{sent:?}"
+        );
     }
 }

@@ -37,6 +37,7 @@ import init, {
   public_key_of,
   qr_svg,
   rotated_away,
+  server_card,
   suggest_name,
   vault_key,
   vault_open,
@@ -429,15 +430,147 @@ type EngineEvent =
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
   | { type: "memberKeysChanged"; old: string; new: string }
+  | { type: "callTicket"; channel: number; via: string; redeem: string }
   | CallEvent;
 
-/// Hands a call's event to the page, which holds LiveKit's room.
+/// Hands a call's event to the page, which holds LiveKit's room; a ticket
+/// for a call held on another server is redeemed there first.
 function callEvent(where: string, event: EngineEvent): boolean {
   if (event.type === "callToken" || event.type === "callKeys" || event.type === "callUnentitled" || event.type === "callLeft") {
+    if (event.type === "callLeft") callRetried.delete(`${where}#${event.channel}`);
     postMessage({ type: "call", where, event } satisfies Push);
     return true;
   }
+  if (event.type === "callTicket") {
+    void redeemTicket(where, event);
+    return true;
+  }
   return false;
+}
+
+// -- Choosing a call's server -------------------------------------------------
+
+/// Whether a conversation's call may run on a server nearer its callers
+/// than its host (`VITE_COMVOIP_CALL_CHOICE=1` when building the app).
+const CHOOSE_CALL_SERVER = import.meta.env.VITE_COMVOIP_CALL_CHOICE === "1";
+/// Round trips timed per server; the median counts.
+const PROBES = 5;
+/// The whole of a server's card and probes, and a ticket's redeem.
+const CALL_SERVER_TIMEOUT_MS = 3_000;
+/// How much nearer another server must be than the conversation's host
+/// for the call to go there: within it, the host serves as before.
+const CALL_SERVER_MARGIN_MS = 10;
+
+/// Calls whose ticket was refused once and were asked for again at their
+/// host, by `where#channel`.
+const callRetried = new Set<string>();
+
+/// The median of `PROBES` round trips to `origin`, after reading its card
+/// over the same connection; null when it doesn't run calls for others,
+/// or doesn't answer within the time allowed.
+async function callServerRoundTrip(origin: string, domain: string): Promise<number | null> {
+  const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+  try {
+    const card = await fetch(`${origin}/.well-known/comvoip/server`, { signal });
+    if (!card.ok) return null;
+    const read = JSON.parse(server_card(new Uint8Array(await card.arrayBuffer()))) as { domain: string; calls: boolean };
+    if (read.domain !== domain || !read.calls) return null;
+    const times: number[] = [];
+    for (let i = 0; i < PROBES; i++) {
+      const start = performance.now();
+      const probe = await fetch(`${origin}/v1/probe`, { cache: "no-store", signal });
+      if (probe.status !== 204) return null;
+      times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    return times[Math.floor(times.length / 2)];
+  } catch {
+    return null;
+  }
+}
+
+/// The server whose LiveKit `channel`'s call at `where` should use, by
+/// this device's round trips: the conversation's host, or the home of its
+/// members that serves every one of them and answers sooner by more than
+/// the margin. A call under way, or a community's, stays with its host,
+/// which names the server it already uses.
+async function chooseCallServer(where: string, channel: number): Promise<string> {
+  const space = where.includes("/") ? findSpace(where) : null;
+  const host = space?.host ?? where;
+  const hub = serverName(host);
+  const view = space?.screen.view;
+  if (!CHOOSE_CALL_SERVER || !view?.community) return hub;
+  if (view.community.channels.find((c) => c.id === channel)?.voice.length) return hub;
+  const members = view.community.members;
+  /// Whether `domain` serves `member`: its home, or a member of the
+  /// community there, as this device's copy of that community's log says.
+  const serves = (domain: string, member: { id: string; address: string }) => {
+    if (domainOf(member.address) === domain) return true;
+    const there = [...conns.values()].find((c) => serverName(c.host) === domain);
+    return there?.screen.view?.community?.members.some((m) => m.id === member.id) ?? false;
+  };
+  const homes = new Set(members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== hub));
+  const candidates = [...homes].filter((home) => members.every((m) => serves(home, m)));
+  if (candidates.length === 0) return hub;
+  const [atHub, ...elsewhere] = await Promise.all([
+    callServerRoundTrip(originOf(host), hub),
+    ...candidates.map((home) => callServerRoundTrip(originOf(home), home)),
+  ]);
+  let best: { domain: string; ms: number } | null = null;
+  candidates.forEach((domain, i) => {
+    const ms = elsewhere[i];
+    if (ms !== null && (best === null || ms < best.ms)) best = { domain, ms };
+  });
+  const chosen = best as { domain: string; ms: number } | null;
+  if (!chosen) return hub;
+  if (atHub !== null && chosen.ms + CALL_SERVER_MARGIN_MS >= atHub) return hub;
+  return chosen.domain;
+}
+
+/// Presents a call's ticket at the server holding the call and hands its
+/// LiveKit token to the page. Refused there, the call is asked for once
+/// more at its host, which may name its own LiveKit; refused again, it
+/// ends with the reason.
+async function redeemTicket(where: string, event: { channel: number; via: string; redeem: string }) {
+  const key = `${where}#${event.channel}`;
+  const end = (message: string) => {
+    callRetried.delete(key);
+    const sending = sessionOf(where);
+    sending?.session.leave_call(event.channel, Date.now());
+    sending?.flush();
+    postMessage({ type: "call", where, event: { type: "callLeft", channel: event.channel, message } } satisfies Push);
+  };
+  const again = (message: string) => {
+    const sending = sessionOf(where);
+    if (callRetried.has(key) || !sending) return end(message);
+    callRetried.add(key);
+    sending.session.join_call(event.channel, serverName(sending.host), Date.now());
+    sending.flush();
+  };
+  let response: Response;
+  try {
+    response = await fetch(`${originOf(event.via)}/v1/calls/ticket`, {
+      method: "POST",
+      headers: { "content-type": "application/x-protobuf" },
+      body: unb64(event.redeem) as BufferSource,
+      signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+    });
+  } catch {
+    return again(`This call is on ${event.via}, which can't be reached right now.`);
+  }
+  if (!response.ok) {
+    const refusal = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
+    const message = refusal?.message ?? `${event.via} answered ${response.status}.`;
+    if (refusal?.code === "TICKET_NOT_SERVED" || refusal?.code === "UNAVAILABLE") return again(message);
+    return end(message);
+  }
+  const token = (await response.json()) as { livekit_url: string; token: string; room: string };
+  callRetried.delete(key);
+  postMessage({
+    type: "call",
+    where,
+    event: { type: "callToken", channel: event.channel, url: token.livekit_url, token: token.token, room: token.room },
+  } satisfies Push);
 }
 
 function handle(c: Conn, events: EngineEvent[]) {
@@ -3348,11 +3481,14 @@ async function serve(request: Request): Promise<unknown> {
     case "joinCall":
     case "callRoom":
     case "leaveCall": {
+      // Measured before the session is read, since measuring takes round
+      // trips.
+      const via = request.op === "joinCall" ? await chooseCallServer(request.where, request.channel) : "";
       const c = conns.get(request.where);
       const s = c ? null : findSpace(request.where);
       const session = c ? c.session : s?.session;
       if (!session) throw new Problem("Not connected yet. Try again in a moment.");
-      if (request.op === "joinCall") session.join_call(request.channel, Date.now());
+      if (request.op === "joinCall") session.join_call(request.channel, via, Date.now());
       else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else session.leave_call(request.channel, Date.now());
       if (c) after(c);

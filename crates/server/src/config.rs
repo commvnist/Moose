@@ -45,6 +45,16 @@ pub struct Config {
     pub valkey_url: Option<String>,
     /// The call service. Unset, calls are unavailable and text works.
     pub livekit: Option<LiveKitConfig>,
+    /// Whether calls may run on another server's call service, and this
+    /// one's on others' behalf (`COMVOIP_FEDERATED_CALLS`, default off):
+    /// off, every call of this server's spaces uses its own LiveKit, and
+    /// no other server's ticket is redeemed here.
+    pub federated_calls: bool,
+    /// For tests and development only: where to reach named servers
+    /// (`COMVOIP_PEER_ORIGINS`, as `domain=http://127.0.0.1:8092,...`),
+    /// instead of `https://{domain}` at a public address. Empty in any
+    /// deployment.
+    pub peer_origins: std::collections::BTreeMap<Host, Url>,
     /// Where attachments' sealed bytes are kept. Defaults to
     /// `/var/lib/comvoip/media`, where the image makes it.
     pub media_dir: std::path::PathBuf,
@@ -137,6 +147,8 @@ impl Config {
             .into();
         let valkey_url = lookup("COMVOIP_VALKEY_URL").filter(|url| !url.is_empty());
         let livekit = livekit(&lookup)?;
+        let federated_calls = switch(&lookup, "COMVOIP_FEDERATED_CALLS", false)?;
+        let peer_origins = peer_origins(&lookup)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| "/var/lib/comvoip/media".into())
@@ -158,6 +170,8 @@ impl Config {
             max_file_mb,
             media_max_gb,
             livekit,
+            federated_calls,
+            peer_origins,
             valkey_url,
             web_origin,
             web_dir,
@@ -172,6 +186,52 @@ impl Config {
             group_mode,
         })
     }
+}
+
+/// `true`/`1` or `false`/`0`, or `default` when unset or empty.
+fn switch(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: bool,
+) -> Result<bool, ConfigError> {
+    match lookup(name).as_deref() {
+        None | Some("") => Ok(default),
+        Some("true") | Some("1") => Ok(true),
+        Some("false") | Some("0") => Ok(false),
+        Some(other) => Err(ConfigError::Invalid(
+            name,
+            format!("{other:?} is not true or false"),
+        )),
+    }
+}
+
+/// `domain=origin` pairs, comma-separated: each domain a server name, each
+/// origin an `http://` or `https://` address with no path.
+fn peer_origins(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<std::collections::BTreeMap<Host, Url>, ConfigError> {
+    const NAME: &str = "COMVOIP_PEER_ORIGINS";
+    let mut origins = std::collections::BTreeMap::new();
+    let Some(value) = lookup(NAME) else {
+        return Ok(origins);
+    };
+    for pair in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let invalid = |why: String| ConfigError::Invalid(NAME, format!("{pair:?}: {why}"));
+        let (domain, origin) = pair
+            .split_once('=')
+            .ok_or_else(|| invalid("not domain=origin".into()))?;
+        let domain = Host::parse(domain).map_err(|e| invalid(e.to_string()))?;
+        let origin = Url::parse(origin).map_err(|e| invalid(e.to_string()))?;
+        if !matches!(origin.scheme(), "http" | "https")
+            || origin.host_str().is_none()
+            || origin.path() != "/"
+            || origin.query().is_some()
+        {
+            return Err(invalid("the origin must be http(s)://host[:port]".into()));
+        }
+        origins.insert(domain, origin);
+    }
+    Ok(origins)
 }
 
 /// A whole number above 0, or `default` when unset or empty.
@@ -268,6 +328,8 @@ mod tests {
         assert!(!config.behind_proxy);
         assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
         assert!(config.livekit.is_none());
+        assert!(!config.federated_calls);
+        assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);
         assert_eq!(config.media_dir.to_str(), Some("/var/lib/comvoip/media"));
@@ -353,6 +415,64 @@ mod tests {
             err.to_string()
                 .starts_with("COMVOIP_LIVEKIT_API_SECRET is invalid")
         );
+    }
+
+    #[test]
+    fn federated_calls_turn_off_and_peer_origins_name_a_server_and_its_origin() {
+        let with = |pairs: &[(&'static str, &'static str)]| {
+            let mut all = vec![
+                ("COMVOIP_DOMAIN", "a.example"),
+                ("COMVOIP_DATABASE_URL", "postgres://x"),
+            ];
+            all.extend_from_slice(pairs);
+            Config::from_lookup(lookup(&all))
+        };
+        assert!(
+            !with(&[("COMVOIP_FEDERATED_CALLS", "false")])
+                .unwrap()
+                .federated_calls
+        );
+        assert!(
+            with(&[("COMVOIP_FEDERATED_CALLS", "1")])
+                .unwrap()
+                .federated_calls
+        );
+        let err = with(&[("COMVOIP_FEDERATED_CALLS", "maybe")]).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("COMVOIP_FEDERATED_CALLS is invalid")
+        );
+
+        let config = with(&[(
+            "COMVOIP_PEER_ORIGINS",
+            "B.example=http://127.0.0.1:8092, c.example=https://c.example:8443",
+        )])
+        .unwrap();
+        let origins: Vec<(String, String)> = config
+            .peer_origins
+            .iter()
+            .map(|(d, o)| (d.to_string(), o.to_string()))
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                ("b.example".into(), "http://127.0.0.1:8092/".into()),
+                ("c.example".into(), "https://c.example:8443/".into()),
+            ]
+        );
+        for wrong in [
+            "b.example",
+            "b.example=ftp://b.example",
+            "b.example=http://b.example/path",
+            "not a domain=http://b.example",
+        ] {
+            let err = with(&[("COMVOIP_PEER_ORIGINS", wrong)]).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("COMVOIP_PEER_ORIGINS is invalid"),
+                "{wrong}: {err}"
+            );
+        }
     }
 
     #[test]

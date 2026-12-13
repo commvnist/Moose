@@ -874,12 +874,19 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        // A call group's commits are deleted when LiveKit reads its call
-        // ended; without LiveKit there is no call to end.
-        Request::SubmitCommit(c) if c.call && !app.calls.available() => {
-            to.failure(id, crate::calls::Calls::unavailable().into())
-        }
         Request::SubmitCommit(c) => {
+            // A call group's commits are deleted when the call is read as
+            // ended; without LiveKit, only a call held on another server
+            // has an end to read.
+            if c.call
+                && !app.calls.available()
+                && !app
+                    .calls
+                    .held_elsewhere(app, community.space(), c.channel)
+                    .await
+            {
+                return to.failure(id, crate::calls::Calls::unavailable().into());
+            }
             match app
                 .delivery
                 .submit_commit(community, session, &c, now_seconds())
@@ -986,16 +993,39 @@ async fn handle(
             match app
                 .calls
                 .join(
+                    app,
                     community,
                     &session.identity,
                     &session.device,
                     j.channel,
+                    &j.via,
                     now_seconds(),
                 )
                 .await
             {
-                Ok(token) => to.reply(id, Reply::VoiceToken(token)),
+                Ok(crate::calls::Admission::Token(token)) => to.reply(id, Reply::VoiceToken(token)),
+                Ok(crate::calls::Admission::Ticket(ticket)) => {
+                    to.reply(id, Reply::CallTicket(ticket))
+                }
                 Err(e) => to.error(id, &e, "join voice refused"),
+            }
+        }
+        Request::CallPresence(p) => {
+            match app
+                .calls
+                .presence(
+                    app,
+                    community,
+                    &session.identity,
+                    &session.device,
+                    p.channel,
+                    p.here,
+                    now_seconds(),
+                )
+                .await
+            {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(e) => to.error(id, &e, "call presence refused"),
             }
         }
         Request::GetVoice(_) => {
