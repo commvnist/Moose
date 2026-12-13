@@ -121,6 +121,9 @@ export type Request =
   /// Moves conversation `key` to `to`, a server one of its members calls
   /// home: copied there, then followed by every member's app.
   | { op: "moveConversation"; key: string; to: string }
+  /// Turns the copies of conversation `key` that its members' home servers
+  /// keep on or off, for every member.
+  | { op: "setReplicas"; key: string; on: boolean }
   /// Shows the messages this device kept of `channel` before those shown.
   | { op: "earlier"; channel: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
@@ -237,6 +240,8 @@ export interface View {
   member: boolean;
   /// Was a member and was removed (or left).
   removed: boolean;
+  /// Read from a replica, read-only, while its hub can't be reached.
+  reading: boolean;
   community: {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.
@@ -249,6 +254,8 @@ export interface View {
     bans: { id: string; name?: string | null; reason: string }[];
     /// Hex identities the log holds an invite bound to.
     invited: string[];
+    /// A conversation's members' home servers keep copies of it.
+    replicasOnHomes: boolean;
     /// This member's permissions across the community.
     permissions: number;
     /// `channel`: one overwrites can change.
@@ -433,6 +440,15 @@ export interface ConversationScreen {
   /// its members' homes.
   host: string;
   moveTo: string[];
+  /// Its members' homes but the server it is on: the servers that may
+  /// keep copies of it.
+  homes: string[];
+  /// This account's home keeps a copy of it, read while its server can't
+  /// be reached.
+  keptAtHome: boolean;
+  /// While its server (this name) can't be reached: its history is read
+  /// from the copy this account's home keeps, and nothing can be sent.
+  reading: string | null;
 }
 
 export interface HomeScreen {

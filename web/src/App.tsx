@@ -1853,11 +1853,33 @@ function GoneBanner({
 }
 
 /// Which server a conversation is on, and moving it to the home of one of
-/// its members, where everyone's app follows it.
-function MoveConversation({ conversation, host, moveTo }: { conversation: string; host: string; moveTo: string[] }) {
+/// its members, where everyone's app follows it; whether its members'
+/// homes keep copies of it (`copies`, null where none could; `keptAtHome`
+/// once this account's does), which any member turns on or off for all.
+function MoveConversation({
+  conversation,
+  host,
+  moveTo,
+  copies,
+  keptAtHome,
+}: {
+  conversation: string;
+  host: string;
+  moveTo: string[];
+  copies: boolean | null;
+  keptAtHome: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const setCopies = (on: boolean) => {
+    setBusy("copies");
+    setError(null);
+    client
+      .request({ op: "setReplicas", key: conversation, on })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
   const move = (to: string) => {
     setBusy(to);
     setError(null);
@@ -1870,7 +1892,26 @@ function MoveConversation({ conversation, host, moveTo }: { conversation: string
   return (
     <div className="banner" role="region" aria-label="Conversation's server">
       <p>This conversation is on {host}.</p>
-      {!open && (
+      {copies === true && (
+        <div className="row">
+          <p>
+            {keptAtHome ? "Your home server keeps a copy" : "Its members' home servers keep copies"} of its history, so it can be
+            read while {host} is down.
+          </p>
+          <button disabled={busy !== null} onClick={() => setCopies(false)}>
+            Stop keeping copies
+          </button>
+        </div>
+      )}
+      {copies === false && (
+        <div className="row">
+          <p>Its history depends on {host} alone: no member's home server keeps a copy.</p>
+          <button disabled={busy !== null} onClick={() => setCopies(true)}>
+            Keep copies on members' servers
+          </button>
+        </div>
+      )}
+      {!open && moveTo.length > 0 && (
         <div className="row">
           <button onClick={() => setOpen(true)}>Move it…</button>
         </div>
@@ -2103,9 +2144,9 @@ function Conversation({
   title?: string;
   /// A conversation's call under way.
   call?: ConversationCall | null;
-  /// Its server is gone, or another conversation replaced it: what this
-  /// device kept is shown, and nothing can be sent.
-  readOnly?: "gone" | "replaced" | null;
+  /// Its server is gone, or can't be reached (its history is read from a
+  /// copy), or another conversation replaced it: nothing can be sent.
+  readOnly?: "gone" | "reading" | "replaced" | null;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -2344,7 +2385,9 @@ function Conversation({
               ? "Read-only: a new conversation replaced it"
               : readOnly === "gone"
                 ? "Read-only: its server is gone"
-                : channel.canSend
+                : readOnly === "reading"
+                  ? "Read-only: its server can't be reached"
+                  : channel.canSend
                 ? `Message ${title ?? `#${channel.name}`}`
                 : "You can't send messages here"
           }
@@ -2685,8 +2728,21 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
-        {open && !open.gone && open.moveTo.length > 0 && (
-          <MoveConversation key={open.key} conversation={open.key} host={open.host} moveTo={open.moveTo} />
+        {open?.reading && !open.gone && (
+          <div className="banner" role="status">
+            {open.reading} can't be reached, so this is the history your home server keeps. Nothing can be sent until{" "}
+            {open.reading} is back.
+          </div>
+        )}
+        {open && !open.gone && (open.moveTo.length > 0 || open.homes.length > 0) && (
+          <MoveConversation
+            key={open.key}
+            conversation={open.key}
+            host={open.host}
+            moveTo={open.moveTo}
+            copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
+            keptAtHome={open.keptAtHome}
+          />
         )}
         {open ? (
           <ConversationPane
@@ -2726,7 +2782,9 @@ function ConversationPane({
     <Conversation
       key={conversation.key}
       channel={plain}
-      readOnly={conversation.replaced ? "replaced" : conversation.gone ? "gone" : null}
+      readOnly={
+        conversation.replaced ? "replaced" : conversation.gone ? "gone" : conversation.reading ? "reading" : null
+      }
       screen={conversation}
       where={conversation.key}
       members={members}

@@ -246,12 +246,18 @@ interface Space {
   session: Session | null;
   restored: boolean;
   wakeTimer: ReturnType<typeof setTimeout> | null;
-  screen: Omit<ConversationScreen, "name" | "kind" | "connection" | "gone" | "replaced" | "host" | "moveTo"> & { failures: number };
+  screen: Omit<
+    ConversationScreen,
+    "name" | "kind" | "connection" | "gone" | "replaced" | "host" | "moveTo" | "homes" | "keptAtHome" | "reading"
+  > & { failures: number };
   unread: boolean;
   keptFor: Session | null;
   dropped: Set<string>;
   /// A move of this conversation signed and not yet landed or refused.
   moving: ((refused: { message: string; again: boolean } | null) => void) | null;
+  /// Read from the replica at `host` (its connection's) while its hub,
+  /// this host and space, can't be reached.
+  reading: { host: string; space: string } | null;
 }
 
 const conns = new Map<string, Conn>();
@@ -366,6 +372,7 @@ function connect(c: Conn) {
       setConnection(c, "offline");
     }
     if (c.closed || c.halted) return;
+    readReplicasLater(c);
     // Back off, with jitter, so a restarted server isn't met by every
     // client at once.
     const wait = c.backoff * (0.5 + Math.random());
@@ -432,6 +439,8 @@ type EngineEvent =
   | { type: "moved"; domain: string; space: string }
   | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
   | { type: "moveRefused"; message: string; again: boolean }
+  | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
+  | { type: "replicaRefused"; from: string; space: string; message: string }
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
@@ -632,6 +641,7 @@ function handle(c: Conn, events: EngineEvent[]) {
           void persist();
         }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
+        backToHub(c);
         if (c.host === saved?.home) {
           void syncInbox();
           void startDms();
@@ -644,6 +654,10 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "moveProgress":
       case "moveRefused":
         c.moving.shift()?.(event);
+        break;
+      case "replicaProgress":
+      case "replicaRefused":
+        replicaAnswered(c, event);
         break;
       case "spaceRefused":
         c.creating.shift()?.reject(new Problem(event.message));
@@ -1312,7 +1326,8 @@ function spaceKey(host: string, space: string): string {
 }
 
 function findSpace(key: string): Space | null {
-  return conns.get(hostOf(key))?.spaces.get(key) ?? null;
+  const replica = saved?.spaces[key]?.replica;
+  return conns.get(hostOf(key))?.spaces.get(key) ?? (replica && conns.get(replica.host)?.spaces.get(key)) ?? null;
 }
 
 /// Starts the session of conversation `key` from what this device keeps.
@@ -1346,6 +1361,7 @@ function openSpace(key: string) {
     keptFor: null,
     dropped: new Set(),
     moving: null,
+    reading: null,
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? restore(kept.snapshot, host) : null, kept.intent);
@@ -1499,6 +1515,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if (!changed || !s.session || !saved || !kept) return;
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
   showKept(s.key, s);
+  askReplica(s);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept.intent) {
     kept.intent = null;
@@ -1666,8 +1683,11 @@ function homeScreen(): HomeScreen | null {
       connection: conns.get(s.host)?.screen.connection ?? "offline",
       replaced: shown.replaced === true,
       gone: isGone(shown),
-      host: serverName(s.host),
-      moveTo: moveCandidates(s),
+      host: serverName(s.reading?.host ?? s.host),
+      moveTo: s.reading ? [] : moveCandidates(s),
+      homes: s.reading ? [] : otherHomes(s),
+      keptAtHome: saved.spaces[s.key]?.replica !== undefined,
+      reading: s.reading ? serverName(s.reading.host) : null,
     };
   }
   return {
@@ -2094,7 +2114,11 @@ const OFFER_MOVES = import.meta.env.VITE_COMVOIP_HUB_MOVES !== "0";
 /// The servers conversation `s` may move to: its members' homes, but the
 /// one it is on.
 function moveCandidates(s: Space): string[] {
-  if (!OFFER_MOVES) return [];
+  return OFFER_MOVES ? otherHomes(s) : [];
+}
+
+/// The homes of conversation `s`'s members but the server it is on.
+function otherHomes(s: Space): string[] {
   const members = s.screen.view?.community?.members ?? [];
   const here = serverName(s.host);
   const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== here);
@@ -2127,6 +2151,7 @@ function followMove(from: Conn, s: Space, domain: string, space: string) {
   from.spaces.delete(s.key);
   s.host = host;
   s.space = space;
+  s.reading = null;
   const to = connFor(host);
   to.spaces.set(s.key, s);
   s.moving?.(null);
@@ -2213,6 +2238,122 @@ async function moveConversation(key: string, to: string) {
 /// its log moved it to.
 function hostOf(key: string): string {
   return saved?.spaces[key]?.at?.host ?? key.slice(0, key.lastIndexOf("/"));
+}
+
+// -- Replicas on members' homes -----------------------------------------------------
+
+/// How often this account's home is asked again to keep a conversation's
+/// replica: asking again restarts one it dropped (its setting turned off
+/// and on again, say).
+const REPLICA_ASK_MS = 10 * 60 * 1000;
+/// How long a conversation's server stays unreachable before its history
+/// is read from the replica: a dropped connection is usually back sooner.
+const READ_REPLICA_AFTER_MS = 5_000;
+/// When each conversation's replica was last asked for, by key.
+const replicaAsked = new Map<string, number>();
+
+/// Asks this account's home to keep a replica of conversation `s` while
+/// it is hosted on another server and its log keeps copies on homes;
+/// forgets the replica once the log turns them off.
+function askReplica(s: Space, again = false) {
+  const kept = saved?.spaces[s.key];
+  const view = s.screen.view;
+  const root = view?.community?.root;
+  if (!saved || !kept || !root || !view.member || s.reading || s.host === saved.home) return;
+  if (!view.community!.replicasOnHomes) {
+    if (kept.replica) {
+      delete kept.replica;
+      void persist();
+    }
+    return;
+  }
+  const home = conns.get(saved.home);
+  const asked = replicaAsked.get(s.key);
+  if (!home?.signedIn || !home.session || (!again && asked !== undefined && Date.now() - asked < REPLICA_ASK_MS)) return;
+  replicaAsked.set(s.key, Date.now());
+  home.session.ask_replica(serverName(s.host), s.space, root, Date.now());
+  after(home);
+}
+
+/// The home's answer to `askReplica`: the replica is kept once complete,
+/// asked for again while it is copied, and forgotten if refused.
+function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>) {
+  if (!saved) return;
+  const s = [...conns.values()]
+    .flatMap((c) => [...c.spaces.values()])
+    .find((x) => !x.reading && serverName(x.host) === event.from && x.space === event.space);
+  const kept = s && saved.spaces[s.key];
+  if (!s || !kept) return;
+  if (event.type === "replicaRefused" || event.stage === "hub") {
+    if (kept.replica) {
+      delete kept.replica;
+      void persist();
+    }
+  } else if (event.stage === "copying") {
+    setTimeout(() => askReplica(s, true), 2_000);
+  } else if (kept.replica?.host !== home.host || kept.replica.space !== event.to) {
+    kept.replica = { host: home.host, space: event.to };
+    void persist();
+    push();
+  }
+}
+
+/// Once `c` has stayed unreachable a while, reads each conversation it
+/// hosts from this account's home's replica of it, read-only.
+function readReplicasLater(c: Conn) {
+  setTimeout(() => {
+    if (c.signedIn || c.closed) return;
+    for (const s of [...c.spaces.values()]) readReplica(c, s);
+  }, READ_REPLICA_AFTER_MS);
+}
+
+function readReplica(hub: Conn, s: Space) {
+  const replica = saved?.spaces[s.key]?.replica;
+  if (!replica || !s.session || s.reading || s.moving) return;
+  try {
+    s.session.read_at(serverName(replica.host), replica.space);
+  } catch {
+    return;
+  }
+  hub.spaces.delete(s.key);
+  s.reading = { host: s.host, space: s.space };
+  s.host = replica.host;
+  s.space = replica.space;
+  const home = connFor(replica.host);
+  home.spaces.set(s.key, s);
+  if (home.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(home, s);
+  }
+  push();
+}
+
+/// `hub` signed in again: the conversations read from replicas meanwhile
+/// return to it.
+function backToHub(hub: Conn) {
+  for (const c of [...conns.values()]) {
+    for (const s of [...c.spaces.values()]) {
+      if (s.reading?.host !== hub.host || !s.session?.back_to_hub()) continue;
+      c.spaces.delete(s.key);
+      s.host = s.reading.host;
+      s.space = s.reading.space;
+      s.reading = null;
+      hub.spaces.set(s.key, s);
+      s.session.open_space(Date.now());
+      afterSpace(hub, s);
+    }
+  }
+  push();
+}
+
+/// Turns copies of conversation `key` on its members' homes on or off.
+function setReplicas(key: string, on: boolean) {
+  const s = findSpace(key);
+  if (!s?.session || s.reading) throw new Problem("Open the conversation first.");
+  if (!s.session.set_replicas_on_homes(on, Date.now())) {
+    throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
+  }
+  afterSpace(conns.get(s.host)!, s);
 }
 
 /// Takes conversation `key` off the shared list, and off this device with
@@ -4162,6 +4303,11 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "moveConversation": {
       await moveConversation(request.key, request.to);
+      push();
+      return null;
+    }
+    case "setReplicas": {
+      setReplicas(request.key, request.on);
       push();
       return null;
     }

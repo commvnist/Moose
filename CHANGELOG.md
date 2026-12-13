@@ -8,6 +8,17 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
+- **Read a conversation while its server is down.** Each member's home
+  server keeps a copy of the conversations hosted elsewhere that the
+  member is in, copied from the server hosting it and followed within
+  seconds. When the server hosting a conversation can't be reached, the
+  app reads its history through the member's home, read-only, and returns
+  to the conversation's server once it is back. Copies hold only encrypted messages, and the
+  apps check everything read from them as they do from the conversation's
+  own server. Any member can turn copies off for a conversation ("Stop
+  keeping copies"); its history then depends on its own server alone, and
+  the homes delete theirs. Operators can turn this off with
+  `COMVOIP_REPLICAS=false`.
 - **Move a conversation to another server.** Any member can move a
   conversation to the home server of one of its members, for example
   when the server hosting it is slow for them: open the conversation and
