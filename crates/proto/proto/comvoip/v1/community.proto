@@ -239,7 +239,7 @@ message UpdateIdentity {
 message HubMove {
   uint64 space = 1;          // the space's id at `to_domain`, never 0
   string to_domain = 2;      // as the new hub's card and addresses name it
-  MoveReason reason = 3;     // MANUAL only, for now
+  MoveReason reason = 3;     // MANUAL or PLACEMENT; FAILOVER is not taken yet
   uint64 base_sequence = 4;  // the entry it builds on: its own sequence less one
   repeated Signed reachability = 5; // none, for now (failover)
 }

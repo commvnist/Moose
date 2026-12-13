@@ -1296,8 +1296,13 @@ impl Community {
                 if c.base_sequence.checked_add(1) != Some(cx.sequence) {
                     return Err(EntryError::Invalid("a move builds on the entry before it"));
                 }
-                if c.reason != pb::MoveReason::Manual as i32 || !c.reachability.is_empty() {
-                    return Err(EntryError::Invalid("only a move made by hand is taken"));
+                // A failover (with reachability reports) is not taken yet.
+                let by_hand_or_placement = c.reason == pb::MoveReason::Manual as i32
+                    || c.reason == pb::MoveReason::Placement as i32;
+                if !by_hand_or_placement || !c.reachability.is_empty() {
+                    return Err(EntryError::Invalid(
+                        "only a move made by hand or by placement is taken",
+                    ));
                 }
                 let domain = Host::parse(&c.to_domain)
                     .map_err(|_| EntryError::Invalid("a move names a server by its domain"))?;
