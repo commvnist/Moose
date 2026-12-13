@@ -858,6 +858,49 @@ impl Session {
         self.engine.move_to(domain, space).map_err(err)
     }
 
+    /// Asks this server (a space 0 session) to keep a replica of the
+    /// conversation `space` hosted at `from`, whose founding entry's hash
+    /// is `root` (base64url); `replicaProgress` events say how far it got,
+    /// `replicaRefused` why it keeps none.
+    pub fn ask_replica(
+        &mut self,
+        from: &str,
+        space: &str,
+        root: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        let root: [u8; 32] = unb64(root)?
+            .try_into()
+            .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
+        self.engine.ask_replica(from, space, root, now_ms as u64);
+        Ok(())
+    }
+
+    /// Reads this conversation from its replica `space` on `domain` while
+    /// its hub can't be reached, read-only: open it on that server's
+    /// connection next; `back_to_hub` returns.
+    pub fn read_at(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        self.engine.read_at(domain, space).map_err(err)
+    }
+
+    /// Stops reading a replica: open the conversation on its hub's
+    /// connection next. False when not reading one.
+    pub fn back_to_hub(&mut self) -> bool {
+        self.engine.back_to_hub()
+    }
+
+    /// Signs the change that turns copies of this conversation on its
+    /// members' homes on or off.
+    pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: f64) -> bool {
+        self.engine.set_replicas_on_homes(on, now_ms as u64)
+    }
+
     /// The founding entry's hash of this session's log (base64url), once
     /// it has one.
     pub fn root_hash(&self) -> Option<String> {
@@ -1268,6 +1311,7 @@ impl Session {
                     .filter(|i| !i.revoked)
                     .filter_map(|i| i.invitee.as_ref().map(hex))
                     .collect::<Vec<_>>(),
+                "replicasOnHomes": c.replicas_on_homes,
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
             })
@@ -1276,6 +1320,7 @@ impl Session {
             "me": hex(&me),
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
+            "reading": self.engine.is_reading(),
             "community": community,
         })
         .to_string()
@@ -1391,6 +1436,32 @@ fn event_json(event: &Event) -> Value {
                 MoveStage::Moved => "moved",
             },
             "to": to.to_string(),
+        }),
+        Event::ReplicaProgress {
+            from,
+            space,
+            stage,
+            to,
+        } => json!({
+            "type": "replicaProgress",
+            "from": from,
+            "space": space.to_string(),
+            "stage": match stage {
+                MoveStage::Copying => "copying",
+                MoveStage::Ready => "ready",
+                MoveStage::Moved => "hub",
+            },
+            "to": to.to_string(),
+        }),
+        Event::ReplicaRefused {
+            from,
+            space,
+            message,
+        } => json!({
+            "type": "replicaRefused",
+            "from": from,
+            "space": space.to_string(),
+            "message": message,
         }),
         Event::MoveRefused { message, again } => {
             json!({"type": "moveRefused", "message": message, "again": again})

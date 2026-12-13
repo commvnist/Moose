@@ -5053,3 +5053,128 @@ async fn a_move_signed_by_anyone_but_a_member_is_followed_by_no_one() {
     assert_eq!(after.hub, None);
     assert_eq!(after.head_sequence, c.head_sequence);
 }
+
+// -- Replicas ---------------------------------------------------------------------
+
+/// Bob's device misses two texts of a conversation hosted at a.example;
+/// his home, b.example, keeps a replica, altered there in one of them.
+/// Once a.example stops, Bob reads through his home: the text left alone
+/// shows, the altered one never does, and nothing can be sent.
+#[tokio::test]
+async fn history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it() {
+    let (mut all, _alice, mut alice_a, bob, mut bob_a, space, chat) =
+        conversation_across_homes().await;
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "one", now);
+    alongside(&mut alice_a, bob_a.text_in(space, chat, "one")).await;
+
+    // Bob's device goes away before the next two.
+    let mut engine = bob_a.take_space(space);
+    drop(bob_a);
+    let mut sent = Vec::new();
+    for body in ["two", "three"] {
+        let now = alice_a.clock();
+        alice_a.in_space(space).send_text(chat, body, now);
+        sent.push(alice_a.text_in(space, chat, body).await.id);
+    }
+
+    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
+    make_home_account(&all[1], &bob, "bob").await;
+    let root = engine.root_hash().unwrap();
+    let replica = loop {
+        let now = bob_b.clock();
+        bob_b.engine.ask_replica(HOME_A, space, root, now);
+        let progress = bob_b
+            .until(|e| {
+                matches!(
+                    e,
+                    Event::ReplicaProgress { .. } | Event::ReplicaRefused { .. }
+                )
+            })
+            .await;
+        match progress {
+            Event::ReplicaProgress {
+                stage: comvoip_client::MoveStage::Ready,
+                to,
+                ..
+            } => break to,
+            Event::ReplicaProgress { .. } => bob_b.run_for(Duration::from_millis(200)).await,
+            refused => panic!("{refused:?}"),
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+        )
+        .bind(replica as i64)
+        .bind(sent[1] as i64)
+        .fetch_one(&all[1].pool)
+        .await
+        .unwrap();
+        if held {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replica didn't follow"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    sqlx::query(
+        "UPDATE messages SET envelope = set_byte(envelope, length(envelope) - 1,
+           get_byte(envelope, length(envelope) - 1) # 1) WHERE space = $1 AND id = $2",
+    )
+    .bind(replica as i64)
+    .bind(sent[1] as i64)
+    .execute(&all[1].pool)
+    .await
+    .unwrap();
+    let _ = all[0].stop.take().unwrap().send(());
+    all[0].task.abort();
+
+    engine.read_at(HOME_B, replica).unwrap();
+    engine.open_space(bob_b.clock());
+    bob_b.spaces.push(engine);
+    let two = bob_b.text_in(replica, chat, "two").await;
+    assert!(two.history && two.id == sent[0], "{two:?}");
+    bob_b.run_for(Duration::from_secs(1)).await;
+    let texts: Vec<&str> = bob_b
+        .space_events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Message(m) => Some(m.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.is_empty(),
+        "only what its group opens shows: {texts:?}"
+    );
+
+    let now = bob_b.clock();
+    bob_b.in_space(replica).send_text(chat, "hello?", now);
+    let failed = bob_b
+        .until_in(replica, |e| matches!(e, Event::Failed { .. }))
+        .await;
+    assert!(
+        matches!(&failed, Event::Failed { message, .. } if message.contains("can't be reached")),
+        "{failed:?}"
+    );
+    // A change, too, fails at once rather than going unanswered.
+    bob_b.space_events.clear();
+    let now = bob_b.clock();
+    let off = Change::ReplicaSet(pb::ReplicaSet {
+        add: vec![],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    assert!(!bob_b.in_space(replica).change(off, now));
+    let failed = bob_b
+        .until_in(replica, |e| matches!(e, Event::Failed { .. }))
+        .await;
+    assert!(
+        matches!(&failed, Event::Failed { message, .. } if message.contains("can't be reached")),
+        "{failed:?}"
+    );
+}

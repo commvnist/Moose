@@ -148,6 +148,8 @@ fn replaces(channel: Id, commit: &pb::GroupCommit) -> bool {
         .is_some_and(|((c, start), epoch)| c == channel && start == commit.epoch && epoch == 0)
 }
 
+/// A text or change sent while reading a replica ([`Engine::read_at`]).
+const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -253,6 +255,22 @@ pub enum Event {
         space: u64,
         stage: MoveStage,
         to: u64,
+    },
+    /// How far this server's replica of the conversation `space` at
+    /// `from` has got ([`Engine::ask_replica`]); `to` is its space here.
+    /// `Moved` when the conversation is hosted here: nothing to keep.
+    ReplicaProgress {
+        from: String,
+        space: u64,
+        stage: MoveStage,
+        to: u64,
+    },
+    /// This server keeps no replica of the conversation `space` at
+    /// `from` ([`Engine::ask_replica`]): `message` says why.
+    ReplicaRefused {
+        from: String,
+        space: u64,
+        message: String,
     },
     /// A move was refused: by the server asked for a copy
     /// ([`Engine::ask_move`]), or by the hub ([`Engine::move_hub`]).
@@ -417,6 +435,11 @@ enum Pending {
     CreateSpace,
     /// A copy of the conversation `space` at `from`, for a move here.
     MoveSpace {
+        from: String,
+        space: u64,
+    },
+    /// A replica of the conversation `space` at `from`.
+    KeepReplica {
         from: String,
         space: u64,
     },
@@ -663,6 +686,10 @@ pub struct Engine {
     /// other a conversation hosted beside it. Only space 0's engine signs
     /// in; the others open their space on the signed-in connection.
     space: u64,
+    /// Reading a replica ([`Engine::read_at`]): the server and space this
+    /// conversation was followed at before, which `server_name` and
+    /// `space` return to. Nothing is written meanwhile.
+    reading: Option<(String, u64)>,
     intent: Intent,
     signed_in: bool,
     member: bool,
@@ -768,6 +795,7 @@ impl Engine {
             call_device,
             calls: BTreeMap::new(),
             server_name: server_name.to_owned(),
+            reading: None,
             space: 0,
             intent,
             signed_in: false,
@@ -854,11 +882,114 @@ impl Engine {
     }
 
     /// The hub this conversation's log names, if it isn't this engine's
-    /// server and space.
+    /// server and space (the ones left, while reading a replica).
     fn moved_away(&self) -> Option<comvoip_core::community::Hub> {
         let hub = self.community.as_ref()?.hub.clone()?;
-        let here = comvoip_core::address::Host::parse(&self.server_name).ok();
-        (here.as_ref() != Some(&hub.domain) || hub.space != self.space).then_some(hub)
+        let (name, space) = self
+            .reading
+            .as_ref()
+            .map_or((&self.server_name, self.space), |(name, space)| {
+                (name, *space)
+            });
+        let here = comvoip_core::address::Host::parse(name).ok();
+        (here.as_ref() != Some(&hub.domain) || hub.space != space).then_some(hub)
+    }
+
+    /// Reads this conversation from a replica, `space` on `server_name`
+    /// (a member's home that keeps one, [`Engine::ask_replica`]), while
+    /// its hub can't be reached: call [`Engine::open_space`] on that
+    /// server's connection next. Everything read is checked as it is from
+    /// the hub (entries against the log held, messages by their groups);
+    /// nothing is written, and a text sent meanwhile fails at once.
+    /// [`Engine::back_to_hub`] returns. Refused for a community, for a log
+    /// not yet held, and while reading.
+    pub fn read_at(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
+        if self.space == 0
+            || self.reading.is_some()
+            || self.community.is_none()
+            || self.moved_away().is_some()
+            || comvoip_core::address::Host::parse(server_name).is_err()
+        {
+            return Err(ClientError::Malformed);
+        }
+        self.switch_server();
+        let hub = std::mem::replace(&mut self.server_name, server_name.to_owned());
+        let hub_space = std::mem::replace(&mut self.space, space);
+        self.reading = Some((hub, hub_space));
+        Ok(())
+    }
+
+    /// Stops reading a replica ([`Engine::read_at`]) and returns to the
+    /// conversation's hub: call [`Engine::open_space`] on its connection
+    /// next. False when not reading.
+    pub fn back_to_hub(&mut self) -> bool {
+        let Some((hub, space)) = self.reading.take() else {
+            return false;
+        };
+        self.switch_server();
+        self.server_name = hub;
+        self.space = space;
+        true
+    }
+
+    /// As [`Engine::disconnected`], for a switch to another server's copy
+    /// of this conversation, whose history is asked for again: it may
+    /// hold texts this device missed.
+    fn switch_server(&mut self) {
+        self.disconnected();
+        for ch in self.channels.values_mut() {
+            ch.ready = false;
+        }
+    }
+
+    /// Whether this engine reads a replica ([`Engine::read_at`]).
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    /// Asks this server (space 0's engine) to keep a replica of the
+    /// conversation hosted at `from` as `space`, whose founding entry is
+    /// `root`, for its members at home here to read when the hub can't be
+    /// reached; [`Event::ReplicaProgress`] says how far it got, or
+    /// [`Event::ReplicaRefused`] why it keeps none.
+    pub fn ask_replica(
+        &mut self,
+        from: &str,
+        space: u64,
+        root: comvoip_core::community::Hash,
+        now_ms: u64,
+    ) {
+        self.set_time(now_ms);
+        self.request(
+            Pending::KeepReplica {
+                from: from.to_owned(),
+                space,
+            },
+            Request::KeepReplica(pb::KeepReplica {
+                from: from.to_owned(),
+                space,
+                root_hash: root.to_vec(),
+            }),
+        );
+        self.pump();
+    }
+
+    /// Signs the change that turns this conversation's replicas on its
+    /// members' homes on or off (any member may); off, its history is on
+    /// its hub alone, and the homes delete theirs.
+    pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: u64) -> bool {
+        let homes = if on {
+            pb::ReplicaHomes::On
+        } else {
+            pb::ReplicaHomes::Off
+        };
+        self.change(
+            Change::ReplicaSet(pb::ReplicaSet {
+                homes: homes.into(),
+                ..Default::default()
+            }),
+            now_ms,
+        )
     }
 
     /// Follows this conversation to the hub its log names, `server_name`
@@ -872,6 +1003,7 @@ impl Engine {
             return Err(ClientError::Malformed);
         }
         self.disconnected();
+        self.reading = None;
         self.server_name = hub.domain.to_string();
         self.space = space;
         Ok(())
@@ -1084,7 +1216,11 @@ impl Engine {
                 .collect(),
             groups,
             pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
-            space: self.space,
+            // Never a replica's: a reload follows the hub again.
+            space: self
+                .reading
+                .as_ref()
+                .map_or(self.space, |(_, space)| *space),
             replay_from,
             saved_groups,
             shared_groups: self.shared(),
@@ -1504,6 +1640,9 @@ impl Engine {
         if self.gossip.hiding {
             return self.fail(Some(channel), HIDING);
         }
+        if self.reading.is_some() {
+            return self.fail(Some(channel), READING);
+        }
         if self.paused_for_moderator(channel) {
             return self.fail(Some(channel), PAUSED);
         }
@@ -1567,8 +1706,9 @@ impl Engine {
 
     /// Signs `change` as this member and submits it once the changes
     /// queued before it land. A change the log's rules refuse at the
-    /// current head gets [`Event::Failed`] at once, saying why; one the
-    /// server refuses later gets it then.
+    /// current head gets [`Event::Failed`] at once, saying why, as does
+    /// any change while reading a replica; one the server refuses later
+    /// gets it then.
     /// Returns whether the change was queued.
     pub fn change(&mut self, change: Change, now_ms: u64) -> bool {
         self.set_time(now_ms);
@@ -1576,6 +1716,10 @@ impl Engine {
             self.fail(None, "Join the community first.");
             return false;
         };
+        if self.reading.is_some() {
+            self.fail(None, READING);
+            return false;
+        }
         let entry = sign_entry(
             &self.keys.identity,
             c.head_sequence + 1,
@@ -1728,6 +1872,31 @@ impl Engine {
 
     /// Queues a request; [`Engine::pump`] sends it within the rate.
     fn request(&mut self, pending: Pending, request: Request) {
+        // A replica serves reads only, and is no place to write to.
+        if self.reading.is_some()
+            && !matches!(
+                request,
+                Request::OpenSpace(_)
+                    | Request::GetHead(_)
+                    | Request::GetEntries(_)
+                    | Request::GetAttestations(_)
+                    | Request::GetCommits(_)
+                    | Request::GetWelcome(_)
+                    | Request::GetSegments(_)
+                    | Request::GetGroups(_)
+                    | Request::GetHistory(_)
+                    | Request::GetPresence(_)
+                    | Request::GetVoice(_)
+            )
+        {
+            if let Pending::Upload { handle } = pending {
+                self.events.push(Event::UploadRefused {
+                    handle,
+                    message: READING.into(),
+                });
+            }
+            return;
+        }
         self.queue.push_back((0, pending, request));
     }
 
@@ -1863,6 +2032,19 @@ impl Engine {
                     space,
                     stage,
                     to: m.space,
+                })
+            }
+            (Pending::KeepReplica { from, space }, Reply::ReplicaState(r)) => {
+                let stage = match pb::replica_state::State::try_from(r.state) {
+                    Ok(pb::replica_state::State::Ready) => MoveStage::Ready,
+                    Ok(pb::replica_state::State::Hub) => MoveStage::Moved,
+                    _ => MoveStage::Copying,
+                };
+                self.events.push(Event::ReplicaProgress {
+                    from,
+                    space,
+                    stage,
+                    to: r.space,
                 })
             }
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
@@ -2007,6 +2189,11 @@ impl Engine {
             Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {
                 message: e.message,
                 again: false,
+            }),
+            Pending::KeepReplica { from, space } => self.events.push(Event::ReplicaRefused {
+                from,
+                space,
+                message: e.message,
             }),
             // Being moved here: opened once its move lands.
             Pending::Auth if code == ErrorCode::SpaceMoving => {
