@@ -1005,7 +1005,7 @@ fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
 #[ignore = "takes minutes; run by hand with --release"]
 fn benchmark_3000_leaves() {
     let start = std::time::Instant::now();
-    let result = benchmark(3000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    let result = benchmark(3000, 0, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
     println!("{result:?}");
     // Creating a full-size group: under 10 s natively, and its commit,
     // welcome and tree fit the server's 32 MiB.
@@ -1019,8 +1019,9 @@ fn benchmark_3000_leaves() {
 #[test]
 fn the_benchmark_runs_on_a_small_group() {
     let start = std::time::Instant::now();
-    let result = benchmark(4, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    let result = benchmark(4, 2, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
     assert_eq!(result.size, 4);
+    assert!(result.later_adds_ms > 0.0, "{result:?}");
 }
 
 #[test]

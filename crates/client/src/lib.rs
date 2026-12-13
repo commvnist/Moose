@@ -80,11 +80,13 @@ const TURN_STEP_MS: u64 = 3_000;
 /// How long a device the server told another holds a change waits before
 /// trying for it again: a claim lasts 60 s on the server.
 const LEASE_WAIT_MS: u64 = 60_000;
-/// How many times the log is fetched again, 1 s, 3 s and 9 s apart, for a
-/// commit that names entries this device hasn't replayed, before the
-/// server is taken for hiding them: it ordered the commit, so it holds
-/// them (another process of it may lag a moment).
-const BEYOND_FETCHES: u32 = 3;
+/// How many times the log is fetched again for a commit that names
+/// entries this device hasn't replayed, before the server is taken for
+/// hiding them: it ordered the commit, so it holds them (another process
+/// of it may lag a moment). The fetches follow the schedule a server error
+/// on the log gets (1 s, 3 s and 9 s apart), each counted only once the
+/// one before is answered, so a slow answer is waited for.
+const BEYOND_FETCHES: u32 = catch_up::MAX_TRIES;
 /// How many of a group's newest commits are searched for a welcome that
 /// adds this device.
 const WELCOME_SEARCH: u64 = 20;
@@ -2941,9 +2943,9 @@ impl Engine {
             }
             if commit.head_sequence > head {
                 // The commit names entries this device hasn't replayed yet:
-                // fetched again a few times, a little apart, then the
-                // server is taken for hiding them. A fetch that brings them
-                // syncs the group at once.
+                // fetched again a few times, then the server is taken for
+                // hiding them. A fetch that brings them syncs the group at
+                // once; one still unanswered is waited for.
                 let now = self.now_ms;
                 let s = self.slots.get_mut(&slot).expect("present");
                 let (fetches, due) = match s.beyond {
@@ -2952,8 +2954,10 @@ impl Engine {
                 };
                 if now < due {
                     s.turn_at = Some(due);
+                } else if self.fetching_entries {
+                    s.turn_at = Some(now + catch_up::RETRY_MS);
                 } else if fetches < BEYOND_FETCHES {
-                    let next = now + 1_000 * 3u64.pow(fetches);
+                    let next = now + catch_up::RETRY_MS * 3u64.pow(fetches);
                     s.beyond = Some((commit.head_sequence, fetches + 1, next));
                     s.turn_at = Some(next);
                     self.fetch_entries();
@@ -3548,7 +3552,14 @@ impl Engine {
     }
 
     fn commit(&mut self, slot: Id, readers: &Readers) -> Result<(), ClientError> {
-        let (channel, request_group) = (self.lead(slot), self.request_group(slot));
+        // Named by a channel this device may send in, where the server
+        // checks the sender's right to commit.
+        let channel = self
+            .slot_channels(slot)
+            .into_iter()
+            .find(|&c| self.may_send(c))
+            .unwrap_or_else(|| self.lead(slot));
+        let request_group = self.request_group(slot);
         let s = self.slots.get_mut(&slot).expect("synced slot");
         let claims = std::mem::take(&mut s.claims);
         let group = s.group.as_mut().expect("a group to commit");
@@ -4177,6 +4188,12 @@ pub struct JoinBenchmark {
     pub apply_ms: f64,
     /// The add's commit, welcome and tree, in bytes.
     pub add_bytes: [usize; 3],
+    /// A device back after `away` others joined: restoring its saved
+    /// engine, then applying their adds one after another in a shared
+    /// group, and downloading those commits.
+    pub restore_ms: f64,
+    pub away_ms: f64,
+    pub away_download_ms: f64,
 }
 
 impl JoinBenchmark {
@@ -4191,17 +4208,18 @@ impl JoinBenchmark {
 /// channels share one group of `devices` devices, over links of `mbit`
 /// Mbit/s: the joiner's replay runs while the committer computes and
 /// uploads the add, then the joiner fetches its welcome and the tree and
-/// joins.
+/// joins. Also times a device back after `away` others joined.
 #[doc(hidden)]
 pub fn benchmark_join(
     members: usize,
     entries: usize,
     devices: usize,
+    away: usize,
     mbit: f64,
     now_ms: &dyn Fn() -> f64,
 ) -> Result<JoinBenchmark, ClientError> {
     let replay = benchmark_engine(members, entries, now_ms)?;
-    let group = comvoip_core::encryption::benchmark(devices, now_ms)?;
+    let group = comvoip_core::encryption::benchmark(devices, away, now_ms)?;
     let transfer = |bytes: usize| bytes as f64 * 8.0 / (mbit * 1_000_000.0) * 1000.0;
     let [commit, welcome, tree] = group.add_bytes;
     Ok(JoinBenchmark {
@@ -4210,8 +4228,11 @@ pub fn benchmark_join(
         upload_ms: transfer(commit + welcome + tree),
         download_ms: transfer(welcome + tree),
         join_ms: group.added_join_ms,
-        apply_ms: group.process_ms,
+        apply_ms: group.add_process_ms,
         add_bytes: group.add_bytes,
+        restore_ms: replay.restored_ms,
+        away_ms: group.later_adds_ms,
+        away_download_ms: transfer(commit * away),
     })
 }
 
@@ -4288,27 +4309,50 @@ mod tests {
     #[ignore = "takes a minute; run by hand with --release"]
     fn join_benchmark_a_1000_member_community_of_3000_devices() {
         let start = std::time::Instant::now();
-        let result = benchmark_join(1000, 4000, 3000, 50.0, &|| {
+        let result = benchmark_join(1000, 4000, 3000, 50, 50.0, &|| {
             start.elapsed().as_secs_f64() * 1000.0
         })
         .unwrap();
-        println!("{result:?} total_ms {:.0}", result.total_ms());
-        // #general opens within 8 s in the browser, which takes about twice
-        // the native time, with 1.3 s left for events, the claim, ordering
-        // and round trips: 3.35 s natively.
-        assert!(result.total_ms() < 3_350.0, "{result:?}");
+        // Each part's WebAssembly time over its native time, as measured by
+        // `benchmark_join` in Node (V8) at this size: the add and the join
+        // are slower there than the replay, so each part is scaled by its
+        // own ratio rather than the total by one.
+        const REPLAY: f64 = 2.0;
+        const ADD: f64 = 5.3;
+        const JOIN: f64 = 3.1;
+        const APPLY: f64 = 1.2;
+        let browser = (REPLAY * result.replay_ms).max(ADD * result.add_ms + result.upload_ms)
+            + result.download_ms
+            + JOIN * result.join_ms;
+        println!(
+            "{result:?} total_ms {:.0} browser estimate {browser:.0}",
+            result.total_ms()
+        );
+        // #general opens within 8 s in the browser, with 1.3 s left for
+        // events, the claim, ordering and round trips.
+        assert!(browser < 6_700.0, "{browser:.0} ms: {result:?}");
         // Each other device applies one commit per shared group entered:
-        // about 0.2 s natively.
-        assert!(result.apply_ms < 400.0, "{result:?}");
+        // within 0.4 s in the browser.
+        assert!(APPLY * result.apply_ms < 400.0, "{result:?}");
+        // A device away for a week in which 50 members joined: its
+        // restore, the replay of the week's entries (bounded here by a
+        // whole replay), and the 50 adds of that channel's group.
+        let back = REPLAY * (result.restore_ms + result.replay_ms)
+            + APPLY * result.away_ms
+            + result.away_download_ms;
+        println!("back after 50 joins: browser estimate {back:.0}");
     }
 
     #[test]
     fn the_join_benchmark_runs_on_a_small_community() {
         let start = std::time::Instant::now();
-        let result =
-            benchmark_join(3, 400, 4, 50.0, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+        let result = benchmark_join(3, 400, 4, 2, 50.0, &|| {
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .unwrap();
         assert!(result.add_bytes.iter().all(|&b| b > 0), "{result:?}");
         assert!(result.total_ms() >= result.download_ms + result.join_ms);
+        assert!(result.away_ms > 0.0, "{result:?}");
     }
 
     #[test]

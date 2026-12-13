@@ -106,6 +106,13 @@ struct Double {
     /// Claims are answered ALREADY_DONE, as when another device holds
     /// the change, without reaching the server.
     refuse_leases: bool,
+    /// Requests for entries are held back rather than sent, until the
+    /// test sends them, as a slow server's answers would come late.
+    hold_entries: bool,
+    /// The requests held back.
+    held: Vec<Vec<u8>>,
+    /// New log entries are never announced.
+    drop_entry_events: bool,
 }
 
 impl Double {
@@ -119,6 +126,7 @@ impl Double {
         match &mut frame.frame {
             Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
                 pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
+                pb::event::Event::EntryAppended(_) if self.drop_entry_events => return None,
                 pb::event::Event::Message(m) if self.drop_control && m.control => return None,
                 pb::event::Event::Message(m) => m.server_time -= self.backdate_s,
                 _ => {}
@@ -286,6 +294,11 @@ impl Peer {
                 {
                     continue;
                 }
+                Some(Request::GetEntries(_)) if self.double.hold_entries => {
+                    self.double.entries_asked += 1;
+                    self.double.held.push(frame);
+                    continue;
+                }
                 Some(Request::GetEntries(_)) if !self.double.fail_entries => {
                     self.double.entries_asked += 1;
                 }
@@ -382,6 +395,17 @@ impl Peer {
                 "the log not replayed to {sequence} within 20 s"
             );
             self.step(deadline).await;
+        }
+    }
+
+    /// Sends the requests the double held back, and holds no more.
+    async fn release_held(&mut self) {
+        self.double.hold_entries = false;
+        for frame in std::mem::take(&mut self.double.held) {
+            self.socket
+                .send(WsMessage::Binary(frame.into()))
+                .await
+                .unwrap();
         }
     }
 
@@ -4100,7 +4124,7 @@ async fn a_restored_engine_keeps_its_place_in_a_shared_group() {
 
 #[tokio::test]
 async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_history() {
-    let (server, owner, mut owner_peer, general) = set_up().await;
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     let mut admin = Client::login(&server, &owner).await.0;
     let entry = admin.entry(&owner.identity, create_channel("random")).await;
     admin.submit(entry).await.unwrap();
@@ -4416,6 +4440,45 @@ async fn a_reader_who_may_not_send_never_takes_a_turn_to_commit() {
 }
 
 #[tokio::test]
+async fn a_reader_who_may_send_in_another_of_the_groups_channels_commits_there() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let mut admin = Client::login(&server, &owner).await.0;
+    // #random has #general's readers, so it joins #general's group.
+    let entry = admin.entry(&owner.identity, create_channel("random")).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.channel_after("random").await;
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    let entry = admin
+        .entry(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(general)),
+                subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
+                allow: 0,
+                deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+            }),
+        )
+        .await;
+    let denied = admin.submit(entry).await.unwrap().sequence;
+    alongside(&mut owner_peer, carol_peer.at_head(denied)).await;
+    carol_peer.events.clear();
+
+    // Dave joins while the owner is silent: Carol, who may send in
+    // #random though not in #general, adds him in her turn.
+    let dave = Person::new();
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    alongside(&mut carol_peer, dave_peer.ready(general)).await;
+    let failed: Vec<_> = carol_peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Failed { .. }))
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+#[tokio::test]
 async fn a_shared_groups_commit_past_a_change_the_server_withholds_shows_it_hiding() {
     let (server, owner, mut owner_peer, general) = set_up().await;
     let bob = Person::new();
@@ -4445,4 +4508,41 @@ async fn a_shared_groups_commit_past_a_change_the_server_withholds_shows_it_hidi
     );
     let fetched = bob_peer.double.entries_asked - entries_before;
     assert!(fetched <= 6, "entries fetched {fetched} times");
+}
+
+#[tokio::test]
+async fn a_slow_answer_for_the_log_is_waited_for_not_taken_for_hiding() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    // Bob hears of no new entries, and his request for them is answered
+    // only after 15 s, longer than the refetches before hiding is called.
+    bob_peer.double.drop_entry_events = true;
+    bob_peer.double.hold_entries = true;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.channel_after("plans").await;
+    owner_peer.send(general, "see the new channel").await;
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(15))).await;
+    assert!(
+        bob_peer.double.entries_asked > 0,
+        "no request for entries held"
+    );
+    bob_peer.release_held().await;
+    alongside(&mut owner_peer, bob_peer.at_head(head)).await;
+    alongside(
+        &mut owner_peer,
+        bob_peer.text(general, "see the new channel"),
+    )
+    .await;
+    assert!(
+        !bob_peer
+            .events
+            .contains(&Event::Notice(Notice::HidingChanges)),
+        "{:?}",
+        bob_peer.events
+    );
 }

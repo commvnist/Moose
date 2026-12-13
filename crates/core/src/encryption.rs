@@ -2060,13 +2060,18 @@ mod tests;
 
 /// Measures the operations whose cost grows with group size, in a group
 /// of `size` devices: committing a removal, applying it as another member,
-/// and committing an add (its welcome carries the whole ratchet tree).
-/// `now_ms` reads a clock in milliseconds (the platform's own, so this
-/// runs in WebAssembly too).
+/// and committing an add (its welcome carries the whole ratchet tree);
+/// then another member applying `later_adds` more adds in a row, as a
+/// device back after others joined does. `now_ms` reads a clock in
+/// milliseconds (the platform's own, so this runs in WebAssembly too).
 #[doc(hidden)]
-pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, EncryptionError> {
+pub fn benchmark(
+    size: usize,
+    later_adds: usize,
+    now_ms: &dyn Fn() -> f64,
+) -> Result<Benchmark, EncryptionError> {
     let started = now_ms();
-    let devices: Vec<Device> = (0..size + 1)
+    let devices: Vec<Device> = (0..size + 1 + later_adds)
         .map(|_| {
             let (identity, device) = (SigningKey::generate(), SigningKey::generate());
             let certificate =
@@ -2137,13 +2142,33 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
         .ok_or(EncryptionError::Malformed)?;
     group.merge_own_commit(first)?;
     let add_ms = now_ms() - started;
+    let started = now_ms();
     second.process_commit(&mut joined, &commit.commit, |_| Ok(readers.clone()))?;
+    let add_process_ms = now_ms() - started;
     let add_welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
     let add_tree = commit.tree.ok_or(EncryptionError::Malformed)?;
     let add_bytes = [commit.commit.len(), add_welcome.len(), add_tree.len()];
     let started = now_ms();
     devices[size].join(&add_welcome, &add_tree, |_| Ok(readers.clone()))?;
     let added_join_ms = now_ms() - started;
+    let mut later_adds_ms = 0.0;
+    for (n, device) in devices[size + 1..].iter().enumerate() {
+        readers
+            .devices
+            .insert(device.device_key(), device.identity());
+        let sequence = 4 + n as u64;
+        readers.head = Head {
+            sequence,
+            hash: [(sequence % 256) as u8; 32],
+        };
+        let commit = first
+            .reconcile(&mut group, &readers, &lookup, false)?
+            .ok_or(EncryptionError::Malformed)?;
+        group.merge_own_commit(first)?;
+        let started = now_ms();
+        second.process_commit(&mut joined, &commit.commit, |_| Ok(readers.clone()))?;
+        later_adds_ms += now_ms() - started;
+    }
     let message = first.seal(&group, text_content("benchmark"), None, 0)?;
     let started = now_ms();
     joined.open_live(&message, readers.head.sequence)?;
@@ -2158,6 +2183,8 @@ pub fn benchmark(size: usize, now_ms: &dyn Fn() -> f64) -> Result<Benchmark, Enc
         add_ms,
         add_bytes,
         added_join_ms,
+        add_process_ms,
+        later_adds_ms,
         process_ms,
         open_ms,
     })
@@ -2196,6 +2223,10 @@ pub struct Benchmark {
     pub added_join_ms: f64,
     /// Another member applying the removal.
     pub process_ms: f64,
+    /// Another member applying the add.
+    pub add_process_ms: f64,
+    /// Another member applying the later adds, one after another.
+    pub later_adds_ms: f64,
     /// Opening one arriving message as another member.
     pub open_ms: f64,
 }

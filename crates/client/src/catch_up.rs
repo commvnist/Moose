@@ -41,8 +41,8 @@ const MAX_AHEAD_SECONDS: u64 = 300;
 const MAX_ANSWERS: usize = 256;
 /// Server failures retried before one counts as a refusal, and the first
 /// wait before a retry (ms), tripled for each (1 s, 3 s, 9 s).
-const MAX_TRIES: u32 = 3;
-const RETRY_MS: u64 = 1_000;
+pub(crate) const MAX_TRIES: u32 = 3;
+pub(crate) const RETRY_MS: u64 = 1_000;
 
 /// A gossiped head and the message that carried it.
 #[derive(Clone, Debug)]
