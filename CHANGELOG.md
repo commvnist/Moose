@@ -19,6 +19,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   keeping copies"); its history then depends on its own server alone, and
   the homes delete theirs. Operators can turn this off with
   `COMVOIP_REPLICAS=false`.
+- **Conversations move to the server nearest their members.** Each
+  member's app times its round trip to the conversation's server and to
+  the others it could move to, at most hourly while open, and shares the
+  result only with the conversation's members, encrypted. Once another
+  server has been at least 30% and 40 ms nearer them for a whole day, and
+  its published load (`/.well-known/comvoip/load`, signed by its server
+  key) shows room, one member's app moves the conversation there, at most
+  once a week. Nobody picks a server. Apps built with
+  `VITE_COMVOIP_PLACEMENT=0` don't do this.
 - **Move a conversation to another server.** Any member can move a
   conversation to the home server of one of its members, for example
   when the server hosting it is slow for them: open the conversation and

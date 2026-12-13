@@ -839,15 +839,73 @@ impl Session {
     }
 
     /// Signs and submits the move of this conversation to `domain`, where
-    /// its copy is ready as `space`: a `moved` event follows once it
-    /// lands, a `moveRefused` one if it doesn't.
-    pub fn move_hub(&mut self, domain: &str, space: &str, now_ms: f64) -> Result<bool, JsError> {
+    /// its copy is ready as `space`, made by hand or (`placement`) by
+    /// `hub_choice`: a `moved` event follows once it lands, a
+    /// `moveRefused` one if it doesn't.
+    pub fn move_hub(
+        &mut self,
+        domain: &str,
+        space: &str,
+        placement: bool,
+        now_ms: f64,
+    ) -> Result<bool, JsError> {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        Ok(self
-            .engine
-            .move_hub(domain, space, pb::MoveReason::Manual, now_ms as u64))
+        let reason = if placement {
+            pb::MoveReason::Placement
+        } else {
+            pb::MoveReason::Manual
+        };
+        Ok(self.engine.move_hub(domain, space, reason, now_ms as u64))
+    }
+
+    /// Whether this device is due to share its round trips with this
+    /// conversation's members: it hasn't in the last hour.
+    pub fn measure_due(&self, now_ms: f64) -> bool {
+        self.engine.measure_due(now_ms as u64)
+    }
+
+    /// Shares this device's round trips, JSON `[[domain, ms], ...]`, to the
+    /// conversation's hub and the servers it may move to, with its members
+    /// (only they can read them).
+    pub fn measure(&mut self, round_trips: &str, now_ms: f64) -> Result<(), JsError> {
+        let round_trips: Vec<(String, u32)> = serde_json::from_str(round_trips).map_err(err)?;
+        self.engine.measure(&round_trips, now_ms as u64);
+        Ok(())
+    }
+
+    /// Of `candidates` (JSON `[domain, ...]`), those placement would move
+    /// the conversation to but for their load cards, as JSON.
+    pub fn hub_contenders(&self, candidates: &str, now_ms: f64) -> Result<String, JsError> {
+        let candidates: Vec<String> = serde_json::from_str(candidates).map_err(err)?;
+        Ok(json!(self.engine.hub_contenders(&candidates, now_ms as u64)).to_string())
+    }
+
+    /// The server this device should move the conversation to now, by the
+    /// verified load cards `loads` (JSON `[{domain, at, cpuSparePct}]`,
+    /// as `load_card` reads them), if it is this device's turn.
+    pub fn hub_choice(
+        &self,
+        candidates: &str,
+        loads: &str,
+        now_ms: f64,
+    ) -> Result<Option<String>, JsError> {
+        let candidates: Vec<String> = serde_json::from_str(candidates).map_err(err)?;
+        let loads: Vec<Value> = serde_json::from_str(loads).map_err(err)?;
+        let loads: Vec<(String, comvoip_core::placement::Load)> = loads
+            .iter()
+            .filter_map(|l| {
+                Some((
+                    l.get("domain")?.as_str()?.to_owned(),
+                    comvoip_core::placement::Load {
+                        at: l.get("at")?.as_u64()?,
+                        cpu_spare_pct: u32::try_from(l.get("cpuSparePct")?.as_u64()?).ok()?,
+                    },
+                ))
+            })
+            .collect();
+        Ok(self.engine.hub_choice(&candidates, &loads, now_ms as u64))
     }
 
     /// Follows this conversation to the hub its log names (a `moved`

@@ -138,8 +138,9 @@ pub fn open_inbox_item(item: &str) -> Result<String, JsError> {
 }
 
 /// A server card as `/.well-known/comvoip/server` serves it, signed by the
-/// key it gives, as JSON `{domain, calls}`: the server's name, and whether
-/// it runs calls for spaces hosted elsewhere.
+/// key it gives, as JSON `{domain, calls, members}`: the server's name,
+/// whether it runs calls for spaces hosted elsewhere, and whether it hosts
+/// conversations for the members of its community.
 #[wasm_bindgen]
 pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     use comvoip_core::keys::Purpose;
@@ -150,6 +151,31 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     Ok(json!({
         "domain": body.domain,
         "calls": body.accepts.is_some_and(|a| a.calls),
+        "members": body.accepts.is_some_and(|a| a.members),
+    })
+    .to_string())
+}
+
+/// A load card as `/.well-known/comvoip/load` serves it, checked against
+/// the key `server_card` (as `/.well-known/comvoip/server` serves it)
+/// gives, as JSON `{domain, at, cpuSparePct}`.
+#[wasm_bindgen]
+pub fn load_card(card: &[u8], server_card: &[u8]) -> Result<String, JsError> {
+    use comvoip_core::keys::Purpose;
+    let signed_card = Signed::decode(server_card).map_err(err)?;
+    let server = pb::ServerCard::decode(signed_card.body.as_slice()).map_err(err)?;
+    let key = PublicKey::from_bytes(&server.server_key).map_err(err)?;
+    key.verify(Purpose::ServerCard, &signed_card).map_err(err)?;
+    let signed = Signed::decode(card).map_err(err)?;
+    let body = key.verify(Purpose::LoadCard, &signed).map_err(err)?;
+    let load = pb::LoadCard::decode(body).map_err(err)?;
+    if load.domain != server.domain {
+        return Err(JsError::new("the load card names another server"));
+    }
+    Ok(json!({
+        "domain": load.domain,
+        "at": load.at,
+        "cpuSparePct": load.cpu_spare_pct,
     })
     .to_string())
 }

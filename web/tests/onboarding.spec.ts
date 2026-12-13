@@ -3515,3 +3515,143 @@ test("a member reads a conversation's history through their home while its serve
     for (const server of servers) await stop(server);
   }
 });
+
+/// Prepended to the engine worker's script: its clock reads
+/// `self.__shift` milliseconds from the real one, so a test can let the
+/// app measure at other hours of the day.
+const SHIFTED_CLOCK = `(() => {
+  const real = Date.now.bind(Date);
+  self.__shift = 0;
+  Date.now = () => real() + self.__shift;
+})();
+`;
+
+test("a conversation moves by itself to the server its members have reached far sooner for a day", async ({ browser }) => {
+  test.setTimeout(300_000);
+  // Alice's home hosts her conversation with Bob; from both their devices
+  // Bob's home answers 200 ms sooner. Neither asks for a move.
+  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
+  const [x, y] = [at(30, "p"), at(31, "q")];
+  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
+  const peers = { COMVOIP_PEER_ORIGINS: [x, y].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  freshDatabase(x.db);
+  freshDatabase(y.db);
+  const servers = [await startServer(x.db, x.domain, x.port, peers), await startServer(y.db, y.domain, y.port, peers)];
+  const contexts: BrowserContext[] = [];
+  try {
+    const browserFor = async () => {
+      const context = await browser.newContext();
+      contexts.push(context);
+      for (const s of [x, y]) {
+        await context.route(
+          (url) => url.host === s.domain,
+          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
+        );
+      }
+      await context.route(
+        (url) => url.hostname === x.domain && url.pathname === "/v1/probe",
+        async (route) => {
+          await new Promise((done) => setTimeout(done, 200));
+          await route.fallback();
+        },
+      );
+      await context.route(ENGINE_WORKER, async (route) => {
+        const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+        const headers = { ...response.headers() };
+        delete headers["content-encoding"];
+        delete headers["content-length"];
+        await route.fulfill({ status: response.status(), headers, body: SHIFTED_CLOCK + (await response.text()) });
+      });
+      return context.newPage();
+    };
+    const found = async (page: Page, s: typeof x, community: string, name: string) => {
+      await page.goto(setupLink(s.db, s.domain, origin(s)));
+      await page.getByLabel("Community name").fill(community);
+      await page.getByLabel("What should people call you?").fill(name);
+      const instead = page.getByRole("button", { name: "Use a password instead" });
+      if (await instead.isVisible()) await instead.click();
+      await page.getByLabel("Choose a password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Create community" }).click();
+      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+    };
+    const toHome = (page: Page) =>
+      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    const alice = await browserFor();
+    await found(alice, x, "Lantern club", "Alice");
+    const bob = await browserFor();
+    await found(bob, y, "Harbour club", "Bob");
+
+    // Bob asks Alice to be friends; she accepts, so their conversation is
+    // on her server.
+    await toHome(bob);
+    await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
+    await bob.getByRole("button", { name: "Send request" }).click();
+    await toHome(alice);
+    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
+    const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
+    await expect(aliceLog.getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    // Here each server answers at a port, which an app learns from a
+    // server it already uses: Alice joins Bob's community.
+    await toHome(bob);
+    await bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Harbour club/ }).click();
+    await bob.getByRole("button", { name: "Invite people" }).click();
+    const invite = await bob.getByLabel("Community invite link").inputValue();
+    await bob.getByRole("button", { name: "Close" }).click();
+    await alice.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: "Add a server" }).click();
+    await alice.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
+    await alice.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
+    await alice.getByRole("dialog", { name: "Join Harbour club" }).getByRole("button", { name: "Join Harbour club" }).click();
+    await expect(alice.getByRole("heading", { name: "Harbour club" })).toBeVisible({ timeout: 30_000 });
+    await toHome(alice);
+    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bob/ }).click({ timeout: 30_000 });
+    await toHome(bob);
+    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 30_000 });
+    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
+    await expect(where(bob)).toContainText(`This conversation is on ${x.domain}.`, { timeout: 30_000 });
+
+    // Each app measures the servers once the conversation has a message,
+    // and shares what it found with the other as a control message.
+    const measured = () =>
+      Number(execFileSync("psql", [databaseUrl(x.db), "-tAc", "SELECT count(*) FROM messages WHERE control"]).toString().trim());
+    let before = measured();
+    await alice.getByRole("textbox", { name: "Message Bob" }).fill("meet at the harbour?");
+    await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
+    const bobLog = bob.getByRole("log", { name: "Messages in Alice" });
+    await expect(bobLog.getByText("meet at the harbour?")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(measured, { timeout: 60_000 }).toBeGreaterThanOrEqual(before + 2);
+    // Both apps again 30, 20 and 10 hours ago, by their clocks.
+    const clockOf = (page: Page) => {
+      const worker = page.workers().find((w) => ENGINE_WORKER.test(w.url()));
+      if (!worker) throw new Error("The page's engine worker isn't running.");
+      return worker;
+    };
+    for (const hours of [-30, -20, -10]) {
+      before = measured();
+      for (const page of [alice, bob]) {
+        await clockOf(page).evaluate((ms) => ((self as unknown as { __shift: number }).__shift = ms), hours * 3_600_000);
+      }
+      await expect.poll(measured, { timeout: 60_000 }).toBeGreaterThanOrEqual(before + 2);
+    }
+    // Back to now: Bob's home has been far nearer them both for a day, so
+    // the app whose turn it is moves the conversation there, and both
+    // follow it.
+    for (const page of [alice, bob]) {
+      await clockOf(page).evaluate(() => ((self as unknown as { __shift: number }).__shift = 0));
+    }
+    await expect(where(bob)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 90_000 });
+    await expect(where(alice)).toContainText(`This conversation is on ${y.domain}.`, { timeout: 60_000 });
+    const moved = (s: typeof x) =>
+      execFileSync("psql", [databaseUrl(s.db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1 AND landed"]).toString().trim();
+    await expect.poll(() => moved(y), { timeout: 30_000 }).toBe("1");
+
+    // The next messages go through Bob's home.
+    await bob.getByRole("textbox", { name: "Message Alice" }).fill("on my way");
+    await bob.getByRole("textbox", { name: "Message Alice" }).press("Enter");
+    await expect(aliceLog.getByText("on my way")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+  }
+});

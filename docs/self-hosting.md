@@ -124,6 +124,14 @@ those conversations and when messages are sent, as the hosting server
 does, but not what they say. To keep no copies, set
 `COMVOIP_REPLICAS=false` in `/opt/comvoip/.env` and run the update
 command: the copies your server holds are then deleted.
+
+Apps move a conversation by themselves to the server nearest its members
+once it has been clearly nearer for a day, among the servers that would
+take it. Your server publishes how busy it is at
+`/.well-known/comvoip/load` (the share of CPU it left unused over the last
+minute, signed with its server key), and apps pass it over while it has
+less than a tenth spare.
+
 Your server can also host conversations for people who aren't at home on
 it but all belong to its community, so that members who share your
 community can talk through your server when it is the nearest for all of

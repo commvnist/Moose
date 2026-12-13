@@ -37,6 +37,7 @@ import init, {
   public_key_of,
   qr_svg,
   rotated_away,
+  load_card,
   server_card,
   suggest_name,
   vault_key,
@@ -258,6 +259,11 @@ interface Space {
   /// Read from the replica at `host` (its connection's) while its hub,
   /// this host and space, can't be reached.
   reading: { host: string; space: string } | null;
+  /// Servers a placement move of this conversation failed to since this
+  /// device last shared its round trips: passed over like a full server
+  /// until it shares them again, an hour on, so a server that refuses
+  /// moves isn't asked again every round.
+  placementFailed: Set<string>;
 }
 
 const conns = new Map<string, Conn>();
@@ -494,16 +500,20 @@ const CALL_SERVER_MARGIN_MS = 10;
 /// host, by `where#channel`.
 const callRetried = new Set<string>();
 
-/// The median of `PROBES` round trips to `origin`, after reading its card
-/// over the same connection; null when it doesn't run calls for others,
-/// or doesn't answer within the time allowed.
-async function callServerRoundTrip(origin: string, domain: string): Promise<number | null> {
+/// What a server's card says it does for others, and the median of
+/// `PROBES` round trips to it, timed after reading the card over the same
+/// connection; null when it doesn't answer within the time allowed.
+async function timeServer(
+  origin: string,
+  domain: string,
+): Promise<{ ms: number; calls: boolean; members: boolean; card: Uint8Array } | null> {
   const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
   try {
-    const card = await fetch(`${origin}/.well-known/comvoip/server`, { signal });
-    if (!card.ok) return null;
-    const read = JSON.parse(server_card(new Uint8Array(await card.arrayBuffer()))) as { domain: string; calls: boolean };
-    if (read.domain !== domain || !read.calls) return null;
+    const response = await fetch(`${origin}/.well-known/comvoip/server`, { signal });
+    if (!response.ok) return null;
+    const card = new Uint8Array(await response.arrayBuffer());
+    const read = JSON.parse(server_card(card)) as { domain: string; calls: boolean; members: boolean };
+    if (read.domain !== domain) return null;
     const times: number[] = [];
     for (let i = 0; i < PROBES; i++) {
       const start = performance.now();
@@ -512,10 +522,17 @@ async function callServerRoundTrip(origin: string, domain: string): Promise<numb
       times.push(performance.now() - start);
     }
     times.sort((a, b) => a - b);
-    return times[Math.floor(times.length / 2)];
+    return { ms: times[Math.floor(times.length / 2)], calls: read.calls, members: read.members, card };
   } catch {
     return null;
   }
+}
+
+/// As `timeServer`, null too when the server doesn't run calls for
+/// others.
+async function callServerRoundTrip(origin: string, domain: string): Promise<number | null> {
+  const timed = await timeServer(origin, domain);
+  return timed?.calls ? timed.ms : null;
 }
 
 /// The server whose LiveKit `channel`'s call at `where` should use, by
@@ -1362,6 +1379,7 @@ function openSpace(key: string) {
     dropped: new Set(),
     moving: null,
     reading: null,
+    placementFailed: new Set(),
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? restore(kept.snapshot, host) : null, kept.intent);
@@ -2111,8 +2129,8 @@ function within<T, U = null>(promise: Promise<T>, ms: number, otherwise: U = nul
 /// followed either way.
 const OFFER_MOVES = import.meta.env.VITE_COMVOIP_HUB_MOVES !== "0";
 
-/// The servers conversation `s` may move to: its members' homes, but the
-/// one it is on.
+/// The servers conversation `s` may move to by hand: its members' homes,
+/// but the one it is on.
 function moveCandidates(s: Space): string[] {
   return OFFER_MOVES ? otherHomes(s) : [];
 }
@@ -2165,12 +2183,14 @@ function followMove(from: Conn, s: Space, domain: string, space: string) {
 
 /// Moves conversation `key` to `to`: asks that server for a copy until it
 /// is complete, then signs the move at the conversation's server, and
-/// settles once the move lands there, so this device follows it.
-async function moveConversation(key: string, to: string) {
+/// settles once the move lands there, so this device follows it. A move
+/// by `placement` may go to any of `placementCandidates`.
+async function moveConversation(key: string, to: string, placement = false) {
   const s = findSpace(key);
   const root = s?.session?.root_hash();
   if (!s || !root) throw new Problem("Open the conversation first.");
-  if (!moveCandidates(s).includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
+  const allowed = placement ? placementCandidates(s) : moveCandidates(s);
+  if (!allowed.includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
   const from = serverName(s.host);
   const host = hostFor(to);
   if (!host) throw new Problem(`${to} isn't a server's name.`);
@@ -2214,7 +2234,7 @@ async function moveConversation(key: string, to: string) {
     const refused = await within(
       new Promise<{ message: string; again: boolean } | null>((done) => {
         at.moving = done;
-        if (!at.session!.move_hub(to, copy!, Date.now())) {
+        if (!at.session!.move_hub(to, copy!, placement, Date.now())) {
           at.moving = null;
           done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
           return;
@@ -2233,6 +2253,157 @@ async function moveConversation(key: string, to: string) {
     await later(1000);
   }
 }
+
+// -- Placing conversations by their members' round trips --------------------------
+
+/// Whether the app moves a conversation to the server nearest its members
+/// by itself (on unless the app is built with `VITE_COMVOIP_PLACEMENT=0`):
+/// it shares this device's round trips with the conversation's members,
+/// and the device whose turn it is moves the conversation once placement
+/// (comvoip-core `placement`) names a server. Off, it does neither; moves
+/// others' apps make are followed either way.
+const PLACE_CONVERSATIONS = import.meta.env.VITE_COMVOIP_PLACEMENT !== "0";
+/// How often the app looks whether a conversation is due a measurement or
+/// a move: often, so a device back from sleep measures within seconds.
+/// Each look that isn't due costs no request.
+const PLACEMENT_TICK_MS = 10_000;
+/// Only a conversation with a message in the last week is measured.
+const ACTIVE_FOR_MS = 7 * 24 * 3600 * 1000;
+/// How long a server's load card is used before it is read again: as long
+/// as the server says it may be cached.
+const LOAD_KEPT_MS = 60_000;
+
+type Load = { domain: string; at: number; cpuSparePct: number };
+/// Load cards read, by server name, with when they were read.
+const loads = new Map<string, { readAt: number; load: Load | null }>();
+/// A round of placement is under way.
+let placing = false;
+
+/// The servers conversation `s` may move to by placement: its members'
+/// homes, and each server whose community, as this device's copy of its
+/// log says, every member belongs to; but the one it is on. A server of
+/// the second kind takes it only if its card says it hosts for its
+/// community's members.
+function placementCandidates(s: Space): string[] {
+  const members = s.screen.view?.community?.members ?? [];
+  const here = serverName(s.host);
+  const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null);
+  const shared = [...conns.values()]
+    .filter((c) => {
+      const community = c.screen.view?.community;
+      return community && members.every((m) => community.members.some((n) => n.id === m.id));
+    })
+    .map((c) => serverName(c.host));
+  return [...new Set([...homes, ...shared])].filter((d) => d !== here).sort();
+}
+
+/// Whether `domain` is the home of a member of conversation `s`.
+function isMemberHome(s: Space, domain: string): boolean {
+  return (s.screen.view?.community?.members ?? []).some((m) => domainOf(m.address) === domain);
+}
+
+/// `domain`'s load card, checked against its server card, if it takes the
+/// conversation (`home`: it is a member's home; else its card must say it
+/// hosts for its community's members); null when it can't be read or
+/// doesn't. Read at most once a minute.
+async function loadOf(domain: string, home: boolean): Promise<Load | null> {
+  const kept = loads.get(domain);
+  if (kept && Math.abs(Date.now() - kept.readAt) < LOAD_KEPT_MS) return kept.load;
+  let load: Load | null = null;
+  const host = hostFor(domain);
+  if (host) {
+    try {
+      const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+      const [card, loadCard] = await Promise.all([
+        fetch(`${originOf(host)}/.well-known/comvoip/server`, { signal }),
+        fetch(`${originOf(host)}/.well-known/comvoip/load`, { signal, cache: "no-store" }),
+      ]);
+      if (card.ok && loadCard.ok) {
+        const serverCard = new Uint8Array(await card.arrayBuffer());
+        const read = JSON.parse(server_card(serverCard)) as { domain: string; members: boolean };
+        if (read.domain === domain && (home || read.members)) {
+          load = JSON.parse(load_card(new Uint8Array(await loadCard.arrayBuffer()), serverCard)) as Load;
+        }
+      }
+    } catch (e) {
+      console.warn(`comvoip: couldn't read ${domain}'s load card:`, e);
+    }
+  }
+  loads.set(domain, { readAt: Date.now(), load });
+  return load;
+}
+
+/// One round of placement over every conversation this device has open:
+/// each servers' round trips are timed once a round.
+async function placeConversations() {
+  if (!PLACE_CONVERSATIONS || placing || !saved) return;
+  placing = true;
+  const timed = new Map<string, ReturnType<typeof timeServer>>();
+  const time = (domain: string) => {
+    let t = timed.get(domain);
+    if (!t) {
+      const host = hostFor(domain);
+      t = host ? timeServer(originOf(host), domain) : Promise.resolve(null);
+      timed.set(domain, t);
+    }
+    return t;
+  };
+  try {
+    for (const c of [...conns.values()]) {
+      for (const s of [...c.spaces.values()]) await placeConversation(c, s, time);
+    }
+  } catch (e) {
+    console.error("comvoip: placing conversations failed:", e);
+  } finally {
+    placing = false;
+  }
+}
+
+/// Shares this device's round trips with conversation `s`'s members when
+/// due, and moves it when placement names a server and it is this
+/// device's turn.
+async function placeConversation(c: Conn, s: Space, time: (domain: string) => ReturnType<typeof timeServer>) {
+  if (!s.session || !c.signedIn || s.moving || !s.screen.view?.community) return;
+  const now = Date.now();
+  const active = Object.values(s.screen.messages).some((list) => list.some((m) => now - m.serverTime * 1000 < ACTIVE_FOR_MS));
+  if (!active) return;
+  const hub = serverName(s.host);
+  const candidates = placementCandidates(s);
+  if (s.session.measure_due(now)) {
+    const servers = [hub, ...candidates];
+    const results = await Promise.all(servers.map(time));
+    const roundTrips: [string, number][] = [];
+    servers.forEach((domain, i) => {
+      const r = results[i];
+      if (!r || (i > 0 && !isMemberHome(s, domain) && !r.members)) return;
+      roundTrips.push([domain, Math.round(r.ms)]);
+    });
+    if (!s.session || serverName(s.host) !== hub) return;
+    s.session.measure(JSON.stringify(roundTrips), Date.now());
+    s.placementFailed.clear();
+    afterSpace(c, s);
+  }
+  const contenders = (JSON.parse(s.session.hub_contenders(JSON.stringify(candidates), Date.now())) as string[]).filter(
+    (domain) => !s.placementFailed.has(domain),
+  );
+  if (contenders.length === 0) return;
+  const cards = await Promise.all(contenders.map((domain) => loadOf(domain, isMemberHome(s, domain))));
+  if (!s.session || s.moving || serverName(s.host) !== hub) return;
+  const to = s.session.hub_choice(
+    JSON.stringify(candidates),
+    JSON.stringify(cards.filter((l): l is Load => l !== null)),
+    Date.now(),
+  );
+  if (!to) return;
+  try {
+    await moveConversation(s.key, to, true);
+  } catch (e) {
+    s.placementFailed.add(to);
+    console.warn(`comvoip: couldn't move a conversation to ${to}, nearer its members; not trying it again before the next measurement:`, e);
+  }
+}
+
+setInterval(() => void placeConversations(), PLACEMENT_TICK_MS);
 
 /// The host of conversation `key` now: the one its key names, or the one
 /// its log moved it to.
