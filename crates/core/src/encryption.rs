@@ -396,6 +396,37 @@ fn group_head(extensions: &Extensions<GroupContext>) -> Option<Head> {
     Head::decode(&extensions.unknown(HEAD_EXTENSION)?.0)
 }
 
+/// Prefix of a commit's authenticated data naming the head an add-only
+/// commit was judged at. An add-only commit proposes no group context
+/// extensions, so it needs no update path: its size does not grow with
+/// the blank nodes of the tree. The authenticated data is inside the
+/// committer's signature (RFC 9420, FramedContentTBS).
+const HEAD_AAD: &[u8] = b"comvoip.v1 head";
+
+fn head_aad(head: Head) -> Vec<u8> {
+    let mut aad = HEAD_AAD.to_vec();
+    aad.extend_from_slice(&head.encode());
+    aad
+}
+
+fn aad_head(aad: &[u8]) -> Option<Head> {
+    Head::decode(aad.strip_prefix(HEAD_AAD)?)
+}
+
+/// The head an add-only commit names in its authenticated data, read from
+/// its framing without any key, so unverified: a hint for a device joining
+/// by the commit's welcome, which checks every member against its own
+/// replay at that head (see [`Device::join_at`]). `None` for a commit
+/// naming its head in a group context extension instead.
+pub fn commit_head_hint(bytes: &[u8]) -> Option<Head> {
+    let message = MlsMessageIn::tls_deserialize_exact(bytes).ok()?;
+    // Commits are private messages (the default wire format policy).
+    match message.try_into_protocol_message().ok()? {
+        ProtocolMessage::PrivateMessage(m) => aad_head(m.aad()),
+        ProtocolMessage::PublicMessage(_) => None,
+    }
+}
+
 /// Checks every leaf (credential, signature key) of a group state against
 /// `readers`.
 fn check_members(
@@ -604,7 +635,19 @@ impl Device {
         tree: &[u8],
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
     ) -> Result<Group, EncryptionError> {
-        let mut group = self.join_shared(welcome, tree, readers)?;
+        self.join_at(welcome, tree, None, readers)
+    }
+
+    /// As [`Device::join`], with the head the welcome's commit names in its
+    /// authenticated data ([`commit_head_hint`]).
+    pub fn join_at(
+        &self,
+        welcome: &[u8],
+        tree: &[u8],
+        hint: Option<Head>,
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        let mut group = self.join_shared_at(welcome, tree, hint, readers)?;
         if !group.call {
             let (name, start) = (group.name, group.start);
             group.carry(name, start, start, BTreeMap::new());
@@ -622,6 +665,24 @@ impl Device {
         &self,
         welcome: &[u8],
         tree: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        self.join_shared_at(welcome, tree, None, readers)
+    }
+
+    /// As [`Device::join_shared`]. An add-only commit leaves the group
+    /// context's head at the last commit that set it, older than the head
+    /// the add was judged at; `hint`, the head the commit's authenticated
+    /// data names, is taken in its place when newer. The hint is unverified
+    /// (a joiner cannot check the signature of a commit from the epoch
+    /// before it joined), so it only picks the head this device's own
+    /// replay judges every member at: a wrong hint is refused, or names a
+    /// head at which every member is entitled.
+    pub fn join_shared_at(
+        &self,
+        welcome: &[u8],
+        tree: &[u8],
+        hint: Option<Head>,
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
     ) -> Result<Group, EncryptionError> {
         let message =
@@ -642,8 +703,12 @@ impl Device {
             .build();
         let staged =
             StagedWelcome::new_from_welcome(&self.provider, &config, welcome, tree).map_err(mls)?;
-        let head =
+        let context_head =
             group_head(staged.group_context().extensions()).ok_or(EncryptionError::UnknownHead)?;
+        let head = match hint {
+            Some(hint) if hint.sequence >= context_head.sequence => hint,
+            _ => context_head,
+        };
         let readers = readers(head)?;
         if readers.head != head {
             return Err(EncryptionError::UnknownHead);
@@ -655,6 +720,7 @@ impl Device {
         )?;
         let mls = staged.into_group(&self.provider).map_err(mls)?;
         let mut group = Group::new(mls)?;
+        group.head = Some(head);
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
     }
@@ -708,18 +774,32 @@ impl Device {
                 adds.push(package);
             }
         }
-        let head_changes = group_head(group.mls.extensions()) != Some(readers.head);
+        let head_changes = group.head != Some(readers.head);
         if removals.is_empty() && adds.is_empty() && !head_changes && !always {
             return Ok(None);
         }
-        let bundle = group
-            .mls
-            .commit_builder()
-            .consume_proposal_store(false)
-            .propose_removals(removals)
-            .propose_adds(adds)
-            .propose_group_context_extensions(head_extensions(readers.head)?)
-            .map_err(mls)?
+        // A commit that only adds names its head in its authenticated data
+        // and needs no update path; one that removes (which needs a path
+        // anyway) or only moves the head sets it in the group context.
+        let add_only = removals.is_empty() && !adds.is_empty();
+        let builder = if add_only {
+            group.mls.set_aad(head_aad(readers.head));
+            group
+                .mls
+                .commit_builder()
+                .consume_proposal_store(false)
+                .propose_adds(adds)
+        } else {
+            group
+                .mls
+                .commit_builder()
+                .consume_proposal_store(false)
+                .propose_removals(removals)
+                .propose_adds(adds)
+                .propose_group_context_extensions(head_extensions(readers.head)?)
+                .map_err(mls)?
+        };
+        let bundle = builder
             .load_psks(self.provider.storage())
             .map_err(mls)?
             .build(
@@ -731,6 +811,7 @@ impl Device {
             .map_err(mls)?
             .stage_commit(&self.provider)
             .map_err(mls)?;
+        group.pending_head = Some(readers.head);
         let (commit, welcome, _) = bundle.into_messages();
         // The tree the added devices join, as it stands after this commit.
         let tree = match (&welcome, group.mls.pending_commit()) {
@@ -772,15 +853,28 @@ impl Device {
             .mls
             .process_message(&self.provider, protocol)
             .map_err(mls)?;
+        // Verified: inside the committer's signature, which OpenMLS checked.
+        let aad = processed.aad().to_vec();
         let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
             return Err(EncryptionError::Malformed);
         };
         let verdict = (|| {
-            let head = group_head(staged.group_context().extensions())
-                .ok_or(EncryptionError::UnknownHead)?;
+            let sets_context = staged
+                .queued_proposals()
+                .any(|p| matches!(p.proposal(), Proposal::GroupContextExtensions(_)));
+            // The head is the context's for a commit setting it, else the
+            // one an add-only commit names in its authenticated data, else
+            // the group's own.
+            let head = if sets_context {
+                group_head(staged.group_context().extensions())
+            } else {
+                aad_head(&aad).or(group.head)
+            }
+            .ok_or(EncryptionError::UnknownHead)?;
             // A commit may not wind the group back to an older head, which
             // would re-admit devices a later entry removed.
-            if group_head(group.mls.extensions())
+            if group
+                .head
                 .is_some_and(|current| current.sequence > head.sequence)
             {
                 return Err(EncryptionError::UnknownHead);
@@ -793,14 +887,16 @@ impl Device {
                 &self.verified,
                 staged_members(&group.mls, &staged)?.into_iter(),
                 &readers,
-            )
+            )?;
+            Ok(head)
         })();
         // A refused commit leaves the group at its current epoch.
-        verdict?;
+        let head = verdict?;
         group
             .mls
             .merge_staged_commit(&self.provider, *staged)
             .map_err(mls)?;
+        group.head = Some(head);
         if group.mls.is_active() {
             group.keep_epoch_key(&self.provider)?;
         }
@@ -1035,15 +1131,21 @@ impl Device {
 
     /// Loads a group from the store, with the channels it carried and
     /// their keys, kept beside it ([`Group::carried`]).
+    /// `head` is the group's head kept beside it ([`Group::head`]); `None`
+    /// for a group saved before heads were kept, whose head is its context's.
     pub fn load_group(
         &self,
         group_id: &[u8],
         carried: Vec<CarriedChannel>,
+        head: Option<Head>,
     ) -> Result<Group, EncryptionError> {
         let mls = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
             .map_err(mls)?
             .ok_or(EncryptionError::Malformed)?;
         let mut group = Group::new(mls)?;
+        if head.is_some() {
+            group.head = head;
+        }
         group.refresh_epoch_key(&self.provider)?;
         for c in carried {
             group.carry(c.channel, c.channel_start, c.group_start, c.keys);
@@ -1188,6 +1290,12 @@ pub struct Group {
     /// epoch, which seals nothing.
     epoch_key: Option<Zeroizing<[u8; 32]>>,
     channels: BTreeMap<Id, Carried>,
+    /// The log head the group was last committed under: set by the last
+    /// commit, from its group context or, for an add-only commit, its
+    /// authenticated data. Kept beside the MLS state.
+    head: Option<Head>,
+    /// The head this device's own commit, not yet merged, names.
+    pending_head: Option<Head>,
 }
 
 /// A channel a group carries: its current segment, where channel epoch
@@ -1241,12 +1349,14 @@ impl Group {
             (None, None) => return Err(EncryptionError::Malformed),
         };
         Ok(Self {
-            mls,
             name,
             start,
             call,
             epoch_key: None,
             channels: BTreeMap::new(),
+            head: group_head(mls.extensions()),
+            pending_head: None,
+            mls,
         })
     }
 
@@ -1444,7 +1554,13 @@ impl Group {
 
     /// The log head the group was last committed under.
     pub fn head(&self) -> Option<Head> {
-        group_head(self.mls.extensions())
+        self.head
+    }
+
+    /// Takes the head of this device's own commit, sent before a restart
+    /// and not yet merged, from its bytes.
+    pub fn expect_own_commit(&mut self, commit: &[u8]) {
+        self.pending_head = commit_head_hint(commit);
     }
 
     /// Whether this device is still in the group.
@@ -1480,6 +1596,13 @@ impl Group {
         self.mls
             .merge_pending_commit(&device.provider)
             .map_err(mls)?;
+        // A commit setting the context names its head there.
+        self.head = self
+            .pending_head
+            .take()
+            .into_iter()
+            .chain(group_head(self.mls.extensions()))
+            .max_by_key(|h| h.sequence);
         self.keep_epoch_key(&device.provider)
     }
 
@@ -1492,6 +1615,7 @@ impl Group {
 
     /// Drops this device's own commit that the server refused.
     pub fn discard_own_commit(&mut self, device: &Device) -> Result<(), EncryptionError> {
+        self.pending_head = None;
         self.mls
             .clear_pending_commit(device.provider.storage())
             .map_err(mls)
@@ -2149,7 +2273,12 @@ pub fn benchmark(
     let add_tree = commit.tree.ok_or(EncryptionError::Malformed)?;
     let add_bytes = [commit.commit.len(), add_welcome.len(), add_tree.len()];
     let started = now_ms();
-    devices[size].join(&add_welcome, &add_tree, |_| Ok(readers.clone()))?;
+    devices[size].join_at(
+        &add_welcome,
+        &add_tree,
+        commit_head_hint(&commit.commit),
+        |_| Ok(readers.clone()),
+    )?;
     let added_join_ms = now_ms() - started;
     let mut later_adds_ms = 0.0;
     for (n, device) in devices[size + 1..].iter().enumerate() {

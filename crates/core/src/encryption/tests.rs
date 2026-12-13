@@ -189,9 +189,10 @@ fn group_of(
         .into_iter()
         .map(|d| {
             let g = d
-                .join(
+                .join_at(
                     commit.welcome.as_ref().unwrap(),
                     commit.tree.as_deref().unwrap(),
+                    commit_head_hint(&commit.commit),
                     |_| Ok(readers.clone()),
                 )
                 .unwrap();
@@ -336,9 +337,10 @@ fn a_welcome_listing_a_device_the_log_does_not_entitle_is_refused() {
         .unwrap()
         .unwrap();
     let honest = log.readers(channel);
-    let refused = bob_device.join(
+    let refused = bob_device.join_at(
         commit.welcome.as_ref().unwrap(),
         commit.tree.as_deref().unwrap(),
+        commit_head_hint(&commit.commit),
         |_| Ok(honest.clone()),
     );
     assert_eq!(refused.err(), Some(EncryptionError::NotEntitled));
@@ -362,9 +364,10 @@ fn a_welcome_at_a_head_this_device_has_not_replayed_is_refused() {
     // Bob's replay is one entry behind and answers for its own head.
     let mut behind = readers.clone();
     behind.head.sequence -= 1;
-    let refused = bob_device.join(
+    let refused = bob_device.join_at(
         commit.welcome.as_ref().unwrap(),
         commit.tree.as_deref().unwrap(),
+        commit_head_hint(&commit.commit),
         |_| Ok(behind.clone()),
     );
     assert_eq!(refused.err(), Some(EncryptionError::UnknownHead));
@@ -574,9 +577,10 @@ fn a_new_reader_entitled_to_history_gets_the_keyring_and_reads_older_messages() 
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
     let mut bob_group = bob_device
-        .join(
+        .join_at(
             commit.welcome.as_ref().unwrap(),
             commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
             |_| Ok(after.clone()),
         )
         .unwrap();
@@ -735,9 +739,10 @@ fn shared_of(channels: &[Id]) -> (Device, Group, Device, Group, Readers) {
         .unwrap();
     group.merge_own_commit(&owner_device).unwrap();
     let mut bob_group = bob_device
-        .join_shared(
+        .join_shared_at(
             commit.welcome.as_ref().unwrap(),
             commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
             |_| Ok(readers.clone()),
         )
         .unwrap();
@@ -808,9 +813,10 @@ fn a_keyring_asked_in_one_channel_opens_that_channels_history_and_not_its_neighb
         .unwrap();
     group.merge_own_commit(&owner_device).unwrap();
     let mut carol_group = carol_device
-        .join_shared(
+        .join_shared_at(
             commit.welcome.as_ref().unwrap(),
             commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
             |_| Ok(after.clone()),
         )
         .unwrap();
@@ -967,7 +973,7 @@ fn a_restored_group_keeps_each_channels_segment_and_keys() {
     let restored = owner.device();
     restored.import_store(store);
     let group = restored
-        .load_group(&group_id(4, 0), carried.clone())
+        .load_group(&group_id(4, 0), carried.clone(), None)
         .unwrap();
     assert_eq!(group.carried(), carried);
     assert_eq!(group.channel_epoch(20), Some(5));
@@ -995,7 +1001,7 @@ fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
     drop((bob_device, bob_group));
     let restored = bob.device();
     restored.import_store(store);
-    let group = restored.load_group(&group_id(1, 0), carried).unwrap();
+    let group = restored.load_group(&group_id(1, 0), carried, None).unwrap();
     assert_eq!(body(&group.open(&sealed).unwrap()), "kept");
     assert_eq!(group.members().len(), 2);
 }
@@ -1713,9 +1719,10 @@ fn a_keyring_answer_holds_only_the_epochs_below_the_one_asked() {
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
     let bob_group = bob_device
-        .join(
+        .join_at(
             commit.welcome.as_ref().unwrap(),
             commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
             |_| Ok(after.clone()),
         )
         .unwrap();
@@ -2737,9 +2744,10 @@ fn a_last_resort_key_package_adds_its_device_to_more_than_one_group() {
                 .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
                 .unwrap()
                 .unwrap();
-            let joined = bob_device.join(
+            let joined = bob_device.join_at(
                 commit.welcome.as_ref().unwrap(),
                 commit.tree.as_deref().unwrap(),
+                commit_head_hint(&commit.commit),
                 |_| Ok(readers.clone()),
             );
             assert_eq!(
@@ -2860,9 +2868,10 @@ fn a_call_groups_members_derive_the_same_frame_key_for_each_sender() {
         .unwrap();
     owner_group.merge_own_commit(&owner_device).unwrap();
     let bob_group = bob_device
-        .join(
+        .join_at(
             commit.welcome.as_ref().unwrap(),
             commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
             |_| Ok(readers.clone()),
         )
         .unwrap();
@@ -2921,9 +2930,10 @@ fn a_call_group_admits_only_members_who_may_connect() {
         .unwrap();
     assert_eq!(
         bob_device
-            .join(
+            .join_at(
                 commit.welcome.as_ref().unwrap(),
                 commit.tree.as_deref().unwrap(),
+                commit_head_hint(&commit.commit),
                 |_| Ok(call.clone())
             )
             .err(),
@@ -3107,4 +3117,119 @@ fn a_trimmed_welcome_holds_only_the_named_packages_entries_and_still_joins() {
     assert_eq!(trim_welcome(&welcome, &[vec![9; 32]]), None);
     assert_eq!(trim_welcome(&[1, 2, 3], &[vec![9; 32]]), None);
     assert_eq!(key_package_ref(&[1, 2, 3]), None);
+}
+
+/// Spike measurement: the size of a commit carrying an update path in a
+/// group of 3000 devices formed by one creation commit, as more distinct
+/// members commit (each commit fills its committer's direct path).
+/// `CARGO_TARGET_DIR=/tmp/spike/target cargo test --release -p comvoip-core path_fill -- --ignored --nocapture`
+#[test]
+#[ignore = "spike measurement; minutes in release"]
+fn path_fill_commit_sizes_after_distinct_committers() {
+    let size = 3000;
+    let committers = 32;
+    let devices: Vec<Device> = (0..size)
+        .map(|_| {
+            let (identity, device) = (SigningKey::generate(), SigningKey::generate());
+            let certificate = issue_device_certificate(&identity, device.public(), "bench", 0);
+            Device::new(device, certificate).unwrap()
+        })
+        .collect();
+    let mut readers = Readers {
+        head: Head {
+            sequence: 1,
+            hash: [1; 32],
+        },
+        devices: devices
+            .iter()
+            .map(|d| (d.device_key(), d.identity()))
+            .collect(),
+        history: BTreeSet::new(),
+    };
+    let packages: BTreeMap<PublicKey, Vec<u8>> = devices
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let lookup = |d: &PublicKey| packages.get(d).cloned();
+    let mut creator_group = devices[0].create_group(1, 0, readers.head).unwrap();
+    let creation = devices[0]
+        .reconcile(&mut creator_group, &readers, &lookup, false)
+        .unwrap()
+        .unwrap();
+    creator_group.merge_own_commit(&devices[0]).unwrap();
+    println!("creation commit bytes {}", creation.commit.len());
+    let (welcome, tree) = (creation.welcome.unwrap(), creation.tree.unwrap());
+    // Committers spread over the leaves, deterministically.
+    let chosen: Vec<usize> = (1..=committers).map(|i| (i * 977) % size).collect();
+    let mut groups: Vec<(usize, Group)> = chosen
+        .iter()
+        .map(|&i| {
+            let hint = commit_head_hint(&creation.commit);
+            (
+                i,
+                devices[i]
+                    .join_at(&welcome, &tree, hint, |_| Ok(readers.clone()))
+                    .unwrap(),
+            )
+        })
+        .collect();
+    for k in 0..committers {
+        readers.head = Head {
+            sequence: 2 + k as u64,
+            hash: [(k % 256) as u8; 32],
+        };
+        let (index, group) = &mut groups[k];
+        let device = &devices[*index];
+        let commit = device
+            .reconcile(group, &readers, &lookup, false)
+            .unwrap()
+            .unwrap();
+        group.merge_own_commit(device).unwrap();
+        println!(
+            "distinct committers before {k}: path commit bytes {}",
+            commit.commit.len()
+        );
+        for other in groups.iter_mut().skip(k + 1) {
+            devices[other.0]
+                .process_commit(&mut other.1, &commit.commit, |_| Ok(readers.clone()))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn an_add_only_commit_whose_authenticated_head_is_altered_in_transit_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    log.admit(&owner, &carol);
+    let after = log.readers(channel);
+    let package = carol.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit_head_hint(&commit.commit), Some(after.head));
+    let at = commit
+        .commit
+        .windows(HEAD_AAD.len())
+        .position(|w| w == HEAD_AAD)
+        .unwrap();
+    let mut altered = commit.commit.clone();
+    altered[at + HEAD_AAD.len() + 7] ^= 1;
+    let epoch = bob_group.epoch();
+    let refused = bob_device.process_commit(&mut bob_group, &altered, |_| Ok(after.clone()));
+    assert!(
+        matches!(refused, Err(EncryptionError::Mls(_))),
+        "{refused:?}"
+    );
+    assert_eq!(bob_group.epoch(), epoch);
+    bob_device
+        .process_commit(&mut bob_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    assert_eq!(bob_group.head(), Some(after.head));
 }

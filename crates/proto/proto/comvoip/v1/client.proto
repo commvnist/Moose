@@ -60,6 +60,11 @@ message SavedGroup {
   bytes sent_commit = 7;
   // The group was started here and its first commit isn't ordered yet.
   bool unordered = 8;
+  // The log head the group was last committed under (an add-only commit
+  // names it outside the group context). Unset when saved before heads
+  // were kept: the group context's head.
+  uint64 head_sequence = 9;
+  bytes head_hash = 10;
 }
 
 // A channel a group carries: its current segment, where channel epoch

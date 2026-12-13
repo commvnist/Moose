@@ -123,6 +123,8 @@ fn change_refused(e: &EntryError) -> String {
 struct Candidate {
     epoch: u64,
     group: Vec<u8>,
+    /// The head an add-only commit names, unverified.
+    head: Option<Head>,
 }
 
 impl Candidate {
@@ -131,6 +133,7 @@ impl Candidate {
         Some(Self {
             epoch: commit.epoch,
             group,
+            head: comvoip_core::encryption::commit_head_hint(&commit.commit),
         })
     }
 }
@@ -913,6 +916,8 @@ impl Engine {
                     previous_channels: s.previous.as_ref().map(carried).unwrap_or_default(),
                     sent_commit: s.sent_commit.clone().unwrap_or_default(),
                     unordered: s.unordered,
+                    head_sequence: group.head().map_or(0, |h| h.sequence),
+                    head_hash: group.head().map(|h| h.hash.to_vec()).unwrap_or_default(),
                 })
             })
             .collect();
@@ -1051,7 +1056,13 @@ impl Engine {
                 .collect::<Result<BTreeMap<_, _>, ClientError>>()
         };
         for g in state.saved_groups {
-            let load = |start: u64, channels: Vec<pb::CarriedChannel>| {
+            let head = <[u8; 32]>::try_from(g.head_hash.as_slice())
+                .ok()
+                .map(|hash| Head {
+                    sequence: g.head_sequence,
+                    hash,
+                });
+            let load = |start: u64, channels: Vec<pb::CarriedChannel>, head: Option<Head>| {
                 let carried = channels
                     .into_iter()
                     .map(|c| {
@@ -1063,16 +1074,19 @@ impl Engine {
                         })
                     })
                     .collect::<Result<Vec<_>, ClientError>>()?;
-                Ok::<_, ClientError>(
-                    engine
-                        .device
-                        .load_group(&group_id(g.name, start), carried)?,
-                )
+                Ok::<_, ClientError>(engine.device.load_group(
+                    &group_id(g.name, start),
+                    carried,
+                    head,
+                )?)
             };
-            let group = load(g.start, g.channels)?;
+            let mut group = load(g.start, g.channels, head)?;
+            if !g.sent_commit.is_empty() {
+                group.expect_own_commit(&g.sent_commit);
+            }
             let previous = g
                 .has_previous
-                .then(|| load(g.previous_start, g.previous_channels))
+                .then(|| load(g.previous_start, g.previous_channels, None))
                 .transpose()?;
             engine.slots.insert(
                 g.name,
@@ -1098,6 +1112,7 @@ impl Engine {
                         group_start: start,
                         keys: keys.clone(),
                     }],
+                    None,
                 )
             };
             if g.has_group {
@@ -3317,9 +3332,10 @@ impl Engine {
                     .ok_or(EncryptionError::UnknownHead)
             };
             if this.shared() {
-                this.device.join_shared(welcome, tree, readers)
+                this.device
+                    .join_shared_at(welcome, tree, candidate.head, readers)
             } else {
-                this.device.join(welcome, tree, readers)
+                this.device.join_at(welcome, tree, candidate.head, readers)
             }
         };
         match joined {

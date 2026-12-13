@@ -2243,13 +2243,14 @@ async fn a_device_is_given_only_its_own_welcome_entries_and_the_tree() {
     assert_ne!(alice_welcome.welcome, carol_welcome.welcome);
     // Each joins by its own copy; Alice's copy opens nothing for Carol.
     let at = |_| Ok(readers.clone());
+    let hint = comvoip_core::encryption::commit_head_hint(&sent.commit);
     assert!(
         carol_device
-            .join(&alice_welcome.welcome, &alice_welcome.tree, at)
+            .join_at(&alice_welcome.welcome, &alice_welcome.tree, hint, at)
             .is_err()
     );
     let alice_group = alice_device
-        .join(&alice_welcome.welcome, &alice_welcome.tree, |_| {
+        .join_at(&alice_welcome.welcome, &alice_welcome.tree, hint, |_| {
             Ok(readers.clone())
         })
         .unwrap();
