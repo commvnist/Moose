@@ -818,6 +818,15 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
+        Request::KeepReplica(k) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "keep replica outside space 0");
+            }
+            match crate::replicas::ask(app, session, &k).await {
+                Ok(state) => to.reply(id, Reply::ReplicaState(state)),
+                Err(f) => to.failure(id, f),
+            }
+        }
         Request::CreateSpace(c) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "create space outside space 0");

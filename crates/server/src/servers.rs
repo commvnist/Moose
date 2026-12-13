@@ -77,7 +77,7 @@ impl ServerIdentity {
             networks: vec![],
             accepts: Some(pb::ServerAccepts {
                 hosting: true,
-                replicas: false,
+                replicas: config.replicas,
                 calls: config.federated_calls && config.livekit.is_some(),
             }),
         };

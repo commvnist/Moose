@@ -39,10 +39,60 @@ const CLAIM_TOKEN: &str = "claim_token_sha256";
 /// The most devices one `GroupBehind` ranks.
 const RANKED: usize = 8;
 
-/// A log's readers and groups, as it replays.
+/// A log's readers and groups, and when it named each member's home, as
+/// it replays.
 struct Views {
     tracker: ReaderTracker,
     groups: Assignment,
+    homes: HomeSpans,
+}
+
+/// For each host a conversation's log ever named as a member's home, the
+/// spans of entries that named it: from the entry that started naming it
+/// to the one that stopped (none while it still does), oldest first.
+#[derive(Default)]
+struct HomeSpans(std::collections::BTreeMap<Host, Vec<(u64, Option<u64>)>>);
+
+impl HomeSpans {
+    /// Takes in the state after one more entry.
+    fn observe(&mut self, state: &Community) {
+        let at = state.head_sequence;
+        let named: std::collections::BTreeSet<&Host> = if state.is_conversation() {
+            state
+                .members
+                .values()
+                .map(|m| m.identity.document().address.host())
+                .collect()
+        } else {
+            Default::default()
+        };
+        for (host, spans) in &mut self.0 {
+            if let Some(last @ (_, None)) = spans.last_mut()
+                && !named.contains(host)
+            {
+                last.1 = Some(at);
+            }
+        }
+        for host in named {
+            let spans = self.0.entry(host.clone()).or_default();
+            if !matches!(spans.last(), Some((_, None))) {
+                spans.push((at, None));
+            }
+        }
+    }
+
+    /// The entry that stopped naming `host`, where entry `after` named it.
+    fn stopped_after(&self, host: &Host, after: u64) -> Option<u64> {
+        let spans = self.0.get(host)?;
+        // The last span started at or before `after`.
+        let i = spans
+            .partition_point(|&(from, _)| from <= after)
+            .checked_sub(1)?;
+        match spans[i] {
+            (_, Some(to)) if after < to => Some(to),
+            _ => None,
+        }
+    }
 }
 
 impl Views {
@@ -50,6 +100,7 @@ impl Views {
         Views {
             tracker: ReaderTracker::default(),
             groups: Assignment::new(mode),
+            homes: HomeSpans::default(),
         }
     }
 
@@ -86,6 +137,7 @@ impl Views {
                 .flat_map(|(&name, g)| g.channels.iter().map(move |&c| (c, name)))
                 .collect()
         };
+        self.homes.observe(state);
         let changed = self.tracker.observe(state, effect, &|_| None);
         let change = self.groups.update(state, &self.tracker, &changed);
         change
@@ -124,6 +176,9 @@ pub struct CommunityService {
     /// This server's domain, for a conversation: a hub its log names
     /// other than this server and this space means it moved away.
     here: Option<Host>,
+    /// For a replica, the hub it follows while its log names none: the
+    /// server the conversation was founded on.
+    founded_at: Option<Hub>,
     state: RwLock<Option<Community>>,
     /// Who may read each channel, the newest entry that changed it, and
     /// each text channel's group. Written only under the state's write
@@ -210,18 +265,20 @@ fn head_of(c: &Community) -> pb::Head {
 impl CommunityService {
     /// Replays the community's stored log (space 0).
     pub async fn load(pool: PgPool, events: Arc<Events>) -> Result<Self, ServerError> {
-        Self::load_space(pool, events, 0, None, None).await
+        Self::load_space(pool, events, 0, None, None, None).await
     }
 
     /// Replays a space's stored log; `creator` names who made a
     /// conversation's space and for which kind, `here` this server's
-    /// domain.
+    /// domain, and `founded_at`, for a replica, the server its
+    /// conversation was founded on.
     pub async fn load_space(
         pool: PgPool,
         events: Arc<Events>,
         space: u64,
         creator: Option<(PublicKey, pb::SpaceKind)>,
         here: Option<Host>,
+        founded_at: Option<Hub>,
     ) -> Result<Self, ServerError> {
         let (state, views) = replay(&pool, space, events.group_mode()).await?;
         Ok(Self {
@@ -229,6 +286,7 @@ impl CommunityService {
             space,
             creator,
             here,
+            founded_at,
             state: RwLock::new(state),
             views: std::sync::RwLock::new(views),
             events,
@@ -274,7 +332,7 @@ impl CommunityService {
     }
 
     /// Where this conversation moved, once its log names a hub other than
-    /// this server and this space.
+    /// this server and this space; for a replica, its hub.
     pub async fn moved_to(&self) -> Option<Hub> {
         self.state
             .read()
@@ -284,7 +342,7 @@ impl CommunityService {
     }
 
     fn moved_in(&self, c: &Community) -> Option<Hub> {
-        let hub = c.hub.as_ref()?;
+        let hub = c.hub.as_ref().or(self.founded_at.as_ref())?;
         let here = self.here.as_ref()?;
         (hub.domain != *here || hub.space != self.space).then(|| hub.clone())
     }
@@ -564,14 +622,16 @@ impl CommunityService {
 
     /// Deletes what this conversation stored here besides its log, a week
     /// after it moved to another server: its members have had that long to
-    /// follow it, and the log still tells any late one where it went.
+    /// follow it, and the log still tells any late one where it went. A
+    /// replica keeps its copy whatever its hub.
     pub async fn purge_if_moved_long_ago(&self) -> Result<(), ServerError> {
         let Some(sequence) = self.moved_at().await else {
             return Ok(());
         };
         let long_ago: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = $2
-               AND appended_at < now() - make_interval(days => $3))",
+               AND appended_at < now() - make_interval(days => $3))
+               AND NOT EXISTS (SELECT 1 FROM spaces WHERE id = $1 AND replica)",
         )
         .bind(self.sql_space())
         .bind(sequence as i64)
@@ -606,6 +666,16 @@ impl CommunityService {
     /// Whether what writes here stored for this deleted space is gone.
     pub fn is_purged(&self) -> bool {
         self.purged.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Marks this space deleted once what was stored for it is gone (a
+    /// replica dropped), so a request still holding it finds it gone.
+    pub async fn forget(&self) {
+        let _guard = self.state.write().await;
+        self.purged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.deleted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether the sweep, here or on another process, deleted this space.
@@ -915,13 +985,24 @@ impl CommunityService {
 
     /// Whether this space is a conversation and `host` is the home of one
     /// of its members, as the log's copy of their identity documents says.
-    pub async fn is_member_home(&self, host: &comvoip_core::address::Host) -> bool {
-        self.state.read().await.as_ref().is_some_and(|c| {
-            c.is_conversation()
-                && c.members
-                    .values()
-                    .any(|m| m.identity.document().address.host() == host)
-        })
+    pub async fn is_member_home(&self, host: &Host) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| names_member_home(c, host))
+    }
+
+    /// The entry that stopped the log naming `host` as a member's home,
+    /// where entry `after` still named it; `None` where it didn't, or no
+    /// entry since stopped naming it. Read from the spans kept as the log
+    /// applies, so a host never named costs a map lookup.
+    pub fn stopped_naming(&self, host: &Host, after: u64) -> Option<u64> {
+        self.views
+            .read()
+            .expect("views lock")
+            .homes
+            .stopped_after(host, after)
     }
 
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
@@ -1705,6 +1786,16 @@ async fn replay(
         views.observe(&community, &applied.effect, false);
     }
     Ok((Some(community), views))
+}
+
+/// Whether `state` is a conversation that names `host` as the home of one
+/// of its members.
+pub(crate) fn names_member_home(state: &Community, host: &Host) -> bool {
+    state.is_conversation()
+        && state
+            .members
+            .values()
+            .any(|m| m.identity.document().address.host() == host)
 }
 
 /// The refusal of a write to a conversation that moved to `hub`.

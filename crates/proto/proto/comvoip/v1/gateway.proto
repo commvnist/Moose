@@ -53,6 +53,7 @@ message ClientFrame {
     GetGroups get_groups = 36;
     CallPresence call_presence = 37;
     MoveSpace move_space = 38;
+    KeepReplica keep_replica = 39;
   }
 }
 
@@ -476,6 +477,7 @@ message Response {
     Groups groups = 30;
     CallTicketIssued call_ticket = 31;
     MoveState move_state = 32;
+    ReplicaState replica_state = 33;
   }
 }
 
@@ -609,6 +611,32 @@ message MoveState {
   }
   State state = 1;
   uint64 space = 2;    // its id here
+}
+
+// Space 0, at a member's home server: keep a copy of the conversation
+// `space` hosted at `from` here, pulled from its hub and kept in step, so
+// members read its history here when its hub can't be reached. Asked
+// again, it answers how far the copy got; once READY, `ReplicaState.space`
+// opens it here, read-only (writes are refused SPACE_MOVED, naming the
+// hub). The copy is kept for this server's home accounts among its
+// members while its log keeps copies on homes (ReplicaSet), and deleted
+// once it doesn't.
+// NOT_PERMITTED when this server keeps no copies, no member of the
+// conversation has an account here, or its log turned copies on homes off.
+message KeepReplica {
+  string from = 1;
+  uint64 space = 2;
+  bytes root_hash = 3; // the conversation's founding entry's hash
+}
+
+message ReplicaState {
+  enum State {
+    STATE_COPYING = 0;
+    STATE_READY = 1;  // complete, and followed: open `space` to read it
+    STATE_HUB = 2;    // the conversation is hosted here, as `space`
+  }
+  State state = 1;
+  uint64 space = 2;   // its id here
 }
 
 message Online {

@@ -21,6 +21,7 @@ pub mod link;
 pub mod media;
 pub mod moves;
 pub mod peer;
+pub mod replicas;
 pub mod servers;
 pub mod spaces;
 pub mod tickets;
@@ -437,13 +438,15 @@ pub fn router(app: Arc<App>) -> Router {
     }
 }
 
-/// What other servers may ask of this one: nothing while hub moves are
-/// off (`COMVOIP_HUB_MOVES`), so their paths are unknown here.
+/// What other servers may ask of this one: nothing while both hub moves
+/// and replicas are off (`COMVOIP_HUB_MOVES`, `COMVOIP_REPLICAS`), so
+/// their paths are unknown here; whether a copy is ready for a move only
+/// while moves are on.
 fn peer_routes(config: &Config) -> Router<Arc<App>> {
-    if !config.hub_moves {
+    if !config.hub_moves && !config.replicas {
         return Router::new();
     }
-    Router::new()
+    let routes = Router::new()
         .route("/v1/peer/spaces/{space}/log", get(peer::log))
         .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
         .route("/v1/peer/spaces/{space}/events", get(peer::events))
@@ -453,7 +456,12 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
             get(peer::message_ids),
         )
         .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
-        .route("/v1/peer/moves/{space}", get(moves::ready))
+        .route("/v1/peer/heads", get(peer::heads));
+    if config.hub_moves {
+        routes.route("/v1/peer/moves/{space}", get(moves::ready))
+    } else {
+        routes
+    }
 }
 
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
@@ -529,6 +537,8 @@ pub async fn serve(
             }
         }
     });
+    // Replicas kept here, followed by every process.
+    let replicas = tokio::spawn(replicas::follow(app.clone()));
     let result = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
@@ -538,6 +548,7 @@ pub async fn serve(
     bus::leave(&app_for_leave).await;
     expiry.abort();
     copies.abort();
+    replicas.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();
     }

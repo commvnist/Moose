@@ -110,6 +110,20 @@ to, and a conversation moves at most once a week. To keep
 conversations where they were started, set `COMVOIP_HUB_MOVES=false` in
 `/opt/comvoip/.env` and run the update command.
 
+Your server also keeps a copy of each conversation hosted elsewhere that
+one of its accounts is in, still encrypted, kept up to date within
+seconds, so its members still read the conversation's history when the
+server hosting it is down or gone. Each copy is held to the same tenth of
+`COMVOIP_MEDIA_MAX_GB`, at most 500 for each account, and its files count
+towards `COMVOIP_MEDIA_MAX_GB`. A copy is deleted once no member of the
+conversation has an account on your server, or once any member turns
+copies on members' servers off for that conversation; your server can't
+make other servers delete theirs. Copies let your server see who is in
+those conversations and when messages are sent, as the hosting server
+does, but not what they say. To keep no copies, set
+`COMVOIP_REPLICAS=false` in `/opt/comvoip/.env` and run the update
+command: the copies your server holds are then deleted.
+
 ## More capacity
 
 To spread the load over several server processes, set `COMVOIP_PROCESSES=2`

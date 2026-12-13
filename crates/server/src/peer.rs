@@ -208,7 +208,10 @@ pub struct After {
 
 /// `GET /v1/peer/spaces/{space}/log?after={sequence}`: up to 500 entries
 /// after `sequence` (from the founding entry without it), the head, and
-/// each signer's latest attestation.
+/// each signer's latest attestation. A server the log no longer names
+/// as a member's home, but did at `sequence`, gets the entries through
+/// the one that stopped naming it, and neither head nor attestations, so
+/// its replica sees that it is to go.
 pub async fn log(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -217,8 +220,31 @@ pub async fn log(
     Query(after): Query<After>,
     uri: axum::http::Uri,
 ) -> Result<Response, Failure> {
-    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let ip = client_ip(app.config.behind_proxy, addr, &headers);
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = authenticate(&app, ip, "GET", path, &headers, &[]).await?;
     let first = after.after.map_or(0, |a| a.saturating_add(1));
+    let service = match space_naming(&app, space, &peer).await {
+        Ok(service) => service,
+        Err(refused) => {
+            let Some(after) = after.after else {
+                return Err(refused);
+            };
+            let Some(service) = app.spaces.get(space).await.map_err(Failure::from)? else {
+                return Err(refused);
+            };
+            let Some(through) = service.stopped_naming(&peer, after) else {
+                return Err(refused);
+            };
+            let limit = LOG_PAGE.min(i64::try_from(through - after).unwrap_or(LOG_PAGE));
+            let (entries, _) = service.stored_entries(first, limit).await?;
+            return Ok(answer(pb::PeerLog {
+                entries,
+                head: None,
+                attestations: Vec::new(),
+            }));
+        }
+    };
     let (entries, head) = service.stored_entries(first, LOG_PAGE).await?;
     let attestations = service.stored_attestations().await?;
     Ok(answer(pb::PeerLog {
@@ -502,6 +528,81 @@ pub async fn blob(
         return Err(not_named("no such file"));
     };
     Ok(app.media.serve_copy(service.space(), id).await)
+}
+
+/// Spaces in one question about heads.
+pub const HEADS_PAGE: usize = 100;
+
+#[derive(Deserialize)]
+pub struct SpacesNamed {
+    spaces: String,
+}
+
+/// `GET /v1/peer/heads?spaces={id},{id},...`: for each space named (up to
+/// 100) whose log names the asker, its last entry's sequence, its highest
+/// message id and its groups' epochs, so a replica that follows it pulls
+/// only what moved; the others are left out.
+pub async fn heads(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<SpacesNamed>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let ip = client_ip(app.config.behind_proxy, addr, &headers);
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = authenticate(&app, ip, "GET", path, &headers, &[]).await?;
+    let asked: Vec<u64> = q
+        .spaces
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| Failure::bad_request("A list of spaces must be numbers, comma-separated."))?;
+    if asked.len() > HEADS_PAGE {
+        return Err(Failure::bad_request(
+            "Ask about at most 100 spaces at once.",
+        ));
+    }
+    let mut named = Vec::new();
+    for space in asked {
+        if space_naming(&app, space, &peer).await.is_ok() {
+            named.push(i(space));
+        }
+    }
+    let rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT s, (SELECT max(sequence) FROM governance_log WHERE space = s),
+                (SELECT max(id) FROM messages WHERE space = s)
+         FROM unnest($1::bigint[]) s",
+    )
+    .bind(&named)
+    .fetch_all(&app.pool)
+    .await?;
+    let groups: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT space, channel, epoch FROM groups WHERE space = ANY($1) ORDER BY space, channel",
+    )
+    .bind(&named)
+    .fetch_all(&app.pool)
+    .await?;
+    Ok(answer(pb::PeerHeads {
+        heads: rows
+            .into_iter()
+            .map(|(space, log, messages)| pb::PeerHead {
+                space: u(space),
+                log_head: log.map_or(0, u),
+                messages_through: messages.map_or(0, u),
+                groups: groups
+                    .iter()
+                    .filter(|g| g.0 == space)
+                    .map(|&(_, name, epoch)| pb::PeerGroup {
+                        name: u(name),
+                        epoch: u(epoch),
+                        head_sequence: 0,
+                        start_epoch: 0,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }))
 }
 
 /// Why a pull from another server failed.

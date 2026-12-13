@@ -29,6 +29,9 @@ message PeerRequest {
 // GET /v1/peer/spaces/{space}/log?after={sequence}: entries after
 // `sequence` (from the founding entry without it), up to 500, in order;
 // the head now; and the latest attestation of each member that signed one.
+// A server the log named as a member's home at `sequence` but names no
+// longer gets the entries through the one that stopped naming it, with
+// neither head nor attestations, so its replica sees that it is to go.
 message PeerLog {
   repeated Signed entries = 1;
   Head head = 2;
@@ -126,4 +129,19 @@ message PeerBlob {
 // the copy of its space `from` taking id `space` here, once complete.
 message PeerMoveReady {
   uint64 head_sequence = 1; // the last entry the copy holds
+}
+
+// GET /v1/peer/heads?spaces={id},{id},...: how far each named space has
+// got here, for a replica that follows it to tell which it must pull. Up
+// to 100 spaces; one whose log doesn't name the asker, or that isn't here,
+// is left out, as PEER_NOT_NAMED would answer it alone.
+message PeerHeads {
+  repeated PeerHead heads = 1;
+}
+
+message PeerHead {
+  uint64 space = 1;
+  uint64 log_head = 2;          // the last entry's sequence
+  uint64 messages_through = 3;  // the highest message id, 0 for none
+  repeated PeerGroup groups = 4; // name and epoch only
 }
