@@ -30,13 +30,21 @@ async function launch(home: string): Promise<{ app: ElectronApplication; page: P
     cwd: path.resolve(import.meta.dirname, ".."),
     env: { ...process.env, XDG_CONFIG_HOME: home },
   });
+  // The main process is evaluated in only once the app has served its
+  // first page. An evaluation runs wherever the main process has got to
+  // (the inspector interrupts it), and Playwright's first one reads the
+  // global `performance`: read while Node is still loading perf_hooks for
+  // the app's first request, that global stays undefined for good and the
+  // app can serve no page.
+  const page = await app.firstWindow();
+  await page.waitForURL((url) => url.protocol !== "about:", { waitUntil: "domcontentloaded" });
   // Links the app opens in the browser are recorded instead.
   await app.evaluate(({ shell }) => {
     const opened: string[] = [];
     Object.assign(globalThis, { opened });
     shell.openExternal = async (url: string) => void opened.push(url);
   });
-  return { app, page: await app.firstWindow() };
+  return { app, page };
 }
 
 function opened(app: ElectronApplication): Promise<string[]> {
