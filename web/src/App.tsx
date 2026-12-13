@@ -973,12 +973,15 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
             <li key={s.host}>
               <button
                 className={s.host === screen.host && !screen.atHome ? "server active" : "server"}
-                aria-label={label}
                 aria-current={s.host === screen.host && !screen.atHome ? "page" : undefined}
                 title={`${name} (${serverName(s.host)})`}
                 onClick={() => void client.request({ op: "switch", host: s.host })}
               >
-                <span aria-hidden="true">{initials(name)}</span>
+                {/* The initials stand in for the server's picture, so they
+                    are named as one, by the server's name. */}
+                <span role="img" aria-label={label}>
+                  {initials(name)}
+                </span>
                 {s.unread && <span className="dot" aria-hidden="true" />}
               </button>
             </li>
@@ -2538,11 +2541,18 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 <button
                   className={open?.key === c.key ? "channel active" : "channel"}
                   aria-current={open?.key === c.key ? "page" : undefined}
-                  aria-label={`${c.name}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
                   onClick={() => void client.request({ op: "home", conversation: c.key })}
                 >
                   <Avatar name={c.name} />
-                  <span className="channel-name">{c.name}</span>
+                  {/* Named by its content, not an aria-label, so the name
+                      is the one shown plus its state, without the avatar's
+                      letter. */}
+                  <span className="channel-name" aria-hidden="true">
+                    {c.name}
+                  </span>
+                  <span className="visually-hidden">
+                    {`${c.name}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
+                  </span>
                   {c.call && (
                     <span className="in-call" aria-hidden="true" title="Call in progress">
                       <SpeakerIcon />
