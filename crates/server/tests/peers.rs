@@ -50,7 +50,11 @@ async fn conversation_with_bob(server: &TestServer) -> (u64, Vec<Signed>) {
     let alice = Person::new();
     let (mut a, _) =
         Client::login_with(server, &alice, alice.document_at("alice@a.example", 1)).await;
-    make_home_account(server, &alice, "alice").await;
+    let name: String = alice.id().as_bytes()[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    make_home_account(server, &alice, &name).await;
     let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
     a.open_space(space).await.unwrap();
     let found = Change::Found(pb::Found {
@@ -109,7 +113,10 @@ async fn ask(server: &TestServer, path: &str, header: &str) -> (u16, String) {
     let status = response.status().as_u16();
     // An answer rather than a refusal carries no code.
     let body: serde_json::Value = response.json().await.unwrap_or_default();
-    (status, body["code"].as_str().unwrap_or_default().to_string())
+    (
+        status,
+        body["code"].as_str().unwrap_or_default().to_string(),
+    )
 }
 
 #[tokio::test]
@@ -225,4 +232,200 @@ async fn with_hub_moves_off_a_server_answers_no_peer() {
         ask(&off, &log_path(space), &header).await,
         (404, "NOT_FOUND".into())
     );
+}
+
+/// Stores, for `space` on `server`, a group with two commits (one with a
+/// welcome and a tree), a segment, three messages from `first_id` on (one
+/// carrying a file) and the file itself, as delivery would have.
+async fn stored_traffic(server: &TestServer, space: u64, first_id: i64, tag: u8) {
+    let pool = &server.pool;
+    let space = space as i64;
+    sqlx::query("INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 5, 2, 3, 0)")
+        .bind(space)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (epoch, welcome, tree) in [
+        (1i64, None, None),
+        (2, Some(vec![tag, 2]), Some(vec![tag, 3])),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence)
+             VALUES ($1, 5, $2, $3, $4, $5, 3)",
+        )
+        .bind(space)
+        .bind(epoch)
+        .bind(vec![tag, epoch as u8])
+        .bind(welcome)
+        .bind(tree)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+         VALUES ($1, 5, 0, 5, 0)",
+    )
+    .bind(space)
+    .execute(pool)
+    .await
+    .unwrap();
+    for n in 0..3 {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control, send_id)
+             VALUES ($1, $2, 5, $3, 2, $4, $5, $6, $7)",
+        )
+        .bind(first_id + n)
+        .bind(space)
+        .bind(vec![tag; 32])
+        .bind(vec![tag, n as u8, 9])
+        .bind(1_700_000_000 + n)
+        .bind(n == 1)
+        .bind((n == 0).then(|| vec![tag; 16]))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let blob = [tag; 16];
+    sqlx::query(
+        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash,
+                            complete, message, attached_at, created_at)
+         VALUES ($1, $2, 5, $3, 4, '\\x00', 0, $4, true, $5, 1700000001, 1700000000)",
+    )
+    .bind(blob.as_slice())
+    .bind(space)
+    .bind(vec![tag; 32])
+    .bind(vec![tag; 32])
+    .bind(first_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(server.app.config.media_dir.join(hex), [tag, 1, 2, 3]).unwrap();
+}
+
+async fn pull<T: Message + Default>(from: &TestServer, path: &str) -> T {
+    peer::pull(
+        &from.app,
+        &Host::parse(A).unwrap(),
+        path,
+        Duration::from_secs(10),
+        1 << 24,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_member_home_pulls_a_conversations_groups_commits_messages_and_files_as_stored() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let (space, _) = conversation_with_bob(a).await;
+    let (other, _) = conversation_with_bob(a).await;
+    // Another conversation's traffic, under the same message ids: none of
+    // it is this one's.
+    stored_traffic(a, space, 100, 7).await;
+    stored_traffic(a, other, 100, 8).await;
+    let base = format!("/v1/peer/spaces/{space}");
+
+    let groups: pb::PeerGroups = pull(b, &format!("{base}/groups")).await;
+    assert_eq!(
+        groups.groups,
+        [pb::PeerGroup {
+            name: 5,
+            epoch: 2,
+            head_sequence: 3,
+            start_epoch: 0
+        }]
+    );
+    assert_eq!(
+        groups.segments,
+        [pb::PeerSegment {
+            channel: 5,
+            channel_start: 0,
+            group_name: 5,
+            group_start: 0,
+            ended: false,
+            ended_at_head: 0
+        }]
+    );
+    let commits: pb::PeerCommits = pull(b, &format!("{base}/events?group=5")).await;
+    let shape: Vec<_> = commits
+        .commits
+        .iter()
+        .map(|c| {
+            (
+                c.epoch,
+                c.commit.clone(),
+                c.has_welcome,
+                c.welcome.clone(),
+                c.has_tree,
+                c.tree.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (1, vec![7, 1], false, vec![], false, vec![]),
+            (2, vec![7, 2], true, vec![7, 2], true, vec![7, 3])
+        ]
+    );
+    let later: pb::PeerCommits = pull(b, &format!("{base}/events?group=5&after=1")).await;
+    assert_eq!(later.commits, commits.commits[1..]);
+
+    let page: pb::PeerMessages = pull(b, &format!("{base}/messages?limit=2")).await;
+    let ids: Vec<u64> = page.messages.iter().map(|m| m.id).collect();
+    assert_eq!((ids, page.through), (vec![100, 101], 101));
+    assert_eq!(page.messages[0].envelope, [7, 0, 9]);
+    assert_eq!(page.messages[0].send_id, [7; 16]);
+    assert!(page.messages[1].control && page.messages[1].send_id.is_empty());
+    assert_eq!(page.blobs.len(), 1);
+    assert_eq!(
+        (page.blobs[0].id.clone(), page.blobs[0].message),
+        (vec![7; 16], 100)
+    );
+    let rest: pb::PeerMessages = pull(b, &format!("{base}/messages?after=101")).await;
+    let ids: Vec<u64> = rest.messages.iter().map(|m| m.id).collect();
+    assert_eq!((ids, rest.through, rest.blobs.len()), (vec![102], 102, 0));
+    let end: pb::PeerMessages = pull(b, &format!("{base}/messages?after=102")).await;
+    assert_eq!((end.messages.len(), end.through), (0, 102));
+    // Asked again, the same bytes.
+    let again: pb::PeerMessages = pull(b, &format!("{base}/messages?limit=2")).await;
+    assert_eq!(again, page);
+
+    let path = format!("{base}/blobs/{}", "07".repeat(16));
+    let signature = peer::sign(
+        &b.app,
+        &Host::parse(A).unwrap(),
+        "GET",
+        &path,
+        &[],
+        comvoip_server::gateway::now_seconds(),
+    );
+    let file = reqwest::Client::new()
+        .get(format!("http://{}{path}", a.addr))
+        .header(peer::HEADER, signature)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file.status(), 200);
+    assert_eq!(file.bytes().await.unwrap().as_ref(), [7, 1, 2, 3]);
+    // The other conversation's file, asked for under this one, isn't there.
+    let path = format!("{base}/blobs/{}", "08".repeat(16));
+    let signature = peer::sign(
+        &b.app,
+        &Host::parse(A).unwrap(),
+        "GET",
+        &path,
+        &[],
+        comvoip_server::gateway::now_seconds(),
+    );
+    let file = reqwest::Client::new()
+        .get(format!("http://{}{path}", a.addr))
+        .header(peer::HEADER, signature)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file.status(), 404);
 }

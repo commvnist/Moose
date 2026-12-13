@@ -217,10 +217,7 @@ pub async fn log(
     Query(after): Query<After>,
     uri: axum::http::Uri,
 ) -> Result<Response, Failure> {
-    let ip = client_ip(app.config.behind_proxy, addr, &headers);
-    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
-    let peer = authenticate(&app, ip, "GET", path, &headers, &[]).await?;
-    let service = space_naming(&app, space, &peer).await?;
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
     let first = after.after.map_or(0, |a| a.saturating_add(1));
     let (entries, head) = service.stored_entries(first, LOG_PAGE).await?;
     let attestations = service.stored_attestations().await?;
@@ -229,6 +226,282 @@ pub async fn log(
         head,
         attestations,
     }))
+}
+
+/// Bytes past which a page of commits or messages ends early.
+pub const PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Commits in one page.
+pub const COMMITS_PAGE: i64 = 100;
+/// Messages in one page, at most and by default.
+pub const MESSAGES_PAGE: u32 = 1000;
+
+/// The peer a request came from, and the space it names if that space's
+/// log names the peer.
+async fn peer_and_space(
+    app: &App,
+    addr: SocketAddr,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    space: u64,
+) -> Result<Arc<CommunityService>, Failure> {
+    let ip = client_ip(app.config.behind_proxy, addr, headers);
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = authenticate(app, ip, "GET", path, headers, &[]).await?;
+    space_naming(app, space, &peer).await
+}
+
+fn i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// `GET /v1/peer/spaces/{space}/groups`: the space's text channel groups
+/// and every channel's segments, as stored.
+pub async fn groups(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let space = i(service.space());
+    let groups: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT channel, epoch, head_sequence, start_epoch FROM groups WHERE space = $1 ORDER BY channel",
+    )
+    .bind(space)
+    .fetch_all(&app.pool)
+    .await?;
+    let segments: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT channel, channel_start, group_name, group_start, ended_at_head FROM group_segments
+         WHERE space = $1 ORDER BY channel, channel_start",
+    )
+    .bind(space)
+    .fetch_all(&app.pool)
+    .await?;
+    Ok(answer(pb::PeerGroups {
+        groups: groups
+            .into_iter()
+            .map(|(name, epoch, head, start)| pb::PeerGroup {
+                name: u(name),
+                epoch: u(epoch),
+                head_sequence: u(head),
+                start_epoch: u(start),
+            })
+            .collect(),
+        segments: segments
+            .into_iter()
+            .map(
+                |(channel, start, group, group_start, ended)| pb::PeerSegment {
+                    channel: u(channel),
+                    channel_start: u(start),
+                    group_name: u(group),
+                    group_start: u(group_start),
+                    ended: ended.is_some(),
+                    ended_at_head: ended.map_or(0, u),
+                },
+            )
+            .collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct GroupAfter {
+    group: u64,
+    after: Option<u64>,
+}
+
+/// `GET /v1/peer/spaces/{space}/events?group={name}&after={epoch}`: the
+/// group's commits after `epoch` (from its first without it), oldest
+/// first, as stored: up to 100, ending early past 8 MiB.
+pub async fn events(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(q): Query<GroupAfter>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let first = q.after.map_or(0, |a| a.saturating_add(1));
+    type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT epoch, commit, welcome, tree, head_sequence, extract(epoch FROM created_at)::bigint
+         FROM group_commits WHERE space = $1 AND channel = $2 AND epoch >= $3
+         ORDER BY epoch LIMIT $4",
+    )
+    .bind(i(service.space()))
+    .bind(i(q.group))
+    .bind(i(first))
+    .bind(COMMITS_PAGE)
+    .fetch_all(&app.pool)
+    .await?;
+    let mut commits = Vec::new();
+    let mut bytes = 0;
+    for (epoch, commit, welcome, tree, head, created) in rows {
+        let size =
+            commit.len() + welcome.as_ref().map_or(0, Vec::len) + tree.as_ref().map_or(0, Vec::len);
+        if !commits.is_empty() && bytes + size > PAGE_BYTES {
+            break;
+        }
+        bytes += size;
+        commits.push(pb::PeerCommit {
+            epoch: u(epoch),
+            commit,
+            has_welcome: welcome.is_some(),
+            welcome: welcome.unwrap_or_default(),
+            has_tree: tree.is_some(),
+            tree: tree.unwrap_or_default(),
+            head_sequence: u(head),
+            created_at: u(created),
+        });
+    }
+    Ok(answer(pb::PeerCommits { commits }))
+}
+
+#[derive(Deserialize)]
+pub struct MessagesAfter {
+    after: Option<u64>,
+    limit: Option<u32>,
+}
+
+/// `GET /v1/peer/spaces/{space}/messages?after={id}&limit={n}`: the
+/// space's messages after `after` by id, as stored, with the files they
+/// carry: up to `limit` (at most 1,000), ending early past 8 MiB. Every
+/// message in (after, through] is in the page.
+pub async fn messages(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(q): Query<MessagesAfter>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let space = i(service.space());
+    let after = q.after.unwrap_or(0);
+    let limit = match q.limit {
+        None | Some(0) => MESSAGES_PAGE,
+        Some(n) => n.min(MESSAGES_PAGE),
+    };
+    // One snapshot, so the files listed are those of the messages read.
+    let mut tx = app.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    type Row = (i64, i64, Vec<u8>, i64, Vec<u8>, i64, bool, Option<Vec<u8>>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, channel, sender_device, epoch, envelope, server_time, control, send_id
+         FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
+    )
+    .bind(space)
+    .bind(i(after))
+    .bind(i64::from(limit))
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut messages = Vec::new();
+    let mut bytes = 0;
+    for (id, channel, sender_device, epoch, envelope, server_time, control, send_id) in rows {
+        if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
+            break;
+        }
+        bytes += envelope.len();
+        messages.push(pb::PeerMessage {
+            id: u(id),
+            channel: u(channel),
+            sender_device,
+            epoch: u(epoch),
+            envelope,
+            server_time: u(server_time),
+            control,
+            send_id: send_id.unwrap_or_default(),
+        });
+    }
+    // Rows are read in id order, so every message in (after, through] is
+    // in the page, whether it ended at the limit, at 8 MiB or at the last.
+    let through = messages.last().map_or(after, |m| m.id);
+    let ids: Vec<i64> = messages.iter().map(|m| i(m.id)).collect();
+    type BlobRow = (Vec<u8>, i64, Vec<u8>, i64, Vec<u8>, i64, i64, i64);
+    let blobs: Vec<BlobRow> = sqlx::query_as(
+        "SELECT id, channel, uploader, size, read_hash, message, attached_at, created_at FROM blobs
+         WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed ORDER BY message, id",
+    )
+    .bind(space)
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(answer(pb::PeerMessages {
+        messages,
+        through,
+        blobs: blobs
+            .into_iter()
+            .map(
+                |(id, channel, uploader, size, read_hash, message, attached_at, created_at)| {
+                    pb::PeerBlob {
+                        id,
+                        channel: u(channel),
+                        uploader,
+                        size: u(size),
+                        read_hash,
+                        message: u(message),
+                        attached_at: u(attached_at),
+                        created_at: u(created_at),
+                    }
+                },
+            )
+            .collect(),
+    }))
+}
+
+/// Ids in one page of `message-ids`.
+pub const MESSAGE_IDS_PAGE: i64 = 10_000;
+
+/// `GET /v1/peer/spaces/{space}/message-ids?after={id}`: the ids of the
+/// space's messages after `after`, in order, up to 10,000; every id in
+/// (after, through] is listed.
+pub async fn message_ids(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(after): Query<After>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let after = after.after.unwrap_or(0);
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
+    )
+    .bind(i(service.space()))
+    .bind(i(after))
+    .bind(MESSAGE_IDS_PAGE)
+    .fetch_all(&app.pool)
+    .await?;
+    let ids: Vec<u64> = ids.into_iter().map(u).collect();
+    Ok(answer(pb::PeerMessageIds {
+        through: ids.last().copied().unwrap_or(after),
+        ids,
+    }))
+}
+
+/// `GET /v1/peer/spaces/{space}/blobs/{id as hex}`: a file one of the
+/// space's stored messages carries, its sealed bytes whole.
+pub async fn blob(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((space, id)): Path<(u64, String)>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let Some(id) = crate::media::blob_id(&id) else {
+        return Err(not_named("no such file"));
+    };
+    Ok(app.media.serve_copy(service.space(), id).await)
 }
 
 /// Why a pull from another server failed.

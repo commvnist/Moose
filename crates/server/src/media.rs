@@ -64,7 +64,7 @@ pub struct Media {
 }
 
 /// A blob id from its hex form in a path.
-fn blob_id(hex: &str) -> Option<[u8; 16]> {
+pub(crate) fn blob_id(hex: &str) -> Option<[u8; 16]> {
     if hex.len() != 32 {
         return None;
     }
@@ -519,6 +519,43 @@ impl Media {
                 h.remove(header::LAST_MODIFIED);
                 response
             }
+            Err(e) => internal(e),
+        }
+    }
+
+    /// Serves a blob's sealed bytes, whole, to a server copying space
+    /// `space`: only a complete blob a stored message of that space names.
+    pub async fn serve_copy(&self, space: u64, id: [u8; 16]) -> Response {
+        let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
+        let served: Result<Option<bool>, _> = sqlx::query_scalar(
+            "SELECT true FROM blobs WHERE id = $1 AND space = $2
+               AND complete AND NOT doomed AND message IS NOT NULL",
+        )
+        .bind(id.as_slice())
+        .bind(i(space))
+        .fetch_optional(&self.pool)
+        .await;
+        match served {
+            Ok(Some(true)) => {}
+            Ok(_) => return not_found(),
+            Err(e) => return internal(e),
+        }
+        let served = tower_http::services::ServeFile::new(self.path(&id))
+            .try_call(Request::new(Body::empty()))
+            .await;
+        match served {
+            Ok(response) if response.status() == StatusCode::OK => {
+                let mut response = response.map(Body::new);
+                let h = response.headers_mut();
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                h.remove(header::LAST_MODIFIED);
+                response
+            }
+            Ok(_) => not_found(),
             Err(e) => internal(e),
         }
     }

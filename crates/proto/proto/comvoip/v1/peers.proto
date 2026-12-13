@@ -34,3 +34,89 @@ message PeerLog {
   Head head = 2;
   repeated AttestationEvent attestations = 3;
 }
+
+// GET /v1/peer/spaces/{space}/groups: every text channel group of the
+// space as stored now, and every channel's segments (which group carried
+// it from which epoch).
+message PeerGroups {
+  repeated PeerGroup groups = 1;
+  repeated PeerSegment segments = 2;
+}
+
+message PeerGroup {
+  uint64 name = 1;          // the group's name, as `groups.channel` holds it
+  uint64 epoch = 2;
+  uint64 head_sequence = 3;
+  uint64 start_epoch = 4;
+}
+
+message PeerSegment {
+  uint64 channel = 1;
+  uint64 channel_start = 2;
+  uint64 group_name = 3;
+  uint64 group_start = 4;
+  bool ended = 5;           // whether `ended_at_head` holds one
+  uint64 ended_at_head = 6;
+}
+
+// GET /v1/peer/spaces/{space}/events?group={name}&after={epoch}: the
+// group's commits after `epoch`, oldest first, as stored: up to 100, and
+// fewer past 8 MiB (always at least one).
+message PeerCommits {
+  repeated PeerCommit commits = 1;
+}
+
+message PeerCommit {
+  uint64 epoch = 1;
+  bytes commit = 2;
+  bool has_welcome = 3;
+  bytes welcome = 4;
+  bool has_tree = 5;
+  bytes tree = 6;
+  uint64 head_sequence = 7;
+  uint64 created_at = 8;    // Unix seconds, kept so the copy expires when the original would
+}
+
+// GET /v1/peer/spaces/{space}/messages?after={id}&limit={n}: the space's
+// messages after `after`, by id, as stored: up to `limit` (at most and by
+// default 1,000), fewer past 8 MiB. Every message the hub holds in
+// (after, through] is in the page: the page is that range's complete
+// list. The files they carry are listed beside them.
+message PeerMessages {
+  repeated PeerMessage messages = 1;
+  uint64 through = 2;
+  repeated PeerBlob blobs = 3;
+}
+
+message PeerMessage {
+  uint64 id = 1;
+  uint64 channel = 2;
+  bytes sender_device = 3;
+  uint64 epoch = 4;
+  bytes envelope = 5;
+  uint64 server_time = 6;
+  bool control = 7;
+  bytes send_id = 8;        // empty when the sender chose none
+}
+
+// GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the
+// space's messages after `after`, in order, up to 10,000. Every id the hub
+// holds in (after, through] is listed. A copy checks against it that it
+// holds every message, since messages needn't be stored in id order.
+message PeerMessageIds {
+  repeated uint64 ids = 1;
+  uint64 through = 2;
+}
+
+// A sealed file attached to one of the page's messages; its bytes are at
+// GET /v1/peer/spaces/{space}/blobs/{id as hex}.
+message PeerBlob {
+  bytes id = 1;
+  uint64 channel = 2;
+  bytes uploader = 3;
+  uint64 size = 4;
+  bytes read_hash = 5;
+  uint64 message = 6;
+  uint64 attached_at = 7;
+  uint64 created_at = 8;
+}

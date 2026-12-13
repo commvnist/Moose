@@ -438,7 +438,13 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
     if !config.hub_moves {
         return Router::new();
     }
-    Router::new().route("/v1/peer/spaces/{space}/log", get(peer::log))
+    Router::new()
+        .route("/v1/peer/spaces/{space}/log", get(peer::log))
+        .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
+        .route("/v1/peer/spaces/{space}/events", get(peer::events))
+        .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
+        .route("/v1/peer/spaces/{space}/message-ids", get(peer::message_ids))
+        .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
 }
 
 async fn health(State(app): State<Arc<App>>) -> StatusCode {
