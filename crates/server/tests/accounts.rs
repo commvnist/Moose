@@ -2125,7 +2125,12 @@ async fn a_password_sign_in_begun_before_a_key_change_cannot_finish_after_it() {
     assert_eq!(rotate(&http, &token, &change).await.0.status, 204);
 
     let late = password_login_ended(&http, &started, state, "old pw").await;
-    assert_ne!(late.status, 200, "{:?}", late.body);
+    assert!(
+        (400..500).contains(&late.status),
+        "{} {:?}",
+        late.status,
+        late.body
+    );
     assert_eq!(sessions_of(&server, "owner").await, 1);
 }
 
