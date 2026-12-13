@@ -4361,6 +4361,9 @@ mod tests {
             + APPLY * result.away_ms
             + result.away_download_ms;
         println!("back after 50 joins: browser estimate {back:.0}");
+        // A device away for a week in which 50 members joined opens a
+        // channel within 20 s in the browser.
+        assert!(back < 20_000.0, "{back:.0} ms: {result:?}");
     }
 
     #[test]
