@@ -1790,30 +1790,59 @@ function Me({ screen, members }: { screen: Screen; members: Map<string, Member> 
   );
 }
 
-/// A group whose server has been out of reach for a week: it can be
-/// started again here with the same friends.
-function GoneBanner({ conversation }: { conversation: string }) {
+/// A conversation whose server has been out of reach for a week, or that
+/// another one replaced: what this device kept of it can be read. A gone
+/// group can be started again here with the same friends; a replaced
+/// conversation or a gone group can be removed from the list.
+function GoneBanner({
+  conversation,
+  kind,
+  replaced,
+}: {
+  conversation: string;
+  kind: "direct" | "group";
+  replaced: boolean;
+}) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const act = (request: Parameters<typeof client.request>[0]) => {
+    setBusy(true);
+    setError(null);
+    client
+      .request(request)
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
   return (
-    <div className="banner" role="region" aria-label="This conversation's server is gone">
-      <p>This conversation's server is gone: it hasn't been reachable for a week.</p>
-      <div className="row">
-        <button
-          className="primary"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            setError(null);
-            client
-              .request({ op: "restartGroup", key: conversation })
-              .catch((e: Error) => setError(e.message))
-              .finally(() => setBusy(false));
-          }}
-        >
-          Start a new group
-        </button>
-      </div>
+    <div
+      className="banner"
+      role="region"
+      aria-label={replaced ? "This conversation was replaced" : "This conversation's server is gone"}
+    >
+      <p>
+        {replaced
+          ? "A new conversation took this one's place. You can still read the messages this device received."
+          : "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received."}
+      </p>
+      {(replaced || kind === "group") && (
+        <div className="row">
+          {!replaced && (
+            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
+              Start a new group
+            </button>
+          )}
+          <button
+            disabled={busy}
+            onClick={() => {
+              if (confirm("Remove this conversation from your list? The messages your devices kept of it are deleted.")) {
+                act({ op: "removeConversation", key: conversation });
+              }
+            }}
+          >
+            Remove from list
+          </button>
+        </div>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -2010,9 +2039,10 @@ function Conversation({
   conversation,
   title,
   call,
+  readOnly = null,
 }: {
   channel: Channel;
-  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "banner" | "notice">;
+  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "earlier" | "banner" | "notice">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -2023,6 +2053,9 @@ function Conversation({
   title?: string;
   /// A conversation's call under way.
   call?: ConversationCall | null;
+  /// Its server is gone, or another conversation replaced it: what this
+  /// device kept is shown, and nothing can be sent.
+  readOnly?: "gone" | "replaced" | null;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -2033,7 +2066,8 @@ function Conversation({
   const end = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const ready = screen.ready.includes(channel.id);
-  const mayAttach = channel.canSend && channel.canAttach;
+  const maySend = channel.canSend && !readOnly;
+  const mayAttach = maySend && channel.canAttach;
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
@@ -2142,6 +2176,15 @@ function Conversation({
         onDragOver={onDragOver}
         onDrop={onDrop}
       >
+        {screen.earlier.includes(channel.id) && (
+          <button
+            type="button"
+            className="earlier"
+            onClick={() => void client.request({ op: "earlier", channel: channel.id, conversation })}
+          >
+            Show earlier messages
+          </button>
+        )}
         {messages.length === 0 && pending.length === 0 && (
           <div className="empty">
             {ready
@@ -2246,8 +2289,16 @@ function Conversation({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKey}
           onPaste={onPaste}
-          placeholder={channel.canSend ? `Message ${title ?? `#${channel.name}`}` : "You can't send messages here"}
-          disabled={!channel.canSend}
+          placeholder={
+            readOnly === "replaced"
+              ? "Read-only: a new conversation replaced it"
+              : readOnly === "gone"
+                ? "Read-only: its server is gone"
+                : channel.canSend
+                ? `Message ${title ?? `#${channel.name}`}`
+                : "You can't send messages here"
+          }
+          disabled={!maySend}
           rows={1}
           aria-label={`Message ${title ?? `#${channel.name}`}`}
           maxLength={4000}
@@ -2255,7 +2306,7 @@ function Conversation({
         <button
           className="primary"
           type="submit"
-          disabled={!channel.canSend || waiting || (!draft.trim() && files.length === 0)}
+          disabled={!maySend || waiting || (!draft.trim() && files.length === 0)}
         >
           {waiting ? "Sending after upload…" : "Send"}
         </button>
@@ -2550,8 +2601,13 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                   <span className="channel-name" aria-hidden="true">
                     {c.name}
                   </span>
+                  {c.replaced && (
+                    <span className="fine" aria-hidden="true">
+                      replaced
+                    </span>
+                  )}
                   <span className="visually-hidden">
-                    {`${c.name}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
+                    {`${c.name}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
                   </span>
                   {c.call && (
                     <span className="in-call" aria-hidden="true" title="Call in progress">
@@ -2578,7 +2634,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         )}
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {open?.gone && <GoneBanner conversation={open.key} />}
+        {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
         {open ? (
           <ConversationPane
             conversation={open}
@@ -2617,6 +2673,7 @@ function ConversationPane({
     <Conversation
       key={conversation.key}
       channel={plain}
+      readOnly={conversation.replaced ? "replaced" : conversation.gone ? "gone" : null}
       screen={conversation}
       where={conversation.key}
       members={members}

@@ -25,5 +25,11 @@ first LiveKit's port +10 and +20). The tests drive Chromium with a virtual passk
 against WCAG 2.2 A and AA with axe (`@axe-core/playwright`); `E2E_SHOTS=<folder>`
 saves screenshots of those screens.
 
+The app keeps the messages a device receives in IndexedDB
+(`comvoip-history`), sealed under the same non-extractable key as the
+account, so a conversation whose server is gone can still be read.
+Building with `VITE_COMVOIP_LOCAL_HISTORY=0` turns that off, and the app
+then erases what it kept when it starts.
+
 For development, `npm run dev` serves the app with hot reload and passes
 `/v1` to a server on port 8080.

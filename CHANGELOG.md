@@ -16,6 +16,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   (`/.well-known/comvoip/server`). Calls stay end-to-end encrypted with
   keys only the callers hold. Operators can turn this off with
   `COMVOIP_FEDERATED_CALLS=false`.
+- **Messages stay on your devices.** Each device keeps the messages it
+  received, encrypted at rest, and shows them when their server can't be
+  reached. A conversation whose server has been gone a week stays
+  readable, marked read-only; a group can still be started again, and
+  the old one stays readable beside the new one until removed from the
+  list. "Show earlier messages" pages back through what the device kept.
 
 ## [0.1.0] - 2026-12-13
 

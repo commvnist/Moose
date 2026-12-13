@@ -77,13 +77,16 @@ import type {
 import { shownInline } from "./protocol";
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
+  History,
   Store,
   socialDefaults,
   upgrade,
   type ConversationEntry,
   type FriendEntry,
   type KeptKeyChange,
+  type KeptMessage,
   type ListEntry,
+  type Place,
   type Saved,
   type SavedSpace,
 } from "./store";
@@ -165,6 +168,8 @@ function socketUrl(host: string): string {
 // -- State ------------------------------------------------------------------
 
 let store: Store | null = null;
+/// The messages this device keeps; null while the app flag is off.
+let history: History | null = null;
 let saved: Saved | null = null;
 let saving: Promise<void> = Promise.resolve();
 let pendingKey = 0;
@@ -179,6 +184,7 @@ function emptyScreen(host: string): Screen {
     pending: [],
     uploads: [],
     ready: [],
+    earlier: [],
     inviteLink: null,
     callCheck: false,
     recovery: null,
@@ -224,6 +230,8 @@ interface Conn {
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
   creating: { resolve: (space: string) => void; reject: (e: Problem) => void }[];
+  keptFor: Session | null;
+  dropped: Set<string>;
 }
 
 /// A conversation's session, on its host's connection.
@@ -234,8 +242,10 @@ interface Space {
   session: Session | null;
   restored: boolean;
   wakeTimer: ReturnType<typeof setTimeout> | null;
-  screen: Omit<ConversationScreen, "name" | "kind" | "connection" | "gone"> & { failures: number };
+  screen: Omit<ConversationScreen, "name" | "kind" | "connection" | "gone" | "replaced"> & { failures: number };
   unread: boolean;
+  keptFor: Session | null;
+  dropped: Set<string>;
 }
 
 const conns = new Map<string, Conn>();
@@ -640,16 +650,14 @@ function handle(c: Conn, events: EngineEvent[]) {
         uploadAnswered(c.host, event);
         break;
       case "message":
-        addMessage(screen, event, c.host);
+        received(c.host, c, event);
         if (!event.history && c.host !== active && event.sender !== screen.view?.me) c.unread = true;
         changed = true;
         break;
-      case "deleted": {
-        const list = screen.messages[event.channel];
-        if (list) screen.messages[event.channel] = list.filter((m) => m.id !== event.id);
+      case "deleted":
+        deleted(c.host, c, event.channel, event.id);
         changed = true;
         break;
-      }
       case "admissionRefused":
         if (kept?.intent?.includes('"rotate"')) {
           // The key change's entry was refused here: say why, and try
@@ -693,12 +701,14 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "notice":
         notice(screen, event);
+        if (event.notice === "invalidState") keepAgain(c.host, c, event.channel, event.id);
         changed = true;
         break;
     }
   }
   if (!changed || !c.session) return;
   screen.view = JSON.parse(c.session.view(Date.now())) as View;
+  showKept(c.host, c);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
@@ -761,15 +771,19 @@ function notice(
   }
 }
 
+/// Shows `m` at `where`, unless shown already; answers whether it was new.
+/// A message this device kept stands for none sent from here meanwhile
+/// (`sentHere` false), though one of its sender's own sent here may have
+/// the same text.
 function addMessage(
   screen: Pick<Screen, "messages" | "pending"> & { view: View | null },
-  m: Omit<ChatMessage, "attachments"> & { attachments: ArrivedFile[] },
+  m: KeptMessage,
   where: string,
-) {
-  const list = (screen.messages[m.channel] ??= []);
-  if (list.some((x) => x.id === m.id)) return;
+  sentHere = true,
+): boolean {
   // Kept by the message that carries them, so another message naming the
-  // same file with other secrets changes nothing of this one's.
+  // same file with other secrets changes nothing of this one's. A message
+  // shown from what this device kept takes them again as it arrives.
   m.attachments.forEach((a, index) =>
     fileSecrets.set(where, m.channel, m.id, index, {
       blob: a.blob,
@@ -779,6 +793,8 @@ function addMessage(
       size: a.size,
     }),
   );
+  const list = (screen.messages[m.channel] ??= []);
+  if (list.some((x) => x.id === m.id)) return false;
   const message: ChatMessage = {
     id: m.id,
     channel: m.channel,
@@ -787,17 +803,132 @@ function addMessage(
     serverTime: m.serverTime,
     text: m.text,
     attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
+    ...(m.invalidState ? { invalidState: true } : {}),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
   while (i > 0 && list[i - 1].id > m.id) i--;
   list.splice(i, 0, message);
-  if (screen.view && m.sender === screen.view.me) {
+  if (sentHere && screen.view && m.sender === screen.view.me) {
     const p = screen.pending.findIndex(
       (x) => x.channel === m.channel && x.text === m.text && x.files.length === m.attachments.length,
     );
     if (p >= 0) screen.pending.splice(p, 1);
   }
+  return true;
+}
+
+// -- Messages kept on this device ----------------------------------------------
+
+/// Whether this device keeps the messages it receives, so it shows them
+/// with no server reachable: the app flag `VITE_COMVOIP_LOCAL_HISTORY`,
+/// on unless built with "0". Off, what was kept is erased when the app
+/// starts.
+const KEEP_HISTORY = import.meta.env.VITE_COMVOIP_LOCAL_HISTORY !== "0";
+/// Kept messages shown per channel when a session starts: as many as the
+/// engine's first page of history, so a community of many channels opens
+/// holding no more than it did.
+const KEPT_FIRST = 50;
+/// Kept messages added by each "Show earlier messages".
+const KEPT_PAGE = 200;
+
+/// A community's or conversation's session, as its kept messages need it.
+interface Keeper {
+  session: Session | null;
+  screen: Pick<Screen, "messages" | "pending" | "earlier"> & { view: View | null };
+  /// The session whose kept messages were shown, so a new one shows them
+  /// again.
+  keptFor: Session | null;
+  /// Messages deleted for everyone while kept ones were being read, as
+  /// `channel:id`, which the reading mustn't show again.
+  dropped: Set<string>;
+}
+
+/// Where `k`'s messages are kept: under its log's root, read from the
+/// session where the shown view has none yet.
+function placeOf(where: string, k: Keeper): Place | null {
+  if (!history || !k.session) return null;
+  const root = k.screen.view?.community?.root ?? (JSON.parse(k.session.view(Date.now())) as View).community?.root;
+  return root ? { where, root } : null;
+}
+
+/// A message the engine opened: shown, and kept if it is new here.
+function received(where: string, k: Keeper, event: KeptMessage) {
+  const m: KeptMessage = {
+    id: event.id,
+    channel: event.channel,
+    sender: event.sender,
+    sentAt: event.sentAt,
+    serverTime: event.serverTime,
+    text: event.text,
+    attachments: event.attachments.map((a) => ({
+      blob: a.blob,
+      name: a.name,
+      type: a.type,
+      size: a.size,
+      readSecret: a.readSecret,
+      key: a.key,
+    })),
+  };
+  if (!addMessage(k.screen, m, where)) return;
+  const place = placeOf(where, k);
+  if (place) history!.keep(place, m);
+}
+
+/// A message deleted for everyone, as the log says: it goes from the
+/// screen and from what this device kept. One deleted while this device
+/// heard nothing stays as last seen.
+function deleted(where: string, k: Keeper, channel: number, id: number) {
+  const list = k.screen.messages[channel];
+  if (list) k.screen.messages[channel] = list.filter((m) => m.id !== id);
+  k.dropped.add(`${channel}:${id}`);
+  const place = placeOf(where, k);
+  if (place) history!.drop(place, channel, id);
+}
+
+/// Keeps message `id` again as it is now shown: marked, say.
+function keepAgain(where: string, k: Keeper, channel: number, id: number) {
+  const m = k.screen.messages[channel]?.find((x) => x.id === id);
+  const place = placeOf(where, k);
+  if (!m || !place) return;
+  const attachments = m.attachments.flatMap((a, index) => {
+    const secret = fileSecrets.get(where, channel, id, index);
+    return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key }] : [];
+  });
+  history!.keep(place, { ...m, attachments });
+}
+
+/// Shows what this device kept for `k`'s current session, once its root
+/// is known: the newest of each channel, beside what the server sends.
+function showKept(where: string, k: Keeper) {
+  const session = k.session;
+  if (!history || !session || k.keptFor === session) return;
+  const place = placeOf(where, k);
+  if (!place) return;
+  k.keptFor = session;
+  void history.newest(place, KEPT_FIRST).then(({ messages, earlier }) => {
+    if (k.session !== session) return;
+    for (const m of messages) {
+      if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+    }
+    k.screen.earlier = earlier;
+    push();
+  });
+}
+
+/// Shows the kept messages of `channel` before those shown.
+async function showEarlier(where: string, k: Keeper, channel: number) {
+  const session = k.session;
+  const place = placeOf(where, k);
+  const first = k.screen.messages[channel]?.[0];
+  if (!history || !place || !first) return;
+  const { messages, more } = await history.earlier(place, channel, first.id, KEPT_PAGE);
+  if (k.session !== session) return;
+  for (const m of messages) {
+    if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+  }
+  k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
+  push();
 }
 
 function newConn(host: string): Conn {
@@ -821,6 +952,8 @@ function newConn(host: string): Conn {
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
+    keptFor: null,
+    dropped: new Set(),
   };
   conns.set(host, c);
   return c;
@@ -850,7 +983,9 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.restored = fromSnapshot;
   c.screen.messages = {};
   c.screen.ready = [];
+  c.screen.earlier = [];
   c.screen.view = JSON.parse(session.view(Date.now())) as View;
+  showKept(c.host, c);
   if (c.socket) {
     const old = c.socket;
     c.socket = null;
@@ -911,6 +1046,7 @@ function fail(c: Conn, message: string) {
 /// Stops `c`'s community. Conversations hosted on the same server go on:
 /// its community session gives way to one that only signs in.
 function dropCommunity(c: Conn) {
+  history?.forget(c.host);
   if (c.spaces.size === 0 || !saved) {
     close(c);
     return;
@@ -931,6 +1067,7 @@ function forget(host: string) {
   if (!saved || host === saved.home) return;
   const c = conns.get(host);
   if (c) dropCommunity(c);
+  else history?.forget(host);
   delete saved.servers[host];
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
   void persist();
@@ -1181,8 +1318,21 @@ function openSpace(key: string) {
     session: null,
     restored: false,
     wakeTimer: null,
-    screen: { key, view: null, messages: {}, pending: [], uploads: [], ready: [], notice: null, banner: null, failures: 0 },
+    screen: {
+      key,
+      view: null,
+      messages: {},
+      pending: [],
+      uploads: [],
+      ready: [],
+      earlier: [],
+      notice: null,
+      banner: null,
+      failures: 0,
+    },
     unread: false,
+    keptFor: null,
+    dropped: new Set(),
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? restore(kept.snapshot, host) : null, kept.intent);
@@ -1211,7 +1361,9 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.restored = restored !== null;
   s.screen.messages = {};
   s.screen.ready = [];
+  s.screen.earlier = [];
   s.screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  showKept(s.key, s);
   if (c.signedIn) {
     s.session.open_space(Date.now());
     afterSpace(c, s);
@@ -1297,16 +1449,14 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         uploadAnswered(s.key, event);
         break;
       case "message":
-        addMessage(screen, event, s.key);
+        received(s.key, s, event);
         if (!event.history && event.sender !== screen.view?.me && !(atHome && selected === s.key)) s.unread = true;
         changed = true;
         break;
-      case "deleted": {
-        const list = screen.messages[event.channel];
-        if (list) screen.messages[event.channel] = list.filter((m) => m.id !== event.id);
+      case "deleted":
+        deleted(s.key, s, event.channel, event.id);
         changed = true;
         break;
-      }
       case "failed":
       case "admissionRefused":
         screen.notice = event.message;
@@ -1316,6 +1466,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "notice":
         notice(screen, event);
+        if (event.notice === "invalidState") keepAgain(s.key, s, event.channel, event.id);
         changed = true;
         break;
       case "changed":
@@ -1327,6 +1478,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   if (!changed || !s.session || !saved || !kept) return;
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  showKept(s.key, s);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept.intent) {
     kept.intent = null;
@@ -1492,16 +1644,8 @@ function homeScreen(): HomeScreen | null {
       name: title(shown, s),
       kind: shown.kind,
       connection: conns.get(s.host)?.screen.connection ?? "offline",
-      // Judged only while this device reaches its home, so a device that
-      // was itself offline a week doesn't count every group gone.
-      gone:
-        shown.kind === "group" &&
-        conns.get(saved.home)?.signedIn === true &&
-        // and has failed to reach the group's server since, so a week's
-        // outage of this device's own network doesn't show it gone before
-        // that server had its chance.
-        (conns.get(s.host)?.failedAt ?? 0) > (conns.get(saved.home)?.signedInAt ?? Infinity) &&
-        Date.now() - (saved.unreachable?.[s.host] ?? Infinity) >= GONE_AFTER_MS,
+      replaced: shown.replaced === true,
+      gone: isGone(shown),
     };
   }
   return {
@@ -1529,6 +1673,7 @@ function homeScreen(): HomeScreen | null {
         key: e.conversation,
         name: title(e, space),
         kind: e.kind,
+        replaced: e.replaced === true,
         unread: space?.unread ?? false,
         call: conversationCall(space?.screen.view ?? null),
       };
@@ -1542,9 +1687,27 @@ function homeScreen(): HomeScreen | null {
   };
 }
 
-/// How long a group's server is out of reach before the group is shown as
-/// gone, with a way to start it again.
+/// How long a conversation's server is out of reach before it is shown as
+/// gone: read-only, and for a group, with a way to start it again.
 const GONE_AFTER_MS = 7 * 24 * 3600 * 1000;
+
+/// Whether conversation `e` is shown as gone: replaced, or its server out
+/// of reach a week.
+function isGone(e: ConversationEntry): boolean {
+  if (e.replaced) return true;
+  if (!saved) return false;
+  const home = conns.get(saved.home);
+  return (
+    // Judged only while this device reaches its home, so a device that
+    // was itself offline a week doesn't count every conversation gone,
+    home?.signedIn === true &&
+    // and has failed to reach the conversation's server since, so a
+    // week's outage of this device's own network doesn't show it gone
+    // before that server had its chance.
+    (conns.get(e.host)?.failedAt ?? 0) > home.signedInAt &&
+    Date.now() - (saved.unreachable?.[e.host] ?? Infinity) >= GONE_AFTER_MS
+  );
+}
 
 /// Where this account moved, when its newest document names another
 /// server than this device's home, with the host this device reaches that
@@ -1870,17 +2033,17 @@ async function settleMove() {
     if (was && hostOf(was) === old) {
       try {
         await startConversation("direct", [friend], "chat");
-        dropConversation(was);
+        replaceConversation(was, friend.name);
       } catch {
         left = true;
       }
     }
   }
   // A direct conversation on the old home that no friend's entry names
-  // any longer was replaced, though a reload came before it was dropped.
+  // any longer was replaced, though a reload came before it was marked.
   for (const e of present(saved.conversations)) {
     if (e.kind === "direct" && hostOf(e.conversation) === old && !saved.friends.some((f) => f.dm === e.conversation)) {
-      dropConversation(e.conversation);
+      replaceConversation(e.conversation);
     }
   }
   if (!left) {
@@ -1894,14 +2057,24 @@ function hostOf(key: string): string {
   return key.slice(0, key.lastIndexOf("/"));
 }
 
-/// Stops conversation `key` and takes it off the shared list: a direct
-/// conversation another one replaced.
+/// Takes conversation `key` off the shared list, and off this device with
+/// the messages it kept of it.
 function dropConversation(key: string) {
   if (!saved) return;
   saved.conversations = JSON.parse(
     mark_entry(JSON.stringify(saved.conversations), "conversation", key, false, Date.now(), "{}"),
   ) as ConversationEntry[];
+  stopConversation(key);
+  void persist();
+  void syncVault("conversations");
+  push();
+}
+
+/// Stops conversation `key` on this device and deletes what it kept of it.
+function stopConversation(key: string) {
+  if (!saved) return;
   delete saved.spaces[key];
+  history?.forget(key);
   const s = findSpace(key);
   if (s) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
@@ -1909,8 +2082,23 @@ function dropConversation(key: string) {
     conns.get(s.host)?.spaces.delete(key);
   }
   if (selected === key) selected = null;
-  void persist();
-  void syncVault("conversations");
+}
+
+/// Marks conversation `key`, which another one took the place of, as
+/// replaced: it stays listed, read-only, so the messages each device kept
+/// of it can still be read until it is removed. Shown by `name` when given
+/// (a direct one's friend's, as their entry names the new one now). With
+/// the app flag off this device keeps nothing to read, so it is dropped.
+function replaceConversation(key: string, name?: string) {
+  if (!saved) return;
+  if (!history) {
+    dropConversation(key);
+    return;
+  }
+  const entry = present(saved.conversations).find((e) => e.conversation === key);
+  if (!entry || entry.replaced) return;
+  const { addedAt: _added, removedAt: _removed, ...kept } = entry;
+  listConversation({ ...kept, ...(name ? { name } : {}), replaced: true });
   push();
 }
 
@@ -2048,7 +2236,7 @@ async function inboxOnce() {
             hostName !== serverName(saved.home) &&
             hostName !== domainOf(now?.address ?? who.address)
           ) {
-            dropConversation(was);
+            replaceConversation(was, friend.name);
           }
           await drop(id);
         } else if (asked) {
@@ -2309,6 +2497,13 @@ async function vaultOnce(item: "friends" | "conversations"): Promise<boolean> {
       }
     } else {
       saved.conversations = JSON.parse(merged) as ConversationEntry[];
+      // One another device took off the list goes from this one too, with
+      // what it kept of it. What is kept of each one off the list is
+      // deleted again at every merge, as a page closed before a deletion
+      // landed would otherwise keep it.
+      const listed = new Set(present(saved.conversations).map((e) => e.conversation));
+      for (const key of Object.keys(saved.spaces)) if (!listed.has(key)) stopConversation(key);
+      for (const e of saved.conversations) if (!listed.has(e.conversation)) history?.forget(e.conversation);
       openListed();
     }
     await persist();
@@ -2341,6 +2536,7 @@ function apply(list: ListEntry[]) {
       open(e.server);
     } else if (!present && saved.servers[e.server] && !saved.servers[e.server].intent && !c?.joining) {
       if (c) dropCommunity(c);
+      else history?.forget(e.server);
       delete saved.servers[e.server];
     }
   }
@@ -2500,6 +2696,7 @@ async function removed(keysChanged = false) {
   inboxTimer = null;
   outboxTimer = null;
   await saving;
+  history = null;
   await store?.forget();
   postMessage({ type: "removed", keysChanged } satisfies Push);
 }
@@ -3499,6 +3696,10 @@ async function serve(request: Request): Promise<unknown> {
     case "init": {
       store = await Store.open();
       const raw = await store.load();
+      // Messages kept without an account here, or while the app flag is
+      // off, go.
+      if (!raw || !KEEP_HISTORY) await History.erase();
+      if (KEEP_HISTORY) history = await store.openHistory();
       if (!raw) {
         push();
         return { account: false };
@@ -3695,6 +3896,11 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "openFile":
       return fetchFile(request.where, request.channel, request.message, request.index);
+    case "earlier": {
+      const k = request.conversation ? findSpace(request.conversation) : conns.get(active);
+      if (k) await showEarlier(request.conversation ?? active, k, request.channel);
+      return null;
+    }
     case "home": {
       atHome = true;
       homeNotice = null;
@@ -3783,17 +3989,29 @@ async function serve(request: Request): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       const entry = present(saved.conversations).find((e) => e.conversation === request.key);
       if (!entry) throw new Problem("That conversation is gone already.");
+      if (entry.replaced) throw new Problem("This group was started again already.");
       const members = findSpace(request.key)?.screen.view?.community?.members ?? [];
       const chosen = present(saved.friends).filter((f) =>
         members.some((m) => m.id === hexOf(f.identity) && m.id !== me!.hex),
       );
       if (chosen.length === 0) throw new Problem("No one else in this group is your friend, so there's no one to invite.");
       const key = await startConversation("group", chosen.slice(0, 9), entry.name || title(entry, findSpace(request.key)));
-      dropConversation(request.key);
+      replaceConversation(request.key);
       atHome = true;
       selected = key;
       push();
       return key;
+    }
+    case "removeConversation": {
+      if (!saved) return null;
+      const entry = present(saved.conversations).find((e) => e.conversation === request.key);
+      if (!entry) return null;
+      // A direct conversation still a friend's is theirs to keep reading.
+      if (!entry.replaced && !(entry.kind === "group" && isGone(entry))) {
+        throw new Problem("Only a conversation that was replaced, or a group whose server is gone, can be removed.");
+      }
+      dropConversation(request.key);
+      return null;
     }
     case "removeDevice": {
       if (!saved) return null;

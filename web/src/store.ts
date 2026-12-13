@@ -1,12 +1,20 @@
-// This browser's saved account, encrypted at rest.
+// This browser's saved account, and the messages it received, encrypted
+// at rest.
 //
 // Everything is sealed with AES-GCM under a key the browser generated as
 // non-extractable: page scripts can use it but never export it. The browser
 // keeps that key in the same profile, so this guards against scripts
 // taking the data away, not against a copy of the profile on disk.
 
+import type { ChatMessage, FileInfo } from "./protocol";
+
 const DB = "comvoip";
 const STORE = "kv";
+/// The messages kept, in a database of their own, so the account's
+/// database keeps the version every release of the app opens it at.
+const HISTORY_DB = "comvoip-history";
+/// How many bytes of sealed messages a device keeps before the oldest go.
+export const HISTORY_LIMIT = 2 * 1024 ** 3;
 
 /// One server this account is on, as this browser keeps it.
 export interface SavedServer {
@@ -70,6 +78,9 @@ export interface ConversationEntry {
   /// The founding entry's hash, base64url, once known: the only
   /// conversation a device opening this one may take.
   root?: string;
+  /// Another conversation took its place (a group started again, a direct
+  /// one started again after a move): kept listed, read-only, until removed.
+  replaced?: true;
   addedAt: number;
   removedAt?: number;
 }
@@ -240,10 +251,12 @@ export class Store {
     await this.write("account", saved);
   }
 
-  /// Deletes everything kept for the account: this device was removed.
+  /// Deletes everything kept for the account, the messages it received
+  /// included: this device was removed.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => s.delete("account"));
     await call(this.db, "readwrite", (s) => s.delete("signing-in"));
+    await History.erase();
   }
 
   /// The device a sign-in in progress made, kept until one succeeds so a
@@ -260,22 +273,302 @@ export class Store {
     }
   }
 
+  /// The messages this browser keeps, sealed under the same key.
+  openHistory(limit = HISTORY_LIMIT): Promise<History> {
+    return History.open(this.key, limit);
+  }
+
   private async read<T>(name: string): Promise<T | null> {
-    const sealed = await call<{ iv: Uint8Array; data: ArrayBuffer } | undefined>(this.db, "readonly", (s) =>
-      s.get(name),
-    );
-    if (!sealed) return null;
-    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: sealed.iv as BufferSource }, this.key, sealed.data);
-    return JSON.parse(new TextDecoder().decode(plain)) as T;
+    const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(name));
+    return sealed ? unseal<T>(this.key, sealed) : null;
   }
 
   private async write(name: string, value: unknown): Promise<void> {
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const data = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv },
-      this.key,
-      new TextEncoder().encode(JSON.stringify(value)),
+    const sealed = await seal(this.key, value);
+    await call(this.db, "readwrite", (s) => s.put(sealed, name));
+  }
+}
+
+interface Sealed {
+  iv: Uint8Array;
+  data: ArrayBuffer;
+}
+
+/// Seals `value`, bound to `place` when given (what it is stored under),
+/// so a sealed value moved to another place no longer opens.
+async function seal(key: CryptoKey, value: unknown, place?: unknown): Promise<Sealed> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, ...bound(place) },
+    key,
+    new TextEncoder().encode(JSON.stringify(value)),
+  );
+  return { iv, data };
+}
+
+async function unseal<T>(key: CryptoKey, sealed: Sealed, place?: unknown): Promise<T> {
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: sealed.iv as BufferSource, ...bound(place) },
+    key,
+    sealed.data,
+  );
+  return JSON.parse(new TextDecoder().decode(plain)) as T;
+}
+
+function bound(place: unknown): { additionalData?: BufferSource } {
+  return place === undefined ? {} : { additionalData: new TextEncoder().encode(JSON.stringify(place)) };
+}
+
+/// A message as this device received it: what it showed, and what opens
+/// its files.
+export type KeptMessage = Omit<ChatMessage, "attachments"> & {
+  attachments: (FileInfo & { readSecret: string; key: string })[];
+};
+
+/// Where kept messages belong: a community's host, or a conversation's
+/// key (`{host}/{space}`), and the root of the log they were read under,
+/// so a server reset to another community never shows the old one's.
+export interface Place {
+  where: string;
+  root: string;
+}
+
+/// A kept message as stored: sealed, under its place, channel and id
+/// (`k`), with the server's time for dropping the oldest first (`t`) and
+/// its size (`n`).
+interface Row extends Sealed {
+  k: [string, string, number, number];
+  t: number;
+  n: number;
+}
+
+const MESSAGES = "messages";
+const META = "meta";
+/// The bytes all rows take, in `META`.
+const BYTES = "bytes";
+
+function request<T>(r: IDBRequest): Promise<T> {
+  return new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result as T);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+/// Runs `body` in one transaction over both stores, resolving once it
+/// commits. `body` awaits only requests of that transaction, which keeps
+/// it open.
+function transaction<T>(db: IDBDatabase, mode: IDBTransactionMode, body: (tx: IDBTransaction) => Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([MESSAGES, META], mode);
+    let result: T;
+    body(tx).then(
+      (value) => (result = value),
+      (error) => {
+        tx.abort();
+        reject(error);
+      },
     );
-    await call(this.db, "readwrite", (s) => s.put({ iv, data }, name));
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error ?? new Error("history write aborted"));
+  });
+}
+
+/// Every message this device received, kept so it can be read with no
+/// server reachable. Calls run one after another, in the order made.
+export class History {
+  private work: Promise<unknown> = Promise.resolve();
+  private waiting: { row: Omit<Row, "iv" | "data" | "n">; message: KeptMessage }[] = [];
+
+  private constructor(
+    private db: IDBDatabase,
+    private key: CryptoKey,
+    private limit: number,
+  ) {}
+
+  static open(key: CryptoKey, limit: number): Promise<History> {
+    return new Promise((resolve, reject) => {
+      const opening = indexedDB.open(HISTORY_DB, 1);
+      opening.onupgradeneeded = () => {
+        const db = opening.result;
+        db.createObjectStore(MESSAGES, { keyPath: "k" }).createIndex("t", "t");
+        db.createObjectStore(META);
+      };
+      opening.onsuccess = () => {
+        const db = opening.result;
+        // Another tab erasing what is kept closes this one's connection.
+        db.onversionchange = () => db.close();
+        resolve(new History(db, key, limit));
+      };
+      opening.onerror = () => reject(opening.error);
+    });
+  }
+
+  /// Deletes every kept message, of every account this browser had.
+  static erase(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const deleting = indexedDB.deleteDatabase(HISTORY_DB);
+      deleting.onsuccess = () => resolve();
+      deleting.onerror = () => reject(deleting.error);
+    });
+  }
+
+  /// Keeps `message` (replacing any kept under its id), with the others
+  /// kept in the same task, in one write.
+  keep(place: Place, message: KeptMessage) {
+    const row = { k: [place.where, place.root, message.channel, message.id] as Row["k"], t: message.serverTime };
+    if (this.waiting.push({ row, message }) > 1) return;
+    void this.run("keep messages", async () => {
+      const batch = this.waiting.splice(0);
+      const rows: Row[] = await Promise.all(
+        batch.map(async ({ row, message }) => {
+          const sealed = await seal(this.key, message, row.k);
+          // The sealed text, and about what its key and fields take.
+          return { ...row, ...sealed, n: sealed.data.byteLength + 64 };
+        }),
+      );
+      await this.write(rows);
+    });
+  }
+
+  /// Drops the kept message `id` of `channel`: one deleted for everyone.
+  drop(place: Place, channel: number, id: number) {
+    void this.run("drop a message", () =>
+      this.remove(IDBKeyRange.only([place.where, place.root, channel, id])),
+    );
+  }
+
+  /// Drops every message kept for `where`, under any root.
+  forget(where: string) {
+    void this.run("forget messages", () => this.remove(IDBKeyRange.bound([where], [where, []])));
+  }
+
+  /// The newest `count` messages of each channel kept at `place`, and the
+  /// channels that keep more before them.
+  newest(place: Place, count: number): Promise<{ messages: KeptMessage[]; earlier: number[] }> {
+    return this.run("read messages", async () => {
+      const range = IDBKeyRange.bound([place.where, place.root], [place.where, place.root, []]);
+      const rows: Row[] = [];
+      const earlier: number[] = [];
+      await transaction(this.db, "readonly", async (tx) => {
+        const store = tx.objectStore(MESSAGES);
+        let cursor = await request<IDBCursorWithValue | null>(store.openCursor(range, "prev"));
+        let channel: number | null = null;
+        let taken = 0;
+        while (cursor) {
+          const row = cursor.value as Row;
+          const at = row.k[2];
+          if (at !== channel) {
+            channel = at;
+            taken = 0;
+          }
+          if (taken === count) {
+            // More are kept here: skip to the channel before.
+            earlier.push(at);
+            cursor.continue([place.where, place.root, at, -Infinity]);
+          } else {
+            rows.push(row);
+            taken += 1;
+            cursor.continue();
+          }
+          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+        }
+      });
+      return { messages: await this.open(rows), earlier };
+    });
+  }
+
+  /// Up to `count` messages of `channel` kept at `place` before message
+  /// `before`, and whether more are kept before those.
+  earlier(place: Place, channel: number, before: number, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+    return this.run("read messages", async () => {
+      const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, before], false, true);
+      const rows: Row[] = [];
+      await transaction(this.db, "readonly", async (tx) => {
+        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range, "prev"));
+        while (cursor && rows.length <= count) {
+          rows.push(cursor.value as Row);
+          cursor.continue();
+          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+        }
+      });
+      return { messages: await this.open(rows.slice(0, count)), more: rows.length > count };
+    });
+  }
+
+  private run<T>(what: string, job: () => Promise<T>): Promise<T> {
+    const done = this.work.then(job);
+    this.work = done.catch((error: unknown) => console.error(`comvoip: couldn't ${what} kept on this device:`, error));
+    return done;
+  }
+
+  /// Opens `rows`, oldest first. A row that doesn't open under its place
+  /// (altered, or moved from another) is left out and reported.
+  private async open(rows: Row[]): Promise<KeptMessage[]> {
+    const opened = await Promise.all(
+      rows.map((row) => unseal<KeptMessage>(this.key, row, row.k).catch(() => null)),
+    );
+    const messages = opened.filter((m) => m !== null);
+    if (messages.length < rows.length) {
+      console.warn(`comvoip: ${rows.length - messages.length} kept messages didn't open and aren't shown`);
+    }
+    return messages.sort((a, b) => a.id - b.id);
+  }
+
+  /// Puts `rows`, then drops the oldest while more than the limit is kept.
+  /// Where the browser's own quota is reached first, the oldest tenth goes
+  /// and the write is tried once more.
+  private async write(rows: Row[], retried = false): Promise<void> {
+    try {
+      await transaction(this.db, "readwrite", async (tx) => {
+        const store = tx.objectStore(MESSAGES);
+        const meta = tx.objectStore(META);
+        let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
+        for (const row of rows) {
+          const old = await request<Row | undefined>(store.get(row.k));
+          bytes += row.n - (old?.n ?? 0);
+          store.put(row);
+        }
+        bytes = await this.dropOldest(store, bytes, this.limit);
+        meta.put(bytes, BYTES);
+      });
+    } catch (error) {
+      if (retried || !(error instanceof DOMException && error.name === "QuotaExceededError")) throw error;
+      await transaction(this.db, "readwrite", async (tx) => {
+        const meta = tx.objectStore(META);
+        const bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
+        meta.put(await this.dropOldest(tx.objectStore(MESSAGES), bytes, Math.floor(bytes * 0.9)), BYTES);
+      });
+      await this.write(rows, true);
+    }
+  }
+
+  /// Deletes the rows with the oldest server times until `bytes` is at
+  /// most `limit`; answers the bytes left.
+  private async dropOldest(store: IDBObjectStore, bytes: number, limit: number): Promise<number> {
+    if (bytes <= limit) return bytes;
+    let cursor = await request<IDBCursorWithValue | null>(store.index("t").openCursor());
+    while (cursor && bytes > limit) {
+      bytes -= (cursor.value as Row).n;
+      cursor.delete();
+      cursor.continue();
+      cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+    }
+    return bytes;
+  }
+
+  private async remove(range: IDBKeyRange): Promise<void> {
+    await transaction(this.db, "readwrite", async (tx) => {
+      const meta = tx.objectStore(META);
+      let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
+      let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
+      while (cursor) {
+        bytes -= (cursor.value as Row).n;
+        cursor.delete();
+        cursor.continue();
+        cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+      }
+      meta.put(Math.max(0, bytes), BYTES);
+    });
   }
 }

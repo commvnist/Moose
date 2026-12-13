@@ -502,6 +502,11 @@ textarea {
   gap: 0.15rem;
 }
 
+.messages > .earlier {
+  align-self: center;
+  margin-bottom: 0.5rem;
+}
+
 .empty {
   margin: auto;
   color: var(--muted);

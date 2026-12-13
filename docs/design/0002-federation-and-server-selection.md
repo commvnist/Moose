@@ -4,7 +4,7 @@
 - Owner: Nick
 - Approvers: Nick
 - Decision record: docs/adr/0005-federation-with-movable-hubs-and-measured-server-choice.md (proposed)
-- Changes: 2026-12-12 first draft. 2026-12-13 open question 5 settled, and S1 as built.
+- Changes: 2026-12-12 first draft. 2026-12-13 open question 5 settled, and S1 as built. 2026-12-13, during S2: the device's `history` keeps each message as it opened (text and its files' keys) rather than its ciphertext and epoch, sealed under the same storage key as the engine's saved state, which already holds every epoch key, and bound to the key it is stored under; it is keyed by the space's host and id, its log's root, the channel and the message id, so a server reset to another community never shows the old one's; a device shows the newest 50 kept messages of each channel (as many as the engine's first page of history) and pages back through the rest 200 at a time; a direct conversation whose server is gone a week is shown as gone too (read-only, without the group's restart); a conversation another one replaced (a restarted group, a direct conversation started again after a move) stays listed, read-only, on every device until removed; removing the device, a key change made on another device, leaving a community, and removing a replaced conversation or a gone group from the list (on any of the account's devices) delete the copies; the app flag is `VITE_COMVOIP_LOCAL_HISTORY` (on unless built with `0`, which erases what was kept).
 
 ## Problem
 
@@ -120,7 +120,7 @@ Errors a person meets: "This conversation moved to bob.example." (informational)
 | `peers` | domain | server_key, card version, last_seen | `peer`: key changes only by a signed rotation | one per server met | 90 days unseen |
 | `space_roles` | (space, domain) | role (hub, replica, member_home), from log seq | derived only from log replay (`community`) | few per space | with the space |
 | `replication_cursors` | (space, stream) | last seq or id pulled | increases only (`peer`) | 4 per replicated space | with the space |
-| device: `history` (IndexedDB) | (space, message id) | ciphertext as received, epoch | device only, encrypted at rest | ~0.5 KB per message | on leaving the space, or the device's storage limit (oldest first, default 2 GB) |
+| device: `history` (IndexedDB `comvoip-history`) | (space, log root, channel, message id) | the message as it opened (text, sender, times, files' keys), sealed with AES-GCM under the device's storage key; the server's time, in the clear, for dropping the oldest | device only, encrypted at rest | ~0.5 KB per message | on leaving the space, removing it from the list once replaced or gone, removing the device, or the device's storage limit (oldest first by server time, default 2 GB) |
 
 Replicated spaces reuse the existing tables (`governance_log`, `groups`, `group_events`, `messages`, `blobs`) with the space's id, which record 0004 already put in their keys.
 
@@ -165,7 +165,7 @@ New boundaries: server ↔ peer server; client ↔ candidate server (probe, load
 | Space membership and timing at replicas | redundancy | each replica's operator | while the replica holds the space | `ReplicaSet remove` deletes there; peers must honour it, which the protocol can't force, so the admin screen says so |
 | Probe source IP | rate limit | candidate server's operator | memory only | — |
 | Measurements | placement | space members only (encrypted) | 7 days on devices | expiry |
-| Local history | R1 | the device's user | until leaving the space or the storage limit | leaving, or clearing app data |
+| Local history | R1 | the device's user | until leaving the space, removing it from the list once replaced or gone, removing the device, or the storage limit | leaving, removing it from the list, removing the device, or clearing app data |
 
 ### Delivery risks
 

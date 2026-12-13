@@ -182,7 +182,11 @@ needs root and free ports 80, 443, 7881 and UDP 7882.
 - **Messages and files** are encrypted on the device with MLS (RFC 9420,
   OpenMLS, with the hybrid post-quantum X-Wing ciphersuite). Files are
   sealed with a key of their own that travels inside the encrypted message.
-  Servers store and forward ciphertext only.
+  Servers store and forward ciphertext only. Each device keeps the
+  messages it received, sealed under a key the browser won't export, so
+  it still shows them when their server is gone. Leaving a community,
+  removing a replaced conversation or a gone group from the list, or
+  removing the device deletes them.
 - **Who can read** is decided by a log of community changes that members
   sign, which the server and every app replay with the same code. A server
   can't make itself or anyone else a reader, and apps detect a server that

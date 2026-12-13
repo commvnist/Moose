@@ -115,6 +115,11 @@ export type Request =
   /// Starts a group again with the same friends, on this account's home,
   /// in place of `key`, whose server is gone.
   | { op: "restartGroup"; key: string }
+  /// Takes `key` off the list, deleting what each device kept of it: a
+  /// conversation that was replaced, or a group whose server is gone.
+  | { op: "removeConversation"; key: string }
+  /// Shows the messages this device kept of `channel` before those shown.
+  | { op: "earlier"; channel: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
   | { op: "removeDevice"; device: string }
   /// What a key change must make: a new password when the account has one.
@@ -333,6 +338,8 @@ export interface Screen {
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
   ready: number[];
+  /// Channels with messages kept on this device before those shown.
+  earlier: number[];
   inviteLink: string | null;
   /// Offer the owner who just set the server up a test call.
   callCheck: boolean;
@@ -377,6 +384,8 @@ export interface ConversationTab {
   key: string;
   name: string;
   kind: "direct" | "group";
+  /// As `ConversationScreen.replaced`.
+  replaced: boolean;
   unread: boolean;
   /// Its call, while one is under way.
   call: ConversationCall | null;
@@ -408,10 +417,15 @@ export interface ConversationScreen {
   pending: PendingMessage[];
   uploads: UploadChip[];
   ready: number[];
+  /// As `Screen.earlier`.
+  earlier: number[];
   notice: string | null;
   banner: string | null;
-  /// A group whose server has been out of reach for a week.
+  /// Its server has been out of reach for a week, or it was replaced:
+  /// read-only, from what this device kept.
   gone: boolean;
+  /// Another conversation took its place: kept listed until removed.
+  replaced: boolean;
 }
 
 export interface HomeScreen {
