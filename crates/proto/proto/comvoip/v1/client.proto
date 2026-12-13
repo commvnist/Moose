@@ -61,10 +61,13 @@ message SavedGroup {
   // The group was started here and its first commit isn't ordered yet.
   bool unordered = 8;
   // The log head the group was last committed under (an add-only commit
-  // names it outside the group context). Unset when saved before heads
-  // were kept: the group context's head.
+  // names it outside the group context). A hash that isn't 32 bytes is
+  // read as no head kept: the group context's head.
   uint64 head_sequence = 9;
   bytes head_hash = 10;
+  // The same for the group it replaces (has_previous).
+  uint64 previous_head_sequence = 11;
+  bytes previous_head_hash = 12;
 }
 
 // A channel a group carries: its current segment, where channel epoch

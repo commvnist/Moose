@@ -907,6 +907,7 @@ impl Engine {
             .iter()
             .filter_map(|(&name, s)| {
                 let group = s.group.as_ref()?;
+                let previous_head = s.previous.as_ref().and_then(Group::head);
                 Some(pb::SavedGroup {
                     name,
                     start: group.start(),
@@ -918,6 +919,8 @@ impl Engine {
                     unordered: s.unordered,
                     head_sequence: group.head().map_or(0, |h| h.sequence),
                     head_hash: group.head().map(|h| h.hash.to_vec()).unwrap_or_default(),
+                    previous_head_sequence: previous_head.map_or(0, |h| h.sequence),
+                    previous_head_hash: previous_head.map(|h| h.hash.to_vec()).unwrap_or_default(),
                 })
             })
             .collect();
@@ -1056,12 +1059,13 @@ impl Engine {
                 .collect::<Result<BTreeMap<_, _>, ClientError>>()
         };
         for g in state.saved_groups {
-            let head = <[u8; 32]>::try_from(g.head_hash.as_slice())
-                .ok()
-                .map(|hash| Head {
-                    sequence: g.head_sequence,
-                    hash,
-                });
+            let saved_head = |sequence: u64, hash: &[u8]| {
+                <[u8; 32]>::try_from(hash)
+                    .ok()
+                    .map(|hash| Head { sequence, hash })
+            };
+            let head = saved_head(g.head_sequence, &g.head_hash);
+            let previous_head = saved_head(g.previous_head_sequence, &g.previous_head_hash);
             let load = |start: u64, channels: Vec<pb::CarriedChannel>, head: Option<Head>| {
                 let carried = channels
                     .into_iter()
@@ -1086,7 +1090,7 @@ impl Engine {
             }
             let previous = g
                 .has_previous
-                .then(|| load(g.previous_start, g.previous_channels, None))
+                .then(|| load(g.previous_start, g.previous_channels, previous_head))
                 .transpose()?;
             engine.slots.insert(
                 g.name,

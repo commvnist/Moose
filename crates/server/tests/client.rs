@@ -109,6 +109,9 @@ struct Double {
     /// Requests for entries are held back rather than sent, until the
     /// test sends them, as a slow server's answers would come late.
     hold_entries: bool,
+    /// Commits to channel groups are held back rather than sent, until
+    /// the test sends them.
+    hold_commits: bool,
     /// The requests held back.
     held: Vec<Vec<u8>>,
     /// New log entries are never announced.
@@ -331,6 +334,11 @@ impl Peer {
                     continue;
                 }
                 Some(Request::SubmitCommit(c)) if c.call => self.double.call_commits += 1,
+                Some(Request::SubmitCommit(_)) if self.double.hold_commits => {
+                    self.double.commits += 1;
+                    self.double.held.push(frame);
+                    continue;
+                }
                 Some(Request::SubmitCommit(_)) => self.double.commits += 1,
                 Some(Request::SubmitEntry(s)) if s.relay.is_some() => {
                     self.double.relays += 1;
@@ -401,11 +409,29 @@ impl Peer {
     /// Sends the requests the double held back, and holds no more.
     async fn release_held(&mut self) {
         self.double.hold_entries = false;
+        self.double.hold_commits = false;
         for frame in std::mem::take(&mut self.double.held) {
             self.socket
                 .send(WsMessage::Binary(frame.into()))
                 .await
                 .unwrap();
+        }
+    }
+
+    /// Runs the connection until the double holds a request back; fails
+    /// after 20 s.
+    async fn until_held(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            self.flush().await;
+            if !self.double.held.is_empty() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "nothing held back within 20 s"
+            );
+            self.step(deadline).await;
         }
     }
 
@@ -2809,6 +2835,23 @@ async fn a_channel_wedged_by_a_commit_no_device_accepts_goes_on_in_a_new_group()
     alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
     let mut owner_peer = reconnect(&server, owner_peer, 0, keyless()).await;
     alongside(&mut bob_peer, owner_peer.text(general, "before")).await;
+}
+
+#[tokio::test]
+async fn a_group_saved_while_its_replacement_is_unordered_is_restored_as_saved() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    // Bob's device was added by a commit without an update path, so the
+    // group's head is past its context's.
+    owner_peer.send(general, "before").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
+    wedge(&server, &owner, general).await;
+    owner_peer.double.hold_commits = true;
+    owner_peer.until_held().await;
+    let state = owner_peer.engine.snapshot();
+    let saved = |state: &[u8]| pb::ClientState::decode(state).unwrap().saved_groups;
+    assert!(saved(&state).iter().any(|g| g.has_previous));
+    let restored = Engine::restore(&state, DOMAIN).unwrap();
+    assert_eq!(saved(&restored.snapshot()), saved(&state));
 }
 
 #[tokio::test]

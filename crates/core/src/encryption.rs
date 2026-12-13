@@ -1130,9 +1130,10 @@ impl Device {
     }
 
     /// Loads a group from the store, with the channels it carried and
-    /// their keys, kept beside it ([`Group::carried`]).
-    /// `head` is the group's head kept beside it ([`Group::head`]); `None`
-    /// for a group saved before heads were kept, whose head is its context's.
+    /// their keys, kept beside it ([`Group::carried`]), and its head
+    /// ([`Group::head`]). With no head kept (`None`) the group takes its
+    /// context's, which is older than its own when its last commit only
+    /// added devices.
     pub fn load_group(
         &self,
         group_id: &[u8],
