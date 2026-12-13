@@ -1005,6 +1005,18 @@ impl CommunityService {
             .stopped_after(host, after)
     }
 
+    /// The server the log names as member `identity`'s home: its
+    /// identity document's, as the log knows it.
+    pub async fn home_of(&self, identity: &PublicKey) -> Option<Host> {
+        self.state
+            .read()
+            .await
+            .as_ref()?
+            .members
+            .get(identity)
+            .map(|m| m.identity.document().address.host().clone())
+    }
+
     pub async fn is_member(&self, identity: &PublicKey) -> bool {
         self.state
             .read()

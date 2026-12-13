@@ -1,0 +1,532 @@
+//! Relaying: a member's device reaches a conversation hosted elsewhere
+//! through its home, which keeps a replica of it, and the hub takes from
+//! a home only what the member's device signed for it, once, recently,
+//! and only for the home's own members; against real servers on real
+//! PostgreSQL (COMVOIP_TEST_DATABASE_URL).
+
+mod common;
+
+use std::time::Duration;
+
+use common::kept::*;
+use common::*;
+use comvoip_core::address::Host;
+use comvoip_server::peer;
+
+const A: &str = "a.example";
+const B: &str = "b.example";
+const C: &str = "c.example";
+
+/// `frame` signed by `device` for the hub `hub`'s conversation `space`.
+fn hub_request(
+    device: &SigningKey,
+    hub: &str,
+    space: u64,
+    frame: pb::ClientFrame,
+    time: u64,
+) -> Signed {
+    let request = pb::HubRequest {
+        hub: hub.into(),
+        space,
+        frame: Some(frame),
+        time,
+        nonce: comvoip_server::random_bytes::<16>().to_vec(),
+        device_key: device.public().to_vec(),
+    };
+    device.sign(Purpose::HubRequest, request.encode_to_vec())
+}
+
+/// Sends `request`, signed for conversation `hub_space` on a.example, as a
+/// `ToHub` frame on the replica `client.space` at the client's home; the
+/// hub's reply. Frames the hub's stream passes on meanwhile are kept as
+/// the client's events.
+async fn through_home(
+    client: &mut Client,
+    person: &Person,
+    hub_space: u64,
+    request: Request,
+) -> Result<Reply, pb::Error> {
+    let id = client.next_id;
+    client.next_id += 1;
+    let inner = pb::ClientFrame {
+        request_id: id,
+        space: hub_space,
+        request: Some(request),
+    };
+    let signed = hub_request(&person.device, A, hub_space, inner, now());
+    let frame = pb::ClientFrame {
+        request_id: id,
+        space: client.space,
+        request: Some(Request::ToHub(pb::ToHub {
+            request: Some(signed),
+            ..Default::default()
+        })),
+    };
+    client
+        .socket
+        .send(WsMessage::Binary(frame.encode_to_vec().into()))
+        .await
+        .unwrap();
+    loop {
+        match client.frame().await {
+            Frame::FromHub(bytes) => {
+                let inner = pb::ServerFrame::decode(bytes.as_slice()).unwrap();
+                assert_eq!(inner.space, hub_space, "a frame of another conversation");
+                match inner.frame.unwrap() {
+                    Frame::Response(r) if r.request_id == id => {
+                        return match r.result.unwrap() {
+                            Reply::Error(e) => Err(e),
+                            other => Ok(other),
+                        };
+                    }
+                    Frame::Event(e) => client.events.push(e),
+                    other => panic!("unexpected frame from the hub {other:?}"),
+                }
+            }
+            // The home's own refusal.
+            Frame::Response(r) if r.request_id == id => {
+                return match r.result.unwrap() {
+                    Reply::Error(e) => Err(e),
+                    other => panic!("the home answered for the hub: {other:?}"),
+                };
+            }
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+}
+
+/// The next event the hub's stream passes on.
+async fn relayed_event(client: &mut Client) -> pb::event::Event {
+    if !client.events.is_empty() {
+        return client.events.remove(0).event.unwrap();
+    }
+    match client.frame().await {
+        Frame::FromHub(bytes) => match pb::ServerFrame::decode(bytes.as_slice())
+            .unwrap()
+            .frame
+            .unwrap()
+        {
+            Frame::Event(e) => e.event.unwrap(),
+            other => panic!("expected an event, got {other:?}"),
+        },
+        other => panic!("expected a relayed frame, got {other:?}"),
+    }
+}
+
+fn entries_of(reply: Reply) -> Vec<Signed> {
+    match reply {
+        Reply::Entries(e) => e.entries,
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+/// Bob, at home on b.example, reads and changes the conversation on
+/// a.example through b.example alone, and hears of others' changes.
+#[tokio::test]
+async fn a_device_reaches_its_conversation_through_its_home() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = id;
+
+    let opened = through_home(
+        &mut at_b_bob,
+        &chat.bob,
+        chat.space,
+        Request::OpenSpace(pb::OpenSpace::default()),
+    )
+    .await
+    .unwrap();
+    let Reply::Ready(ready) = opened else {
+        panic!("unexpected reply {opened:?}")
+    };
+    assert!(ready.member);
+    // Counted as connected at the hub while the relay lasts.
+    let online = chat
+        .at_a_alice
+        .request(Request::GetPresence(pb::GetPresence {}))
+        .await
+        .unwrap();
+    let Reply::Online(online) = online else {
+        panic!("unexpected reply {online:?}")
+    };
+    assert!(online.identities.contains(&chat.bob.id().to_vec()));
+    let log = chat.at_a_alice.entries().await.unwrap();
+    assert_eq!(ready.head.unwrap().sequence + 1, log.len() as u64);
+    let read = through_home(
+        &mut at_b_bob,
+        &chat.bob,
+        chat.space,
+        Request::GetEntries(pb::GetEntries {
+            after: 0,
+            from_start: true,
+            limit: 500,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(entries_of(read), log);
+
+    // Alice's change, at the hub, reaches Bob through his home.
+    let entry = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, invite(b"later"))
+        .await;
+    let sequence = chat.at_a_alice.submit(entry).await.unwrap().sequence;
+    let heard = loop {
+        if let pb::event::Event::EntryAppended(added) = relayed_event(&mut at_b_bob).await {
+            break added;
+        }
+    };
+    assert_eq!(
+        Some(&heard),
+        chat.at_a_alice
+            .entries()
+            .await
+            .unwrap()
+            .get(sequence as usize)
+    );
+
+    // Bob's change, through his home, is ordered by the hub, and its
+    // reply comes before the event it caused, as on his own connection.
+    // A home that passed the stream's frames on while the request is in
+    // flight fails this in only some runs (about 2 of 3): only when the
+    // event reaches it before the hub's reply does.
+    let head = chat.at_a_alice.head().await;
+    let nickname = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(head.hash.as_slice().try_into().unwrap()),
+        now(),
+        Change::SetNickname(pb::SetNickname {
+            member: chat.bob.id().to_vec(),
+            nickname: "Bobby".into(),
+        }),
+    );
+    let accepted = through_home(
+        &mut at_b_bob,
+        &chat.bob,
+        chat.space,
+        Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(nickname.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(accepted, Reply::EntryAccepted(_)), "{accepted:?}");
+    let entry_events = |client: &Client| {
+        client
+            .events
+            .iter()
+            .filter(|e| matches!(e.event, Some(pb::event::Event::EntryAppended(_))))
+            .count()
+    };
+    assert_eq!(
+        entry_events(&at_b_bob),
+        0,
+        "an event before its cause's reply"
+    );
+    let heard = loop {
+        if let pb::event::Event::EntryAppended(added) = relayed_event(&mut at_b_bob).await {
+            break added;
+        }
+    };
+    assert_eq!(heard, nickname);
+
+    let head = chat.at_a_alice.head().await;
+    let leave = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now(),
+        Change::Leave(pb::Leave {}),
+    );
+    let accepted = through_home(
+        &mut at_b_bob,
+        &chat.bob,
+        chat.space,
+        Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(leave.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(accepted, Reply::EntryAccepted(_)), "{accepted:?}");
+    assert_eq!(
+        chat.at_a_alice.entries().await.unwrap().last(),
+        Some(&leave)
+    );
+}
+
+/// How a hub answered a relayed request: the status and, for a refusal,
+/// its code.
+async fn post_relayed(
+    from: &TestServer,
+    space: u64,
+    endpoint: &str,
+    request: Signed,
+    document: Signed,
+) -> (u16, String) {
+    let body = pb::PeerRelay {
+        request: Some(request),
+        identity_document: Some(document),
+    }
+    .encode_to_vec();
+    let to = Host::parse(A).unwrap();
+    let path = format!("/v1/peer/spaces/{space}/{endpoint}");
+    let signature = peer::sign(&from.app, &to, "POST", &path, &body, now());
+    let (status, body) = from
+        .app
+        .peers
+        .post(
+            &to,
+            &path,
+            &signature,
+            body,
+            Duration::from_secs(10),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+    let code = match status.as_u16() {
+        200 => String::new(),
+        _ => serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    };
+    (status.as_u16(), code)
+}
+
+/// The hub refuses a relayed request its member's device didn't sign for
+/// it, one taken before, one too old, one relayed by a server that isn't
+/// the member's home, and one from a device removed from the member's
+/// identity, each changing nothing; and takes the same request once
+/// properly signed and relayed.
+#[tokio::test]
+async fn a_hub_takes_from_a_home_only_its_members_fresh_signed_requests() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let space = chat.space;
+    let log = chat.at_a_alice.entries().await.unwrap();
+    let head = chat.at_a_alice.head().await;
+    let leave = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(head.hash.as_slice().try_into().unwrap()),
+        now(),
+        Change::Leave(pb::Leave {}),
+    );
+    let frame = |space: u64| pb::ClientFrame {
+        request_id: 1,
+        space,
+        request: Some(Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(leave.clone()),
+            ..Default::default()
+        })),
+    };
+    let bob_document = chat.bob.document_at("bob@b.example", 1);
+    let alice_document = chat.alice.document_at("alice@a.example", 1);
+    let bob = &chat.bob.device;
+    let signed = |hub: &str, signed_space: u64, time: u64| {
+        hub_request(bob, hub, signed_space, frame(signed_space), time)
+    };
+
+    let mut forged = signed(A, space, now());
+    forged.signature[0] ^= 1;
+    let other_device = SigningKey::generate();
+    let other_space = space + 1;
+    let alice_leaves = hub_request(
+        &chat.alice.device,
+        A,
+        space,
+        pb::ClientFrame {
+            request_id: 1,
+            space,
+            request: Some(Request::SubmitEntry(pb::SubmitEntry {
+                entry: Some(sign_entry(
+                    &chat.alice.identity,
+                    head.sequence + 1,
+                    Some(head.hash.as_slice().try_into().unwrap()),
+                    now(),
+                    Change::Leave(pb::Leave {}),
+                )),
+                ..Default::default()
+            })),
+        },
+        now(),
+    );
+    let refused: Vec<(&str, &TestServer, Signed, Signed, &str)> = vec![
+        ("forged", b, forged, bob_document.clone(), "RELAY_UNSIGNED"),
+        (
+            "for another hub",
+            b,
+            signed(C, space, now()),
+            bob_document.clone(),
+            "RELAY_UNSIGNED",
+        ),
+        (
+            "for another conversation",
+            b,
+            signed(A, other_space, now()),
+            bob_document.clone(),
+            "RELAY_UNSIGNED",
+        ),
+        (
+            "ten minutes old",
+            b,
+            signed(A, space, now() - 600),
+            bob_document.clone(),
+            "CLOCK",
+        ),
+        (
+            "relayed by a server that isn't Bob's home",
+            c,
+            signed(A, space, now()),
+            bob_document.clone(),
+            "PEER_NOT_NAMED",
+        ),
+        (
+            "relayed by b.example for Alice, at home at a.example",
+            b,
+            alice_leaves,
+            alice_document,
+            "PEER_NOT_NAMED",
+        ),
+        (
+            "from a device Bob's identity doesn't list",
+            b,
+            hub_request(&other_device, A, space, frame(space), now()),
+            bob_document.clone(),
+            "DEVICE_REVOKED",
+        ),
+    ];
+    for (what, from, request, document, expected) in refused {
+        let (status, code) = post_relayed(from, space, "submit", request, document).await;
+        assert_eq!(
+            (status != 200, code.as_str()),
+            (true, expected),
+            "a request {what}"
+        );
+    }
+    assert_eq!(chat.at_a_alice.entries().await.unwrap(), log);
+
+    // Properly signed and relayed, a request is taken, once.
+    let head_request = pb::ClientFrame {
+        request_id: 1,
+        space,
+        request: Some(Request::GetHead(pb::GetHead {})),
+    };
+    let request = hub_request(bob, A, space, head_request, now());
+    let taken = post_relayed(b, space, "submit", request.clone(), bob_document.clone()).await;
+    assert_eq!(taken, (200, String::new()));
+    let (_, code) = post_relayed(b, space, "submit", request, bob_document.clone()).await;
+    assert_eq!(code, "RELAY_UNSIGNED", "a request taken twice");
+    let (status, _) = post_relayed(b, space, "submit", signed(A, space, now()), bob_document).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        chat.at_a_alice.entries().await.unwrap().last(),
+        Some(&leave)
+    );
+}
+
+/// A home that opens a conversation's stream again and again for one
+/// device holds one stream at the hub: each newer one ends the older,
+/// and the device is counted as connected once.
+#[tokio::test]
+async fn a_newer_stream_for_a_device_and_conversation_ends_the_older() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let space = chat.space;
+    let document = chat.bob.document_at("bob@b.example", 1);
+    let to = Host::parse(A).unwrap();
+    let path = format!("/v1/peer/spaces/{space}/listen");
+    let mut streams = Vec::new();
+    for _ in 0..10 {
+        let open = pb::ClientFrame {
+            request_id: 1,
+            space,
+            request: Some(Request::OpenSpace(pb::OpenSpace::default())),
+        };
+        let body = pb::PeerRelay {
+            request: Some(hub_request(&chat.bob.device, A, space, open, now())),
+            identity_document: Some(document.clone()),
+        }
+        .encode_to_vec();
+        let signature = peer::sign(&b.app, &to, "POST", &path, &body, now());
+        let response = b
+            .app
+            .peers
+            .post_streaming(
+                &to,
+                &path,
+                &signature,
+                body,
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        // Held open, as a home holds the stream it relays.
+        streams.push(response);
+    }
+    let bob = chat.bob.id();
+    let connections = || a.app.presence.lock().unwrap().get(&bob).copied();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while connections() != Some(1) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Bob counted as {:?} connections at the hub after 10 s",
+            connections()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The oldest is the one ended.
+    let oldest = &mut streams[0];
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = oldest.chunk().await {}
+    })
+    .await;
+    assert!(ended.is_ok(), "the oldest stream still open after 5 s");
+    // The newest stays open: past its Ready, nothing for a second.
+    let newest = streams.last_mut().unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(1), newest.chunk()).await {
+            Err(_) => break,
+            Ok(Ok(Some(_))) => {}
+            Ok(_) => panic!("the newest stream ended"),
+        }
+    }
+    assert_eq!(connections(), Some(1));
+}
+
+/// A home relays a conversation only for its members: another of its
+/// accounts is told it keeps no copy, as for one it doesn't keep, and
+/// nothing reaches the hub.
+#[tokio::test]
+async fn a_home_relays_a_conversation_only_for_its_members() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let replica = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let carol = Person::new();
+    let mut at_b_carol = at_home(b, &carol, "carol@b.example").await;
+    at_b_carol.space = replica;
+    let refused = through_home(
+        &mut at_b_carol,
+        &carol,
+        chat.space,
+        Request::OpenSpace(pb::OpenSpace::default()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, pb::ErrorCode::NotFound as i32, "{refused:?}");
+}

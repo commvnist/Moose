@@ -54,6 +54,7 @@ message ClientFrame {
     CallPresence call_presence = 37;
     MoveSpace move_space = 38;
     KeepReplica keep_replica = 39;
+    ToHub to_hub = 40;
   }
 }
 
@@ -62,8 +63,50 @@ message ServerFrame {
     Challenge challenge = 1;
     Response response = 2;
     Event event = 3;
+    bytes from_hub = 5;          // a ServerFrame from the hub, as it sent it (ToHub)
+    RelayEnded relay_ended = 6;  // ToHub
   }
   uint64 space = 4; // the space the reply or event is about
+}
+
+// What a device signs (Purpose: hub request) for its home to pass on to a
+// conversation's hub. `frame` is the request as the device would send it
+// to the hub directly, its space `space`. The hub refuses it
+// RELAY_UNSIGNED unless `device_key` signed it for this hub and space, and
+// once its nonce was seen; CLOCK more than 5 minutes from its own clock.
+message HubRequest {
+  string hub = 1;          // the hub's domain
+  uint64 space = 2;        // the conversation's id at the hub
+  ClientFrame frame = 3;
+  uint64 time = 4;         // Unix seconds
+  bytes nonce = 5;         // 16 random bytes, never sent again
+  bytes device_key = 6;
+}
+
+// On a frame naming a replica this server keeps for the device's own
+// account (its id here): passes `request`, a signed HubRequest naming that
+// replica's hub, on to the hub, and answers with the hub's reply in
+// `from_hub`. The first, an OpenSpace, opens the relay: the hub's Ready
+// and every event of the conversation for this device follow in
+// `from_hub`, in the order the hub sent them, each reply before the
+// events after the request it answers. A request whose encoding passes
+// the frame limit goes in parts, each frame carrying the next in `part`,
+// with `more` on all but the last; the whole is answered once. A ToHub
+// with neither ends the relay. Refused NOT_FOUND for a replica this server
+// doesn't keep or whose log doesn't name the account a member,
+// NOT_PERMITTED where relaying is off.
+message ToHub {
+  Signed request = 1;
+  bytes part = 2;
+  bool more = 3;
+}
+
+// The relay of this space to its hub ended: the hub couldn't be reached,
+// stopped answering, or the relay was replaced. Requests in flight have
+// unknown outcomes, as on a dropped connection; open it again, or reach
+// the hub directly.
+message RelayEnded {
+  string reason = 1;
 }
 
 message Challenge {
@@ -548,6 +591,7 @@ enum ErrorCode {
   ERROR_CODE_PEER_NOT_NAMED = 24;    // a server's request about a space whose log names that server in no role here, or that isn't here
   ERROR_CODE_SPACE_MOVED = 25;       // a write to a space that moved to another server: its log names where
   ERROR_CODE_SPACE_MOVING = 26;      // a space being moved here, not served until its move lands; or a move whose new server isn't ready
+  ERROR_CODE_RELAY_UNSIGNED = 27;    // a relayed request its device didn't sign for this hub and space, or one relayed before
 }
 
 message Event {

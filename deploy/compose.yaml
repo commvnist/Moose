@@ -64,6 +64,10 @@ services:
       # Whether this server keeps copies of conversations hosted elsewhere
       # for its accounts, and serves its own to members' home servers.
       COMVOIP_REPLICAS: ${COMVOIP_REPLICAS:-true}
+      # Whether this server passes its accounts' traffic for conversations
+      # it keeps copies of on to the servers hosting them, and takes what
+      # other servers pass on for their own accounts.
+      COMVOIP_RELAY: ${COMVOIP_RELAY:-true}
       # Whether conversations may move here when all their members belong
       # to this server's community, though none has an account here.
       COMVOIP_HOST_FOR_MEMBERS: ${COMVOIP_HOST_FOR_MEMBERS:-false}

@@ -86,7 +86,7 @@ pub fn sign(app: &App, to: &Host, method: &str, path: &str, body: &[u8], time: u
     format!("{from} {time} {}", B64.encode(&signed.signature))
 }
 
-fn refused(status: StatusCode, code: ErrorCode, message: &str, cause: &str) -> Failure {
+pub(crate) fn refused(status: StatusCode, code: ErrorCode, message: &str, cause: &str) -> Failure {
     Failure::new(status, code, message).because(cause)
 }
 
@@ -131,6 +131,22 @@ pub async fn authenticate(
     app.peer_ip_limits
         .take(&community::prefix(ip), Instant::now())
         .map_err(Failure::limited)?;
+    let from = signed_by(app, method, path, headers, body).await?;
+    app.peer_limits
+        .take(&from, Instant::now())
+        .map_err(Failure::limited)?;
+    Ok(from)
+}
+
+/// The server that signed this request, once it passes checks 2 and 3;
+/// the caller applies the rate limits.
+pub async fn signed_by(
+    app: &App,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Host, Failure> {
     let malformed =
         || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
     let value = headers
@@ -170,9 +186,6 @@ pub async fn authenticate(
             return Err(unknown("a peer request its sender's key didn't sign"));
         }
     }
-    app.peer_limits
-        .take(&from, Instant::now())
-        .map_err(Failure::limited)?;
     Ok(from)
 }
 
@@ -237,13 +250,18 @@ fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
 
 /// A protobuf answer, which a repeat of the request gets again unchanged.
 pub(crate) fn answer(message: impl comvoip_proto::Message) -> Response {
+    answer_bytes(message.encode_to_vec())
+}
+
+/// An answer of encoded protobuf bytes.
+pub(crate) fn answer_bytes(bytes: impl Into<axum::body::Body>) -> Response {
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/x-protobuf"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        message.encode_to_vec(),
+        bytes.into(),
     )
         .into_response()
 }

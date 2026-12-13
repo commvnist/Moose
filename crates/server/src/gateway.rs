@@ -30,14 +30,14 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OPEN_SPACES: usize = 1_000;
 /// A place for assembling a commit from parts, held by one identity
 /// (one each), given back when dropped.
-struct AssemblySlot {
+pub(crate) struct AssemblySlot {
     app: Arc<App>,
     member: PublicKey,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl AssemblySlot {
-    fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
+    pub(crate) fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
         let mut by = app.assembling_by.lock().expect("assembling lock");
         if by.contains(&member) {
             return None;
@@ -64,7 +64,7 @@ impl Drop for AssemblySlot {
 
 /// The spaces a connection opened (the community from the start), each
 /// counted as connected for its device while the connection lasts.
-struct Opened {
+pub(crate) struct Opened {
     events: Arc<crate::bus::Events>,
     device: PublicKey,
     spaces: std::collections::HashSet<u64>,
@@ -72,12 +72,17 @@ struct Opened {
 
 impl Opened {
     fn new(events: Arc<crate::bus::Events>, device: PublicKey) -> Self {
+        Self::only(events, device, 0)
+    }
+
+    /// `space` alone open, for `device`: a relay's (relay.rs).
+    pub(crate) fn only(events: Arc<crate::bus::Events>, device: PublicKey, space: u64) -> Self {
         let mut opened = Opened {
             events,
             device,
             spaces: std::collections::HashSet::new(),
         };
-        opened.open(0);
+        opened.open(space);
         opened
     }
 
@@ -311,13 +316,13 @@ impl Drop for LargeReply {
 /// One signed-in connection, counted toward its identity's presence:
 /// members hear when an identity's first connection opens and its last
 /// one closes.
-struct Connected {
+pub(crate) struct Connected {
     app: Arc<App>,
     identity: PublicKey,
 }
 
 impl Connected {
-    async fn new(app: &Arc<App>, identity: PublicKey) -> Self {
+    pub(crate) async fn new(app: &Arc<App>, identity: PublicKey) -> Self {
         let first = {
             let mut counts = app.presence.lock().expect("presence lock");
             let count = counts.entry(identity).or_insert(0);
@@ -412,7 +417,7 @@ fn reply_len(message: &WsMessage) -> usize {
     }
 }
 
-fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
+pub(crate) fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
     WsMessage::Binary(
         pb::ServerFrame {
             frame: Some(f),
@@ -425,10 +430,10 @@ fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
 
 /// Replies to requests in one space.
 #[derive(Clone, Copy)]
-struct To(u64);
+pub(crate) struct To(pub(crate) u64);
 
 impl To {
-    fn reply(self, request_id: u64, result: Reply) -> WsMessage {
+    pub(crate) fn reply(self, request_id: u64, result: Reply) -> WsMessage {
         frame(
             self.0,
             pb::server_frame::Frame::Response(pb::Response {
@@ -438,11 +443,11 @@ impl To {
         )
     }
 
-    fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
+    pub(crate) fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
         self.reply(request_id, Reply::Error(error.to_proto(cause)))
     }
 
-    fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
+    pub(crate) fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
         match failure {
             Failure::Refused(e) => self.error(request_id, &e, "refused"),
             Failure::Server(e) => self.error(request_id, &ApiError::internal(), &e.to_string()),
@@ -552,6 +557,10 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     // each conversation opened since.
     let mut opened = Opened::new(app.events.clone(), session.device);
     let mut assembly: Option<Assembly> = None;
+    // Conversations relayed to their hubs (relay.rs), whose frames come
+    // back here.
+    let (relayed, mut from_relays) = tokio::sync::mpsc::channel(crate::relay::QUEUE);
+    let mut relays = crate::relay::Relays::new(app.clone(), session.clone(), relayed);
     loop {
         let due = assembly.as_ref().map(|a| a.due);
         tokio::select! {
@@ -564,6 +573,13 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 if let Err(wait) = limit.take(Instant::now()) {
                     let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again in {wait} seconds."));
                     tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
+                    continue;
+                }
+                // For a conversation's hub, through the replica kept here.
+                if let Some(Request::ToHub(t)) = request.request {
+                    if let Some(reply) = relays.take(request.space, request.request_id, t).await {
+                        tx.send(reply).await.map_err(|_| "send failed")?;
+                    }
                     continue;
                 }
                 // A community ban shuts its identity out of the community
@@ -695,6 +711,9 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 }
                 drop(large);
             }
+            Some(relayed) = from_relays.recv() => {
+                tx.send(relayed).await.map_err(|_| "send failed")?;
+            }
             event = events.recv() => {
                 match event {
                     Ok(out) => {
@@ -740,6 +759,84 @@ async fn respond(
     let id = request.request_id;
     let to = To(request.space);
     handle(app, community, to, session, ip, id, request.request).await
+}
+
+/// Answers a request a member's home relayed from one of its devices
+/// (relay.rs) as that device's own connection, with `community`'s space
+/// open, would: the encoded `ServerFrame`. Commits come whole, and
+/// nothing of space 0 or of opening spaces is relayed.
+pub(crate) async fn answer_relayed(
+    app: &Arc<App>,
+    community: &CommunityService,
+    session: &Session,
+    ip: IpAddr,
+    frame: pb::ClientFrame,
+) -> axum::body::Bytes {
+    let to = To(frame.space);
+    let id = frame.request_id;
+    let relayed = matches!(
+        frame.request,
+        Some(
+            Request::GetHead(_)
+                | Request::GetEntries(_)
+                | Request::SubmitEntry(_)
+                | Request::Attest(_)
+                | Request::PublishIdentity(_)
+                | Request::PublishKeyPackages(_)
+                | Request::ClaimKeyPackage(_)
+                | Request::SubmitCommit(_)
+                | Request::GetCommits(_)
+                | Request::SendMessage(_)
+                | Request::GetHistory(_)
+                | Request::ClaimKeyringRequest(_)
+                | Request::GetWelcome(_)
+                | Request::GetAttestations(_)
+                | Request::GetPresence(_)
+                | Request::JoinVoice(_)
+                | Request::GetVoice(_)
+                | Request::CreateUpload(_)
+                | Request::RemoveUpload(_)
+                | Request::ClaimCommit(_)
+                | Request::GetSegments(_)
+                | Request::GetGroups(_)
+                | Request::CallPresence(_)
+        )
+    );
+    let reply = if !relayed {
+        to.error(id, &ApiError::malformed(), "not a request a home relays")
+    } else {
+        // Held to the same allowance of large replies as on a connection.
+        let large = match frame.request {
+            Some(Request::GetCommits(_) | Request::GetWelcome(_))
+                if community.is_member(&session.identity).await =>
+            {
+                let open =
+                    matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
+                match LargeReply::reserve(app, session.identity) {
+                    Some(slot) => slot.acquire(open).await.ok(),
+                    None => None,
+                }
+                .ok_or(())
+                .map(Some)
+            }
+            _ => Ok(None),
+        };
+        match large {
+            Ok(large) => {
+                let reply = handle(app, community, to, session, ip, id, frame.request).await;
+                drop(large);
+                reply
+            }
+            Err(()) => {
+                let busy = ApiError::new(
+                    ErrorCode::RateLimited,
+                    "Too many downloads at once. The app will try again in a moment.",
+                );
+                to.error(id, &busy, "large replies per member")
+            }
+        }
+    };
+    reply.into_data()
 }
 
 /// The next client message: a frame, or `None` for a ping or pong (axum
@@ -809,6 +906,7 @@ async fn handle(
         Request::SubmitCommitPart(_) => {
             to.error(id, &ApiError::malformed(), "commit part handled above")
         }
+        Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
         Request::MoveSpace(m) => {
             if to.0 != 0 {
                 return to.error(id, &ApiError::malformed(), "move space outside space 0");

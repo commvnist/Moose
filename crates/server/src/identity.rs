@@ -161,7 +161,7 @@ pub async fn accept_document(
     Ok((newest, changed))
 }
 
-async fn stored_document(
+pub(crate) async fn stored_document(
     pool: &PgPool,
     identity_key: &PublicKey,
 ) -> Result<Option<Signed>, ServerError> {

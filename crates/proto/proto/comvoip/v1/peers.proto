@@ -161,3 +161,21 @@ message PeerHead {
   uint64 messages_through = 3;  // the highest message id, 0 for none
   repeated PeerGroup groups = 4; // name and epoch only
 }
+
+// POST /v1/peer/spaces/{space}/submit, from a member's home: a request one
+// of that member's devices signed for this hub (a HubRequest), answered
+// with the encoded ServerFrame it gets, as if the device had sent it over
+// its own connection. Only for a member whose identity document, as the
+// log knows it, names the requesting server as its home; refused
+// RELAY_UNSIGNED without the device's signature.
+//
+// POST /v1/peer/spaces/{space}/listen: the same with an OpenSpace request,
+// answered with a stream: each ServerFrame the device would get on its own
+// connection with the space open (its Ready first, then the space's
+// events), each after its length as 4 bytes big-endian. A length of 0,
+// every 20 seconds, says the stream is alive. The device counts as
+// connected here while the stream lasts.
+message PeerRelay {
+  Signed request = 1;            // a HubRequest, signed by its device key
+  Signed identity_document = 2;  // the device's identity, listing it
+}

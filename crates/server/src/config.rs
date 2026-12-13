@@ -68,6 +68,13 @@ pub struct Config {
     /// this server's bandwidth and storage for people it isn't home to.
     /// Needs `hub_moves`.
     pub host_for_members: bool,
+    /// Whether this server passes its home accounts' requests for
+    /// conversations it keeps replicas of on to their hubs, and takes
+    /// requests other servers relay for their own accounts in the
+    /// conversations it hosts (`COMVOIP_RELAY`, default on). Off, devices
+    /// reach those hubs directly. Relaying for its own accounts needs
+    /// `replicas`.
+    pub relay: bool,
     /// For tests and development only: where to reach named servers
     /// (`COMVOIP_PEER_ORIGINS`, as `domain=http://127.0.0.1:8092,...`),
     /// instead of `https://{domain}` at a public address. Empty in any
@@ -183,6 +190,7 @@ impl Config {
         let hub_moves = switch(&lookup, "COMVOIP_HUB_MOVES", true)?;
         let replicas = switch(&lookup, "COMVOIP_REPLICAS", true)?;
         let host_for_members = switch(&lookup, "COMVOIP_HOST_FOR_MEMBERS", false)?;
+        let relay = switch(&lookup, "COMVOIP_RELAY", true)?;
         let peer_origins = peer_origins(&lookup)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
             .filter(|d| !d.is_empty())
@@ -212,6 +220,7 @@ impl Config {
             hub_moves,
             replicas,
             host_for_members,
+            relay,
             peer_origins,
             valkey_url,
             web_origin,
@@ -372,6 +381,7 @@ mod tests {
         assert!(config.federated_calls);
         assert!(config.hub_moves);
         assert!(config.replicas);
+        assert!(config.relay);
         assert!(config.peer_origins.is_empty());
         assert_eq!(config.max_file_mb, 100);
         assert_eq!(config.media_max_gb, 20);

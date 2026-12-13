@@ -28,6 +28,7 @@ pub enum Purpose {
     TicketPresentation,
     PeerRequest,
     CopyGrant,
+    HubRequest,
 }
 
 impl Purpose {
@@ -50,6 +51,7 @@ impl Purpose {
             Purpose::TicketPresentation => b"comvoip.v1 ticket-presentation",
             Purpose::PeerRequest => b"comvoip.v1 peer-request",
             Purpose::CopyGrant => b"comvoip.v1 copy-grant",
+            Purpose::HubRequest => b"comvoip.v1 hub-request",
         }
     }
 

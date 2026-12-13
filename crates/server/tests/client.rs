@@ -116,12 +116,20 @@ struct Double {
     held: Vec<Vec<u8>>,
     /// New log entries are never announced.
     drop_entry_events: bool,
+    /// The texts and log entries the home relays from the hub arrive
+    /// altered, as a home that tampers with them would pass them on.
+    alter_relayed: bool,
 }
 
 impl Double {
     /// The frame the device gets instead of `bytes`, if any.
     fn incoming(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut frame = pb::ServerFrame::decode(bytes).unwrap();
+        if let Some(Frame::FromHub(inner)) = &mut frame.frame
+            && self.alter_relayed
+        {
+            *inner = altered(inner);
+        }
         let hidden = |e: &Signed| {
             let (entry, _) = comvoip_core::community::open_entry(e).unwrap();
             self.hide_from.is_some_and(|from| entry.sequence >= from)
@@ -161,6 +169,38 @@ impl Double {
         }
         Some(frame.encode_to_vec())
     }
+}
+
+/// A frame from the hub with each text's envelope and each log entry's
+/// signature changed in their last byte.
+fn altered(bytes: &[u8]) -> Vec<u8> {
+    let flip = |bytes: &mut Vec<u8>| {
+        if let Some(last) = bytes.last_mut() {
+            *last ^= 1;
+        }
+    };
+    let mut frame = pb::ServerFrame::decode(bytes).unwrap();
+    match &mut frame.frame {
+        Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
+            pb::event::Event::EntryAppended(entry) => flip(&mut entry.signature),
+            pb::event::Event::Message(m) if !m.control => flip(&mut m.envelope),
+            _ => {}
+        },
+        Some(Frame::Response(pb::Response {
+            result: Some(reply),
+            ..
+        })) => match reply {
+            Reply::Entries(e) => e.entries.iter_mut().for_each(|x| flip(&mut x.signature)),
+            Reply::Messages(page) => page
+                .messages
+                .iter_mut()
+                .filter(|m| !m.control)
+                .for_each(|m| flip(&mut m.envelope)),
+            _ => {}
+        },
+        _ => {}
+    }
+    frame.encode_to_vec()
 }
 
 fn keys_for(person: &Person, device: &SigningKey, document: Signed) -> Keys {
@@ -5190,6 +5230,110 @@ async fn history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it() {
         matches!(&failed, Event::Failed { message, .. } if message.contains("can't be reached")),
         "{failed:?}"
     );
+}
+
+// -- Relaying through the home ----------------------------------------------------
+
+/// Bob's device reaches a conversation hosted at a.example through his
+/// home, b.example, alone: texts and changes go both ways. What the home
+/// passes on is checked as if from the hub: texts and entries it alters
+/// are shown and taken by no one, and the relay goes on.
+#[tokio::test]
+async fn a_conversation_reached_through_the_home_is_checked_as_from_the_hub() {
+    let (all, _alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across_homes().await;
+    let mut engine = bob_a.take_space(space);
+    drop(bob_a);
+    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
+    make_home_account(&all[1], &bob, "bob").await;
+    let root = engine.root_hash().unwrap();
+    let replica = bob_b.replica_ready(HOME_A, space, root).await;
+    engine.relay_through(HOME_B, replica).unwrap();
+    engine.open_space(bob_b.clock());
+    bob_b.spaces.push(engine);
+    bob_b
+        .until_in(replica, |e| *e == Event::SignedIn { member: true })
+        .await;
+
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "one", now);
+    alongside(&mut alice_a, bob_b.text_in(replica, chat, "one")).await;
+    let now = bob_b.clock();
+    bob_b.in_space(replica).send_text(chat, "hi", now);
+    bob_b.text_in(replica, chat, "hi").await;
+    alongside(&mut bob_b, alice_a.text_in(space, chat, "hi")).await;
+
+    // The home alters what it passes on.
+    bob_b.double.alter_relayed = true;
+    let held = bob_b.in_space(replica).log().len();
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "two", now);
+    alice_a.text_in(space, chat, "two").await;
+    let now = alice_a.clock();
+    assert!(alice_a.in_space(space).change(invite(b"later"), now));
+    let grown = held + 1;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while alice_a.in_space(space).log().len() < grown {
+        assert!(tokio::time::Instant::now() < deadline, "no invite in 20 s");
+        alice_a.run_for(Duration::from_millis(100)).await;
+    }
+    bob_b.run_for(Duration::from_secs(2)).await;
+    assert_eq!(bob_b.in_space(replica).log().len(), held);
+    assert!(
+        !bob_b
+            .space_events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Message(m) if m.text == "two")),
+        "an altered text is shown to no one"
+    );
+
+    // Passed on as the hub sent it, the next text and the entry are taken.
+    bob_b.double.alter_relayed = false;
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "three", now);
+    alongside(&mut alice_a, bob_b.text_in(replica, chat, "three")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while bob_b.in_space(replica).log().len() < grown {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the entry not taken in 20 s"
+        );
+        bob_b.run_for(Duration::from_millis(100)).await;
+    }
+    assert_eq!(bob_b.in_space(replica).log(), alice_a.in_space(space).log());
+}
+
+/// A device that reaches the conversation through its home weighs the
+/// same contenders as on its own connection to the hub.
+#[tokio::test]
+async fn placement_weighs_the_hub_not_the_home_while_relayed() {
+    let (_all, _alice, mut alice_a, _bob, mut bob_a, space, _chat) =
+        conversation_across_homes().await;
+    let candidates = vec![HOME_B.to_string()];
+    let start = alice_a.clock();
+    let hours = 25;
+    for hours_ago in (0..=hours).rev() {
+        let at = start - hours_ago * 3_600_000;
+        alice_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 150), (HOME_B.into(), 20)], at);
+        bob_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 160), (HOME_B.into(), 30)], at);
+    }
+    let both = 2 * (hours as usize + 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while measurements_kept(bob_a.in_space(space)) < both {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "measurements not shared within 20 s"
+        );
+        alice_a.run_for(Duration::from_millis(100)).await;
+        bob_a.run_for(Duration::from_millis(100)).await;
+    }
+    let now = bob_a.clock();
+    let mut engine = bob_a.take_space(space);
+    engine.relay_through(HOME_B, 1).unwrap();
+    assert_eq!(engine.hub_contenders(&candidates, now), candidates);
 }
 
 // -- Placing a conversation by its members' round trips -------------------------

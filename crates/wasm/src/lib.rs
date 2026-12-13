@@ -949,8 +949,20 @@ impl Session {
         self.engine.read_at(domain, space).map_err(err)
     }
 
-    /// Stops reading a replica: open the conversation on its hub's
-    /// connection next. False when not reading one.
+    /// Reaches this conversation's hub through this device's home
+    /// `domain`, which keeps its replica `space`, sending as well as
+    /// reading: open it on the home's connection next; `relayEnded` says
+    /// when the relay ends, and `back_to_hub` returns.
+    pub fn relay_through(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        self.engine.relay_through(domain, space).map_err(err)
+    }
+
+    /// Stops reading a replica, or relaying through the home: send this
+    /// session's frames on the connection it was on, then open it on its
+    /// hub's connection. False when neither.
     pub fn back_to_hub(&mut self) -> bool {
         self.engine.back_to_hub()
     }
@@ -1513,6 +1525,7 @@ fn event_json(event: &Event) -> Value {
             },
             "to": to.to_string(),
         }),
+        Event::RelayEnded { reason } => json!({"type": "relayEnded", "reason": reason}),
         Event::ReplicaRefused {
             from,
             space,

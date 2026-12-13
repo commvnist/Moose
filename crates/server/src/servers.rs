@@ -440,6 +440,64 @@ impl Peers {
         Ok((response.status(), body))
     }
 
+    /// `POST path` at `domain` with `body` and the `ComVOIP-Peer` header
+    /// `signature`, under the fetch rules of [`Peers::get`] and with its
+    /// bounds. Answers the status and the body.
+    pub async fn post(
+        &self,
+        domain: &Host,
+        path: &str,
+        signature: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
+        let (client, url) = self.locate(domain, path);
+        let mut response = client
+            .post(&url)
+            .header(crate::peer::HEADER, signature)
+            .header(header::CONTENT_TYPE, "application/x-protobuf")
+            .body(body)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            if body.len() + chunk.len() > max_bytes {
+                return Err(format!("{url} answered more than {max_bytes} bytes"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((response.status(), body))
+    }
+
+    /// As [`Peers::post`], for an answer that streams: the response once
+    /// its head came within `timeout`, its body read by the caller, for at
+    /// most `lasting`.
+    pub async fn post_streaming(
+        &self,
+        domain: &Host,
+        path: &str,
+        signature: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+        lasting: Duration,
+    ) -> Result<reqwest::Response, String> {
+        let (client, url) = self.locate(domain, path);
+        let sent = client
+            .post(&url)
+            .header(crate::peer::HEADER, signature)
+            .header(header::CONTENT_TYPE, "application/x-protobuf")
+            .body(body)
+            .timeout(lasting)
+            .send();
+        tokio::time::timeout(timeout, sent)
+            .await
+            .map_err(|_| format!("{url} didn't answer within {timeout:?}"))?
+            .map_err(|e| e.to_string())
+    }
+
     async fn read(&self, domain: &Host) -> Result<PublicKey, String> {
         let path = "/.well-known/comvoip/server";
         let (client, url) = self.locate(domain, path);

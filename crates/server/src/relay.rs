@@ -1,0 +1,1078 @@
+//! Relaying a device's conversation traffic through its home, so a device
+//! needs one connection, to its home, for every conversation its home
+//! keeps a replica of.
+//!
+//! The device signs each request for the conversation's hub (a
+//! `HubRequest`: the hub's domain, the conversation's id there, the
+//! request, the time and a nonce) and sends it in a `ToHub` frame on the
+//! replica's space here. This server, the device's home, passes it on
+//! unchanged (`POST /v1/peer/spaces/{space}/submit`, signed as its own
+//! peer request) with the identity document it holds, and gives the device
+//! the hub's reply. The first request, an `OpenSpace`, opens a stream
+//! instead (`.../listen`): the hub's Ready, then every event of the
+//! conversation for that device, passed on as it comes. One request is in
+//! flight per relayed conversation, in the order the device sent them, and
+//! events that arrive meanwhile wait for its reply, so the device sees the
+//! order its own connection to the hub would give.
+//!
+//! The hub checks each request as if the device had sent it over its own
+//! connection, and more: the device's signature for this hub and space
+//! (`RELAY_UNSIGNED`), its time within 5 minutes (`CLOCK`), a nonce never
+//! taken before (`RELAY_UNSIGNED`), the device listed by its identity's
+//! newest document (`DEVICE_REVOKED`), and the log naming the relaying
+//! server as that member's home (`PEER_NOT_NAMED`). So a home can withhold
+//! or delay what it relays, as any server can, but can't make a request
+//! its user didn't, take one twice, or act for another server's user.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::ws::Message as WsMessage;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use comvoip_core::address::Host;
+use comvoip_core::keys::{PublicKey, Purpose};
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request, server_frame::Frame};
+use tokio::sync::mpsc;
+
+use crate::account::Failure;
+use crate::community::CommunityService;
+use crate::error::ApiError;
+use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
+use crate::identity::{self, Session};
+use crate::{App, community, peer};
+
+/// Relayed requests one home's network may send each second, and at once,
+/// before their signatures are checked: a home relays for all its users.
+pub const NETWORK_PER_SECOND: f64 = 500.0;
+pub const NETWORK_BURST: f64 = 1000.0;
+/// Relayed requests one device may make each second, and at once: as on
+/// its own connection.
+pub const DEVICE_PER_SECOND: f64 = 20.0;
+pub const DEVICE_BURST: f64 = 60.0;
+/// How far a relayed request's time may be from the hub's clock.
+pub const SIGNED_WITHIN: u64 = 300;
+/// The largest relayed request: a whole commit, as a connection assembles
+/// one from parts, with the signatures and document around it.
+pub const MAX_RELAYED_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 256 * 1024;
+/// Bodies past this take one of the server's places for assembling a
+/// commit while they are read, so large ones are few at once.
+const SMALL_BODY: usize = 1024 * 1024;
+/// How often a stream with nothing to say says it is alive.
+pub const KEEPALIVE: Duration = Duration::from_secs(20);
+/// A stream silent this long is taken as gone: three keepalives missed.
+const STREAM_IDLE: Duration = Duration::from_secs(60);
+/// How long a stream's reader may leave a frame unread before the stream
+/// ends: past it, the events it misses would be lost anyway.
+const STREAM_STALLED: Duration = Duration::from_secs(30);
+/// Frames waiting for a stream's reader.
+const STREAM_QUEUE: usize = 64;
+/// Frames waiting to reach a device's connection from its relays.
+pub const QUEUE: usize = 256;
+/// Requests waiting in one relay; past it the device is told to slow down.
+const JOBS: usize = 64;
+/// Conversations one connection may relay at once.
+const MAX_RELAYS: usize = 1_000;
+/// A request's answer from the hub, or the hub's answer to opening the
+/// stream (design 0002: "Relay to hub, 5 s").
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// A stream ends after this long, at the hub and at the home, so none is
+/// held forever.
+const STREAM_LASTS: Duration = Duration::from_secs(24 * 3600);
+/// Streams one relaying server may hold open at this process at once:
+/// ten connections' worth of conversations relayed (`MAX_RELAYS` each),
+/// one stream per device and conversation. Past it a home's devices
+/// are refused and reach this server directly, as with relaying off.
+const STREAMS_PER_SERVER: usize = 10 * MAX_RELAYS;
+/// The stream's frames held while a request is in flight, at most.
+const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+/// A refusal's largest body.
+const REFUSAL_BYTES: usize = 64 * 1024;
+
+fn unsigned(cause: &str) -> Failure {
+    peer::refused(
+        StatusCode::UNAUTHORIZED,
+        ErrorCode::RelayUnsigned,
+        "This server couldn't verify that your device made this request.",
+        cause,
+    )
+}
+
+/// A request relayed here, checked: the conversation it is for, the
+/// member's device that signed it, and the request.
+struct Relayed {
+    service: Arc<CommunityService>,
+    /// The member's home, which relayed it.
+    server: Host,
+    session: Session,
+    frame: pb::ClientFrame,
+    ip: IpAddr,
+}
+
+/// Reads and checks a relayed request for `space`, cheapest check first.
+async fn relayed(
+    app: &Arc<App>,
+    addr: SocketAddr,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    space: u64,
+    body: Body,
+) -> Result<Relayed, Failure> {
+    let ip = client_ip(app.config.behind_proxy, addr, headers);
+    app.relay_ip_limits
+        .take(&community::prefix(ip), Instant::now())
+        .map_err(Failure::limited)?;
+    let length: usize = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| Failure::bad_request("A relayed request must give its length."))?;
+    if length > MAX_RELAYED_BYTES {
+        return Err(Failure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorCode::TooLarge,
+            "That's too large to send.",
+        ));
+    }
+    let _place = if length > SMALL_BODY {
+        Some(app.assembling.clone().try_acquire_owned().map_err(|_| {
+            Failure::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RateLimited,
+                "The server is taking in other large changes. The app will try again in a moment.",
+            )
+        })?)
+    } else {
+        None
+    };
+    let body = axum::body::to_bytes(body, length)
+        .await
+        .map_err(|_| Failure::bad_request("A relayed request's body didn't match its length."))?;
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = peer::signed_by(app, "POST", path, headers, &body).await?;
+
+    let relay = pb::PeerRelay::decode(body.as_ref())
+        .map_err(|_| Failure::bad_request("A relayed request couldn't be read."))?;
+    let signed = relay
+        .request
+        .ok_or_else(|| unsigned("a relayed request with no signed request"))?;
+    let request = pb::HubRequest::decode(signed.body.as_slice())
+        .map_err(|_| unsigned("a relayed request that isn't a hub request"))?;
+    let device = PublicKey::from_bytes(&request.device_key)
+        .map_err(|_| unsigned("a relayed request naming no device"))?;
+    device
+        .verify(Purpose::HubRequest, &signed)
+        .map_err(|_| unsigned("a relayed request its device didn't sign"))?;
+    let frame = request
+        .frame
+        .ok_or_else(|| Failure::bad_request("A relayed request carried no request."))?;
+    if Host::parse(&request.hub).ok().as_ref() != Some(&app.config.domain)
+        || request.space != space
+        || frame.space != space
+    {
+        return Err(unsigned(
+            "a relayed request signed for another hub or space",
+        ));
+    }
+    if request.time.abs_diff(now_seconds()) > SIGNED_WITHIN {
+        return Err(Failure::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Clock,
+            "Your device's clock is more than 5 minutes off. Set it right and try again.",
+        )
+        .because("a relayed request more than 5 minutes from now"));
+    }
+    if request.nonce.len() != 16 {
+        return Err(Failure::bad_request(
+            "A relayed request's nonce is 16 bytes.",
+        ));
+    }
+    app.relay_limits
+        .take(&device, Instant::now())
+        .map_err(Failure::limited)?;
+
+    // Only for a member at home at the relaying server, of a conversation
+    // here: told apart from one that isn't here by no one but this server.
+    let service = match space {
+        0 => None,
+        _ => app.spaces.get(space).await.map_err(Failure::from)?,
+    }
+    .ok_or_else(|| peer::not_named("no such conversation"))?;
+    let presented = relay
+        .identity_document
+        .ok_or_else(|| Failure::bad_request("A relayed request carried no identity."))?;
+    let claimed = comvoip_core::identity::verify_document(&presented)
+        .map_err(|_| unsigned("a relayed request with an identity that doesn't verify"))?;
+    if service.home_of(&claimed.identity_key).await.as_ref() != Some(&peer) {
+        return Err(peer::not_named(
+            "a relayed request for a member not at home at the relaying server",
+        ));
+    }
+    let known = service.member_identity(&claimed.identity_key).await;
+    let (newest, _) = identity::accept_document(&app.pool, &presented, known).await?;
+    if newest.device(&device).is_err() {
+        return Err(Failure::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::DeviceRevoked,
+            "This device was removed from your account. Sign in again to add it back.",
+        ));
+    }
+    // Each request once: its nonce kept past the last time it could be
+    // taken, a second more for the clock's whole seconds.
+    let fresh = sqlx::query(
+        "INSERT INTO relay_nonces (nonce, until)
+         VALUES ($1, to_timestamp($2) + make_interval(secs => $3))
+         ON CONFLICT (nonce) DO NOTHING",
+    )
+    .bind(request.nonce.as_slice())
+    .bind(request.time as f64)
+    .bind((SIGNED_WITHIN + 1) as f64)
+    .execute(&app.pool)
+    .await?
+    .rows_affected()
+        == 1;
+    if !fresh {
+        return Err(unsigned("a relayed request taken before"));
+    }
+    Ok(Relayed {
+        service,
+        server: peer,
+        session: Session {
+            identity: newest.identity_key,
+            device,
+        },
+        frame,
+        ip,
+    })
+}
+
+/// `POST /v1/peer/spaces/{space}/submit`: one request a member's device
+/// signed for this hub, relayed by its home; its reply as the device's own
+/// connection would give it.
+pub async fn submit(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    uri: axum::http::Uri,
+    body: Body,
+) -> Result<Response, Failure> {
+    let r = relayed(&app, addr, &headers, &uri, space, body).await?;
+    if matches!(r.frame.request, Some(Request::OpenSpace(_))) {
+        return Err(Failure::bad_request(
+            "A conversation is opened through its stream.",
+        ));
+    }
+    let reply = gateway::answer_relayed(&app, &r.service, &r.session, r.ip, r.frame).await;
+    Ok(peer::answer_bytes(reply))
+}
+
+/// `POST /v1/peer/spaces/{space}/listen`: a member's device, through its
+/// home, opens the conversation: a stream of the frames its own
+/// connection would get, its Ready first, each after its length.
+pub async fn listen(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    uri: axum::http::Uri,
+    body: Body,
+) -> Result<Response, Failure> {
+    let r = relayed(&app, addr, &headers, &uri, space, body).await?;
+    if !matches!(r.frame.request, Some(Request::OpenSpace(_))) {
+        return Err(Failure::bad_request(
+            "A conversation's stream opens with OpenSpace.",
+        ));
+    }
+    let place = Place::take(&app, r.server, r.session.device, space)?;
+    // Subscribed before the head is read, as a connection is, so no
+    // event falls between them.
+    let events = app.events.subscribe();
+    let resets = app.events.resets();
+    let connected = gateway::Connected::new(&app, r.session.identity).await;
+    let opened = gateway::Opened::only(app.events.clone(), r.session.device, space);
+    let community = &r.service;
+    let ready = pb::Ready {
+        session: crate::random_bytes::<16>().to_vec(),
+        member: community.is_member(&r.session.identity).await,
+        head: community.head().await,
+        needs_founding: !community.is_founded().await,
+        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+    };
+    let first = To(space)
+        .reply(r.frame.request_id, pb::response::Result::Ready(ready))
+        .into_data();
+    let (tx, rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
+    let stream = Stream {
+        app: app.clone(),
+        session: r.session,
+        space,
+        place,
+        _connected: connected,
+        _opened: opened,
+    };
+    tokio::spawn(stream.run(first, events, resets, tx));
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), rx))
+    }));
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-protobuf"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+/// `bytes` after its length, as a stream carries a frame.
+fn framed(bytes: &[u8]) -> Bytes {
+    let mut out = Vec::with_capacity(4 + bytes.len());
+    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(bytes);
+    out.into()
+}
+
+/// The relay streams one process serves: one per device and
+/// conversation, a newer ending the older (as a home keeps one relay per
+/// conversation and connection), and at most `STREAMS_PER_SERVER` per
+/// relaying server.
+#[derive(Default)]
+pub struct Streams {
+    taken: u64,
+    open: HashMap<(PublicKey, u64), OpenStream>,
+    per_server: HashMap<Host, usize>,
+}
+
+/// Refused: the relaying server holds its limit of streams.
+#[derive(Debug, PartialEq, Eq)]
+struct Full;
+
+impl Streams {
+    /// A place for `key`'s stream (a device and conversation), relayed by
+    /// `server`, ending any it had: its number, to give back by
+    /// [`Streams::release`], and what resolves once a newer stream for
+    /// `key` replaces it. Refused while `server` holds `limit` streams,
+    /// unless this one replaces one of them.
+    fn take(
+        &mut self,
+        key: (PublicKey, u64),
+        server: Host,
+        limit: usize,
+    ) -> Result<(u64, tokio::sync::oneshot::Receiver<()>), Full> {
+        let replacing = self.open.get(&key).is_some_and(|o| o.server == server);
+        if !replacing && self.per_server.get(&server).copied().unwrap_or(0) >= limit {
+            return Err(Full);
+        }
+        let (end, replaced) = tokio::sync::oneshot::channel();
+        self.taken += 1;
+        let place = self.taken;
+        let old = self.open.insert(
+            key,
+            OpenStream {
+                place,
+                server: server.clone(),
+                _end: end,
+            },
+        );
+        if let Some(old) = old {
+            self.forget(&old.server);
+        }
+        *self.per_server.entry(server).or_insert(0) += 1;
+        Ok((place, replaced))
+    }
+
+    /// Gives back `key`'s place numbered `place`, unless a newer stream
+    /// took it since.
+    fn release(&mut self, key: &(PublicKey, u64), place: u64) {
+        if self.open.get(key).is_some_and(|o| o.place == place) {
+            let old = self.open.remove(key).expect("found above");
+            self.forget(&old.server);
+        }
+    }
+
+    fn forget(&mut self, server: &Host) {
+        if let Some(count) = self.per_server.get_mut(server) {
+            *count -= 1;
+            if *count == 0 {
+                self.per_server.remove(server);
+            }
+        }
+    }
+}
+
+struct OpenStream {
+    place: u64,
+    server: Host,
+    /// Dropped when a newer stream replaces this one, which ends it.
+    _end: tokio::sync::oneshot::Sender<()>,
+}
+
+/// A stream's place in `App::relay_streams`, given back when dropped.
+struct Place {
+    app: Arc<App>,
+    key: (PublicKey, u64),
+    place: u64,
+    /// Resolves once a newer stream for the same device and conversation
+    /// replaced this one.
+    replaced: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Place {
+    /// A place for `device`'s stream of `space`, relayed by `server`,
+    /// ending any it had; refused once `server` holds its limit.
+    fn take(app: &Arc<App>, server: Host, device: PublicKey, space: u64) -> Result<Self, Failure> {
+        let key = (device, space);
+        let (place, replaced) = app
+            .relay_streams
+            .lock()
+            .expect("relay streams lock")
+            .take(key, server, STREAMS_PER_SERVER)
+            .map_err(|Full| {
+                Failure::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    ErrorCode::RateLimited,
+                    "This conversation's server takes no more relayed conversations from your server now. The app reaches it directly.",
+                )
+                .because("a relaying server holds its limit of streams")
+            })?;
+        Ok(Self {
+            app: app.clone(),
+            key,
+            place,
+            replaced,
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.app
+            .relay_streams
+            .lock()
+            .expect("relay streams lock")
+            .release(&self.key, self.place);
+    }
+}
+
+/// One device's stream of a conversation, counted as its connection with
+/// the conversation open while it lasts.
+struct Stream {
+    app: Arc<App>,
+    session: Session,
+    space: u64,
+    place: Place,
+    _connected: gateway::Connected,
+    _opened: gateway::Opened,
+}
+
+impl Stream {
+    /// Sends `first`, then the conversation's events for this device, until
+    /// the reader goes, falls behind, a newer stream replaces it,
+    /// `STREAM_LASTS` passes, or the server stops; the relay ends with it
+    /// (`RelayEnded`), and its device catches up as after a dropped
+    /// connection.
+    async fn run(
+        mut self,
+        first: Bytes,
+        mut events: tokio::sync::broadcast::Receiver<Arc<crate::Outgoing>>,
+        mut resets: tokio::sync::watch::Receiver<u64>,
+        tx: mpsc::Sender<Bytes>,
+    ) {
+        let send = |bytes: Bytes| {
+            let tx = tx.clone();
+            async move {
+                matches!(
+                    tokio::time::timeout(STREAM_STALLED, tx.send(bytes)).await,
+                    Ok(Ok(()))
+                )
+            }
+        };
+        let ends = tokio::time::sleep(STREAM_LASTS);
+        tokio::pin!(ends);
+        if !send(framed(&first)).await {
+            return;
+        }
+        let mut stopping = self.app.stopping.subscribe();
+        let mut alive =
+            tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(out) => {
+                        if out.space == self.space
+                            && out.reaches(&self.session.identity, &self.session.device)
+                            && !send(framed(&out.frame)).await
+                        {
+                            return;
+                        }
+                    }
+                    // Fell behind, or the server is stopping.
+                    Err(_) => return,
+                },
+                _ = resets.changed() => return,
+                _ = &mut self.place.replaced => return,
+                () = &mut ends => return,
+                _ = alive.tick() => {
+                    if !send(Bytes::from_static(&[0, 0, 0, 0])).await {
+                        return;
+                    }
+                }
+                () = async { drop(stopping.wait_for(|stopping| *stopping).await) } => return,
+                () = tx.closed() => return,
+            }
+        }
+    }
+}
+
+/// Forgets nonces whose requests could no longer be taken.
+pub async fn expire(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM relay_nonces WHERE until < now()")
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+// -- At the device's home ------------------------------------------------------
+
+fn not_relaying() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotPermitted,
+        "This server doesn't relay conversations hosted elsewhere. The app reaches them directly.",
+    )
+}
+
+fn not_kept() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        "This server keeps no copy of that conversation to relay it through.",
+    )
+}
+
+fn not_relayed() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        "That conversation isn't relayed on this connection. Open it again.",
+    )
+}
+
+fn relay_ended(space: u64, reason: &str) -> WsMessage {
+    gateway::frame(
+        space,
+        Frame::RelayEnded(pb::RelayEnded {
+            reason: reason.into(),
+        }),
+    )
+}
+
+/// One request for the hub, its body as the hub takes it.
+struct Job {
+    id: u64,
+    body: Vec<u8>,
+    /// Its answer may be as large as a frame, or it carries a commit.
+    large: bool,
+}
+
+/// A conversation this connection relays: its requests' queue, and the
+/// task that relays them and its stream; ended when dropped.
+struct Relay {
+    jobs: mpsc::Sender<Job>,
+    task: tokio::task::JoinHandle<()>,
+    /// The device's identity document as this server held it when the
+    /// relay opened, sent with each request.
+    document: pb::Signed,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A request arriving in parts (`ToHub.part`).
+struct Parts {
+    space: u64,
+    bytes: Vec<u8>,
+    _slot: AssemblySlot,
+}
+
+/// The conversations one device's connection relays to their hubs.
+pub struct Relays {
+    app: Arc<App>,
+    session: Session,
+    out: mpsc::Sender<WsMessage>,
+    open: HashMap<u64, Relay>,
+    parts: Option<Parts>,
+}
+
+impl Relays {
+    pub fn new(app: Arc<App>, session: Session, out: mpsc::Sender<WsMessage>) -> Self {
+        Self {
+            app,
+            session,
+            out,
+            open: HashMap::new(),
+            parts: None,
+        }
+    }
+
+    /// Takes a `ToHub` frame on `space`, the replica here it names: the
+    /// answer to send now, if any; the hub's answers come through `out`.
+    pub async fn take(&mut self, space: u64, id: u64, t: pb::ToHub) -> Option<WsMessage> {
+        let to = To(space);
+        if !self.app.config.relay || !self.app.config.replicas {
+            return Some(to.error(id, &not_relaying(), "relaying is off"));
+        }
+        let signed = if !t.part.is_empty() {
+            match self.part(space, t.part, t.more) {
+                Ok(None) => return None,
+                Ok(Some(bytes)) => match pb::Signed::decode(bytes.as_slice()) {
+                    Ok(signed) => signed,
+                    Err(_) => {
+                        return Some(to.error(id, &ApiError::malformed(), "parts undecodable"));
+                    }
+                },
+                Err(e) => return Some(to.error(id, &e, "relayed parts refused")),
+            }
+        } else {
+            match t.request {
+                Some(signed) => signed,
+                None => {
+                    // The device reaches the hub another way now.
+                    self.open.remove(&space);
+                    return None;
+                }
+            }
+        };
+        let Ok(request) = pb::HubRequest::decode(signed.body.as_slice()) else {
+            return Some(to.error(id, &ApiError::malformed(), "not a hub request"));
+        };
+        if request.device_key != self.session.device.as_bytes() {
+            let e = ApiError::new(
+                ErrorCode::NotPermitted,
+                "Only this device's own requests are relayed for it.",
+            );
+            return Some(to.error(id, &e, "another device's request"));
+        }
+        let kind = request.frame.as_ref().and_then(|f| f.request.as_ref());
+        let opening = matches!(kind, Some(Request::OpenSpace(_)));
+        let large = matches!(
+            kind,
+            Some(Request::SubmitCommit(_) | Request::GetCommits(_) | Request::GetWelcome(_))
+        );
+        if opening {
+            return self.open(space, id, request, signed).await;
+        }
+        let Some(relay) = self.open.get(&space) else {
+            return Some(to.error(id, &not_relayed(), "relay not open"));
+        };
+        let body = pb::PeerRelay {
+            request: Some(signed),
+            identity_document: Some(relay.document.clone()),
+        }
+        .encode_to_vec();
+        match relay.jobs.try_send(Job { id, body, large }) {
+            Ok(()) => None,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let e = ApiError::new(ErrorCode::RateLimited, "Slow down. Try again in 1 seconds.");
+                Some(to.error(id, &e, "relay queue full"))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.open.remove(&space);
+                Some(to.error(id, &not_relayed(), "relay ended"))
+            }
+        }
+    }
+
+    /// Adds a part of a request arriving in parts; the whole once its last
+    /// part came.
+    fn part(&mut self, space: u64, part: Vec<u8>, more: bool) -> Result<Option<Vec<u8>>, ApiError> {
+        if self.parts.as_ref().is_some_and(|p| p.space != space) {
+            self.parts = None;
+        }
+        if self.parts.is_none() {
+            let Some(slot) = AssemblySlot::take(&self.app, self.session.identity) else {
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    "The server is taking in other large changes. The app will try again in a moment.",
+                ));
+            };
+            self.parts = Some(Parts {
+                space,
+                bytes: Vec::new(),
+                _slot: slot,
+            });
+        }
+        let parts = self.parts.as_mut().expect("set above");
+        if parts.bytes.len() + part.len() > MAX_RELAYED_BYTES {
+            self.parts = None;
+            return Err(ApiError::new(
+                ErrorCode::TooLarge,
+                "That's too large to send.",
+            ));
+        }
+        parts.bytes.extend_from_slice(&part);
+        if more {
+            return Ok(None);
+        }
+        Ok(self.parts.take().map(|p| p.bytes))
+    }
+
+    /// Opens the relay of replica `space` to its hub: refused unless this
+    /// server keeps it, for one of its own accounts that its log names a
+    /// member, and `request` names its hub. The hub's Ready, or its refusal, comes through `out`.
+    async fn open(
+        &mut self,
+        space: u64,
+        id: u64,
+        request: pb::HubRequest,
+        signed: pb::Signed,
+    ) -> Option<WsMessage> {
+        let to = To(space);
+        let kept: Result<Option<(String, i64)>, sqlx::Error> = sqlx::query_as(
+            "SELECT moved_from, moved_space FROM spaces
+             WHERE id = $1 AND replica AND NOT landed AND copied_at IS NOT NULL
+               AND EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $2)",
+        )
+        .bind(space as i64)
+        .bind(self.session.identity.as_bytes().as_slice())
+        .fetch_optional(&self.app.pool)
+        .await;
+        let hub = match kept {
+            Ok(Some((hub, hub_space)))
+                if hub == request.hub && hub_space as u64 == request.space =>
+            {
+                match Host::parse(&hub) {
+                    Ok(hub) => hub,
+                    Err(_) => return Some(to.error(id, &not_kept(), "replica of a bad domain")),
+                }
+            }
+            Ok(_) => return Some(to.error(id, &not_kept(), "no such replica here")),
+            Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
+        };
+        // Only for a member, and refused as one not kept otherwise, so no
+        // account learns which conversations others here are in.
+        match self.app.spaces.get(space).await {
+            Ok(Some(replica)) if replica.is_member(&self.session.identity).await => {}
+            Ok(_) => return Some(to.error(id, &not_kept(), "not a member of the replica")),
+            Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
+        }
+        let document = match identity::stored_document(&self.app.pool, &self.session.identity).await
+        {
+            Ok(Some(document)) => document,
+            Ok(None) => return Some(to.error(id, &ApiError::internal(), "no stored document")),
+            Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
+        };
+        // A conversation opened again replaces its relay.
+        self.open.remove(&space);
+        if self.open.len() >= MAX_RELAYS {
+            let e = ApiError::new(
+                ErrorCode::RateLimited,
+                "Too many conversations open at once on this connection.",
+            );
+            return Some(to.error(id, &e, "relays"));
+        }
+        let body = pb::PeerRelay {
+            request: Some(signed),
+            identity_document: Some(document.clone()),
+        }
+        .encode_to_vec();
+        let (jobs, queue) = mpsc::channel(JOBS);
+        let link = Link {
+            app: self.app.clone(),
+            space,
+            hub,
+            hub_space: request.space,
+            out: self.out.clone(),
+        };
+        let task = tokio::spawn(link.run(id, body, queue));
+        self.open.insert(
+            space,
+            Relay {
+                jobs,
+                task,
+                document,
+            },
+        );
+        None
+    }
+}
+
+/// Why a request to the hub failed.
+enum Failed {
+    /// It answered with a refusal, passed on to the device.
+    Refused(ApiError),
+    /// It didn't answer: the outcome is unknown, as on a dropped
+    /// connection.
+    Unreachable(String),
+}
+
+/// One relayed conversation: replica `space` here, `hub_space` at `hub`.
+struct Link {
+    app: Arc<App>,
+    space: u64,
+    hub: Host,
+    hub_space: u64,
+    out: mpsc::Sender<WsMessage>,
+}
+
+impl Link {
+    /// Opens the stream with `open` (the device's OpenSpace, request `id`),
+    /// then relays the device's requests in order and the stream's frames
+    /// between them, until either side ends.
+    async fn run(self, id: u64, open: Vec<u8>, mut jobs: mpsc::Receiver<Job>) {
+        let to = To(self.space);
+        let path = format!("/v1/peer/spaces/{}/listen", self.hub_space);
+        let signature = peer::sign(&self.app, &self.hub, "POST", &path, &open, now_seconds());
+        let opened = self
+            .app
+            .peers
+            .post_streaming(
+                &self.hub,
+                &path,
+                &signature,
+                open,
+                ANSWER_TIMEOUT,
+                STREAM_LASTS,
+            )
+            .await;
+        let response = match opened {
+            Ok(response) if response.status() == reqwest::StatusCode::OK => response,
+            Ok(mut response) => {
+                let mut body = Vec::new();
+                while let Ok(Some(chunk)) = response.chunk().await {
+                    if body.len() + chunk.len() > REFUSAL_BYTES {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let message = match refusal(&body) {
+                    Some(e) => to.error(id, &e, "the hub refused the relay"),
+                    None => relay_ended(self.space, "The conversation's server didn't answer."),
+                };
+                let _ = self.out.send(message).await;
+                return;
+            }
+            Err(e) => {
+                tracing::info!(error = %e, hub = %self.hub, "a conversation's hub couldn't be reached to relay it");
+                let _ = self
+                    .out
+                    .send(relay_ended(
+                        self.space,
+                        "The conversation's server can't be reached.",
+                    ))
+                    .await;
+                return;
+            }
+        };
+        let mut stream = Frames::new(response);
+        let ended = loop {
+            tokio::select! {
+                frame = stream.next() => match frame {
+                    Ok(frame) => {
+                        if !self.pass(frame).await {
+                            return;
+                        }
+                    }
+                    Err(why) => break why,
+                },
+                job = jobs.recv() => {
+                    // The relay was closed or replaced.
+                    let Some(job) = job else { return };
+                    // The stream's frames that come while the request is
+                    // in flight wait for its answer, as on a connection.
+                    let answer = self.request(job.body, job.large);
+                    tokio::pin!(answer);
+                    let mut held = Vec::new();
+                    let mut held_bytes = 0;
+                    let answer = loop {
+                        tokio::select! {
+                            answer = &mut answer => break Ok(answer),
+                            frame = stream.next() => match frame {
+                                Ok(frame) => {
+                                    held_bytes += frame.len();
+                                    if held_bytes > MAX_HELD_BYTES {
+                                        break Err("held too many events for a request");
+                                    }
+                                    held.push(frame);
+                                }
+                                Err(why) => break Err(why),
+                            },
+                        }
+                    };
+                    let reply = match answer {
+                        Ok(Ok(reply)) => gateway::frame(self.space, Frame::FromHub(reply)),
+                        Ok(Err(Failed::Refused(e))) => to.error(job.id, &e, "the hub refused a relayed request"),
+                        Ok(Err(Failed::Unreachable(e))) => {
+                            tracing::info!(error = %e, hub = %self.hub, "a relayed request's answer didn't come");
+                            break "the conversation's server didn't answer";
+                        }
+                        Err(why) => break why,
+                    };
+                    if self.out.send(reply).await.is_err() {
+                        return;
+                    }
+                    for frame in held {
+                        if !self.pass(frame).await {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        tracing::debug!(why = ended, hub = %self.hub, "a relay ended");
+        let _ = self
+            .out
+            .send(relay_ended(
+                self.space,
+                "The conversation's server stopped answering.",
+            ))
+            .await;
+    }
+
+    /// Passes a frame of the stream on to the device; false once its
+    /// connection is gone.
+    async fn pass(&self, frame: Vec<u8>) -> bool {
+        self.out
+            .send(gateway::frame(self.space, Frame::FromHub(frame)))
+            .await
+            .is_ok()
+    }
+
+    /// Relays one request: the hub's encoded reply.
+    async fn request(&self, body: Vec<u8>, large: bool) -> Result<Vec<u8>, Failed> {
+        let path = format!("/v1/peer/spaces/{}/submit", self.hub_space);
+        let signature = peer::sign(&self.app, &self.hub, "POST", &path, &body, now_seconds());
+        // A commit, or an answer that may fill a frame, gets the time it
+        // takes on the slowest link the server allows for.
+        let timeout = if large {
+            let bytes = body.len() + gateway::MAX_FRAME_BYTES;
+            ANSWER_TIMEOUT
+                + Duration::from_secs(
+                    bytes as u64 / self.app.config.slowest_link_bytes_per_second.max(1),
+                )
+        } else {
+            ANSWER_TIMEOUT
+        };
+        let (status, bytes) = self
+            .app
+            .peers
+            .post(
+                &self.hub,
+                &path,
+                &signature,
+                body,
+                timeout,
+                gateway::MAX_FRAME_BYTES,
+            )
+            .await
+            .map_err(Failed::Unreachable)?;
+        if status == reqwest::StatusCode::OK {
+            return Ok(bytes);
+        }
+        Err(match refusal(&bytes) {
+            Some(e) => Failed::Refused(e),
+            None => Failed::Unreachable(format!("{} answered {status}", self.hub)),
+        })
+    }
+}
+
+/// A hub's refusal, as its JSON error body gives it.
+fn refusal(body: &[u8]) -> Option<ApiError> {
+    let r: crate::account::ErrorBody = serde_json::from_slice(body).ok()?;
+    let code = ErrorCode::from_str_name(&format!("ERROR_CODE_{}", r.code))?;
+    Some(ApiError::new(code, r.message))
+}
+
+/// The frames of a hub's stream, each after its length.
+struct Frames {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+
+impl Frames {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// The next frame, keepalives skipped; why the stream ended otherwise.
+    /// Safe to cancel: a chunk read is kept whole.
+    async fn next(&mut self) -> Result<Vec<u8>, &'static str> {
+        loop {
+            if self.buffer.len() >= 4 {
+                let length =
+                    u32::from_be_bytes(self.buffer[..4].try_into().expect("4 bytes")) as usize;
+                if length > gateway::MAX_FRAME_BYTES {
+                    return Err("the stream sent a frame past the limit");
+                }
+                if self.buffer.len() >= 4 + length {
+                    let frame = self.buffer[4..4 + length].to_vec();
+                    self.buffer.drain(..4 + length);
+                    if length == 0 {
+                        continue;
+                    }
+                    return Ok(frame);
+                }
+            }
+            match tokio::time::timeout(STREAM_IDLE, self.response.chunk()).await {
+                Ok(Ok(Some(chunk))) => self.buffer.extend_from_slice(&chunk),
+                Ok(Ok(None)) => return Err("the stream ended"),
+                Ok(Err(_)) => return Err("the stream broke"),
+                Err(_) => return Err("the stream fell silent"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_holds_at_most_its_limit_of_streams() {
+        let device = |seed| comvoip_core::keys::SigningKey::from_seed(&[seed; 32]).public();
+        let home = Host::parse("home.example").unwrap();
+        let other = Host::parse("other.example").unwrap();
+        let mut streams = Streams::default();
+
+        let (first, _) = streams.take((device(1), 7), home.clone(), 1).unwrap();
+        assert_eq!(
+            streams.take((device(2), 7), home.clone(), 1).err(),
+            Some(Full),
+            "a second device from a server at its limit"
+        );
+        let (reopened, _) = streams
+            .take((device(1), 7), home.clone(), 1)
+            .expect("the same device reopening its stream");
+        let (_, _) = streams
+            .take((device(3), 7), other.clone(), 1)
+            .expect("a device of another server");
+        assert_eq!(
+            streams.take((device(2), 7), home.clone(), 1).err(),
+            Some(Full),
+            "a second device after a reopen"
+        );
+
+        streams.release(&(device(1), 7), first);
+        assert_eq!(
+            streams.take((device(2), 7), home.clone(), 1).err(),
+            Some(Full),
+            "a second device after the replaced place is given back"
+        );
+        streams.release(&(device(1), 7), reopened);
+        streams
+            .take((device(2), 7), home, 1)
+            .expect("a second device once the first is released");
+    }
+}

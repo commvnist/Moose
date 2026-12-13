@@ -270,6 +270,14 @@ pub enum Event {
         stage: MoveStage,
         to: u64,
     },
+    /// The relay of this conversation through this device's home
+    /// ([`Engine::relay_through`]) ended or was refused: `reason` says
+    /// why. What was in flight has an unknown outcome, as on a dropped
+    /// connection; open it again, or return to the hub with
+    /// [`Engine::back_to_hub`].
+    RelayEnded {
+        reason: String,
+    },
     /// This server keeps no replica of the conversation `space` at
     /// `from` ([`Engine::ask_replica`]): `message` says why.
     ReplicaRefused {
@@ -695,6 +703,11 @@ pub struct Engine {
     /// conversation was followed at before, which `server_name` and
     /// `space` return to. Nothing is written meanwhile.
     reading: Option<(String, u64)>,
+    /// With `reading`: the replica's server is this device's home, which
+    /// relays every request, signed for the hub, to the hub and its
+    /// answers back ([`Engine::relay_through`]), so the conversation is
+    /// written as well as read.
+    relaying: bool,
     intent: Intent,
     signed_in: bool,
     member: bool,
@@ -803,6 +816,7 @@ impl Engine {
             calls: BTreeMap::new(),
             server_name: server_name.to_owned(),
             reading: None,
+            relaying: false,
             space: 0,
             intent,
             signed_in: false,
@@ -889,17 +903,24 @@ impl Engine {
         }
     }
 
+    /// This conversation's own server: the one left while reading a replica
+    /// or relaying (`server_name` is then the replica's), else
+    /// `server_name`.
+    fn hub_name(&self) -> &str {
+        self.reading
+            .as_ref()
+            .map_or(&self.server_name, |(hub, _)| hub)
+    }
+
     /// The hub this conversation's log names, if it isn't this engine's
     /// server and space (the ones left, while reading a replica).
     fn moved_away(&self) -> Option<comvoip_core::community::Hub> {
         let hub = self.community.as_ref()?.hub.clone()?;
-        let (name, space) = self
+        let space = self
             .reading
             .as_ref()
-            .map_or((&self.server_name, self.space), |(name, space)| {
-                (name, *space)
-            });
-        let here = comvoip_core::address::Host::parse(name).ok();
+            .map_or(self.space, |(_, space)| *space);
+        let here = comvoip_core::address::Host::parse(self.hub_name()).ok();
         (here.as_ref() != Some(&hub.domain) || hub.space != space).then_some(hub)
     }
 
@@ -927,13 +948,46 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops reading a replica ([`Engine::read_at`]) and returns to the
+    /// Reaches this conversation's hub through this device's home,
+    /// `server_name`, which keeps its replica `space`: every request goes
+    /// signed for the hub in a `ToHub` frame on the replica's space there,
+    /// and the hub's answers and events come back, so the device needs no
+    /// connection of its own to the hub. Call [`Engine::open_space`] on the
+    /// home's connection next; [`Event::RelayEnded`] says when the relay
+    /// ends, and [`Engine::back_to_hub`] returns. Refused as
+    /// [`Engine::read_at`] is.
+    pub fn relay_through(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
+        self.read_at(server_name, space)?;
+        self.relaying = true;
+        Ok(())
+    }
+
+    /// Whether this engine reaches its hub through its home
+    /// ([`Engine::relay_through`]).
+    pub fn is_relayed(&self) -> bool {
+        self.relaying
+    }
+
+    /// Stops reading a replica ([`Engine::read_at`]) or relaying through
+    /// the home ([`Engine::relay_through`]) and returns to the
     /// conversation's hub: call [`Engine::open_space`] on its connection
-    /// next. False when not reading.
+    /// next. A relay's end goes out first: send this engine's frames on
+    /// the home's connection before opening it at the hub. False when
+    /// neither.
     pub fn back_to_hub(&mut self) -> bool {
         let Some((hub, space)) = self.reading.take() else {
             return false;
         };
+        if std::mem::take(&mut self.relaying) {
+            self.out.push(
+                pb::ClientFrame {
+                    request_id: 0,
+                    space: self.space,
+                    request: Some(Request::ToHub(pb::ToHub::default())),
+                }
+                .encode_to_vec(),
+            );
+        }
         self.switch_server();
         self.server_name = hub;
         self.space = space;
@@ -950,9 +1004,10 @@ impl Engine {
         }
     }
 
-    /// Whether this engine reads a replica ([`Engine::read_at`]).
+    /// Whether this engine reads a replica ([`Engine::read_at`]), and
+    /// sends nothing.
     pub fn is_reading(&self) -> bool {
-        self.reading.is_some()
+        self.reading.is_some() && !self.relaying
     }
 
     /// Asks this server (space 0's engine) to keep a replica of the
@@ -1012,6 +1067,7 @@ impl Engine {
         }
         self.disconnected();
         self.reading = None;
+        self.relaying = false;
         self.server_name = hub.domain.to_string();
         self.space = space;
         Ok(())
@@ -1138,7 +1194,7 @@ impl Engine {
         candidates: &[String],
         then: impl FnOnce(&comvoip_core::placement::Placement) -> T,
     ) -> Option<T> {
-        let hub = comvoip_core::address::Host::parse(&self.server_name).ok()?;
+        let hub = comvoip_core::address::Host::parse(self.hub_name()).ok()?;
         let candidates: Vec<_> = candidates
             .iter()
             .filter_map(|c| comvoip_core::address::Host::parse(c).ok())
@@ -1783,7 +1839,7 @@ impl Engine {
         if self.gossip.hiding {
             return self.fail(Some(channel), HIDING);
         }
-        if self.reading.is_some() {
+        if self.is_reading() {
             return self.fail(Some(channel), READING);
         }
         if self.paused_for_moderator(channel) {
@@ -1859,7 +1915,7 @@ impl Engine {
             self.fail(None, "Join the community first.");
             return false;
         };
-        if self.reading.is_some() {
+        if self.is_reading() {
             self.fail(None, READING);
             return false;
         }
@@ -1948,6 +2004,40 @@ impl Engine {
             return Ok(());
         }
         match frame.frame {
+            // The hub's, passed on by the home: taken as if from the hub.
+            Some(Frame::FromHub(bytes)) => {
+                let hub_space = match (&self.reading, self.relaying) {
+                    (Some((_, space)), true) => *space,
+                    _ => return Ok(()),
+                };
+                let inner = pb::ServerFrame::decode(bytes.as_slice())
+                    .map_err(|_| ClientError::Malformed)?;
+                if inner.space != hub_space
+                    || matches!(inner.frame, Some(Frame::FromHub(_) | Frame::RelayEnded(_)))
+                {
+                    return Err(ClientError::Malformed);
+                }
+                self.take_frame(inner.frame)
+            }
+            Some(Frame::RelayEnded(ended)) => {
+                if self.relaying {
+                    self.relay_ended(ended.reason);
+                }
+                Ok(())
+            }
+            other => self.take_frame(other),
+        }
+    }
+
+    /// The relay through the home ended: what was in flight is lost, as on
+    /// a dropped connection.
+    fn relay_ended(&mut self, reason: String) {
+        self.disconnected();
+        self.events.push(Event::RelayEnded { reason });
+    }
+
+    fn take_frame(&mut self, frame: Option<Frame>) -> Result<(), ClientError> {
+        match frame {
             Some(Frame::Challenge(c)) => self.challenged(c),
             Some(Frame::Response(r)) => {
                 let Some((pending, request)) = self.requests.remove(&r.request_id) else {
@@ -2007,7 +2097,7 @@ impl Engine {
                 self.event(e.event);
                 Ok(())
             }
-            None => Err(ClientError::Malformed),
+            Some(Frame::FromHub(_) | Frame::RelayEnded(_)) | None => Err(ClientError::Malformed),
         }
     }
 
@@ -2016,7 +2106,7 @@ impl Engine {
     /// Queues a request; [`Engine::pump`] sends it within the rate.
     fn request(&mut self, pending: Pending, request: Request) {
         // A replica serves reads only, and is no place to write to.
-        if self.reading.is_some()
+        if self.is_reading()
             && !matches!(
                 request,
                 Request::OpenSpace(_)
@@ -2062,6 +2152,10 @@ impl Engine {
             };
             let (_, pending, request) = self.queue.remove(i).expect("found above");
             self.tokens -= 1.0;
+            if self.relaying {
+                self.send_relayed(pending, request);
+                continue;
+            }
             if let (true, Request::SubmitCommit(commit)) = (Self::in_parts(&request), &request) {
                 let bytes = commit.encode_to_vec();
                 self.send_part(Box::new((pending, request)), bytes, 0);
@@ -2079,6 +2173,64 @@ impl Engine {
             );
             self.requests.insert(id, (pending, request));
         }
+    }
+
+    /// Sends a request to the hub through the home ([`Engine::relay_through`]):
+    /// signed for the hub, in a `ToHub` frame, or several carrying its
+    /// parts when it passes the frame limit; answered once, whole.
+    fn send_relayed(&mut self, pending: Pending, request: Request) {
+        let Some((hub, hub_space)) = self.reading.clone() else {
+            return;
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let signed = self.keys.device.sign(
+            Purpose::HubRequest,
+            pb::HubRequest {
+                hub,
+                space: hub_space,
+                frame: Some(pb::ClientFrame {
+                    request_id: id,
+                    space: hub_space,
+                    request: Some(request.clone()),
+                }),
+                time: self.now,
+                nonce: comvoip_core::keys::random_bytes::<16>().to_vec(),
+                device_key: self.keys.device.public().to_vec(),
+            }
+            .encode_to_vec(),
+        );
+        let frame = |to_hub: pb::ToHub| {
+            pb::ClientFrame {
+                request_id: id,
+                space: self.space,
+                request: Some(Request::ToHub(to_hub)),
+            }
+            .encode_to_vec()
+        };
+        if signed.encoded_len() + 64 <= MAX_WHOLE_FRAME_BYTES {
+            let whole = frame(pb::ToHub {
+                request: Some(signed),
+                ..Default::default()
+            });
+            self.out.push(whole);
+        } else {
+            let bytes = signed.encode_to_vec();
+            let count = bytes.len().div_ceil(COMMIT_PART_BYTES);
+            let parts: Vec<Vec<u8>> = bytes
+                .chunks(COMMIT_PART_BYTES)
+                .enumerate()
+                .map(|(i, part)| {
+                    frame(pb::ToHub {
+                        request: None,
+                        part: part.to_vec(),
+                        more: i + 1 < count,
+                    })
+                })
+                .collect();
+            self.out.extend(parts);
+        }
+        self.requests.insert(id, (pending, request));
     }
 
     /// Whether a request is too large for one frame and goes in parts:
@@ -2338,6 +2490,9 @@ impl Engine {
                 space,
                 message: e.message,
             }),
+            // The home or the hub refused the relay: the app reaches the
+            // hub another way.
+            Pending::Auth if self.relaying => self.relay_ended(e.message),
             // Being moved here: opened once its move lands.
             Pending::Auth if code == ErrorCode::SpaceMoving => {
                 let at = self.now_ms + MOVING_RETRY_MS;

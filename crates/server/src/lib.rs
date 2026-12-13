@@ -21,6 +21,7 @@ pub mod link;
 pub mod media;
 pub mod moves;
 pub mod peer;
+pub mod relay;
 pub mod replicas;
 pub mod servers;
 pub mod spaces;
@@ -194,6 +195,16 @@ pub struct App {
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
     pub peer_limits: Limiter<comvoip_core::address::Host>,
+    /// Requests members' homes relay here, per sending network, before
+    /// their signature is checked: a home relays for all its users.
+    pub relay_ip_limits: Limiter<String>,
+    /// Relayed requests per device, once verified: as one connection's.
+    pub relay_limits: Limiter<comvoip_core::keys::PublicKey>,
+    /// Streams of conversations hosted here that members' homes hold open
+    /// (relay.rs).
+    pub relay_streams: std::sync::Mutex<relay::Streams>,
+    /// Set once the server stops, so streams it serves (relay.rs) end.
+    pub stopping: tokio::sync::watch::Sender<bool>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
     /// The link relay's limits and wake-ups.
@@ -296,6 +307,10 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         probe_limits: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
+        relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
+        relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
+        relay_streams: std::sync::Mutex::new(relay::Streams::default()),
+        stopping: tokio::sync::watch::channel(false).0,
         accounts,
         inbox: inbox::Limits::default(),
         link: link::Relay::default(),
@@ -442,13 +457,21 @@ pub fn router(app: Arc<App>) -> Router {
     }
 }
 
-/// What other servers may ask of this one: nothing while both hub moves
-/// and replicas are off (`COMVOIP_HUB_MOVES`, `COMVOIP_REPLICAS`), so
-/// their paths are unknown here; whether a copy is ready for a move only
-/// while moves are on.
+/// What other servers may ask of this one: only relayed requests while
+/// both hub moves and replicas are off (`COMVOIP_HUB_MOVES`,
+/// `COMVOIP_REPLICAS`), and those only while relaying is on
+/// (`COMVOIP_RELAY`), so the other paths are unknown here; whether a copy
+/// is ready for a move only while moves are on.
 fn peer_routes(config: &Config) -> Router<Arc<App>> {
+    let relayed = if config.relay {
+        Router::new()
+            .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
+            .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
+    } else {
+        Router::new()
+    };
     if !config.hub_moves && !config.replicas {
-        return Router::new();
+        return relayed;
     }
     let routes = Router::new()
         .route("/v1/peer/spaces/{space}/log", get(peer::log))
@@ -460,7 +483,8 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
             get(peer::message_ids),
         )
         .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
-        .route("/v1/peer/heads", get(peer::heads));
+        .route("/v1/peer/heads", get(peer::heads))
+        .merge(relayed);
     if config.hub_moves {
         routes.route("/v1/peer/moves/{space}", get(moves::ready))
     } else {
@@ -512,6 +536,9 @@ pub async fn serve(
             if let Err(e) = tickets::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring call ticket nonces failed; retrying in an hour");
             }
+            if let Err(e) = relay::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
+            }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");
             }
@@ -553,6 +580,13 @@ pub async fn serve(
             measuring.server.measure_load();
         }
     });
+    // Streams never finish by themselves: they end as the server stops,
+    // so its graceful shutdown doesn't wait on them.
+    let stopping = app.clone();
+    let shutdown = async move {
+        shutdown.await;
+        stopping.stopping.send_replace(true);
+    };
     let result = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
