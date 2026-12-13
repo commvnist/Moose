@@ -257,8 +257,14 @@ interface Space {
   /// A move of this conversation signed and not yet landed or refused.
   moving: ((refused: { message: string; again: boolean } | null) => void) | null;
   /// Read from the replica at `host` (its connection's) while its hub,
-  /// this host and space, can't be reached.
+  /// this host and space, can't be reached; or, with `relayed`, reached
+  /// through that replica, this account's home.
   reading: { host: string; space: string } | null;
+  /// With `reading`: sent to and heard from the hub through the home,
+  /// which relays it, rather than read from the home's copy alone.
+  relayed: boolean;
+  /// When relaying it last failed, so it isn't tried again at once.
+  relayFailedAt: number;
   /// Servers a placement move of this conversation failed to since this
   /// device last shared its round trips: passed over like a full server
   /// until it shares them again, an hour on, so a server that refuses
@@ -379,6 +385,7 @@ function connect(c: Conn) {
     }
     if (c.closed || c.halted) return;
     readReplicasLater(c);
+    unrelayLater(c);
     // Back off, with jitter, so a restarted server isn't met by every
     // client at once.
     const wait = c.backoff * (0.5 + Math.random());
@@ -447,6 +454,7 @@ type EngineEvent =
   | { type: "moveRefused"; message: string; again: boolean }
   | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
   | { type: "replicaRefused"; from: string; space: string; message: string }
+  | { type: "relayEnded"; reason: string }
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
@@ -542,7 +550,7 @@ async function callServerRoundTrip(origin: string, domain: string): Promise<numb
 /// which names the server it already uses.
 async function chooseCallServer(where: string, channel: number): Promise<string> {
   const space = where.includes("/") ? findSpace(where) : null;
-  const host = space?.host ?? where;
+  const host = space ? hubOf(space).host : where;
   const hub = serverName(host);
   const view = space?.screen.view;
   if (!CHOOSE_CALL_SERVER || !view?.community) return hub;
@@ -659,6 +667,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
         backToHub(c);
+        if (c.host === saved?.home) relayAll();
         if (c.host === saved?.home) {
           void syncInbox();
           void startDms();
@@ -1198,7 +1207,7 @@ function sessionOf(where: string): {
     const s = findSpace(where);
     const c = s && conns.get(s.host);
     if (!s?.session || !c) return null;
-    return { session: s.session, host: s.host, screen: s.screen, flush: () => afterSpace(c, s) };
+    return { session: s.session, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
   }
   const c = conns.get(where);
   if (!c?.session) return null;
@@ -1379,6 +1388,8 @@ function openSpace(key: string) {
     dropped: new Set(),
     moving: null,
     reading: null,
+    relayed: false,
+    relayFailedAt: 0,
     placementFailed: new Set(),
   };
   c.spaces.set(key, s);
@@ -1507,6 +1518,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "moved":
         followMove(c, s, event.domain, event.space);
         return;
+      case "relayEnded":
+        unrelay(c, s, true);
+        return;
       case "moveRefused":
         s.moving?.({ message: event.message, again: event.again });
         s.moving = null;
@@ -1556,8 +1570,8 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     for (const invite of ready) {
       enqueue(invite.address, invite.identity, {
         type: "conversationInvite",
-        host: s.host,
-        space: s.space,
+        host: hubOf(s).host,
+        space: hubOf(s).space,
         root,
         inviteCode: invite.code,
         kind: entry?.kind ?? "direct",
@@ -1701,11 +1715,11 @@ function homeScreen(): HomeScreen | null {
       connection: conns.get(s.host)?.screen.connection ?? "offline",
       replaced: shown.replaced === true,
       gone: isGone(shown),
-      host: serverName(s.reading?.host ?? s.host),
-      moveTo: s.reading ? [] : moveCandidates(s),
-      homes: s.reading ? [] : otherHomes(s),
+      host: serverName(hubOf(s).host),
+      moveTo: readOnly(s) ? [] : moveCandidates(s),
+      homes: readOnly(s) ? [] : otherHomes(s),
       keptAtHome: saved.spaces[s.key]?.replica !== undefined,
-      reading: s.reading ? serverName(s.reading.host) : null,
+      reading: readOnly(s) ? serverName(hubOf(s).host) : null,
     };
   }
   return {
@@ -2138,7 +2152,7 @@ function moveCandidates(s: Space): string[] {
 /// The homes of conversation `s`'s members but the server it is on.
 function otherHomes(s: Space): string[] {
   const members = s.screen.view?.community?.members ?? [];
-  const here = serverName(s.host);
+  const here = serverName(hubOf(s).host);
   const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== here);
   return [...new Set(homes)].sort();
 }
@@ -2157,6 +2171,13 @@ function followMove(from: Conn, s: Space, domain: string, space: string) {
   const host = hostFor(domain);
   const kept = saved?.spaces[s.key];
   if (!host || !s.session || !kept) return;
+  if (s.relayed && s.session.back_to_hub()) {
+    // The relay's end goes to the home before the session leaves it.
+    afterSpace(from, s);
+    if (s.wakeTimer) clearTimeout(s.wakeTimer);
+    s.wakeTimer = null;
+    s.relayed = false;
+  }
   try {
     s.session.move_to(domain, space);
   } catch (e) {
@@ -2191,7 +2212,8 @@ async function moveConversation(key: string, to: string, placement = false) {
   if (!s || !root) throw new Problem("Open the conversation first.");
   const allowed = placement ? placementCandidates(s) : moveCandidates(s);
   if (!allowed.includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
-  const from = serverName(s.host);
+  const from = serverName(hubOf(s).host);
+  const fromSpace = hubOf(s).space;
   const host = hostFor(to);
   if (!host) throw new Problem(`${to} isn't a server's name.`);
   const target = connFor(host);
@@ -2213,7 +2235,7 @@ async function moveConversation(key: string, to: string, placement = false) {
         new Promise<MoveAnswer>((done) => {
           answered = done;
           target.moving.push(done);
-          target.session!.ask_move(from, s.space, root, Date.now());
+          target.session!.ask_move(from, fromSpace, root, Date.now());
           after(target);
         }),
         Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
@@ -2230,7 +2252,7 @@ async function moveConversation(key: string, to: string, placement = false) {
     // The move, signed on the conversation's log at its server.
     const at = findSpace(key);
     if (!at?.session) throw new Problem("The conversation closed. Try again.");
-    if (serverName(at.host) === to) return;
+    if (serverName(hubOf(at).host) === to) return;
     const refused = await within(
       new Promise<{ message: string; again: boolean } | null>((done) => {
         at.moving = done;
@@ -2286,7 +2308,7 @@ let placing = false;
 /// community's members.
 function placementCandidates(s: Space): string[] {
   const members = s.screen.view?.community?.members ?? [];
-  const here = serverName(s.host);
+  const here = serverName(hubOf(s).host);
   const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null);
   const shared = [...conns.values()]
     .filter((c) => {
@@ -2363,11 +2385,11 @@ async function placeConversations() {
 /// due, and moves it when placement names a server and it is this
 /// device's turn.
 async function placeConversation(c: Conn, s: Space, time: (domain: string) => ReturnType<typeof timeServer>) {
-  if (!s.session || !c.signedIn || s.moving || !s.screen.view?.community) return;
+  if (!s.session || !c.signedIn || s.moving || readOnly(s) || !s.screen.view?.community) return;
   const now = Date.now();
   const active = Object.values(s.screen.messages).some((list) => list.some((m) => now - m.serverTime * 1000 < ACTIVE_FOR_MS));
   if (!active) return;
-  const hub = serverName(s.host);
+  const hub = serverName(hubOf(s).host);
   const candidates = placementCandidates(s);
   if (s.session.measure_due(now)) {
     const servers = [hub, ...candidates];
@@ -2378,7 +2400,7 @@ async function placeConversation(c: Conn, s: Space, time: (domain: string) => Re
       if (!r || (i > 0 && !isMemberHome(s, domain) && !r.members)) return;
       roundTrips.push([domain, Math.round(r.ms)]);
     });
-    if (!s.session || serverName(s.host) !== hub) return;
+    if (!s.session || serverName(hubOf(s).host) !== hub) return;
     s.session.measure(JSON.stringify(roundTrips), Date.now());
     s.placementFailed.clear();
     afterSpace(c, s);
@@ -2388,7 +2410,7 @@ async function placeConversation(c: Conn, s: Space, time: (domain: string) => Re
   );
   if (contenders.length === 0) return;
   const cards = await Promise.all(contenders.map((domain) => loadOf(domain, isMemberHome(s, domain))));
-  if (!s.session || s.moving || serverName(s.host) !== hub) return;
+  if (!s.session || s.moving || serverName(hubOf(s).host) !== hub) return;
   const to = s.session.hub_choice(
     JSON.stringify(candidates),
     JSON.stringify(cards.filter((l): l is Load => l !== null)),
@@ -2430,19 +2452,21 @@ function askReplica(s: Space, again = false) {
   const kept = saved?.spaces[s.key];
   const view = s.screen.view;
   const root = view?.community?.root;
-  if (!saved || !kept || !root || !view.member || s.reading || s.host === saved.home) return;
+  const hub = hubOf(s);
+  if (!saved || !kept || !root || !view.member || readOnly(s) || hub.host === saved.home) return;
   if (!view.community!.replicasOnHomes) {
     if (kept.replica) {
       delete kept.replica;
       void persist();
     }
+    if (s.relayed) unrelay(conns.get(s.host)!, s, false);
     return;
   }
   const home = conns.get(saved.home);
   const asked = replicaAsked.get(s.key);
   if (!home?.signedIn || !home.session || (!again && asked !== undefined && Date.now() - asked < REPLICA_ASK_MS)) return;
   replicaAsked.set(s.key, Date.now());
-  home.session.ask_replica(serverName(s.host), s.space, root, Date.now());
+  home.session.ask_replica(serverName(hub.host), hub.space, root, Date.now());
   after(home);
 }
 
@@ -2452,7 +2476,7 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
   if (!saved) return;
   const s = [...conns.values()]
     .flatMap((c) => [...c.spaces.values()])
-    .find((x) => !x.reading && serverName(x.host) === event.from && x.space === event.space);
+    .find((x) => !readOnly(x) && serverName(hubOf(x).host) === event.from && hubOf(x).space === event.space);
   const kept = s && saved.spaces[s.key];
   if (!s || !kept) return;
   if (event.type === "replicaRefused" || event.stage === "hub") {
@@ -2460,12 +2484,16 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
       delete kept.replica;
       void persist();
     }
+    if (s.relayed) unrelay(conns.get(s.host)!, s, false);
   } else if (event.stage === "copying") {
     setTimeout(() => askReplica(s, true), 2_000);
-  } else if (kept.replica?.host !== home.host || kept.replica.space !== event.to) {
-    kept.replica = { host: home.host, space: event.to };
-    void persist();
-    push();
+  } else {
+    if (kept.replica?.host !== home.host || kept.replica.space !== event.to) {
+      kept.replica = { host: home.host, space: event.to };
+      void persist();
+      push();
+    }
+    relay(s);
   }
 }
 
@@ -2504,7 +2532,7 @@ function readReplica(hub: Conn, s: Space) {
 function backToHub(hub: Conn) {
   for (const c of [...conns.values()]) {
     for (const s of [...c.spaces.values()]) {
-      if (s.reading?.host !== hub.host || !s.session?.back_to_hub()) continue;
+      if (s.reading?.host !== hub.host || s.relayed || !s.session?.back_to_hub()) continue;
       c.spaces.delete(s.key);
       s.host = s.reading.host;
       s.space = s.reading.space;
@@ -2517,10 +2545,115 @@ function backToHub(hub: Conn) {
   push();
 }
 
+// -- Relaying through the home ------------------------------------------------------
+
+/// Whether the app reaches conversations hosted elsewhere through this
+/// account's home where it keeps their replicas (on unless the app is
+/// built with `VITE_COMVOIP_RELAY=0`), so the device keeps one connection,
+/// to its home, for all of them. Off, it connects to each hub itself.
+const RELAY = import.meta.env.VITE_COMVOIP_RELAY !== "0";
+/// How long after relaying a conversation failed it is tried again.
+const RELAY_AGAIN_MS = 10 * 60 * 1000;
+
+/// Where conversation `s`'s hub is: the server and space of its
+/// connection, unless it is read from or relayed through the home.
+function hubOf(s: Space): { host: string; space: string } {
+  return s.reading ?? { host: s.host, space: s.space };
+}
+
+/// Whether conversation `s` is read from a replica, and sends nothing.
+function readOnly(s: Space): boolean {
+  return s.reading !== null && !s.relayed;
+}
+
+/// Reaches conversation `s` through this account's home, which keeps its
+/// replica, rather than at its hub: unless the device keeps a connection
+/// to the hub for its community anyway, or relaying it failed lately.
+/// The hub's connection closes once nothing else uses it.
+function relay(s: Space) {
+  const replica = saved?.spaces[s.key]?.replica;
+  const home = saved && conns.get(saved.home);
+  if (
+    !RELAY ||
+    !saved ||
+    !replica ||
+    !home?.signedIn ||
+    replica.host !== saved.home ||
+    !s.session ||
+    s.reading ||
+    s.moving ||
+    s.host === saved.home ||
+    saved.servers[s.host] ||
+    Date.now() - s.relayFailedAt < RELAY_AGAIN_MS
+  ) {
+    return;
+  }
+  try {
+    s.session.relay_through(serverName(replica.host), replica.space);
+  } catch {
+    return;
+  }
+  const hub = conns.get(s.host);
+  hub?.spaces.delete(s.key);
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  s.reading = { host: s.host, space: s.space };
+  s.relayed = true;
+  s.host = replica.host;
+  s.space = replica.space;
+  home.spaces.set(s.key, s);
+  s.session.open_space(Date.now());
+  afterSpace(home, s);
+  if (hub && hub.spaces.size === 0 && !saved.servers[hub.host]) close(hub);
+  push();
+}
+
+/// Relays every conversation that can be, once the home signed in.
+function relayAll() {
+  for (const c of [...conns.values()]) {
+    for (const s of [...c.spaces.values()]) relay(s);
+  }
+}
+
+/// Stops relaying conversation `s` through the home `home`, and reaches
+/// its hub directly: after the relay ended (`failed`, so it isn't tried
+/// again for a while), or once the home keeps no replica of it.
+function unrelay(home: Conn, s: Space, failed: boolean) {
+  if (!s.relayed || !s.session?.back_to_hub()) return;
+  // The relay's end goes to the home before the session leaves it.
+  afterSpace(home, s);
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  home.spaces.delete(s.key);
+  const hub = s.reading!;
+  s.host = hub.host;
+  s.space = hub.space;
+  s.reading = null;
+  s.relayed = false;
+  if (failed) s.relayFailedAt = Date.now();
+  const to = connFor(hub.host);
+  to.spaces.set(s.key, s);
+  if (to.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(to, s);
+  }
+  push();
+}
+
+/// Once the home `c` has stayed unreachable a while, reaches each
+/// conversation relayed through it at its hub directly.
+function unrelayLater(c: Conn) {
+  if (c.host !== saved?.home) return;
+  setTimeout(() => {
+    if (c.signedIn || c.closed) return;
+    for (const s of [...c.spaces.values()]) if (s.relayed) unrelay(c, s, true);
+  }, READ_REPLICA_AFTER_MS);
+}
+
 /// Turns copies of conversation `key` on its members' homes on or off.
 function setReplicas(key: string, on: boolean) {
   const s = findSpace(key);
-  if (!s?.session || s.reading) throw new Problem("Open the conversation first.");
+  if (!s?.session || readOnly(s)) throw new Problem("Open the conversation first.");
   if (!s.session.set_replicas_on_homes(on, Date.now())) {
     throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
   }
