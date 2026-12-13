@@ -25,6 +25,16 @@ message ServerAccepts {
   bool calls = 3;    // runs calls for spaces hosted elsewhere (tickets)
 }
 
+// GET https://{domain}/.well-known/comvoip/load answers a `Signed`
+// LoadCard, signed by the key the server's card gives. It is measured
+// each minute; apps weighing the server as a conversation's hub count it
+// as full when its time is more than 5 minutes from theirs.
+message LoadCard {
+  string domain = 1;
+  uint64 at = 2;            // Unix seconds, when measured
+  uint32 cpu_spare_pct = 3; // the CPU the server's process left unused over the last minute, 0 to 100
+}
+
 // Signed by the server key of `issuer`, the server hosting the space: the
 // device `device` of `identity` may join the call of `channel` in `space`
 // on `via`'s call service, publishing `publish` (LiveKit's source names),

@@ -411,6 +411,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
+            "/.well-known/comvoip/load",
+            get(servers::load_card).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
             "/v1/probe",
             get(servers::probe).layer(axum::middleware::map_response(account::any_origin)),
         )
@@ -539,6 +543,16 @@ pub async fn serve(
     });
     // Replicas kept here, followed by every process.
     let replicas = tokio::spawn(replicas::follow(app.clone()));
+    // The load card, measured a second after start, then each minute.
+    let measuring = app.clone();
+    let load = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut tick = tokio::time::interval(servers::LOAD_EVERY);
+        loop {
+            tick.tick().await;
+            measuring.server.measure_load();
+        }
+    });
     let result = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
@@ -549,6 +563,7 @@ pub async fn serve(
     expiry.abort();
     copies.abort();
     replicas.abort();
+    load.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();
     }

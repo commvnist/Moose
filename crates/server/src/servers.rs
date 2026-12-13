@@ -45,11 +45,65 @@ const CARDS_KEPT: usize = 1024;
 /// requests naming it can't make this server fetch from it each time.
 const FAILURE_KEPT: Duration = Duration::from_secs(60);
 
+/// How often the load card is measured and signed again.
+pub const LOAD_EVERY: Duration = Duration::from_secs(60);
+
 /// This server's key and card.
 pub struct ServerIdentity {
     key: SigningKey,
     /// The signed card, as served.
     card: axum::body::Bytes,
+    domain: String,
+    /// The signed load card, as served, and the CPU time this process had
+    /// used when it was measured.
+    load: Mutex<(axum::body::Bytes, CpuSample)>,
+}
+
+/// The CPU time this process had used, in nanoseconds, at an instant;
+/// `None` where the system doesn't say.
+#[derive(Clone, Copy)]
+struct CpuSample {
+    at: Instant,
+    used_ns: Option<u64>,
+}
+
+impl CpuSample {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            used_ns: cpu_used_ns(),
+        }
+    }
+}
+
+/// The CPU time every thread of this process has used, in nanoseconds:
+/// user and system time from Linux's `/proc/self/stat`; `None` elsewhere.
+fn cpu_used_ns() -> Option<u64> {
+    // Clock ticks per second (USER_HZ, `getconf CLK_TCK`): 100 on x86-64 and Arm, where the server runs; reading sysconf would need a dependency the server doesn't have.
+    const TICKS_PER_SECOND: u64 = 100;
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The command name, field 2, is in parentheses and may hold spaces or
+    // parentheses itself, so fields are counted from after the last ')'.
+    // That text starts at field 3, so utime (14) and stime (15) are the
+    // 12th and 13th words.
+    let mut fields = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .skip(11);
+    let user: u64 = fields.next()?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    Some((user + system) * (1_000_000_000 / TICKS_PER_SECOND))
+}
+
+/// The share of `cpus` CPUs, in percent, left unused by a process that
+/// used `used_ns` of CPU time over `wall_ns`.
+fn cpu_spare_pct(used_ns: u64, wall_ns: u64, cpus: u64) -> u32 {
+    let capacity = u128::from(wall_ns) * u128::from(cpus.max(1));
+    if capacity == 0 {
+        return 100;
+    }
+    let busy = (u128::from(used_ns) * 100 / capacity).min(100);
+    100 - busy as u32
 }
 
 impl ServerIdentity {
@@ -85,7 +139,51 @@ impl ServerIdentity {
             .sign(Purpose::ServerCard, card.encode_to_vec())
             .encode_to_vec()
             .into();
-        Ok(Self { key, card })
+        // Until the first measurement, a second after start, none is spare.
+        let unmeasured = pb::LoadCard {
+            domain: config.domain.to_string(),
+            at: crate::gateway::now_seconds(),
+            cpu_spare_pct: 0,
+        };
+        let unmeasured = key
+            .sign(Purpose::LoadCard, unmeasured.encode_to_vec())
+            .encode_to_vec()
+            .into();
+        Ok(Self {
+            key,
+            card,
+            domain: config.domain.to_string(),
+            load: Mutex::new((unmeasured, CpuSample::now())),
+        })
+    }
+
+    /// Measures the CPU this process used since the last measurement and
+    /// signs a new load card with it. Where the system doesn't tell this
+    /// process's CPU time, the card says none is spare, so apps never
+    /// choose this server for a conversation by a load it can't see.
+    pub fn measure_load(&self) {
+        let now = CpuSample::now();
+        let mut load = self.load.lock().expect("load lock");
+        let last = load.1;
+        let spare = match (now.used_ns, last.used_ns) {
+            (Some(used), Some(before)) => {
+                let wall = now.at.duration_since(last.at).as_nanos();
+                let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+                cpu_spare_pct(
+                    used.saturating_sub(before),
+                    u64::try_from(wall).unwrap_or(u64::MAX),
+                    cpus,
+                )
+            }
+            _ => 0,
+        };
+        let card = pb::LoadCard {
+            domain: self.domain.clone(),
+            at: crate::gateway::now_seconds(),
+            cpu_spare_pct: spare,
+        };
+        let signed = self.key.sign(Purpose::LoadCard, card.encode_to_vec());
+        *load = (signed.encode_to_vec().into(), now);
     }
 
     pub fn public(&self) -> PublicKey {
@@ -108,6 +206,21 @@ pub async fn card(State(app): State<Arc<App>>) -> Response {
             (header::CACHE_CONTROL, "max-age=3600"),
         ],
         app.server.card.clone(),
+    )
+        .into_response()
+}
+
+/// `GET /.well-known/comvoip/load`: this server's signed load card, as
+/// measured in the last minute. Any site may read it.
+pub async fn load_card(State(app): State<Arc<App>>) -> Response {
+    let card = app.server.load.lock().expect("load lock").0.clone();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-protobuf"),
+            (header::CACHE_CONTROL, "max-age=60"),
+        ],
+        card,
     )
         .into_response()
 }
@@ -377,6 +490,35 @@ mod tests {
         assert!(peers.key(&domain, false).await.is_err());
         assert!(peers.key(&domain, true).await.is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn spare_cpu_is_the_share_of_every_cpu_left_unused() {
+        let second = 1_000_000_000;
+        // Half a second of one CPU's time in a second, on four CPUs.
+        assert_eq!(cpu_spare_pct(second / 2, second, 4), 88);
+        // Busier than all four: none spare.
+        assert_eq!(cpu_spare_pct(5 * second, second, 4), 0);
+        assert_eq!(cpu_spare_pct(0, 0, 4), 100);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpu_time_counts_every_thread_of_the_process() {
+        let before = cpu_used_ns().expect("Linux reports CPU time");
+        std::thread::spawn(|| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                std::hint::black_box(0u64);
+            }
+        })
+        .join()
+        .unwrap();
+        let used = cpu_used_ns().unwrap() - before;
+        assert!(
+            used >= 100_000_000,
+            "{used} ns counted for 300 ms of another thread's work"
+        );
     }
 
     #[test]
