@@ -106,7 +106,8 @@ conversation only when one of its members has an account on your server,
 one conversation at a time for each such account, and at most a tenth of
 `COMVOIP_MEDIA_MAX_GB` for each conversation, messages and files together.
 It answers other servers only about conversations whose members it is home
-to, and a conversation moves at most once a week. To keep
+to, or that a member asked it to copy for another server, and a
+conversation moves at most once a week. To keep
 conversations where they were started, set `COMVOIP_HUB_MOVES=false` in
 `/opt/comvoip/.env` and run the update command.
 
@@ -123,6 +124,15 @@ those conversations and when messages are sent, as the hosting server
 does, but not what they say. To keep no copies, set
 `COMVOIP_REPLICAS=false` in `/opt/comvoip/.env` and run the update
 command: the copies your server holds are then deleted.
+Your server can also host conversations for people who aren't at home on
+it but all belong to its community, so that members who share your
+community can talk through your server when it is the nearest for all of
+them. This costs your server bandwidth and storage for people it isn't
+home to, so it is off unless you set `COMVOIP_HOST_FOR_MEMBERS=true` in
+`/opt/comvoip/.env` and run the update command. Each such conversation
+counts against the member who asked for it as one of the 500
+conversations an account may keep, one copy at a time, within the same
+size bounds.
 
 ## More capacity
 

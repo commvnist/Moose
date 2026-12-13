@@ -64,7 +64,7 @@ pub async fn ask(
         )
         .into());
     }
-    let asked = moves::start(app, session, &m.from, m.space, &m.root_hash, true).await?;
+    let asked = moves::start(app, session, &m.from, m.space, &m.root_hash, true, None).await?;
     let state = match asked.stage {
         Stage::Copying => pb::replica_state::State::Copying,
         Stage::Ready => pb::replica_state::State::Ready,
@@ -205,6 +205,7 @@ async fn round(
             space: space as u64,
             copier: *token,
             replica: true,
+            grant: None,
         };
         let copied = match moves::load(app, id).await {
             Ok(copied) => copied,

@@ -58,6 +58,10 @@ const REQUESTS_PER_SECOND: f64 = 15.0;
 const REQUEST_BURST: f64 = 40.0;
 /// How long a request the server refused as too fast waits to go again.
 const RATE_LIMITED_WAIT_MS: u64 = 1_000;
+/// How long a member's grant to copy a conversation for a move runs: as
+/// long as a copy is kept waiting for its move, a day short of the most a
+/// server takes (`GRANT_FOR` there), for clocks that differ.
+const COPY_GRANT_SECONDS: u64 = 7 * 24 * 3600;
 /// How long to wait before opening again a conversation being moved here.
 const MOVING_RETRY_MS: u64 = 1_000;
 /// The longest an upload in parts waits for a place before trying again.
@@ -1016,7 +1020,8 @@ impl Engine {
     /// Asks this server (space 0's engine) to copy the conversation
     /// hosted at `from` as `space`, whose founding entry is `root`, for a
     /// move here; [`Event::MoveProgress`] says how far it got. Ask again
-    /// until it is ready.
+    /// until it is ready. It carries this member's grant to copy it here,
+    /// for 8 days, which a server that is no member's home needs.
     pub fn ask_move(
         &mut self,
         from: &str,
@@ -1025,6 +1030,17 @@ impl Engine {
         now_ms: u64,
     ) {
         self.set_time(now_ms);
+        let grant = pb::CopyGrant {
+            hub: from.to_owned(),
+            space,
+            to: self.server_name.clone(),
+            expires: self.now + COPY_GRANT_SECONDS,
+            member: self.identity().to_vec(),
+        };
+        let grant = self
+            .keys
+            .identity
+            .sign(Purpose::CopyGrant, grant.encode_to_vec());
         self.request(
             Pending::MoveSpace {
                 from: from.to_owned(),
@@ -1034,6 +1050,7 @@ impl Engine {
                 from: from.to_owned(),
                 space,
                 root_hash: root.to_vec(),
+                grant: Some(grant),
             }),
         );
         self.pump();

@@ -579,6 +579,7 @@ async fn a_move_to_a_home_keeping_a_replica_lands_the_replica() {
             from: A.into(),
             space: chat.space,
             root_hash: chat.root.clone(),
+            grant: None,
         }))
         .await
         .unwrap()

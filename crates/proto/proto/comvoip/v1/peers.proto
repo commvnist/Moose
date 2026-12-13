@@ -129,6 +129,22 @@ message PeerBlob {
 // the copy of its space `from` taking id `space` here, once complete.
 message PeerMoveReady {
   uint64 head_sequence = 1; // the last entry the copy holds
+  Signed grant = 2;         // the CopyGrant the copy was asked for with
+}
+
+// Signed by `member`'s identity key, a member of the conversation `space`
+// hosted at `hub`: `to` may copy it, for a move there, until `expires`.
+// A server that is no member's home reads the conversation at its hub
+// only with one, sent as the `ComVOIP-Grant` header (base64url of the
+// `Signed`), and the hub takes a move there only with one; each holds
+// only while `member` is a member. The member's app signs one with every
+// `MoveSpace`.
+message CopyGrant {
+  string hub = 1;
+  uint64 space = 2;   // the conversation's id at `hub`
+  string to = 3;
+  uint64 expires = 4; // Unix seconds
+  bytes member = 5;   // the signer's identity key
 }
 
 // GET /v1/peer/heads?spaces={id},{id},...: how far each named space has

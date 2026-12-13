@@ -14,9 +14,10 @@
 //! 3. by the key the card at `from`'s own domain gives (`PEER_UNKNOWN`),
 //!    read as call tickets read it (servers.rs);
 //! 4. within `from`'s own rate limit: 50 requests a second;
-//! 5. about a space whose log names `from` in a role here
-//!    (`PEER_NOT_NAMED`, also for a space that isn't here, so a peer
-//!    learns nothing of spaces it has no part in).
+//! 5. about a space whose log names `from` in a role here, or that one of
+//!    its members granted `from` a copy of (`PEER_NOT_NAMED`, also for a
+//!    space that isn't here, so a peer learns nothing of spaces it has no
+//!    part in).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -41,6 +42,12 @@ use crate::{App, community};
 
 /// The header a server's request is signed in.
 pub const HEADER: &str = "comvoip-peer";
+/// The header a member's `CopyGrant` travels in, for a server that is no
+/// member's home.
+pub const GRANT_HEADER: &str = "comvoip-grant";
+/// The longest a `CopyGrant` may run: a copy may take 6 hours, and one
+/// whose move is unsettled is read again for a week.
+pub const GRANT_FOR: u64 = 8 * 24 * 3600;
 /// How far a request's time may be from this server's clock.
 pub const SIGNED_WITHIN: u64 = 300;
 /// Requests one peer may make each second, and at once.
@@ -169,12 +176,14 @@ pub async fn authenticate(
     Ok(from)
 }
 
-/// The space `space` if it is here and its log names `peer` in a role:
-/// the home of one of its members.
+/// The space `space` if it is here and its log names `peer` in a role
+/// (the home of one of its members), or `grant` (the `ComVOIP-Grant`
+/// header's) lets `peer` copy it.
 pub async fn space_naming(
     app: &App,
     space: u64,
     peer: &Host,
+    grant: Option<&pb::Signed>,
 ) -> Result<Arc<CommunityService>, Failure> {
     let service = app
         .spaces
@@ -183,9 +192,47 @@ pub async fn space_naming(
         .map_err(Failure::from)?
         .ok_or_else(|| not_named("no such space"))?;
     if !service.is_member_home(peer).await {
-        return Err(not_named("a space whose log doesn't name the peer"));
+        let granted = match grant {
+            Some(g) => granted(app, &service, peer, g).await,
+            None => false,
+        };
+        if !granted {
+            return Err(not_named("a space whose log doesn't name the peer"));
+        }
     }
     Ok(service)
+}
+
+/// Whether `grant` lets `to` copy `conversation`, hosted here: a
+/// `CopyGrant` naming this server, the conversation's id here and `to`,
+/// unexpired and running at most 8 days, signed by a member now.
+pub async fn granted(
+    app: &App,
+    conversation: &CommunityService,
+    to: &Host,
+    grant: &pb::Signed,
+) -> bool {
+    let Ok(g) = pb::CopyGrant::decode(grant.body.as_slice()) else {
+        return false;
+    };
+    let Ok(member) = PublicKey::from_bytes(&g.member) else {
+        return false;
+    };
+    let now = now_seconds();
+    g.hub == app.config.domain.to_string()
+        && g.space == conversation.space()
+        && Host::parse(&g.to).ok().as_ref() == Some(to)
+        && g.expires > now
+        && g.expires <= now.saturating_add(GRANT_FOR)
+        && member.verify(Purpose::CopyGrant, grant).is_ok()
+        && conversation.is_member(&member).await
+}
+
+/// The `ComVOIP-Grant` header's grant, if it carries one; a header that
+/// isn't one counts as none.
+fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
+    let value = headers.get(GRANT_HEADER)?.to_str().ok()?;
+    pb::Signed::decode(B64.decode(value).ok()?.as_slice()).ok()
 }
 
 /// A protobuf answer, which a repeat of the request gets again unchanged.
@@ -224,7 +271,7 @@ pub async fn log(
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let peer = authenticate(&app, ip, "GET", path, &headers, &[]).await?;
     let first = after.after.map_or(0, |a| a.saturating_add(1));
-    let service = match space_naming(&app, space, &peer).await {
+    let service = match space_naming(&app, space, &peer, grant_of(&headers).as_ref()).await {
         Ok(service) => service,
         Err(refused) => {
             let Some(after) = after.after else {
@@ -273,7 +320,7 @@ async fn peer_and_space(
     let ip = client_ip(app.config.behind_proxy, addr, headers);
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let peer = authenticate(app, ip, "GET", path, headers, &[]).await?;
-    space_naming(app, space, &peer).await
+    space_naming(app, space, &peer, grant_of(headers).as_ref()).await
 }
 
 fn i(v: u64) -> i64 {
@@ -565,7 +612,7 @@ pub async fn heads(
     }
     let mut named = Vec::new();
     for space in asked {
-        if space_naming(&app, space, &peer).await.is_ok() {
+        if space_naming(&app, space, &peer, None).await.is_ok() {
             named.push(i(space));
         }
     }
@@ -629,22 +676,43 @@ pub async fn pull<T: comvoip_proto::Message + Default>(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<T, PullError> {
-    let body = pull_bytes(app, domain, path, timeout, max_bytes).await?;
+    pull_granted(app, domain, path, None, timeout, max_bytes).await
+}
+
+/// As [`pull`], carrying `grant` (a signed `CopyGrant`) when given.
+pub async fn pull_granted<T: comvoip_proto::Message + Default>(
+    app: &App,
+    domain: &Host,
+    path: &str,
+    grant: Option<&pb::Signed>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<T, PullError> {
+    let body = pull_bytes(app, domain, path, grant, timeout, max_bytes).await?;
     T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
 }
 
-/// As [`pull`], the answer's bytes as they came.
+/// As [`pull_granted`], the answer's bytes as they came.
 pub async fn pull_bytes(
     app: &App,
     domain: &Host,
     path: &str,
+    grant: Option<&pb::Signed>,
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, PullError> {
     let signature = sign(app, domain, "GET", path, &[], now_seconds());
+    let grant = grant.map(|g| B64.encode(g.encode_to_vec()));
     let (status, body) = app
         .peers
-        .get(domain, path, &signature, timeout, max_bytes)
+        .get(
+            domain,
+            path,
+            &signature,
+            grant.as_deref(),
+            timeout,
+            max_bytes,
+        )
         .await
         .map_err(PullError::Unreachable)?;
     if status != reqwest::StatusCode::OK {

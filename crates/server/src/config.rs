@@ -61,6 +61,13 @@ pub struct Config {
     /// default on): off, it keeps none, and answers other servers only
     /// as `hub_moves` allows.
     pub replicas: bool,
+    /// Whether a conversation may move here when none of its members has
+    /// an account here but every one is a member of this server's
+    /// community (`COMVOIP_HOST_FOR_MEMBERS`, default off), so members who
+    /// share it can talk through it when it is nearest them all. It costs
+    /// this server's bandwidth and storage for people it isn't home to.
+    /// Needs `hub_moves`.
+    pub host_for_members: bool,
     /// For tests and development only: where to reach named servers
     /// (`COMVOIP_PEER_ORIGINS`, as `domain=http://127.0.0.1:8092,...`),
     /// instead of `https://{domain}` at a public address. Empty in any
@@ -175,6 +182,7 @@ impl Config {
         let federated_calls = switch(&lookup, "COMVOIP_FEDERATED_CALLS", true)?;
         let hub_moves = switch(&lookup, "COMVOIP_HUB_MOVES", true)?;
         let replicas = switch(&lookup, "COMVOIP_REPLICAS", true)?;
+        let host_for_members = switch(&lookup, "COMVOIP_HOST_FOR_MEMBERS", false)?;
         let peer_origins = peer_origins(&lookup)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
             .filter(|d| !d.is_empty())
@@ -203,6 +211,7 @@ impl Config {
             federated_calls,
             hub_moves,
             replicas,
+            host_for_members,
             peer_origins,
             valkey_url,
             web_origin,

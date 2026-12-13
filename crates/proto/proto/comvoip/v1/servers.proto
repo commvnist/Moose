@@ -23,6 +23,7 @@ message ServerAccepts {
   bool hosting = 1;  // hosts conversations its home accounts start
   bool replicas = 2; // keeps copies of spaces hosted elsewhere
   bool calls = 3;    // runs calls for spaces hosted elsewhere (tickets)
+  bool members = 4;  // hosts conversations all of whose members belong to its community
 }
 
 // GET https://{domain}/.well-known/comvoip/load answers a `Signed`

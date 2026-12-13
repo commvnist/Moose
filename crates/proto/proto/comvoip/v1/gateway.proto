@@ -596,11 +596,14 @@ message SpaceCreated {
 // holds the copy ready; this server then takes the last of it and serves
 // it. A copy no move follows within 10 minutes is dropped.
 // NOT_PERMITTED when this server doesn't take the conversation: moves are
-// off here, or no member of it calls this server home.
+// off here, or no member of it calls this server home and this server
+// doesn't host conversations for its community's members, or not all
+// members belong to its community.
 message MoveSpace {
   string from = 1;
   uint64 space = 2;
   bytes root_hash = 3; // the conversation's founding entry's hash
+  Signed grant = 4;    // a CopyGrant (peers.proto) to this server, by the asker
 }
 
 message MoveState {

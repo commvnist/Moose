@@ -92,11 +92,23 @@ async fn ask_move(
     space: u64,
     root: &[u8],
 ) -> Result<pb::MoveState, pb::Error> {
+    ask_move_granted(client, from, space, root, None).await
+}
+
+/// As [`ask_move`], carrying `grant`.
+async fn ask_move_granted(
+    client: &mut Client,
+    from: &str,
+    space: u64,
+    root: &[u8],
+    grant: Option<Signed>,
+) -> Result<pb::MoveState, pb::Error> {
     client.space = 0;
     let request = Request::MoveSpace(pb::MoveSpace {
         from: from.into(),
         space,
         root_hash: root.to_vec(),
+        grant,
     });
     client.request(request).await.map(|r| match r {
         Reply::MoveState(s) => s,
@@ -749,4 +761,159 @@ async fn a_copier_whose_copy_was_taken_over_mid_request_writes_nothing() {
         .await
         .unwrap();
     assert_eq!(epochs, [9]);
+}
+
+/// `member`'s grant to copy the conversation `space` at `hub` to `to`,
+/// for an hour.
+fn copy_grant(member: &Person, hub: &str, space: u64, to: &str) -> Signed {
+    let grant = pb::CopyGrant {
+        hub: hub.into(),
+        space,
+        to: to.into(),
+        expires: now() + 3600,
+        member: member.id().to_vec(),
+    };
+    member
+        .identity
+        .sign(Purpose::CopyGrant, grant.encode_to_vec())
+}
+
+/// `person`, signed in at `server` as `address`, joins the community
+/// there by invite `code`.
+async fn join_community(server: &TestServer, person: &Person, address: &str, code: &[u8]) {
+    let (mut client, _) = Client::login_with(server, person, person.document_at(address, 1)).await;
+    let joined = Change::Join(pb::Join {
+        invite_code: code.to_vec(),
+        identity_document: Some(person.document_at(address, 1)),
+    });
+    let entry = client.entry(&person.identity, joined).await;
+    client.submit(entry).await.unwrap();
+}
+
+/// A server whose operator hosts conversations for its community's
+/// members, c.example, takes Alice and Bob's conversation from a.example,
+/// though neither has an account there, once both belong to its community
+/// and Bob grants the copy; a.example serves it only by that grant, and
+/// takes the move while both still belong. d.example, whose operator
+/// doesn't, takes none.
+#[tokio::test]
+async fn a_server_all_members_belong_to_hosts_their_conversation_if_its_operator_allows() {
+    const D: &str = "d.example";
+    let all = servers_with(&[A, C, D], |config| {
+        config.host_for_members = config.domain.to_string() == C;
+    })
+    .await;
+    let (a, c, d) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a).await;
+    // Carol founds the communities at c.example and d.example, and Alice
+    // joins both.
+    for server in [c, d] {
+        let carol = Person::new();
+        let (mut owner, _) = Client::login(server, &carol).await;
+        let token = server.claim_token.clone().unwrap();
+        owner
+            .submit_with_token(found(&carol), &token)
+            .await
+            .unwrap();
+        let entry = owner.entry(&carol.identity, invite(b"club")).await;
+        owner.submit(entry).await.unwrap();
+        join_community(server, &chat.alice, "alice@a.example", b"club").await;
+    }
+    let grant_to = |to: &str| Some(copy_grant(&chat.bob, A, chat.space, to));
+    let (mut at_c_bob, _) =
+        Client::login_with(c, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+
+    // Bob doesn't belong to c.example's community yet.
+    let refused = ask_move_granted(&mut at_c_bob, A, chat.space, &chat.root, grant_to(C))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    join_community(c, &chat.bob, "bob@b.example", b"club").await;
+    join_community(d, &chat.bob, "bob@b.example", b"club").await;
+    // Without his grant, a.example would serve c.example nothing.
+    let refused = ask_move(&mut at_c_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    // d.example's operator hosts no one's conversation but its accounts'.
+    let (mut at_d_bob, _) =
+        Client::login_with(d, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    let refused = ask_move_granted(&mut at_d_bob, A, chat.space, &chat.root, grant_to(D))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+
+    // a.example serves c.example the conversation by a member's grant
+    // only.
+    let log = format!("/v1/peer/spaces/{}/log", chat.space);
+    let host_a = Host::parse(A).unwrap();
+    let stranger = Person::new();
+    let strangers = copy_grant(&stranger, A, chat.space, C);
+    let pulled = |grant: Signed| {
+        let log = log.clone();
+        let host_a = host_a.clone();
+        async move {
+            peer::pull_granted::<pb::PeerLog>(
+                &c.app,
+                &host_a,
+                &log,
+                Some(&grant),
+                Duration::from_secs(10),
+                1 << 20,
+            )
+            .await
+        }
+    };
+    match pulled(strangers).await {
+        Err(PullError::Refused { code, .. }) => assert_eq!(code, "PEER_NOT_NAMED"),
+        other => panic!("expected PEER_NOT_NAMED, got {other:?}"),
+    }
+    let elsewhere = copy_grant(&chat.bob, A, chat.space, D);
+    assert!(
+        pulled(elsewhere).await.is_err(),
+        "a grant to another server"
+    );
+    assert!(pulled(grant_to(C).unwrap()).await.is_ok());
+
+    // With it, c.example copies the conversation for Bob, and a.example
+    // takes the move there.
+    let started = Instant::now();
+    let id = loop {
+        let state = ask_move_granted(&mut at_c_bob, A, chat.space, &chat.root, grant_to(C))
+            .await
+            .unwrap();
+        if state.state == pb::move_state::State::Ready as i32 {
+            break state.space;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no copy: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let creator: Vec<u8> = sqlx::query_scalar("SELECT creator FROM spaces WHERE id = $1")
+        .bind(id as i64)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        creator,
+        chat.bob.id().as_bytes(),
+        "the copy is Bob's to account for"
+    );
+    // While Alice is outside c.example's community, c.example doesn't
+    // answer that its copy is ready, so a.example takes no move there.
+    let (mut at_c_alice, _) =
+        Client::login_with(c, &chat.alice, chat.alice.document_at("alice@a.example", 1)).await;
+    let leave = at_c_alice
+        .entry(&chat.alice.identity, Change::Leave(pb::Leave {}))
+        .await;
+    at_c_alice.submit(leave).await.unwrap();
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, C, id).await;
+    let refused = chat.at_a_bob.submit(moved).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    join_community(c, &chat.alice, "alice@a.example", b"club").await;
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, C, id).await;
+    chat.at_a_bob.submit(moved).await.unwrap();
+    assert!(open_once_landed(&mut at_c_bob, id).await.member);
 }

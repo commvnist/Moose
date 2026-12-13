@@ -133,6 +133,7 @@ impl ServerIdentity {
                 hosting: true,
                 replicas: config.replicas,
                 calls: config.federated_calls && config.livekit.is_some(),
+                members: config.hub_moves && config.host_for_members,
             }),
         };
         let card = key
@@ -404,9 +405,10 @@ impl Peers {
         }
     }
 
-    /// `GET path` at `domain` with the `ComVOIP-Peer` header `signature`,
-    /// under the same fetch rules as cards: HTTPS to a public address (or
-    /// the origin `COMVOIP_PEER_ORIGINS` names), no redirects. The whole
+    /// `GET path` at `domain` with the `ComVOIP-Peer` header `signature`
+    /// (and the `ComVOIP-Grant` header `grant`, when given), under the
+    /// same fetch rules as cards: HTTPS to a public address (or the origin
+    /// `COMVOIP_PEER_ORIGINS` names), no redirects. The whole
     /// call (connecting, the answer and its body) has `timeout`; a body
     /// past `max_bytes` fails it. Answers the status and the body.
     pub async fn get(
@@ -414,13 +416,16 @@ impl Peers {
         domain: &Host,
         path: &str,
         signature: &str,
+        grant: Option<&str>,
         timeout: Duration,
         max_bytes: usize,
     ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
         let (client, url) = self.locate(domain, path);
-        let mut response = client
-            .get(&url)
-            .header(crate::peer::HEADER, signature)
+        let mut request = client.get(&url).header(crate::peer::HEADER, signature);
+        if let Some(grant) = grant {
+            request = request.header(crate::peer::GRANT_HEADER, grant);
+        }
+        let mut response = request
             .timeout(timeout)
             .send()
             .await

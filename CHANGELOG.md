@@ -29,7 +29,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   once a week, and a server copies one only when one of its members has
   an account there. Servers can't move a conversation on their own, and
   a copied message altered on the way is refused by the apps. Operators
-  can turn this off with `COMVOIP_HUB_MOVES=false`.
+  can turn this off with `COMVOIP_HUB_MOVES=false`. An operator can also
+  let their server host conversations whose members all belong to its
+  community, though none has an account there, with
+  `COMVOIP_HOST_FOR_MEMBERS=true` (off by default).
 - **Calls on the nearest server.** A conversation's call can run on one of
   its members' home servers when that answers its callers sooner than the
   server hosting the conversation. The host vouches for each caller with a

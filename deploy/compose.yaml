@@ -64,6 +64,9 @@ services:
       # Whether this server keeps copies of conversations hosted elsewhere
       # for its accounts, and serves its own to members' home servers.
       COMVOIP_REPLICAS: ${COMVOIP_REPLICAS:-true}
+      # Whether conversations may move here when all their members belong
+      # to this server's community, though none has an account here.
+      COMVOIP_HOST_FOR_MEMBERS: ${COMVOIP_HOST_FOR_MEMBERS:-false}
       # Attachments: the largest file (MB) and all files together (GB).
       COMVOIP_MAX_FILE_MB: ${COMVOIP_MAX_FILE_MB:-100}
       COMVOIP_MEDIA_MAX_GB: ${COMVOIP_MEDIA_MAX_GB:-20}
