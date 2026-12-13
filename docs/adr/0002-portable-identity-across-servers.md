@@ -1,7 +1,7 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-09
-decision-makers: Nick (project owner; chose this option on 2026-12-09, record text awaits his yes)
+decision-makers: Nick (project owner; chose this option on 2026-12-09; record text accepted 2026-12-13 under his standing delegation)
 ---
 
 # Portable user identity across independent self-hosted servers

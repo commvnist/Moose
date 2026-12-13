@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-10
 decision-makers: Nick (project owner; delegated open questions to the recommended answer on 2026-12-09)
 ---

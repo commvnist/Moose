@@ -1,7 +1,7 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-09
-decision-makers: Nick (project owner; chose this option and signed permission changes on 2026-12-09, record text awaits his yes)
+decision-makers: Nick (project owner; chose this option and signed permission changes on 2026-12-09; record text accepted 2026-12-13 under his standing delegation)
 ---
 
 # End-to-end encrypted community channels with history for new members
