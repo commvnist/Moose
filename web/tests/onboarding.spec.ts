@@ -2578,6 +2578,15 @@ test.describe.serial("a community from its setup link", () => {
       // her new home yet, learns her new address from their logs.
       await expect(await friendsOf(fay)).toContainText("uma@localhost", { timeout: 60_000 });
 
+      // Her new page reads her direct conversation with Gus, which her old
+      // home hosts and her move replaced, so it keeps what it read of it
+      // once that home is gone.
+      await toHome(moving);
+      await chatsOf(moving).getByRole("button", { name: /^Gus, replaced/ }).click({ timeout: 60_000 });
+      await expect(moving.getByRole("log", { name: "Messages in Gus" }).getByText("gus before the move")).toBeVisible({
+        timeout: 60_000,
+      });
+
       // Her old home goes down, and stays down a week (her new page's
       // clock is set back while it goes, so it was lost a week ago): the
       // group it hosted is shown as gone, and starts again on her new
