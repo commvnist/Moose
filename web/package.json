@@ -1,0 +1,29 @@
+{
+  "name": "comvoip-web",
+  "license": "AGPL-3.0-or-later",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "sh scripts/build-wasm.sh",
+    "dev": "vite",
+    "build": "sh scripts/build-wasm.sh && tsc --noEmit && vite build && sh scripts/compress.sh",
+    "check": "tsc --noEmit",
+    "test": "playwright test --trace off"
+  },
+  "dependencies": {
+    "livekit-client": "2.26.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@livekit/protocol": "1.56.0",
+    "@playwright/test": "1.63.0",
+    "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  }
+}

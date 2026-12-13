@@ -1,0 +1,117 @@
+# The ComVOIP stack: the server, its database, Valkey (which the server's
+# processes and LiveKit share), LiveKit for calls, and Caddy for HTTPS.
+# install.sh writes .env beside this file; see it for the settings.
+#
+# More server processes, to spread the load, are configuration only: set
+# COMVOIP_PROCESSES=2 in .env, then run install.sh --update (or
+# docker compose up -d). Updates keep the count.
+name: comvoip
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: comvoip
+      POSTGRES_DB: comvoip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run install.sh, which sets it}
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "comvoip", "-d", "comvoip"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Events between server processes, their presence, and LiveKit's call
+  # routing: nothing it holds outlives a restart, so nothing is saved.
+  valkey:
+    image: valkey/valkey:9-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  comvoipd:
+    image: ${COMVOIP_IMAGE:-ghcr.io/commvnist/comvoip:latest}
+    restart: unless-stopped
+    scale: ${COMVOIP_PROCESSES:-1}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    environment:
+      COMVOIP_DOMAIN: ${COMVOIP_DOMAIN:?run install.sh, which sets it}
+      COMVOIP_DATABASE_URL: postgres://comvoip:${POSTGRES_PASSWORD}@postgres:5432/comvoip
+      COMVOIP_VALKEY_URL: redis://valkey:6379
+      COMVOIP_BEHIND_PROXY: "true"
+      # Where clients reach LiveKit, and the key the server signs call
+      # tokens with.
+      COMVOIP_LIVEKIT_URL: wss://${COMVOIP_DOMAIN}/livekit
+      COMVOIP_LIVEKIT_API_URL: http://livekit:7880
+      COMVOIP_LIVEKIT_API_KEY: comvoip
+      COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}
+      # Attachments: the largest file (MB) and all files together (GB).
+      COMVOIP_MAX_FILE_MB: ${COMVOIP_MAX_FILE_MB:-100}
+      COMVOIP_MEDIA_MAX_GB: ${COMVOIP_MEDIA_MAX_GB:-20}
+      # One encryption group per set of readers (shared), or per channel.
+      COMVOIP_GROUP_MODE: ${COMVOIP_GROUP_MODE:-shared}
+      RUST_LOG: info,sqlx=warn
+    volumes:
+      - media:/var/lib/comvoip/media
+
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    restart: unless-stopped
+    depends_on:
+      valkey:
+        condition: service_healthy
+    command: ["--config", "/etc/livekit.yaml"]
+    environment:
+      LIVEKIT_KEYS: "comvoip: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}"
+      # The address clients send call media to.
+      NODE_IP: ${COMVOIP_PUBLIC_IP:?run install.sh --update, which sets it}
+    ports:
+      - "7881:7881"
+      - "7882:7882/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    # LiveKit's own log: bounded, as it may name calls.
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "7"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7880/"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - comvoipd
+      - livekit
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      COMVOIP_DOMAIN: ${COMVOIP_DOMAIN}
+      COMVOIP_TLS: ${COMVOIP_TLS:-public}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  postgres:
+  media:
+  caddy_data:
+  caddy_config:

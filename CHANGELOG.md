@@ -1,0 +1,84 @@
+# Changelog
+
+Notable changes to ComVOIP, newest first. Versions follow
+[Semantic Versioning](https://semver.org/); each release is published as
+the server image `ghcr.io/commvnist/comvoip:v<version>`.
+
+## [0.1.0] - 2026-12-13
+
+The first release: a self-hosted, end-to-end encrypted voice and text
+platform, with a web app, a desktop app and an Android app.
+
+### Added
+
+- **Accounts.** Sign up from an invite link with one decision, your
+  display name, protected by a passkey, or by a password (OPAQUE, so the
+  server never learns it) where the browser lacks passkey support and in
+  the desktop and Android apps. A recovery key, offered after sign-up,
+  replaces every key a thief may hold.
+- **Servers.** Join communities on other ComVOIP servers with the account
+  you have; the list of servers you joined is saved and appears on every
+  device. Invite links are bound to their community, so a server can't
+  pass off another community as the one you were invited to.
+- **Communities.** Text and voice channels, categories, roles,
+  permissions per channel by role and member, a member list grouped by
+  role with who is online, invite links with an expiry and use limit,
+  kick, ban, timeout, deleting others' messages, nicknames and an audit
+  log.
+- **Friends.** Friend requests by address across servers, direct
+  messages, and group conversations of up to 10 people.
+- **Calls.** End-to-end encrypted voice and camera calls in voice channels
+  and conversations, through LiveKit, with a ring for people not in the
+  call and a test call for a new server's owner.
+- **Files.** End-to-end encrypted attachments of up to 100 MB by default
+  (`COMVOIP_MAX_FILE_MB`), within a total cap (`COMVOIP_MEDIA_MAX_GB`) the
+  installer sets to half the free disk space.
+- **Devices.** Sign in on another device with a passkey or password, or
+  link one by QR code and a 4-digit code; remove a device; change an
+  account's keys with the recovery key; move an account to another server
+  you belong to, with your friends and direct conversations.
+- **End-to-end encryption.** MLS (OpenMLS, X-Wing ciphersuite) groups that
+  follow a signed log of community changes, so no server can add a reader;
+  history shared with new members by members' devices; recovery of log
+  changes a server withholds, with warnings when it does. Channels whose
+  readers are the same people share one encryption group.
+- **Apps.** The web app, which opens with no network from saved state; a
+  hardened Electron desktop app for Windows, macOS and Linux; and an
+  Android app built with Capacitor. The desktop and Android apps carry
+  their own copy of the web app and never load code from a server.
+- **Self-hosting.** One-command install with HTTPS, calls and the owner's
+  setup link (`deploy/install.sh`), updates with `install.sh --update`,
+  and more server processes by setting `COMVOIP_PROCESSES`. See
+  [docs/self-hosting.md](docs/self-hosting.md).
+
+### Upgrade and operation notes
+
+These concern servers and apps that ran builds of the development branch
+before this release, and moving a server back to an earlier version.
+
+- **Encryption groups are shared by readers.** Text channels whose readers
+  are the same people share one encryption group, so a new member is added
+  once rather than once per channel. To turn this off, set
+  `COMVOIP_GROUP_MODE=per-channel` in `/opt/comvoip/.env` and run
+  `sudo sh /opt/comvoip/install.sh --update`; apps then give each channel a
+  group of its own again (see
+  [docs/self-hosting.md](docs/self-hosting.md#more-capacity)).
+- **Messages sent before channel keys can't be read.** Each channel now
+  has its own keys, derived from its group's keys. Messages stored by
+  earlier development builds were sealed under the group's keys directly,
+  and this release's apps can't open them.
+- **Don't move a server back past the tree-less welcomes.** This release
+  sends a group's tree beside its welcome rather than inside it. Apps from
+  before that change, including the web app a server moved back to such a
+  development build serves, can't join groups made since; those groups
+  stay unjoinable until they are replaced.
+- **An older app drops queued attachments.** Texts waiting to be sent are
+  kept in a device's saved state with their attachments. An app from
+  before attachments (an earlier development build, such as the one a
+  server moved back to one serves) reading that saved state keeps the texts
+  and drops their attachments.
+- **Pinning.** `ghcr.io/commvnist/comvoip:latest` follows `main`. To stay
+  on this release, see
+  [Pinning a release](docs/self-hosting.md#pinning-a-release).
+
+[0.1.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.1.0

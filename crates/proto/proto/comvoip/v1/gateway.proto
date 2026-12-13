@@ -1,0 +1,623 @@
+syntax = "proto3";
+
+// The gateway: one WebSocket per device at wss://{server}/v1/gateway. Each
+// WebSocket binary message is one ClientFrame or ServerFrame.
+//
+// 1. The server sends Challenge.
+// 2. The client answers with Auth. Until then nothing else is accepted.
+// 3. The server answers with Ready, then requests and events flow. Every
+//    request carries a request_id that its Response repeats.
+//
+// A connection that sends nothing for 120 seconds is closed. Clients keep
+// it open with a WebSocket ping, or (browsers, which cannot send pings) a
+// GetHead, every 60 seconds.
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+import "comvoip/v1/community.proto";
+
+// Every frame names the space it is about: 0 is the server's community,
+// any other a conversation hosted beside it. A connection signs in once
+// (space 0) and opens other spaces with OpenSpace.
+message ClientFrame {
+  uint64 request_id = 1;
+  uint64 space = 2;
+  oneof request {
+    Auth auth = 10;
+    GetHead get_head = 11;
+    GetEntries get_entries = 12;
+    SubmitEntry submit_entry = 13;
+    Attest attest = 14;
+    PublishIdentity publish_identity = 15;
+    PreviewInvite preview_invite = 16;
+    PublishKeyPackages publish_key_packages = 17;
+    ClaimKeyPackage claim_key_package = 18;
+    SubmitCommit submit_commit = 19;
+    GetCommits get_commits = 20;
+    SendMessage send_message = 21;
+    GetHistory get_history = 22;
+    ClaimKeyringRequest claim_keyring_request = 23;
+    GetWelcome get_welcome = 24;
+    GetAttestations get_attestations = 25;
+    GetPresence get_presence = 26;
+    OpenSpace open_space = 27;
+    CreateSpace create_space = 28;
+    JoinVoice join_voice = 29;
+    GetVoice get_voice = 30;
+    CreateUpload create_upload = 31;
+    RemoveUpload remove_upload = 32;
+    SubmitCommitPart submit_commit_part = 33;
+    ClaimCommit claim_commit = 34;
+    GetSegments get_segments = 35;
+    GetGroups get_groups = 36;
+  }
+}
+
+message ServerFrame {
+  oneof frame {
+    Challenge challenge = 1;
+    Response response = 2;
+    Event event = 3;
+  }
+  uint64 space = 4; // the space the reply or event is about
+}
+
+message Challenge {
+  bytes nonce = 1;        // 32 random bytes
+  string server_name = 2; // the server's domain, as clients address it
+}
+
+// The device signs LoginChallenge { nonce, server_name } with its device
+// key. The identity document must list the device and not revoke it.
+message Auth {
+  Signed identity_document = 1;
+  bytes device_key = 2;
+  Signed challenge_signature = 3;
+}
+
+// What a device key signs to log in.
+message LoginChallenge {
+  bytes nonce = 1;
+  string server_name = 2;
+}
+
+message Ready {
+  bytes session = 1;      // opaque id, for support logs
+  bool member = 2;        // false: send a Join entry to become one
+  Head head = 3;          // empty before the community is founded
+  bool needs_founding = 4; // the community has no founding entry yet
+  // Text channels share groups by readers (else one group per channel,
+  // named by it).
+  bool shared_groups = 5;
+}
+
+message Head {
+  bytes root_hash = 1;
+  uint64 sequence = 2;
+  bytes hash = 3;
+}
+
+message GetHead {}
+
+// Members only.
+message GetEntries {
+  uint64 after = 1; // returns sequences after this; 0 with from_start to include the founding entry
+  bool from_start = 2;
+  uint32 limit = 3; // at most 500
+}
+
+message Entries {
+  repeated Signed entries = 1;
+  Head head = 2;
+}
+
+// A non-member may submit only a Join entry. The founding entry needs the
+// server's one-time claim token.
+message SubmitEntry {
+  Signed entry = 1;
+  string claim_token = 2;
+  // For an entry the submitter did not sign, or timed more than 5 minutes
+  // before the server's clock: a vouch (an Attestation signed for the vouch
+  // purpose) of exactly this entry's sequence and hash, by a member before
+  // and after it, that the community accepted it before.
+  Relay relay = 3;
+  // The submitting device's key packages, stored with the entry when it
+  // makes or keeps the submitter a member (a Join, an UpdateIdentity that
+  // lists a new device), so members told of the entry can already add the
+  // device to channel groups. Ignored for a relayed entry.
+  PublishKeyPackages key_packages = 4;
+}
+
+message Relay {
+  bytes attester = 1;
+  Signed attestation = 2;
+}
+
+message EntryAccepted {
+  uint64 sequence = 1;
+  bytes hash = 2;
+}
+
+// Members only: the latest attestation of each current moderator (a
+// member holding Kick, Ban or Manage Roles).
+message GetAttestations {}
+
+message Attestations {
+  repeated AttestationEvent attestations = 1;
+}
+
+message Attest {
+  Signed attestation = 1;
+}
+
+message PublishIdentity {
+  Signed identity_document = 1;
+}
+
+// Shows what an invite leads to, without joining.
+message PreviewInvite {
+  bytes code_hash = 1;
+}
+
+message InvitePreview {
+  string name = 1;
+  bytes icon = 2;
+  uint32 member_count = 3;
+  bytes root_hash = 4;
+}
+
+// -- Delivery ---------------------------------------------------------------
+//
+// Each channel has one MLS group. The server cannot read it: it orders the
+// group's commits (one per epoch), stores and forwards sealed messages, and
+// keeps key packages. Every device checks commits and messages itself.
+
+// This device's key packages, for others to add it to groups. At most 100
+// are kept per device; older ones go first. `last_resort`, when set,
+// replaces the device's one package marked last resort (MLS last-resort
+// extension), which a claim returns once the others are gone, so claiming
+// every package never stops the device from being added.
+message PublishKeyPackages {
+  repeated bytes packages = 1; // each an MLS KeyPackage message, ≤ 16 KiB
+  bytes last_resort = 2;
+  // Packages for call groups, kept apart from those for channel groups:
+  // their secrets live only in the running app, never in saved state, so
+  // publishing them replaces every call package the device published
+  // before (an app that restarted can't open a welcome to the old ones).
+  bool call = 3;
+}
+
+// Takes the oldest key package of a member's device, removing it, or its
+// last-resort package, kept. NOT_FOUND when the device has none.
+message ClaimKeyPackage {
+  bytes device_key = 1;
+  bool call = 2;  // one of the device's call packages
+}
+
+message KeyPackage {
+  bytes package = 1;
+}
+
+// A commit moving the channel's group from `epoch` to `epoch + 1`, made
+// under the log head `head_sequence`, by a device that may read and send
+// in the channel. Its MLS framing must name the channel's group (the
+// channel id, 8 bytes big-endian) and `epoch`, else MALFORMED. STALE_EPOCH
+// when the group is not at `epoch` (another commit won; fetch it and
+// reconcile again); STALE_HEAD when `head_sequence` is older than the
+// group's or newer than the log's. Commit and welcome ≤ 15 MiB together.
+message SubmitCommit {
+  uint64 channel = 1;
+  uint64 epoch = 2;
+  bytes commit = 3;
+  bytes welcome = 4;          // empty when the commit adds no one
+  uint64 head_sequence = 5;
+  // A commit to the channel's call group (its framing names
+  // "call" || channel || start) rather than its channel group: ordered from
+  // a device whose member has View Channel and Connect there, in a channel
+  // with calls, instead of Send Messages. NOT_PERMITTED otherwise.
+  bool call = 6;
+  // The group's ratchet tree after this commit, which the welcome's
+  // devices join with (a welcome carries none inside). Empty when the
+  // commit adds no one. Commit, welcome and tree ≤ 32 MiB together.
+  bytes tree = 7;
+  // The text channels' group the commit moves (its framing names it),
+  // which must hold `channel` now; 0: `channel`'s group. A channel group's
+  // `epoch` counts the group's epochs. Ignored for a call group.
+  uint64 group = 8;
+}
+
+// A piece of an encoded SubmitCommit too large for one frame (16 MiB),
+// sent after sign-in in order on one connection, one commit at a time:
+// parts 0, 1, … of exactly 8 MiB but the last, which is marked and may be
+// shorter, each sent once the one before is answered Ok. The last part is
+// answered as the SubmitCommit they make. A part out of order or of
+// another size, or after the assembly lapsed, is MALFORMED and drops the
+// parts before it; NOT_A_MEMBER from a non-member; RATE_LIMITED while this
+// member already assembles a commit or the process assembles as many as it
+// holds at once (every later part, the last included, says so too), so the
+// device sends the whole again later. An assembly lapses once a large
+// reply's bound for 32 MiB has passed since its first part.
+message SubmitCommitPart {
+  uint32 index = 1;
+  bool last = 2;
+  bytes bytes = 3;
+}
+
+message CommitAccepted {
+  uint64 epoch = 1; // the group's new epoch
+}
+
+// The channel's commits that start at `from_epoch` or later, oldest
+// first, at most `limit` (≤ 100; 0 for 100) and about 4 MiB (always at least one),
+// without their welcomes. For devices that may read the channel.
+message GetCommits {
+  uint64 channel = 1;
+  uint64 from_epoch = 2;
+  uint32 limit = 3;
+  bool call = 4;              // the call group's, for devices that may join the call
+  // A group of text channels standing now, for a device that reads its
+  // channels (`channel` is then ignored); 0: `channel`'s group.
+  uint64 group = 5;
+}
+
+// A commit as the server orders it. Its welcome, which carries the whole
+// group's tree, goes only to the devices it adds, by GetWelcome.
+message GroupCommit {
+  uint64 channel = 1;
+  uint64 epoch = 2;         // the epoch the commit starts
+  bytes commit = 3;
+  reserved 4;
+  uint64 head_sequence = 5;
+  bool has_welcome = 6;
+  bool call = 7;
+  uint64 group = 8;         // the group of text channels it moves
+}
+
+// The welcome of the commit that started at `epoch`. NOT_FOUND when that
+// commit added no one or has expired.
+message GetWelcome {
+  uint64 channel = 1;
+  uint64 epoch = 2;
+  bool call = 3;
+  uint64 group = 4; // as for GetCommits
+  // The app shows one of the group's channels now: served ahead of other
+  // welcomes while the server is busy serving them.
+  bool open = 5;
+}
+
+// The welcome cut to the asking device's own entries (those sealed to
+// key packages handed out for it), with the tree it joins. NOT_FOUND when
+// the welcome holds no entry for this device.
+message Welcome {
+  bytes welcome = 1;
+  bytes tree = 2;
+}
+
+// Sent to a channel's readers when a commit is ordered. It carries no
+// commit bytes, so its cost does not grow with the commit: readers fetch
+// the commit with GetCommits, and the devices it adds its welcome.
+message CommitOrdered {
+  uint64 channel = 1;
+  uint64 epoch = 2;          // the epoch the commit starts
+  uint64 head_sequence = 3;
+  bool has_welcome = 4;
+  // A call group's commit: sent to the devices that may join the call,
+  // not to every reader.
+  bool call = 5;
+  uint64 group = 6; // the group of text channels it moves
+}
+
+message Commits {
+  repeated GroupCommit commits = 1;
+  uint64 epoch = 2;         // the group's current epoch
+  uint64 head_sequence = 3; // the log head its last commit was made under
+  uint64 newest_change = 4; // the newest entry that changed its readers
+  // The epoch the current group started at. For a call group, equal to
+  // `epoch` once the call has ended (or none began): the next commit must
+  // start a new group there.
+  uint64 start = 5;
+}
+
+// A sealed message (an Envelope) at the group's current epoch. Refused with
+// STALE_EPOCH when `epoch` is not the group's, with GROUP_BEHIND while an
+// entry that changed who may read the channel has no commit after it, and
+// with NOT_PERMITTED without Send Messages.
+message SendMessage {
+  uint64 channel = 1;
+  uint64 epoch = 2;
+  bytes envelope = 3; // ≤ 66 KiB encoded
+  // A keyring request or answer: accepted from any reader, not only those
+  // who may send, and delivered marked so; clients show no text from it.
+  bool control = 4;
+  // 16 random bytes the device chose when it queued the text, sent again
+  // with every retry of it: a server that already stored a message with
+  // this id from this device in this space answers with that message's
+  // acceptance and stores nothing. Empty: none (keyring messages).
+  bytes send_id = 5;
+  // Files uploaded for this message (CreateUpload), at most 10: each
+  // uploaded by this identity for this space and channel, complete, never
+  // attached before, and started less than 23 hours ago, else NOT_FOUND.
+  // Needs Attach Files as well as Send Messages.
+  repeated bytes attachments = 6;
+}
+
+message MessageAccepted {
+  uint64 id = 1;
+  uint64 server_time = 2;
+}
+
+message StoredMessage {
+  uint64 id = 1;
+  uint64 channel = 2;
+  bytes sender_device = 3;
+  uint64 epoch = 4;
+  bytes envelope = 5;
+  uint64 server_time = 6;
+  bool control = 7;
+}
+
+// Messages before `before` (0: the newest), newest first, at most `limit`
+// (≤ 100; 0 for 100). For devices that may read the channel.
+message GetHistory {
+  uint64 channel = 1;
+  uint64 before = 2;
+  uint32 limit = 3;
+}
+
+message Messages {
+  repeated StoredMessage messages = 1;
+}
+
+// Claims the answer to the keyring request in message `message_id`, so
+// one device answers it. ALREADY_DONE when another device claimed it in
+// the last 5 minutes; a claim older than that may be taken over.
+message ClaimKeyringRequest {
+  uint64 channel = 1;
+  uint64 message_id = 2;
+}
+
+// Sent to a channel's readers when a log entry changed who may read it:
+// its group must be committed at `head_sequence` before messages there are
+// accepted.
+message GroupBehind {
+  uint64 channel = 1;          // one of the group's channels
+  uint64 head_sequence = 2;
+  uint64 group = 3;            // the group of text channels
+  // Up to 8 devices connected to the process sending this that can commit
+  // the change (readers of the group before and after the entry, allowed
+  // to send in one of its channels), in the order they try: the first
+  // commits at once, the one at index r once 10 s + 3 s × r pass with no
+  // commit. A device not listed waits 10 s + 3 s × its rank by
+  // SHA-256("comvoip.v1 committer" || group || head || device key) among
+  // the group's leaves, the same order this list follows.
+  repeated bytes ranked = 4;
+}
+
+// Before committing a change to a group of text channels: takes the
+// change for 60 s, so no other device computes it meanwhile. ALREADY_DONE
+// while another device holds it (its message says when it lapses); the
+// holder's commit, or the server's refusal of it, ends the lease. For a
+// device that reads the group's channels and may send in one.
+message ClaimCommit {
+  uint64 group = 1;
+  uint64 head_sequence = 2;
+}
+
+message CommitLease {
+  uint64 expires_at = 1; // unix seconds
+}
+
+// A text channel's segments: the groups its epochs ran in, oldest first.
+// The channel's epoch at group epoch g in a segment is
+// channel_start + (g - group_start). For a device that reads the channel.
+message GetSegments {
+  uint64 channel = 1;
+  // Not 0: instead, the current segment of each channel `group` carries,
+  // for a device that reads its channels.
+  uint64 group = 2;
+}
+
+message Segment {
+  uint64 channel_start = 1;
+  uint64 group = 2;
+  uint64 group_start = 3;
+  uint64 ended_at_head = 4; // 0 while current
+  uint64 channel = 5;
+}
+
+message Segments {
+  repeated Segment segments = 1;
+}
+
+// Each group of text channels standing after the entry at `at` (0: now)
+// with its channels, for a device that starts replaying the log part way
+// there and so can't name them. For members; `at` past the head is
+// MALFORMED.
+message GetGroups {
+  uint64 at = 1;
+}
+
+message GroupChannels {
+  uint64 group = 1;
+  repeated uint64 channels = 2;
+}
+
+message Groups {
+  repeated GroupChannels groups = 1;
+}
+
+message Response {
+  uint64 request_id = 1;
+  oneof result {
+    Error error = 2;
+    Ready ready = 10;
+    Head head = 11;
+    Entries entries = 12;
+    EntryAccepted entry_accepted = 13;
+    Empty ok = 14;
+    InvitePreview invite_preview = 15;
+    KeyPackage key_package = 16;
+    CommitAccepted commit_accepted = 17;
+    Commits commits = 18;
+    MessageAccepted message_accepted = 19;
+    Messages messages = 20;
+    Welcome welcome = 21;
+    Attestations attestations = 22;
+    Online online = 23;
+    SpaceCreated space_created = 24;
+    VoiceToken voice_token = 25;
+    Voice voice = 26;
+    UploadReady upload_ready = 27;
+    CommitLease commit_lease = 28;
+    Segments segments = 29;
+    Groups groups = 30;
+  }
+}
+
+// -- Attachments --------------------------------------------------------------
+//
+// A file is sealed by the app (the core's attachment module) and uploaded
+// over HTTPS: PUT https://{server}/v1/media/{blob as hex} with
+// "Authorization: Bearer {token}" and exactly `size` bytes. Readers fetch it
+// with GET on the same path and "Authorization: Bearer {read secret as
+// base64url}", once a stored message names it.
+
+// Starts an upload of `size` sealed bytes for `channel`, by a member whose
+// device reads it and who may send and attach files there. TOO_LARGE above
+// the server's file limit (sealed); UNAVAILABLE when the server's files fill
+// its cap; RATE_LIMITED past 20 uploads not yet attached, or past the
+// identity's hourly allowance.
+message CreateUpload {
+  uint64 channel = 1;
+  uint64 size = 2;
+  bytes read_hash = 3; // SHA-256 of the 32-byte read secret
+}
+
+message UploadReady {
+  bytes blob = 1;   // 16 bytes
+  string token = 2; // for the PUT; works once, for an hour
+}
+
+// Gives up an upload of one's own not yet attached. NOT_FOUND when the
+// blob isn't one's own, is attached, or doesn't exist; removing one
+// already removed succeeds again.
+message RemoveUpload {
+  bytes blob = 1;
+}
+
+message Empty {}
+
+message Error {
+  ErrorCode code = 1;
+  string message = 2;   // shown to people; says what to do next
+  string reference = 3; // matches the server's log line
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_MALFORMED = 1;
+  ERROR_CODE_BAD_SIGNATURE = 2;
+  ERROR_CODE_DEVICE_REVOKED = 3;
+  ERROR_CODE_BANNED = 4;
+  ERROR_CODE_NOT_A_MEMBER = 5;
+  ERROR_CODE_NOT_PERMITTED = 6;
+  ERROR_CODE_ENTRY_REFUSED = 7;
+  ERROR_CODE_STALE_HEAD = 8;
+  ERROR_CODE_RATE_LIMITED = 9;
+  ERROR_CODE_NOT_AUTHENTICATED = 10;
+  ERROR_CODE_INTERNAL = 11;
+  ERROR_CODE_NOT_FOUND = 12;
+  ERROR_CODE_CLOCK = 13;
+  ERROR_CODE_STALE_EPOCH = 14;
+  ERROR_CODE_GROUP_BEHIND = 15;
+  ERROR_CODE_ALREADY_DONE = 16;
+  ERROR_CODE_TOO_LARGE = 17;
+  ERROR_CODE_UNAVAILABLE = 18; // a service this server relies on (calls) isn't set up or answering
+}
+
+message Event {
+  oneof event {
+    Signed entry_appended = 1;
+    AttestationEvent attestation = 2;
+    Signed identity_updated = 3;
+    GroupBehind group_behind = 4;
+    CommitOrdered commit = 5;
+    StoredMessage message = 6;
+    Presence presence = 7;
+    InboxChanged inbox_changed = 8;
+    VoiceChanged voice_changed = 9;
+  }
+}
+
+// Space 0, to the recipient's signed-in devices: their home inbox
+// changed; fetch it (GET /v1/inbox).
+message InboxChanged {}
+
+// Members only: who has a device connected now. Presence events keep the
+// answer current.
+message GetPresence {}
+
+// On a frame naming another space than 0, after signing in: answers that
+// space's Ready and sends its events on this connection from then on. A
+// request in a space not opened is refused NOT_FOUND.
+message OpenSpace {}
+
+// Space 0, home accounts of this server only: makes an empty space for a
+// conversation, which only this identity may found (with a Found entry of
+// `kind`, submitted in the new space).
+message CreateSpace {
+  SpaceKind kind = 1;
+}
+
+message SpaceCreated {
+  uint64 space = 1;
+}
+
+message Online {
+  repeated bytes identities = 1;
+}
+
+// Sent to members when an identity's first device connects or its last
+// one leaves.
+message Presence {
+  bytes identity = 1;
+  bool online = 2;
+}
+
+message AttestationEvent {
+  bytes signer = 1;
+  Signed attestation = 2;
+}
+
+// A token for the call of `channel` in this space: a voice channel, or a
+// conversation's text channel. Needs View Channel and Connect there; what
+// the token may publish follows Speak, Video and Share Screen. UNAVAILABLE
+// when this server has no call service.
+message JoinVoice {
+  uint64 channel = 1;
+}
+
+message VoiceToken {
+  string livekit_url = 1; // where the app connects (wss://)
+  string token = 2;       // LiveKit access token, valid 10 minutes, for `room` only
+  string room = 3;        // "{space}.{channel}"
+}
+
+// Who is in each call of this space whose channel the device may view.
+message GetVoice {}
+
+message Voice {
+  repeated VoiceChanged rooms = 1;
+}
+
+message VoiceParticipant {
+  bytes identity = 1;
+  bytes device = 2;
+}
+
+// To the devices that may view `channel`: who is in its call now (empty
+// once it ends).
+message VoiceChanged {
+  uint64 channel = 1;
+  repeated VoiceParticipant participants = 2;
+}

@@ -1,0 +1,2381 @@
+//! End-to-end encryption for channels and conversations.
+//!
+//! Each channel (and each conversation) is an MLS group (RFC 9420, OpenMLS)
+//! of devices, using the hybrid post-quantum ciphersuite
+//! `MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519`. A device's MLS
+//! signature key is its device key, and its MLS credential is its device
+//! certificate, so every leaf chains to an identity key.
+//!
+//! Membership follows the community log: a commit carries the log head it
+//! was made under, and a device accepts a commit or a welcome only if its
+//! own replay at that head entitles every device in the resulting group
+//! (see [`Readers`]); a commit naming a head older than the group's is
+//! refused. A commit that removes a device, or changes nothing but the
+//! head, sets the head in a group context extension; MLS gives such a
+//! commit an update path, whose size grows with the tree's blank nodes
+//! (about 3.5 MB at 3,000 devices in a group formed by one commit). A
+//! commit that only adds proposes no context change and so carries no path
+//! (about 3 KB at that size): its head travels in the commit's
+//! authenticated data, inside the committer's signature, and each group
+//! keeps its head beside the MLS state ([`Group::head`]).
+//!
+//! A device joining by such a commit's welcome cannot check that signature
+//! (it holds no key of the epoch before), so it takes the head the commit's
+//! framing names as an unverified hint ([`commit_head_hint`]), only when no
+//! older than the group context's head, and judges every member at it by
+//! its own replay. A false hint admits no device that replay doesn't
+//! entitle: it fails the join, or names a later head at which every member
+//! is entitled, after which the device may refuse honest commits naming an
+//! earlier one. An add without a path leaves the committer's path keys as
+//! they were, so that epoch heals nothing of their compromise; the next
+//! commit with a path does.
+//!
+//! Messages are not MLS application messages. Each epoch yields a 32-byte
+//! epoch key (the MLS exporter, label `comvoip.v1 epoch-key`); a message is
+//! sealed with it (XChaCha20-Poly1305) and signed by the sending device.
+//! Members keep every epoch key they held, and hand them to a new reader
+//! entitled to history as a keyring sealed to that reader alone, so history
+//! stays readable to whom the log allows and to no one else. The cost is
+//! that a message has no forward secrecy within its epoch; every commit
+//! starts a new epoch.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{self as pb, Signed};
+use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::*;
+use openmls_libcrux_crypto::Provider;
+use openmls_traits::signatures::{Signer, SignerError};
+use openmls_traits::types::SignatureScheme;
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::community::{Community, Effect, Hash, Id};
+use crate::identity::verify_device_certificate;
+use crate::keys::{PublicKey, Purpose, SigningKey};
+use crate::permissions::Permissions;
+use crate::sealed_box;
+
+pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+/// The group context extension holding the log head (private-use range).
+const HEAD_EXTENSION: u16 = 0xF0C0;
+const EPOCH_KEY_LABEL: &str = "comvoip.v1 epoch-key";
+/// HKDF info prefix giving each channel its own key from a group's epoch
+/// key: a reader of one channel's history learns nothing of another
+/// channel that shared its group.
+const CHANNEL_KEY_LABEL: &[u8] = b"comvoip.v1 channel-key";
+const ENVELOPE_CONTEXT: &[u8] = b"comvoip.v1 envelope";
+const KEYRING_LABEL: &[u8] = b"comvoip.v1 keyring";
+/// Largest envelope ciphertext: the server's message limit.
+pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
+/// The AEAD tag added to every ciphertext.
+const TAG_BYTES: usize = 16;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum EncryptionError {
+    #[error("malformed MLS or envelope data")]
+    Malformed,
+    #[error("the device certificate does not belong to this device key")]
+    BadCredential,
+    #[error("a device in the group is not entitled by the log at the commit's head")]
+    NotEntitled,
+    #[error("the commit names no log head, or one this device has not replayed")]
+    UnknownHead,
+    #[error("the message was sealed at epoch {0}, before the group's current one")]
+    StaleEpoch(u64),
+    #[error(
+        "the group has not yet been committed at the newest log entry that changes who can view it"
+    )]
+    BehindLog,
+    #[error("no key for epoch {0}")]
+    NoEpochKey(u64),
+    #[error("the group does not carry channel {0} now")]
+    NotCarried(u64),
+    #[error("the message does not open or its signature does not verify")]
+    BadMessage,
+    #[error("the message seals to more than 64 KiB")]
+    TooLarge,
+    #[error("this device holds no epoch key the keyring request asks for")]
+    NothingToShare,
+    #[error("MLS: {0}")]
+    Mls(String),
+}
+
+fn mls<E: std::fmt::Display>(e: E) -> EncryptionError {
+    EncryptionError::Mls(e.to_string())
+}
+
+/// A log position: the sequence and hash of an accepted entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub sequence: u64,
+    pub hash: Hash,
+}
+
+impl Head {
+    pub fn of(community: &Community) -> Self {
+        Self {
+            sequence: community.head_sequence,
+            hash: community.head_hash,
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.sequence.to_be_bytes().to_vec();
+        out.extend_from_slice(&self.hash);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (sequence, hash) = bytes.split_at_checked(8)?;
+        Some(Self {
+            sequence: u64::from_be_bytes(sequence.try_into().ok()?),
+            hash: hash.try_into().ok()?,
+        })
+    }
+}
+
+/// The devices entitled to a group at one log head, each with its
+/// identity, and which identities may also read history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Readers {
+    pub head: Head,
+    pub devices: BTreeMap<PublicKey, PublicKey>,
+    pub history: BTreeSet<PublicKey>,
+}
+
+impl Readers {
+    /// Whether these readers differ from `earlier` in the devices entitled
+    /// or the identities allowed history: whether the entries between the
+    /// two heads change who can view the channel. A client replaying its
+    /// log keeps, per channel, the sequence of the newest entry for which
+    /// this holds; that is the `newest` that [`Group::open_live`] and
+    /// [`Device::answer_keyring`] take.
+    pub fn changed_since(&self, earlier: &Readers) -> bool {
+        self.devices != earlier.devices || self.history != earlier.history
+    }
+
+    /// The devices of the members who may view `channel`, as `community`
+    /// replays at its head. `documents` gives each identity's current
+    /// unrevoked device keys (from the newest identity document this
+    /// device holds); identities it does not know contribute the devices
+    /// of the document they joined with.
+    pub fn of_channel(
+        community: &Community,
+        channel: Id,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) -> Self {
+        Self::of_channel_noting(
+            community,
+            channel,
+            documents,
+            &mut OpenPermissions::default(),
+            |_, _| {},
+        )
+    }
+
+    /// [`Readers::of_channel`], telling `note` each member's access, with
+    /// members' permissions in channels no overwrite touches kept in `open`
+    /// across calls on the same state.
+    fn of_channel_noting(
+        community: &Community,
+        channel: Id,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        open: &mut OpenPermissions,
+        mut note: impl FnMut(PublicKey, Access),
+    ) -> Self {
+        let untouched = community
+            .channels
+            .get(&channel)
+            .is_some_and(|c| community.overwrites_of(c).is_empty());
+        let mut devices = Vec::new();
+        let mut history = Vec::new();
+        for &identity in community.members.keys() {
+            let permissions = if untouched {
+                *open
+                    .0
+                    .entry(identity)
+                    .or_insert_with(|| community.channel_permissions(&identity, channel, 0))
+            } else {
+                community.channel_permissions(&identity, channel, 0)
+            };
+            let access = match member_devices(community, identity, documents) {
+                Some(keys) if permissions.contains(Permissions::VIEW_CHANNEL) => {
+                    devices.extend(keys.into_iter().map(|device| (device, identity)));
+                    let history_too = permissions.contains(Permissions::READ_MESSAGE_HISTORY);
+                    if history_too {
+                        history.push(identity);
+                    }
+                    Access {
+                        views: true,
+                        history: history_too,
+                    }
+                }
+                _ => Access::default(),
+            };
+            note(identity, access);
+        }
+        // Built in bulk; a device two members list goes to the later one,
+        // as inserting in member order would.
+        Self {
+            head: Head::of(community),
+            devices: devices.into_iter().collect(),
+            history: history.into_iter().collect(),
+        }
+    }
+
+    /// The devices of the members who may join `channel`'s call at `now`
+    /// (View Channel and Connect), as `community` replays at its head:
+    /// who a call's group may hold. `documents` is as for
+    /// [`Readers::of_channel`]; history is never shared in a call.
+    pub fn of_call(
+        community: &Community,
+        channel: Id,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        now: u64,
+    ) -> Self {
+        let mut readers = Self {
+            head: Head::of(community),
+            devices: BTreeMap::new(),
+            history: BTreeSet::new(),
+        };
+        let needed = Permissions::VIEW_CHANNEL | Permissions::CONNECT;
+        for identity in community.members.keys() {
+            if community
+                .channel_permissions(identity, channel, now)
+                .contains(needed)
+            {
+                readers.add_member(community, channel, *identity, documents);
+            }
+        }
+        readers.history.clear();
+        readers
+    }
+
+    /// Adds one identity's devices, and its history right, if it may view
+    /// the channel.
+    /// Returns whether it may view the channel and read its history.
+    fn add_member(
+        &mut self,
+        community: &Community,
+        channel: Id,
+        identity: PublicKey,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) -> Access {
+        match member_part(community, channel, identity, documents) {
+            Some((keys, history)) => {
+                for device in keys {
+                    self.devices.insert(device, identity);
+                }
+                if history {
+                    self.history.insert(identity);
+                }
+                Access {
+                    views: true,
+                    history,
+                }
+            }
+            None => Access::default(),
+        }
+    }
+}
+
+/// Members' permissions in a channel no overwrite touches, which are the
+/// same in every such channel of one state.
+#[derive(Default)]
+struct OpenPermissions(BTreeMap<PublicKey, Permissions>);
+
+/// One identity's devices in `channel`'s readers and whether it may read
+/// history, or None if it may not view the channel.
+fn member_part(
+    community: &Community,
+    channel: Id,
+    identity: PublicKey,
+    documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+) -> Option<(Vec<PublicKey>, bool)> {
+    let permissions = community.channel_permissions(&identity, channel, 0);
+    if !permissions.contains(Permissions::VIEW_CHANNEL) {
+        return None;
+    }
+    let keys = member_devices(community, identity, documents)?;
+    Some((
+        keys,
+        permissions.contains(Permissions::READ_MESSAGE_HISTORY),
+    ))
+}
+
+/// A member's devices: `documents`' keys for it, else those of the
+/// document the log holds; None for an identity that isn't a member.
+fn member_devices(
+    community: &Community,
+    identity: PublicKey,
+    documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+) -> Option<Vec<PublicKey>> {
+    let member = community.members.get(&identity)?;
+    Some(documents(&identity).unwrap_or_else(|| {
+        let document = member.identity.document();
+        document
+            .devices
+            .iter()
+            .filter(|d| !document.revoked.contains(&d.device_key))
+            .map(|d| d.device_key)
+            .collect()
+    }))
+}
+
+/// The device key as OpenMLS's signer.
+struct DeviceSigner<'a>(&'a SigningKey);
+
+impl Signer for DeviceSigner<'_> {
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        Ok(self.0.sign_raw(payload).to_vec())
+    }
+
+    fn signature_scheme(&self) -> SignatureScheme {
+        SignatureScheme::ED25519
+    }
+}
+
+/// Device certificates already verified, by the SHA-256 of their bytes,
+/// so checking a group of thousands of leaves verifies each certificate
+/// once per device rather than once per commit.
+#[derive(Default)]
+struct Verified(std::cell::RefCell<std::collections::HashMap<[u8; 32], (PublicKey, PublicKey)>>);
+
+impl Verified {
+    /// Who a leaf belongs to: its credential is a device certificate for
+    /// the leaf's signature key.
+    fn leaf_owner(
+        &self,
+        credential: &Credential,
+        signature_key: &[u8],
+    ) -> Result<(PublicKey, PublicKey), EncryptionError> {
+        let basic = BasicCredential::try_from(credential.clone())
+            .map_err(|_| EncryptionError::BadCredential)?;
+        let digest: [u8; 32] = Sha256::digest(basic.identity()).into();
+        let known = self.0.borrow().get(&digest).copied();
+        let (identity, device) = match known {
+            Some(owner) => owner,
+            None => {
+                let certificate =
+                    Signed::decode(basic.identity()).map_err(|_| EncryptionError::BadCredential)?;
+                let owner = certificate_owner(&certificate)?;
+                self.0.borrow_mut().insert(digest, owner);
+                owner
+            }
+        };
+        if device.as_bytes().as_slice() != signature_key {
+            return Err(EncryptionError::BadCredential);
+        }
+        Ok((identity, device))
+    }
+}
+
+/// The identity and device a device certificate names, once its signature
+/// verifies against the identity key inside it.
+fn certificate_owner(certificate: &Signed) -> Result<(PublicKey, PublicKey), EncryptionError> {
+    let body = pb::DeviceCertificate::decode(certificate.body.as_slice())
+        .map_err(|_| EncryptionError::BadCredential)?;
+    let identity =
+        PublicKey::from_bytes(&body.identity_key).map_err(|_| EncryptionError::BadCredential)?;
+    let device = verify_device_certificate(&identity, certificate)
+        .map_err(|_| EncryptionError::BadCredential)?;
+    Ok((identity, device.device_key))
+}
+
+fn capabilities() -> Capabilities {
+    Capabilities::builder()
+        .ciphersuites(vec![CIPHERSUITE])
+        .extensions(vec![
+            ExtensionType::Unknown(HEAD_EXTENSION),
+            ExtensionType::LastResort,
+        ])
+        .build()
+}
+
+/// The group context extensions: the head, and the requirement that every
+/// member's leaf supports it, so no device that ignores heads can join.
+fn head_extensions(head: Head) -> Result<Extensions<GroupContext>, EncryptionError> {
+    Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[ExtensionType::Unknown(HEAD_EXTENSION)],
+            &[],
+            &[],
+        )),
+        Extension::Unknown(HEAD_EXTENSION, UnknownExtension(head.encode())),
+    ])
+    .map_err(mls)
+}
+
+fn group_head(extensions: &Extensions<GroupContext>) -> Option<Head> {
+    Head::decode(&extensions.unknown(HEAD_EXTENSION)?.0)
+}
+
+/// Prefix of a commit's authenticated data naming the head an add-only
+/// commit was judged at. An add-only commit proposes no group context
+/// extensions, so it needs no update path: its size does not grow with
+/// the blank nodes of the tree. The authenticated data is inside the
+/// committer's signature (RFC 9420, FramedContentTBS).
+const HEAD_AAD: &[u8] = b"comvoip.v1 head";
+
+fn head_aad(head: Head) -> Vec<u8> {
+    let mut aad = HEAD_AAD.to_vec();
+    aad.extend_from_slice(&head.encode());
+    aad
+}
+
+fn aad_head(aad: &[u8]) -> Option<Head> {
+    Head::decode(aad.strip_prefix(HEAD_AAD)?)
+}
+
+/// The head an add-only commit names in its authenticated data, read from
+/// its framing without any key, so unverified: a hint for a device joining
+/// by the commit's welcome, which checks every member against its own
+/// replay at that head (see [`Device::join_at`]). `None` for a commit
+/// naming its head in a group context extension instead.
+pub fn commit_head_hint(bytes: &[u8]) -> Option<Head> {
+    let message = MlsMessageIn::tls_deserialize_exact(bytes).ok()?;
+    // Commits are private messages (the default wire format policy).
+    match message.try_into_protocol_message().ok()? {
+        ProtocolMessage::PrivateMessage(m) => aad_head(m.aad()),
+        ProtocolMessage::PublicMessage(_) => None,
+    }
+}
+
+/// Checks every leaf (credential, signature key) of a group state against
+/// `readers`.
+fn check_members(
+    verified: &Verified,
+    members: impl Iterator<Item = (Credential, Vec<u8>)>,
+    readers: &Readers,
+) -> Result<(), EncryptionError> {
+    for (credential, signature_key) in members {
+        let (identity, device) = verified.leaf_owner(&credential, &signature_key)?;
+        if readers.devices.get(&device) != Some(&identity) {
+            return Err(EncryptionError::NotEntitled);
+        }
+    }
+    Ok(())
+}
+
+/// The group id and epoch a commit's framing names, read without any key:
+/// what a server ordering commits can check. `None` unless the bytes are
+/// one MLS commit message.
+pub fn commit_frame(bytes: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let message = MlsMessageIn::tls_deserialize_exact(bytes).ok()?;
+    let protocol = message.try_into_protocol_message().ok()?;
+    if protocol.content_type() != ContentType::Commit {
+        return None;
+    }
+    Some((
+        protocol.group_id().as_slice().to_vec(),
+        protocol.epoch().as_u64(),
+    ))
+}
+
+/// The MLS group id of the channel's group that starts at channel epoch
+/// `start`: the channel id and `start`, 8 bytes each, big-endian. A
+/// channel's epochs count on from one group to the next that replaces
+/// it, so a group starting at `start` is at channel epoch `start + n` at
+/// its MLS epoch `n`.
+pub fn group_id(channel: Id, start: u64) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&channel.to_be_bytes());
+    id[8..].copy_from_slice(&start.to_be_bytes());
+    id
+}
+
+/// The channel and start epoch a group id names; `None` unless it is one
+/// [`group_id`] makes.
+pub fn parse_group_id(id: &[u8]) -> Option<(Id, u64)> {
+    let id: [u8; 16] = id.try_into().ok()?;
+    let (channel, start) = id.split_at(8);
+    Some((
+        u64::from_be_bytes(channel.try_into().ok()?),
+        u64::from_be_bytes(start.try_into().ok()?),
+    ))
+}
+
+/// The tag that opens a call group's id, so no call group's id is ever a
+/// channel group's.
+const CALL_GROUP_TAG: &[u8; 4] = b"call";
+
+/// The MLS group id of `channel`'s call group that starts at call epoch
+/// `start`: "call", then the channel id and `start`, 8 bytes each,
+/// big-endian. A channel's call epochs count on from one call group to
+/// the next, as its channel epochs do.
+pub fn call_group_id(channel: Id, start: u64) -> [u8; 20] {
+    let mut id = [0u8; 20];
+    id[..4].copy_from_slice(CALL_GROUP_TAG);
+    id[4..].copy_from_slice(&group_id(channel, start));
+    id
+}
+
+/// The channel and start epoch a call group id names; `None` unless it is
+/// one [`call_group_id`] makes.
+pub fn parse_call_group_id(id: &[u8]) -> Option<(Id, u64)> {
+    parse_group_id(id.strip_prefix(CALL_GROUP_TAG.as_slice())?)
+}
+
+/// One device's MLS state: its keys and every group it is in.
+pub struct Device {
+    provider: Provider,
+    key: SigningKey,
+    certificate: Signed,
+    identity: PublicKey,
+    verified: Verified,
+}
+
+impl Device {
+    /// A device with its key and the certificate its identity issued it.
+    pub fn new(key: SigningKey, certificate: Signed) -> Result<Self, EncryptionError> {
+        let (identity, device) = certificate_owner(&certificate)?;
+        if device != key.public() {
+            return Err(EncryptionError::BadCredential);
+        }
+        Ok(Self {
+            provider: Provider::new().map_err(mls)?,
+            key,
+            certificate,
+            identity,
+            verified: Verified::default(),
+        })
+    }
+
+    pub fn identity(&self) -> PublicKey {
+        self.identity
+    }
+
+    pub fn device_key(&self) -> PublicKey {
+        self.key.public()
+    }
+
+    fn credential(&self) -> CredentialWithKey {
+        CredentialWithKey {
+            credential: BasicCredential::new(self.certificate.encode_to_vec()).into(),
+            signature_key: self.key.public().to_vec().into(),
+        }
+    }
+
+    /// A fresh key package, for others to add this device to a group.
+    pub fn key_package(&self) -> Result<Vec<u8>, EncryptionError> {
+        self.build_key_package(false)
+    }
+
+    /// A key package marked last resort: its keys stay after a welcome
+    /// uses them, so it can add this device to any number of groups. The
+    /// server hands it out once the device's other packages are claimed.
+    pub fn last_resort_key_package(&self) -> Result<Vec<u8>, EncryptionError> {
+        self.build_key_package(true)
+    }
+
+    fn build_key_package(&self, last_resort: bool) -> Result<Vec<u8>, EncryptionError> {
+        let mut builder = KeyPackage::builder().leaf_node_capabilities(capabilities());
+        if last_resort {
+            builder = builder.mark_as_last_resort();
+        }
+        let bundle = builder
+            .build(
+                CIPHERSUITE,
+                &self.provider,
+                &DeviceSigner(&self.key),
+                self.credential(),
+            )
+            .map_err(mls)?;
+        MlsMessageOut::from(bundle.key_package().clone())
+            .to_bytes()
+            .map_err(mls)
+    }
+
+    /// Starts `channel`'s own group (one channel per group) with this
+    /// device alone, at epoch `start` and log head `head`: the group carries
+    /// the channel, whose epochs are the group's.
+    pub fn create_group(
+        &self,
+        channel: Id,
+        start: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
+        let mut group = self.build_group(&group_id(channel, start), head)?;
+        group.carry(channel, start, start, BTreeMap::new());
+        Ok(group)
+    }
+
+    /// Starts the group named `name` with this device alone, at group epoch
+    /// `start` and log head `head`, carrying no channel yet (see
+    /// [`Group::carry`]).
+    pub fn create_shared_group(
+        &self,
+        name: Id,
+        start: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
+        self.build_group(&group_id(name, start), head)
+    }
+
+    /// Starts `channel`'s call group with this device alone, at call epoch
+    /// `start` and log head `head`.
+    pub fn create_call_group(
+        &self,
+        channel: Id,
+        start: u64,
+        head: Head,
+    ) -> Result<Group, EncryptionError> {
+        self.build_group(&call_group_id(channel, start), head)
+    }
+
+    fn build_group(&self, id: &[u8], head: Head) -> Result<Group, EncryptionError> {
+        let mls = MlsGroup::builder()
+            .with_group_id(GroupId::from_slice(id))
+            .ciphersuite(CIPHERSUITE)
+            .with_capabilities(capabilities())
+            .with_group_context_extensions(head_extensions(head)?)
+            // The tree travels beside the welcome, once (see `Commit::tree`):
+            // inside it, every new member's seal would hash the whole tree,
+            // so creating a group would grow with the square of its size.
+            .use_ratchet_tree_extension(false)
+            .build(&self.provider, &DeviceSigner(&self.key), self.credential())
+            .map_err(mls)?;
+        let mut group = Group::new(mls)?;
+        group.keep_epoch_key(&self.provider)?;
+        Ok(group)
+    }
+
+    /// Joins a channel's own group (one channel per group) from a welcome
+    /// and the group's tree: as [`Device::join_shared`], carrying the
+    /// channel the group is named by, whose epochs are the group's.
+    pub fn join(
+        &self,
+        welcome: &[u8],
+        tree: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        self.join_at(welcome, tree, None, readers)
+    }
+
+    /// As [`Device::join`], with the head the welcome's commit names in its
+    /// authenticated data ([`commit_head_hint`]).
+    pub fn join_at(
+        &self,
+        welcome: &[u8],
+        tree: &[u8],
+        hint: Option<Head>,
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        let mut group = self.join_shared_at(welcome, tree, hint, readers)?;
+        if !group.call {
+            let (name, start) = (group.name, group.start);
+            group.carry(name, start, start, BTreeMap::new());
+        }
+        Ok(group)
+    }
+
+    /// Joins a group from a welcome and the group's tree (`Commit::tree`;
+    /// empty for a welcome that carries its tree inside), if every member
+    /// it lists is entitled at the head the group names, carrying no
+    /// channel yet (see [`Group::carry`]). `readers` is asked for that
+    /// head. A tree whose hash isn't the one the welcome's group info
+    /// commits to is refused, so whoever passes it on can't swap it.
+    pub fn join_shared(
+        &self,
+        welcome: &[u8],
+        tree: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        self.join_shared_at(welcome, tree, None, readers)
+    }
+
+    /// As [`Device::join_shared`]. An add-only commit leaves the group
+    /// context's head at the last commit that set it, older than the head
+    /// the add was judged at; `hint`, the head the commit's authenticated
+    /// data names, is taken in its place when newer. The hint is unverified
+    /// (a joiner cannot check the signature of a commit from the epoch
+    /// before it joined), so it only picks the head this device's own
+    /// replay judges every member at: a wrong hint is refused, or names a
+    /// head at which every member is entitled.
+    pub fn join_shared_at(
+        &self,
+        welcome: &[u8],
+        tree: &[u8],
+        hint: Option<Head>,
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<Group, EncryptionError> {
+        let message =
+            MlsMessageIn::tls_deserialize_exact(welcome).map_err(|_| EncryptionError::Malformed)?;
+        let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
+            return Err(EncryptionError::Malformed);
+        };
+        let tree = if tree.is_empty() {
+            None
+        } else {
+            Some(
+                RatchetTreeIn::tls_deserialize_exact(tree)
+                    .map_err(|_| EncryptionError::Malformed)?,
+            )
+        };
+        let config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(false)
+            .build();
+        let staged =
+            StagedWelcome::new_from_welcome(&self.provider, &config, welcome, tree).map_err(mls)?;
+        let context_head =
+            group_head(staged.group_context().extensions()).ok_or(EncryptionError::UnknownHead)?;
+        let head = match hint {
+            Some(hint) if hint.sequence >= context_head.sequence => hint,
+            _ => context_head,
+        };
+        let readers = readers(head)?;
+        if readers.head != head {
+            return Err(EncryptionError::UnknownHead);
+        }
+        check_members(
+            &self.verified,
+            staged.members().map(|m| (m.credential, m.signature_key)),
+            &readers,
+        )?;
+        let mls = staged.into_group(&self.provider).map_err(mls)?;
+        let mut group = Group::new(mls)?;
+        group.head = Some(head);
+        group.keep_epoch_key(&self.provider)?;
+        Ok(group)
+    }
+
+    /// Brings a group's membership to `readers`: removes every device no
+    /// longer entitled and adds each entitled device whose key package
+    /// `key_package` supplies (devices it has none for are left for later).
+    /// Returns the commit and, if devices were added, their welcome; or
+    /// nothing when the group already matches, unless `always` (a new
+    /// group's first commit, which the server must order even when this
+    /// device reads alone). The caller sends the commit and, once the
+    /// server orders it, calls [`Group::merge_own_commit`].
+    pub fn reconcile(
+        &self,
+        group: &mut Group,
+        readers: &Readers,
+        key_package: &dyn Fn(&PublicKey) -> Option<Vec<u8>>,
+        always: bool,
+    ) -> Result<Option<Commit>, EncryptionError> {
+        let mut present = BTreeSet::new();
+        let mut removals = Vec::new();
+        for member in group.mls.members() {
+            match self
+                .verified
+                .leaf_owner(&member.credential, &member.signature_key)
+            {
+                Ok((identity, device)) if readers.devices.get(&device) == Some(&identity) => {
+                    present.insert(device);
+                }
+                _ => removals.push(member.index),
+            }
+        }
+        let mut adds = Vec::new();
+        for (device, identity) in &readers.devices {
+            if present.contains(device) {
+                continue;
+            }
+            let Some(bytes) = key_package(device) else {
+                continue;
+            };
+            let Ok(package) = verify_key_package(&self.provider, &bytes) else {
+                continue;
+            };
+            let Ok((owner, key)) = self.verified.leaf_owner(
+                package.leaf_node().credential(),
+                package.leaf_node().signature_key().as_slice(),
+            ) else {
+                continue;
+            };
+            if key == *device && owner == *identity {
+                adds.push(package);
+            }
+        }
+        let head_changes = group.head != Some(readers.head);
+        if removals.is_empty() && adds.is_empty() && !head_changes && !always {
+            return Ok(None);
+        }
+        // A commit that only adds names its head in its authenticated data
+        // and needs no update path; one that removes (which needs a path
+        // anyway) or only moves the head sets it in the group context.
+        let add_only = removals.is_empty() && !adds.is_empty();
+        let builder = if add_only {
+            group.mls.set_aad(head_aad(readers.head));
+            group
+                .mls
+                .commit_builder()
+                .consume_proposal_store(false)
+                .propose_adds(adds)
+        } else {
+            group
+                .mls
+                .commit_builder()
+                .consume_proposal_store(false)
+                .propose_removals(removals)
+                .propose_adds(adds)
+                .propose_group_context_extensions(head_extensions(readers.head)?)
+                .map_err(mls)?
+        };
+        let bundle = builder
+            .load_psks(self.provider.storage())
+            .map_err(mls)?
+            .build(
+                self.provider.rand(),
+                self.provider.crypto(),
+                &DeviceSigner(&self.key),
+                |_| true,
+            )
+            .map_err(mls)?
+            .stage_commit(&self.provider)
+            .map_err(mls)?;
+        group.pending_head = Some(readers.head);
+        let (commit, welcome, _) = bundle.into_messages();
+        // The tree the added devices join, as it stands after this commit.
+        let tree = match (&welcome, group.mls.pending_commit()) {
+            (Some(_), Some(staged)) => {
+                let tree = staged
+                    .export_ratchet_tree(self.provider.crypto(), group.mls.export_ratchet_tree())
+                    .map_err(mls)?
+                    .ok_or(EncryptionError::Malformed)?;
+                Some(
+                    openmls::prelude::tls_codec::Serialize::tls_serialize_detached(&tree)
+                        .map_err(mls)?,
+                )
+            }
+            _ => None,
+        };
+        Ok(Some(Commit {
+            commit: commit.to_bytes().map_err(mls)?,
+            welcome: welcome.map(|w| w.to_bytes()).transpose().map_err(mls)?,
+            tree,
+        }))
+    }
+
+    /// Applies another member's commit, if the head it names is no older
+    /// than the group's, replays in this device's log, and entitles every
+    /// device of the resulting group. `readers` must answer only for the
+    /// head it is given, never for an older one.
+    pub fn process_commit(
+        &self,
+        group: &mut Group,
+        commit: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+    ) -> Result<(), EncryptionError> {
+        let message =
+            MlsMessageIn::tls_deserialize_exact(commit).map_err(|_| EncryptionError::Malformed)?;
+        let protocol = message
+            .try_into_protocol_message()
+            .map_err(|_| EncryptionError::Malformed)?;
+        let processed = group
+            .mls
+            .process_message(&self.provider, protocol)
+            .map_err(mls)?;
+        // Verified: inside the committer's signature, which OpenMLS checked.
+        let aad = processed.aad().to_vec();
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return Err(EncryptionError::Malformed);
+        };
+        let verdict = (|| {
+            let sets_context = staged
+                .queued_proposals()
+                .any(|p| matches!(p.proposal(), Proposal::GroupContextExtensions(_)));
+            // The head is the context's for a commit setting it, else the
+            // one an add-only commit names in its authenticated data, else
+            // the group's own.
+            let head = if sets_context {
+                group_head(staged.group_context().extensions())
+            } else {
+                aad_head(&aad).or(group.head)
+            }
+            .ok_or(EncryptionError::UnknownHead)?;
+            // A commit may not wind the group back to an older head, which
+            // would re-admit devices a later entry removed.
+            if group
+                .head
+                .is_some_and(|current| current.sequence > head.sequence)
+            {
+                return Err(EncryptionError::UnknownHead);
+            }
+            let readers = readers(head)?;
+            if readers.head != head {
+                return Err(EncryptionError::UnknownHead);
+            }
+            check_members(
+                &self.verified,
+                staged_members(&group.mls, &staged)?.into_iter(),
+                &readers,
+            )?;
+            Ok(head)
+        })();
+        // A refused commit leaves the group at its current epoch.
+        let head = verdict?;
+        group
+            .mls
+            .merge_staged_commit(&self.provider, *staged)
+            .map_err(mls)?;
+        group.head = Some(head);
+        if group.mls.is_active() {
+            group.keep_epoch_key(&self.provider)?;
+        }
+        Ok(())
+    }
+
+    /// Seals `content` in the channel the group is named by, at its
+    /// current epoch: for a channel's own group (one channel per group).
+    pub fn seal(
+        &self,
+        group: &Group,
+        content: pb::Content,
+        gossip: Option<Signed>,
+        now: u64,
+    ) -> Result<Vec<u8>, EncryptionError> {
+        self.seal_in(group, group.name, content, gossip, now)
+    }
+
+    /// Seals `content` in `channel`, which the group carries, at the
+    /// channel's current epoch.
+    pub fn seal_in(
+        &self,
+        group: &Group,
+        channel: Id,
+        content: pb::Content,
+        gossip: Option<Signed>,
+        now: u64,
+    ) -> Result<Vec<u8>, EncryptionError> {
+        let carried = group
+            .channels
+            .get(&channel)
+            .ok_or(EncryptionError::NotCarried(channel))?;
+        let epoch = carried
+            .epoch_at(group.epoch())
+            .ok_or(EncryptionError::NotCarried(channel))?;
+        let key = carried
+            .keys
+            .get(&epoch)
+            .ok_or(EncryptionError::NoEpochKey(epoch))?;
+        // Messages name the channel, not the group, so they open with the
+        // keys of whichever group carried the channel when they were sealed.
+        let group_id = channel.to_be_bytes().to_vec();
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let body = pb::SealedBody {
+            group_id: group_id.clone(),
+            epoch,
+            sent_at: now,
+            content: Some(content),
+            gossip,
+            nonce: nonce.to_vec(),
+        };
+        let sealed = pb::Sealed {
+            body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
+            device_certificate: Some(self.certificate.clone()),
+        };
+        if sealed.encoded_len() + TAG_BYTES > MAX_CIPHERTEXT_BYTES {
+            return Err(EncryptionError::TooLarge);
+        }
+        let mut nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut nonce);
+        let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &sealed.encode_to_vec(),
+                    aad: &envelope_aad(&group_id, epoch),
+                },
+            )
+            .map_err(|_| EncryptionError::BadMessage)?;
+        Ok(pb::Envelope {
+            group_id,
+            epoch,
+            nonce: nonce.to_vec(),
+            ciphertext,
+        }
+        .encode_to_vec())
+    }
+
+    /// Asks for history: returns the request to seal and send, and the
+    /// secret that opens the answer.
+    pub fn keyring_request(&self) -> (KeyringSecret, pb::Content) {
+        self.keyring_request_page(None)
+    }
+
+    /// Asks for the epoch keys below `before_epoch`: the next page after a
+    /// keyring whose oldest epoch was `before_epoch`. A keyring reaching
+    /// epoch 0 is the last.
+    pub fn keyring_request_before(&self, before_epoch: u64) -> (KeyringSecret, pb::Content) {
+        self.keyring_request_page(Some(before_epoch))
+    }
+
+    fn keyring_request_page(&self, before_epoch: Option<u64>) -> (KeyringSecret, pb::Content) {
+        let secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let public = x25519_dalek::PublicKey::from(&secret);
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::KeyringRequest(pb::KeyringRequest {
+                seal_key: public.as_bytes().to_vec(),
+                before_epoch,
+            })),
+        };
+        (KeyringSecret(secret), content)
+    }
+
+    /// Answers an opened keyring request with the newest
+    /// [`MAX_KEYRING_KEYS`] epoch keys this device holds for the group below
+    /// the request's `before_epoch`, if `readers` (this device's own replay) lets
+    /// the requester's identity read history and lists its device, and lets
+    /// this device's own identity read history (the requester refuses keys
+    /// from anyone else). A device holding no key below `before_epoch`
+    /// answers nothing ([`EncryptionError::NothingToShare`]), so a reader
+    /// who holds them answers instead. As with
+    /// [`Group::open_live`], nothing is answered while the group's head is
+    /// older than `newest`, the newest replayed entry that changes who can
+    /// view the channel.
+    pub fn answer_keyring(
+        &self,
+        group: &Group,
+        request: &Opened,
+        readers: &Readers,
+        newest: u64,
+    ) -> Result<pb::Content, EncryptionError> {
+        if group.head().is_none_or(|head| head.sequence < newest) {
+            return Err(EncryptionError::BehindLog);
+        }
+        let Some(pb::content::Kind::KeyringRequest(ask)) = &request.content.kind else {
+            return Err(EncryptionError::Malformed);
+        };
+        if readers.devices.get(&request.device) != Some(&request.identity)
+            || !readers.history.contains(&request.identity)
+            || !readers.history.contains(&self.identity())
+        {
+            return Err(EncryptionError::NotEntitled);
+        }
+        let seal_key: [u8; 32] = ask
+            .seal_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| EncryptionError::Malformed)?;
+        let keys = group
+            .channels
+            .get(&request.channel)
+            .map(|c| &c.keys)
+            .ok_or(EncryptionError::NotCarried(request.channel))?;
+        let keyring = keyring_page(keys, ask.before_epoch);
+        if keyring.keys.is_empty() {
+            return Err(EncryptionError::NothingToShare);
+        }
+        Ok(pb::Content {
+            kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+                device_key: request.device.to_vec(),
+                request_seal_key: seal_key.to_vec(),
+                sealed_keyring: sealed_box::seal(
+                    KEYRING_LABEL,
+                    &seal_key,
+                    &keyring.encode_to_vec(),
+                ),
+            })),
+        })
+    }
+
+    /// Takes the epoch keys from a delivery answering this device's
+    /// request, sent by a device whose identity `readers` (this device's
+    /// replay) lets read history. Keys for epochs the group already holds
+    /// are kept as they are, so a delivery cannot replace a key this device
+    /// derived.
+    pub fn accept_keyring(
+        &self,
+        group: &mut Group,
+        secret: &KeyringSecret,
+        delivery: &Opened,
+        readers: &Readers,
+    ) -> Result<usize, EncryptionError> {
+        let Some(pb::content::Kind::KeyringDelivery(d)) = &delivery.content.kind else {
+            return Err(EncryptionError::Malformed);
+        };
+        if readers.devices.get(&delivery.device) != Some(&delivery.identity)
+            || !readers.history.contains(&delivery.identity)
+        {
+            return Err(EncryptionError::NotEntitled);
+        }
+        let public = x25519_dalek::PublicKey::from(&secret.0);
+        if d.device_key != self.key.public().to_vec() || d.request_seal_key != public.as_bytes() {
+            return Err(EncryptionError::Malformed);
+        }
+        let keyring =
+            sealed_box::open(KEYRING_LABEL, &secret.0, &d.sealed_keyring).map_err(|e| match e {
+                sealed_box::Unopened::Short => EncryptionError::Malformed,
+                sealed_box::Unopened::Failed => EncryptionError::BadMessage,
+            })?;
+        let keyring =
+            pb::Keyring::decode(keyring.as_slice()).map_err(|_| EncryptionError::Malformed)?;
+        // Only history: a key for the channel's current epoch or a later
+        // one is this device's own to derive. Before the channel's segment
+        // starts, keys are taken, and each is replaced as its epoch is
+        // derived.
+        let now = group.channel_epoch(delivery.channel);
+        let keys = &mut group
+            .channels
+            .get_mut(&delivery.channel)
+            .ok_or(EncryptionError::NotCarried(delivery.channel))?
+            .keys;
+        let mut added = 0;
+        for k in keyring.keys {
+            let key: [u8; 32] = k
+                .key
+                .as_slice()
+                .try_into()
+                .map_err(|_| EncryptionError::Malformed)?;
+            if now.is_some_and(|now| k.epoch >= now) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Vacant(slot) = keys.entry(k.epoch) {
+                slot.insert(Zeroizing::new(key));
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    /// The whole MLS store, for the caller to keep encrypted at rest.
+    pub fn export_store(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let values = self.provider.storage().values.read().expect("store lock");
+        values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Restores a store exported by [`Device::export_store`].
+    pub fn import_store(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) {
+        let mut values = self.provider.storage().values.write().expect("store lock");
+        values.extend(entries);
+    }
+
+    /// Loads a group from the store, with the channels it carried and
+    /// their keys, kept beside it ([`Group::carried`]), and its head
+    /// ([`Group::head`]). With no head kept (`None`) the group takes its
+    /// context's, which is older than its own when its last commit only
+    /// added devices.
+    pub fn load_group(
+        &self,
+        group_id: &[u8],
+        carried: Vec<CarriedChannel>,
+        head: Option<Head>,
+    ) -> Result<Group, EncryptionError> {
+        let mls = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
+            .map_err(mls)?
+            .ok_or(EncryptionError::Malformed)?;
+        let mut group = Group::new(mls)?;
+        if head.is_some() {
+            group.head = head;
+        }
+        group.refresh_epoch_key(&self.provider)?;
+        for c in carried {
+            group.carry(c.channel, c.channel_start, c.group_start, c.keys);
+        }
+        Ok(group)
+    }
+}
+
+/// Every leaf (credential, signature key) a staged commit leaves in the
+/// group, and every leaf it installs.
+fn staged_members(
+    group: &MlsGroup,
+    staged: &StagedCommit,
+) -> Result<Vec<(Credential, Vec<u8>)>, EncryptionError> {
+    let removed: BTreeSet<LeafNodeIndex> = staged
+        .remove_proposals()
+        .map(|p| p.remove_proposal().removed())
+        .collect();
+    let mut members: Vec<_> = group
+        .members()
+        .filter(|m| !removed.contains(&m.index))
+        .map(|m| (m.credential, m.signature_key))
+        .collect();
+    let leaves = staged
+        .add_proposals()
+        .map(|add| add.add_proposal().key_package().leaf_node().clone())
+        .chain(
+            staged
+                .update_proposals()
+                .map(|u| u.update_proposal().leaf_node().clone()),
+        )
+        .chain(staged.update_path_leaf_node().cloned());
+    // A leaf replaced by an update or the committer's path appears in both
+    // its old and new form; both must be entitled.
+    for leaf in leaves {
+        members.push((
+            leaf.credential().clone(),
+            leaf.signature_key().as_slice().to_vec(),
+        ));
+    }
+    Ok(members)
+}
+
+fn verify_key_package(provider: &Provider, bytes: &[u8]) -> Result<KeyPackage, EncryptionError> {
+    let message =
+        MlsMessageIn::tls_deserialize_exact(bytes).map_err(|_| EncryptionError::Malformed)?;
+    let MlsMessageBodyIn::KeyPackage(package) = message.extract() else {
+        return Err(EncryptionError::Malformed);
+    };
+    package
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .map_err(|_| EncryptionError::Malformed)
+}
+
+/// A commit to send, and the welcome for the devices it adds with the
+/// tree they join (sent once beside the welcome, not inside it).
+#[derive(Debug)]
+pub struct Commit {
+    pub commit: Vec<u8>,
+    pub welcome: Option<Vec<u8>>,
+    pub tree: Option<Vec<u8>>,
+}
+
+/// The reference that names a key package in a welcome's entries, or
+/// `None` for bytes that are no valid key package.
+pub fn key_package_ref(package: &[u8]) -> Option<Vec<u8>> {
+    let provider = Provider::new().ok()?;
+    let package = verify_key_package(&provider, package).ok()?;
+    let reference = package.hash_ref(provider.crypto()).ok()?;
+    Some(reference.as_slice().to_vec())
+}
+
+/// The welcome cut down to the entries sealed to the key packages
+/// `references` names, each sealed to one device: a device then fetches
+/// its own few bytes, not every new member's. `None` when the bytes are no
+/// welcome or no entry is named. A welcome is not signed as a whole, and
+/// an entry is decrypted with only the group info beside it, so the
+/// trimmed welcome joins as the whole one does.
+pub fn trim_welcome(welcome: &[u8], references: &[Vec<u8>]) -> Option<Vec<u8>> {
+    use openmls::prelude::tls_codec::{Serialize as _, Size as _};
+    let message = MlsMessageIn::tls_deserialize_exact(welcome).ok()?;
+    let MlsMessageBodyIn::Welcome(body) = message.extract() else {
+        return None;
+    };
+    let secrets = body.secrets();
+    let kept: Vec<EncryptedGroupSecrets> = secrets
+        .iter()
+        .filter(|s| {
+            references
+                .iter()
+                .any(|r| r.as_slice() == s.new_member().as_slice())
+        })
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    // Framing (version, wire format), the cipher suite, the entries, then
+    // the encrypted group info to the end.
+    let head = 2 + 2 + 2;
+    let entries = secrets.to_vec().tls_serialized_len();
+    let tail = welcome.get(head + entries..)?;
+    let mut trimmed = welcome.get(..head)?.to_vec();
+    trimmed.extend(kept.tls_serialize_detached().ok()?);
+    trimmed.extend_from_slice(tail);
+    // Read back: the same welcome with fewer entries, or nothing.
+    let MlsMessageBodyIn::Welcome(check) = MlsMessageIn::tls_deserialize_exact(&trimmed)
+        .ok()?
+        .extract()
+    else {
+        return None;
+    };
+    (check.secrets() == kept.as_slice() && check.ciphersuite() == body.ciphersuite())
+        .then_some(trimmed)
+}
+
+/// One member's frame key in a call's current epoch.
+pub struct CallKey {
+    pub identity: PublicKey,
+    pub device: PublicKey,
+    /// The member's leaf index, which its KID carries.
+    pub leaf: u32,
+    /// The key slot: the epoch's low 4 bits.
+    pub key_index: u8,
+    pub key: Zeroizing<[u8; crate::call_keys::KEY_BYTES]>,
+}
+
+/// The secret half of a keyring request; used once.
+pub struct KeyringSecret(x25519_dalek::StaticSecret);
+
+/// One device's view of a group: the text channels it carries, each with
+/// the keys this device holds for it by channel epoch (those of earlier
+/// groups of the channel included).
+pub struct Group {
+    mls: MlsGroup,
+    /// The group's name: in a group of one channel, the channel.
+    name: Id,
+    start: u64,
+    call: bool,
+    /// The current epoch's key, from which each carried channel's key is
+    /// derived; none in a call group, or in a replacing group's first
+    /// epoch, which seals nothing.
+    epoch_key: Option<Zeroizing<[u8; 32]>>,
+    channels: BTreeMap<Id, Carried>,
+    /// The log head the group was last committed under: set by the last
+    /// commit, from its group context or, for an add-only commit, its
+    /// authenticated data. Kept beside the MLS state.
+    head: Option<Head>,
+    /// The head this device's own commit, not yet merged, names.
+    pending_head: Option<Head>,
+}
+
+/// A channel a group carries: its current segment, where channel epoch
+/// `channel_start` is group epoch `group_start`, and its keys.
+struct Carried {
+    channel_start: u64,
+    group_start: u64,
+    keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+}
+
+impl Carried {
+    /// The channel's epoch at group epoch `epoch`; `None` before the
+    /// segment starts.
+    fn epoch_at(&self, epoch: u64) -> Option<u64> {
+        epoch
+            .checked_sub(self.group_start)
+            .and_then(|n| self.channel_start.checked_add(n))
+    }
+}
+
+/// A channel a group carries, as kept beside the stored group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedChannel {
+    pub channel: Id,
+    pub channel_start: u64,
+    pub group_start: u64,
+    pub keys: BTreeMap<u64, [u8; 32]>,
+}
+
+/// A message that opened and whose signature verified.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Opened {
+    /// The channel it was sealed in.
+    pub channel: Id,
+    pub identity: PublicKey,
+    pub device: PublicKey,
+    pub epoch: u64,
+    pub sent_at: u64,
+    pub content: pb::Content,
+    pub gossip: Option<Signed>,
+    /// SHA-256 of the envelope: the message's id.
+    pub id: [u8; 32],
+}
+
+impl Group {
+    fn new(mls: MlsGroup) -> Result<Self, EncryptionError> {
+        let id = mls.group_id().as_slice();
+        let (name, start, call) = match (parse_group_id(id), parse_call_group_id(id)) {
+            (Some((name, start)), _) => (name, start, false),
+            (None, Some((channel, start))) => (channel, start, true),
+            (None, None) => return Err(EncryptionError::Malformed),
+        };
+        Ok(Self {
+            name,
+            start,
+            call,
+            epoch_key: None,
+            channels: BTreeMap::new(),
+            head: group_head(mls.extensions()),
+            pending_head: None,
+            mls,
+        })
+    }
+
+    /// The group's name: in a group of one channel, the channel.
+    pub fn name(&self) -> Id {
+        self.name
+    }
+
+    /// Carries `channel` from group epoch `group_start` on, where its
+    /// epoch is `channel_start`, with `keys` it held before (by channel
+    /// epoch; a key already held is kept). Its key at the current epoch is
+    /// derived at once if the segment has started. Carrying a channel
+    /// again replaces its segment and keeps its keys.
+    pub fn carry(
+        &mut self,
+        channel: Id,
+        channel_start: u64,
+        group_start: u64,
+        keys: BTreeMap<u64, [u8; 32]>,
+    ) {
+        if self.call {
+            return;
+        }
+        let carried = self.channels.entry(channel).or_insert(Carried {
+            channel_start,
+            group_start,
+            keys: BTreeMap::new(),
+        });
+        carried.channel_start = channel_start;
+        carried.group_start = group_start;
+        for (epoch, key) in keys {
+            carried
+                .keys
+                .entry(epoch)
+                .or_insert_with(|| Zeroizing::new(key));
+        }
+        self.derive_channel_keys();
+    }
+
+    /// Stops carrying `channel` (it moved to another group): returns the
+    /// keys held for it, for the group that carries it next.
+    pub fn uncarry(&mut self, channel: Id) -> Option<BTreeMap<u64, [u8; 32]>> {
+        self.channels
+            .remove(&channel)
+            .map(|c| c.keys.iter().map(|(e, k)| (*e, **k)).collect())
+    }
+
+    /// The channels the group carries.
+    pub fn channels(&self) -> Vec<Id> {
+        self.channels.keys().copied().collect()
+    }
+
+    /// `channel`'s epoch now; `None` unless the group carries it and its
+    /// segment has started.
+    pub fn channel_epoch(&self, channel: Id) -> Option<u64> {
+        self.channels.get(&channel)?.epoch_at(self.epoch())
+    }
+
+    /// Every carried channel with its segment and keys, for the caller to
+    /// keep beside the stored group ([`Device::load_group`]).
+    pub fn carried(&self) -> Vec<CarriedChannel> {
+        self.channels
+            .iter()
+            .map(|(&channel, c)| CarriedChannel {
+                channel,
+                channel_start: c.channel_start,
+                group_start: c.group_start,
+                keys: c.keys.iter().map(|(e, k)| (*e, **k)).collect(),
+            })
+            .collect()
+    }
+
+    /// Derives each carried channel's key at the current epoch from the
+    /// epoch key, replacing any key held for that epoch: a key this device
+    /// seals under is never one another device chose.
+    fn derive_channel_keys(&mut self) {
+        let Some(epoch_key) = &self.epoch_key else {
+            return;
+        };
+        let epoch = self.start + self.mls.epoch().as_u64();
+        for (&channel, carried) in &mut self.channels {
+            let Some(channel_epoch) = carried.epoch_at(epoch) else {
+                continue;
+            };
+            carried.keys.insert(
+                channel_epoch,
+                Zeroizing::new(channel_key(epoch_key, channel)),
+            );
+        }
+    }
+
+    /// Whether this is a call's group, whose epochs give frame keys for
+    /// the call rather than keys for messages.
+    pub fn is_call(&self) -> bool {
+        self.call
+    }
+
+    /// This device's leaf index in the group.
+    pub fn own_leaf(&self) -> u32 {
+        self.mls.own_leaf_index().u32()
+    }
+
+    /// Each member's leaf index, identity and device.
+    pub fn member_leaves(&self) -> Vec<(u32, PublicKey, PublicKey)> {
+        let verified = Verified::default();
+        self.mls
+            .members()
+            .filter_map(|m| {
+                let (identity, device) =
+                    verified.leaf_owner(&m.credential, &m.signature_key).ok()?;
+                Some((m.index.u32(), identity, device))
+            })
+            .collect()
+    }
+
+    /// The frame key of every member of a call's group at its current
+    /// epoch, this device's own included, as RFC 9605 §5.2 derives them:
+    /// one base key exported from the epoch, each sender's key from it
+    /// and its KID. Never kept: a caller holds them only for the call.
+    pub fn call_keys(&self, device: &Device) -> Result<Vec<CallKey>, EncryptionError> {
+        if !self.call {
+            return Err(EncryptionError::Malformed);
+        }
+        let base: Zeroizing<Vec<u8>> = Zeroizing::new(
+            self.mls
+                .export_secret(
+                    device.provider.crypto(),
+                    crate::call_keys::BASE_KEY_LABEL,
+                    &[],
+                    crate::call_keys::KEY_BYTES,
+                )
+                .map_err(mls)?,
+        );
+        let base: &[u8; crate::call_keys::KEY_BYTES] = base
+            .as_slice()
+            .try_into()
+            .map_err(|_| EncryptionError::Malformed)?;
+        let epoch = self.epoch();
+        let verified = Verified::default();
+        Ok(self
+            .mls
+            .members()
+            .filter_map(|m| {
+                let (identity, device) =
+                    verified.leaf_owner(&m.credential, &m.signature_key).ok()?;
+                let leaf = m.index.u32();
+                Some(CallKey {
+                    identity,
+                    device,
+                    leaf,
+                    key_index: crate::call_keys::key_index(epoch),
+                    key: crate::call_keys::frame_key(base, crate::call_keys::kid(leaf, epoch)),
+                })
+            })
+            .collect())
+    }
+
+    pub fn group_id(&self) -> &[u8] {
+        self.mls.group_id().as_slice()
+    }
+
+    /// The epoch this group started at: in a group of one channel, the
+    /// channel's.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// The group's epoch: its start plus its MLS epoch; in a group of one
+    /// channel, the channel's epoch.
+    pub fn epoch(&self) -> u64 {
+        self.start + self.mls.epoch().as_u64()
+    }
+
+    /// Takes the keys of an earlier group of the channel the group is
+    /// named by, keeping any this group holds already: for a group of one
+    /// channel.
+    pub fn adopt_keys(&mut self, keys: BTreeMap<u64, [u8; 32]>) {
+        self.adopt_channel_keys(self.name, keys);
+    }
+
+    /// Takes keys of `channel` held elsewhere (an earlier group, a key
+    /// change), keeping any this group holds already. Nothing, unless the
+    /// group carries the channel.
+    pub fn adopt_channel_keys(&mut self, channel: Id, keys: BTreeMap<u64, [u8; 32]>) {
+        let Some(carried) = self.channels.get_mut(&channel) else {
+            return;
+        };
+        for (epoch, key) in keys {
+            carried
+                .keys
+                .entry(epoch)
+                .or_insert_with(|| Zeroizing::new(key));
+        }
+    }
+
+    /// The log head the group was last committed under.
+    pub fn head(&self) -> Option<Head> {
+        self.head
+    }
+
+    /// Takes the head of this device's own commit, sent before a restart
+    /// and not yet merged, from its bytes.
+    pub fn expect_own_commit(&mut self, commit: &[u8]) {
+        self.pending_head = commit_head_hint(commit);
+    }
+
+    /// Whether this device is still in the group.
+    pub fn is_active(&self) -> bool {
+        self.mls.is_active()
+    }
+
+    /// The (identity, device) of every member.
+    pub fn members(&self) -> Vec<(PublicKey, PublicKey)> {
+        let verified = Verified::default();
+        self.mls
+            .members()
+            .filter_map(|m| verified.leaf_owner(&m.credential, &m.signature_key).ok())
+            .collect()
+    }
+
+    /// The keys of the channel the group is named by: for a group of one
+    /// channel.
+    pub fn epoch_keys(&self) -> BTreeMap<u64, [u8; 32]> {
+        self.channel_keys(self.name)
+    }
+
+    /// The keys held for `channel`, by channel epoch.
+    pub fn channel_keys(&self, channel: Id) -> BTreeMap<u64, [u8; 32]> {
+        self.channels
+            .get(&channel)
+            .map(|c| c.keys.iter().map(|(e, k)| (*e, **k)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Applies this device's own commit once the server has ordered it.
+    pub fn merge_own_commit(&mut self, device: &Device) -> Result<(), EncryptionError> {
+        self.mls
+            .merge_pending_commit(&device.provider)
+            .map_err(mls)?;
+        // A commit setting the context names its head there.
+        self.head = self
+            .pending_head
+            .take()
+            .into_iter()
+            .chain(group_head(self.mls.extensions()))
+            .max_by_key(|h| h.sequence);
+        self.keep_epoch_key(&device.provider)
+    }
+
+    /// Removes a group this device started whose first commit lost the
+    /// race to another device's, so the winner's welcome to the same group
+    /// id can be joined.
+    pub fn delete(mut self, device: &Device) -> Result<(), EncryptionError> {
+        self.mls.delete(device.provider.storage()).map_err(mls)
+    }
+
+    /// Drops this device's own commit that the server refused.
+    pub fn discard_own_commit(&mut self, device: &Device) -> Result<(), EncryptionError> {
+        self.pending_head = None;
+        self.mls
+            .clear_pending_commit(device.provider.storage())
+            .map_err(mls)
+    }
+
+    /// Takes the new epoch's key and each carried channel's key from it.
+    fn keep_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
+        self.refresh_epoch_key(provider)?;
+        self.derive_channel_keys();
+        Ok(())
+    }
+
+    fn refresh_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
+        self.epoch_key = None;
+        // A call's group seals no messages: its secrets give frame keys,
+        // which are never kept. A replacing group's first epoch holds only
+        // its creator and shares its epoch with the group it replaces: it
+        // gets no key, so nothing is sealed there.
+        if self.call || !self.mls.is_active() || (self.start > 0 && self.mls.epoch().as_u64() == 0)
+        {
+            return Ok(());
+        }
+        let key = self
+            .mls
+            .export_secret(provider.crypto(), EPOCH_KEY_LABEL, &[], 32)
+            .map_err(mls)?;
+        let key: [u8; 32] = key.try_into().map_err(|_| EncryptionError::Malformed)?;
+        self.epoch_key = Some(Zeroizing::new(key));
+        Ok(())
+    }
+
+    /// Opens a message as it arrives: only while the group's head is no
+    /// older than `newest`, the sequence of the newest entry in this
+    /// device's replay that changes who can view the channel; only at the
+    /// group's current epoch; and only from a device in the group now. A
+    /// device removed from the group, still sealing at its last epoch, is
+    /// refused here, and so is every message while the removal's commit has
+    /// not landed. The server accepts a message only at the group's stored
+    /// epoch, so an honest message is never at an older epoch when it
+    /// arrives.
+    pub fn open_live(&self, envelope: &[u8], newest: u64) -> Result<Opened, EncryptionError> {
+        if self.head().is_none_or(|head| head.sequence < newest) {
+            return Err(EncryptionError::BehindLog);
+        }
+        let opened = self.open(envelope)?;
+        if Some(opened.epoch) != self.channel_epoch(opened.channel) {
+            return Err(EncryptionError::StaleEpoch(opened.epoch));
+        }
+        // Only the sender's own leaf is checked, so the cost does not grow
+        // with the group.
+        let owner = self
+            .mls
+            .members()
+            .find(|m| m.signature_key == opened.device.as_bytes().as_slice())
+            .and_then(|m| {
+                Verified::default()
+                    .leaf_owner(&m.credential, &m.signature_key)
+                    .ok()
+            });
+        if owner != Some((opened.identity, opened.device)) {
+            return Err(EncryptionError::NotEntitled);
+        }
+        Ok(opened)
+    }
+
+    /// Opens a stored message sealed at any epoch this device holds the key
+    /// of, as history.
+    pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
+        let id: [u8; 32] = Sha256::digest(envelope).into();
+        let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
+        let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
+            .map(u64::from_be_bytes)
+            .map_err(|_| EncryptionError::BadMessage)?;
+        let key = self
+            .channels
+            .get(&channel)
+            .ok_or(EncryptionError::BadMessage)?
+            .keys
+            .get(&envelope.epoch)
+            .ok_or(EncryptionError::NoEpochKey(envelope.epoch))?;
+        if envelope.nonce.len() != 24 {
+            return Err(EncryptionError::Malformed);
+        }
+        let plaintext = XChaCha20Poly1305::new(key.as_ref().into())
+            .decrypt(
+                XNonce::from_slice(&envelope.nonce),
+                Payload {
+                    msg: &envelope.ciphertext,
+                    aad: &envelope_aad(&envelope.group_id, envelope.epoch),
+                },
+            )
+            .map_err(|_| EncryptionError::BadMessage)?;
+        let sealed =
+            pb::Sealed::decode(plaintext.as_slice()).map_err(|_| EncryptionError::Malformed)?;
+        let certificate = sealed
+            .device_certificate
+            .ok_or(EncryptionError::Malformed)?;
+        let (identity, device) = certificate_owner(&certificate)?;
+        let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
+        let body = device
+            .verify(Purpose::Message, &signed)
+            .map_err(|_| EncryptionError::BadMessage)?;
+        let body = pb::SealedBody::decode(body).map_err(|_| EncryptionError::Malformed)?;
+        // The signature covers the group and epoch, so a member cannot
+        // replay another's message into another group or epoch.
+        if body.group_id != envelope.group_id || body.epoch != envelope.epoch {
+            return Err(EncryptionError::BadMessage);
+        }
+        Ok(Opened {
+            channel,
+            identity,
+            device,
+            epoch: body.epoch,
+            sent_at: body.sent_at,
+            content: body.content.ok_or(EncryptionError::Malformed)?,
+            gossip: body.gossip,
+            id,
+        })
+    }
+}
+
+/// Who may read each channel as a log replays, and the sequence of the
+/// newest entry that changed it: the `newest` a channel's group must have
+/// been committed at before its messages open live. The server keeps one
+/// to refuse messages in a group behind the log; a client keeps one per
+/// community it replays.
+#[derive(Clone, Debug, Default)]
+pub struct ReaderTracker {
+    pub readers: BTreeMap<Id, Readers>,
+    pub newest_change: BTreeMap<Id, u64>,
+    /// Per identity, what its part in each channel's readers was last
+    /// worked out from, so a change to one member touches only the
+    /// channels where its part changes.
+    seen: BTreeMap<PublicKey, Seen>,
+    /// What each entry that changed a channel's readers changed, oldest
+    /// first, so its readers at an earlier head (which a commit or a
+    /// welcome names) can be found by undoing the later ones.
+    changes: BTreeMap<Id, Vec<ReadersChange>>,
+    /// Whether `changes` is kept: only a tracker asked for readers at an
+    /// earlier head needs it (a client); the server reads only the newest.
+    history: bool,
+    /// While set, entries are taken in without reader work: see
+    /// [`ReaderTracker::waiting_for`].
+    wait: Option<Wait>,
+}
+
+/// When a tracker that skips reader work starts it.
+#[derive(Clone, Debug)]
+struct Wait {
+    identity: PublicKey,
+    device: PublicKey,
+    from: u64,
+}
+
+/// Whether a member may view a channel, and read its history there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Access {
+    views: bool,
+    history: bool,
+}
+
+/// One identity's part in the readers, as last worked out.
+#[derive(Clone, Debug, Default)]
+struct Seen {
+    /// Its devices then, sorted.
+    keys: Vec<PublicKey>,
+    /// Every device key any channel's readers ever gave it: a superset of
+    /// its devices in any one channel.
+    placed: BTreeSet<PublicKey>,
+    /// Its access in each channel where it views (others: none).
+    access: BTreeMap<Id, Access>,
+}
+
+/// What one entry changed in one channel's readers.
+#[derive(Clone, Debug, Default)]
+struct ReadersChange {
+    sequence: u64,
+    /// (device, identity) pairs.
+    added: Vec<(PublicKey, PublicKey)>,
+    removed: Vec<(PublicKey, PublicKey)>,
+    history_added: Vec<PublicKey>,
+    history_removed: Vec<PublicKey>,
+}
+
+impl ReadersChange {
+    /// The change from `before` (None: the channel is new) to `after`.
+    fn between(sequence: u64, before: Option<&Readers>, after: &Readers) -> Self {
+        let empty = Readers {
+            head: after.head,
+            devices: BTreeMap::new(),
+            history: BTreeSet::new(),
+        };
+        let before = before.unwrap_or(&empty);
+        // Both lists are sorted by device: one walk through each.
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
+        let mut old = before.devices.iter().peekable();
+        let mut new = after.devices.iter().peekable();
+        loop {
+            match (old.peek(), new.peek()) {
+                (None, None) => break,
+                (Some(&(d, o)), None) => {
+                    removed.push((*d, *o));
+                    old.next();
+                }
+                (None, Some(&(d, o))) => {
+                    added.push((*d, *o));
+                    new.next();
+                }
+                (Some(&(a, ao)), Some(&(b, bo))) => match a.cmp(b) {
+                    std::cmp::Ordering::Less => {
+                        removed.push((*a, *ao));
+                        old.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        added.push((*b, *bo));
+                        new.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if ao != bo {
+                            removed.push((*a, *ao));
+                            added.push((*b, *bo));
+                        }
+                        old.next();
+                        new.next();
+                    }
+                },
+            }
+        }
+        ReadersChange {
+            sequence,
+            added,
+            removed,
+            history_added: after.history.difference(&before.history).copied().collect(),
+            history_removed: before.history.difference(&after.history).copied().collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.history_added.is_empty()
+            && self.history_removed.is_empty()
+    }
+
+    /// Turns `readers` back to how they were before this change.
+    fn undo(&self, readers: &mut Readers) {
+        for (device, _) in &self.added {
+            readers.devices.remove(device);
+        }
+        for (device, owner) in &self.removed {
+            readers.devices.insert(*device, *owner);
+        }
+        for identity in &self.history_added {
+            readers.history.remove(identity);
+        }
+        readers.history.extend(self.history_removed.iter().copied());
+    }
+}
+
+impl ReaderTracker {
+    /// A tracker that also keeps each channel's reader changes, so
+    /// [`ReaderTracker::readers_at`] can answer for earlier heads. Without
+    /// it (`default()`), `readers_at` answers None.
+    pub fn with_history() -> Self {
+        ReaderTracker {
+            history: true,
+            ..Default::default()
+        }
+    }
+
+    /// This tracker, skipping all reader work until the log lists `device`
+    /// among `identity`'s devices, as a member, at sequence `from` or later;
+    /// it then works out every channel's readers whole at that entry.
+    ///
+    /// Readers before that entry are not known ([`ReaderTracker::readers_at`]
+    /// answers None), and every channel's newest change is that entry. Both
+    /// hold for what `device` reads, given `from` is at most the head of
+    /// every group it holds: a commit or welcome that `device` judges names
+    /// a head no older than the one its group stands at, or than the entry
+    /// that made `device` a reader; and the entry that lists `device` changes
+    /// the readers of every channel `identity` views, so a channel `device`
+    /// reads changed there.
+    pub fn waiting_for(mut self, identity: PublicKey, device: PublicKey, from: u64) -> Self {
+        self.wait = Some(Wait {
+            identity,
+            device,
+            from,
+        });
+        self
+    }
+
+    /// `channel`'s readers as they stood at log sequence `sequence`, or
+    /// None if the channel didn't exist then (or no longer does). The head
+    /// is left at the newest entry this tracker took in: the caller, who
+    /// holds the log, names the head it asked for.
+    pub fn readers_at(&self, channel: Id, sequence: u64) -> Option<Readers> {
+        let changes = self.changes.get(&channel)?;
+        if changes.first().is_none_or(|c| c.sequence > sequence) {
+            return None;
+        }
+        let mut readers = self.readers.get(&channel)?.clone();
+        for change in changes.iter().rev().take_while(|c| c.sequence > sequence) {
+            change.undo(&mut readers);
+        }
+        Some(readers)
+    }
+
+    /// Takes in the state after one more entry and what it did (for the
+    /// founding entry, [`Effect::AccessChanged`]), and returns the channels
+    /// whose readers it changed. A change to one member's membership
+    /// recomputes only that member's part; a deleted channel is forgotten.
+    pub fn observe(
+        &mut self,
+        after: &Community,
+        effect: &Effect,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+    ) -> Vec<Id> {
+        self.readers.retain(|id, _| after.channels.contains_key(id));
+        self.newest_change
+            .retain(|id, _| after.channels.contains_key(id));
+        self.changes.retain(|id, _| after.channels.contains_key(id));
+        if let Some(wait) = &self.wait {
+            let listed = after.head_sequence >= wait.from
+                && member_devices(after, wait.identity, documents)
+                    .is_some_and(|keys| keys.contains(&wait.device));
+            if !listed {
+                return Vec::new();
+            }
+            self.wait = None;
+            return self.recompute(after, documents, |_, _| true);
+        }
+        let members: Vec<PublicKey> = match effect {
+            Effect::None | Effect::MessageDeleted { .. } => vec![],
+            Effect::MemberJoined(m) | Effect::IdentityDisputed(m) | Effect::MemberChanged(m) => {
+                vec![*m]
+            }
+            Effect::MemberRemoved { member, .. } => vec![*member],
+            Effect::IdentityRotated { old, new } => vec![*old, *new],
+            Effect::AccessChanged => {
+                return self.recompute(after, documents, |_, _| true);
+            }
+            Effect::ChannelsChanged(channels) => {
+                let changed = self.recompute(after, documents, |id, tracked| {
+                    !tracked || channels.contains(&id)
+                });
+                for readers in self.readers.values_mut() {
+                    readers.head = Head::of(after);
+                }
+                return changed;
+            }
+        };
+        let mut changed = self.recompute(after, documents, |_, tracked| !tracked);
+        for readers in self.readers.values_mut() {
+            readers.head = Head::of(after);
+        }
+        let mut changes: BTreeMap<Id, ReadersChange> = BTreeMap::new();
+        for &m in &members {
+            let mut keys = member_devices(after, m, documents).unwrap_or_default();
+            keys.sort_unstable();
+            keys.dedup();
+            let seen = self.seen.entry(m).or_default();
+            let keys_changed = seen.keys != keys;
+            seen.placed.extend(keys.iter().copied());
+            // Its permissions in a channel no overwrite touches, the same
+            // in all of them.
+            let mut open_permissions = None;
+            let mut before: Vec<PublicKey> = Vec::new();
+            for (&channel, c) in &after.channels {
+                let open = after.overwrites_of(c).is_empty();
+                let permissions = match (open, open_permissions) {
+                    (true, Some(p)) => p,
+                    _ => {
+                        let p = after.channel_permissions(&m, channel, 0);
+                        if open {
+                            open_permissions = Some(p);
+                        }
+                        p
+                    }
+                };
+                let views = permissions.contains(Permissions::VIEW_CHANNEL);
+                let access = Access {
+                    views,
+                    history: views && permissions.contains(Permissions::READ_MESSAGE_HISTORY),
+                };
+                let was = seen.access.get(&channel).copied().unwrap_or_default();
+                if !keys_changed && was == access {
+                    continue;
+                }
+                if access.views {
+                    seen.access.insert(channel, access);
+                } else {
+                    seen.access.remove(&channel);
+                }
+                let readers = self.readers.get_mut(&channel).expect("recomputed above");
+                let change = changes.entry(channel).or_insert_with(|| ReadersChange {
+                    sequence: after.head_sequence,
+                    ..ReadersChange::default()
+                });
+                let now: &[PublicKey] = if views { &keys } else { &[] };
+                before.clear();
+                before.extend(
+                    seen.placed
+                        .iter()
+                        .filter(|d| readers.devices.get(d) == Some(&m))
+                        .copied(),
+                );
+                for &device in before.iter().filter(|d| now.binary_search(d).is_err()) {
+                    readers.devices.remove(&device);
+                    change.removed.push((device, m));
+                }
+                for &device in now.iter().filter(|d| !before.contains(d)) {
+                    // A device another identity already holds stays its.
+                    if let std::collections::btree_map::Entry::Vacant(v) =
+                        readers.devices.entry(device)
+                    {
+                        v.insert(m);
+                        change.added.push((device, m));
+                    }
+                }
+                match (readers.history.contains(&m), access.history) {
+                    (false, true) => {
+                        readers.history.insert(m);
+                        change.history_added.push(m);
+                    }
+                    (true, false) => {
+                        readers.history.remove(&m);
+                        change.history_removed.push(m);
+                    }
+                    _ => {}
+                }
+            }
+            seen.keys = keys;
+        }
+        for (channel, change) in changes {
+            if change.is_empty() {
+                continue;
+            }
+            self.newest_change.insert(channel, after.head_sequence);
+            if self.history {
+                self.changes.entry(channel).or_default().push(change);
+            }
+            if !changed.contains(&channel) {
+                changed.push(channel);
+            }
+        }
+        changed
+    }
+
+    /// Recomputes whole every channel `whole` picks (given the channel and
+    /// whether it is already tracked: new channels are always computed), and
+    /// returns those whose readers changed.
+    fn recompute(
+        &mut self,
+        after: &Community,
+        documents: &dyn Fn(&PublicKey) -> Option<Vec<PublicKey>>,
+        whole: impl Fn(Id, bool) -> bool,
+    ) -> Vec<Id> {
+        let mut changed = Vec::new();
+        let mut open = OpenPermissions::default();
+        for &channel in after.channels.keys() {
+            let tracked = self.readers.contains_key(&channel);
+            if tracked && !whole(channel, tracked) {
+                continue;
+            }
+            let seen = &mut self.seen;
+            let now =
+                Readers::of_channel_noting(after, channel, documents, &mut open, |m, access| {
+                    let entry = seen.entry(m).or_default();
+                    if access.views {
+                        entry.access.insert(channel, access);
+                    } else {
+                        entry.access.remove(&channel);
+                    }
+                });
+            // A new channel's first change is never undone (before it the
+            // channel had no readers to find), so it records only when.
+            let change = match self.readers.get(&channel) {
+                Some(before) => ReadersChange::between(after.head_sequence, Some(before), &now),
+                None => ReadersChange {
+                    sequence: after.head_sequence,
+                    ..Default::default()
+                },
+            };
+            // A device already among the readers was placed when it came.
+            let added = if tracked {
+                Box::new(change.added.iter().map(|(d, o)| (d, o)))
+                    as Box<dyn Iterator<Item = (&PublicKey, &PublicKey)>>
+            } else {
+                Box::new(now.devices.iter())
+            };
+            for (&device, &owner) in added {
+                self.seen.entry(owner).or_default().placed.insert(device);
+            }
+            if !tracked || !change.is_empty() {
+                self.newest_change.insert(channel, after.head_sequence);
+                if self.history {
+                    self.changes.entry(channel).or_default().push(change);
+                }
+                changed.push(channel);
+            }
+            self.readers.insert(channel, now);
+        }
+        changed
+    }
+
+    /// Whether this tracker still skips reader work
+    /// ([`ReaderTracker::waiting_for`]).
+    pub fn waiting(&self) -> bool {
+        self.wait.is_some()
+    }
+
+    /// The sequence a channel's group must be committed at, at least.
+    pub fn newest(&self, channel: Id) -> Option<u64> {
+        self.newest_change.get(&channel).copied()
+    }
+}
+
+/// The most epoch keys one keyring carries: with the largest gossiped
+/// entry and the sealing around it, a keyring always fits a sealed message.
+pub const MAX_KEYRING_KEYS: usize = 800;
+
+/// The newest [`MAX_KEYRING_KEYS`] keys below `before` (none: no bound).
+fn keyring_page(keys: &BTreeMap<u64, Zeroizing<[u8; 32]>>, before: Option<u64>) -> pb::Keyring {
+    let range = match before {
+        Some(below) => keys.range(..below),
+        None => keys.range(..),
+    };
+    pb::Keyring {
+        keys: range
+            .rev()
+            .take(MAX_KEYRING_KEYS)
+            .map(|(epoch, key)| pb::EpochKey {
+                epoch: *epoch,
+                key: key.to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// A channel's key at a group epoch: HKDF-Expand(epoch key,
+/// "comvoip.v1 channel-key" || channel id, 32).
+fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<Sha256>::from_prk(epoch_key).expect("a 32-byte key is a SHA-256 PRK");
+    let mut info = CHANNEL_KEY_LABEL.to_vec();
+    info.extend_from_slice(&channel.to_be_bytes());
+    let mut key = [0u8; 32];
+    hk.expand(&info, &mut key)
+        .expect("32 bytes is within HKDF-SHA-256's output");
+    key
+}
+
+fn envelope_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
+    let mut aad = ENVELOPE_CONTEXT.to_vec();
+    aad.extend_from_slice(group_id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+mod assignment;
+pub use assignment::{
+    Assignment, AssignmentChange, GroupMode, NamesMismatch, Placement, SharedGroup, committer_order,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// Measures the operations whose cost grows with group size, in a group
+/// of `size` devices: committing a removal, applying it as another member,
+/// and committing an add (its welcome carries the whole ratchet tree);
+/// then another member applying `later_adds` more adds in a row, as a
+/// device back after others joined does. `now_ms` reads a clock in
+/// milliseconds (the platform's own, so this runs in WebAssembly too).
+#[doc(hidden)]
+pub fn benchmark(
+    size: usize,
+    later_adds: usize,
+    now_ms: &dyn Fn() -> f64,
+) -> Result<Benchmark, EncryptionError> {
+    let started = now_ms();
+    let devices: Vec<Device> = (0..size + 1 + later_adds)
+        .map(|_| {
+            let (identity, device) = (SigningKey::generate(), SigningKey::generate());
+            let certificate =
+                crate::identity::issue_device_certificate(&identity, device.public(), "bench", 0);
+            Device::new(device, certificate)
+        })
+        .collect::<Result<_, _>>()?;
+    let mut readers = Readers {
+        head: Head {
+            sequence: 1,
+            hash: [1; 32],
+        },
+        devices: devices[..size]
+            .iter()
+            .map(|d| (d.device_key(), d.identity()))
+            .collect(),
+        history: BTreeSet::new(),
+    };
+    let packages: BTreeMap<PublicKey, Vec<u8>> = devices
+        .iter()
+        .map(|d| Ok((d.device_key(), d.key_package()?)))
+        .collect::<Result<_, EncryptionError>>()?;
+    let lookup = |d: &PublicKey| packages.get(d).cloned();
+    let (first, second) = (&devices[0], &devices[1]);
+    let created = now_ms();
+    let mut group = first.create_group(1, 0, readers.head)?;
+    let commit = first
+        .reconcile(&mut group, &readers, &lookup, false)?
+        .ok_or(EncryptionError::Malformed)?;
+    group.merge_own_commit(first)?;
+    let welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
+    let tree = commit.tree.ok_or(EncryptionError::Malformed)?;
+    let create_ms = now_ms() - created;
+    let create_bytes = [commit.commit.len(), welcome.len(), tree.len()];
+    let setup_ms = now_ms() - started;
+    let started = now_ms();
+    let mut joined = second.join(&welcome, &tree, |_| Ok(readers.clone()))?;
+    let join_ms = now_ms() - started;
+
+    let mut step = |readers: &Readers| -> Result<(f64, f64), EncryptionError> {
+        let started = now_ms();
+        let commit = first
+            .reconcile(&mut group, readers, &lookup, false)?
+            .ok_or(EncryptionError::Malformed)?;
+        group.merge_own_commit(first)?;
+        let commit_ms = now_ms() - started;
+        let started = now_ms();
+        second.process_commit(&mut joined, &commit.commit, |_| Ok(readers.clone()))?;
+        Ok((commit_ms, now_ms() - started))
+    };
+    readers.devices.remove(&devices[size - 1].device_key());
+    readers.head = Head {
+        sequence: 2,
+        hash: [2; 32],
+    };
+    let (remove_ms, process_ms) = step(&readers)?;
+    readers
+        .devices
+        .insert(devices[size].device_key(), devices[size].identity());
+    readers.head = Head {
+        sequence: 3,
+        hash: [3; 32],
+    };
+    // The add, kept apart so its welcome can be joined by.
+    let started = now_ms();
+    let commit = first
+        .reconcile(&mut group, &readers, &lookup, false)?
+        .ok_or(EncryptionError::Malformed)?;
+    group.merge_own_commit(first)?;
+    let add_ms = now_ms() - started;
+    let started = now_ms();
+    second.process_commit(&mut joined, &commit.commit, |_| Ok(readers.clone()))?;
+    let add_process_ms = now_ms() - started;
+    let add_welcome = commit.welcome.ok_or(EncryptionError::Malformed)?;
+    let add_tree = commit.tree.ok_or(EncryptionError::Malformed)?;
+    let add_bytes = [commit.commit.len(), add_welcome.len(), add_tree.len()];
+    let started = now_ms();
+    devices[size].join_at(
+        &add_welcome,
+        &add_tree,
+        commit_head_hint(&commit.commit),
+        |_| Ok(readers.clone()),
+    )?;
+    let added_join_ms = now_ms() - started;
+    let mut later_adds_ms = 0.0;
+    for (n, device) in devices[size + 1..].iter().enumerate() {
+        readers
+            .devices
+            .insert(device.device_key(), device.identity());
+        let sequence = 4 + n as u64;
+        readers.head = Head {
+            sequence,
+            hash: [(sequence % 256) as u8; 32],
+        };
+        let commit = first
+            .reconcile(&mut group, &readers, &lookup, false)?
+            .ok_or(EncryptionError::Malformed)?;
+        group.merge_own_commit(first)?;
+        let started = now_ms();
+        second.process_commit(&mut joined, &commit.commit, |_| Ok(readers.clone()))?;
+        later_adds_ms += now_ms() - started;
+    }
+    let message = first.seal(&group, text_content("benchmark"), None, 0)?;
+    let started = now_ms();
+    joined.open_live(&message, readers.head.sequence)?;
+    let open_ms = now_ms() - started;
+    Ok(Benchmark {
+        size,
+        setup_ms,
+        create_ms,
+        create_bytes,
+        join_ms,
+        remove_ms,
+        add_ms,
+        add_bytes,
+        added_join_ms,
+        add_process_ms,
+        later_adds_ms,
+        process_ms,
+        open_ms,
+    })
+}
+
+fn text_content(body: &str) -> pb::Content {
+    pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: body.into(),
+            reply_to: vec![],
+            attachments: vec![],
+        })),
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Benchmark {
+    pub size: usize,
+    pub setup_ms: f64,
+    /// Creating the group with every device in one commit, as a new
+    /// channel's or a replacing group's first commit does.
+    pub create_ms: f64,
+    /// That commit's size, its welcome's and the tree's beside it.
+    pub create_bytes: [usize; 3],
+    /// Joining by a welcome, as a new device does in each channel.
+    pub join_ms: f64,
+    /// Committing a removal.
+    pub remove_ms: f64,
+    /// Committing an add, welcome included.
+    pub add_ms: f64,
+    /// The add's commit, its welcome (for the one device added) and the
+    /// tree uploaded beside it.
+    pub add_bytes: [usize; 3],
+    /// The added device joining by that welcome and tree.
+    pub added_join_ms: f64,
+    /// Another member applying the removal.
+    pub process_ms: f64,
+    /// Another member applying the add.
+    pub add_process_ms: f64,
+    /// Another member applying the later adds, one after another.
+    pub later_adds_ms: f64,
+    /// Opening one arriving message as another member.
+    pub open_ms: f64,
+}

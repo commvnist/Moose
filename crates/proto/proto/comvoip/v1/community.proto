@@ -1,0 +1,237 @@
+syntax = "proto3";
+
+// The signed community log. Every change to a community is an entry signed
+// by the identity key of the member who made it, over its content and the
+// previous entry's hash. The server and every client replay the log with the
+// same rules (comvoip-core `community`), so no party trusts another's account
+// of who may do what.
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+
+message CommunityEntry {
+  uint64 sequence = 1;       // 0 for the founding entry, then +1
+  bytes previous_hash = 2;   // SHA-256 of the previous entry's signed body; empty at 0
+  bytes author = 3;          // identity key that signed this entry
+  uint64 created_at = 4;     // Unix seconds, as the author's clock saw it
+  oneof change {
+    Found found = 10;
+    SetCommunity set_community = 11;
+    CreateCategory create_category = 12;
+    EditCategory edit_category = 13;
+    DeleteCategory delete_category = 14;
+    CreateChannel create_channel = 15;
+    EditChannel edit_channel = 16;
+    DeleteChannel delete_channel = 17;
+    CreateRole create_role = 18;
+    EditRole edit_role = 19;
+    DeleteRole delete_role = 20;
+    MoveRole move_role = 21;
+    SetMemberRoles set_member_roles = 22;
+    SetOverwrite set_overwrite = 23;
+    CreateInvite create_invite = 24;
+    RevokeInvite revoke_invite = 25;
+    Join join = 26;
+    Leave leave = 27;
+    Kick kick = 28;
+    Ban ban = 29;
+    Unban unban = 30;
+    Timeout timeout = 31;
+    SetNickname set_nickname = 32;
+    DeleteMessage delete_message = 33;
+    RotateIdentity rotate_identity = 34;
+    ChangeRecovery change_recovery = 35;
+    UpdateIdentity update_identity = 36;
+  }
+}
+
+enum JoinPolicy {
+  JOIN_POLICY_INVITE_ONLY = 0;
+  JOIN_POLICY_OPEN = 1;
+}
+
+// What a log is: the server's community (space 0), or a conversation
+// hosted beside it, which caps its members and lets its owner leave.
+enum SpaceKind {
+  SPACE_KIND_COMMUNITY = 0;
+  SPACE_KIND_DIRECT = 1; // at most 2 members
+  SPACE_KIND_GROUP = 2;  // at most 10 members
+}
+
+enum ChannelKind {
+  CHANNEL_KIND_TEXT = 0;
+  CHANNEL_KIND_VOICE = 1;
+}
+
+// Founds the community. The author becomes its owner and its first member.
+message Found {
+  string name = 1;
+  Signed owner_document = 2; // the owner's identity document
+  SpaceKind kind = 3;
+}
+
+message SetCommunity {
+  optional string name = 1;
+  optional bytes icon = 2; // SHA-256 of an icon blob, or empty for none
+  optional JoinPolicy join_policy = 3;
+  optional uint32 retention_days = 4; // 0 keeps messages forever
+}
+
+// Categories, channels and roles are identified by the sequence number of
+// the entry that created them.
+message CreateCategory {
+  string name = 1;
+  int64 position = 2;
+}
+
+message EditCategory {
+  uint64 category = 1;
+  optional string name = 2;
+  optional int64 position = 3;
+}
+
+message DeleteCategory {
+  uint64 category = 1;
+}
+
+message CreateChannel {
+  ChannelKind kind = 1;
+  string name = 2;
+  uint64 category = 3; // 0: no category
+  string topic = 4;
+  int64 position = 5;
+}
+
+message EditChannel {
+  uint64 channel = 1;
+  optional string name = 2;
+  optional string topic = 3;
+  optional uint64 category = 4;
+  optional int64 position = 5;
+  optional bool synced_with_category = 6;
+}
+
+message DeleteChannel {
+  uint64 channel = 1;
+}
+
+message CreateRole {
+  string name = 1;
+  uint32 color = 2; // 0xRRGGBB, 0 for none
+  uint64 permissions = 3;
+  bool hoist = 4;
+  bool mentionable = 5;
+}
+
+message EditRole {
+  uint64 role = 1;
+  optional string name = 2;
+  optional uint32 color = 3;
+  optional uint64 permissions = 4;
+  optional bool hoist = 5;
+  optional bool mentionable = 6;
+}
+
+message DeleteRole {
+  uint64 role = 1;
+}
+
+// Moves a role to a position; 1 is just above @everyone.
+message MoveRole {
+  uint64 role = 1;
+  uint32 position = 2;
+}
+
+message SetMemberRoles {
+  bytes member = 1;
+  repeated uint64 roles = 2; // the complete set, @everyone excluded
+}
+
+// Sets the overwrite of one subject on one channel or category. An overwrite
+// with allow = deny = 0 is removed.
+message SetOverwrite {
+  oneof target {
+    uint64 channel = 1;
+    uint64 category = 2;
+  }
+  oneof subject {
+    uint64 role = 3;
+    bytes member = 4;
+  }
+  uint64 allow = 5;
+  uint64 deny = 6;
+}
+
+message CreateInvite {
+  bytes code_hash = 1; // SHA-256 of the secret code
+  uint64 expires_at = 2; // 0: never
+  uint32 max_uses = 3;   // 0: unlimited
+  bytes invitee = 4;     // an identity key: only it may join with this invite; empty: anyone
+}
+
+message RevokeInvite {
+  bytes code_hash = 1;
+}
+
+// Signed by the joiner. Under an invite-only policy it reveals an invite's
+// secret code.
+message Join {
+  bytes invite_code = 1;
+  Signed identity_document = 2;
+}
+
+message Leave {}
+
+message Kick {
+  bytes member = 1;
+}
+
+message Ban {
+  bytes member = 1;
+  string reason = 2;
+}
+
+message Unban {
+  bytes member = 1;
+}
+
+message Timeout {
+  bytes member = 1;
+  uint64 until = 2; // Unix seconds; 0 lifts it
+}
+
+message SetNickname {
+  bytes member = 1;
+  string nickname = 2; // empty clears it
+}
+
+message DeleteMessage {
+  uint64 channel = 1;
+  bytes message_id = 2;
+}
+
+// Carries a member's rotation statement (signed by their recovery key) and
+// the first identity document signed by the new key. Any member may submit
+// it.
+message RotateIdentity {
+  Signed statement = 1;
+  Signed new_document = 2;
+}
+
+// Carries a member's recovery-key change (signed by their recovery key).
+message ChangeRecovery {
+  Signed statement = 1;
+}
+
+// Carries a newer identity document of a member (new devices, revocations).
+message UpdateIdentity {
+  Signed document = 1;
+}
+
+// Signed by a member's identity key: the head of the log they hold.
+message Attestation {
+  bytes root_hash = 1;
+  uint64 head_sequence = 2;
+  bytes head_hash = 3;
+  uint64 created_at = 4;
+}

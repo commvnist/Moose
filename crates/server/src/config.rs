@@ -1,0 +1,374 @@
+//! Settings, read once from the environment at start.
+
+use std::net::SocketAddr;
+
+use comvoip_core::address::Host;
+use webauthn_rs::prelude::Url;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The domain clients address this server by, e.g. `chat.example.org`.
+    pub domain: Host,
+    pub database_url: String,
+    pub listen: SocketAddr,
+    /// When true, the client address is the last `X-Forwarded-For` entry,
+    /// as the reverse proxy in front of the server appends it.
+    pub behind_proxy: bool,
+    /// How long a connection may send nothing before it is closed. Not read
+    /// from the environment: clients are built around 120 seconds.
+    pub idle_timeout: std::time::Duration,
+    /// How long a reply that may approach the frame limit (commits, a
+    /// welcome) may take to send, beyond the time its size needs on the
+    /// slowest link, before the connection is closed. Not read from the
+    /// environment.
+    pub large_reply_timeout: std::time::Duration,
+    /// The slowest link a large reply is given time for, in bytes a
+    /// second (1 Mbit/s): its bound grows by its size at this rate.
+    pub slowest_link_bytes_per_second: u64,
+    /// The size of every part of a commit sent in parts but the last,
+    /// which may be smaller (`COMMIT_PART_BYTES`, 8 MiB). Not read from
+    /// the environment: clients split at that size.
+    pub commit_part_bytes: usize,
+    /// How text channels are given MLS groups: one per set of readers
+    /// (`COMVOIP_GROUP_MODE=shared`, the default), or one each
+    /// (`per-channel`, the way back if sharing must be turned off).
+    pub group_mode: comvoip_core::encryption::GroupMode,
+    /// Where the web app runs; passkeys are bound to its host. Defaults to
+    /// `https://{domain}`.
+    pub web_origin: Url,
+    /// The built web app, served at every path the API doesn't use.
+    /// Defaults to `/usr/share/comvoip/web`, where the image puts it; a
+    /// missing folder serves no app.
+    pub web_dir: std::path::PathBuf,
+    /// Valkey, through which several processes serve one community
+    /// (`redis://host:6379`). Unset, one process serves it alone.
+    pub valkey_url: Option<String>,
+    /// The call service. Unset, calls are unavailable and text works.
+    pub livekit: Option<LiveKitConfig>,
+    /// Where attachments' sealed bytes are kept. Defaults to
+    /// `/var/lib/comvoip/media`, where the image makes it.
+    pub media_dir: std::path::PathBuf,
+    /// The largest file, in megabytes of 1,000,000 bytes, before sealing
+    /// (`COMVOIP_MAX_FILE_MB`, default 100).
+    pub max_file_mb: u64,
+    /// All files together, in gigabytes of 10^9 bytes, sealed
+    /// (`COMVOIP_MEDIA_MAX_GB`, default 20; the installer sets it from the
+    /// disk's free space).
+    pub media_max_gb: u64,
+}
+
+/// Where LiveKit is and the key the server signs its tokens with.
+#[derive(Clone)]
+pub struct LiveKitConfig {
+    /// The address apps connect to, e.g. `wss://chat.example.org/livekit`.
+    pub public_url: String,
+    /// The address this server reaches LiveKit's room service at, e.g.
+    /// `http://livekit:7880`.
+    pub api_url: String,
+    pub api_key: String,
+    pub api_secret: String,
+}
+
+impl std::fmt::Debug for LiveKitConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveKitConfig")
+            .field("public_url", &self.public_url)
+            .field("api_url", &self.api_url)
+            .field("api_key", &self.api_key)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("{0} is not set; set it to {1}")]
+    Missing(&'static str, &'static str),
+    #[error("{0} is invalid: {1}")]
+    Invalid(&'static str, String),
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Reads settings through `lookup`, so tests need no process environment.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let domain = lookup("COMVOIP_DOMAIN").ok_or(ConfigError::Missing(
+            "COMVOIP_DOMAIN",
+            "the domain users reach this server at",
+        ))?;
+        let domain = Host::parse(&domain)
+            .map_err(|e| ConfigError::Invalid("COMVOIP_DOMAIN", e.to_string()))?;
+        let database_url = lookup("COMVOIP_DATABASE_URL").ok_or(ConfigError::Missing(
+            "COMVOIP_DATABASE_URL",
+            "a postgres:// connection URL",
+        ))?;
+        let listen = lookup("COMVOIP_LISTEN")
+            .unwrap_or_else(|| "0.0.0.0:8080".into())
+            .parse()
+            .map_err(|e: std::net::AddrParseError| {
+                ConfigError::Invalid("COMVOIP_LISTEN", e.to_string())
+            })?;
+        let behind_proxy = match lookup("COMVOIP_BEHIND_PROXY").as_deref() {
+            None | Some("false") | Some("0") => false,
+            Some("true") | Some("1") => true,
+            Some(other) => {
+                return Err(ConfigError::Invalid(
+                    "COMVOIP_BEHIND_PROXY",
+                    format!("{other:?} is not true or false"),
+                ));
+            }
+        };
+        let web_origin = match lookup("COMVOIP_WEB_ORIGIN") {
+            Some(origin) => Url::parse(&origin)
+                .map_err(|e| ConfigError::Invalid("COMVOIP_WEB_ORIGIN", e.to_string()))?,
+            None => Url::parse(&format!("https://{domain}"))
+                .map_err(|e| ConfigError::Invalid("COMVOIP_DOMAIN", e.to_string()))?,
+        };
+        if web_origin.host_str().is_none() {
+            return Err(ConfigError::Invalid(
+                "COMVOIP_WEB_ORIGIN",
+                "it names no host".into(),
+            ));
+        }
+        let web_dir = lookup("COMVOIP_WEB_DIR")
+            .unwrap_or_else(|| "/usr/share/comvoip/web".into())
+            .into();
+        let valkey_url = lookup("COMVOIP_VALKEY_URL").filter(|url| !url.is_empty());
+        let livekit = livekit(&lookup)?;
+        let media_dir = lookup("COMVOIP_MEDIA_DIR")
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "/var/lib/comvoip/media".into())
+            .into();
+        let max_file_mb = positive(&lookup, "COMVOIP_MAX_FILE_MB", 100)?;
+        let media_max_gb = positive(&lookup, "COMVOIP_MEDIA_MAX_GB", 20)?;
+        let group_mode = match lookup("COMVOIP_GROUP_MODE").as_deref() {
+            None | Some("") | Some("shared") => comvoip_core::encryption::GroupMode::Shared,
+            Some("per-channel") => comvoip_core::encryption::GroupMode::PerChannel,
+            Some(other) => {
+                return Err(ConfigError::Invalid(
+                    "COMVOIP_GROUP_MODE",
+                    format!("{other:?} is not shared or per-channel"),
+                ));
+            }
+        };
+        Ok(Config {
+            media_dir,
+            max_file_mb,
+            media_max_gb,
+            livekit,
+            valkey_url,
+            web_origin,
+            web_dir,
+            domain,
+            database_url,
+            listen,
+            behind_proxy,
+            idle_timeout: std::time::Duration::from_secs(120),
+            large_reply_timeout: std::time::Duration::from_secs(30),
+            slowest_link_bytes_per_second: 131_072,
+            commit_part_bytes: comvoip_proto::COMMIT_PART_BYTES,
+            group_mode,
+        })
+    }
+}
+
+/// A whole number above 0, or `default` when unset or empty.
+fn positive(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: u64,
+) -> Result<u64, ConfigError> {
+    match lookup(name).filter(|v| !v.is_empty()) {
+        None => Ok(default),
+        Some(v) => match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(ConfigError::Invalid(
+                name,
+                format!("{v:?} is not a whole number above 0"),
+            )),
+        },
+    }
+}
+
+/// The LiveKit settings: all four, or none (calls unavailable).
+fn livekit(lookup: &impl Fn(&str) -> Option<String>) -> Result<Option<LiveKitConfig>, ConfigError> {
+    const NAMES: [&str; 4] = [
+        "COMVOIP_LIVEKIT_URL",
+        "COMVOIP_LIVEKIT_API_URL",
+        "COMVOIP_LIVEKIT_API_KEY",
+        "COMVOIP_LIVEKIT_API_SECRET",
+    ];
+    let values: Vec<Option<String>> = NAMES
+        .iter()
+        .map(|n| lookup(n).filter(|v| !v.is_empty()))
+        .collect();
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    if let Some(i) = values.iter().position(Option::is_none) {
+        return Err(ConfigError::Missing(
+            NAMES[i],
+            "a value: the LiveKit settings are all set or all unset",
+        ));
+    }
+    let [public_url, api_url, api_key, api_secret] = <[Option<String>; 4]>::try_from(values)
+        .expect("four settings")
+        .map(Option::unwrap);
+    if !(public_url.starts_with("wss://") || public_url.starts_with("ws://")) {
+        return Err(ConfigError::Invalid(
+            "COMVOIP_LIVEKIT_URL",
+            format!("{public_url:?} is not a ws:// or wss:// address"),
+        ));
+    }
+    if !(api_url.starts_with("http://") || api_url.starts_with("https://")) {
+        return Err(ConfigError::Invalid(
+            "COMVOIP_LIVEKIT_API_URL",
+            format!("{api_url:?} is not an http:// or https:// address"),
+        ));
+    }
+    // LiveKit refuses secrets shorter than 32 characters.
+    if api_secret.len() < 32 {
+        return Err(ConfigError::Invalid(
+            "COMVOIP_LIVEKIT_API_SECRET",
+            "it is shorter than 32 characters".into(),
+        ));
+    }
+    Ok(Some(LiveKitConfig {
+        public_url,
+        api_url: api_url.trim_end_matches('/').to_string(),
+        api_key,
+        api_secret,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn defaults_apply_and_the_domain_is_canonical() {
+        let config = Config::from_lookup(lookup(&[
+            ("COMVOIP_DOMAIN", "Chat.Example.org"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+        ]))
+        .unwrap();
+        assert_eq!(config.domain.to_string(), "chat.example.org");
+        assert_eq!(config.listen.to_string(), "0.0.0.0:8080");
+        assert!(!config.behind_proxy);
+        assert_eq!(config.web_origin.as_str(), "https://chat.example.org/");
+        assert!(config.livekit.is_none());
+        assert_eq!(config.max_file_mb, 100);
+        assert_eq!(config.media_max_gb, 20);
+        assert_eq!(config.media_dir.to_str(), Some("/var/lib/comvoip/media"));
+        assert_eq!(
+            config.group_mode,
+            comvoip_core::encryption::GroupMode::Shared
+        );
+    }
+
+    #[test]
+    fn group_mode_is_shared_or_per_channel() {
+        let with = |value: &'static str| {
+            Config::from_lookup(lookup(&[
+                ("COMVOIP_DOMAIN", "a.example"),
+                ("COMVOIP_DATABASE_URL", "postgres://x"),
+                ("COMVOIP_GROUP_MODE", value),
+            ]))
+        };
+        use comvoip_core::encryption::GroupMode;
+        assert_eq!(with("shared").unwrap().group_mode, GroupMode::Shared);
+        assert_eq!(with("").unwrap().group_mode, GroupMode::Shared);
+        assert_eq!(
+            with("per-channel").unwrap().group_mode,
+            GroupMode::PerChannel
+        );
+        for bad in ["Shared", "perchannel", "off"] {
+            let err = with(bad).unwrap_err();
+            assert!(
+                err.to_string().starts_with("COMVOIP_GROUP_MODE is invalid"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_limits_are_whole_numbers_above_zero() {
+        let base = [
+            ("COMVOIP_DOMAIN", "a.example"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+        ];
+        let with = |name: &'static str, value: &'static str| {
+            let mut pairs = base.to_vec();
+            pairs.push((name, value));
+            Config::from_lookup(lookup(&pairs))
+        };
+        assert_eq!(with("COMVOIP_MAX_FILE_MB", "250").unwrap().max_file_mb, 250);
+        assert_eq!(with("COMVOIP_MEDIA_MAX_GB", "7").unwrap().media_max_gb, 7);
+        for bad in ["0", "-1", "1.5", "lots"] {
+            let err = with("COMVOIP_MAX_FILE_MB", bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("COMVOIP_MAX_FILE_MB is invalid"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn livekit_settings_are_all_or_none() {
+        let base = [
+            ("COMVOIP_DOMAIN", "a.example"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+            ("COMVOIP_LIVEKIT_URL", "wss://a.example/livekit"),
+            ("COMVOIP_LIVEKIT_API_URL", "http://livekit:7880/"),
+            ("COMVOIP_LIVEKIT_API_KEY", "comvoip"),
+            (
+                "COMVOIP_LIVEKIT_API_SECRET",
+                "0123456789abcdef0123456789abcdef",
+            ),
+        ];
+        let lk = Config::from_lookup(lookup(&base)).unwrap().livekit.unwrap();
+        assert_eq!(lk.api_url, "http://livekit:7880");
+        let err = Config::from_lookup(lookup(&base[..5])).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("COMVOIP_LIVEKIT_API_SECRET is not set"),
+            "{err}"
+        );
+        let mut short = base;
+        short[5].1 = "short";
+        let err = Config::from_lookup(lookup(&short)).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("COMVOIP_LIVEKIT_API_SECRET is invalid")
+        );
+    }
+
+    #[test]
+    fn a_missing_or_invalid_setting_names_itself() {
+        let err =
+            Config::from_lookup(lookup(&[("COMVOIP_DATABASE_URL", "postgres://x")])).unwrap_err();
+        assert!(err.to_string().starts_with("COMVOIP_DOMAIN is not set"));
+        let err = Config::from_lookup(lookup(&[
+            ("COMVOIP_DOMAIN", "a.example"),
+            ("COMVOIP_DATABASE_URL", "postgres://x"),
+            ("COMVOIP_BEHIND_PROXY", "yes"),
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("COMVOIP_BEHIND_PROXY is invalid")
+        );
+    }
+}

@@ -1,0 +1,1464 @@
+//! The ComVOIP core and client engine as a WebAssembly module, for the web
+//! app's worker.
+//!
+//! Build: `cargo build -p comvoip-wasm --release --target
+//! wasm32-unknown-unknown`, then `wasm-bindgen --target web` on the
+//! output.
+//!
+//! Binary values cross as unpadded base64url strings, as the account API
+//! takes them, and structured results as JSON, so the app needs no
+//! per-type glue. Secrets (seeds, the vault key, OPAQUE export keys) stay
+//! in the worker that holds this module; the app stores only what it is
+//! given here, encrypted at rest.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use comvoip_client::{Engine, Event, Intent, Keys, Notice, Trust};
+use comvoip_core::account::{Suite, VaultKey};
+use comvoip_core::address::{Address, Host, suggest_name as suggest};
+use comvoip_core::attachment;
+use comvoip_core::community::Id;
+use comvoip_core::identity::{
+    DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
+    revoke_device, sign_document, verify_document,
+};
+use comvoip_core::keys::{PublicKey, SigningKey};
+use comvoip_core::permissions::Permissions;
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{self as pb, Signed};
+use opaque_ke::{
+    ClientLogin, ClientLoginFinishParameters, ClientRegistration,
+    ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
+};
+use serde_json::{Value, json};
+use wasm_bindgen::prelude::*;
+
+mod inbox;
+mod manage;
+mod servers;
+
+fn b64(bytes: &[u8]) -> String {
+    B64.encode(bytes)
+}
+
+fn unb64(text: &str) -> Result<Vec<u8>, JsError> {
+    B64.decode(text)
+        .map_err(|_| JsError::new("not unpadded base64url"))
+}
+
+fn key32(text: &str) -> Result<[u8; 32], JsError> {
+    unb64(text)?
+        .try_into()
+        .map_err(|_| JsError::new("expected 32 bytes"))
+}
+
+/// An intent as the app keeps it, as JSON (see [`Session::in_space`]),
+/// with the root it pins, if any.
+fn intent_of(intent: &str) -> Result<(Intent, Option<[u8; 32]>), JsError> {
+    let intent: Value = serde_json::from_str(intent).map_err(err)?;
+    let root = match intent.get("root").and_then(Value::as_str) {
+        Some(root) => Some(key32(root)?),
+        None => None,
+    };
+    let code = |v: &Value| -> Result<Vec<u8>, JsError> {
+        unb64(v["inviteCode"].as_str().unwrap_or_default())
+    };
+    let intent = if let Some(f) = intent.get("found") {
+        Intent::Found {
+            claim_token: f["claimToken"].as_str().unwrap_or_default().to_owned(),
+            name: f["name"].as_str().unwrap_or_default().to_owned(),
+            invite_code: code(f)?,
+        }
+    } else if let Some(j) = intent.get("join") {
+        Intent::Join {
+            invite_code: code(j)?,
+        }
+    } else if let Some(r) = intent.get("rotate") {
+        Intent::Rotate {
+            statement: signed(r["statement"].as_str().unwrap_or_default())?,
+        }
+    } else if let Some(s) = intent.get("start") {
+        let invitees = s["invitees"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| {
+                let key =
+                    PublicKey::from_bytes(&unb64(i["identity"].as_str().unwrap_or_default())?)
+                        .map_err(err)?;
+                Ok((key, code(i)?))
+            })
+            .collect::<Result<Vec<_>, JsError>>()?;
+        Intent::Start {
+            kind: inbox::space_kind(s["kind"].as_str().unwrap_or_default())?,
+            name: s["name"].as_str().unwrap_or_default().to_owned(),
+            invitees,
+        }
+    } else {
+        Intent::SignIn
+    };
+    Ok((intent, root))
+}
+
+fn err(e: impl std::fmt::Display) -> JsError {
+    JsError::new(&e.to_string())
+}
+
+fn hex(key: &PublicKey) -> String {
+    key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// -- New accounts -------------------------------------------------------------
+
+/// A user name suggested from a display name.
+#[wasm_bindgen]
+pub fn suggest_name(display_name: &str) -> String {
+    suggest(display_name)
+}
+
+/// A new identity for `name@host` shown as `display_name`, with this
+/// browser as its first device. Returns JSON: `identitySeed`,
+/// `deviceSeed`, `recovery` (the recovery key to show for
+/// saving), `document` and `certificate` (encoded, signed).
+#[wasm_bindgen]
+pub fn new_identity(
+    display_name: &str,
+    name: &str,
+    host: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let address = Address::parse(&format!("{name}@{host}")).map_err(err)?;
+    let identity = SigningKey::generate();
+    let device = SigningKey::generate();
+    let recovery = RecoveryKey::generate();
+    let certificate = issue_device_certificate(
+        &identity,
+        device.public(),
+        "Browser",
+        (now_ms / 1000.0) as u64,
+    );
+    let document = sign_document(
+        &identity,
+        &DocumentContent {
+            recovery: recovery.public(),
+            address,
+            display_name: display_name.to_owned(),
+            devices: vec![certificate.clone()],
+            revoked: vec![],
+            version: 1,
+        },
+    );
+    Ok(json!({
+        "identitySeed": b64(&identity.to_seed()),
+        "deviceSeed": b64(&device.to_seed()),
+        "recovery": recovery.to_display(),
+        "document": b64(&document.encode_to_vec()),
+        "certificate": b64(&certificate.encode_to_vec()),
+    })
+    .to_string())
+}
+
+fn signing_key(seed: &str) -> Result<SigningKey, JsError> {
+    let seed: [u8; 32] = unb64(seed)?
+        .try_into()
+        .map_err(|_| JsError::new("a key seed is 32 bytes"))?;
+    Ok(SigningKey::from_seed(&seed))
+}
+
+fn signed(encoded: &str) -> Result<Signed, JsError> {
+    Signed::decode(unb64(encoded)?.as_slice()).map_err(err)
+}
+
+/// A one-time X25519 key for linking a device. Returns JSON: `secret` and
+/// `public`, unpadded base64url.
+#[wasm_bindgen]
+pub fn link_key() -> String {
+    let (secret, public) = comvoip_core::link::new_key();
+    json!({ "secret": b64(&secret), "public": b64(&public) }).to_string()
+}
+
+/// The 4-digit code for a link between the new device's and the signed-in
+/// device's one-time public keys.
+#[wasm_bindgen]
+pub fn link_code(new_device: &str, signed_in: &str) -> Result<String, JsError> {
+    Ok(comvoip_core::link::code(
+        &key32(new_device)?,
+        &key32(signed_in)?,
+    ))
+}
+
+/// `text`, sealed by the new device to the signed-in device's one-time key.
+#[wasm_bindgen]
+pub fn link_seal_to_signed_in(signed_in: &str, text: &str) -> Result<String, JsError> {
+    Ok(b64(&comvoip_core::link::seal_to_signed_in(
+        &key32(signed_in)?,
+        text.as_bytes(),
+    )))
+}
+
+/// Opens what the new device sealed, with the signed-in device's secret.
+#[wasm_bindgen]
+pub fn link_open_as_signed_in(secret: &str, sealed: &str) -> Result<String, JsError> {
+    let opened =
+        comvoip_core::link::open_as_signed_in(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
+    String::from_utf8(opened.to_vec()).map_err(err)
+}
+
+/// `text`, sealed by the signed-in device to the new device's one-time key.
+#[wasm_bindgen]
+pub fn link_seal_to_new_device(new_device: &str, text: &str) -> Result<String, JsError> {
+    Ok(b64(&comvoip_core::link::seal_to_new_device(
+        &key32(new_device)?,
+        text.as_bytes(),
+    )))
+}
+
+/// Opens what the signed-in device sealed, with the new device's secret.
+#[wasm_bindgen]
+pub fn link_open_as_new_device(secret: &str, sealed: &str) -> Result<String, JsError> {
+    let opened =
+        comvoip_core::link::open_as_new_device(&key32(secret)?, &unb64(sealed)?).map_err(err)?;
+    String::from_utf8(opened.to_vec()).map_err(err)
+}
+
+/// A new file's secrets, base64url: `{key, secret, readHash}`. `key`
+/// seals the file; `secret` lets a reader fetch it and `readHash`, its
+/// SHA-256, is what the server keeps.
+#[wasm_bindgen]
+pub fn attachment_keys() -> String {
+    let key: [u8; 32] = comvoip_core::keys::random_bytes();
+    let secret: [u8; 32] = comvoip_core::keys::random_bytes();
+    json!({
+        "key": b64(&key),
+        "secret": b64(&secret),
+        "readHash": b64(&attachment::read_hash(&secret)),
+    })
+    .to_string()
+}
+
+/// Plaintext bytes per chunk, and a full sealed chunk's size.
+#[wasm_bindgen]
+pub fn attachment_chunk() -> Vec<f64> {
+    vec![attachment::CHUNK as f64, attachment::SEALED_CHUNK as f64]
+}
+
+/// The sealed size of a file of `size` bytes: what an upload declares.
+#[wasm_bindgen]
+pub fn attachment_sealed_len(size: f64) -> f64 {
+    attachment::sealed_len(size as u64) as f64
+}
+
+fn file_key(key: &str) -> Result<[u8; 32], JsError> {
+    unb64(key)?
+        .try_into()
+        .map_err(|_| JsError::new("a file key is 32 bytes"))
+}
+
+/// Seals chunk `index` of a file: at most a chunk's bytes, and fewer
+/// only when `last`.
+#[wasm_bindgen]
+pub fn attachment_seal_chunk(
+    key: &str,
+    index: f64,
+    last: bool,
+    chunk: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    if chunk.len() > attachment::CHUNK || (!last && chunk.len() != attachment::CHUNK) {
+        return Err(JsError::new("only the last chunk may be short"));
+    }
+    let mut chunk = chunk.to_vec();
+    attachment::seal_chunk(&file_key(key)?, index as u64, last, &mut chunk);
+    Ok(chunk)
+}
+
+/// Opens sealed chunk `index`; throws when it doesn't open there.
+#[wasm_bindgen]
+pub fn attachment_open_chunk(
+    key: &str,
+    index: f64,
+    last: bool,
+    chunk: &[u8],
+) -> Result<Vec<u8>, JsError> {
+    let mut chunk = chunk.to_vec();
+    attachment::open_chunk(&file_key(key)?, index as u64, last, &mut chunk)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(chunk)
+}
+
+/// `text` as a QR code's SVG (level M, with its quiet zone), for a
+/// link another device opens.
+#[wasm_bindgen]
+pub fn qr_svg(text: &str) -> Result<String, JsError> {
+    Ok(comvoip_core::qr::encode(text.as_bytes())
+        .map_err(err)?
+        .svg())
+}
+
+/// A new device key for this browser, made before signing in so the
+/// session can name it. Returns JSON: `deviceSeed` and `deviceKey` (the
+/// public key), unpadded base64url.
+#[wasm_bindgen]
+pub fn new_device() -> String {
+    let device = SigningKey::generate();
+    json!({
+        "deviceSeed": b64(&device.to_seed()),
+        "deviceKey": b64(device.public().as_bytes()),
+    })
+    .to_string()
+}
+
+/// The public key of the signing key whose seed is `seed`, unpadded
+/// base64url.
+#[wasm_bindgen]
+pub fn public_key_of(seed: &str) -> Result<String, JsError> {
+    Ok(b64(signing_key(seed)?.public().as_bytes()))
+}
+
+/// This browser's device `device_seed` added to the identity whose seed
+/// is `identity_seed`: its certificate labelled `label`, and `document`'s
+/// next version listing it. Returns JSON: `certificate` and `document`
+/// (encoded, signed).
+#[wasm_bindgen]
+pub fn add_this_device(
+    identity_seed: &str,
+    device_seed: &str,
+    document: &str,
+    label: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let identity = signing_key(identity_seed)?;
+    let device = signing_key(device_seed)?;
+    let certificate =
+        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
+    let next = next_document(&identity, &signed(document)?, |c| {
+        add_device(c, &certificate)
+    })
+    .map_err(err)?;
+    Ok(json!({
+        "certificate": b64(&certificate.encode_to_vec()),
+        "document": b64(&next.encode_to_vec()),
+    })
+    .to_string())
+}
+
+/// The document that moves the identity's home: `document`'s next version
+/// naming `address` and listing this browser's device `device_seed`,
+/// certified with `label`. Returns JSON: `certificate` and `document`,
+/// encoded and signed.
+#[wasm_bindgen]
+pub fn moved_document(
+    identity_seed: &str,
+    device_seed: &str,
+    document: &str,
+    address: &str,
+    label: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let identity = signing_key(identity_seed)?;
+    let device = signing_key(device_seed)?;
+    let address = Address::parse(address).map_err(err)?;
+    let certificate =
+        issue_device_certificate(&identity, device.public(), label, (now_ms / 1000.0) as u64);
+    let next = next_document(&identity, &signed(document)?, |c| {
+        c.address = address;
+        add_device(c, &certificate)
+    })
+    .map_err(err)?;
+    Ok(json!({
+        "certificate": b64(&certificate.encode_to_vec()),
+        "document": b64(&next.encode_to_vec()),
+    })
+    .to_string())
+}
+
+/// `document`'s next version naming `address`: the account takes this
+/// home again, at a sign-in where its home's document names another.
+#[wasm_bindgen]
+pub fn with_address(identity_seed: &str, document: &str, address: &str) -> Result<String, JsError> {
+    let address = Address::parse(address).map_err(err)?;
+    let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
+        c.address = address
+    })
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
+/// Of two documents of this identity at one version, the one every device
+/// keeps: `"a"` or `"b"`.
+#[wasm_bindgen]
+pub fn fork_winner(a: &str, b: &str) -> Result<String, JsError> {
+    let (a, b) = (signed(a)?, signed(b)?);
+    let winner = comvoip_core::identity::fork_winner(&a, &b).map_err(err)?;
+    Ok(if *winner == a { "a" } else { "b" }.into())
+}
+
+/// `winner`'s next version carrying `loser`'s change, signed by the
+/// identity: base64url.
+#[wasm_bindgen]
+pub fn merge_fork(identity_seed: &str, winner: &str, loser: &str) -> Result<String, JsError> {
+    let merged = comvoip_core::identity::merge_fork(
+        &signing_key(identity_seed)?,
+        &signed(winner)?,
+        &signed(loser)?,
+    )
+    .map_err(err)?;
+    Ok(b64(&merged.encode_to_vec()))
+}
+
+/// The identity's move proof for making the server whose domain is `host`
+/// (as its addresses name it) its home under `name`, at
+/// `now_ms`: the signature, unpadded base64url.
+#[wasm_bindgen]
+pub fn move_proof(
+    identity_seed: &str,
+    host: &str,
+    name: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let host = Host::parse(host).map_err(err)?;
+    let signature = comvoip_core::account::sign_move_proof(
+        &signing_key(identity_seed)?,
+        &host,
+        name,
+        (now_ms / 1000.0) as u64,
+    );
+    Ok(b64(&signature))
+}
+
+/// A key change for the identity whose document is `document`, with the
+/// recovery key `recovery` as the person typed it: a new identity key and
+/// a new device key for this browser, certified with `label`. Returns JSON:
+/// `identitySeed`, `deviceSeed`, `certificate`, `document` (the new
+/// identity's first document, listing only this device) and `statement`
+/// (the `RotationStatement`), encoded and signed. Fails with "That isn't
+/// your recovery key." for a key that doesn't parse or isn't this
+/// identity's.
+#[wasm_bindgen]
+pub fn change_keys(
+    document: &str,
+    recovery: &str,
+    label: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let wrong = || JsError::new("That isn't your recovery key.");
+    let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
+    let identity = SigningKey::generate();
+    let device = SigningKey::generate();
+    let now = (now_ms / 1000.0) as u64;
+    let certificate = issue_device_certificate(&identity, device.public(), label, now);
+    let (statement, next) = comvoip_core::identity::rotate_identity(
+        &recovery,
+        &signed(document)?,
+        &identity,
+        &certificate,
+        now,
+    )
+    .map_err(|e| match e {
+        comvoip_core::identity::IdentityError::NotRecoveryKey => wrong(),
+        other => err(other),
+    })?;
+    Ok(json!({
+        "identitySeed": b64(&identity.to_seed()),
+        "deviceSeed": b64(&device.to_seed()),
+        "certificate": b64(&certificate.encode_to_vec()),
+        "document": b64(&next.encode_to_vec()),
+        "statement": b64(&statement.encode_to_vec()),
+    })
+    .to_string())
+}
+
+/// Whether `statement` (the bytes the home serves at
+/// `/.well-known/comvoip/rotation/{key}`, base64url) moves this device's
+/// identity away, signed by the recovery key its own `document` pins: the
+/// account's keys were changed on another device.
+#[wasm_bindgen]
+pub fn rotated_away(document: &str, statement: &str) -> Result<bool, JsError> {
+    Ok(comvoip_core::identity::rotated_away(
+        &signed(document)?,
+        &signed(statement)?,
+    ))
+}
+
+/// `document`'s next version, also listing the device `certificate`
+/// certifies: the same change applied again on top of a document another
+/// device stored first.
+#[wasm_bindgen]
+pub fn with_device(
+    identity_seed: &str,
+    document: &str,
+    certificate: &str,
+) -> Result<String, JsError> {
+    let certificate = signed(certificate)?;
+    let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
+        add_device(c, &certificate)
+    })
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
+/// `document`'s next version without the device `device_key` (unpadded
+/// base64url): its certificate dropped and its key revoked.
+#[wasm_bindgen]
+pub fn without_device(
+    identity_seed: &str,
+    document: &str,
+    device_key: &str,
+) -> Result<String, JsError> {
+    let device = PublicKey::from_bytes(&unb64(device_key)?).map_err(err)?;
+    let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
+        revoke_device(c, &device)
+    })
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
+/// What a signed identity document says, as JSON: `identity`, `version`,
+/// `address`, `displayName`, `devices` ([{device, label, issuedAt}]) and
+/// `revoked` (device keys); keys unpadded base64url.
+#[wasm_bindgen]
+pub fn document_info(document: &str) -> Result<String, JsError> {
+    let d = verify_document(&signed(document)?).map_err(err)?;
+    Ok(json!({
+        "identity": b64(d.identity_key.as_bytes()),
+        "version": d.version,
+        "address": d.address.to_string(),
+        "displayName": d.display_name,
+        "devices": d.devices.iter().filter(|x| !d.revoked.contains(&x.device_key)).map(|x| json!({
+            "device": b64(x.device_key.as_bytes()),
+            "label": x.label,
+            "issuedAt": x.issued_at,
+        })).collect::<Vec<_>>(),
+        "revoked": d.revoked.iter().map(|k| b64(k.as_bytes())).collect::<Vec<_>>(),
+    })
+    .to_string())
+}
+
+/// A fresh random vault key.
+#[wasm_bindgen]
+pub fn vault_key() -> String {
+    b64(VaultKey::generate().as_bytes())
+}
+
+/// The vault key wrapped under a passkey's PRF output.
+#[wasm_bindgen]
+pub fn wrap_for_passkey(
+    vault_key: &str,
+    prf_output: &str,
+    credential_id: &str,
+) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    Ok(b64(&key.wrap_for_passkey(
+        &unb64(prf_output)?,
+        &unb64(credential_id)?,
+    )))
+}
+
+/// The vault key from its passkey wrap; fails for another passkey.
+#[wasm_bindgen]
+pub fn unwrap_for_passkey(
+    wrapped: &str,
+    prf_output: &str,
+    credential_id: &str,
+) -> Result<String, JsError> {
+    let key = VaultKey::unwrap_with_passkey(
+        &unb64(prf_output)?,
+        &unb64(credential_id)?,
+        &unb64(wrapped)?,
+    )
+    .map_err(err)?;
+    Ok(b64(key.as_bytes()))
+}
+
+/// The vault key from its password wrap, with a sign-in's export key.
+#[wasm_bindgen]
+pub fn unwrap_for_password(wrapped: &str, export_key: &str) -> Result<String, JsError> {
+    let key = VaultKey::unwrap_with_password(&unb64(export_key)?, &unb64(wrapped)?).map_err(err)?;
+    Ok(b64(key.as_bytes()))
+}
+
+/// The vault key wrapped under OPAQUE's export key.
+#[wasm_bindgen]
+pub fn wrap_for_password(vault_key: &str, export_key: &str) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    Ok(b64(&key.wrap_for_password(&unb64(export_key)?)))
+}
+
+/// `plaintext` sealed as vault item `item`.
+#[wasm_bindgen]
+pub fn vault_seal(vault_key: &str, item: &str, plaintext: &[u8]) -> Result<String, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    Ok(b64(&key.seal(item, plaintext)))
+}
+
+/// Vault item `item`, opened; fails when it was sealed under another key
+/// or for another item.
+#[wasm_bindgen]
+pub fn vault_open(vault_key: &str, item: &str, sealed: &str) -> Result<Vec<u8>, JsError> {
+    let key = VaultKey::from_bytes(key32(vault_key)?);
+    Ok(key.open(item, &unb64(sealed)?).map_err(err)?.to_vec())
+}
+
+/// A saved server list (JSON) with `server` added or removed at `now`
+/// (milliseconds), with its community's root when known, as JSON: see
+/// [`servers::mark`].
+#[wasm_bindgen]
+pub fn mark_server(
+    list: &str,
+    server: &str,
+    present: bool,
+    now: f64,
+    root: Option<String>,
+) -> Result<String, JsError> {
+    let list = serde_json::from_str::<Value>(list).map_err(err)?;
+    Ok(servers::mark(&list, server, present, now as u64, root.as_deref()).to_string())
+}
+
+/// Two saved server lists (JSON) merged, as JSON: see [`servers::merge`].
+#[wasm_bindgen]
+pub fn merge_servers(a: &str, b: &str) -> Result<String, JsError> {
+    let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(err);
+    Ok(servers::merge(&parse(a)?, &parse(b)?).to_string())
+}
+
+/// An account list (JSON) keyed on `key` with entry `id` added
+/// (`present`, with the fields of the JSON object `extra`) or removed at
+/// `now` (milliseconds), as JSON: see [`servers::mark_by`].
+#[wasm_bindgen]
+pub fn mark_entry(
+    list: &str,
+    key: &str,
+    id: &str,
+    present: bool,
+    now: f64,
+    extra: &str,
+) -> Result<String, JsError> {
+    let list = serde_json::from_str::<Value>(list).map_err(err)?;
+    let extra = match serde_json::from_str::<Value>(extra).map_err(err)? {
+        Value::Object(map) => map,
+        _ => return Err(JsError::new("extra is an object")),
+    };
+    Ok(servers::mark_by(&list, key, id, present, now as u64, extra).to_string())
+}
+
+/// Two account lists (JSON) keyed on `key`, merged, as JSON: see
+/// [`servers::merge_by`].
+#[wasm_bindgen]
+pub fn merge_entries(a: &str, b: &str, key: &str) -> Result<String, JsError> {
+    let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(err);
+    Ok(servers::merge_by(&parse(a)?, &parse(b)?, key).to_string())
+}
+
+// -- Passwords (OPAQUE) ---------------------------------------------------------
+
+/// A password sign-in (OPAQUE): send [`PasswordLogin::request`] to
+/// `/v1/account/password/login/start`, then finish with the response.
+#[wasm_bindgen]
+pub struct PasswordLogin {
+    state: Option<ClientLogin<Suite>>,
+    request: String,
+}
+
+#[wasm_bindgen]
+impl PasswordLogin {
+    #[wasm_bindgen(constructor)]
+    pub fn new(password: &str) -> Result<PasswordLogin, JsError> {
+        let started =
+            ClientLogin::<Suite>::start(&mut rand_core::OsRng, password.as_bytes()).map_err(err)?;
+        Ok(Self {
+            request: b64(&started.message.serialize()),
+            state: Some(started.state),
+        })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn request(&self) -> String {
+        self.request.clone()
+    }
+
+    /// Finishes with the server's response; returns JSON `{finalization,
+    /// exportKey}`, or fails for a wrong password. Usable once.
+    pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
+        let state = self
+            .state
+            .take()
+            .ok_or_else(|| JsError::new("already finished"))?;
+        let response = CredentialResponse::<Suite>::deserialize(&unb64(response)?).map_err(err)?;
+        let finished = state
+            .finish(
+                &mut rand_core::OsRng,
+                password.as_bytes(),
+                response,
+                ClientLoginFinishParameters::default(),
+            )
+            .map_err(err)?;
+        Ok(json!({
+            "finalization": b64(&finished.message.serialize()),
+            "exportKey": b64(&finished.export_key),
+        })
+        .to_string())
+    }
+}
+
+/// One OPAQUE registration in progress.
+#[wasm_bindgen]
+pub struct PasswordRegistration {
+    state: Option<ClientRegistration<Suite>>,
+    request: String,
+}
+
+#[wasm_bindgen]
+impl PasswordRegistration {
+    #[wasm_bindgen(constructor)]
+    pub fn new(password: &str) -> Result<PasswordRegistration, JsError> {
+        let started =
+            ClientRegistration::<Suite>::start(&mut rand_core::OsRng, password.as_bytes())
+                .map_err(err)?;
+        Ok(Self {
+            request: b64(&started.message.serialize()),
+            state: Some(started.state),
+        })
+    }
+
+    /// The request for `/v1/account/password/register/start`.
+    #[wasm_bindgen(getter)]
+    pub fn request(&self) -> String {
+        self.request.clone()
+    }
+
+    /// Finishes with the server's response; returns JSON `{upload,
+    /// exportKey}`. Usable once.
+    pub fn finish(&mut self, password: &str, response: &str) -> Result<String, JsError> {
+        let state = self
+            .state
+            .take()
+            .ok_or_else(|| JsError::new("already finished"))?;
+        let response =
+            RegistrationResponse::<Suite>::deserialize(&unb64(response)?).map_err(err)?;
+        let finished = state
+            .finish(
+                &mut rand_core::OsRng,
+                password.as_bytes(),
+                response,
+                ClientRegistrationFinishParameters::default(),
+            )
+            .map_err(err)?;
+        Ok(json!({
+            "upload": b64(&finished.message.serialize()),
+            "exportKey": b64(&finished.export_key),
+        })
+        .to_string())
+    }
+}
+
+// -- The engine ---------------------------------------------------------------
+
+/// One community connection's engine. The worker passes it every frame
+/// the WebSocket receives and, after each call that can change it
+/// (receive, tick, send_text), calls [`Session::take`], saves
+/// [`Session::snapshot`] (encrypted) and only then sends the frames
+/// `take` returned, so a reload never loses a commit or key package the
+/// server has seen. It shows the events and calls [`Session::tick`] at
+/// [`Session::next_wakeup`]. A restored session only signs in: when its
+/// `signedIn` event reports `member: false`, start a new Session with
+/// the join or found intent instead.
+#[wasm_bindgen]
+pub struct Session {
+    engine: Engine,
+    /// Display names from the log (see [`manage::add_names`]), and how
+    /// many entries they cover, read on from there as the log grows.
+    names: std::cell::RefCell<(usize, std::collections::HashMap<Vec<u8>, String>)>,
+}
+
+#[wasm_bindgen]
+impl Session {
+    /// A session for the identity [`new_identity`] made, on `server`.
+    /// `intent` is JSON: `{"found": {"claimToken", "name", "inviteCode"}}`,
+    /// `{"join": {"inviteCode"}}`, `{"rotate": {"statement"}}` (take over
+    /// the membership of the identity a key change replaced; the statement
+    /// encoded, signed) or `{}` (sign in only), each with an
+    /// optional `"root"`: the founding entry's hash the community must
+    /// have. Codes and the root are base64url.
+    #[wasm_bindgen(constructor)]
+    pub fn new(identity: &str, server: &str, intent: &str) -> Result<Session, JsError> {
+        Self::make(identity, server, "0", intent)
+    }
+
+    /// A session for a conversation's space (a decimal string) on
+    /// `server`, opened with [`Session::open_space`] once the server's
+    /// space-0 session has signed in on the same connection. Besides the
+    /// intents [`Session::new`] takes, `intent` may be `{"start": {kind:
+    /// "direct" | "group", name, invitees: [{identity, inviteCode}]}}`
+    /// to found a space this account made, identities base64url.
+    pub fn in_space(
+        identity: &str,
+        server: &str,
+        space: &str,
+        intent: &str,
+    ) -> Result<Session, JsError> {
+        Self::make(identity, server, space, intent)
+    }
+
+    /// The space this session follows, as a decimal string.
+    pub fn space(&self) -> String {
+        self.engine.space().to_string()
+    }
+
+    /// Opens this session's space on its connection (see
+    /// [`Session::in_space`]); its answer signs it in.
+    pub fn open_space(&mut self, now_ms: f64) {
+        self.engine.open_space(now_ms as u64);
+    }
+
+    /// Asks the server for an empty space for a conversation of `kind`
+    /// ("direct" or "group"); a `spaceCreated` event names it.
+    pub fn create_space(&mut self, kind: &str, now_ms: f64) -> Result<(), JsError> {
+        self.engine
+            .create_space(inbox::space_kind(kind)?, now_ms as u64);
+        Ok(())
+    }
+
+    fn make(identity: &str, server: &str, space: &str, intent: &str) -> Result<Session, JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        let identity: Value = serde_json::from_str(identity).map_err(err)?;
+        let field = |name: &str| -> Result<Vec<u8>, JsError> {
+            unb64(identity[name].as_str().ok_or_else(|| JsError::new(name))?)
+        };
+        let seed = |name: &str| -> Result<SigningKey, JsError> {
+            let seed: [u8; 32] = field(name)?.try_into().map_err(|_| JsError::new(name))?;
+            Ok(SigningKey::from_seed(&seed))
+        };
+        let keys = Keys {
+            identity: seed("identitySeed")?,
+            device: seed("deviceSeed")?,
+            document: Signed::decode(field("document")?.as_slice()).map_err(err)?,
+            certificate: Signed::decode(field("certificate")?.as_slice()).map_err(err)?,
+        };
+        let (intent, root) = intent_of(intent)?;
+        let mut engine = if space == 0 {
+            Engine::new(keys, server, intent)
+        } else {
+            Engine::in_space(keys, server, space, intent)
+        }
+        .map_err(err)?;
+        if let Some(root) = root {
+            engine.pin_root(root);
+        }
+        Ok(Self {
+            engine,
+            names: Default::default(),
+        })
+    }
+
+    /// A session from a [`Session::snapshot`].
+    pub fn restore(state: &[u8], server: &str) -> Result<Session, JsError> {
+        Ok(Self {
+            engine: Engine::restore(state, server).map_err(err)?,
+            names: Default::default(),
+        })
+    }
+
+    /// Gives a session restored as a member the `{"found": ...}` or
+    /// `{"start": ...}` intent that founded its community or conversation,
+    /// while its setup isn't yet seen done: once caught up, it adds the
+    /// channels and invites the log lacks (see [`Engine::resume_setup`]).
+    pub fn resume_setup(&mut self, intent: &str) -> Result<(), JsError> {
+        self.engine.resume_setup(intent_of(intent)?.0);
+        Ok(())
+    }
+
+    /// Whether the log holds all that the founding `intent`, as
+    /// [`Session::resume_setup`] takes it, adds after it (see
+    /// [`Engine::is_set_up`]).
+    pub fn is_set_up(&self, intent: &str) -> Result<bool, JsError> {
+        Ok(self.engine.is_set_up(&intent_of(intent)?.0))
+    }
+
+    /// Display names from the log, read on from where the last call
+    /// stopped.
+    fn names(&self) -> std::cell::Ref<'_, std::collections::HashMap<Vec<u8>, String>> {
+        {
+            let log = self.engine.log();
+            let mut names = self.names.borrow_mut();
+            let (seen, map) = &mut *names;
+            if *seen < log.len() {
+                manage::add_names(map, &log[*seen..]);
+                *seen = log.len();
+            }
+        }
+        std::cell::Ref::map(self.names.borrow(), |(_, map)| map)
+    }
+
+    /// Takes a frame from the WebSocket. After an error, reconnect.
+    pub fn receive(&mut self, frame: &[u8], now_ms: f64) -> Result<(), JsError> {
+        self.engine.receive(frame, now_ms as u64).map_err(err)
+    }
+
+    pub fn tick(&mut self, now_ms: f64) {
+        self.engine.tick(now_ms as u64);
+    }
+
+    /// When to call [`Session::tick`] next (Unix ms), or undefined.
+    pub fn next_wakeup(&self) -> Option<f64> {
+        self.engine.next_wakeup().map(|t| t as f64)
+    }
+
+    /// The connection closed; call before using a new one.
+    pub fn disconnected(&mut self) {
+        self.engine.disconnected();
+    }
+
+    pub fn send_text(&mut self, channel: f64, text: &str, now_ms: f64) {
+        self.engine.send_text(channel as Id, text, now_ms as u64);
+    }
+
+    /// As send_text, with uploaded files: `attachments` is a JSON array
+    /// of `{blob, readSecret, key, name, type, size}`, bytes base64url.
+    pub fn send_message(
+        &mut self,
+        channel: f64,
+        text: &str,
+        attachments: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let list: Vec<Value> = serde_json::from_str(attachments)
+            .map_err(|_| JsError::new("attachments are a JSON array"))?;
+        let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
+            unb64(
+                a[name]
+                    .as_str()
+                    .ok_or_else(|| JsError::new(&format!("an attachment lacks {name}")))?,
+            )
+        };
+        let mut parsed = Vec::with_capacity(list.len());
+        for a in &list {
+            parsed.push(pb::Attachment {
+                blob: field(a, "blob")?,
+                read_secret: field(a, "readSecret")?,
+                key: field(a, "key")?,
+                name: a["name"].as_str().unwrap_or_default().to_owned(),
+                r#type: a["type"].as_str().unwrap_or_default().to_owned(),
+                size: a["size"].as_f64().unwrap_or_default() as u64,
+            });
+        }
+        self.engine
+            .send_message(channel as Id, text, parsed, now_ms as u64);
+        Ok(())
+    }
+
+    /// Asks for an upload of `size` sealed bytes to `channel`; answered
+    /// by an uploadReady or uploadRefused event carrying the handle
+    /// returned. `read_hash` is base64url.
+    pub fn create_upload(
+        &mut self,
+        channel: f64,
+        size: f64,
+        read_hash: &str,
+        now_ms: f64,
+    ) -> Result<f64, JsError> {
+        Ok(self
+            .engine
+            .create_upload(channel as Id, size as u64, unb64(read_hash)?, now_ms as u64)
+            as f64)
+    }
+
+    /// Gives up an upload (base64url blob id) not sent with a message.
+    pub fn remove_upload(&mut self, blob: &str, now_ms: f64) -> Result<(), JsError> {
+        self.engine.remove_upload(unb64(blob)?, now_ms as u64);
+        Ok(())
+    }
+
+    /// A newer document of this identity (encoded, signed), stored at the
+    /// home or read from it: pushed to this server and carried into its
+    /// log. An older one, or one no longer listing this device, is ignored.
+    pub fn set_document(&mut self, document: &str, now_ms: f64) -> Result<(), JsError> {
+        self.engine.set_document(signed(document)?, now_ms as u64);
+        Ok(())
+    }
+
+    /// Joins `channel`'s call: a `callToken` event follows, then
+    /// `callKeys` events as its group moves.
+    pub fn join_call(&mut self, channel: f64, now_ms: f64) {
+        self.engine.join_call(channel as Id, now_ms as u64);
+    }
+
+    /// LiveKit's participants in the call's room, as the JSON array of
+    /// their identities (each a device key, unpadded base64url). Others
+    /// are left out.
+    pub fn call_room(
+        &mut self,
+        channel: f64,
+        identities: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let identities: Vec<String> = serde_json::from_str(identities).map_err(err)?;
+        let devices: Vec<PublicKey> = identities
+            .iter()
+            .filter_map(|i| PublicKey::from_bytes(&unb64(i).ok()?).ok())
+            .collect();
+        self.engine
+            .call_room(channel as Id, &devices, now_ms as u64);
+        Ok(())
+    }
+
+    pub fn leave_call(&mut self, channel: f64, now_ms: f64) {
+        self.engine.leave_call(channel as Id, now_ms as u64);
+    }
+
+    /// Asks for a change to the community, as JSON (see
+    /// [`manage::change_of`]). A change refused at once comes back as a
+    /// `failed` event.
+    pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
+        let action: Value = serde_json::from_str(action).map_err(err)?;
+        let change = manage::change_of(&action)?;
+        self.engine.change(change, now_ms as u64);
+        Ok(())
+    }
+
+    /// Creates an invite that lapses after `hours` (0: never) and allows
+    /// `max_uses` joins (0: any number); returns its secret code, which
+    /// the invite link carries after `#`.
+    /// Errs when the change is refused at once (the reason also comes as a
+    /// `failed` event).
+    pub fn create_invite(
+        &mut self,
+        hours: f64,
+        max_uses: f64,
+        now_ms: f64,
+    ) -> Result<String, JsError> {
+        let mut code = [0u8; 16];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
+        let expires_at = if hours > 0.0 {
+            (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
+        } else {
+            0
+        };
+        let change = comvoip_proto::v1::community_entry::Change::CreateInvite(
+            comvoip_proto::v1::CreateInvite {
+                code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
+                expires_at,
+                max_uses: max_uses as u32,
+                ..Default::default()
+            },
+        );
+        if !self.engine.change(change, now_ms as u64) {
+            return Err(JsError::new("The invite couldn't be made."));
+        }
+        Ok(b64(&code))
+    }
+
+    /// The audit log, newest first, as JSON (see [`manage::audit`]); built
+    /// only when asked for, since it reads up to 200 entries.
+    pub fn audit(&self) -> String {
+        let names = self.names();
+        Value::Array(manage::audit(self.engine.log(), &names)).to_string()
+    }
+
+    /// What the engine has for the app since the last call: an object
+    /// `{frames, events}`, `frames` an array of `Uint8Array` to send in
+    /// order and `events` a JSON string (see [`event_json`]).
+    pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
+        let (frames, events) = self.engine.take();
+        let frames: js_sys::Array = frames
+            .into_iter()
+            .map(|f| JsValue::from(js_sys::Uint8Array::from(f.as_slice())))
+            .collect();
+        let events = Value::Array(events.iter().map(event_json).collect()).to_string();
+        let out = js_sys::Object::new();
+        js_sys::Reflect::set(&out, &"frames".into(), &frames)
+            .map_err(|_| JsError::new("frames"))?;
+        js_sys::Reflect::set(&out, &"events".into(), &events.into())
+            .map_err(|_| JsError::new("events"))?;
+        Ok(out)
+    }
+
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.engine.snapshot()
+    }
+
+    /// Every epoch key this session holds, as JSON `{channel: {epoch:
+    /// key}}`, keys base64url: for [`Session::inherit_keys`] of the session
+    /// a key change starts in its place. Secret.
+    pub fn epoch_keys(&self) -> String {
+        let keys: serde_json::Map<String, Value> = self
+            .engine
+            .epoch_keys()
+            .into_iter()
+            .map(|(channel, keys)| {
+                let keys: serde_json::Map<String, Value> = keys
+                    .into_iter()
+                    .map(|(epoch, key)| (epoch.to_string(), Value::String(b64(&key))))
+                    .collect();
+                (channel.to_string(), Value::Object(keys))
+            })
+            .collect();
+        Value::Object(keys).to_string()
+    }
+
+    /// Takes the epoch keys [`Session::epoch_keys`] gave, from this
+    /// browser's session under the account's previous keys, so history
+    /// they sealed stays readable here.
+    pub fn inherit_keys(&mut self, keys: &str) -> Result<(), JsError> {
+        let keys: std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, String>> =
+            serde_json::from_str(keys).map_err(err)?;
+        let keys = keys
+            .into_iter()
+            .map(|(channel, keys)| {
+                let keys = keys
+                    .into_iter()
+                    .map(|(epoch, key)| Ok((epoch, key32(&key)?)))
+                    .collect::<Result<_, JsError>>()?;
+                Ok((channel, keys))
+            })
+            .collect::<Result<_, JsError>>()?;
+        self.engine.inherit_keys(keys);
+        Ok(())
+    }
+
+    /// What the screen shows, as JSON: `{me, member, removed, community:
+    /// {name, kind ("community", "direct" or "group"), root, channels: [{id, name, topic, kind, category, position,
+    /// canView, canSend, canManageMessages, canConnect, canSpeak, canVideo,
+    /// overwrites, synced, viewers, voice: [{identity, device}],
+    /// callStarted: Unix ms the call was seen to begin, or null}],
+    /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
+    /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
+    /// permissions (this member's, across the community),
+    /// permissionNames}}`; `community` is null before the log loads.
+    /// `viewers` are the members who may view the channel. See [`manage`]
+    /// for roles, overwrites and permission names.
+    pub fn view(&self, now_ms: f64) -> String {
+        let me = self.engine.identity();
+        let community = self.engine.community().map(|c| {
+            let now = (now_ms / 1000.0) as u64;
+            let channels: Vec<Value> = c
+                .channels
+                .iter()
+                .map(|(id, ch)| {
+                    let p = c.channel_permissions(&me, *id, now);
+                    json!({
+                        "id": id,
+                        "name": ch.name,
+                        "topic": ch.topic,
+                        "kind": match ch.kind {
+                            comvoip_core::community::ChannelKind::Text => "text",
+                            comvoip_core::community::ChannelKind::Voice => "voice",
+                        },
+                        "category": ch.category,
+                        "position": ch.position,
+                        "canView": p.contains(Permissions::VIEW_CHANNEL),
+                        "canSend": p.contains(Permissions::SEND_MESSAGES),
+                        "canAttach": p.contains(Permissions::ATTACH_FILES),
+                        "canManageMessages": p.contains(Permissions::MANAGE_MESSAGES),
+                        "canConnect": p.contains(Permissions::CONNECT),
+                        "canSpeak": p.contains(Permissions::SPEAK),
+                        "canVideo": p.contains(Permissions::VIDEO),
+                        "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
+                            "identity": hex(identity),
+                            "device": b64(device.as_bytes()),
+                        })).collect::<Vec<_>>(),
+                        "callStarted": self.engine.call_started().get(id),
+                        "overwrites": manage::overwrites(c, *id),
+                        "synced": ch.synced && ch.category.is_some(),
+                        "viewers": viewers(c, *id, now),
+                    })
+                })
+                .collect();
+            let categories: Vec<Value> = c
+                .categories
+                .iter()
+                .map(|(id, cat)| json!({"id": id, "name": cat.name, "position": cat.position}))
+                .collect();
+            let members: Vec<Value> = c
+                .members
+                .iter()
+                .map(|(id, m)| {
+                    let document = m.identity.document();
+                    json!({
+                        "id": hex(id),
+                        "name": document.display_name,
+                        "address": document.address.to_string(),
+                        "nickname": m.nickname,
+                        "owner": c.acts_as_owner(id),
+                        "roles": m.roles,
+                        "timeoutUntil": m.timeout_until,
+                        "online": self.engine.online().contains(id),
+                    })
+                })
+                .collect();
+            let names = self.names();
+            let bans: Vec<Value> = c
+                .bans
+                .iter()
+                .map(|(id, reason)| {
+                    json!({
+                        "id": hex(id),
+                        "name": names.get(id.as_bytes().as_slice()),
+                        "reason": reason,
+                    })
+                })
+                .collect();
+            json!({
+                "name": c.name,
+                "kind": match c.kind {
+                    comvoip_proto::v1::SpaceKind::Direct => "direct",
+                    comvoip_proto::v1::SpaceKind::Group => "group",
+                    comvoip_proto::v1::SpaceKind::Community => "community",
+                },
+                "root": b64(&c.root_hash),
+                "channels": channels,
+                "categories": categories,
+                "members": members,
+                "roles": manage::roles(c),
+                "bans": bans,
+                // Who the log holds an invite bound to, hex: a person
+                // invited is told only once theirs is there.
+                "invited": c
+                    .invites
+                    .values()
+                    .filter(|i| !i.revoked)
+                    .filter_map(|i| i.invitee.as_ref().map(hex))
+                    .collect::<Vec<_>>(),
+                "permissions": c.base_permissions(&me).0,
+                "permissionNames": manage::permission_names(),
+            })
+        });
+        json!({
+            "me": hex(&me),
+            "member": self.engine.is_member(),
+            "removed": self.engine.is_removed(),
+            "community": community,
+        })
+        .to_string()
+    }
+}
+
+/// The members who may view a channel, as hex keys; null when @everyone
+/// may view it and no overwrite denies View Channel to anyone, which spares
+/// checking each member in most channels.
+fn viewers(c: &comvoip_core::community::Community, channel: u64, now: u64) -> Value {
+    let restricted = !c.everyone_may_view(channel)
+        || c.channels.get(&channel).is_some_and(|ch| {
+            c.overwrites_of(ch)
+                .values()
+                .any(|o| o.deny.contains(Permissions::VIEW_CHANNEL))
+        });
+    if !restricted {
+        return Value::Null;
+    }
+    c.members
+        .keys()
+        .filter(|m| {
+            c.channel_permissions(m, channel, now)
+                .contains(Permissions::VIEW_CHANNEL)
+        })
+        .map(|m| Value::String(hex(m)))
+        .collect()
+}
+
+/// An engine event as JSON: `{type: "signedIn", member}`, `{type:
+/// "changed"}`, `{type: "ready", channel}`, `{type: "message", channel, id,
+/// sender, sentAt, serverTime, text, history}`, `{type: "failed",
+/// channel, message}` or `{type: "notice", notice: "hidingChanges" |
+/// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
+/// trust?: "fine" | "warn" | "paused"}`.
+fn event_json(event: &Event) -> Value {
+    match event {
+        Event::SignedIn { member } => json!({"type": "signedIn", "member": member}),
+        Event::CommunityChanged => json!({"type": "changed"}),
+        Event::ChannelReady { channel } => json!({"type": "ready", "channel": channel}),
+        Event::Message(m) => json!({
+            "type": "message",
+            "channel": m.channel,
+            "id": m.id,
+            "sender": hex(&m.sender),
+            "sentAt": m.sent_at,
+            "serverTime": m.server_time,
+            "text": m.text,
+            "attachments": m.attachments.iter().map(|a| json!({
+                "blob": b64(&a.blob),
+                "readSecret": b64(&a.read_secret),
+                "key": b64(&a.key),
+                "name": a.name,
+                "type": a.r#type,
+                "size": a.size,
+            })).collect::<Vec<_>>(),
+            "history": m.history,
+        }),
+        Event::UploadReady {
+            handle,
+            blob,
+            token,
+        } => json!({
+            "type": "uploadReady",
+            "handle": handle,
+            "blob": b64(blob),
+            "token": token,
+        }),
+        Event::UploadRefused { handle, message } => {
+            json!({"type": "uploadRefused", "handle": handle, "message": message})
+        }
+        Event::MessageDeleted { channel, id } => {
+            json!({"type": "deleted", "channel": channel, "id": id})
+        }
+        Event::Failed { channel, message } => {
+            json!({"type": "failed", "channel": channel, "message": message})
+        }
+        Event::AdmissionRefused { message } => {
+            json!({"type": "admissionRefused", "message": message})
+        }
+        Event::InboxChanged => json!({"type": "inboxChanged"}),
+        Event::DeviceRevoked => json!({"type": "deviceRevoked"}),
+        Event::MemberKeysChanged { old, new } => json!({
+            "type": "memberKeysChanged",
+            "old": b64(old.as_bytes()),
+            "new": b64(new.as_bytes()),
+        }),
+        Event::KeysChanged { statement } => {
+            json!({"type": "keysChanged", "statement": b64(&statement.encode_to_vec())})
+        }
+        Event::OwnDocument { document } => {
+            json!({"type": "ownDocument", "document": b64(&document.encode_to_vec())})
+        }
+        Event::SpaceRefused { message } => json!({"type": "spaceRefused", "message": message}),
+        Event::SpaceCreated { space } => {
+            json!({"type": "spaceCreated", "space": space.to_string()})
+        }
+        Event::Notice(Notice::HidingChanges) => {
+            json!({"type": "notice", "notice": "hidingChanges"})
+        }
+        Event::Notice(Notice::InvalidState { channel, id }) => {
+            json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})
+        }
+        Event::Notice(Notice::Equivocated { identity }) => {
+            json!({"type": "notice", "notice": "equivocated", "identity": hex(identity)})
+        }
+        Event::CallToken {
+            channel,
+            url,
+            token,
+            room,
+        } => {
+            json!({"type": "callToken", "channel": channel, "url": url, "token": token, "room": room})
+        }
+        // Devices as LiveKit names its participants (unpadded base64url);
+        // keys likewise.
+        Event::CallKeys {
+            channel,
+            epoch,
+            keys,
+            removed,
+        } => json!({
+            "type": "callKeys",
+            "channel": channel,
+            "epoch": epoch,
+            "keys": keys.iter().map(|k| json!({
+                "identity": hex(&k.identity),
+                "device": b64(k.device.as_bytes()),
+                "keyIndex": k.key_index,
+                "key": b64(&k.key),
+            })).collect::<Vec<_>>(),
+            "removed": removed.iter().map(|d| b64(d.as_bytes())).collect::<Vec<_>>(),
+        }),
+        Event::CallUnentitled { channel, devices } => json!({
+            "type": "callUnentitled",
+            "channel": channel,
+            "devices": devices.iter().map(|d| b64(d.as_bytes())).collect::<Vec<_>>(),
+        }),
+        Event::CallLeft { channel, message } => {
+            json!({"type": "callLeft", "channel": channel, "message": message})
+        }
+        Event::Notice(Notice::Trust(trust)) => {
+            let trust = match trust {
+                Trust::Fine => "fine",
+                Trust::Warn => "warn",
+                Trust::Paused => "paused",
+            };
+            json!({"type": "notice", "notice": "trust", "trust": trust})
+        }
+    }
+}
+
+/// Runs the engine's restore benchmark and returns its result as JSON:
+/// `{"entries":…,"joined_ms":…,"restored_ms":…}`.
+#[wasm_bindgen]
+pub fn benchmark_engine(members: usize, entries: usize) -> Result<String, JsError> {
+    let result = comvoip_client::benchmark_engine(members, entries, &js_sys::Date::now)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        "{{\"entries\":{},\"joined_ms\":{:.1},\"restored_ms\":{:.1}}}",
+        result.entries, result.joined_ms, result.restored_ms
+    ))
+}
+
+/// Runs the whole-join benchmark and returns its result as JSON:
+/// `{"replay_ms":…,"add_ms":…,"upload_ms":…,"download_ms":…,"join_ms":…,"apply_ms":…,"add_bytes":[…],"restore_ms":…,"away_ms":…,"away_download_ms":…,"total_ms":…}`.
+#[wasm_bindgen]
+pub fn benchmark_join(
+    members: usize,
+    entries: usize,
+    devices: usize,
+    away: usize,
+    mbit: f64,
+) -> Result<String, JsError> {
+    let r =
+        comvoip_client::benchmark_join(members, entries, devices, away, mbit, &js_sys::Date::now)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        "{{\"replay_ms\":{:.1},\"add_ms\":{:.1},\"upload_ms\":{:.1},\"download_ms\":{:.1},\"join_ms\":{:.1},\"apply_ms\":{:.1},\"add_bytes\":[{},{},{}],\"restore_ms\":{:.1},\"away_ms\":{:.1},\"away_download_ms\":{:.1},\"total_ms\":{:.1}}}",
+        r.replay_ms,
+        r.add_ms,
+        r.upload_ms,
+        r.download_ms,
+        r.join_ms,
+        r.apply_ms,
+        r.add_bytes[0],
+        r.add_bytes[1],
+        r.add_bytes[2],
+        r.restore_ms,
+        r.away_ms,
+        r.away_download_ms,
+        r.total_ms()
+    ))
+}
+
+/// Runs the log replay benchmark and returns its result as JSON:
+/// `{"entries":…,"members":…,"devices":…,"build_ms":…,"replay_ms":…,"tracked_ms":…,"joined_ms":…,"restored_ms":…}`.
+#[wasm_bindgen]
+pub fn benchmark_replay(members: usize, entries: usize) -> Result<String, JsError> {
+    let result = comvoip_core::community::benchmark_replay(members, entries, &js_sys::Date::now)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        "{{\"entries\":{},\"members\":{},\"devices\":{},\"build_ms\":{:.1},\"replay_ms\":{:.1},\"tracked_ms\":{:.1},\"joined_ms\":{:.1},\"restored_ms\":{:.1}}}",
+        result.entries,
+        result.members,
+        result.devices,
+        result.build_ms,
+        result.replay_ms,
+        result.tracked_ms,
+        result.joined_ms,
+        result.restored_ms
+    ))
+}
+
+/// Runs the group-size benchmark and returns its result as JSON:
+/// `{"size":…,"setup_ms":…,"remove_ms":…,"add_ms":…,"process_ms":…,"open_ms":…}`.
+#[wasm_bindgen]
+pub fn benchmark(size: usize) -> Result<String, JsError> {
+    let result = comvoip_core::encryption::benchmark(size, 0, &js_sys::Date::now)
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(format!(
+        "{{\"size\":{},\"setup_ms\":{:.1},\"create_ms\":{:.1},\"create_bytes\":[{},{},{}],\"join_ms\":{:.1},\"remove_ms\":{:.1},\"add_ms\":{:.1},\"process_ms\":{:.1},\"open_ms\":{:.3}}}",
+        result.size,
+        result.setup_ms,
+        result.create_ms,
+        result.create_bytes[0],
+        result.create_bytes[1],
+        result.create_bytes[2],
+        result.join_ms,
+        result.remove_ms,
+        result.add_ms,
+        result.process_ms,
+        result.open_ms
+    ))
+}

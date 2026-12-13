@@ -1,0 +1,3132 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
+import { Calls, type CallState } from "./call";
+import { Client, WorkerError } from "./client";
+import { Cancelled, NoPrf, makePasskey, passkeysLikely, usePasskey } from "./passkey";
+import {
+  CategorySettings,
+  ChannelSettings,
+  CommunitySettings,
+  CreateCategory,
+  CreateChannel,
+  Dialog,
+  InviteDialog,
+  MemberCard,
+  P,
+  act,
+  can,
+  colorOf,
+  mayManage,
+  type Community,
+} from "./Manage";
+import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
+import { MAX_FILES, shownInline } from "./protocol";
+import type {
+  Admission,
+  Channel,
+  ChatMessage,
+  FileInfo,
+  ConversationCall,
+  ConversationTab,
+  HomeScreen,
+  Member,
+  Screen,
+  ServerTab,
+  View,
+} from "./protocol";
+
+const client = new Client();
+const calls = new Calls(client);
+
+function useCall() {
+  return useSyncExternalStore(calls.subscribe, calls.snapshot);
+}
+
+type Route =
+  | { page: "claim"; token: string }
+  | { page: "invite"; code: string }
+  | { page: "join"; host: string; code: string }
+  | { page: "link"; link: string }
+  | { page: "move" }
+  | { page: "home" };
+
+function route(): Route {
+  const fragment = location.hash.slice(1);
+  if (location.pathname === "/claim" && fragment) return { page: "claim", token: fragment };
+  if (location.pathname === "/invite" && fragment) return { page: "invite", code: fragment };
+  const host = parseHost(new URLSearchParams(location.search).get("server") ?? "");
+  if (location.pathname === "/join" && fragment && host) return { page: "join", host, code: fragment };
+  if (location.pathname === "/link" && fragment) return { page: "link", link: location.href };
+  if (location.pathname === "/move") return { page: "move" };
+  return { page: "home" };
+}
+
+/// Leaves a link's secret out of the address bar and history once it has
+/// done its job.
+function forgetLink() {
+  history.replaceState(null, "", "/");
+}
+
+export function App() {
+  const [account, setAccount] = useState<boolean | null>(null);
+  const [screen, setScreen] = useState<Screen | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+  const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
+  const [moved, setMoved] = useState(false);
+  const here = useMemo(route, []);
+
+  useEffect(() => {
+    const stop = client.onScreen(setScreen);
+    const stopRemoved = client.onRemoved((keysChanged) => {
+      setRemoved({ keysChanged });
+      setAccount(false);
+      setScreen(null);
+    });
+    client
+      .request<{ account: boolean }>({ op: "init" })
+      .then((r) => setAccount(r.account))
+      .catch((e: Error) => setFailure(e.message));
+    return () => {
+      stop();
+      stopRemoved();
+    };
+  }, []);
+
+  if (removed) {
+    return (
+      <Centered>
+        <Logo />
+        {removed.keysChanged ? (
+          <>
+            <h1>Your account's keys were changed on another device.</h1>
+            <p className="muted">
+              Nothing of your account is kept on this device now. To use it here again, sign in with your new passkey
+              or password.
+            </p>
+          </>
+        ) : (
+          <>
+            <h1>This device was removed from your account.</h1>
+            <p className="muted">Nothing of your account is kept on it now. To use it again, sign in.</p>
+          </>
+        )}
+        <button className="primary" onClick={() => location.reload()}>
+          Sign in
+        </button>
+      </Centered>
+    );
+  }
+
+  if (failure) {
+    return (
+      <Centered>
+        <h1>Something went wrong</h1>
+        <p className="muted">{failure}</p>
+        <button className="primary" onClick={() => location.reload()}>
+          Reload
+        </button>
+      </Centered>
+    );
+  }
+  if (account === null) {
+    return (
+      <Centered>
+        <p className="muted">Loading…</p>
+      </Centered>
+    );
+  }
+  if (here.page === "move") {
+    if (account && !moved) {
+      return (
+        <Centered>
+          <Logo />
+          <h1>This browser already has an account here</h1>
+          <p className="muted">
+            To move another account to {location.hostname}, use a browser that isn't signed in here, or remove this
+            device from its account first.
+          </p>
+        </Centered>
+      );
+    }
+    if (!account) {
+      return (
+        <MoveHere
+          onDone={() => {
+            forgetLink();
+            setMoved(true);
+            setAccount(true);
+          }}
+        />
+      );
+    }
+  }
+  if (account && screen) {
+    return (
+      <Shell
+        screen={screen}
+        join={here.page === "join" ? here : null}
+        link={here.page === "link" ? here.link : null}
+      />
+    );
+  }
+  if (here.page === "link") {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Open this on your signed-in device</h1>
+        <p className="muted">
+          This link adds a new device to an account. Open it on a phone or computer that is already signed in here,
+          or paste it there under Home › Friends › Link a device.
+        </p>
+        <button
+          className="link"
+          onClick={() => {
+            forgetLink();
+            location.reload();
+          }}
+        >
+          Sign in on this device instead
+        </button>
+      </Centered>
+    );
+  }
+  if (here.page === "join") {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Sign in to join</h1>
+        <p className="muted">Your account isn't on this browser yet. Sign in, and the join continues.</p>
+        <SignIn onDone={() => setAccount(true)} />
+      </Centered>
+    );
+  }
+  if (here.page === "claim" || here.page === "invite") {
+    return (
+      <Onboarding
+        route={here}
+        onDone={() => {
+          forgetLink();
+          setAccount(true);
+        }}
+      />
+    );
+  }
+  return (
+    <Centered>
+      <Logo />
+      <h1>Welcome to ComVOIP</h1>
+      <p className="muted">
+        Private chat and calls for your community. To join, open the invite link someone sent you.
+      </p>
+      <h2>Already have an account here?</h2>
+      <SignIn onDone={() => setAccount(true)} />
+    </Centered>
+  );
+}
+
+/// Signs this browser in to an account whose home is this server, by
+/// passkey or by name and password. From an invite page, `inviteCode`
+/// joins that invite's community once signed in.
+function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: string }) {
+  const [linkingHere, setLinkingHere] = useState(false);
+  // Null until it is known whether this browser is likely to sign in by
+  // passkey, so the form shown first doesn't change under the person.
+  const [password, setPassword] = useState<boolean | null>(null);
+  const [name, setName] = useState("");
+  const [secret, setSecret] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    passkeysLikely().then((likely) => setPassword((chosen) => chosen ?? !likely));
+    // A linked account whose sign-in didn't finish is offered again.
+    client
+      .request<{ address: string } | null>({ op: "linkKept" })
+      .then((kept) => kept && setLinkingHere(true))
+      .catch((e: Error) => console.warn("couldn't read a kept linked account", e));
+  }, []);
+
+  async function withPasskey() {
+    setError(null);
+    try {
+      setBusy("Waiting for your passkey…");
+      const options = await client.request<Parameters<typeof usePasskey>[0]>({ op: "signInPasskeyStart" });
+      const used = await usePasskey(options);
+      setBusy("Signing in…");
+      await client.request({ op: "signInPasskeyFinish", ...used, inviteCode });
+      onDone();
+    } catch (e) {
+      setBusy(null);
+      if (e instanceof Cancelled) {
+        setError("The passkey prompt was closed. Try again, or use your password.");
+      } else if (e instanceof WorkerError && e.code === "NO_PRF") {
+        setPassword(true);
+        setError(e.message);
+      } else {
+        setError((e as Error).message);
+      }
+    }
+  }
+
+  async function withPassword(event: FormEvent) {
+    event.preventDefault();
+    if (!name.trim() || !secret) return;
+    setError(null);
+    setBusy("Signing in…");
+    try {
+      await client.request({ op: "signInPassword", name: name.trim(), password: secret, inviteCode });
+      onDone();
+    } catch (e) {
+      setBusy(null);
+      setError((e as Error).message);
+    }
+  }
+
+  if (linkingHere) return <LinkHere inviteCode={inviteCode} onDone={onDone} onBack={() => setLinkingHere(false)} />;
+  const fromDevice = busy === null && (
+    <button type="button" className="link" onClick={() => setLinkingHere(true)}>
+      Use a signed-in device
+    </button>
+  );
+  if (password === null) return null;
+  if (!password) {
+    return (
+      <div className="stack sign-in">
+        <button className="primary" onClick={() => void withPasskey()} disabled={busy !== null}>
+          {busy ?? "Sign in with your passkey"}
+        </button>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        {busy === null && (
+          <button type="button" className="link" onClick={() => setPassword(true)}>
+            Use your password instead
+          </button>
+        )}
+        {fromDevice}
+      </div>
+    );
+  }
+  return (
+    <form onSubmit={withPassword} className="stack sign-in">
+      <label>
+        <span>Your name here</span>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder={`you@${location.hostname}`}
+          autoComplete="username"
+          disabled={busy !== null}
+        />
+      </label>
+      <label>
+        <span>Password</span>
+        <input
+          type="password"
+          value={secret}
+          onChange={(e) => setSecret(e.target.value)}
+          autoComplete="current-password"
+          disabled={busy !== null}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      <button className="primary" type="submit" disabled={busy !== null || !name.trim() || !secret}>
+        {busy ?? "Sign in"}
+      </button>
+      {fromDevice}
+    </form>
+  );
+}
+
+/// Signs this browser in from a device that is: shows a link and its QR
+/// code to open there, then the code to type there, then the account that
+/// device sent, to confirm before signing in.
+function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone: () => void; onBack: () => void }) {
+  const [shown, setShown] = useState<{ link: string; qr: string } | null>(null);
+  const [code, setCode] = useState<string | null>(null);
+  const [account, setAccount] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setShown(null);
+    setCode(null);
+    setAccount(null);
+    setError(null);
+    (async () => {
+      const kept = await client.request<{ address: string } | null>({ op: "linkKept" });
+      if (!live) return;
+      if (kept) {
+        setAccount(kept.address);
+        return;
+      }
+      const started = await client.request<{ link: string; qr: string }>({ op: "linkStart" });
+      if (!live) return;
+      setShown(started);
+      const matched = await client.request<{ code: string }>({ op: "linkCode" });
+      if (!live) return;
+      setCode(matched.code);
+      const sent = await client.request<{ address: string }>({ op: "linkFinish" });
+      if (live) setAccount(sent.address);
+    })().catch((e: Error) => {
+      if (live) setError(e.message);
+    });
+    return () => {
+      live = false;
+      void client.request({ op: "linkCancel" });
+    };
+  }, [attempt]);
+
+  async function use() {
+    setError(null);
+    setBusy(true);
+    try {
+      await client.request({ op: "linkUse", inviteCode });
+      onDone();
+    } catch (e) {
+      setBusy(false);
+      setError((e as Error).message);
+      if (e instanceof WorkerError && e.code === "LINK_ENDED") setAccount(null);
+    }
+  }
+
+  async function decline() {
+    setBusy(true);
+    await client.request({ op: "linkDecline" }).catch(() => undefined);
+    setBusy(false);
+    setAttempt((n) => n + 1);
+  }
+
+  return (
+    <div className="stack sign-in">
+      {account ? (
+        <>
+          <p>
+            Your other device sent the account <strong>{account}</strong>. Sign in to it here?
+          </p>
+          <p className="muted">
+            Only if it is yours: someone who saw this device's link could send an account of theirs.
+          </p>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" onClick={() => void use()} disabled={busy}>
+            {busy ? "Signing in…" : error ? "Try again" : "Sign in"}
+          </button>
+          <button type="button" className="link" onClick={() => void decline()} disabled={busy}>
+            That isn't my account
+          </button>
+        </>
+      ) : error ? (
+        <>
+          <p role="alert" className="error">
+            {error}
+          </p>
+          <button className="primary" onClick={() => setAttempt((n) => n + 1)}>
+            Show a new link
+          </button>
+        </>
+      ) : code ? (
+        <>
+          <p>Type this code on your other device:</p>
+          <p className="link-code" aria-label={`Code ${code.split("").join(" ")}`}>
+            {code}
+          </p>
+          <p className="muted" role="status">
+            Waiting for your other device…
+          </p>
+        </>
+      ) : shown ? (
+        <>
+          <p>On a phone or computer where you're signed in, scan this with its camera, or open this link there.</p>
+          <img
+            className="qr"
+            src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(shown.qr)}`}
+            alt="QR code of the link below"
+          />
+          <div className="copy-row">
+            <input readOnly value={shown.link} aria-label="Link to open on your signed-in device" onFocus={(e) => e.target.select()} />
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(shown.link).then(() => setCopied(true));
+              }}
+            >
+              {copied ? "Copied" : "Copy"}
+            </button>
+          </div>
+          <p className="muted" role="status">
+            Waiting for your other device…
+          </p>
+        </>
+      ) : (
+        <p className="muted">Making a link…</p>
+      )}
+      {!busy && (
+        <button type="button" className="link" onClick={onBack}>
+          Back
+        </button>
+      )}
+    </div>
+  );
+}
+
+function Centered({ children }: { children: React.ReactNode }) {
+  return (
+    <main className="centered">
+      <div className="card">{children}</div>
+    </main>
+  );
+}
+
+function Logo() {
+  return (
+    <div className="logo" aria-hidden="true">
+      <svg viewBox="0 0 48 48" width="48" height="48">
+        <rect x="2" y="2" width="44" height="44" rx="14" className="logo-bg" />
+        <path d="M14 18h20a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4H22l-6 5v-5h-2a4 4 0 0 1-4-4v-8a4 4 0 0 1 4-4z" className="logo-fg" />
+      </svg>
+    </div>
+  );
+}
+
+// -- Onboarding ---------------------------------------------------------------
+
+type Stage =
+  | { step: "form" }
+  | { step: "passkey" }
+  | { step: "working" }
+  | { step: "password"; reason: string };
+
+/// What a new account here is made for: founding the community, joining
+/// it by invite, or moving an account (`address`, now at `from`) here.
+type Making = (Route & { page: "claim" | "invite" }) | { page: "moving"; address: string; from: string };
+
+function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
+  const founding = route.page === "claim";
+  const moving = route.page === "moving" ? route : null;
+  const admission: Admission =
+    route.page === "claim" ? { claimToken: route.token } : route.page === "invite" ? { inviteCode: route.code } : { move: true };
+  const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [displayName, setDisplayName] = useState("");
+  const [communityName, setCommunityName] = useState("");
+  const [password, setPassword] = useState("");
+  const [stage, setStage] = useState<Stage>({ step: "form" });
+  const [error, setError] = useState<string | null>(null);
+  const [usePassword, setUsePassword] = useState(false);
+
+  useEffect(() => {
+    if (route.page === "invite") {
+      client
+        .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: route.code })
+        .then(setPreview)
+        .catch((e: Error) => setPreviewError(e.message));
+    }
+    passkeysLikely().then((likely) => setUsePassword(!likely));
+  }, [route]);
+
+  const name = displayName.trim();
+  const community = communityName.trim();
+  const ready = moving !== null || (name.length > 0 && (!founding || community.length > 0));
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!ready) return;
+    setError(null);
+    const extra = founding ? { communityName: community } : {};
+    if (usePassword || stage.step === "password") {
+      if (password.length < 8) {
+        setError("Use at least 8 characters.");
+        return;
+      }
+      setStage({ step: "working" });
+      try {
+        await client.request({ op: "passwordRegister", displayName: name, admission, password, ...extra });
+        onDone();
+      } catch (e) {
+        setStage({ step: "password", reason: "" });
+        setError((e as Error).message);
+      }
+      return;
+    }
+    try {
+      setStage({ step: "working" });
+      const options = await client.request<Parameters<typeof makePasskey>[0]>({
+        op: "passkeyStart",
+        displayName: name,
+        admission,
+        ...extra,
+      });
+      setStage({ step: "passkey" });
+      const made = await makePasskey(options);
+      setStage({ step: "working" });
+      await client.request({ op: "passkeyFinish", ...made });
+      onDone();
+    } catch (e) {
+      if (e instanceof NoPrf) {
+        setUsePassword(true);
+        setStage({ step: "password", reason: "Your browser's passkeys can't protect an encrypted account here." });
+      } else if (e instanceof Cancelled) {
+        setStage({ step: "form" });
+        setError("The passkey prompt was closed. Try again, or use a password instead.");
+      } else {
+        setStage({ step: "form" });
+        setError(e instanceof WorkerError || e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  if (previewError) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This invite doesn't work</h1>
+        <p className="muted">{previewError}</p>
+        <p className="muted">Ask whoever sent it for a new link.</p>
+      </Centered>
+    );
+  }
+
+  const busy = stage.step === "working" || stage.step === "passkey";
+  const passwordMode = usePassword || stage.step === "password";
+  return (
+    <Centered>
+      <Logo />
+      {moving ? (
+        <>
+          <p className="eyebrow">Move your account</p>
+          <h1>Make {location.hostname} your home</h1>
+          <p className="muted">
+            {moving.address} moves here from {new URL(moving.from).hostname}. Your friends, servers and conversations
+            come along. Choose how you'll sign in here.
+          </p>
+        </>
+      ) : founding ? (
+        <>
+          <h1>Set up your community</h1>
+          <p className="muted">Name it and say who you are. You can change both later.</p>
+        </>
+      ) : (
+        <>
+          <p className="eyebrow">You're invited to join</p>
+          <h1>{preview ? preview.name : "…"}</h1>
+          {preview && (
+            <p className="muted">
+              {preview.member_count} {preview.member_count === 1 ? "member" : "members"}
+            </p>
+          )}
+        </>
+      )}
+      <form onSubmit={submit} className="stack">
+        {founding && (
+          <label>
+            <span>Community name</span>
+            <input
+              value={communityName}
+              onChange={(e) => setCommunityName(e.target.value)}
+              placeholder="e.g. Book club"
+              maxLength={100}
+              disabled={busy}
+              autoFocus
+            />
+          </label>
+        )}
+        {!moving && (
+        <label>
+          <span>What should people call you?</span>
+          <input
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            placeholder="Your name"
+            maxLength={64}
+            disabled={busy}
+            autoFocus={!founding}
+            autoComplete="nickname"
+          />
+        </label>
+        )}
+        {passwordMode && (
+          <label>
+            <span>Choose a password</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="At least 8 characters"
+              autoComplete="new-password"
+              disabled={busy}
+            />
+            <small className="muted">
+              {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
+              It unlocks your account on other devices; nobody else can see it, not even the server.
+            </small>
+          </label>
+        )}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={!ready || busy}>
+          {stage.step === "passkey"
+            ? "Waiting for your passkey…"
+            : stage.step === "working"
+              ? "Setting things up…"
+              : moving
+                ? "Move here"
+                : founding
+                  ? "Create community"
+                  : `Join${preview ? ` ${preview.name}` : ""}`}
+        </button>
+        {!passwordMode && !busy && (
+          <button type="button" className="link" onClick={() => setUsePassword(true)}>
+            Use a password instead
+          </button>
+        )}
+      </form>
+      <p className="fine">
+        Your account lives on <strong>{location.hostname}</strong>. Messages are end-to-end encrypted.
+      </p>
+      {route.page === "invite" && !busy && <ElsewhereAccount code={route.code} onSignedIn={onDone} />}
+    </Centered>
+  );
+}
+
+/// The page a move opens at the new home: it asks the account's page that
+/// opened it for the identity, whose workers then talk directly, and makes
+/// the account here.
+function MoveHere({ onDone }: { onDone: () => void }) {
+  const [account, setAccount] = useState<{ address: string; from: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // One route for the form, whose effects run once per route.
+  const making = useMemo<Making | null>(() => account && { page: "moving", ...account }, [account]);
+  useEffect(() => {
+    const opener = window.opener as Window | null;
+    if (!opener) {
+      setError("Start a move from your account's page, under Home › Friends › Move home.");
+      return;
+    }
+    const listener = (event: MessageEvent<{ type?: string }>) => {
+      if (event.source !== opener || event.data?.type !== "comvoip-move" || !event.ports[0]) return;
+      window.removeEventListener("message", listener);
+      const port = event.ports[0];
+      client
+        .request<{ address: string; from: string }>({ op: "moveTake", port, from: event.origin }, [port])
+        .then(setAccount, (e: Error) => setError(e.message));
+    };
+    window.addEventListener("message", listener);
+    // Says only that this page is ready; the identity comes on a channel
+    // the opener makes, sent to this origin alone.
+    opener.postMessage({ type: "comvoip-move-ready" }, "*");
+    return () => window.removeEventListener("message", listener);
+  }, []);
+  if (error) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>This move can't go on</h1>
+        <p className="muted">{error}</p>
+      </Centered>
+    );
+  }
+  if (!making) {
+    return (
+      <Centered>
+        <p className="muted">Waiting for your account…</p>
+      </Centered>
+    );
+  }
+  return <Onboarding route={making} onDone={onDone} />;
+}
+
+/// Starts a move to the server at `host` from this page: opens its page,
+/// and once that page says it is ready, hands this worker one end of a
+/// channel and that page the other, for the identity to cross. Returns
+/// false when the browser blocked the window.
+function startMove(host: string): boolean {
+  const origin = originOf(host);
+  const opened = window.open(`${origin}/move`, "_blank");
+  if (!opened) return false;
+  const listener = (event: MessageEvent<{ type?: string }>) => {
+    if (event.source !== opened || event.origin !== origin || event.data?.type !== "comvoip-move-ready") return;
+    window.removeEventListener("message", listener);
+    const channel = new MessageChannel();
+    void client.request({ op: "moveHandover", port: channel.port1 }, [channel.port1]);
+    opened.postMessage({ type: "comvoip-move" }, origin, [channel.port2]);
+  };
+  window.addEventListener("message", listener);
+  return true;
+}
+
+/// Moving this account to another server whose community it belongs to.
+function MoveHome({ address, servers, onClose }: { address: string; servers: ServerTab[]; onClose: () => void }) {
+  const [error, setError] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
+  const [from] = useState(address);
+  // The identity goes only to a server whose community this account is
+  // known to be in: that server checks membership only once it holds it.
+  const others = servers.filter((s) => s.host !== location.host && s.member);
+  function moveTo(host: string) {
+    setError(null);
+    if (!startMove(host)) {
+      setError("Your browser blocked the new window. Allow pop-ups for this site, then try again.");
+      return;
+    }
+    setOpened(host);
+  }
+  if (address !== from) {
+    return (
+      <Dialog title="Move home" onClose={onClose}>
+        <p role="status">Your account moved. It's {address} now.</p>
+        <button className="primary" onClick={onClose}>
+          Done
+        </button>
+      </Dialog>
+    );
+  }
+  return (
+    <Dialog title="Move home" onClose={onClose}>
+      {opened ? (
+        <p role="status" className="muted">
+          Finish in the window that opened: choose how you'll sign in at {serverName(opened)}.
+        </p>
+      ) : (
+        <div className="stack">
+          <p className="muted">
+            Your account moves to a server whose community you're a member of. Your friends, servers and conversations
+            come along, and your devices follow.
+          </p>
+          {others.length === 0 ? (
+            <p>Join the community of the server you want as your home first, from its invite link.</p>
+          ) : (
+            <ul className="people">
+              {others.map((s) => (
+                <li key={s.host}>
+                  <span className="who">
+                    <strong>{s.name ?? serverName(s.host)}</strong>
+                    <small className="muted">{serverName(s.host)}</small>
+                  </span>
+                  <button type="button" onClick={() => moveTo(s.host)}>
+                    Make this my home
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </Dialog>
+  );
+}
+
+/// For people with an account on another server: their own app, which
+/// holds their keys, does the joining.
+function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [here, setHere] = useState(false);
+  const [address, setAddress] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  if (!open) {
+    return (
+      <button type="button" className="link" onClick={() => setOpen(true)}>
+        Already have a ComVOIP account?
+      </button>
+    );
+  }
+  if (here) {
+    return (
+      <div className="stack elsewhere">
+        <p className="muted">Your account is on this server. Sign in, and you'll join right after.</p>
+        <SignIn inviteCode={code} onDone={onSignedIn} />
+      </div>
+    );
+  }
+  function go(event: FormEvent) {
+    event.preventDefault();
+    const domain = domainOf(address);
+    if (!domain) {
+      setError("Enter your address, like ada@chat.example.");
+      return;
+    }
+    if (domain === location.hostname) {
+      setHere(true);
+      return;
+    }
+    location.assign(joinLink(domain, location.host, code));
+  }
+  return (
+    <form onSubmit={go} className="stack elsewhere">
+      <label>
+        <span>Your address</span>
+        <input
+          value={address}
+          onChange={(e) => setAddress(e.target.value)}
+          placeholder="you@your.server"
+          autoComplete="username"
+          autoFocus
+        />
+        <small className="muted">You'll join from your own app, with the account you already have.</small>
+      </label>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      <button type="submit">Continue</button>
+    </form>
+  );
+}
+
+// -- Servers ------------------------------------------------------------------
+
+/// The server rail beside the shown server's community, and a join the
+/// page was opened for.
+function Shell({
+  screen,
+  join,
+  link,
+}: {
+  screen: Screen;
+  join: { host: string; code: string } | null;
+  link: string | null;
+}) {
+  const [joining, setJoining] = useState(join);
+  const [adding, setAdding] = useState(false);
+  const [linkingFrom, setLinkingFrom] = useState(link);
+  useEffect(() => {
+    // The invite's code or the link is held here now; keep it out of the
+    // address bar.
+    if (join || link) forgetLink();
+  }, [join, link]);
+  return (
+    <div className="shell">
+      <ServerRail screen={screen} onAdd={() => setAdding(true)} />
+      {screen.atHome && screen.home ? (
+        <Home home={screen.home} screen={screen} />
+      ) : (
+        <Chat key={screen.host} screen={screen} />
+      )}
+      {joining && (
+        <JoinDialog
+          host={joining.host}
+          code={joining.code}
+          onClose={() => setJoining(null)}
+        />
+      )}
+      {adding && <AddServer onClose={() => setAdding(false)} />}
+      {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
+      {screen.home && <Ringing conversations={screen.home.conversations} />}
+    </div>
+  );
+}
+
+function initials(name: string): string {
+  const words = name.split(/[\s.]+/).filter(Boolean);
+  return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toUpperCase();
+}
+
+function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
+  return (
+    <nav className="rail" aria-label="Servers">
+      <button
+        className={screen.atHome ? "server home active" : "server home"}
+        aria-label={`Home${screen.home?.conversations.some((c) => c.unread) || screen.home?.requests.length ? ", news" : ""}`}
+        aria-current={screen.atHome ? "page" : undefined}
+        title="Home: friends and conversations"
+        onClick={() => void client.request({ op: "home" })}
+      >
+        <HomeIcon />
+        {!screen.atHome && (screen.home?.conversations.some((c) => c.unread) || !!screen.home?.requests.length) && (
+          <span className="dot" aria-hidden="true" />
+        )}
+      </button>
+      <ul>
+        {screen.servers.map((s: ServerTab) => {
+          const name = s.name ?? serverName(s.host);
+          const label = `${name}${s.unread ? ", new messages" : ""}${s.connection === "offline" ? ", offline" : ""}`;
+          return (
+            <li key={s.host}>
+              <button
+                className={s.host === screen.host && !screen.atHome ? "server active" : "server"}
+                aria-current={s.host === screen.host && !screen.atHome ? "page" : undefined}
+                title={`${name} (${serverName(s.host)})`}
+                onClick={() => void client.request({ op: "switch", host: s.host })}
+              >
+                {/* The initials stand in for the server's picture, so they
+                    are named as one, by the server's name. */}
+                <span role="img" aria-label={label}>
+                  {initials(name)}
+                </span>
+                {s.unread && <span className="dot" aria-hidden="true" />}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      <button className="server add" onClick={onAdd} aria-label="Add a server" title="Add a server">
+        +
+      </button>
+    </nav>
+  );
+}
+
+/// Joining a server from an invite link someone sent.
+function AddServer({ onClose }: { onClose: () => void }) {
+  const [link, setLink] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [invite, setInvite] = useState<{ host: string; code: string } | null>(null);
+  if (invite) return <JoinDialog host={invite.host} code={invite.code} onClose={onClose} />;
+  function next(event: FormEvent) {
+    event.preventDefault();
+    const parsed = parseInvite(link);
+    if (!parsed) {
+      setError(`That isn't an invite link. They look like ${location.protocol}//chat.example/invite#…`);
+      return;
+    }
+    setInvite(parsed);
+  }
+  return (
+    <Dialog title="Add a server" onClose={onClose}>
+      <form onSubmit={next} className="stack">
+        <label>
+          <span>Invite link</span>
+          <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="Paste the link you were sent" autoFocus />
+        </label>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={!link.trim()}>
+          Continue
+        </button>
+      </form>
+    </Dialog>
+  );
+}
+
+/// An invite's community, and joining it with this account.
+function JoinDialog({ host, code, onClose }: { host: string; code: string; onClose: () => void }) {
+  const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  useEffect(() => {
+    client
+      .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: code, host })
+      .then(setPreview)
+      .catch((e: Error) => setError(e.message));
+  }, [host, code]);
+  async function join() {
+    setWorking(true);
+    setError(null);
+    try {
+      await client.request({ op: "join", host, inviteCode: code });
+      onClose();
+    } catch (e) {
+      setWorking(false);
+      setError((e as Error).message);
+    }
+  }
+  return (
+    <Dialog title={preview ? `Join ${preview.name}` : "Join a server"} onClose={onClose}>
+      <div className="stack">
+        {preview && (
+          <p className="muted">
+            {preview.name} is on <strong>{serverName(host)}</strong> and has {preview.member_count}{" "}
+            {preview.member_count === 1 ? "member" : "members"}. You'll join with the account you have; your messages there are
+            end-to-end encrypted.
+          </p>
+        )}
+        {!preview && !error && <p className="muted">Looking up the invite…</p>}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <div className="row end">
+          <button onClick={onClose}>Not now</button>
+          <button className="primary" onClick={() => void join()} disabled={!preview || working}>
+            {working ? "Joining…" : preview ? `Join ${preview.name}` : "Join"}
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+// -- Chat ---------------------------------------------------------------------
+
+/// Channels the member can see, grouped by category; a category with
+/// nothing visible in it shows only to those who can add channels to it.
+function sortedChannels(
+  channels: Channel[],
+  categories: { id: number; name: string; position: number }[],
+  showEmpty: boolean,
+) {
+  const groups: { id: number | null; name: string | null; channels: Channel[] }[] = [];
+  const visible = channels.filter((c) => c.canView).sort((a, b) => a.position - b.position || a.id - b.id);
+  const loose = visible.filter((c) => c.category === null || !categories.some((k) => k.id === c.category));
+  if (loose.length) groups.push({ id: null, name: null, channels: loose });
+  for (const k of [...categories].sort((a, b) => a.position - b.position || a.id - b.id)) {
+    const inside = visible.filter((c) => c.category === k.id);
+    if (inside.length || showEmpty) groups.push({ id: k.id, name: k.name, channels: inside });
+  }
+  return groups;
+}
+
+type Open =
+  | { dialog: "settings" }
+  | { dialog: "invite" }
+  | { dialog: "createChannel"; category: number | null }
+  | { dialog: "createCategory" }
+  | { dialog: "category"; id: number }
+  | { dialog: "channel"; id: number }
+  | { dialog: "member"; id: string }
+  | { dialog: "members" }
+  | null;
+
+function Chat({ screen }: { screen: Screen }) {
+  const [open, setOpen] = useState<Open>(null);
+  const community = screen.view?.community ?? null;
+  const manageChannels = community ? can(community.permissions, P.manageChannels) : false;
+  const editChannels = community ? manageChannels || can(community.permissions, P.manageRoles) : false;
+  const groups = useMemo(
+    () => (community ? sortedChannels(community.channels, community.categories, manageChannels) : []),
+    [community, manageChannels],
+  );
+  const firstText = groups.flatMap((g) => g.channels).find((c) => c.kind === "text");
+  const [selected, setSelected] = useState<number | null>(null);
+  const channel =
+    community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
+  const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+
+  if (!community && screen.halted) {
+    const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
+    return (
+      <Centered>
+        <Logo />
+        <h1>This server can't be opened</h1>
+        <p className="error">{screen.halted}</p>
+        {!home && (
+          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
+            Remove it from your servers
+          </button>
+        )}
+      </Centered>
+    );
+  }
+  if (!community) {
+    return (
+      <Centered>
+        <p className="muted">
+          {screen.connection === "online" ? "Loading your community…" : "Connecting…"}
+        </p>
+        {screen.notice && <p className="error">{screen.notice}</p>}
+      </Centered>
+    );
+  }
+  const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
+  if (screen.view?.removed) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>You're no longer in {community.name}</h1>
+        <p className="muted">
+          You were removed from this community. To come back, ask someone in it for a new invite link.
+        </p>
+        {!home && (
+          <button className="primary" onClick={() => void client.request({ op: "forget", host: screen.host })}>
+            Remove it from your servers
+          </button>
+        )}
+      </Centered>
+    );
+  }
+  const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
+  const close = () => setOpen(null);
+  return (
+    <div className="app">
+      <aside className="sidebar">
+        <header className="community">
+          <h2>{community.name}</h2>
+          {mayManage(community.permissions) && (
+            <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
+              <GearIcon />
+            </button>
+          )}
+          {!owner && (
+            <button
+              className="icon-button"
+              onClick={() => {
+                if (confirm(`Leave ${community.name}? You can come back with an invite.`)) void client.request({ op: "leave" });
+              }}
+              aria-label={`Leave ${community.name}`}
+              title="Leave community"
+            >
+              <LeaveIcon />
+            </button>
+          )}
+        </header>
+        {(can(community.permissions, P.createInvite) || manageChannels) && (
+          <div className="sidebar-actions">
+            {can(community.permissions, P.createInvite) && (
+              <button className="invite" onClick={() => setOpen({ dialog: "invite" })}>
+                Invite people
+              </button>
+            )}
+            {manageChannels && (
+              <>
+                <button className="icon-button" onClick={() => setOpen({ dialog: "createChannel", category: null })} aria-label="Create channel" title="Create channel">
+                  +
+                </button>
+                <button className="icon-button" onClick={() => setOpen({ dialog: "createCategory" })} aria-label="Create category" title="Create category">
+                  <FolderIcon />
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        <nav aria-label="Channels">
+          {groups.map((g) => (
+            <section key={g.id ?? "loose"}>
+              {g.name && g.id !== null && (
+                <h3 className="category">
+                  <span>{g.name}</span>
+                  {manageChannels && (
+                    <span className="row-actions">
+                      <button
+                        className="icon-button small"
+                        onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
+                        aria-label={`Create channel in ${g.name}`}
+                        title="Create channel"
+                      >
+                        +
+                      </button>
+                      <button
+                        className="icon-button small"
+                        onClick={() => setOpen({ dialog: "category", id: g.id! })}
+                        aria-label={`Edit category ${g.name}`}
+                        title="Edit category"
+                      >
+                        <GearIcon />
+                      </button>
+                    </span>
+                  )}
+                </h3>
+              )}
+              <ul>
+                {g.channels.map((c) => (
+                  <li key={c.id} className="channel-row">
+                    {c.kind === "text" ? (
+                      <button
+                        className={c.id === channel?.id ? "channel active" : "channel"}
+                        onClick={() => setSelected(c.id)}
+                        aria-current={c.id === channel?.id ? "page" : undefined}
+                      >
+                        <span className="sigil" aria-hidden="true">
+                          #
+                        </span>
+                        {c.name}
+                      </button>
+                    ) : (
+                      <VoiceChannel channel={c} host={screen.host} members={members} />
+                    )}
+                    {editChannels && (
+                      <button
+                        className="icon-button small edit"
+                        onClick={() => setOpen({ dialog: "channel", id: c.id })}
+                        aria-label={`Edit ${c.kind === "text" ? "#" : ""}${c.name}`}
+                        title="Edit channel"
+                      >
+                        <GearIcon />
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </nav>
+        <CallBar />
+        <Me screen={screen} members={members} />
+      </aside>
+      <main className="conversation">
+        <CallVideos where={screen.host} members={members} />
+        {screen.connection !== "online" && (
+          <div className="banner" role="status">
+            {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
+          </div>
+        )}
+        {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
+        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+        {screen.warning && (
+          <div className="banner" role="status">
+            {screen.warning}
+          </div>
+        )}
+        {channel ? (
+          <Conversation
+            key={channel.id}
+            channel={channel}
+            screen={screen}
+            where={screen.host}
+            members={members}
+            onMembers={() => setOpen({ dialog: "members" })}
+          />
+        ) : (
+          <div className="empty">
+            No text channels you can see yet.
+            {screen.notice && (
+              <p className="notice" role="alert">
+                {screen.notice}
+              </p>
+            )}
+          </div>
+        )}
+      </main>
+      <aside className="members" aria-label="Members">
+        <MemberList community={community} channel={channel} onPick={(id) => setOpen({ dialog: "member", id })} />
+      </aside>
+      {open?.dialog === "members" && (
+        <Dialog title="Members" onClose={close}>
+          <div className="members-dialog">
+            <MemberList community={community} channel={channel} onPick={(id) => setOpen({ dialog: "member", id })} />
+          </div>
+        </Dialog>
+      )}
+      {open?.dialog === "settings" && <CommunitySettings client={client} screen={screen} community={community} onClose={close} />}
+      {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
+      {open?.dialog === "createChannel" && (
+        <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
+      )}
+      {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={close} />}
+      {open?.dialog === "category" &&
+        (() => {
+          const k = community.categories.find((x) => x.id === open.id);
+          return k ? <CategorySettings client={client} screen={screen} community={community} category={k} onClose={close} /> : null;
+        })()}
+      {open?.dialog === "channel" &&
+        (() => {
+          const c = community.channels.find((x) => x.id === open.id);
+          return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} onClose={close} /> : null;
+        })()}
+      {open?.dialog === "member" &&
+        (() => {
+          const m = members.get(open.id);
+          return m ? <MemberCard client={client} screen={screen} community={community} member={m} onClose={close} /> : null;
+        })()}
+    </div>
+  );
+}
+
+/// Who can see `channel`, as the member list shows them: online members
+/// under their highest hoisted role, then the other online members, then
+/// those offline.
+function memberGroups(community: Community, channel: Channel | null) {
+  const listed = community.members.filter((m) => !channel?.viewers || channel.viewers.includes(m.id));
+  const hoisted = community.roles.filter((r) => r.hoist && !r.everyone);
+  const groups: { key: string; title: string; members: Member[] }[] = hoisted.map((r) => ({
+    key: `r${r.id}`,
+    title: r.name,
+    members: [],
+  }));
+  const online: Member[] = [];
+  const offline: Member[] = [];
+  for (const m of listed) {
+    if (!m.online) {
+      offline.push(m);
+      continue;
+    }
+    const top = hoisted.findIndex((r) => m.roles.includes(r.id));
+    (top >= 0 ? groups[top].members : online).push(m);
+  }
+  groups.push({ key: "online", title: "Online", members: online }, { key: "offline", title: "Offline", members: offline });
+  const byName = (a: Member, b: Member) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b));
+  return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
+}
+
+function MemberList({
+  community,
+  channel,
+  onPick,
+}: {
+  community: Community;
+  channel: Channel | null;
+  onPick: (id: string) => void;
+}) {
+  const groups = memberGroups(community, channel);
+  return (
+    <>
+      {groups.map((g) => (
+        <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
+          <h3>
+            {g.title} — {g.members.length}
+          </h3>
+          <ul>
+            {g.members.map((m) => {
+              const color = roleColor(community.roles, m.roles);
+              return (
+                <li key={m.id}>
+                  <button
+                    className={m.online ? "member" : "member offline"}
+                    title={m.address}
+                    onClick={() => onPick(m.id)}
+                  >
+                    <Avatar name={label(m)} />
+                    <span className="member-name">{label(m)}</span>
+                    {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
+                    {m.owner && (
+                      <span className="badge" title="Owner">
+                        owner
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+    </>
+  );
+}
+
+/// The colour of a member's highest coloured role, shown as a dot beside
+/// their name rather than as the name's colour, which a chosen colour
+/// could make unreadable.
+function roleColor(roles: { id: number; color: number }[], held: number[]): string | null {
+  const top = roles.find((r) => r.color && held.includes(r.id));
+  return top ? colorOf(top.color) : null;
+}
+
+function GearIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
+      <path
+        d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM6.9 1h2.2l.4 1.9 1.3.6 1.7-1 1.5 1.5-1 1.7.6 1.3 1.9.4v2.2l-1.9.4-.6 1.3 1 1.7-1.5 1.5-1.7-1-1.3.6-.4 1.9H6.9l-.4-1.9-1.3-.6-1.7 1-1.5-1.5 1-1.7-.6-1.3L1 9.1V6.9l1.9-.4.6-1.3-1-1.7 1.5-1.5 1.7 1 1.3-.6z"
+        fillRule="evenodd"
+      />
+    </svg>
+  );
+}
+
+function LeaveIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
+      <path d="M9.5 2.5h-6v11h6M7 8h7M11.5 5.5 14 8l-2.5 2.5" className="icon-line" />
+    </svg>
+  );
+}
+
+function TrashIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" className="icon" aria-hidden="true">
+      <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9" className="icon-line" />
+    </svg>
+  );
+}
+
+function FolderIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
+      <path d="M1.5 3.5h5l1.5 1.5h6.5v8h-13z" className="icon-line" />
+    </svg>
+  );
+}
+
+function SpeakerIcon() {
+  return (
+    <svg viewBox="0 0 16 16" width="14" height="14" className="icon">
+      <path d="M2 6h3l4-3v10l-4-3H2z" />
+      <path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.5 3.5a6 6 0 0 1 0 9" className="icon-line" />
+    </svg>
+  );
+}
+
+function label(m: Member | undefined): string {
+  return m ? m.nickname || m.name : "Someone";
+}
+
+function Avatar({ name }: { name: string }) {
+  let hash = 0;
+  for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)!) >>> 0;
+  const hue = hash % 360;
+  return (
+    <span className="avatar" data-hue={hue} aria-hidden="true" ref={(el) => el?.style.setProperty("--hue", String(hue))}>
+      {[...name][0]?.toUpperCase() ?? "?"}
+    </span>
+  );
+}
+
+/// A voice channel: joins its call, and lists who is in it. While this
+/// device is in the call, the list is the call's group, which says who
+/// can hear; otherwise it is the server's word.
+function VoiceChannel({ channel, host, members }: { channel: Channel; host: string; members: Map<string, Member> }) {
+  const { call } = useCall();
+  const here = call?.where === host && call.channel === channel.id ? call : null;
+  const people: { key: string; name: string; speaking: boolean; joining: boolean }[] = here
+    ? here.participants.map((p) => ({
+        key: p.device,
+        name: p.identity ? label(members.get(p.identity)) : "Joining…",
+        speaking: p.speaking,
+        joining: p.joining,
+      }))
+    : channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)), speaking: false, joining: false }));
+  return (
+    <div className="voice-channel">
+      <button
+        className={here ? "channel active" : "channel"}
+        disabled={!channel.canConnect}
+        title={channel.canConnect ? undefined : "You can't join this channel's calls"}
+        aria-label={here ? `${channel.name}, you're in this call` : `Join ${channel.name}`}
+        onClick={() => {
+          if (!here) void calls.join(host, channel.id, channel.name, channel.canSpeak, channel.canVideo);
+        }}
+      >
+        <span className="sigil" aria-hidden="true">
+          <SpeakerIcon />
+        </span>
+        {channel.name}
+      </button>
+      {people.length > 0 && (
+        <ul className="voice-people" aria-label={`In ${channel.name}`}>
+          {people.map((p) => (
+            <li key={p.key} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
+              <Avatar name={p.name} />
+              <span>{p.name}</span>
+              {p.speaking && <span className="sr-only">, speaking</span>}
+              {p.joining && <small className="muted"> joining</small>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/// Starts or joins a conversation's call.
+function CallButton({
+  conversation,
+  title,
+  channel,
+  call,
+}: {
+  conversation: string;
+  title: string;
+  channel: Channel;
+  call: ConversationCall | null;
+}) {
+  const { call: live } = useCall();
+  if (live?.where === conversation && live.channel === channel.id) return null;
+  // A call this account is in on another device is joined all the same.
+  const joining = call !== null;
+  return (
+    <span className="call-start">
+      {joining && !call.mine && <span className="call-status">Call in progress</span>}
+      <button
+        disabled={!channel.canConnect}
+        title={channel.canConnect ? undefined : "You can't call in this conversation"}
+        aria-label={joining ? "Join the call" : undefined}
+        onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak, channel.canVideo)}
+      >
+        <SpeakerIcon />
+        {joining ? "Join" : "Call"}
+      </button>
+    </span>
+  );
+}
+
+/// Who is in the conversation's call, while this device is in it.
+function CallPeople({ where, channel, members }: { where: string; channel: number; members: Map<string, Member> }) {
+  const { call } = useCall();
+  if (call?.where !== where || call.channel !== channel) return null;
+  return (
+    <ul className="call-people voice-people" aria-label="In this call">
+      {call.participants.map((p) => {
+        const name = p.identity ? label(members.get(p.identity)) : "Joining…";
+        return (
+          <li key={p.device} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
+            <Avatar name={name} />
+            <span>{name}</span>
+            {p.speaking && <span className="sr-only">, speaking</span>}
+            {p.joining && <small className="muted"> joining</small>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/// How long a conversation's call rings for those not in it.
+const RING_MS = 60_000;
+
+/// A conversation's call rings for a minute after it starts, wherever the
+/// app is, until this account joins it on any device or declines it here.
+function Ringing({ conversations }: { conversations: ConversationTab[] }) {
+  const { call: live } = useCall();
+  const [declined, setDeclined] = useState<Set<string>>(new Set());
+  const [now, setNow] = useState(Date.now());
+  const ringing = conversations.filter(
+    (c) =>
+      c.call &&
+      !c.call.mine &&
+      c.call.canConnect &&
+      c.call.startedAt !== null &&
+      now - c.call.startedAt < RING_MS &&
+      !declined.has(`${c.key} ${c.call.startedAt}`) &&
+      live?.where !== c.key,
+  );
+  const next = Math.min(...ringing.map((c) => c.call!.startedAt! + RING_MS));
+  useEffect(() => {
+    if (!Number.isFinite(next)) return;
+    const t = setTimeout(() => setNow(Date.now()), Math.max(0, next - Date.now()) + 50);
+    return () => clearTimeout(t);
+  }, [next]);
+  // Screens arrive often; take the time afresh with each.
+  useEffect(() => setNow(Date.now()), [conversations]);
+  useRingTone(ringing.length > 0);
+  const c = ringing[0];
+  const call = c?.call ?? null;
+  const caller = call?.names[0] ?? "Someone";
+  const text = !c ? "" : c.kind === "group" ? `${caller} is calling ${c.name}` : `${caller} is calling`;
+  // The announcement goes to a live region that is always there, since a
+  // region added with its text may not be read out.
+  const announce = (
+    <div className="sr-only" aria-live="assertive">
+      {text}
+    </div>
+  );
+  if (!c || !call) return announce;
+  return (
+    // Not a modal dialog: it takes no focus from what the person is typing.
+    <>
+      {announce}
+      <section className="ringing" role="region" aria-label="Incoming call">
+        <Avatar name={c.kind === "group" ? c.name : caller} />
+        <div>
+          <strong>{text}</strong>
+          <small className="muted">End-to-end encrypted</small>
+        </div>
+        <div className="row">
+          <button
+            className="danger"
+            onClick={() => setDeclined((d) => new Set(d).add(`${c.key} ${call.startedAt}`))}
+          >
+            Decline
+          </button>
+          <button
+            className="primary accept"
+            onClick={() => {
+              void client.request({ op: "home", conversation: c.key });
+              void calls.join(c.key, call.channel, c.name, call.canSpeak, call.canVideo);
+            }}
+          >
+            Join
+          </button>
+        </div>
+      </section>
+    </>
+  );
+}
+
+/// A soft two-tone ring while `on`: two seconds of tone, four of quiet.
+/// A browser that hasn't yet heard from the person here may keep it
+/// silent; the ring shows either way.
+function useRingTone(on: boolean) {
+  useEffect(() => {
+    if (!on || typeof AudioContext === "undefined") return;
+    const audio = new AudioContext();
+    const gain = audio.createGain();
+    gain.gain.value = 0;
+    gain.connect(audio.destination);
+    for (const frequency of [440, 480]) {
+      const tone = audio.createOscillator();
+      tone.frequency.value = frequency;
+      tone.connect(gain);
+      tone.start();
+    }
+    const ring = () => {
+      const t = audio.currentTime;
+      gain.gain.setValueAtTime(0.06, t);
+      gain.gain.setValueAtTime(0, t + 2);
+    };
+    ring();
+    const timer = setInterval(ring, 6000);
+    void audio.resume().catch(() => undefined);
+    return () => {
+      clearInterval(timer);
+      void audio.close().catch(() => undefined);
+    };
+  }, [on]);
+}
+
+/// The cameras shown in the call this device is in, this device's own
+/// included, above whatever is open.
+function CallVideos({ where, members }: { where: string | null; members: Map<string, Member> }) {
+  const { call } = useCall();
+  const shown = call?.participants.filter((p) => p.video) ?? [];
+  if (!call || shown.length === 0) return null;
+  // Names are known where the call's members are shown.
+  const names = call.where === where ? members : new Map<string, Member>();
+  return (
+    <section className="call-videos" aria-label="Video">
+      {shown.map((p) => (
+        <figure key={p.device} className={p.speaking ? "speaking" : undefined}>
+          <VideoTrack track={p.video!} mirrored={p.me} />
+          <figcaption>{p.me ? "You" : p.identity && names.has(p.identity) ? label(names.get(p.identity)) : "Someone"}</figcaption>
+        </figure>
+      ))}
+    </section>
+  );
+}
+
+function VideoTrack({ track, mirrored }: { track: MediaStreamTrack; mirrored: boolean }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const video = ref.current;
+    if (!video) return;
+    video.srcObject = new MediaStream([track]);
+    return () => {
+      video.srcObject = null;
+    };
+  }, [track]);
+  return <video ref={ref} autoPlay playsInline muted className={mirrored ? "mirrored" : undefined} />;
+}
+
+/// The call this device is in, wherever it is: mute, deafen and leave.
+function CallBar() {
+  const { call, error } = useCall();
+  if (!call) {
+    return error ? (
+      <div className="call-bar" role="alert">
+        {error}
+      </div>
+    ) : null;
+  }
+  return <ActiveCall call={call} error={error} />;
+}
+
+function ActiveCall({ call, error }: { call: CallState; error: string | null }) {
+  return (
+    <section className="call-bar" aria-label="Call">
+      <div>
+        <strong className={call.status === "connected" ? "connected" : undefined}>
+          {call.status === "connected" ? "Voice connected" : "Connecting…"}
+        </strong>
+        <small className="muted">
+          {call.title}
+          {call.encrypted === true && " · End-to-end encrypted"}
+        </small>
+        {call.encrypted === false && <small className="error">Someone in this call isn't encrypting what they send.</small>}
+        {error && <small className="error">{error}</small>}
+      </div>
+      <div className="row">
+        <button
+          className="icon-button"
+          aria-pressed={call.muted}
+          onClick={() => void calls.setMuted(!call.muted)}
+          disabled={call.status !== "connected" || !call.canSpeak}
+          title={call.canSpeak ? undefined : "You can't speak in this channel"}
+        >
+          Mute
+        </button>
+        <button className="icon-button" aria-pressed={call.deafened} onClick={() => calls.setDeafened(!call.deafened)}>
+          Deafen
+        </button>
+        <button
+          className="icon-button"
+          aria-pressed={call.camera}
+          onClick={() => void calls.setCamera(!call.camera)}
+          disabled={call.status !== "connected" || !call.canVideo}
+          title={call.canVideo ? undefined : "You can't show video here"}
+        >
+          Camera
+        </button>
+        <button className="danger" aria-label="Leave call" onClick={() => void calls.leave()}>
+          Leave
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
+  const me = screen.view ? members.get(screen.view.me) : undefined;
+  if (!me) return null;
+  return (
+    <footer className="me">
+      <Avatar name={label(me)} />
+      <div>
+        <div className="member-name">{label(me)}</div>
+        <div className="fine">{me.address}</div>
+      </div>
+    </footer>
+  );
+}
+
+/// A group whose server has been out of reach for a week: it can be
+/// started again here with the same friends.
+function GoneBanner({ conversation }: { conversation: string }) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <div className="banner" role="region" aria-label="This conversation's server is gone">
+      <p>This conversation's server is gone: it hasn't been reachable for a week.</p>
+      <div className="row">
+        <button
+          className="primary"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            setError(null);
+            client
+              .request({ op: "restartGroup", key: conversation })
+              .catch((e: Error) => setError(e.message))
+              .finally(() => setBusy(false));
+          }}
+        >
+          Start a new group
+        </button>
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/// On a device whose account moved to another server: it keeps nothing
+/// new here, and signing in at the new home goes on with the account.
+function MovedBanner({ moved }: { moved: { address: string; host: string } }) {
+  return (
+    <div className="banner" role="region" aria-label="Your account moved">
+      <p>Your account moved to {moved.address}. Sign in there to keep using it on this device.</p>
+      <div className="row">
+        <button className="primary" onClick={() => location.assign(originOf(moved.host))}>
+          Sign in at {moved.address.slice(moved.address.lastIndexOf("@") + 1)}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/// How long a test call may take to connect before it counts as failed:
+/// LiveKit gives up on a peer connection after 15 s.
+const CALL_CHECK_MS = 25_000;
+
+/// Offers the owner who just set the server up a short call with no one,
+/// which shows whether a browser reaches the call server; a firewall that
+/// blocks its ports is the usual reason it doesn't. "Later" hides the offer
+/// until the next visit; "Done" and "Skip" end it.
+function CallCheck({ host, community }: { host: string; community: View["community"] }) {
+  const { call, error } = useCall();
+  const [state, setState] = useState<"idle" | "testing" | "works" | "failed">("idle");
+  const [hidden, setHidden] = useState(false);
+  const [why, setWhy] = useState<string | null>(null);
+  /// The failed attempt reached the call server's signalling, so only its
+  /// media ports were out of reach.
+  const [signalled, setSignalled] = useState(false);
+  const voice = community?.channels.find((c) => c.kind === "voice" && c.canConnect) ?? null;
+  const channel = voice?.id ?? null;
+  const testing = state === "testing";
+  /// This attempt's call has begun, so an error after it is this attempt's.
+  const began = useRef(false);
+  const reached = useRef(false);
+  useEffect(() => {
+    if (!testing) return;
+    const ours = call?.where === host && call.channel === channel;
+    if (ours) began.current = true;
+    if (ours && call.signalled) reached.current = true;
+    if (ours && call.status === "connected") {
+      setState("works");
+      void calls.leave();
+      return;
+    }
+    if (began.current && !call) {
+      if (!error) {
+        // The owner left the test call: nothing was tested.
+        setState("idle");
+        return;
+      }
+      setState("failed");
+      setSignalled(reached.current);
+      setWhy(error);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setState("failed");
+      setSignalled(reached.current);
+      setWhy("The call server didn't answer in time.");
+      void calls.leave();
+    }, CALL_CHECK_MS);
+    return () => clearTimeout(timer);
+  }, [testing, call, error, host, channel]);
+  if (!voice || hidden) return null;
+  const test = voice;
+  /// Another call is on: a test would end it.
+  const busy = !testing && call !== null;
+  function start() {
+    began.current = false;
+    reached.current = false;
+    setState("testing");
+    setWhy(null);
+    // Joined muted: no microphone is asked for.
+    void calls.join(host, test.id, test.name, false, false);
+  }
+  const done = () => void client.request({ op: "callChecked" });
+  return (
+    <div className="banner call-check" role="region" aria-label="Server check">
+      {/* Mounted in every state, so the result is announced when it arrives. */}
+      <p role="status">{state === "works" ? "Calls work on this server." : ""}</p>
+      {state === "works" ? (
+        <>
+          <div className="row">
+            <button className="primary" onClick={done}>
+              Done
+            </button>
+          </div>
+        </>
+      ) : state === "failed" ? (
+        <>
+          <div role="alert">
+            {signalled ? (
+              <p>
+                Calls can't connect to this server yet. The call server answers, but the call itself can't get through:
+                allow TCP port 7881 and UDP port 7882 to this machine in its firewall, and check that COMVOIP_PUBLIC_IP in
+                the server's .env file is this machine's public address. Then try again.
+              </p>
+            ) : (
+              <>
+                <p>
+                  Calls can't connect to this server yet. The call server doesn't answer: check that its call service is
+                  running (docker compose ps on the server) and that nothing in front of the server blocks its /livekit
+                  address. Then try again.
+                </p>
+                {why && <p className="muted">{why}</p>}
+              </>
+            )}
+          </div>
+          {busy && <p className="muted">Leave your call first to test.</p>}
+          <div className="row">
+            <button className="primary" onClick={start} disabled={busy}>
+              Try again
+            </button>
+            <button onClick={done}>Skip</button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p>Check that people can call each other here: a short test call, with no one else and no microphone.</p>
+          {busy && <p className="muted">Leave your call first to test.</p>}
+          <div className="row">
+            <button className="primary" onClick={start} disabled={testing || busy}>
+              {testing ? "Testing…" : "Test a call"}
+            </button>
+            <button onClick={() => setHidden(true)} disabled={testing}>
+              Later
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function RecoveryBanner({ recovery }: { recovery: string }) {
+  const [open, setOpen] = useState(false);
+  const [hidden, setHidden] = useState(false);
+  if (hidden) return null;
+  return (
+    <div className="banner recovery" role="region" aria-label="Recovery key">
+      {open ? (
+        <>
+          <p>Keep this somewhere safe, like a password manager. You need it to lock out a lost device that someone else may be using.</p>
+          <code className="recovery-key">{recovery}</code>
+          <div className="row">
+            <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>Copy</button>
+            <button className="primary" onClick={() => client.request({ op: "recoverySaved" })}>
+              I've saved it
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p>Save your recovery key, so you can lock out a lost device that someone else may be using.</p>
+          <div className="row">
+            <button className="primary" onClick={() => setOpen(true)}>
+              Show key
+            </button>
+            <button onClick={() => setHidden(true)}>Later</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function time(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  const today = new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  return sameDay
+    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+    : date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+}
+
+function Conversation({
+  channel,
+  screen,
+  where,
+  members,
+  onMembers,
+  conversation,
+  title,
+  call,
+}: {
+  channel: Channel;
+  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "banner" | "notice">;
+  /// The server's host, or the conversation's key: where its files live.
+  where: string;
+  members: Map<string, Member>;
+  onMembers?: () => void;
+  /// A conversation's key, when this is one rather than a community's channel.
+  conversation?: string;
+  /// Shown in place of the channel's name.
+  title?: string;
+  /// A conversation's call under way.
+  call?: ConversationCall | null;
+}) {
+  const messages = screen.messages[channel.id] ?? [];
+  const pending = screen.pending.filter((p) => p.channel === channel.id);
+  const files = screen.uploads.filter((u) => u.channel === channel.id);
+  const uploading = files.some((u) => !u.ready);
+  const [draft, setDraft] = useState("");
+  const [fileProblem, setFileProblem] = useState<string | null>(null);
+  const end = useRef<HTMLDivElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const ready = screen.ready.includes(channel.id);
+  const mayAttach = channel.canSend && channel.canAttach;
+
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "end" });
+  }, [messages.length, pending.length]);
+
+  /// Sent once its files finish uploading.
+  const [waiting, setWaiting] = useState(false);
+
+  // Sends a waiting message once its files are up; a file that failed
+  // meanwhile leaves it unsent, the draft kept, so the reason is read
+  // before anything goes.
+  const fileCount = useRef(files.length);
+  useEffect(() => {
+    const lost = files.length < fileCount.current;
+    fileCount.current = files.length;
+    if (!waiting) return;
+    if (lost) setWaiting(false);
+    else if (!uploading) send();
+  }, [waiting, uploading, files.length]);
+
+  function send() {
+    const text = draft.trim();
+    if (!text && files.length === 0) {
+      setWaiting(false);
+      return;
+    }
+    if (uploading) {
+      setWaiting(true);
+      return;
+    }
+    setWaiting(false);
+    setDraft("");
+    setFileProblem(null);
+    void client.request({ op: "send", channel: channel.id, text, conversation, files: files.map((f) => f.id) });
+  }
+
+  function attach(list: FileList | File[]) {
+    const chosen = [...list];
+    if (chosen.length === 0) return;
+    if (!mayAttach) {
+      setFileProblem("You can't attach files here.");
+      return;
+    }
+    if (files.length + chosen.length > MAX_FILES) {
+      setFileProblem(`Send up to ${MAX_FILES} files at once.`);
+      return;
+    }
+    setFileProblem(null);
+    for (const file of chosen) {
+      client
+        .request({ op: "attach", channel: channel.id, conversation, file })
+        .catch((e: unknown) => setFileProblem(e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    if (event.clipboardData.files.length === 0) return;
+    event.preventDefault();
+    attach(event.clipboardData.files);
+  }
+
+  function onDragOver(event: DragEvent<HTMLElement>) {
+    if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+  }
+
+  function onDrop(event: DragEvent<HTMLElement>) {
+    if (event.dataTransfer.files.length === 0) return;
+    event.preventDefault();
+    attach(event.dataTransfer.files);
+  }
+
+  function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      send();
+    }
+  }
+
+  return (
+    <>
+      <header className="channel-header">
+        <h2>
+          {!title && (
+            <span className="sigil" aria-hidden="true">
+              #
+            </span>
+          )}
+          {title ?? channel.name}
+        </h2>
+        {channel.topic && <p className="muted">{channel.topic}</p>}
+        <span className="lock" title="End-to-end encrypted">
+          Encrypted
+        </span>
+        {conversation && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
+        {onMembers && (
+          <button className="narrow-only" onClick={onMembers}>
+            Members
+          </button>
+        )}
+      </header>
+      {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
+      <div
+        className="messages"
+        role="log"
+        aria-label={`Messages in ${title ?? channel.name}`}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
+      >
+        {messages.length === 0 && pending.length === 0 && (
+          <div className="empty">
+            {ready
+              ? `This is the start of ${title ?? `#${channel.name}`}. Say hello!`
+              : "Setting up encryption for this conversation…"}
+          </div>
+        )}
+        {messages.map((m, i) => (
+          <MessageRow
+            key={m.id}
+            message={m}
+            previous={messages[i - 1]}
+            members={members}
+            where={where}
+            onDelete={channel.canManageMessages ? () => deleteMessage(m, label(members.get(m.sender))) : undefined}
+          />
+        ))}
+        {pending.map((p) => (
+          <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
+            <div className="body">
+              {p.text && <p>{p.text}</p>}
+              {p.files.map((name, i) => (
+                <p key={i} className="file-name muted">
+                  {name}
+                </p>
+              ))}
+              <small className="muted">{p.failed ? "Not sent" : "Sending…"}</small>
+            </div>
+          </div>
+        ))}
+        <div ref={end} />
+      </div>
+      {screen.banner && (
+        <p className="banner" role="status">
+          {screen.banner}
+        </p>
+      )}
+      {screen.notice && (
+        <p className="notice" role="alert">
+          {screen.notice}
+        </p>
+      )}
+      {fileProblem && (
+        <p className="notice" role="alert">
+          {fileProblem}
+        </p>
+      )}
+      {files.length > 0 && (
+        <ul className="uploads" aria-label="Files to send">
+          {files.map((f) => (
+            <li key={f.id} className="upload">
+              <span className="file-name">{f.name}</span>
+              <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />
+              <small className="muted">{f.ready ? "Ready" : `${Math.floor((100 * f.sent) / Math.max(1, f.total))}%`}</small>
+              <button
+                type="button"
+                className="icon-button small"
+                aria-label={`Remove ${f.name}`}
+                title="Remove"
+                onClick={() => void client.request({ op: "unattach", id: f.id })}
+              >
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form
+        className="composer"
+        onSubmit={(e) => {
+          e.preventDefault();
+          send();
+        }}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
+      >
+        {mayAttach && (
+          <>
+            <button
+              type="button"
+              className="icon-button attach"
+              aria-label="Attach files"
+              title="Attach files"
+              onClick={() => picker.current?.click()}
+            >
+              +
+            </button>
+            <input
+              ref={picker}
+              type="file"
+              multiple
+              hidden
+              onChange={(e) => {
+                attach(e.target.files ?? []);
+                e.target.value = "";
+              }}
+            />
+          </>
+        )}
+        <textarea
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={onKey}
+          onPaste={onPaste}
+          placeholder={channel.canSend ? `Message ${title ?? `#${channel.name}`}` : "You can't send messages here"}
+          disabled={!channel.canSend}
+          rows={1}
+          aria-label={`Message ${title ?? `#${channel.name}`}`}
+          maxLength={4000}
+        />
+        <button
+          className="primary"
+          type="submit"
+          disabled={!channel.canSend || waiting || (!draft.trim() && files.length === 0)}
+        >
+          {waiting ? "Sending after upload…" : "Send"}
+        </button>
+      </form>
+    </>
+  );
+}
+
+function deleteMessage(m: ChatMessage, sender: string) {
+  if (!confirm(`Delete this message from ${sender} for everyone?`)) return;
+  void act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
+}
+
+function MessageRow({
+  message,
+  previous,
+  members,
+  where,
+  onDelete,
+}: {
+  message: ChatMessage;
+  previous: ChatMessage | undefined;
+  members: Map<string, Member>;
+  where: string;
+  onDelete?: () => void;
+}) {
+  const sender = members.get(message.sender);
+  const grouped =
+    previous && previous.sender === message.sender && message.serverTime - previous.serverTime < 300;
+  return (
+    <div className={grouped ? "message grouped" : "message"}>
+      {grouped ? <span className="gutter" /> : <Avatar name={label(sender)} />}
+      <div className="body">
+        {!grouped && (
+          <div className="meta">
+            <strong>{label(sender)}</strong>
+            <time className="muted">{time(message.serverTime)}</time>
+          </div>
+        )}
+        {message.text && <p>{message.text}</p>}
+        {message.attachments.map((a, index) => {
+          const ref = { where, channel: message.channel, message: message.id, index };
+          return shownInline(a.type, a.size) ? (
+            <AttachedImage key={index} file={a} at={ref} />
+          ) : (
+            <AttachedFile key={index} file={a} at={ref} />
+          );
+        })}
+        {message.invalidState && (
+          <small className="warning">Sent with an invalid community state</small>
+        )}
+      </div>
+      {onDelete && (
+        <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
+          <TrashIcon />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/// Where a file is: its message's place, and its place in the message.
+interface FileRef {
+  where: string;
+  channel: number;
+  message: number;
+  index: number;
+}
+
+/// Images opened, newest last: their object URLs, kept so a message shown
+/// again doesn't fetch its image again. Past `OPENED_MAX`, the oldest no
+/// image shows and that has opened are let go.
+const opened = new Map<string, { url: Promise<string>; users: number; settled: boolean }>();
+const OPENED_MAX = 40;
+
+/// Takes the URL of an image to show; `release` once it is no longer shown.
+function takeOpened(at: FileRef): { url: Promise<string>; release(): void } {
+  const key = `${at.where}|${at.channel}|${at.message}|${at.index}`;
+  let entry = opened.get(key);
+  if (entry) {
+    opened.delete(key);
+  } else {
+    const made = client.request<Blob>({ op: "openFile", ...at }).then((b) => URL.createObjectURL(b));
+    const fresh = { url: made, users: 0, settled: false };
+    made.then(
+      () => (fresh.settled = true),
+      // A failure is tried again next time.
+      () => opened.get(key) === fresh && opened.delete(key),
+    );
+    entry = fresh;
+  }
+  opened.set(key, entry);
+  entry.users += 1;
+  for (const [old, e] of opened) {
+    if (opened.size <= OPENED_MAX) break;
+    if (e.users > 0 || !e.settled) continue;
+    opened.delete(old);
+    void e.url.then((u) => URL.revokeObjectURL(u));
+  }
+  const taken = entry;
+  return { url: taken.url, release: () => (taken.users -= 1) };
+}
+
+function size(bytes: number): string {
+  if (bytes < 1000) return `${bytes} B`;
+  if (bytes < 1_000_000) return `${(bytes / 1000).toFixed(1)} KB`;
+  if (bytes < 1_000_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
+}
+
+/// An image, fetched once its place in the conversation scrolls into view.
+function AttachedImage({ file, at }: { file: FileInfo; at: FileRef }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [seen, setSeen] = useState(false);
+  const box = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const element = box.current;
+    if (!element || seen) return;
+    const watch = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) setSeen(true);
+    });
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, [seen]);
+  useEffect(() => {
+    if (!seen) return;
+    let live = true;
+    const image = takeOpened(at);
+    image.url.then(
+      (u) => live && setUrl(u),
+      (e: unknown) => live && setProblem(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      live = false;
+      image.release();
+    };
+  }, [seen, at.where, at.channel, at.message, at.index]);
+  if (problem) return <AttachedFile file={file} at={at} problem={problem} />;
+  return (
+    <figure className="attachment image" ref={box}>
+      {url ? <img src={url} alt={file.name} /> : <div className="image-placeholder muted">Loading {file.name}…</div>}
+    </figure>
+  );
+}
+
+function AttachedFile({ file, at, problem }: { file: FileInfo; at: FileRef; problem?: string }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(problem ?? null);
+  async function download() {
+    setBusy(true);
+    setFailed(null);
+    try {
+      const blob = await client.request<Blob>({ op: "openFile", ...at });
+      await saveFile(blob, file.name);
+    } catch (e) {
+      setFailed(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="attachment file">
+      <div>
+        <span className="file-name">{file.name}</span> <small className="muted">{size(file.size)}</small>
+        {failed && <small className="error"> {failed}</small>}
+      </div>
+      <button type="button" onClick={() => void download()} disabled={busy}>
+        {busy ? "Downloading…" : "Download"}
+      </button>
+    </div>
+  );
+}
+
+/// The Android app's bridge for saving files into Downloads, whose WebView
+/// ignores download links: a save opened by name and type, written in
+/// pieces of at most 1 MB as base64, then finished or aborted. Each call
+/// answers what it gives, or "!" and why it failed.
+interface SaveBridge {
+  open(name: string, type: string): string;
+  write(handle: string, base64: string): string;
+  finish(handle: string): string;
+  abort(handle: string): void;
+}
+
+const SAVE_PIECE = 1_000_000;
+
+/// A bridge answer, or what it says went wrong as an error.
+function bridged(answer: string): string {
+  if (answer.startsWith("!")) throw new Error(answer.slice(1));
+  return answer;
+}
+
+async function saveFile(blob: Blob, name: string): Promise<void> {
+  const bridge = (globalThis as { comvoipFiles?: SaveBridge }).comvoipFiles;
+  if (bridge) {
+    const handle = bridged(bridge.open(name, blob.type || "application/octet-stream"));
+    try {
+      for (let at = 0; at < blob.size; at += SAVE_PIECE) {
+        const bytes = new Uint8Array(await blob.slice(at, at + SAVE_PIECE).arrayBuffer());
+        let text = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        bridged(bridge.write(handle, btoa(text)));
+      }
+      alertSaved(bridged(bridge.finish(handle)));
+    } catch (e) {
+      bridge.abort(handle);
+      throw e;
+    }
+    return;
+  }
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  // The browser has taken the file by then; long enough for a slow one.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function alertSaved(where: string) {
+  const note = document.createElement("div");
+  note.className = "toast";
+  note.setAttribute("role", "status");
+  note.textContent = `Saved to ${where}`;
+  document.body.append(note);
+  setTimeout(() => note.remove(), 4000);
+}
+
+function HomeIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" fill="currentColor" />
+    </svg>
+  );
+}
+
+/// Friends, friend requests and conversations with friends.
+function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
+  const [grouping, setGrouping] = useState(false);
+  const open = home.conversation;
+  return (
+    <div className="app home-view">
+      <aside className="sidebar">
+        <header className="community">
+          <h2>Home</h2>
+        </header>
+        <nav aria-label="Conversations">
+          <ul>
+            <li className="channel-row">
+              <button
+                className={open ? "channel" : "channel active"}
+                aria-current={open ? undefined : "page"}
+                onClick={() => void client.request({ op: "home", conversation: "" })}
+              >
+                Friends
+                {home.requests.length > 0 && <span className="badge">{home.requests.length}</span>}
+              </button>
+            </li>
+          </ul>
+          <h3 className="category">
+            <span>Conversations</span>
+            {home.friends.length > 0 && (
+              <span className="row-actions">
+                <button
+                  className="icon-button small"
+                  onClick={() => setGrouping(true)}
+                  aria-label="Start a group"
+                  title="Start a group"
+                >
+                  +
+                </button>
+              </span>
+            )}
+          </h3>
+          <ul>
+            {home.conversations.map((c) => (
+              <li key={c.key} className="channel-row">
+                <button
+                  className={open?.key === c.key ? "channel active" : "channel"}
+                  aria-current={open?.key === c.key ? "page" : undefined}
+                  onClick={() => void client.request({ op: "home", conversation: c.key })}
+                >
+                  <Avatar name={c.name} />
+                  {/* Named by its content, not an aria-label, so the name
+                      is the one shown plus its state, without the avatar's
+                      letter. */}
+                  <span className="channel-name" aria-hidden="true">
+                    {c.name}
+                  </span>
+                  <span className="visually-hidden">
+                    {`${c.name}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
+                  </span>
+                  {c.call && (
+                    <span className="in-call" aria-hidden="true" title="Call in progress">
+                      <SpeakerIcon />
+                    </span>
+                  )}
+                  {c.unread && <span className="dot inline" aria-hidden="true" />}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </nav>
+        <CallBar />
+      </aside>
+      <main className="conversation">
+        <CallVideos
+          where={open?.key ?? null}
+          members={new Map((open?.view?.community?.members ?? []).map((m) => [m.id, m]))}
+        />
+        {open && open.connection !== "online" && (
+          <div className="banner" role="status">
+            {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
+          </div>
+        )}
+        {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
+        {open?.gone && <GoneBanner conversation={open.key} />}
+        {open ? (
+          <ConversationPane
+            conversation={open}
+            call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
+          />
+        ) : (
+          <Friends home={home} servers={screen.servers} />
+        )}
+      </main>
+      {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
+    </div>
+  );
+}
+
+function ConversationPane({
+  conversation,
+  call,
+}: {
+  conversation: NonNullable<HomeScreen["conversation"]>;
+  call: ConversationCall | null;
+}) {
+  const community = conversation.view?.community ?? null;
+  const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
+  const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  if (!community || !channel) {
+    return (
+      <Centered>
+        <p className="muted">{conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}</p>
+        {conversation.notice && <p className="error">{conversation.notice}</p>}
+      </Centered>
+    );
+  }
+  // Deleting others' messages is a community moderator's tool.
+  const plain = { ...channel, canManageMessages: false };
+  return (
+    <Conversation
+      key={conversation.key}
+      channel={plain}
+      screen={conversation}
+      where={conversation.key}
+      members={members}
+      conversation={conversation.key}
+      title={conversation.name}
+      call={call}
+    />
+  );
+}
+
+function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) {
+  const [movingHome, setMovingHome] = useState(false);
+  const [address, setAddress] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [changingKeys, setChangingKeys] = useState(false);
+  const [linkingDevice, setLinkingDevice] = useState(false);
+
+  async function run(action: () => Promise<unknown>) {
+    setError(null);
+    setBusy(true);
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="friends">
+      <header className="channel-header">
+        <h2>Friends</h2>
+      </header>
+      <div className="friends-body">
+        <form
+          className="add-friend"
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            void run(async () => {
+              await client.request({ op: "addFriend", address });
+              setAddress("");
+            });
+          }}
+        >
+          <label>
+            Add a friend by their address
+            <input
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="name@chat.example"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+          <button className="primary" type="submit" disabled={busy || !address.trim()}>
+            Send request
+          </button>
+        </form>
+        {(error ?? home.notice) && (
+          <p className="error" role="alert">
+            {error ?? home.notice}
+          </p>
+        )}
+        {home.requests.length > 0 && (
+          <section aria-label="Friend requests">
+            <h3>Friend requests</h3>
+            <ul className="people">
+              {home.requests.map((r) => (
+                <li key={r.id}>
+                  <Avatar name={r.name} />
+                  <span className="who">
+                    <strong>{r.name}</strong>
+                    <small className="muted">{r.address}</small>
+                  </span>
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: true }))}
+                  >
+                    Accept
+                  </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: false }))}
+                  >
+                    Decline
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        {home.asked.length > 0 && (
+          <section aria-label="Sent requests">
+            <h3>Sent requests</h3>
+            <ul className="people">
+              {home.asked.map((a) => (
+                <li key={a.identity}>
+                  <Avatar name={a.name} />
+                  <span className="who">
+                    <strong>{a.name}</strong>
+                    <small className="muted">{a.address}</small>
+                  </span>
+                  <small className="muted">{a.waiting ? "Waiting to deliver" : "Waiting for them to accept"}</small>
+                  <button
+                    disabled={busy}
+                    aria-label={`Cancel the request to ${a.name}`}
+                    onClick={() => void run(() => client.request({ op: "cancelRequest", identity: a.identity }))}
+                  >
+                    Cancel
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+        <section aria-label="Your friends">
+          <h3>Your friends</h3>
+          {home.friends.length === 0 ? (
+            <p className="muted">No friends yet. Ask someone for their address, then add them above.</p>
+          ) : (
+            <ul className="people">
+              {home.friends.map((f) => (
+                <li key={f.identity}>
+                  <Avatar name={f.name} />
+                  <span className="who">
+                    <strong>{f.name}</strong>
+                    <small className="muted">{f.address}</small>
+                  </span>
+                  {f.conversation ? (
+                    <button
+                      className="primary"
+                      onClick={() => void client.request({ op: "home", conversation: f.conversation! })}
+                    >
+                      Message
+                    </button>
+                  ) : (
+                    <small className="muted">{f.waiting ? "Waiting to deliver" : "Setting up messages…"}</small>
+                  )}
+                  <button
+                    className="icon-button small"
+                    aria-label={`Remove ${f.name} from friends`}
+                    title="Remove friend"
+                    onClick={() => {
+                      if (confirm(`Remove ${f.name} from your friends?`)) {
+                        void run(() => client.request({ op: "removeFriend", identity: f.identity }));
+                      }
+                    }}
+                  >
+                    <TrashIcon />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <label className="toggle">
+          <input
+            type="checkbox"
+            checked={home.dmsAtHome}
+            onChange={(e) => void run(() => client.request({ op: "settings", dmsAtHome: e.target.checked }))}
+          />
+          <span>
+            <strong>Keep direct messages on my server</strong>
+            <small className="muted">New direct conversations go on your server instead of your friend's.</small>
+          </span>
+        </label>
+        <section aria-label="Your devices">
+          <h3>Your devices</h3>
+          <p className="muted">
+            To use this account on another device, open this site there and sign in, or choose "Use a signed-in
+            device" there and link it from here.
+          </p>
+          <ul className="people">
+            {home.devices.map((d) => (
+              <li key={d.device}>
+                <span className="who">
+                  <strong>{d.label || "Unnamed device"}</strong>
+                  <small className="muted">
+                    Added {new Date(d.issuedAt * 1000).toLocaleDateString()}
+                    {d.current ? " · This device" : ""}
+                  </small>
+                </span>
+                {!d.current && (
+                  <button
+                    className="icon-button small"
+                    aria-label={`Remove ${d.label || "Unnamed device"}`}
+                    title="Remove device"
+                    onClick={() => {
+                      const name = d.label || "Unnamed device";
+                      if (confirm(`Remove ${name} from your account? It's signed out everywhere and deletes what it kept.`)) {
+                        void run(() => client.request({ op: "removeDevice", device: d.device }));
+                      }
+                    }}
+                  >
+                    <TrashIcon />
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <div className="row">
+            <button type="button" onClick={() => setLinkingDevice(true)}>
+              Link a device…
+            </button>
+            <button type="button" onClick={() => setChangingKeys(true)}>
+              Change keys…
+            </button>
+          </div>
+          {linkingDevice && <LinkDevice onClose={() => setLinkingDevice(false)} />}
+          {changingKeys && <ChangeKeys onClose={() => setChangingKeys(false)} />}
+        </section>
+        <section aria-label="Your home">
+          <h3>Your home</h3>
+          <p className="muted">
+            Your account is {home.address}. Its server keeps your sign-in and your saved lists. If you'd rather it lived
+            on another server you're a member of, move it there.
+          </p>
+          <div className="row">
+            <button type="button" onClick={() => setMovingHome(true)}>
+              Move home…
+            </button>
+          </div>
+          {movingHome && <MoveHome address={home.address} servers={servers} onClose={() => setMovingHome(false)} />}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+/// Adds a new device to this account from the link it shows under "Use a
+/// signed-in device", once the code it shows is typed here.
+function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
+  const [text, setText] = useState(link ?? "");
+  const [address, setAddress] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [stage, setStage] = useState<"form" | "working" | "done" | "ended">("form");
+  const [error, setError] = useState<string | null>(null);
+
+  async function open(from: string) {
+    setError(null);
+    setStage("working");
+    try {
+      const accepted = await client.request<{ address: string }>({ op: "linkAccept", link: from });
+      setAddress(accepted.address);
+      setStage("form");
+    } catch (e) {
+      setError((e as Error).message);
+      setStage("form");
+    }
+  }
+  useEffect(() => {
+    // Opened on the next turn, so a mount that is undone at once (as React's
+    // development checks do) opens nothing.
+    const opening = link ? setTimeout(() => void open(link), 0) : undefined;
+    return () => {
+      clearTimeout(opening);
+      void client.request({ op: "linkCancel" });
+    };
+    // Opens the link it was given once; the dialog's own form does the rest.
+  }, []);
+
+  async function confirmCode(event: FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setStage("working");
+    try {
+      await client.request({ op: "linkConfirm", code });
+      setStage("done");
+    } catch (e) {
+      setError((e as Error).message);
+      setCode("");
+      setStage(e instanceof WorkerError && e.code === "LINK_ENDED" ? "ended" : "form");
+    }
+  }
+
+  const busy = stage === "working";
+  return (
+    <Dialog title="Link a device" onClose={onClose}>
+      {stage === "done" ? (
+        <>
+          <p role="status">The new device is signed in as {address}.</p>
+          <button className="primary" onClick={onClose}>
+            Done
+          </button>
+        </>
+      ) : stage === "ended" ? (
+        <>
+          <p role="alert" className="error">
+            {error}
+          </p>
+        </>
+      ) : address === null ? (
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void open(text);
+          }}
+        >
+          <p className="muted">
+            On the new device, open this site and choose "Use a signed-in device". Scan the QR code it shows with
+            this device's camera, or paste its link here.
+          </p>
+          <label>
+            <span>Link from the new device</span>
+            <input value={text} onChange={(e) => setText(e.target.value)} disabled={busy} autoFocus />
+          </label>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" type="submit" disabled={busy || !text.trim()}>
+            {busy ? "Opening…" : "Continue"}
+          </button>
+        </form>
+      ) : (
+        <form className="stack" onSubmit={confirmCode}>
+          <p className="link-warning" role="note">
+            <strong>Only continue if the new device is in front of you.</strong> It will be signed in as {address},
+            with your conversations and friends. Never type a code that someone sends or reads to you.
+          </p>
+          <label>
+            <span>Code shown on the new device</span>
+            <input
+              value={code}
+              onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 4))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              disabled={busy}
+              autoFocus
+            />
+          </label>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" type="submit" disabled={busy || code.length !== 4}>
+            {busy ? "Linking…" : "Link device"}
+          </button>
+        </form>
+      )}
+    </Dialog>
+  );
+}
+
+/// Locks out every other device, for one that may be in someone else's
+/// hands: new keys, a new passkey or password in place of every old one.
+function ChangeKeys({ onClose }: { onClose: () => void }) {
+  const [recovery, setRecovery] = useState("");
+  const [password, setPassword] = useState("");
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean } | null>(null);
+  const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    Promise.all([client.request<{ password: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey }))
+      .catch((e: Error) => setError(e.message));
+  }, []);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!needs) return;
+    setError(null);
+    if (needs.password && password.length < 8) {
+      setError("Use at least 8 characters.");
+      return;
+    }
+    setStage("working");
+    try {
+      const options = await client.request<Parameters<typeof makePasskey>[0] | null>({
+        op: "changeKeysStart",
+        recovery,
+        passkey: needs.passkey,
+        password: needs.password ? password : null,
+      });
+      let passkey = null;
+      if (needs.passkey && options) {
+        setStage("passkey");
+        passkey = await makePasskey(options);
+        setStage("working");
+      }
+      await client.request({ op: "changeKeysFinish", passkey });
+      onClose();
+    } catch (e) {
+      setStage("form");
+      if (e instanceof NoPrf) {
+        // A password replaces the passkey this browser can't use.
+        setNeeds({ password: true, passkey: false });
+        setError("Your browser's passkeys can't protect an encrypted account here. Choose a password instead.");
+      } else if (e instanceof Cancelled) {
+        setError("The passkey prompt was closed. Try again.");
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  const busy = stage !== "form";
+  return (
+    <Dialog title="Change keys" onClose={onClose}>
+      <form onSubmit={submit} className="stack">
+        <p>
+          If a device you no longer have may be in someone else's hands, change your keys. Every other device is
+          signed out and deletes what it kept, and your old passkeys and password stop working: you make new ones now.
+        </p>
+        {needs?.passkey && (
+          <p className="muted">
+            If your passkeys sync through an account someone else could open, such as a keychain on a stolen phone,
+            secure that account too: it will hold your new passkey as well.
+          </p>
+        )}
+        <label>
+          <span>Recovery key</span>
+          <input
+            value={recovery}
+            onChange={(e) => setRecovery(e.target.value)}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={busy}
+            autoFocus
+          />
+          <small className="muted">
+            You need your recovery key to change keys. Without it, remove the device and change your passkey
+            provider's and password's own security.
+          </small>
+        </label>
+        {needs?.password && (
+          <label>
+            <span>New password</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="At least 8 characters"
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+        )}
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={!needs || !recovery.trim() || busy}>
+          {stage === "passkey" ? "Waiting for your passkey…" : stage === "working" ? "Changing keys…" : "Change keys"}
+        </button>
+      </form>
+    </Dialog>
+  );
+}
+
+function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  return (
+    <Dialog title="Start a group" onClose={onClose}>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setBusy(true);
+          setError(null);
+          client
+            .request({ op: "startGroup", identities: chosen, name })
+            .then(onClose, (e: Error) => setError(e.message))
+            .finally(() => setBusy(false));
+        }}
+      >
+        <h2>Start a group</h2>
+        <label>
+          Group name
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="Weekend plans" />
+        </label>
+        <fieldset>
+          <legend>Friends to add (up to 9)</legend>
+          {home.friends.map((f) => (
+            <label key={f.identity} className="toggle">
+              <input
+                type="checkbox"
+                checked={chosen.includes(f.identity)}
+                disabled={!chosen.includes(f.identity) && chosen.length >= 9}
+                onChange={(e) =>
+                  setChosen(e.target.checked ? [...chosen, f.identity] : chosen.filter((x) => x !== f.identity))
+                }
+              />
+              <span>{f.name}</span>
+            </label>
+          ))}
+        </fieldset>
+        {error && (
+          <p className="error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="row end">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" type="submit" disabled={busy || chosen.length === 0 || !name.trim()}>
+            Start group
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}

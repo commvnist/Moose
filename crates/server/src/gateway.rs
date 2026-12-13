@@ -1,0 +1,1073 @@
+//! The gateway: one WebSocket per device, carrying protobuf frames.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use comvoip_proto::Message;
+use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request, response::Result as Reply};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::broadcast;
+
+use crate::App;
+use crate::community::{CommunityService, Failure, prefix};
+use crate::error::ApiError;
+use crate::identity::{self, LoginError, Session};
+use crate::limits::Bucket;
+use crate::random_bytes;
+use comvoip_core::keys::PublicKey;
+
+/// A frame's largest size, in both directions: the 16 MiB that WebSocket
+/// clients accept by default, which holds a commit with its welcome.
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Spaces one connection may have open.
+const MAX_OPEN_SPACES: usize = 1_000;
+/// A place for assembling a commit from parts, held by one identity
+/// (one each), given back when dropped.
+struct AssemblySlot {
+    app: Arc<App>,
+    member: PublicKey,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AssemblySlot {
+    fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
+        let mut by = app.assembling_by.lock().expect("assembling lock");
+        if by.contains(&member) {
+            return None;
+        }
+        let permit = app.assembling.clone().try_acquire_owned().ok()?;
+        by.insert(member);
+        Some(Self {
+            app: app.clone(),
+            member,
+            _permit: permit,
+        })
+    }
+}
+
+impl Drop for AssemblySlot {
+    fn drop(&mut self) {
+        self.app
+            .assembling_by
+            .lock()
+            .expect("assembling lock")
+            .remove(&self.member);
+    }
+}
+
+/// The spaces a connection opened (the community from the start), each
+/// counted as connected for its device while the connection lasts.
+struct Opened {
+    events: Arc<crate::bus::Events>,
+    device: PublicKey,
+    spaces: std::collections::HashSet<u64>,
+}
+
+impl Opened {
+    fn new(events: Arc<crate::bus::Events>, device: PublicKey) -> Self {
+        let mut opened = Opened {
+            events,
+            device,
+            spaces: std::collections::HashSet::new(),
+        };
+        opened.open(0);
+        opened
+    }
+
+    fn open(&mut self, space: u64) {
+        if self.spaces.insert(space) {
+            self.events.device_opened(space, self.device);
+        }
+    }
+
+    fn contains(&self, space: &u64) -> bool {
+        self.spaces.contains(space)
+    }
+
+    fn len(&self) -> usize {
+        self.spaces.len()
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        for &space in &self.spaces {
+            self.events.device_closed(space, self.device);
+        }
+    }
+}
+
+/// A commit arriving in parts on one connection (`SubmitCommitPart`).
+struct Assembly {
+    space: u64,
+    next: u32,
+    bytes: Vec<u8>,
+    /// When the whole upload is due, set by its first part and never
+    /// moved: past it the assembly lapses and its place goes back, so a
+    /// sender that stops or trickles can't hold it.
+    due: tokio::time::Instant,
+    /// No place was free when it began: every later part, the last
+    /// included, is refused the same way.
+    slot: Option<AssemblySlot>,
+}
+
+enum Part {
+    /// Answer this and wait for the next part.
+    Answer(WsMessage),
+    /// The commit the parts make, to handle as if sent whole.
+    Whole(pb::SubmitCommit),
+}
+
+/// How long a whole upload in parts may take: as for a large reply, the
+/// allowance plus the largest commit on the slowest link.
+fn upload_bound(app: &App) -> Duration {
+    app.config.large_reply_timeout
+        + Duration::from_secs(
+            (MAX_PARTS_BYTES as u64) / app.config.slowest_link_bytes_per_second.max(1),
+        )
+}
+
+/// The most an upload in parts may hold: a little over the commit limit,
+/// for the encoding around the commit's fields.
+const MAX_PARTS_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 64 * 1024;
+
+/// Takes one part into the connection's assembly.
+fn take_part(
+    app: &Arc<App>,
+    member: PublicKey,
+    assembly: &mut Option<Assembly>,
+    to: To,
+    id: u64,
+    part: pb::SubmitCommitPart,
+) -> Part {
+    let busy = || {
+        ApiError::new(
+            ErrorCode::RateLimited,
+            "The server is taking in other large changes. The app will try again in a moment.",
+        )
+    };
+    if part.index == 0 {
+        // A new start gives back any place the last one held first.
+        *assembly = None;
+        *assembly = Some(Assembly {
+            space: to.0,
+            next: 0,
+            bytes: Vec::new(),
+            due: tokio::time::Instant::now() + upload_bound(app),
+            slot: AssemblySlot::take(app, member),
+        });
+    }
+    // Every part but the last is full size, so an upload can't be
+    // stretched out a few bytes at a time.
+    let sized = if part.last {
+        part.bytes.len() <= app.config.commit_part_bytes
+    } else {
+        part.bytes.len() == app.config.commit_part_bytes
+    };
+    let Some(a) = assembly
+        .as_mut()
+        .filter(|a| sized && a.space == to.0 && a.next == part.index)
+    else {
+        *assembly = None;
+        return Part::Answer(to.error(id, &ApiError::malformed(), "commit part out of order"));
+    };
+    a.next += 1;
+    if a.slot.is_none() {
+        if part.last {
+            *assembly = None;
+        }
+        return Part::Answer(to.error(id, &busy(), "assembling too many commits"));
+    }
+    if a.bytes.len() + part.bytes.len() > MAX_PARTS_BYTES {
+        *assembly = None;
+        let e = ApiError::new(ErrorCode::TooLarge, "That's too large to send.");
+        return Part::Answer(to.error(id, &e, "commit parts too large"));
+    }
+    a.bytes.extend_from_slice(&part.bytes);
+    if !part.last {
+        return Part::Answer(to.reply(id, Reply::Ok(pb::Empty {})));
+    }
+    let bytes = std::mem::take(&mut a.bytes);
+    *assembly = None;
+    match pb::SubmitCommit::decode(bytes.as_slice()) {
+        Ok(commit) => Part::Whole(commit),
+        Err(_) => Part::Answer(to.error(id, &ApiError::malformed(), "commit parts undecodable")),
+    }
+}
+
+pub fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The client's address: the TCP peer, or the proxy's last
+/// `X-Forwarded-For` entry when the server runs behind one.
+pub fn client_ip(behind_proxy: bool, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
+    if behind_proxy {
+        let forwarded = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .last()
+            .and_then(|v| v.trim().parse().ok());
+        if let Some(ip) = forwarded {
+            return ip;
+        }
+    }
+    peer.ip()
+}
+
+pub async fn upgrade(
+    ws: WebSocketUpgrade,
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    // Cut off from Valkey while another process reaches it, this one would
+    // hide its clients' events from theirs: they reconnect, through a proxy
+    // that checks /healthz, to another process.
+    if app.bus.as_ref().is_some_and(|bus| bus.refusing()) {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "This server process is reconnecting. Try again in a moment.",
+        )
+            .into_response();
+    }
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| async move {
+            if let Err(reason) = run(app, socket, ip).await {
+                tracing::debug!(%ip, reason, "gateway connection closed");
+            }
+        })
+}
+
+/// One member's claim on the server's allowance of large replies: counted
+/// against the member at once, holding a server-wide permit once acquired.
+struct LargeReply {
+    app: Arc<App>,
+    member: PublicKey,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl LargeReply {
+    /// Counts one more large reply for `member`, unless it has its share.
+    fn reserve(app: &Arc<App>, member: PublicKey) -> Option<Self> {
+        let mut counts = app.large_by_member.lock().expect("large replies lock");
+        let count = counts.entry(member).or_insert(0);
+        if *count >= crate::LARGE_REPLIES_PER_MEMBER {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            app: app.clone(),
+            member,
+            _permit: None,
+        })
+    }
+
+    /// Waits for a server-wide permit. A welcome for a channel the app
+    /// shows now (`open`) may also take one of the few kept for those, so
+    /// it isn't queued behind every other device's welcomes.
+    async fn acquire(mut self, open: bool) -> Result<Self, &'static str> {
+        let large = self.app.large_replies.clone();
+        let permit = if open {
+            let reserved = self.app.open_replies.clone();
+            tokio::select! {
+                p = large.acquire_owned() => p,
+                p = reserved.acquire_owned() => p,
+            }
+        } else {
+            large.acquire_owned().await
+        };
+        self._permit = Some(permit.map_err(|_| "server stopping")?);
+        Ok(self)
+    }
+}
+
+impl Drop for LargeReply {
+    fn drop(&mut self) {
+        let mut counts = self.app.large_by_member.lock().expect("large replies lock");
+        if let Some(count) = counts.get_mut(&self.member) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.member);
+            }
+        }
+    }
+}
+
+/// One signed-in connection, counted toward its identity's presence:
+/// members hear when an identity's first connection opens and its last
+/// one closes.
+struct Connected {
+    app: Arc<App>,
+    identity: PublicKey,
+}
+
+impl Connected {
+    async fn new(app: &Arc<App>, identity: PublicKey) -> Self {
+        let first = {
+            let mut counts = app.presence.lock().expect("presence lock");
+            let count = counts.entry(identity).or_insert(0);
+            *count += 1;
+            *count == 1
+        };
+        if first {
+            crate::bus::connection_opened(app, identity).await;
+        }
+        Self {
+            app: app.clone(),
+            identity,
+        }
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        let last = {
+            let mut counts = self.app.presence.lock().expect("presence lock");
+            match counts.get_mut(&self.identity) {
+                Some(1) => {
+                    counts.remove(&self.identity);
+                    true
+                }
+                Some(count) => {
+                    *count -= 1;
+                    false
+                }
+                None => false,
+            }
+        };
+        if last {
+            let app = self.app.clone();
+            let identity = self.identity;
+            tokio::spawn(async move { crate::bus::connection_closed(&app, identity).await });
+        }
+    }
+}
+
+/// Tells the members of the community and of every conversation the
+/// identity belongs to that it came online or went offline.
+/// `here` sends only to connections to this process: for presence that
+/// Valkey announced to every process.
+pub(crate) async fn announce_presence(app: &App, identity: PublicKey, online: bool, here: bool) {
+    // Only to spaces where the identity is a member: the community's
+    // members learn nothing of who uses the server's conversations.
+    let event = presence(identity, online);
+    if here {
+        announce_here_where_member(app, identity, event).await;
+    } else {
+        announce_where_member(app, identity, event).await;
+    }
+}
+
+/// Sends `event` about `identity` to the members of each space it belongs
+/// to: the community and every conversation, on every process. Each
+/// process works out the audience from the spaces it has loaded, since it
+/// loads a conversation another made only once a client there opens it.
+async fn announce_where_member(app: &App, identity: PublicKey, event: pb::event::Event) {
+    app.events.send_where_member(identity, &event);
+    announce_here_where_member(app, identity, event).await;
+}
+
+/// As [`announce_where_member`], to connections to this process only.
+pub(crate) async fn announce_here_where_member(
+    app: &App,
+    identity: PublicKey,
+    event: pb::event::Event,
+) {
+    if app.community.is_member(&identity).await {
+        app.community.announce_here(event.clone()).await;
+    }
+    for space in app.spaces.all().await {
+        if space.is_member(&identity).await {
+            space.announce_here(event.clone()).await;
+        }
+    }
+}
+
+fn presence(identity: PublicKey, online: bool) -> pb::event::Event {
+    pb::event::Event::Presence(pb::Presence {
+        identity: identity.as_bytes().to_vec(),
+        online,
+    })
+}
+
+fn reply_len(message: &WsMessage) -> usize {
+    match message {
+        WsMessage::Binary(bytes) => bytes.len(),
+        _ => 0,
+    }
+}
+
+fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
+    WsMessage::Binary(
+        pb::ServerFrame {
+            frame: Some(f),
+            space,
+        }
+        .encode_to_vec()
+        .into(),
+    )
+}
+
+/// Replies to requests in one space.
+#[derive(Clone, Copy)]
+struct To(u64);
+
+impl To {
+    fn reply(self, request_id: u64, result: Reply) -> WsMessage {
+        frame(
+            self.0,
+            pb::server_frame::Frame::Response(pb::Response {
+                request_id,
+                result: Some(result),
+            }),
+        )
+    }
+
+    fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
+        self.reply(request_id, Reply::Error(error.to_proto(cause)))
+    }
+
+    fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
+        match failure {
+            Failure::Refused(e) => self.error(request_id, &e, "refused"),
+            Failure::Server(e) => self.error(request_id, &ApiError::internal(), &e.to_string()),
+        }
+    }
+}
+
+const COMMUNITY: To = To(0);
+
+fn not_open() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        "That conversation isn't open on this connection, or no longer exists.",
+    )
+}
+
+async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'static str> {
+    let (mut tx, mut rx) = socket.split();
+    let nonce: [u8; 32] = random_bytes();
+    let challenge = pb::Challenge {
+        nonce: nonce.to_vec(),
+        server_name: app.config.domain.to_string(),
+    };
+    tx.send(frame(0, pb::server_frame::Frame::Challenge(challenge)))
+        .await
+        .map_err(|_| "send failed")?;
+
+    // Authentication.
+    let first = tokio::time::timeout(AUTH_TIMEOUT, next_frame(&mut rx))
+        .await
+        .map_err(|_| "no auth in time")??;
+    let request_id = first.request_id;
+    let Some(Request::Auth(auth)) = first.request else {
+        let e = ApiError::new(ErrorCode::NotAuthenticated, "Sign in first.");
+        let _ = tx
+            .send(COMMUNITY.error(request_id, &e, "request before auth"))
+            .await;
+        return Err("request before auth");
+    };
+    if let Err(wait) = app.auth_limits.take(&prefix(ip), Instant::now()) {
+        let e = ApiError::new(
+            ErrorCode::RateLimited,
+            format!("Slow down. Try again in {wait} seconds."),
+        );
+        let _ = tx.send(COMMUNITY.error(request_id, &e, "auth rate")).await;
+        return Err("auth rate limited");
+    }
+    let known = match auth
+        .identity_document
+        .as_ref()
+        .and_then(|d| comvoip_core::identity::verify_document(d).ok())
+    {
+        Some(d) => app.community.member_identity(&d.identity_key).await,
+        None => None,
+    };
+    let session = match identity::login(
+        &app.pool,
+        &app.config.domain.to_string(),
+        &nonce,
+        &auth,
+        known,
+    )
+    .await
+    {
+        Ok(session) => session,
+        Err(LoginError::Api(e)) => {
+            let _ = tx
+                .send(COMMUNITY.error(request_id, &e, "login refused"))
+                .await;
+            return Err("login refused");
+        }
+        Err(LoginError::Server(e)) => {
+            let _ = tx
+                .send(COMMUNITY.error(request_id, &ApiError::internal(), &e.to_string()))
+                .await;
+            return Err("login failed");
+        }
+    };
+    if let Err(e) = app.community.seen(&session.identity, ip).await {
+        tracing::warn!(error = %e, "could not record presence");
+    }
+    let session_id: [u8; 16] = random_bytes();
+    // Subscribed before the head is read, so no entry falls between them; an
+    // entry seen both in the head and as an event is harmless.
+    let mut events = app.events.subscribe();
+    let mut resets = app.events.resets();
+    let _connected = Connected::new(&app, session.identity).await;
+    let ready = pb::Ready {
+        session: session_id.to_vec(),
+        member: app.community.is_member(&session.identity).await,
+        head: app.community.head().await,
+        needs_founding: !app.community.is_founded().await,
+        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+    };
+    tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
+        .await
+        .map_err(|_| "send failed")?;
+
+    // Requests and events. Any frame from the client, a ping included,
+    // keeps the connection open for another idle timeout (120 seconds;
+    // browsers, which cannot send pings, send GetHead every 60 seconds).
+    let idle_timeout = app.config.idle_timeout;
+    let mut limit = Bucket::new(20.0, 60.0);
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
+    // The spaces whose events this connection gets: the community, and
+    // each conversation opened since.
+    let mut opened = Opened::new(app.events.clone(), session.device);
+    let mut assembly: Option<Assembly> = None;
+    loop {
+        let due = assembly.as_ref().map(|a| a.due);
+        tokio::select! {
+            incoming = next_message(&mut rx) => {
+                idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                let Some(request) = incoming? else { continue };
+                let to = To(request.space);
+                // Every frame counts against the allowance, whatever space
+                // it names or whether that space exists.
+                if let Err(wait) = limit.take(Instant::now()) {
+                    let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again in {wait} seconds."));
+                    tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
+                    continue;
+                }
+                // A community ban shuts its identity out of the community
+                // alone: the server's conversations depend on no community.
+                // Starting one is the account's, not the community's.
+                if request.space == 0
+                    && !matches!(request.request, Some(Request::CreateSpace(_)))
+                    && app.community.is_banned(&session.identity).await
+                {
+                    tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await.map_err(|_| "send failed")?;
+                    continue;
+                }
+                let opening = matches!(request.request, Some(Request::OpenSpace(_)));
+                let space = if request.space == 0 {
+                    None
+                } else if opening || opened.contains(&request.space) {
+                    match app.spaces.get(request.space).await {
+                        Ok(Some(space)) => Some(space),
+                        Ok(None) => {
+                            tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
+                            continue;
+                        }
+                        Err(e) => {
+                            tx.send(to.error(request.request_id, &ApiError::internal(), &e.to_string())).await.map_err(|_| "send failed")?;
+                            continue;
+                        }
+                    }
+                } else {
+                    tx.send(to.error(request.request_id, &not_open(), "space not opened")).await.map_err(|_| "send failed")?;
+                    continue;
+                };
+                let community: &CommunityService = space.as_deref().unwrap_or(&app.community);
+                let request = match request.request {
+                    // Only members send commits; anyone else is refused
+                    // before holding any of the process's places.
+                    Some(Request::SubmitCommitPart(_))
+                        if !community.is_member(&session.identity).await =>
+                    {
+                        assembly = None;
+                        let reply = to.error(request.request_id, &ApiError::not_a_member(), "commit part");
+                        tx.send(reply).await.map_err(|_| "send failed")?;
+                        continue;
+                    }
+                    Some(Request::SubmitCommitPart(part)) => {
+                        match take_part(&app, session.identity, &mut assembly, to, request.request_id, part) {
+                            Part::Answer(reply) => {
+                                tx.send(reply).await.map_err(|_| "send failed")?;
+                                continue;
+                            }
+                            Part::Whole(commit) => pb::ClientFrame {
+                                request: Some(Request::SubmitCommit(commit)),
+                                ..request
+                            },
+                        }
+                    }
+                    _ => request,
+                };
+                if opening {
+                    let response = if request.space == 0 {
+                        to.error(request.request_id, &ApiError::malformed(), "open space 0")
+                    } else if opened.len() >= MAX_OPEN_SPACES {
+                        let e = ApiError::new(ErrorCode::RateLimited, "Too many conversations open at once on this connection.");
+                        to.error(request.request_id, &e, "open spaces")
+                    } else {
+                        opened.open(request.space);
+                        let ready = pb::Ready {
+                            session: session_id.to_vec(),
+                            member: community.is_member(&session.identity).await,
+                            head: community.head().await,
+                            needs_founding: !community.is_founded().await,
+                            shared_groups: app.events.group_mode()
+                                == comvoip_core::encryption::GroupMode::Shared,
+                        };
+                        to.reply(request.request_id, Reply::Ready(ready))
+                    };
+                    tx.send(response).await.map_err(|_| "send failed")?;
+                    continue;
+                }
+                // Replies that can reach the frame limit wait their turn, so
+                // the server holds at most a bounded number at once however
+                // many readers ask together.
+                let large = match request.request {
+                    // Only members reach the large-reply path; anyone else
+                    // is refused below without holding any of it.
+                    Some(Request::GetCommits(_) | Request::GetWelcome(_))
+                        if community.is_member(&session.identity).await =>
+                    {
+                        let open = matches!(&request.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
+                        match LargeReply::reserve(&app, session.identity) {
+                            Some(slot) => Some(slot.acquire(open).await?),
+                            None => {
+                                let busy = ApiError::new(
+                                    ErrorCode::RateLimited,
+                                    "Too many downloads at once. The app will try again in a moment.",
+                                );
+                                let reply = to.error(request.request_id, &busy, "large replies per member");
+                                tx.send(reply).await.map_err(|_| "send failed")?;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => None,
+                };
+                let response = respond(&app, community, &session, ip, request).await;
+                if large.is_some() {
+                    // A connection that stops reading gives back its share
+                    // of the allowance by being closed.
+                    // The bound grows with the reply's size on the slowest link.
+                    let bound = app.config.large_reply_timeout
+                        + Duration::from_secs(
+                            reply_len(&response) as u64
+                                / app.config.slowest_link_bytes_per_second.max(1),
+                        );
+                    tokio::time::timeout(bound, tx.send(response))
+                        .await
+                        .map_err(|_| "large reply not taken in time")?
+                        .map_err(|_| "send failed")?;
+                } else {
+                    tx.send(response).await.map_err(|_| "send failed")?;
+                }
+                drop(large);
+            }
+            event = events.recv() => {
+                match event {
+                    Ok(out) => {
+                        if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
+                            tx.send(WsMessage::Binary(out.frame.clone())).await.map_err(|_| "send failed")?;
+                        }
+                    }
+                    // A client that fell behind reconnects and catches up from the log.
+                    Err(broadcast::error::RecvError::Lagged(_)) => return Err("fell behind"),
+                    Err(broadcast::error::RecvError::Closed) => return Err("server stopping"),
+                }
+            }
+            // Events from other processes were lost: the client reconnects
+            // and catches up, as when it falls behind.
+            _ = resets.changed() => {
+                let _ = tx.send(WsMessage::Close(None)).await;
+                return Err("fan-out interrupted");
+            }
+            // An upload in parts not finished in time lapses.
+            () = async {
+                match due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                assembly = None;
+            }
+            () = &mut idle => {
+                let _ = tx.send(WsMessage::Close(None)).await;
+                return Err("idle");
+            }
+        }
+    }
+}
+
+async fn respond(
+    app: &App,
+    community: &CommunityService,
+    session: &Session,
+    ip: IpAddr,
+    request: pb::ClientFrame,
+) -> WsMessage {
+    let id = request.request_id;
+    let to = To(request.space);
+    handle(app, community, to, session, ip, id, request.request).await
+}
+
+/// The next client message: a frame, or `None` for a ping or pong (axum
+/// answers pings itself).
+async fn next_message(
+    rx: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> Result<Option<pb::ClientFrame>, &'static str> {
+    match rx.next().await {
+        None => Err("closed"),
+        Some(Err(_)) => Err("read failed"),
+        Some(Ok(WsMessage::Binary(bytes))) => pb::ClientFrame::decode(bytes.as_ref())
+            .map(Some)
+            .map_err(|_| "undecodable frame"),
+        Some(Ok(WsMessage::Close(_))) => Err("closed"),
+        Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => Ok(None),
+        Some(Ok(WsMessage::Text(_))) => Err("text frame"),
+    }
+}
+
+/// The next client frame, skipping pings and pongs.
+async fn next_frame(
+    rx: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> Result<pb::ClientFrame, &'static str> {
+    loop {
+        if let Some(frame) = next_message(rx).await? {
+            return Ok(frame);
+        }
+    }
+}
+
+/// Answers one request about `community`'s space (the community, or a
+/// conversation the connection opened).
+async fn handle(
+    app: &App,
+    community: &CommunityService,
+    to: To,
+    session: &Session,
+    ip: IpAddr,
+    id: u64,
+    request: Option<Request>,
+) -> WsMessage {
+    let Some(request) = request else {
+        return to.error(id, &ApiError::malformed(), "empty request");
+    };
+    match request {
+        Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
+        Request::SubmitCommitPart(_) => {
+            to.error(id, &ApiError::malformed(), "commit part handled above")
+        }
+        Request::CreateSpace(c) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "create space outside space 0");
+            }
+            let Ok(kind) = pb::SpaceKind::try_from(c.kind) else {
+                return to.error(id, &ApiError::malformed(), "unknown space kind");
+            };
+            match app.spaces.create(&session.identity, kind).await {
+                Ok(space) => to.reply(id, Reply::SpaceCreated(pb::SpaceCreated { space })),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::Auth(_) => to.error(
+            id,
+            &ApiError::new(
+                ErrorCode::Malformed,
+                "This connection is already signed in.",
+            ),
+            "second auth",
+        ),
+        Request::GetHead(_) => match community.head().await {
+            Some(head) => to.reply(id, Reply::Head(head)),
+            None => to.reply(id, Reply::Head(pb::Head::default())),
+        },
+        Request::PreviewInvite(p) => match app
+            .community
+            .preview_invite(&p.code_hash, now_seconds())
+            .await
+        {
+            Ok(preview) => to.reply(id, Reply::InvitePreview(preview)),
+            Err(e) => to.error(id, &e, "preview"),
+        },
+        Request::GetEntries(g) => {
+            match community
+                .entries(&session.identity, g.after, g.from_start, g.limit)
+                .await
+            {
+                Ok(entries) => to.reply(id, Reply::Entries(entries)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::SubmitEntry(s) => {
+            let Some(entry) = s.entry else {
+                return to.error(id, &ApiError::malformed(), "no entry");
+            };
+            let was_member = community.is_member(&session.identity).await;
+            let result = community
+                .submit(
+                    &session.identity,
+                    &session.device,
+                    &entry,
+                    &s.claim_token,
+                    s.relay.as_ref(),
+                    s.key_packages.as_ref(),
+                    ip,
+                    now_seconds(),
+                )
+                .await;
+            match result {
+                Ok(accepted) => {
+                    // Presence goes only to a space's members, so one who
+                    // joins on this connection is shown online from now.
+                    if !was_member && community.is_member(&session.identity).await {
+                        community.announce(presence(session.identity, true)).await;
+                    }
+                    // The entry may take away someone's right to a call.
+                    app.calls.recheck(community.space(), None);
+                    to.reply(id, Reply::EntryAccepted(accepted))
+                }
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::PublishKeyPackages(p) => {
+            match app
+                .delivery
+                .publish_key_packages(community, session, &p.packages, &p.last_resort, p.call)
+                .await
+            {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::ClaimKeyPackage(c) => {
+            let Ok(device) = PublicKey::from_bytes(&c.device_key) else {
+                return to.error(id, &ApiError::malformed(), "bad device key");
+            };
+            match app
+                .delivery
+                .claim_key_package(community, session, &device, c.call)
+                .await
+            {
+                Ok(package) => to.reply(id, Reply::KeyPackage(package)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        // A call group's commits are deleted when LiveKit reads its call
+        // ended; without LiveKit there is no call to end.
+        Request::SubmitCommit(c) if c.call && !app.calls.available() => {
+            to.failure(id, crate::calls::Calls::unavailable().into())
+        }
+        Request::SubmitCommit(c) => {
+            match app
+                .delivery
+                .submit_commit(community, session, &c, now_seconds())
+                .await
+            {
+                Ok(accepted) => to.reply(id, Reply::CommitAccepted(accepted)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GetCommits(g) => match app
+            .delivery
+            .commits(community, session, &g, now_seconds())
+            .await
+        {
+            Ok(commits) => to.reply(id, Reply::Commits(commits)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::SendMessage(m) => {
+            match app
+                .delivery
+                .send(community, session, &m, now_seconds())
+                .await
+            {
+                Ok(accepted) => to.reply(id, Reply::MessageAccepted(accepted)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::CreateUpload(c) => {
+            match app
+                .media
+                .create(&app.delivery, community, session, &c, now_seconds())
+                .await
+            {
+                Ok(ready) => to.reply(id, Reply::UploadReady(ready)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::RemoveUpload(r) => match app.media.remove(session, &r).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetWelcome(w) => match app
+            .delivery
+            .welcome(community, session, &w, now_seconds())
+            .await
+        {
+            Ok(welcome) => to.reply(id, Reply::Welcome(welcome)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::ClaimCommit(c) => match app
+            .delivery
+            .claim_commit(community, session, &c, now_seconds())
+            .await
+        {
+            Ok(lease) => to.reply(id, Reply::CommitLease(lease)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetSegments(g) => match app.delivery.segments(community, session, &g).await {
+            Ok(segments) => to.reply(id, Reply::Segments(segments)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetGroups(g) => {
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "groups by non-member");
+            }
+            let groups = if g.at == 0 {
+                community.groups().await.0
+            } else {
+                match community.groups_at(g.at).await {
+                    Some(groups) => groups,
+                    None => return to.error(id, &ApiError::malformed(), "groups past the head"),
+                }
+            };
+            let groups = groups
+                .into_iter()
+                .map(|(group, channels)| pb::GroupChannels { group, channels })
+                .collect();
+            to.reply(id, Reply::Groups(pb::Groups { groups }))
+        }
+        Request::GetHistory(h) => match app.delivery.history(community, session, &h).await {
+            Ok(messages) => to.reply(id, Reply::Messages(messages)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::ClaimKeyringRequest(k) => {
+            match app
+                .delivery
+                .claim_keyring_request(community, session, &k)
+                .await
+            {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GetAttestations(_) => {
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "attestations by non-member");
+            }
+            match community.attestations().await {
+                Ok(a) => to.reply(id, Reply::Attestations(a)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::JoinVoice(j) => {
+            match app
+                .calls
+                .join(
+                    community,
+                    &session.identity,
+                    &session.device,
+                    j.channel,
+                    now_seconds(),
+                )
+                .await
+            {
+                Ok(token) => to.reply(id, Reply::VoiceToken(token)),
+                Err(e) => to.error(id, &e, "join voice refused"),
+            }
+        }
+        Request::GetVoice(_) => {
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "voice by non-member");
+            }
+            match app.calls.voice(app, community, &session.device).await {
+                Ok(voice) => to.reply(id, Reply::Voice(voice)),
+                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+            }
+        }
+        Request::GetPresence(_) => {
+            if !community.is_member(&session.identity).await {
+                return to.error(id, &ApiError::not_a_member(), "presence by non-member");
+            }
+            let connected = crate::bus::connected(app).await;
+            let identities = community
+                .members_of(&connected)
+                .await
+                .into_iter()
+                .map(|k| k.as_bytes().to_vec())
+                .collect();
+            to.reply(id, Reply::Online(pb::Online { identities }))
+        }
+        Request::Attest(a) => {
+            let Some(attestation) = a.attestation else {
+                return to.error(id, &ApiError::malformed(), "no attestation");
+            };
+            match community.attest(&session.identity, &attestation).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::PublishIdentity(u) => {
+            let Some(document) = u.identity_document else {
+                return to.error(id, &ApiError::malformed(), "no document");
+            };
+            // Only a member's document reaches other members.
+            let Some(known) = community.member_identity(&session.identity).await else {
+                return to.error(id, &ApiError::not_a_member(), "publish by non-member");
+            };
+            match identity::publish(&app.pool, &session.identity, &document, known).await {
+                Ok(Some(newest)) => {
+                    let event = pb::event::Event::IdentityUpdated(newest);
+                    announce_where_member(app, session.identity, event).await;
+                    to.reply(id, Reply::Ok(pb::Empty {}))
+                }
+                Ok(None) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(LoginError::Api(e)) => to.error(id, &e, "document refused"),
+                Err(LoginError::Server(e)) => to.error(id, &ApiError::internal(), &e.to_string()),
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_client_address_comes_from_the_proxy_only_when_configured() {
+        let peer: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.1, 203.0.113.9".parse().unwrap(),
+        );
+        assert_eq!(client_ip(false, peer, &headers), peer.ip());
+        // The proxy appends the address it saw; earlier entries are the client's own claims.
+        assert_eq!(
+            client_ip(true, peer, &headers),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(client_ip(true, peer, &HeaderMap::new()), peer.ip());
+    }
+}

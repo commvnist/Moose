@@ -1,0 +1,1996 @@
+//! Home accounts: registration and sign-in with a passkey or a password
+//! (OPAQUE), account sessions, the encrypted vault, and the public identity
+//! documents of this server's users.
+//!
+//! The server never learns a secret that opens the vault: a passkey's PRF
+//! output and OPAQUE's export key stay on the device, and the vault's items
+//! arrive encrypted.
+//!
+//! JSON over HTTPS. Binary fields are unpadded base64url.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Json;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use comvoip_core::account::Suite;
+use comvoip_core::address;
+use comvoip_core::community::invite_code_hash;
+use comvoip_core::identity::{self, IdentityError, KnownIdentity};
+use comvoip_core::keys::PublicKey;
+use comvoip_proto::Message;
+use comvoip_proto::v1::{ErrorCode, Signed};
+use opaque_ke::{
+    CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload,
+    ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use webauthn_rs::prelude::{
+    CreationChallengeResponse, DiscoverableAuthentication, Passkey, PasskeyRegistration,
+    PublicKeyCredential, RegisterPublicKeyCredential, RequestChallengeResponse, Url, Uuid,
+    Webauthn, WebauthnBuilder,
+};
+use webauthn_rs_proto::ResidentKeyRequirement;
+
+use crate::error::{ApiError, ServerError};
+use crate::gateway::{client_ip, now_seconds};
+use crate::identity::{LoginError, accept_document};
+use crate::limits::Limiter;
+use crate::{App, community, db, random_bytes};
+
+const SESSION_DAYS: i32 = 30;
+const CEREMONY_MINUTES: i32 = 5;
+const MAX_ITEM_BYTES: usize = 256 * 1024;
+const MAX_ITEMS: i64 = 1000;
+/// All of a vault's items together: what a key change, which sends the
+/// whole vault again, can carry under its request limit.
+const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
+const OPAQUE_SETUP: &str = "opaque_server_setup";
+/// Advisory lock key serialising account creation.
+const ADMISSION_LOCK: i64 = 0x636f_6d76_6f69_7001;
+
+pub struct Accounts {
+    webauthn: Webauthn,
+    opaque: ServerSetup<Suite>,
+    /// Sign-in and registration attempts per client network: 10 a minute.
+    by_network: Limiter<String>,
+    /// Password sign-in attempts per account name: 10 a minute.
+    by_name: Limiter<String>,
+}
+
+impl Accounts {
+    /// Loads the OPAQUE server key, making it on first start. `origin` is
+    /// where the web app runs, e.g. `https://chat.example.org`.
+    pub async fn load(pool: &PgPool, origin: &Url) -> Result<Self, ServerError> {
+        let rp_id = origin
+            .host_str()
+            .ok_or_else(|| ServerError::Corrupt("the web origin has no host".into()))?;
+        let webauthn = WebauthnBuilder::new(rp_id, origin)
+            .and_then(|b| b.rp_name("ComVOIP").build())
+            .map_err(|e| ServerError::Corrupt(format!("WebAuthn settings: {e}")))?;
+        let opaque = match db::setting(pool, OPAQUE_SETUP).await? {
+            Some(bytes) => ServerSetup::<Suite>::deserialize(&bytes)
+                .map_err(|e| ServerError::Corrupt(format!("OPAQUE server key: {e}")))?,
+            None => {
+                let setup = ServerSetup::<Suite>::new(&mut rand_core::OsRng);
+                // Insert only if absent, so two processes starting together
+                // agree on one key.
+                sqlx::query("INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                    .bind(OPAQUE_SETUP)
+                    .bind(setup.serialize().to_vec())
+                    .execute(pool)
+                    .await?;
+                let stored = db::setting(pool, OPAQUE_SETUP).await?.expect("just stored");
+                ServerSetup::<Suite>::deserialize(&stored)
+                    .map_err(|e| ServerError::Corrupt(format!("OPAQUE server key: {e}")))?
+            }
+        };
+        Ok(Self {
+            webauthn,
+            opaque,
+            by_network: Limiter::new(10.0 / 60.0, 20.0),
+            by_name: Limiter::new(10.0 / 60.0, 10.0),
+        })
+    }
+}
+
+// -- Errors -----------------------------------------------------------------
+
+/// An error as the account endpoints send it: an HTTP status and the same
+/// code, message and reference the gateway uses.
+#[derive(Debug)]
+pub struct Failure {
+    status: StatusCode,
+    error: ApiError,
+    cause: String,
+}
+
+impl Failure {
+    pub(crate) fn new(status: StatusCode, code: ErrorCode, message: &str) -> Self {
+        Self {
+            status,
+            error: ApiError::new(code, message),
+            cause: String::new(),
+        }
+    }
+
+    pub(crate) fn bad_request(message: &str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, ErrorCode::Malformed, message)
+    }
+
+    fn malformed() -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: ApiError::malformed(),
+            cause: String::new(),
+        }
+    }
+
+    fn sign_in_failed() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::BadSignature,
+            "That didn't work. Check your password, or use your passkey, and try again.",
+        )
+    }
+
+    fn not_signed_in() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::NotAuthenticated,
+            "You're signed out. Sign in again.",
+        )
+    }
+
+    pub(crate) fn limited(wait: u64) -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            &format!("Slow down. Try again in {wait} seconds."),
+        )
+    }
+}
+
+impl From<ServerError> for Failure {
+    fn from(e: ServerError) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: ApiError::internal(),
+            cause: e.to_string(),
+        }
+    }
+}
+
+impl From<sqlx::Error> for Failure {
+    fn from(e: sqlx::Error) -> Self {
+        ServerError::from(e).into()
+    }
+}
+
+impl From<LoginError> for Failure {
+    fn from(e: LoginError) -> Self {
+        match e {
+            LoginError::Api(error) => Self {
+                status: StatusCode::BAD_REQUEST,
+                error,
+                cause: String::new(),
+            },
+            LoginError::Server(e) => e.into(),
+        }
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let cause = if self.cause.is_empty() {
+            "account request refused"
+        } else {
+            &self.cause
+        };
+        let e = self.error.to_proto(cause);
+        let body = ErrorBody {
+            code: code_name(ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified)),
+            message: e.message,
+            reference: e.reference,
+        };
+        (self.status, Json(body)).into_response()
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ErrorBody {
+    pub code: String,
+    pub message: String,
+    pub reference: String,
+}
+
+/// An error code as JSON carries it: the protobuf name without its
+/// `ERROR_CODE_` prefix, e.g. `NOT_FOUND`.
+fn code_name(code: ErrorCode) -> String {
+    let name = code.as_str_name();
+    name.strip_prefix("ERROR_CODE_").unwrap_or(name).into()
+}
+
+pub(crate) fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
+    B64.decode(text).map_err(|_| Failure::malformed())
+}
+
+// -- Request and response bodies ------------------------------------------
+
+/// What allows creating an account here: an invite to this server's
+/// community, the setup link's claim token, or, for an identity moving its
+/// home here, proof that it is a member of this server's community.
+#[derive(Deserialize, Serialize, Debug, Default, Clone)]
+pub struct Admission {
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub claim_token: Option<String>,
+    #[serde(default)]
+    pub member_proof: Option<MemberProof>,
+}
+
+/// An identity's proof that it may make this server its home: its current
+/// document (protobuf, unpadded base64url), naming the home it has now,
+/// and its identity key's move-proof signature over this server, the
+/// account name asked for and `time` (seconds since the Unix epoch, within
+/// 5 minutes of this server's clock when registration starts).
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct MemberProof {
+    pub document: String,
+    pub signature: String,
+    pub time: u64,
+}
+
+/// How far a move proof's time may be from this server's clock.
+const MOVE_PROOF_SECONDS: u64 = 5 * 60;
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasskeyRegisterStart {
+    pub name: String,
+    pub display_name: String,
+    #[serde(flatten)]
+    pub admission: Admission,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasskeyRegisterStarted {
+    pub ceremony: String,
+    pub options: CreationChallengeResponse,
+}
+
+/// What a new account starts with: its identity document, naming
+/// `{name}@{this server}`, and its first encrypted vault items (the
+/// wrapped vault key among them).
+#[derive(Deserialize, Serialize, Debug)]
+pub struct NewAccount {
+    pub identity_document: String,
+    #[serde(default)]
+    pub vault: Vec<VaultWrite>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultWrite {
+    pub item: String,
+    pub ciphertext: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasskeyRegisterFinish {
+    pub ceremony: String,
+    pub credential: RegisterPublicKeyCredential,
+    pub account: NewAccount,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SessionBody {
+    pub token: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasskeyLoginStarted {
+    pub ceremony: String,
+    pub options: RequestChallengeResponse,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasskeyLoginFinish {
+    pub ceremony: String,
+    pub credential: PublicKeyCredential,
+    /// The signing-in device's public key (unpadded base64url), so the
+    /// session names it.
+    #[serde(default)]
+    pub device_key: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasswordRegisterStart {
+    pub name: String,
+    pub request: String,
+    #[serde(flatten)]
+    pub admission: Admission,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct OpaqueStarted {
+    pub ceremony: String,
+    pub response: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasswordRegisterFinish {
+    pub ceremony: String,
+    pub upload: String,
+    pub account: NewAccount,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasswordLoginStart {
+    pub name: String,
+    pub request: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct PasswordLoginFinish {
+    pub ceremony: String,
+    pub finalization: String,
+    /// As for a passkey sign-in.
+    #[serde(default)]
+    pub device_key: Option<String>,
+}
+
+/// A new version of the account's own identity document.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct IdentityPut {
+    /// The signed document's protobuf bytes, unpadded base64url.
+    pub document: String,
+}
+
+/// The stored document a refused `PUT /v1/account/identity` was behind.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct IdentityConflict {
+    pub code: String,
+    pub message: String,
+    pub current: String,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultItem {
+    pub item: String,
+    pub ciphertext: String,
+    pub version: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultItems {
+    pub items: Vec<VaultItem>,
+}
+
+/// Replaces an item. `version` is the version being replaced, 0 for a new
+/// item; a mismatch returns 409 with the current item, for the client to
+/// merge and retry.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultPut {
+    pub ciphertext: String,
+    pub version: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct VaultPutResult {
+    pub version: i64,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Conflict {
+    pub code: String,
+    pub message: String,
+    pub current: Option<VaultItem>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct InviteCode {
+    pub invite_code: String,
+}
+
+/// What an invite page shows before anyone signs up.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct InvitePreview {
+    pub name: String,
+    pub member_count: u32,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Me {
+    pub name: String,
+    pub identity_key: String,
+}
+
+/// Deletes expired sessions and ceremonies; the server runs it hourly.
+pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
+    sqlx::query("DELETE FROM account_sessions WHERE expires_at < now()")
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM ceremonies WHERE expires_at < now()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// -- Ceremonies -------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct PendingPasskey {
+    name: String,
+    user_handle: Uuid,
+    admission: Admission,
+    state: PasskeyRegistration,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingPassword {
+    name: String,
+    admission: Admission,
+}
+
+async fn put_ceremony(
+    pool: &PgPool,
+    kind: &str,
+    name: Option<&str>,
+    state: &[u8],
+) -> Result<String, Failure> {
+    let id: [u8; 16] = random_bytes();
+    // Old ceremonies are cleared as new ones begin.
+    sqlx::query("DELETE FROM ceremonies WHERE expires_at < now()")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO ceremonies (id, kind, name, state, expires_at)
+         VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5))",
+    )
+    .bind(id.as_slice())
+    .bind(kind)
+    .bind(name)
+    .bind(state)
+    .bind(CEREMONY_MINUTES)
+    .execute(pool)
+    .await?;
+    Ok(B64.encode(id))
+}
+
+/// Takes a ceremony's state; each ceremony finishes at most once.
+async fn take_ceremony(
+    pool: &PgPool,
+    kind: &str,
+    id: &str,
+) -> Result<(Option<String>, Vec<u8>), Failure> {
+    let id = decode_b64(id)?;
+    let row: Option<(Option<String>, Vec<u8>)> = sqlx::query_as(
+        "DELETE FROM ceremonies WHERE id = $1 AND kind = $2 AND expires_at > now() RETURNING name, state",
+    )
+    .bind(id)
+    .bind(kind)
+    .fetch_optional(pool)
+    .await?;
+    row.ok_or_else(|| {
+        Failure::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::NotFound,
+            "This sign-in took too long. Start again.",
+        )
+    })
+}
+
+// -- Shared steps ---------------------------------------------------------
+
+fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure> {
+    let ip = client_ip(app.config.behind_proxy, peer, headers);
+    app.accounts
+        .by_network
+        .take(&community::prefix(ip), Instant::now())
+        .map_err(Failure::limited)
+}
+
+/// The canonical (lowercase) form of a user name.
+fn check_name(name: &str) -> Result<String, Failure> {
+    address::parse_name(name).map_err(|_| {
+        Failure::bad_request(
+            "A user name has 1 to 32 lowercase letters, digits, dots, dashes or underscores, starting and ending with a letter or digit.",
+        )
+    })
+}
+
+/// What let a new account in.
+enum Admitted {
+    /// The setup link, which makes only the server's first account.
+    Claim,
+    /// An invite, which makes at most as many accounts as it has uses.
+    Invite { code_hash: Vec<u8>, max_uses: u32 },
+    /// A member of this server's community moving its home here: `known`
+    /// is what the community's log knows of the identity, with the
+    /// document the proof carried offered to it.
+    Member { known: Box<KnownIdentity> },
+}
+
+fn not_a_member() -> Failure {
+    Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "You can only make a server your home if you're a member of its community.",
+    )
+}
+
+/// Whether a request starts or finishes registering: a move proof's time is
+/// judged when it starts, since finishing may take as long again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Start,
+    Finish,
+}
+
+/// Checks a move proof for `name`: the document verifies, its identity key
+/// signed this server, `name` and the time, the time is near this server's
+/// clock at the start, and the community's log lists the identity as a
+/// member and accepts the document as the identity's.
+async fn admit_member(
+    app: &App,
+    proof: &MemberProof,
+    name: &str,
+    stage: Stage,
+) -> Result<Admitted, Failure> {
+    let signed = Signed::decode(decode_b64(&proof.document)?.as_slice())
+        .map_err(|_| Failure::malformed())?;
+    let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
+    let signature = decode_b64(&proof.signature)?;
+    comvoip_core::account::verify_move_proof(
+        &document.identity_key,
+        &signature,
+        &app.config.domain,
+        name,
+        proof.time,
+    )
+    .map_err(|_| not_a_member())?;
+    if stage == Stage::Start && now_seconds().abs_diff(proof.time) > MOVE_PROOF_SECONDS {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "This device's clock is more than 5 minutes out. Correct it, then try again.",
+        ));
+    }
+    let mut known = app
+        .community
+        .member_identity(&document.identity_key)
+        .await
+        .ok_or_else(not_a_member)?;
+    match known.offer_document(&signed) {
+        Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
+        // Rotated away, another recovery key, or disputed: the log's member
+        // is not this document's holder.
+        Err(_) => return Err(not_a_member()),
+    }
+    Ok(Admitted::Member {
+        known: Box::new(known),
+    })
+}
+
+/// Checks that the request may create an account named `name`: a member's
+/// move proof, a valid invite to this server's community, or the claim
+/// token while the server is unclaimed. `create_account` checks the counts,
+/// and a move's existing account, again under a lock.
+async fn admit(
+    app: &App,
+    admission: &Admission,
+    name: &str,
+    stage: Stage,
+) -> Result<Admitted, Failure> {
+    if let Some(proof) = &admission.member_proof {
+        return admit_member(app, proof, name, stage).await;
+    }
+    if let Some(token) = &admission.claim_token
+        && app.community.claim_token_matches(token).await?
+    {
+        return Ok(Admitted::Claim);
+    }
+    if let Some(code) = &admission.invite_code {
+        let code_hash = invite_code_hash(&decode_b64(code)?).to_vec();
+        return match app
+            .community
+            .invite_max_uses(&code_hash, now_seconds())
+            .await
+        {
+            Ok(max_uses) => Ok(Admitted::Invite {
+                code_hash,
+                max_uses,
+            }),
+            Err(error) => Err(Failure {
+                status: StatusCode::FORBIDDEN,
+                error,
+                cause: String::new(),
+            }),
+        };
+    }
+    Err(Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "You need an invite to make an account on this server.",
+    ))
+}
+
+/// Whether another account holds `name`; for a move, an account of the
+/// moving identity's own retired keys doesn't count, since the move
+/// replaces it.
+async fn name_taken(
+    db: impl sqlx::PgExecutor<'_>,
+    name: &str,
+    admitted: &Admitted,
+) -> Result<bool, Failure> {
+    let own: Vec<Vec<u8>> = match admitted {
+        Admitted::Member { known } => known.key_history().iter().map(|k| k.to_vec()).collect(),
+        _ => Vec::new(),
+    };
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_accounts
+                        WHERE name = $1 AND NOT identity_key = ANY($2))",
+    )
+    .bind(name)
+    .bind(own)
+    .fetch_one(db)
+    .await?;
+    Ok(taken)
+}
+
+/// For a move: the account here that one of the identity's earlier keys
+/// holds, if any, to be replaced: a key change signed by the identity's
+/// recovery key retired that key and the credentials that came with it.
+/// An account the identity's current key holds is refused, whatever
+/// document anyone presents: the identity key alone never replaces an
+/// account's way in (a stolen device holds it), so moving back there is
+/// signing in to that account, and replacing its credentials is what a key
+/// change does, with the recovery key.
+async fn moving_from(
+    conn: &mut sqlx::PgConnection,
+    known: &KnownIdentity,
+) -> Result<Option<String>, Failure> {
+    let current = known.document().identity_key.to_vec();
+    let keys: Vec<Vec<u8>> = known.key_history().iter().map(|k| k.to_vec()).collect();
+    let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT name, identity_key FROM home_accounts WHERE identity_key = ANY($1)
+         ORDER BY array_position($1, identity_key) DESC",
+    )
+    .bind(&keys)
+    .fetch_all(&mut *conn)
+    .await?;
+    if held.iter().any(|(_, key)| *key == current) {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "You already have an account here. Sign in to it instead.",
+        ));
+    }
+    // The newest retired key's account, if keys changed more than once.
+    Ok(held.into_iter().next().map(|(name, _)| name))
+}
+
+/// Refuses a name another account holds, and a move to a server where the
+/// identity's current key holds an account. Registration start runs it early; account
+/// creation runs it again under the admission lock.
+async fn check_free(app: &App, name: &str, admitted: &Admitted) -> Result<(), Failure> {
+    if let Admitted::Member { known } = admitted {
+        let mut conn = app.pool.acquire().await?;
+        moving_from(&mut conn, known).await?;
+    }
+    if name_taken(&app.pool, name, admitted).await? {
+        return Err(name_taken_failure());
+    }
+    Ok(())
+}
+
+fn name_taken_failure() -> Failure {
+    Failure::new(
+        StatusCode::CONFLICT,
+        ErrorCode::EntryRefused,
+        "That name is taken here. Try another.",
+    )
+}
+
+/// Verifies a new account's document (it must name `{name}@{this server}`)
+/// and stores the account, its first vault items and the given way in, in
+/// one transaction. Returns a session.
+async fn create_account(
+    app: &App,
+    name: &str,
+    user_handle: Uuid,
+    account: &NewAccount,
+    way_in: WayIn<'_>,
+    admitted: Admitted,
+) -> Result<SessionBody, Failure> {
+    let signed = Signed::decode(decode_b64(&account.identity_document)?.as_slice())
+        .map_err(|_| Failure::malformed())?;
+    let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
+    let expected = format!("{name}@{}", app.config.domain);
+    if document.address.to_string() != expected {
+        return Err(Failure::bad_request(&format!(
+            "The identity document must name {expected}."
+        )));
+    }
+    let items = parse_vault(&account.vault)?;
+    if !matches!(admitted, Admitted::Member { .. }) {
+        // Storing a verified identity document is harmless even if the
+        // account is then refused: the gateway stores the documents of
+        // everyone who signs in. A move's is stored below, only once its
+        // checks pass, since it names this server as the identity's home.
+        accept_document(&app.pool, &signed, None).await?;
+    }
+    let mut tx = app.pool.begin().await?;
+    // One account creation at a time, so the counts below cannot race.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ADMISSION_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let mut replacing = None;
+    match &admitted {
+        Admitted::Member { known } => {
+            replacing = moving_from(&mut tx, known).await?;
+            if name_taken(&mut *tx, name, &admitted).await? {
+                return Err(name_taken_failure());
+            }
+            store_moved(&mut tx, known, &signed).await?;
+        }
+        Admitted::Claim => {
+            let any: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts)")
+                .fetch_one(&mut *tx)
+                .await?;
+            if any {
+                return Err(Failure::new(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::NotPermitted,
+                    "The setup link makes only the server's first account. Ask its owner for an invite.",
+                ));
+            }
+        }
+        Admitted::Invite {
+            code_hash,
+            max_uses,
+        } => {
+            let made: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM account_admissions WHERE code_hash = $1")
+                    .bind(code_hash)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if *max_uses != 0 && made >= i64::from(*max_uses) {
+                return Err(Failure::new(
+                    StatusCode::FORBIDDEN,
+                    ErrorCode::NotPermitted,
+                    "This invite has been used up. Ask for a new one.",
+                ));
+            }
+        }
+    }
+    let opaque_record = match &way_in {
+        WayIn::Password(record) => Some(record.as_slice()),
+        WayIn::Passkey(_) => None,
+    };
+    if let Some(old) = &replacing {
+        // A move back after a key change: the retired key's account takes
+        // the current key, the new name and way in, and loses its other
+        // ways in, its vault (sealed under a vault key the change replaced)
+        // and its sessions. Its inbox and contacts follow the rename.
+        sqlx::query(
+            "UPDATE home_accounts SET name = $2, user_handle = $3, opaque_record = $4, identity_key = $5
+             WHERE name = $1",
+        )
+        .bind(old)
+        .bind(name)
+        .bind(user_handle.as_bytes().as_slice())
+        .bind(opaque_record)
+        .bind(document.identity_key.as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await?;
+        for delete in [
+            "DELETE FROM passkeys WHERE name = $1",
+            "DELETE FROM vault_items WHERE name = $1",
+            "DELETE FROM account_sessions WHERE name = $1",
+        ] {
+            sqlx::query(delete).bind(name).execute(&mut *tx).await?;
+        }
+    }
+    let inserted = if replacing.is_some() {
+        1
+    } else {
+        sqlx::query(
+        "INSERT INTO home_accounts (name, identity_key, user_handle, opaque_record) VALUES ($1, $2, $3, $4)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(name)
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(user_handle.as_bytes().as_slice())
+    .bind(opaque_record)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+    };
+    if inserted == 0 {
+        return Err(name_taken_failure());
+    }
+    if let WayIn::Passkey(passkey) = way_in {
+        insert_passkey(&mut tx, name, passkey).await?;
+    }
+    if let Admitted::Invite { code_hash, .. } = &admitted {
+        sqlx::query("INSERT INTO account_admissions (code_hash, name) VALUES ($1, $2)")
+            .bind(code_hash)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (item, ciphertext) in items {
+        sqlx::query(
+            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)",
+        )
+        .bind(name)
+        .bind(item)
+        .bind(ciphertext)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // A new account's document lists the one device making it.
+    let device = document.devices.first().map(|d| d.device_key);
+    let token = new_session(&mut tx, name, device).await?;
+    tx.commit().await?;
+    Ok(SessionBody {
+        token,
+        name: name.into(),
+    })
+}
+
+/// Stores a moving identity's new document, which must verify as the
+/// identity's next document after every one this server knows: the log's,
+/// the proof's and the stored one.
+async fn store_moved(
+    conn: &mut sqlx::PgConnection,
+    known: &KnownIdentity,
+    signed: &Signed,
+) -> Result<(), Failure> {
+    let document = identity::verify_document(signed).map_err(|_| Failure::malformed())?;
+    let mut known = known.clone();
+    let stored: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT document FROM identities WHERE identity_key = $1 FOR UPDATE")
+            .bind(document.identity_key.as_bytes().as_slice())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(stored) = stored {
+        let stored =
+            Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+        let _ = known.offer_document(&stored);
+    }
+    let before = known.document().version;
+    match known.offer_document(signed) {
+        Ok(_) if document.version > before => {}
+        Err(IdentityError::NotCurrentIdentity | IdentityError::RecoveryMismatch) => {
+            return Err(Failure::bad_request(
+                "The identity document must be the moving identity's, with its recovery key.",
+            ));
+        }
+        _ => {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                ErrorCode::StaleHead,
+                "Your account changed on another device while moving. Start again.",
+            ));
+        }
+    }
+    crate::identity::store(&mut *conn, &document, signed).await?;
+    Ok(())
+}
+
+enum WayIn<'a> {
+    Passkey(&'a Passkey),
+    Password(Vec<u8>),
+}
+
+/// Makes a session for `name`, naming the device that signed in when the
+/// client said which.
+async fn new_session(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+    device: Option<PublicKey>,
+) -> Result<String, Failure> {
+    let token: [u8; 32] = random_bytes();
+    sqlx::query(
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+         VALUES ($1, $2, now() + make_interval(days => $3), $4)",
+    )
+    .bind(Sha256::digest(token).as_slice())
+    .bind(name)
+    .bind(SESSION_DAYS)
+    .bind(device.map(|d| d.to_vec()))
+    .execute(conn)
+    .await?;
+    Ok(B64.encode(token))
+}
+
+/// The account a bearer token signs in, renewing it for another 30 days.
+pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
+    let name: Option<String> = sqlx::query_scalar(
+        "UPDATE account_sessions SET expires_at = now() + make_interval(days => $2)
+         WHERE token_hash = $1 AND expires_at > now() RETURNING name",
+    )
+    .bind(bearer_hash(headers)?)
+    .bind(SESSION_DAYS)
+    .fetch_optional(pool)
+    .await?;
+    name.ok_or_else(Failure::not_signed_in)
+}
+
+/// Locks the account's row for a write, and checks again under the lock
+/// that the session asking still exists: a key change or removal that
+/// committed while the write waited has ended it.
+pub(crate) async fn lock_account(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    headers: &HeaderMap,
+) -> Result<(), Failure> {
+    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR UPDATE")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM account_sessions WHERE token_hash = $1 AND name = $2)",
+    )
+    .bind(bearer_hash(headers)?)
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+    if live {
+        Ok(())
+    } else {
+        Err(Failure::not_signed_in())
+    }
+}
+
+/// The stored hash of the bearer token `headers` carry.
+fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(Failure::not_signed_in)?;
+    let token = B64.decode(token).map_err(|_| Failure::not_signed_in())?;
+    Ok(Sha256::digest(&token).to_vec())
+}
+
+/// Parses a sign-in's optional device key.
+fn device_key(text: Option<&str>) -> Result<Option<PublicKey>, Failure> {
+    text.map(|t| PublicKey::from_bytes(&decode_b64(t)?).map_err(|_| Failure::malformed()))
+        .transpose()
+}
+
+/// Checks a whole vault sent at once (a new account's, or a key change's):
+/// valid item names, each once, within the item, count and total caps.
+fn parse_vault(vault: &[VaultWrite]) -> Result<Vec<(String, Vec<u8>)>, Failure> {
+    let items = vault
+        .iter()
+        .map(|w| Ok((check_item(&w.item)?, decode_b64(&w.ciphertext)?)))
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let total: usize = items.iter().map(|(_, c)| c.len()).sum();
+    if items.len() as i64 > MAX_ITEMS
+        || items.iter().any(|(_, c)| c.len() > MAX_ITEM_BYTES)
+        || total > MAX_VAULT_BYTES
+    {
+        return Err(Failure::bad_request("The vault is too large."));
+    }
+    let names: std::collections::BTreeSet<_> = items.iter().map(|(item, _)| item).collect();
+    if names.len() != items.len() {
+        return Err(Failure::bad_request("Each vault item is named once."));
+    }
+    Ok(items)
+}
+
+/// Starts registering a discoverable passkey for `name`, so signing in
+/// needs no user name.
+fn start_discoverable_registration(
+    app: &App,
+    user_handle: Uuid,
+    name: &str,
+    display_name: &str,
+) -> Result<(CreationChallengeResponse, PasskeyRegistration), Failure> {
+    let display_name = display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 64 {
+        return Err(Failure::bad_request(
+            "A display name has 1 to 64 characters.",
+        ));
+    }
+    let (mut options, state) = app
+        .accounts
+        .webauthn
+        .start_passkey_registration(user_handle, name, display_name, None)
+        .map_err(|e| ServerError::Corrupt(format!("passkey registration: {e}")))?;
+    if let Some(selection) = options.public_key.authenticator_selection.as_mut() {
+        selection.resident_key = Some(ResidentKeyRequirement::Required);
+        selection.require_resident_key = true;
+    }
+    Ok((options, state))
+}
+
+async fn insert_passkey(
+    tx: &mut sqlx::PgConnection,
+    name: &str,
+    passkey: &Passkey,
+) -> Result<(), Failure> {
+    sqlx::query("INSERT INTO passkeys (credential_id, name, passkey) VALUES ($1, $2, $3)")
+        .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
+        .bind(name)
+        .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+fn check_item(item: &str) -> Result<String, Failure> {
+    let valid = (1..=128).contains(&item.len())
+        && item
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-".contains(&b));
+    if valid {
+        Ok(item.to_string())
+    } else {
+        Err(Failure::bad_request(
+            "A vault item name has 1 to 128 lowercase letters, digits or / _ . -",
+        ))
+    }
+}
+
+// -- Passkeys -------------------------------------------------------------
+
+pub async fn passkey_register_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PasskeyRegisterStart>,
+) -> Result<Json<PasskeyRegisterStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let name = check_name(&body.name)?;
+    let admitted = admit(&app, &body.admission, &name, Stage::Start).await?;
+    check_free(&app, &name, &admitted).await?;
+    let user_handle = Uuid::from_bytes(random_bytes());
+    let (options, state) =
+        start_discoverable_registration(&app, user_handle, &name, &body.display_name)?;
+    let pending = PendingPasskey {
+        name: name.clone(),
+        user_handle,
+        admission: body.admission,
+        state,
+    };
+    let state = serde_json::to_vec(&pending).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let ceremony = put_ceremony(&app.pool, "passkey-register", Some(&name), &state).await?;
+    Ok(Json(PasskeyRegisterStarted { ceremony, options }))
+}
+
+pub async fn passkey_register_finish(
+    State(app): State<Arc<App>>,
+    Json(body): Json<PasskeyRegisterFinish>,
+) -> Result<Json<SessionBody>, Failure> {
+    let (_, state) = take_ceremony(&app.pool, "passkey-register", &body.ceremony).await?;
+    let pending: PendingPasskey =
+        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    // The invite may have run out meanwhile, or the member left.
+    let admitted = admit(&app, &pending.admission, &pending.name, Stage::Finish).await?;
+    let passkey = app
+        .accounts
+        .webauthn
+        .finish_passkey_registration(&body.credential, &pending.state)
+        .map_err(|_| Failure::sign_in_failed())?;
+    let session = create_account(
+        &app,
+        &pending.name,
+        pending.user_handle,
+        &body.account,
+        WayIn::Passkey(&passkey),
+        admitted,
+    )
+    .await?;
+    Ok(Json(session))
+}
+
+/// Starts a sign-in with whichever passkey the device offers.
+pub async fn passkey_login_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Json<PasskeyLoginStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let (options, state) = app
+        .accounts
+        .webauthn
+        .start_discoverable_authentication()
+        .map_err(|e| ServerError::Corrupt(format!("passkey sign-in: {e}")))?;
+    let state = serde_json::to_vec(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let ceremony = put_ceremony(&app.pool, "passkey-login", None, &state).await?;
+    Ok(Json(PasskeyLoginStarted { ceremony, options }))
+}
+
+pub async fn passkey_login_finish(
+    State(app): State<Arc<App>>,
+    Json(body): Json<PasskeyLoginFinish>,
+) -> Result<Json<SessionBody>, Failure> {
+    let device = device_key(body.device_key.as_deref())?;
+    let (_, state) = take_ceremony(&app.pool, "passkey-login", &body.ceremony).await?;
+    let state: DiscoverableAuthentication =
+        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let (user_handle, credential_id) = app
+        .accounts
+        .webauthn
+        .identify_discoverable_authentication(&body.credential)
+        .map_err(|_| Failure::sign_in_failed())?;
+    let row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT p.name, p.passkey FROM passkeys p JOIN home_accounts a ON a.name = p.name
+         WHERE p.credential_id = $1 AND a.user_handle = $2",
+    )
+    .bind(credential_id)
+    .bind(user_handle.as_bytes().as_slice())
+    .fetch_optional(&app.pool)
+    .await?;
+    let (name, stored) = row.ok_or_else(Failure::sign_in_failed)?;
+    let mut passkey: Passkey =
+        serde_json::from_value(stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let result = app
+        .accounts
+        .webauthn
+        .finish_discoverable_authentication_v2(&body.credential, state, &passkey)
+        .map_err(|_| Failure::sign_in_failed())?;
+    let mut tx = app.pool.begin().await?;
+    // Still the account's: the account is locked first, as a key change
+    // locks it, so the change commits wholly before or after this session
+    // and the two never deadlock.
+    sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR SHARE")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    let kept: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM passkeys WHERE credential_id = $1 AND name = $2")
+            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if kept.is_none() {
+        return Err(Failure::sign_in_failed());
+    }
+    if passkey.update_credential(&result) == Some(true) {
+        sqlx::query("UPDATE passkeys SET passkey = $2 WHERE credential_id = $1")
+            .bind(AsRef::<[u8]>::as_ref(passkey.cred_id()))
+            .bind(serde_json::to_value(&passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let token = new_session(&mut tx, &name, device).await?;
+    tx.commit().await?;
+    Ok(Json(SessionBody { token, name }))
+}
+
+// -- Passwords (OPAQUE) -------------------------------------------------
+
+pub async fn password_register_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordRegisterStart>,
+) -> Result<Json<OpaqueStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let name = check_name(&body.name)?;
+    let admitted = admit(&app, &body.admission, &name, Stage::Start).await?;
+    check_free(&app, &name, &admitted).await?;
+    let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
+        .map_err(|_| Failure::malformed())?;
+    let started =
+        ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
+            .map_err(|_| Failure::malformed())?;
+    let pending = PendingPassword {
+        name: name.clone(),
+        admission: body.admission,
+    };
+    let state = serde_json::to_vec(&pending).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let ceremony = put_ceremony(&app.pool, "password-register", Some(&name), &state).await?;
+    Ok(Json(OpaqueStarted {
+        ceremony,
+        response: B64.encode(started.message.serialize()),
+    }))
+}
+
+pub async fn password_register_finish(
+    State(app): State<Arc<App>>,
+    Json(body): Json<PasswordRegisterFinish>,
+) -> Result<Json<SessionBody>, Failure> {
+    let (_, state) = take_ceremony(&app.pool, "password-register", &body.ceremony).await?;
+    let pending: PendingPassword =
+        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let admitted = admit(&app, &pending.admission, &pending.name, Stage::Finish).await?;
+    let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(&body.upload)?)
+        .map_err(|_| Failure::malformed())?;
+    let record = ServerRegistration::<Suite>::finish(upload)
+        .serialize()
+        .to_vec();
+    let user_handle = Uuid::from_bytes(random_bytes());
+    let session = create_account(
+        &app,
+        &pending.name,
+        user_handle,
+        &body.account,
+        WayIn::Password(record),
+        admitted,
+    )
+    .await?;
+    Ok(Json(session))
+}
+
+/// Starts a password sign-in. An unknown name gets a response that looks
+/// like a real one, so the reply does not reveal which names exist.
+pub async fn password_login_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordLoginStart>,
+) -> Result<Json<OpaqueStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let name = check_name(&body.name)?;
+    app.accounts
+        .by_name
+        .take(&name, Instant::now())
+        .map_err(Failure::limited)?;
+    let request = CredentialRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
+        .map_err(|_| Failure::malformed())?;
+    let record: Option<Option<Vec<u8>>> =
+        sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1")
+            .bind(&name)
+            .fetch_optional(&app.pool)
+            .await?;
+    let record = record.flatten();
+    // The sign-in finishes only while this record is the account's: a key
+    // change in between makes it refuse.
+    let record_hash = Sha256::digest(record.as_deref().unwrap_or_default());
+    let password_file = match record {
+        Some(bytes) => Some(
+            ServerRegistration::<Suite>::deserialize(&bytes)
+                .map_err(|e| ServerError::Corrupt(format!("OPAQUE record: {e}")))?,
+        ),
+        None => None,
+    };
+    let started = ServerLogin::start(
+        &mut rand_core::OsRng,
+        &app.accounts.opaque,
+        password_file,
+        request,
+        name.as_bytes(),
+        ServerLoginParameters::default(),
+    )
+    .map_err(|_| Failure::malformed())?;
+    let mut state = record_hash.to_vec();
+    state.extend_from_slice(&started.state.serialize());
+    let ceremony = put_ceremony(&app.pool, "password-login", Some(&name), &state).await?;
+    Ok(Json(OpaqueStarted {
+        ceremony,
+        response: B64.encode(started.message.serialize()),
+    }))
+}
+
+pub async fn password_login_finish(
+    State(app): State<Arc<App>>,
+    Json(body): Json<PasswordLoginFinish>,
+) -> Result<Json<SessionBody>, Failure> {
+    let device = device_key(body.device_key.as_deref())?;
+    let (name, state) = take_ceremony(&app.pool, "password-login", &body.ceremony).await?;
+    let name =
+        name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
+    let (record_hash, state) = state
+        .split_at_checked(32)
+        .ok_or_else(|| ServerError::Corrupt("password ceremony too short".into()))?;
+    let state = ServerLogin::<Suite>::deserialize(state)
+        .map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let finalization =
+        CredentialFinalization::<Suite>::deserialize(&decode_b64(&body.finalization)?)
+            .map_err(|_| Failure::malformed())?;
+    state
+        .finish(finalization, ServerLoginParameters::default())
+        .map_err(|_| Failure::sign_in_failed())?;
+    // The record the exchange ran against must still be the account's (a
+    // dummy exchange for an unknown name cannot finish, but check anyway);
+    // locked, so a key change commits wholly before or after this session.
+    let mut tx = app.pool.begin().await?;
+    let record: Option<Option<Vec<u8>>> =
+        sqlx::query_scalar("SELECT opaque_record FROM home_accounts WHERE name = $1 FOR SHARE")
+            .bind(&name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match record {
+        Some(Some(r)) if Sha256::digest(&r).as_slice() == record_hash => {}
+        _ => return Err(Failure::sign_in_failed()),
+    }
+    let token = new_session(&mut tx, &name, device).await?;
+    tx.commit().await?;
+    Ok(Json(SessionBody { token, name }))
+}
+
+// -- Signed-in account -----------------------------------------------------
+
+/// The community an invite leads to, for the invite page. The code goes
+/// in the body, never the URL, so access logs don't hold it.
+pub async fn invite_preview(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<InviteCode>,
+) -> Result<Json<InvitePreview>, Failure> {
+    limit(&app, peer, &headers)?;
+    let code_hash = invite_code_hash(&decode_b64(&body.invite_code)?);
+    match app
+        .community
+        .preview_invite(&code_hash, now_seconds())
+        .await
+    {
+        Ok(p) => Ok(Json(InvitePreview {
+            name: p.name,
+            member_count: p.member_count,
+        })),
+        Err(error) => Err(Failure {
+            status: StatusCode::FORBIDDEN,
+            error,
+            cause: String::new(),
+        }),
+    }
+}
+
+/// The browser's check before another origin posts an invite code here:
+/// any origin may, with a JSON body and no credentials.
+pub async fn invite_preflight() -> impl IntoResponse {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "POST"),
+            (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type"),
+            (header::ACCESS_CONTROL_MAX_AGE, "86400"),
+        ],
+    )
+}
+
+/// Lets a page on any origin read the response. Only for answers that
+/// carry nothing about the caller: no cookie or token reaches them.
+pub async fn any_origin(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response
+}
+
+/// An API path this server doesn't serve.
+pub async fn unknown_path() -> Failure {
+    Failure::new(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "This server has no such API. Update the app and try again.",
+    )
+}
+
+pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Me>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let key: Vec<u8> = sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&app.pool)
+        .await?;
+    Ok(Json(Me {
+        name,
+        identity_key: B64.encode(key),
+    }))
+}
+
+pub async fn sign_out(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Failure> {
+    signed_in(&app.pool, &headers).await?;
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|t| B64.decode(t).ok())
+        .ok_or_else(Failure::not_signed_in)?;
+    sqlx::query("DELETE FROM account_sessions WHERE token_hash = $1")
+        .bind(Sha256::digest(&token).as_slice())
+        .execute(&app.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn vault_list(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<VaultItems>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let rows: Vec<(String, Vec<u8>, i64)> = sqlx::query_as(
+        "SELECT item, ciphertext, version FROM vault_items WHERE name = $1 ORDER BY item",
+    )
+    .bind(&name)
+    .fetch_all(&app.pool)
+    .await?;
+    let items = rows
+        .into_iter()
+        .map(|(item, ciphertext, version)| VaultItem {
+            item,
+            ciphertext: B64.encode(ciphertext),
+            version,
+        })
+        .collect();
+    Ok(Json(VaultItems { items }))
+}
+
+pub async fn vault_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(item): Path<String>,
+    Json(body): Json<VaultPut>,
+) -> Result<Response, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let item = check_item(&item)?;
+    let ciphertext = decode_b64(&body.ciphertext)?;
+    if ciphertext.len() > MAX_ITEM_BYTES {
+        return Err(Failure::bad_request("A vault item holds at most 256 KiB."));
+    }
+    let mut tx = app.pool.begin().await?;
+    // The account's row is locked, so concurrent creates cannot pass the cap.
+    lock_account(&mut tx, &name, &headers).await?;
+    let others: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items
+         WHERE name = $1 AND item <> $2",
+    )
+    .bind(&name)
+    .bind(&item)
+    .fetch_one(&mut *tx)
+    .await?;
+    let total: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items WHERE name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    // A write that doesn't grow the vault is taken even past the cap.
+    let after = others as usize + ciphertext.len();
+    if after > MAX_VAULT_BYTES && after > total as usize {
+        return Err(Failure::bad_request("The vault is full."));
+    }
+    let written: Option<i64> = if body.version == 0 {
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vault_items WHERE name = $1")
+            .bind(&name)
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= MAX_ITEMS {
+            return Err(Failure::bad_request("The vault is full."));
+        }
+        sqlx::query_scalar(
+            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)
+             ON CONFLICT DO NOTHING RETURNING version",
+        )
+        .bind(&name)
+        .bind(&item)
+        .bind(&ciphertext)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "UPDATE vault_items SET ciphertext = $3, version = version + 1
+             WHERE name = $1 AND item = $2 AND version = $4 RETURNING version",
+        )
+        .bind(&name)
+        .bind(&item)
+        .bind(&ciphertext)
+        .bind(body.version)
+        .fetch_optional(&mut *tx)
+        .await?
+    };
+    if let Some(version) = written {
+        tx.commit().await?;
+        return Ok(Json(VaultPutResult { version }).into_response());
+    }
+    let current: Option<(Vec<u8>, i64)> =
+        sqlx::query_as("SELECT ciphertext, version FROM vault_items WHERE name = $1 AND item = $2")
+            .bind(&name)
+            .bind(&item)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let conflict = Conflict {
+        code: code_name(ErrorCode::StaleHead),
+        message: "This changed on another device. The app will merge and save again.".into(),
+        current: current.map(|(c, version)| VaultItem {
+            item: item.clone(),
+            ciphertext: B64.encode(c),
+            version,
+        }),
+    };
+    Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct SessionRequest {
+    /// The linked device's public key, base64url.
+    pub device_key: String,
+}
+
+/// `POST /v1/account/sessions`: a signed-in device asks for a session for
+/// a device it is linking, naming that device so removing it ends the
+/// session. The token goes to the new device sealed, through the link
+/// relay.
+pub async fn session_for_device(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SessionRequest>,
+) -> Result<Json<SessionBody>, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let device = device_key(Some(&body.device_key))?;
+    let mut tx = app.pool.begin().await?;
+    // Under the account's lock, so a key change or removal that ended the
+    // asking session meanwhile refuses this.
+    lock_account(&mut tx, &name, &headers).await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let known =
+        KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    if device.is_some_and(|d| known.document().revoked.contains(&d)) {
+        return Err(Failure::bad_request(
+            "That device was removed from this account.",
+        ));
+    }
+    // A device being linked is new: a session naming a listed device would
+    // outlive the removal of the device that asked for it.
+    if device.is_some_and(|d| known.document().devices.iter().any(|x| x.device_key == d)) {
+        return Err(Failure::bad_request(
+            "That device is already on this account.",
+        ));
+    }
+    let token = new_session(&mut tx, &name, device).await?;
+    tx.commit().await?;
+    Ok(Json(SessionBody { token, name }))
+}
+
+/// `PUT /v1/account/identity`: stores a new version of the account's own
+/// identity document. It must verify and keep the stored identity key and
+/// recovery key (else 403) and address (else 400; a move lifts this), and
+/// be exactly one version above the stored document (else 409 with the
+/// stored one, for the device to apply its change to and send again).
+pub async fn identity_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<IdentityPut>,
+) -> Result<Response, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let presented =
+        Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1 FOR UPDATE OF i",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored_signed =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let mut known = KnownIdentity::first_seen(&stored_signed)
+        .map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let current = known.document().clone();
+    match known.offer_document(&presented) {
+        Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
+        Err(
+            IdentityError::NotCurrentIdentity
+            | IdentityError::RecoveryMismatch
+            | IdentityError::Disputed,
+        ) => {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotPermitted,
+                "This document isn't this account's identity, or changes its recovery key.",
+            ));
+        }
+        Err(_) => return Err(Failure::malformed()),
+    }
+    let document = identity::verify_document(&presented).map_err(|_| Failure::malformed())?;
+    // A document may name another server: the identity moved its home
+    // there, and its devices here send the moved document so this server
+    // serves it. One naming this server names this account.
+    let own = format!("{name}@{}", app.config.domain);
+    if *document.address.host() == app.config.domain && document.address.to_string() != own {
+        return Err(Failure::bad_request(&format!(
+            "The identity document must name {own}, or the server your account moved to."
+        )));
+    }
+    if document.version != current.version + 1 {
+        let conflict = IdentityConflict {
+            code: code_name(ErrorCode::StaleHead),
+            message:
+                "Your account changed on another device. The app will apply this change again."
+                    .into(),
+            current: B64.encode(&stored),
+        };
+        return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
+    }
+    sqlx::query(
+        "UPDATE identities SET document = $2, version = $3, address = $4, updated_at = now()
+         WHERE identity_key = $1",
+    )
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(presented.encode_to_vec())
+    .bind(document.version as i64)
+    .bind(document.address.to_string())
+    .execute(&mut *tx)
+    .await?;
+    // A removal ends the removed devices' sessions here, and every other
+    // session that names no device the document lists (none, or one
+    // being linked or signing in), since any of them could have come
+    // from the removed one's, except the one asking: a device removing
+    // another is not it. A link or sign-in under way starts again.
+    let revoked: Vec<Vec<u8>> = document
+        .revoked
+        .difference(&current.revoked)
+        .map(|k| k.to_vec())
+        .collect();
+    if !revoked.is_empty() {
+        let listed: Vec<Vec<u8>> = document
+            .devices
+            .iter()
+            .map(|d| d.device_key.to_vec())
+            .collect();
+        sqlx::query(
+            "DELETE FROM account_sessions
+             WHERE name = $1
+               AND (device_key = ANY($2)
+                    OR (token_hash <> $3 AND (device_key IS NULL OR NOT device_key = ANY($4))))",
+        )
+        .bind(&name)
+        .bind(&revoked)
+        .bind(bearer_hash(&headers)?)
+        .bind(&listed)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// -- Changing keys -----------------------------------------------------------
+
+/// Starts a key change: the new passkey's creation options when
+/// `display_name` is given, and OPAQUE's registration response when
+/// `password_request` is. At least one is needed, since the change
+/// replaces every way into the account with these.
+#[derive(Deserialize, Serialize, Debug, Default)]
+pub struct RotateStart {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub password_request: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RotateStarted {
+    pub ceremony: String,
+    #[serde(default)]
+    pub passkey: Option<CreationChallengeResponse>,
+    #[serde(default)]
+    pub password_response: Option<String>,
+}
+
+/// Finishes a key change. `statement` is the `RotationStatement` signed
+/// by the account's recovery key, `document` the new identity's first
+/// document (listing only the device making the change), and `vault` every
+/// vault item again, under the new vault key: it replaces the whole vault.
+/// The credentials are those the start asked for, each one present exactly
+/// when it was asked for.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct RotateFinish {
+    pub ceremony: String,
+    #[serde(default)]
+    pub credential: Option<RegisterPublicKeyCredential>,
+    #[serde(default)]
+    pub upload: Option<String>,
+    pub statement: String,
+    pub document: String,
+    pub vault: Vec<VaultWrite>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRotation {
+    name: String,
+    user_handle: Uuid,
+    passkey: Option<PasskeyRegistration>,
+    password: bool,
+}
+
+/// The largest key-change request: the whole vault travels in it.
+pub const MAX_ROTATE_BYTES: usize = 8 * 1024 * 1024;
+
+/// `POST /v1/account/rotate/start` (session required).
+pub async fn rotate_start(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<RotateStart>,
+) -> Result<Json<RotateStarted>, Failure> {
+    limit(&app, peer, &headers)?;
+    let name = signed_in(&app.pool, &headers).await?;
+    if body.display_name.is_none() && body.password_request.is_none() {
+        return Err(Failure::bad_request(
+            "Make a new passkey or a new password to change keys.",
+        ));
+    }
+    // A new user handle, so the old passkeys name no account here even
+    // where a provider still offers them.
+    let user_handle = Uuid::from_bytes(random_bytes());
+    let mut options = None;
+    let mut state = None;
+    if let Some(display_name) = &body.display_name {
+        let (started, registration) =
+            start_discoverable_registration(&app, user_handle, &name, display_name)?;
+        options = Some(started);
+        state = Some(registration);
+    }
+    let password_response = match &body.password_request {
+        Some(request) => {
+            let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(request)?)
+                .map_err(|_| Failure::malformed())?;
+            let started =
+                ServerRegistration::<Suite>::start(&app.accounts.opaque, request, name.as_bytes())
+                    .map_err(|_| Failure::malformed())?;
+            Some(B64.encode(started.message.serialize()))
+        }
+        None => None,
+    };
+    let pending = PendingRotation {
+        name: name.clone(),
+        user_handle,
+        passkey: state,
+        password: password_response.is_some(),
+    };
+    let pending = serde_json::to_vec(&pending).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let ceremony = put_ceremony(&app.pool, "rotate", Some(&name), &pending).await?;
+    Ok(Json(RotateStarted {
+        ceremony,
+        passkey: options,
+        password_response,
+    }))
+}
+
+fn not_recovery_key() -> Failure {
+    Failure::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::NotPermitted,
+        "That isn't this account's recovery key.",
+    )
+}
+
+/// `POST /v1/account/rotate/finish` (session required, by the account that
+/// started the ceremony). In one transaction: stores the new identity's
+/// document and moves the account to it, replaces every passkey and the
+/// password with the new credentials, replaces the vault, and deletes
+/// every other session. The asking session stays, naming the new device.
+pub async fn rotate_finish(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<RotateFinish>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let asking = bearer_hash(&headers)?;
+    let statement = Signed::decode(decode_b64(&body.statement)?.as_slice())
+        .map_err(|_| Failure::malformed())?;
+    let presented =
+        Signed::decode(decode_b64(&body.document)?.as_slice()).map_err(|_| Failure::malformed())?;
+    let items = parse_vault(&body.vault)?;
+    let (owner, state) = take_ceremony(&app.pool, "rotate", &body.ceremony).await?;
+    if owner.as_deref() != Some(name.as_str()) {
+        return Err(Failure::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::NotFound,
+            "This sign-in took too long. Start again.",
+        ));
+    }
+    let pending: PendingRotation =
+        serde_json::from_slice(&state).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let passkey = match (&pending.passkey, &body.credential) {
+        (Some(state), Some(credential)) => Some(
+            app.accounts
+                .webauthn
+                .finish_passkey_registration(credential, state)
+                .map_err(|_| Failure::sign_in_failed())?,
+        ),
+        (None, None) => None,
+        _ => {
+            return Err(Failure::bad_request(
+                "Send the credentials the change began with.",
+            ));
+        }
+    };
+    let record = match (pending.password, &body.upload) {
+        (true, Some(upload)) => {
+            let upload = RegistrationUpload::<Suite>::deserialize(&decode_b64(upload)?)
+                .map_err(|_| Failure::malformed())?;
+            Some(
+                ServerRegistration::<Suite>::finish(upload)
+                    .serialize()
+                    .to_vec(),
+            )
+        }
+        (false, None) => None,
+        _ => {
+            return Err(Failure::bad_request(
+                "Send the credentials the change began with.",
+            ));
+        }
+    };
+
+    let mut tx = app.pool.begin().await?;
+    lock_account(&mut tx, &name, &headers).await?;
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1 FOR UPDATE OF i",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let mut known =
+        KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let current = known.document().clone();
+    // Only the recovery key the stored document pins can move the identity,
+    // and only away from the key the account has now (`offer_rotation`
+    // refuses any other old key).
+    match known.offer_rotation(&statement) {
+        Ok(identity::Change::Rotated { .. }) => {}
+        _ => return Err(not_recovery_key()),
+    }
+    if known.offer_document(&presented).is_err() {
+        return Err(Failure::bad_request(
+            "The new document must be signed by the new key and keep the recovery key.",
+        ));
+    }
+    let document = known.document().clone();
+    if document.address != current.address {
+        return Err(Failure::bad_request(&format!(
+            "The identity document must name {}.",
+            current.address
+        )));
+    }
+    let [device] = document.devices.as_slice() else {
+        return Err(Failure::bad_request(
+            "The new document lists only the device changing keys.",
+        ));
+    };
+    let device = device.device_key;
+    let taken: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
+            .bind(document.identity_key.as_bytes().as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+    if taken {
+        return Err(Failure::bad_request("Make new keys and try again."));
+    }
+    crate::identity::store(&mut *tx, &document, &presented).await?;
+    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
+        .bind(current.identity_key.as_bytes().as_slice())
+        .bind(statement.encode_to_vec())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE home_accounts SET identity_key = $2, user_handle = $3, opaque_record = $4
+         WHERE name = $1",
+    )
+    .bind(&name)
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(pending.user_handle.as_bytes().as_slice())
+    .bind(record)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM passkeys WHERE name = $1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(passkey) = &passkey {
+        insert_passkey(&mut tx, &name, passkey).await?;
+    }
+    sqlx::query("DELETE FROM vault_items WHERE name = $1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    for (item, ciphertext) in items {
+        sqlx::query(
+            "INSERT INTO vault_items (name, item, ciphertext, version) VALUES ($1, $2, $3, 1)",
+        )
+        .bind(&name)
+        .bind(item)
+        .bind(ciphertext)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Sign-ins and key changes under way began with the old credentials.
+    sqlx::query("DELETE FROM ceremonies WHERE name = $1")
+        .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND token_hash <> $2")
+        .bind(&name)
+        .bind(&asking)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE account_sessions SET device_key = $2 WHERE token_hash = $1")
+        .bind(&asking)
+        .bind(device.to_vec())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// -- Public identity documents --------------------------------------------
+
+/// `GET /.well-known/comvoip/rotation/{key}`: the statement that moved the
+/// identity key `key` (unpadded base64url) of an account here to another,
+/// as protobuf bytes, signed by that identity's recovery key. A device of
+/// the old key checks it against the recovery key its own document pins.
+/// Any site may read it.
+pub async fn rotation_statement(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
+    let Ok(key) = B64.decode(&key) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let statement: Result<Option<Vec<u8>>, sqlx::Error> =
+        sqlx::query_scalar("SELECT statement FROM identity_rotations WHERE old_identity_key = $1")
+            .bind(key)
+            .fetch_optional(&app.pool)
+            .await;
+    match statement {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/x-protobuf")],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => Failure::from(e).into_response(),
+    }
+}
+
+/// `GET /.well-known/comvoip/id/{name}`: the newest identity document of a
+/// user whose home is this server, as protobuf bytes. Any site may read it.
+pub async fn identity_document(State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    // Names are stored lowercase; one that cannot exist is simply not found.
+    let name = address::parse_name(&name).unwrap_or_default();
+    let document: Result<Option<Vec<u8>>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i ON i.identity_key = a.identity_key
+         WHERE a.name = $1",
+    )
+    .bind(&name)
+    .fetch_optional(&app.pool)
+    .await;
+    match document {
+        Ok(Some(bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/x-protobuf"),
+                (header::CACHE_CONTROL, "max-age=300"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => Failure::from(e).into_response(),
+    }
+}

@@ -1,0 +1,203 @@
+//! Device login and the identity documents this server holds.
+
+use comvoip_core::identity::{self, Document, IdentityError, KnownIdentity};
+use comvoip_core::keys::{PublicKey, Purpose};
+use comvoip_proto::Message;
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use sqlx::PgPool;
+
+use crate::error::{ApiError, ServerError};
+
+/// A device that proved it holds a key certified by an identity.
+#[derive(Clone, Debug)]
+pub struct Session {
+    pub identity: PublicKey,
+    pub device: PublicKey,
+}
+
+fn bad_signature() -> ApiError {
+    ApiError::new(
+        ErrorCode::BadSignature,
+        "This device's sign-in could not be verified. Sign in again on this device.",
+    )
+}
+
+/// Checks a login: the document verifies, the device signed this server's
+/// challenge, and the newest document this server knows still lists the
+/// device. `known` is what the community log knows of the identity, if it
+/// is a member, since its log can carry newer recovery changes.
+pub async fn login(
+    pool: &PgPool,
+    server_name: &str,
+    nonce: &[u8],
+    auth: &pb::Auth,
+    known: Option<KnownIdentity>,
+) -> Result<Session, LoginError> {
+    let presented = auth
+        .identity_document
+        .as_ref()
+        .ok_or(LoginError::Api(ApiError::malformed()))?;
+    let device = PublicKey::from_bytes(&auth.device_key)
+        .map_err(|_| LoginError::Api(ApiError::malformed()))?;
+    let signed = auth
+        .challenge_signature
+        .as_ref()
+        .ok_or(LoginError::Api(ApiError::malformed()))?;
+    let body = device
+        .verify(Purpose::LoginChallenge, signed)
+        .map_err(|_| LoginError::Api(bad_signature()))?;
+    let challenge =
+        pb::LoginChallenge::decode(body).map_err(|_| LoginError::Api(ApiError::malformed()))?;
+    if challenge.nonce != nonce || challenge.server_name != server_name {
+        return Err(LoginError::Api(bad_signature()));
+    }
+    let (document, _) = accept_document(pool, presented, known).await?;
+    match document.device(&device) {
+        Ok(_) => Ok(Session {
+            identity: document.identity_key,
+            device,
+        }),
+        Err(_) => Err(LoginError::Api(ApiError::new(
+            ErrorCode::DeviceRevoked,
+            "This device was removed from your account. Sign in again to add it back.",
+        ))),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    #[error("{0:?}")]
+    Api(ApiError),
+    #[error(transparent)]
+    Server(#[from] ServerError),
+}
+
+impl From<sqlx::Error> for LoginError {
+    fn from(e: sqlx::Error) -> Self {
+        LoginError::Server(e.into())
+    }
+}
+
+/// Stores a member's own newer document. Returns it when it changed what
+/// is stored, so members can be told; an unchanged or older one returns
+/// `None`.
+pub async fn publish(
+    pool: &PgPool,
+    publisher: &PublicKey,
+    presented: &Signed,
+    known: KnownIdentity,
+) -> Result<Option<Signed>, LoginError> {
+    let document =
+        identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    if document.identity_key != *publisher {
+        return Err(LoginError::Api(ApiError::new(
+            ErrorCode::NotPermitted,
+            "You can only publish your own identity.",
+        )));
+    }
+    let (_, changed) = accept_document(pool, presented, Some(known)).await?;
+    Ok(changed)
+}
+
+/// Verifies a presented document against what is known of its identity and
+/// stores it if it is newer. Returns the newest document known, which may
+/// be the stored one when the presented one is older, and the signed
+/// document if storing it changed the stored row.
+pub async fn accept_document(
+    pool: &PgPool,
+    presented: &Signed,
+    known: Option<KnownIdentity>,
+) -> Result<(Document, Option<Signed>), LoginError> {
+    let document =
+        identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
+    let stored = stored_document(pool, &document.identity_key).await?;
+    let mut known = match (known, &stored) {
+        (Some(mut k), Some(s)) => {
+            // Either may be newer; the community's view pins the recovery key.
+            let _ = k.offer_document(s);
+            k
+        }
+        (Some(k), None) => k,
+        (None, Some(s)) => {
+            KnownIdentity::first_seen(s).map_err(|e| ServerError::Corrupt(e.to_string()))?
+        }
+        (None, None) => {
+            KnownIdentity::first_seen(presented).map_err(|_| LoginError::Api(bad_signature()))?
+        }
+    };
+    match known.offer_document(presented) {
+        Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
+        Err(IdentityError::Disputed) => {
+            return Err(LoginError::Api(ApiError::new(
+                ErrorCode::NotPermitted,
+                "This identity is disputed: two people hold its recovery key. Create a new identity, then ask to be invited again.",
+            )));
+        }
+        Err(_) => {
+            return Err(LoginError::Api(ApiError::new(
+                ErrorCode::BadSignature,
+                "This identity's keys changed without a signed recovery statement. Use your recovery key to sign in again.",
+            )));
+        }
+    }
+    let newest = known.document().clone();
+    if newest.identity_key != document.identity_key {
+        // The identity rotated away from the presented key.
+        return Err(LoginError::Api(bad_signature()));
+    }
+    // Store the newest document whose signed bytes are at hand. When the
+    // community's copy is newer than both, its log already holds it.
+    let newest_signed = if newest.digest == document.digest {
+        Some(presented.clone())
+    } else {
+        stored.filter(|s| identity::verify_document(s).is_ok_and(|d| d.digest == newest.digest))
+    };
+    let mut changed = None;
+    if let Some(signed) = newest_signed
+        && store(pool, &newest, &signed).await?
+    {
+        changed = Some(signed);
+    }
+    Ok((newest, changed))
+}
+
+async fn stored_document(
+    pool: &PgPool,
+    identity_key: &PublicKey,
+) -> Result<Option<Signed>, ServerError> {
+    let row: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT document FROM identities WHERE identity_key = $1")
+            .bind(identity_key.as_bytes().as_slice())
+            .fetch_optional(pool)
+            .await?;
+    row.map(|bytes| {
+        Signed::decode(bytes.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))
+    })
+    .transpose()
+}
+
+/// Stores a document unless a newer version is already stored. Returns
+/// whether the stored row changed.
+pub(crate) async fn store(
+    db: impl sqlx::PgExecutor<'_>,
+    document: &Document,
+    signed: &Signed,
+) -> Result<bool, ServerError> {
+    let changed = sqlx::query(
+        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (identity_key) DO UPDATE
+           SET document = EXCLUDED.document, version = EXCLUDED.version,
+               recovery_key = EXCLUDED.recovery_key, address = EXCLUDED.address, updated_at = now()
+         WHERE identities.version < EXCLUDED.version OR identities.recovery_key <> EXCLUDED.recovery_key",
+    )
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(signed.encode_to_vec())
+    .bind(document.version as i64)
+    .bind(document.recovery.sign_key.as_bytes().as_slice())
+    .bind(document.address.to_string())
+    .execute(db)
+    .await?
+    .rows_affected();
+    Ok(changed > 0)
+}

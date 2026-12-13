@@ -1,0 +1,3421 @@
+use super::*;
+use crate::address::Address;
+use crate::community::{Applied, sign_entry};
+use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+use comvoip_proto::v1::community_entry::Change;
+
+/// A person with one device.
+struct Person {
+    identity: SigningKey,
+    device_seed: [u8; 32],
+    certificate: Signed,
+    recovery: RecoveryKey,
+}
+
+impl Person {
+    fn new() -> Self {
+        let identity = SigningKey::generate();
+        let device = SigningKey::generate();
+        let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
+        Self {
+            identity,
+            device_seed: device.to_seed(),
+            certificate,
+            recovery: RecoveryKey::generate(),
+        }
+    }
+
+    fn id(&self) -> PublicKey {
+        self.identity.public()
+    }
+
+    fn device_key(&self) -> PublicKey {
+        SigningKey::from_seed(&self.device_seed).public()
+    }
+
+    fn device(&self) -> Device {
+        Device::new(
+            SigningKey::from_seed(&self.device_seed),
+            self.certificate.clone(),
+        )
+        .unwrap()
+    }
+
+    fn document(&self) -> Signed {
+        sign_document(
+            &self.identity,
+            &DocumentContent {
+                recovery: self.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![self.certificate.clone()],
+                revoked: vec![],
+                version: 1,
+            },
+        )
+    }
+}
+
+struct Log {
+    state: Community,
+    time: u64,
+}
+
+impl Log {
+    fn found(owner: &Person) -> Self {
+        let change = Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(owner.document()),
+            ..Default::default()
+        });
+        let first = sign_entry(&owner.identity, 0, None, 1000, change);
+        let (state, _) = Community::found(&first).unwrap();
+        Log { state, time: 1000 }
+    }
+
+    fn by(&mut self, author: &Person, change: Change) -> Applied {
+        self.time += 10;
+        let signed = sign_entry(
+            &author.identity,
+            self.state.head_sequence + 1,
+            Some(self.state.head_hash),
+            self.time,
+            change,
+        );
+        self.state.apply(&signed).unwrap()
+    }
+
+    /// Whether the log would take `change` by `author` next.
+    fn accepts(&self, author: &Person, change: &Change) -> bool {
+        let signed = sign_entry(
+            &author.identity,
+            self.state.head_sequence + 1,
+            Some(self.state.head_hash),
+            self.time + 10,
+            change.clone(),
+        );
+        self.state.clone().apply(&signed).is_ok()
+    }
+
+    fn admit(&mut self, owner: &Person, person: &Person) {
+        let code = person.id().to_vec();
+        self.by(
+            owner,
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: crate::community::invite_code_hash(&code).to_vec(),
+                expires_at: 0,
+                max_uses: 0,
+                ..Default::default()
+            }),
+        );
+        self.by(
+            person,
+            Change::Join(pb::Join {
+                invite_code: code,
+                identity_document: Some(person.document()),
+            }),
+        );
+    }
+
+    /// The id of a new text channel.
+    fn channel(&mut self, owner: &Person) -> Id {
+        self.by(
+            owner,
+            Change::CreateChannel(pb::CreateChannel {
+                kind: pb::ChannelKind::Text as i32,
+                name: "general".into(),
+                category: 0,
+                topic: String::new(),
+                position: 0,
+            }),
+        );
+        *self.state.channels.keys().max().unwrap()
+    }
+
+    fn readers(&self, channel: Id) -> Readers {
+        Readers::of_channel(&self.state, channel, &|_| None)
+    }
+}
+
+fn text(body: &str) -> pb::Content {
+    pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: body.into(),
+            reply_to: vec![],
+            attachments: vec![],
+        })),
+    }
+}
+
+fn body(opened: &Opened) -> &str {
+    match &opened.content.kind {
+        Some(pb::content::Kind::Text(t)) => &t.body,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+fn deny_everyone(channel: Id, deny: Permissions) -> Change {
+    Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(channel)),
+        subject: Some(pb::set_overwrite::Subject::Role(crate::community::EVERYONE)),
+        allow: 0,
+        deny: deny.0,
+    })
+}
+
+/// A channel group of the owner and `others`, each joined from the
+/// owner's welcome; returns the owner's group and theirs.
+fn group_of(
+    owner: &Person,
+    others: &[&Person],
+    readers: &Readers,
+) -> (Device, Group, Vec<(Device, Group)>) {
+    let owner_device = owner.device();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
+    let devices: Vec<Device> = others.iter().map(|p| p.device()).collect();
+    let packages: BTreeMap<PublicKey, Vec<u8>> = devices
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let Some(commit) = owner_device
+        .reconcile(&mut group, readers, &|d| packages.get(d).cloned(), false)
+        .unwrap()
+    else {
+        assert!(others.is_empty(), "a commit adding the others");
+        return (owner_device, group, vec![]);
+    };
+    group.merge_own_commit(&owner_device).unwrap();
+    let joined = devices
+        .into_iter()
+        .map(|d| {
+            let g = d
+                .join_at(
+                    commit.welcome.as_ref().unwrap(),
+                    commit.tree.as_deref().unwrap(),
+                    commit_head_hint(&commit.commit),
+                    |_| Ok(readers.clone()),
+                )
+                .unwrap();
+            (d, g)
+        })
+        .collect();
+    (owner_device, group, joined)
+}
+
+// -- Readers ------------------------------------------------------------------
+
+#[test]
+fn readers_are_the_devices_of_members_who_may_view_and_history_needs_its_permission() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    assert_eq!(readers.devices.len(), 3);
+    assert_eq!(readers.devices[&bob.device_key()], bob.id());
+    assert_eq!(readers.history.len(), 3);
+    assert_eq!(readers.head, Head::of(&log.state));
+
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    assert_eq!(readers.devices.len(), 3);
+    assert_eq!(readers.history, BTreeSet::from([owner.id()]));
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: carol.id().to_vec(),
+        }),
+    );
+    let readers = log.readers(channel);
+    assert!(!readers.devices.contains_key(&carol.device_key()));
+
+    // A newer document's devices replace the joined one's.
+    let replacement = SigningKey::generate().public();
+    let readers = Readers::of_channel(&log.state, channel, &|id| {
+        (*id == bob.id()).then(|| vec![replacement])
+    });
+    assert_eq!(readers.devices.get(&replacement), Some(&bob.id()));
+    assert!(!readers.devices.contains_key(&bob.device_key()));
+}
+
+#[test]
+fn a_device_a_newer_logged_document_lists_as_revoked_is_no_reader_though_certified() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let phone = SigningKey::generate().public();
+    let certificate = issue_device_certificate(&bob.identity, phone, "Phone", 2);
+    let listing = crate::identity::next_document(&bob.identity, &bob.document(), |c| {
+        crate::identity::add_device(c, &certificate)
+    })
+    .unwrap();
+    let update = |document: &Signed| {
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document.clone()),
+        })
+    };
+    log.by(&bob, update(&listing));
+    assert_eq!(log.readers(channel).devices.get(&phone), Some(&bob.id()));
+
+    // The revoked list alone rules: this document keeps the phone's
+    // certificate, which revoking a device drops as well.
+    let revoking =
+        crate::identity::next_document(&bob.identity, &listing, |c| c.revoked.push(phone)).unwrap();
+    log.by(&bob, update(&revoking));
+    let readers = log.readers(channel);
+    assert!(
+        !readers.devices.contains_key(&phone),
+        "the removed device reads no more"
+    );
+    assert_eq!(readers.devices.get(&bob.device_key()), Some(&bob.id()));
+}
+
+// -- Groups -------------------------------------------------------------------
+
+#[test]
+fn members_added_by_the_log_exchange_messages_signed_by_their_devices() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    assert_eq!(owner_group.epoch(), bob_group.epoch());
+    assert_eq!(bob_group.head(), Some(readers.head));
+    assert_eq!(bob_group.members().len(), 2);
+
+    let sealed = owner_device
+        .seal(&owner_group, text("hi bob"), None, 5000)
+        .unwrap();
+    let opened = bob_group.open(&sealed).unwrap();
+    assert_eq!(body(&opened), "hi bob");
+    assert_eq!(
+        (opened.identity, opened.device),
+        (owner.id(), owner.device_key())
+    );
+    assert_eq!(opened.sent_at, 5000);
+
+    let reply = bob_device.seal(&bob_group, text("hi"), None, 5001).unwrap();
+    assert_eq!(owner_group.open(&reply).unwrap().identity, bob.id());
+
+    // A group with nothing to change makes no commit.
+    let mut owner_group = owner_group;
+    assert!(
+        owner_device
+            .reconcile(&mut owner_group, &readers, &|_| None, false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_welcome_listing_a_device_the_log_does_not_entitle_is_refused() {
+    let (owner, bob, mallory) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    // The owner's device adds a stranger by claiming readers the log
+    // does not give.
+    let mut forged = log.readers(channel);
+    forged.devices.insert(mallory.device_key(), mallory.id());
+    let owner_device = owner.device();
+    let mut group = owner_device.create_group(1, 0, forged.head).unwrap();
+    let (bob_device, mallory_device) = (bob.device(), mallory.device());
+    let packages = BTreeMap::from([
+        (bob.device_key(), bob_device.key_package().unwrap()),
+        (mallory.device_key(), mallory_device.key_package().unwrap()),
+    ]);
+    let commit = owner_device
+        .reconcile(&mut group, &forged, &|d| packages.get(d).cloned(), false)
+        .unwrap()
+        .unwrap();
+    let honest = log.readers(channel);
+    let refused = bob_device.join_at(
+        commit.welcome.as_ref().unwrap(),
+        commit.tree.as_deref().unwrap(),
+        commit_head_hint(&commit.commit),
+        |_| Ok(honest.clone()),
+    );
+    assert_eq!(refused.err(), Some(EncryptionError::NotEntitled));
+}
+
+#[test]
+fn a_welcome_at_a_head_this_device_has_not_replayed_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    // Bob's replay is one entry behind and answers for its own head.
+    let mut behind = readers.clone();
+    behind.head.sequence -= 1;
+    let refused = bob_device.join_at(
+        commit.welcome.as_ref().unwrap(),
+        commit.tree.as_deref().unwrap(),
+        commit_head_hint(&commit.commit),
+        |_| Ok(behind.clone()),
+    );
+    assert_eq!(refused.err(), Some(EncryptionError::UnknownHead));
+}
+
+#[test]
+fn a_commit_adding_a_device_the_receivers_replay_does_not_entitle_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let epoch = bob_group.epoch();
+
+    // The owner's device claims carol may read, though the log says not.
+    let mut forged = readers.clone();
+    forged.devices.insert(carol.device_key(), carol.id());
+    let package = carol.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &forged, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    let refused =
+        bob_device.process_commit(&mut bob_group, &commit.commit, |_| Ok(readers.clone()));
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+    assert_eq!(bob_group.epoch(), epoch);
+}
+
+#[test]
+fn a_removed_device_reads_nothing_sealed_after_its_removal() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    assert!(commit.welcome.is_none());
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    // Bob's own replay may lag; he applies his removal either way.
+    bob_device
+        .process_commit(&mut bob_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    assert!(!bob_group.is_active());
+    assert_eq!(owner_group.members().len(), 2);
+    assert_eq!(carol_group.head(), Some(after.head));
+
+    let secret = owner_device
+        .seal(&owner_group, text("after bob"), None, 6000)
+        .unwrap();
+    assert_eq!(body(&carol_group.open(&secret).unwrap()), "after bob");
+    assert_eq!(
+        bob_group.open(&secret).unwrap_err(),
+        EncryptionError::NoEpochKey(owner_group.epoch())
+    );
+}
+
+#[test]
+fn a_commit_that_keeps_a_device_the_log_removed_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    // The owner's device commits the new head but keeps bob.
+    let mut stale = after.clone();
+    stale.devices.insert(bob.device_key(), bob.id());
+    let commit = owner_device
+        .reconcile(&mut owner_group, &stale, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    let refused =
+        carol_device.process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()));
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+}
+
+// -- Messages -----------------------------------------------------------------
+
+#[test]
+fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (_, bob_group) = joined.pop().unwrap();
+    let sealed = owner_device.seal(&owner_group, text("x"), None, 1).unwrap();
+
+    let mut changed = pb::Envelope::decode(sealed.as_slice()).unwrap();
+    *changed.ciphertext.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        bob_group.open(&changed.encode_to_vec()).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+
+    let mut other_group = pb::Envelope::decode(sealed.as_slice()).unwrap();
+    other_group.group_id = 2u64.to_be_bytes().to_vec();
+    assert_eq!(
+        bob_group.open(&other_group.encode_to_vec()).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+
+    // A member who signs with their own device but presents another
+    // device's certificate is caught by the signature.
+    let epoch = owner_group.epoch();
+    let key = owner_group.epoch_keys()[&epoch];
+    let envelope = envelope_by(
+        &key,
+        &1u64.to_be_bytes(),
+        epoch,
+        &SigningKey::from_seed(&bob.device_seed),
+        &owner.certificate,
+        text("I am the owner"),
+    );
+    assert_eq!(
+        bob_group.open(&envelope).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+}
+
+#[test]
+fn a_device_refuses_a_certificate_for_another_key_and_a_ciphertext_over_64_kib() {
+    let person = Person::new();
+    let other = SigningKey::generate();
+    assert_eq!(
+        Device::new(other, person.certificate.clone()).err(),
+        Some(EncryptionError::BadCredential)
+    );
+
+    let device = person.device();
+    let group = device
+        .create_group(
+            1,
+            0,
+            Head {
+                sequence: 0,
+                hash: [0; 32],
+            },
+        )
+        .unwrap();
+    // The largest text that seals fills the ciphertext limit exactly; one
+    // byte more is refused.
+    let ciphertext_len = |n: usize| {
+        device
+            .seal(&group, text(&"x".repeat(n)), None, 1)
+            .map(|e| pb::Envelope::decode(e.as_slice()).unwrap().ciphertext.len())
+    };
+    let largest = (0..MAX_CIPHERTEXT_BYTES)
+        .rev()
+        .find(|&n| ciphertext_len(n).is_ok())
+        .unwrap();
+    assert_eq!(ciphertext_len(largest), Ok(MAX_CIPHERTEXT_BYTES));
+    assert_eq!(ciphertext_len(largest + 1), Err(EncryptionError::TooLarge));
+}
+
+// -- History ------------------------------------------------------------------
+
+#[test]
+fn a_new_reader_entitled_to_history_gets_the_keyring_and_reads_older_messages() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[], &readers);
+    let before = owner_device
+        .seal(&owner_group, text("before bob"), None, 1)
+        .unwrap();
+
+    log.admit(&owner, &bob);
+    let after = log.readers(channel);
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let mut bob_group = bob_device
+        .join_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
+            |_| Ok(after.clone()),
+        )
+        .unwrap();
+    assert!(matches!(
+        bob_group.open(&before),
+        Err(EncryptionError::NoEpochKey(_))
+    ));
+
+    let (secret, ask) = bob_device.keyring_request();
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    // A request is not answered while the group lags the log.
+    assert_eq!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &after, after.head.sequence + 1)
+            .unwrap_err(),
+        EncryptionError::BehindLog
+    );
+    let answer = owner_device
+        .answer_keyring(&owner_group, &request, &after, after.head.sequence)
+        .unwrap();
+    let delivery = bob_group
+        .open(&owner_device.seal(&owner_group, answer, None, 3).unwrap())
+        .unwrap();
+    assert!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &after)
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(body(&bob_group.open(&before).unwrap()), "before bob");
+}
+
+#[test]
+fn a_keyring_goes_only_to_a_reader_entitled_to_history_and_opens_only_for_its_requester() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, bob_group) = joined.pop().unwrap();
+
+    let (_, ask) = bob_device.keyring_request();
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 1).unwrap())
+        .unwrap();
+    assert_eq!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &readers, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+
+    // With history allowed again, bob is answered; carol, who sees the
+    // delivery too, cannot use it.
+    let mut allowed = readers.clone();
+    allowed.history.insert(bob.id());
+    let (_, ask) = bob_device.keyring_request();
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    let answer = owner_device
+        .answer_keyring(&owner_group, &request, &allowed, readers.head.sequence)
+        .unwrap();
+    let delivery = carol_group
+        .open(&owner_device.seal(&owner_group, answer, None, 3).unwrap())
+        .unwrap();
+    let (carol_secret, _) = carol_device.keyring_request();
+    assert_eq!(
+        carol_device
+            .accept_keyring(&mut carol_group, &carol_secret, &delivery, &allowed)
+            .unwrap_err(),
+        EncryptionError::Malformed
+    );
+}
+
+#[test]
+fn only_a_reader_entitled_to_history_and_holding_older_keys_answers_a_keyring_request() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, carol_group) = joined.pop().unwrap();
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    // Bob may read history; Carol may not.
+    let mut allowed = readers.clone();
+    allowed.history.insert(bob.id());
+    assert!(!allowed.history.contains(&carol.id()));
+
+    let (_, ask) = bob_device.keyring_request();
+    let sealed = bob_device.seal(&bob_group, ask, None, 1).unwrap();
+    // Carol's device would send keys Bob refuses: it doesn't answer.
+    let request = carol_group.open(&sealed).unwrap();
+    assert_eq!(
+        carol_device
+            .answer_keyring(&carol_group, &request, &allowed, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+    // The owner, entitled and holding the keys, answers.
+    let request = owner_group.open(&sealed).unwrap();
+    assert!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &allowed, readers.head.sequence)
+            .is_ok()
+    );
+    // Asked for keys older than any the owner holds, it has nothing to
+    // send, so it leaves the request to a reader who has.
+    let oldest = *owner_group.epoch_keys().keys().next().unwrap();
+    let (_, ask) = bob_device.keyring_request_before(oldest);
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    assert_eq!(
+        owner_device
+            .answer_keyring(&owner_group, &request, &allowed, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NothingToShare
+    );
+}
+
+// -- Channels sharing a group --------------------------------------------------
+
+/// A shared group named 1 of the owner and Bob, carrying `channels` from
+/// its first epoch; returns both devices and groups.
+fn shared_of(channels: &[Id]) -> (Device, Group, Device, Group, Readers) {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_shared_group(1, 0, readers.head)
+        .unwrap();
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    let mut bob_group = bob_device
+        .join_shared_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
+            |_| Ok(readers.clone()),
+        )
+        .unwrap();
+    for &c in channels {
+        group.carry(c, 1, 1, BTreeMap::new());
+        bob_group.carry(c, 1, 1, BTreeMap::new());
+    }
+    (owner_device, group, bob_device, bob_group, readers)
+}
+
+#[test]
+fn two_channels_of_one_group_seal_under_different_keys_and_each_opens_only_its_own() {
+    let (owner_device, group, _, bob_group, _) = shared_of(&[10, 20]);
+    let in_10 = owner_device
+        .seal_in(&group, 10, text("ten"), None, 1)
+        .unwrap();
+    let in_20 = owner_device
+        .seal_in(&group, 20, text("twenty"), None, 1)
+        .unwrap();
+    let opened = bob_group.open_live(&in_10, 0).unwrap();
+    assert_eq!((opened.channel, body(&opened)), (10, "ten"));
+    assert_eq!(bob_group.open(&in_20).unwrap().channel, 20);
+    // The same group epoch, but each channel its own key.
+    let (k10, k20) = (group.channel_keys(10), group.channel_keys(20));
+    assert_eq!(k10.keys().collect::<Vec<_>>(), vec![&1]);
+    assert_ne!(k10[&1], k20[&1]);
+    // A channel the group doesn't carry seals nothing.
+    assert_eq!(
+        owner_device
+            .seal_in(&group, 30, text("thirty"), None, 1)
+            .unwrap_err(),
+        EncryptionError::NotCarried(30)
+    );
+}
+
+#[test]
+fn a_keyring_asked_in_one_channel_opens_that_channels_history_and_not_its_neighbours() {
+    let (owner, carol) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_shared_group(1, 0, readers.head)
+        .unwrap();
+    owner_device
+        .reconcile(&mut group, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    group.carry(10, 1, 1, BTreeMap::new());
+    group.carry(20, 1, 1, BTreeMap::new());
+    let old_10 = owner_device
+        .seal_in(&group, 10, text("ten"), None, 1)
+        .unwrap();
+    let old_20 = owner_device
+        .seal_in(&group, 20, text("twenty"), None, 1)
+        .unwrap();
+
+    // Carol joins at group epoch 2: she holds both channels' keys from 2.
+    log.admit(&owner, &carol);
+    let after = log.readers(channel);
+    let carol_device = carol.device();
+    let package = carol_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &after, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    let mut carol_group = carol_device
+        .join_shared_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
+            |_| Ok(after.clone()),
+        )
+        .unwrap();
+    carol_group.carry(10, 1, 1, BTreeMap::new());
+    carol_group.carry(20, 1, 1, BTreeMap::new());
+    assert_eq!(carol_group.channel_epoch(10), Some(2));
+    assert!(matches!(
+        carol_group.open(&old_10),
+        Err(EncryptionError::NoEpochKey(1))
+    ));
+
+    // She asks in channel 20; the answer, sealed there, carries its keys.
+    let (secret, ask) = carol_device.keyring_request();
+    let request = group
+        .open(
+            &carol_device
+                .seal_in(&carol_group, 20, ask, None, 2)
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(request.channel, 20);
+    let answer = owner_device
+        .answer_keyring(&group, &request, &after, after.head.sequence)
+        .unwrap();
+    let delivery = carol_group
+        .open(&owner_device.seal_in(&group, 20, answer, None, 3).unwrap())
+        .unwrap();
+    assert_eq!(
+        carol_device
+            .accept_keyring(&mut carol_group, &secret, &delivery, &after)
+            .unwrap(),
+        1
+    );
+    assert_eq!(body(&carol_group.open(&old_20).unwrap()), "twenty");
+    assert!(matches!(
+        carol_group.open(&old_10),
+        Err(EncryptionError::NoEpochKey(1))
+    ));
+}
+
+#[test]
+fn a_key_a_keyring_carries_for_an_epoch_not_yet_reached_never_seals_there() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let next = owner_group.epoch() + 1;
+    // Bob plants a key of his choosing for the next epoch.
+    bob_group.adopt_keys([(next, [0x42u8; 32])].into());
+    let (secret, ask) = carol_device.keyring_request();
+    let request = bob_group
+        .open(&carol_device.seal(&carol_group, ask, None, 1).unwrap())
+        .unwrap();
+    let answer = bob_device
+        .answer_keyring(&bob_group, &request, &readers, readers.head.sequence)
+        .unwrap();
+    let delivery = carol_group
+        .open(&bob_device.seal(&bob_group, answer, None, 2).unwrap())
+        .unwrap();
+    carol_device
+        .accept_keyring(&mut carol_group, &secret, &delivery, &readers)
+        .unwrap();
+    assert!(!carol_group.epoch_keys().contains_key(&next));
+    // Planted beside the keyring all the same, the derived key wins.
+    carol_group.adopt_keys([(next, [0x42u8; 32])].into());
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    assert_eq!(carol_group.epoch(), next);
+    let sealed = carol_device
+        .seal(&carol_group, text("after bob"), None, 6000)
+        .unwrap();
+    assert!(
+        bob_group.open(&sealed).is_err(),
+        "a removed device read a message sealed after its removal"
+    );
+    assert_eq!(body(&owner_group.open(&sealed).unwrap()), "after bob");
+}
+
+#[test]
+fn a_channel_placed_in_a_group_counts_its_own_epochs_and_keeps_its_keys_when_it_moves() {
+    let (owner_device, mut group, _, _, readers) = shared_of(&[10]);
+    // Channel 10 reached its epoch 7 elsewhere; it joins this group at
+    // group epoch 1 as channel epoch 8, carrying its old keys.
+    let old_key = [7u8; 32];
+    group.carry(20, 8, 1, [(7, old_key)].into());
+    assert_eq!(group.channel_epoch(20), Some(8));
+    assert_eq!(group.channel_epoch(10), Some(1));
+    let sealed = owner_device
+        .seal_in(&group, 20, text("moved"), None, 1)
+        .unwrap();
+    assert_eq!(pb::Envelope::decode(sealed.as_slice()).unwrap().epoch, 8);
+    // The next group epoch is the channel's next.
+    let mut moved = readers.clone();
+    moved.head.sequence += 1;
+    owner_device
+        .reconcile(&mut group, &moved, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    assert_eq!(group.channel_epoch(20), Some(9));
+    // Moving on, it takes every key it held, the old one included.
+    let keys = group.uncarry(20).unwrap();
+    assert_eq!(keys.keys().copied().collect::<Vec<_>>(), vec![7, 8, 9]);
+    assert_eq!(keys[&7], old_key);
+    assert_eq!(group.channel_epoch(20), None);
+    assert!(matches!(
+        group.open(&sealed),
+        Err(EncryptionError::BadMessage)
+    ));
+}
+
+#[test]
+fn a_restored_group_keeps_each_channels_segment_and_keys() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_shared_group(4, 0, readers.head)
+        .unwrap();
+    owner_device
+        .reconcile(&mut group, &readers, &|_| None, true)
+        .unwrap()
+        .unwrap();
+    group.merge_own_commit(&owner_device).unwrap();
+    group.carry(10, 1, 1, BTreeMap::new());
+    group.carry(20, 5, 1, [(4, [4u8; 32])].into());
+    let sealed = owner_device
+        .seal_in(&group, 20, text("kept"), None, 1)
+        .unwrap();
+    let store = owner_device.export_store();
+    let carried = group.carried();
+    drop((owner_device, group));
+    let restored = owner.device();
+    restored.import_store(store);
+    let group = restored
+        .load_group(&group_id(4, 0), carried.clone(), None)
+        .unwrap();
+    assert_eq!(group.carried(), carried);
+    assert_eq!(group.channel_epoch(20), Some(5));
+    assert_eq!(body(&group.open_live(&sealed, 0).unwrap()), "kept");
+    let _ = bob;
+}
+
+// -- State ----------------------------------------------------------------------
+
+#[test]
+fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    let sealed = owner_device
+        .seal(&owner_group, text("kept"), None, 1)
+        .unwrap();
+
+    let store = bob_device.export_store();
+    let carried = bob_group.carried();
+    drop((bob_device, bob_group));
+    let restored = bob.device();
+    restored.import_store(store);
+    let group = restored.load_group(&group_id(1, 0), carried, None).unwrap();
+    assert_eq!(body(&group.open(&sealed).unwrap()), "kept");
+    assert_eq!(group.members().len(), 2);
+}
+
+/// `cargo test --release -p comvoip-core benchmark_3000_leaves -- --ignored --nocapture`
+#[test]
+#[ignore = "takes minutes; run by hand with --release"]
+fn benchmark_3000_leaves() {
+    let start = std::time::Instant::now();
+    let result = benchmark(3000, 0, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    println!("{result:?}");
+    // Creating a full-size group: under 10 s natively, and its commit,
+    // welcome and tree fit the server's 32 MiB.
+    assert!(result.create_ms < 10_000.0, "{result:?}");
+    assert!(
+        result.create_bytes.iter().sum::<usize>() <= 32 * 1024 * 1024,
+        "{result:?}"
+    );
+}
+
+#[test]
+fn the_benchmark_runs_on_a_small_group() {
+    let start = std::time::Instant::now();
+    let result = benchmark(4, 2, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    assert_eq!(result.size, 4);
+    assert!(result.later_adds_ms > 0.0, "{result:?}");
+}
+
+#[test]
+fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let first_epoch = owner_group.epoch();
+    let original = owner_device
+        .seal(&owner_group, text("old"), None, 1)
+        .unwrap();
+
+    log.admit(&owner, &carol);
+    let after = log.readers(channel);
+    let package = carol.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    bob_device
+        .process_commit(&mut bob_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+
+    // Bob takes the owner's signed plaintext from the old epoch and seals
+    // it under the new epoch's key, as if the owner had sent it now.
+    let envelope = pb::Envelope::decode(original.as_slice()).unwrap();
+    let old_key = bob_group.epoch_keys()[&first_epoch];
+    let inner = XChaCha20Poly1305::new((&old_key).into())
+        .decrypt(
+            XNonce::from_slice(&envelope.nonce),
+            Payload {
+                msg: &envelope.ciphertext,
+                aad: &envelope_aad(&1u64.to_be_bytes(), first_epoch),
+            },
+        )
+        .unwrap();
+    let epoch = bob_group.epoch();
+    let key = bob_group.epoch_keys()[&epoch];
+    let nonce = [9u8; 24];
+    let moved = pb::Envelope {
+        group_id: 1u64.to_be_bytes().to_vec(),
+        epoch,
+        nonce: nonce.to_vec(),
+        ciphertext: XChaCha20Poly1305::new((&key).into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &inner,
+                    aad: &envelope_aad(&1u64.to_be_bytes(), epoch),
+                },
+            )
+            .unwrap(),
+    };
+    assert_eq!(
+        owner_group.open(&moved.encode_to_vec()).unwrap_err(),
+        EncryptionError::BadMessage
+    );
+}
+
+#[test]
+fn a_key_package_whose_certificate_names_another_identity_is_not_added() {
+    let (owner, bob, mallory) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    // Mallory certifies bob's device key under her own identity (she
+    // learnt the seed here only to build the package; the point is the
+    // certificate's identity).
+    let bob_key = SigningKey::from_seed(&bob.device_seed);
+    let certificate = issue_device_certificate(&mallory.identity, bob_key.public(), "Stolen", 1);
+    let impostor = Device::new(bob_key, certificate).unwrap();
+    let package = impostor.key_package().unwrap();
+    let owner_device = owner.device();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
+    assert!(
+        owner_device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_keyring_cannot_replace_an_epoch_key_the_device_already_holds() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    let epoch = bob_group.epoch();
+
+    // A member answers with a wrong key for the current epoch.
+    let (secret, ask) = bob_device.keyring_request();
+    let pb::content::Kind::KeyringRequest(ask) = ask.kind.unwrap() else {
+        unreachable!()
+    };
+    let keyring = pb::Keyring {
+        keys: vec![pb::EpochKey {
+            epoch,
+            key: vec![0; 32],
+        }],
+    };
+    let seal_key: [u8; 32] = ask.seal_key.as_slice().try_into().unwrap();
+    let delivery = pb::Content {
+        kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+            device_key: bob.device_key().to_vec(),
+            request_seal_key: ask.seal_key.clone(),
+            sealed_keyring: sealed_box::seal(KEYRING_LABEL, &seal_key, &keyring.encode_to_vec()),
+        })),
+    };
+    let delivery = bob_group
+        .open(&owner_device.seal(&owner_group, delivery, None, 1).unwrap())
+        .unwrap();
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &readers)
+            .unwrap(),
+        0
+    );
+    let later = owner_device
+        .seal(&owner_group, text("still readable"), None, 2)
+        .unwrap();
+    assert_eq!(body(&bob_group.open(&later).unwrap()), "still readable");
+
+    // A keyring too short to be a sealed box is malformed, not a wrong key.
+    let short = pb::Content {
+        kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+            device_key: bob.device_key().to_vec(),
+            request_seal_key: ask.seal_key.clone(),
+            sealed_keyring: vec![0; 10],
+        })),
+    };
+    let short = bob_group
+        .open(&owner_device.seal(&owner_group, short, None, 3).unwrap())
+        .unwrap();
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &short, &readers)
+            .unwrap_err(),
+        EncryptionError::Malformed
+    );
+}
+
+#[test]
+fn a_leaf_presenting_another_devices_certificate_with_its_own_key_is_not_added() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    // Mallory's key signs a key package that carries bob's certificate.
+    let mallory = SigningKey::generate();
+    let provider = Provider::new().unwrap();
+    let credential = CredentialWithKey {
+        credential: BasicCredential::new(bob.certificate.encode_to_vec()).into(),
+        signature_key: mallory.public().to_vec().into(),
+    };
+    let bundle = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities())
+        .build(CIPHERSUITE, &provider, &DeviceSigner(&mallory), credential)
+        .unwrap();
+    let package = MlsMessageOut::from(bundle.key_package().clone())
+        .to_bytes()
+        .unwrap();
+    let owner_device = owner.device();
+    let mut group = owner_device.create_group(1, 0, readers.head).unwrap();
+    assert!(
+        owner_device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_commit_naming_an_older_head_than_the_groups_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let before = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &before);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    let removal = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &removal.commit, |_| Ok(after.clone()))
+        .unwrap();
+
+    // A commit back at the head before the kick, re-adding bob. Carol's
+    // replay answers truthfully for that older head.
+    let bob_again = bob.device();
+    let package = bob_again.key_package().unwrap();
+    let rollback = owner_device
+        .reconcile(&mut owner_group, &before, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    let epoch = carol_group.epoch();
+    let refused = carol_device.process_commit(&mut carol_group, &rollback.commit, |head| {
+        Ok(if head == before.head {
+            before.clone()
+        } else {
+            after.clone()
+        })
+    });
+    assert_eq!(refused, Err(EncryptionError::UnknownHead));
+    assert_eq!(carol_group.epoch(), epoch);
+    assert_eq!(carol_group.head(), Some(after.head));
+}
+
+#[test]
+fn a_commit_whose_update_path_moves_a_leaf_to_a_device_the_log_does_not_entitle_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    // Bob's identity certifies a new device that his document never lists,
+    // and his leaf moves to it.
+    let unlisted = SigningKey::generate();
+    let certificate = issue_device_certificate(&bob.identity, unlisted.public(), "Unlisted", 2);
+    let credential = CredentialWithKey {
+        credential: BasicCredential::new(certificate.encode_to_vec()).into(),
+        signature_key: unlisted.public().to_vec().into(),
+    };
+    let bundle = bob_group
+        .mls
+        .self_update_with_new_signer(
+            &bob_device.provider,
+            &DeviceSigner(&bob_device.key),
+            NewSignerBundle {
+                signer: &DeviceSigner(&unlisted),
+                credential_with_key: credential,
+            },
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    let (commit, _, _) = bundle.into_messages();
+    let epoch = owner_group.epoch();
+    let refused =
+        owner_device.process_commit(&mut owner_group, &commit.to_bytes().unwrap(), |_| {
+            Ok(readers.clone())
+        });
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+    assert_eq!(owner_group.epoch(), epoch);
+}
+
+/// An envelope at `epoch` of `group`, sealed with `key` and signed by
+/// `signer` presenting `certificate`, built by hand as a device holding a
+/// leaked or stale key could.
+fn envelope_by(
+    key: &[u8; 32],
+    group_id: &[u8],
+    epoch: u64,
+    signer: &SigningKey,
+    certificate: &Signed,
+    content: pb::Content,
+) -> Vec<u8> {
+    let body = pb::SealedBody {
+        group_id: group_id.to_vec(),
+        epoch,
+        sent_at: 1,
+        content: Some(content),
+        gossip: None,
+        nonce: vec![0; 16],
+    };
+    let sealed = pb::Sealed {
+        body: Some(signer.sign(Purpose::Message, body.encode_to_vec())),
+        device_certificate: Some(certificate.clone()),
+    };
+    let nonce = [7u8; 24];
+    let ciphertext = XChaCha20Poly1305::new(key.into())
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &sealed.encode_to_vec(),
+                aad: &envelope_aad(group_id, epoch),
+            },
+        )
+        .unwrap();
+    pb::Envelope {
+        group_id: group_id.to_vec(),
+        epoch,
+        nonce: nonce.to_vec(),
+        ciphertext,
+    }
+    .encode_to_vec()
+}
+
+#[test]
+fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from_a_current_member()
+{
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, bob_group) = joined.pop().unwrap();
+    let old_epoch = bob_group.epoch();
+    let old_key = bob_group.epoch_keys()[&old_epoch];
+
+    let live = owner_device
+        .seal(&owner_group, text("now"), None, 1)
+        .unwrap();
+    assert_eq!(
+        body(&carol_group.open_live(&live, readers.head.sequence).unwrap()),
+        "now"
+    );
+
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let after = log.readers(channel);
+    // Until the removal is committed, nothing opens live, even from a
+    // member who stays.
+    assert_eq!(
+        carol_group
+            .open_live(&live, after.head.sequence)
+            .unwrap_err(),
+        EncryptionError::BehindLog
+    );
+    let removal = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &removal.commit, |_| Ok(after.clone()))
+        .unwrap();
+
+    // Bob, never applying his removal, still seals at his last epoch: that
+    // is history, not a live message.
+    let stale = bob_device
+        .seal(&bob_group, text("still here"), None, 2)
+        .unwrap();
+    assert_eq!(
+        carol_group
+            .open_live(&stale, after.head.sequence)
+            .unwrap_err(),
+        EncryptionError::StaleEpoch(old_epoch)
+    );
+    assert_eq!(body(&carol_group.open(&stale).unwrap()), "still here");
+
+    // Holding the current epoch's key (leaked to him) does not make bob a
+    // member.
+    let epoch = carol_group.epoch();
+    let current_key = carol_group.epoch_keys()[&epoch];
+    assert_ne!(current_key, old_key);
+    let leaked = envelope_by(
+        &current_key,
+        &1u64.to_be_bytes(),
+        epoch,
+        &SigningKey::from_seed(&bob.device_seed),
+        &bob.certificate,
+        text("let me in"),
+    );
+    assert_eq!(
+        carol_group
+            .open_live(&leaked, after.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+}
+
+#[test]
+fn a_keyring_from_a_member_whose_identity_may_not_read_history_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let readers = log.readers(channel);
+    assert!(!readers.history.contains(&carol.id()));
+    let (_, _, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    // Carol's replay wrongly lets both of them read history, so she
+    // answers him.
+    let mut wrong = readers.clone();
+    wrong.history.insert(bob.id());
+    wrong.history.insert(carol.id());
+    let (secret, ask) = bob_device.keyring_request();
+    let request = carol_group
+        .open(&bob_device.seal(&bob_group, ask, None, 1).unwrap())
+        .unwrap();
+    let answer = carol_device
+        .answer_keyring(&carol_group, &request, &wrong, readers.head.sequence)
+        .unwrap();
+    let delivery = bob_group
+        .open(&carol_device.seal(&carol_group, answer, None, 2).unwrap())
+        .unwrap();
+    let mut entitled = readers.clone();
+    entitled.history.insert(bob.id());
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &entitled)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+    // From a device no longer in the channel, the same.
+    let mut carol_gone = entitled.clone();
+    carol_gone.history.insert(carol.id());
+    carol_gone.devices.remove(&carol.device_key());
+    assert_eq!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &carol_gone)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+    // Once carol may read history, her keyring is taken.
+    let mut carol_allowed = entitled.clone();
+    carol_allowed.history.insert(carol.id());
+    assert!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &carol_allowed)
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_commit_carrying_an_update_proposal_to_a_device_the_log_does_not_entitle_is_refused() {
+    // The API never stores another member's proposal; this builds the case
+    // with OpenMLS directly, as a later proposal path or a hostile client
+    // could, so the receiver's own check is what refuses it.
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob, &carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+
+    let unlisted = SigningKey::generate();
+    let certificate = issue_device_certificate(&bob.identity, unlisted.public(), "Unlisted", 2);
+    let (proposal, _) = bob_group
+        .mls
+        .propose_self_update_with_new_signer(
+            &bob_device.provider,
+            &DeviceSigner(&bob_device.key),
+            NewSignerBundle {
+                signer: &DeviceSigner(&unlisted),
+                credential_with_key: CredentialWithKey {
+                    credential: BasicCredential::new(certificate.encode_to_vec()).into(),
+                    signature_key: unlisted.public().to_vec().into(),
+                },
+            },
+            LeafNodeParameters::default(),
+        )
+        .unwrap();
+    let proposal = proposal.to_bytes().unwrap();
+    for (device, group) in [
+        (&owner_device, &mut owner_group),
+        (&carol_device, &mut carol_group),
+    ] {
+        let message = MlsMessageIn::tls_deserialize_exact(proposal.as_slice()).unwrap();
+        let processed = group
+            .mls
+            .process_message(
+                &device.provider,
+                message.try_into_protocol_message().unwrap(),
+            )
+            .unwrap();
+        let ProcessedMessageContent::ProposalMessage(queued) = processed.into_content() else {
+            panic!("expected a proposal");
+        };
+        group
+            .mls
+            .store_pending_proposal(device.provider.storage(), *queued)
+            .unwrap();
+    }
+    let bundle = owner_group
+        .mls
+        .commit_builder()
+        .consume_proposal_store(true)
+        .load_psks(owner_device.provider.storage())
+        .unwrap()
+        .build(
+            owner_device.provider.rand(),
+            owner_device.provider.crypto(),
+            &DeviceSigner(&owner_device.key),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&owner_device.provider)
+        .unwrap();
+    let (commit, _, _) = bundle.into_messages();
+    let epoch = carol_group.epoch();
+    let refused =
+        carol_device.process_commit(&mut carol_group, &commit.to_bytes().unwrap(), |_| {
+            Ok(readers.clone())
+        });
+    assert_eq!(refused, Err(EncryptionError::NotEntitled));
+    assert_eq!(carol_group.epoch(), epoch);
+}
+
+#[test]
+fn a_live_message_whose_certificate_names_another_identity_for_a_members_device_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (_, owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (_, bob_group) = joined.pop().unwrap();
+    // A second identity certifies bob's device key; bob's device signs.
+    let other = SigningKey::generate();
+    let certificate = issue_device_certificate(&other, bob.device_key(), "Laptop", 1);
+    let epoch = owner_group.epoch();
+    let message = envelope_by(
+        &owner_group.epoch_keys()[&epoch],
+        &1u64.to_be_bytes(),
+        epoch,
+        &SigningKey::from_seed(&bob.device_seed),
+        &certificate,
+        text("from another identity"),
+    );
+    assert_eq!(
+        bob_group
+            .open_live(&message, readers.head.sequence)
+            .unwrap_err(),
+        EncryptionError::NotEntitled
+    );
+}
+
+#[test]
+fn readers_change_with_a_kick_or_a_history_overwrite_and_not_with_a_rename() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let start = log.readers(channel);
+    log.by(
+        &owner,
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Renamed".into()),
+            ..Default::default()
+        }),
+    );
+    let renamed = log.readers(channel);
+    assert_ne!(renamed.head, start.head);
+    assert!(!renamed.changed_since(&start));
+    log.by(
+        &owner,
+        deny_everyone(channel, Permissions::READ_MESSAGE_HISTORY),
+    );
+    let no_history = log.readers(channel);
+    assert!(no_history.changed_since(&renamed));
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    assert!(log.readers(channel).changed_since(&no_history));
+}
+
+#[test]
+fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
+    let person = Person::new();
+    let device = person.device();
+    let group = device
+        .create_group(
+            1,
+            0,
+            Head {
+                sequence: 0,
+                hash: [0; 32],
+            },
+        )
+        .unwrap();
+    let largest = Signed {
+        body: vec![7; crate::community::MAX_ENTRY_BYTES],
+        signature: vec![0; 64],
+    };
+    let entries = crate::gossip::answer(&vec![largest.clone(); 20], 0, u64::MAX);
+    assert!(entries.len() > 1);
+    let content = pb::Content {
+        kind: Some(pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
+            entries,
+        })),
+    };
+    device
+        .seal(&group, content, Some(largest), u64::MAX)
+        .unwrap();
+}
+
+#[test]
+fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_largest_entry() {
+    let keys: BTreeMap<u64, Zeroizing<[u8; 32]>> = (1..=MAX_KEYRING_KEYS as u64 + 5)
+        .map(|e| (e, Zeroizing::new([e as u8; 32])))
+        .collect();
+    let newest = keyring_page(&keys, None);
+    assert_eq!(newest.keys.len(), MAX_KEYRING_KEYS);
+    assert_eq!(newest.keys[0].epoch, MAX_KEYRING_KEYS as u64 + 5);
+    let oldest_received = newest.keys.last().unwrap().epoch;
+    assert_eq!(oldest_received, 6);
+    let next = keyring_page(&keys, Some(oldest_received));
+    assert_eq!(
+        next.keys.iter().map(|k| k.epoch).collect::<Vec<_>>(),
+        vec![5, 4, 3, 2, 1]
+    );
+    assert!(keyring_page(&keys, Some(1)).keys.is_empty());
+    let mut with_zero = keys.clone();
+    with_zero.insert(0, Zeroizing::new([0; 32]));
+    assert!(keyring_page(&with_zero, Some(0)).keys.is_empty());
+
+    // The largest page, sealed to a request key and delivered beside the
+    // largest gossiped entry, fits a sealed message.
+    let person = Person::new();
+    let device = person.device();
+    let group = device
+        .create_group(
+            1,
+            0,
+            Head {
+                sequence: 0,
+                hash: [0; 32],
+            },
+        )
+        .unwrap();
+    let (secret, _) = device.keyring_request();
+    let public = *x25519_dalek::PublicKey::from(&secret.0).as_bytes();
+    let content = pb::Content {
+        kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+            device_key: person.device_key().to_vec(),
+            request_seal_key: public.to_vec(),
+            sealed_keyring: sealed_box::seal(KEYRING_LABEL, &public, &newest.encode_to_vec()),
+        })),
+    };
+    let largest = Signed {
+        body: vec![7; crate::community::MAX_ENTRY_BYTES],
+        signature: vec![0; 64],
+    };
+    device
+        .seal(&group, content, Some(largest), u64::MAX)
+        .unwrap();
+}
+
+#[test]
+fn a_keyring_answer_holds_only_the_epochs_below_the_one_asked() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[], &readers);
+    log.admit(&owner, &bob);
+    let after = log.readers(channel);
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let bob_group = bob_device
+        .join_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
+            |_| Ok(after.clone()),
+        )
+        .unwrap();
+    let newest = owner_group.epoch();
+    assert!(newest >= 1);
+
+    let (secret, ask) = bob_device.keyring_request_before(newest);
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
+        .unwrap();
+    let answer = owner_device
+        .answer_keyring(&owner_group, &request, &after, after.head.sequence)
+        .unwrap();
+    let Some(pb::content::Kind::KeyringDelivery(d)) = answer.kind else {
+        panic!("not a keyring delivery");
+    };
+    let opened = sealed_box::open(KEYRING_LABEL, &secret.0, &d.sealed_keyring).unwrap();
+    let keyring = pb::Keyring::decode(opened.as_slice()).unwrap();
+    let epochs: Vec<u64> = keyring.keys.iter().map(|k| k.epoch).collect();
+    assert_eq!(epochs, (0..newest).rev().collect::<Vec<_>>());
+}
+
+/// Applies `change` by `author` and checks the tracker against a full
+/// recomputation of every channel, and that it reports exactly the
+/// channels whose readers changed.
+fn track(log: &mut Log, tracker: &mut ReaderTracker, author: &Person, change: Change) {
+    let before: BTreeMap<Id, Readers> = log
+        .state
+        .channels
+        .keys()
+        .map(|&c| (c, log.readers(c)))
+        .collect();
+    let applied = log.by(author, change);
+    let mut changed = tracker.observe(&log.state, &applied.effect, &|_| None);
+    changed.sort();
+    ASSIGNED.with(|a| a.borrow_mut().take_in(log, tracker, &changed));
+    let mut expected = Vec::new();
+    for &channel in log.state.channels.keys() {
+        let now = log.readers(channel);
+        assert_eq!(tracker.readers[&channel], now, "channel {channel}");
+        if before.get(&channel).is_none_or(|b| now.changed_since(b)) {
+            expected.push(channel);
+            assert_eq!(tracker.newest(channel), Some(log.state.head_sequence));
+        }
+    }
+    assert_eq!(changed, expected);
+    assert_eq!(tracker.readers.len(), log.state.channels.len());
+
+    // Every channel's readers at every earlier head are found again, as a
+    // commit or welcome naming that head needs them.
+    let now: BTreeMap<Id, Readers> = log
+        .state
+        .channels
+        .keys()
+        .map(|&c| (c, log.readers(c)))
+        .collect();
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if seen
+            .last()
+            .is_some_and(|(s, _)| *s >= log.state.head_sequence)
+        {
+            seen.clear();
+        }
+        seen.push((log.state.head_sequence, now.clone()));
+        for (sequence, then) in seen.iter() {
+            for &channel in log.state.channels.keys() {
+                let found = tracker.readers_at(channel, *sequence);
+                match then.get(&channel) {
+                    None => assert!(found.is_none(), "channel {channel} at {sequence}"),
+                    Some(expected) => {
+                        let found = found.expect("readers at an earlier head");
+                        assert_eq!(
+                            (&found.devices, &found.history),
+                            (&expected.devices, &expected.history),
+                            "channel {channel} at {sequence}"
+                        );
+                    }
+                }
+            }
+        }
+    });
+
+    // Trackers that skipped reader work until a device was listed agree
+    // with the full one from then on, for every channel that device reads.
+    WAITERS.with(|waiters| {
+        for w in waiters.borrow_mut().iter_mut() {
+            let was_waiting = w.tracker.waiting();
+            let mut changed = w.tracker.observe(&log.state, &applied.effect, &|_| None);
+            if was_waiting && !w.tracker.waiting() {
+                // Every channel is new to it, for the engine to follow.
+                changed.sort();
+                assert_eq!(changed, now.keys().copied().collect::<Vec<_>>());
+            }
+            if w.tracker.waiting() {
+                assert!(
+                    !log.state.members.contains_key(&w.identity)
+                        || log.state.head_sequence < w.from
+                        || !now.values().any(|r| r.devices.contains_key(&w.device)),
+                    "a tracker still waits for a device that reads"
+                );
+                continue;
+            }
+            let rebuilt = *w.rebuilt.get_or_insert(log.state.head_sequence);
+            // Its assignment, built from the state where it stopped waiting,
+            // agrees with the full one once it takes the others' names.
+            let first = w.assignment.is_none();
+            let assignment = w
+                .assignment
+                .get_or_insert_with(|| Assignment::new(GroupMode::Shared));
+            assignment.update(&log.state, &w.tracker, &changed);
+            ASSIGNED.with(|a| {
+                let full = &a.borrow().shared;
+                if first {
+                    let names = full
+                        .groups()
+                        .iter()
+                        .map(|(&name, g)| (name, g.channels.clone()))
+                        .collect();
+                    assignment.rename(&names).expect("the same groups");
+                }
+                assert_eq!(groups_of(assignment), groups_of(full));
+                for (&name, g) in full.groups() {
+                    assert!(assignment.group(name).unwrap().newest >= g.newest);
+                }
+            });
+            for (&channel, readers) in &now {
+                assert_eq!(w.tracker.readers[&channel], *readers, "channel {channel}");
+                if !readers.devices.contains_key(&w.device) {
+                    continue;
+                }
+                let (full, skipped) = (tracker.newest(channel), w.tracker.newest(channel));
+                if w.from == 0 {
+                    assert_eq!(skipped, full, "newest of channel {channel}");
+                } else {
+                    // Never older than the true newest change: a group is
+                    // never taken as up to date when it isn't.
+                    assert!(skipped >= full, "newest of channel {channel}");
+                }
+                SEEN.with(|seen| {
+                    for (sequence, then) in seen.borrow().iter() {
+                        let found = w.tracker.readers_at(channel, *sequence);
+                        if *sequence < rebuilt {
+                            assert!(found.is_none(), "channel {channel} at {sequence}");
+                        } else if let Some(expected) = then.get(&channel) {
+                            let found = found.expect("readers since the rebuild");
+                            assert_eq!(found.devices, expected.devices);
+                            assert_eq!(found.history, expected.history);
+                        }
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// Starts `track`'s assignments from the entry `log` stands at.
+fn start_assigned(log: &Log, tracker: &ReaderTracker, changed: &[Id]) {
+    ASSIGNED.with(|a| {
+        let mut a = a.borrow_mut();
+        *a = Assigned::default();
+        a.take_in(log, tracker, changed);
+    });
+}
+
+/// A tracker that skips reader work until `device` is listed.
+struct Waiter {
+    identity: PublicKey,
+    device: PublicKey,
+    from: u64,
+    tracker: ReaderTracker,
+    /// The sequence at which it stopped waiting.
+    rebuilt: Option<u64>,
+    /// Its shared assignment, from when it stopped waiting.
+    assignment: Option<Assignment>,
+}
+
+/// Each group's name and channels.
+fn groups_of(a: &Assignment) -> Vec<(Id, Vec<Id>)> {
+    a.groups()
+        .iter()
+        .map(|(&name, g)| (name, g.channels.iter().copied().collect()))
+        .collect()
+}
+
+/// The assignments `track` keeps beside its tracker: shared and
+/// per-channel ones told only the channels whose readers changed, and a
+/// shared one told every channel after every entry.
+struct Assigned {
+    shared: Assignment,
+    full: Assignment,
+    per_channel: Assignment,
+    /// The shared assignment's groups after each entry it took in.
+    names: Vec<(u64, BTreeMap<Id, BTreeSet<Id>>)>,
+}
+
+impl Default for Assigned {
+    fn default() -> Self {
+        Assigned {
+            shared: Assignment::new(GroupMode::Shared),
+            full: Assignment::new(GroupMode::Shared),
+            per_channel: Assignment::new(GroupMode::PerChannel),
+            names: Vec::new(),
+        }
+    }
+}
+
+impl Assigned {
+    /// Takes in the entry `log` just applied, and checks the assignments.
+    fn take_in(&mut self, log: &Log, tracker: &ReaderTracker, changed: &[Id]) {
+        let state = &log.state;
+        let text: Vec<Id> = state
+            .channels
+            .iter()
+            .filter(|(_, c)| c.kind == crate::community::ChannelKind::Text)
+            .map(|(&id, _)| id)
+            .collect();
+        let before = self.shared.clone();
+        let change = self.shared.update(state, tracker, changed);
+        // The groups after every entry so far, deleted channels' included,
+        // are still answered for that entry.
+        self.names.push((
+            state.head_sequence,
+            self.shared
+                .groups()
+                .iter()
+                .map(|(&n, g)| (n, g.channels.clone()))
+                .collect(),
+        ));
+        for (sequence, names) in &self.names {
+            assert_eq!(
+                &self.shared.names_at(*sequence),
+                names,
+                "names at {sequence}"
+            );
+        }
+        let all: Vec<Id> = state.channels.keys().copied().collect();
+        self.full.update(state, tracker, &all);
+        self.per_channel.update(state, tracker, changed);
+
+        // One group per channel, named by it, committed at the channel's
+        // newest change, as before shared groups.
+        assert_eq!(self.per_channel.groups().len(), text.len());
+        for &channel in &text {
+            assert_eq!(self.per_channel.group_of(channel), Some(channel));
+            assert_eq!(
+                Some(self.per_channel.group(channel).unwrap().newest),
+                tracker.newest(channel),
+                "channel {channel}"
+            );
+        }
+
+        // Every text channel in exactly one group; a group's channels read
+        // by the same devices; no two groups read by the same devices; a
+        // group committed no earlier than any of its channels' changes.
+        let mut seen = BTreeSet::new();
+        let mut reader_sets = Vec::new();
+        for (&name, g) in self.shared.groups() {
+            assert!(!g.channels.is_empty());
+            let readers = &tracker.readers[g.channels.first().unwrap()].devices;
+            for &channel in &g.channels {
+                assert!(seen.insert(channel), "channel {channel} twice");
+                assert_eq!(self.shared.group_of(channel), Some(name));
+                assert_eq!(&tracker.readers[&channel].devices, readers);
+                assert!(Some(g.newest) >= tracker.newest(channel));
+            }
+            assert!(
+                !reader_sets.contains(&readers),
+                "two groups, one reader set"
+            );
+            reader_sets.push(readers);
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), text);
+
+        // Told every channel, or only those that changed: the same.
+        assert_eq!(groups_of(&self.full), groups_of(&self.shared));
+        for &channel in &text {
+            for sequence in 0..=state.head_sequence {
+                assert_eq!(
+                    self.full.group_at(channel, sequence),
+                    self.shared.group_at(channel, sequence)
+                );
+            }
+        }
+
+        // What it reports is what changed.
+        for &channel in &text {
+            let (was, now) = (before.group_of(channel), self.shared.group_of(channel));
+            let placed = change.placed.iter().find(|p| p.channel == channel);
+            if was == now {
+                assert!(placed.is_none(), "channel {channel} reported placed");
+            } else {
+                let placed = placed.expect("a placement reported");
+                assert_eq!((placed.from, Some(placed.to)), (was, now));
+                assert_eq!(self.shared.group_at(channel, state.head_sequence), now);
+                assert!(change.changed.contains(&placed.to));
+            }
+        }
+        for name in &change.started {
+            assert!(before.group(*name).is_none() && self.shared.group(*name).is_some());
+        }
+        for name in before.groups().keys() {
+            assert_eq!(
+                self.shared.group(*name).is_none(),
+                change.ended.contains(name),
+                "group {name}"
+            );
+        }
+    }
+}
+
+impl Waiter {
+    fn new(identity: PublicKey, device: PublicKey, from: u64) -> Self {
+        Waiter {
+            identity,
+            device,
+            from,
+            tracker: ReaderTracker::with_history().waiting_for(identity, device, from),
+            rebuilt: None,
+            assignment: None,
+        }
+    }
+}
+
+thread_local! {
+    /// Each channel's readers after every entry `track` took in, by
+    /// sequence, in the test running on this thread.
+    static SEEN: std::cell::RefCell<Vec<(u64, BTreeMap<Id, Readers>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Trackers `track` also feeds, in the test running on this thread.
+    static WAITERS: std::cell::RefCell<Vec<Waiter>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Assignments `track` also feeds, in the test running on this thread.
+    static ASSIGNED: std::cell::RefCell<Assigned> = std::cell::RefCell::new(Assigned::default());
+}
+
+#[test]
+fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
+    let (owner, bob, mut carol, dave, erin) = (
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+        Person::new(),
+    );
+    let mut log = Log::found(&owner);
+    let mut tracker = ReaderTracker::with_history();
+    tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    let general = log.channel(&owner);
+    let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+    start_assigned(&log, &tracker, &changed);
+    // A joining device, a device added later, and a restored device whose
+    // groups all stand at sequence 12 or later.
+    let phone = SigningKey::generate().public();
+    WAITERS.with(|w| {
+        *w.borrow_mut() = vec![
+            Waiter::new(erin.id(), erin.device_key(), 0),
+            Waiter::new(erin.id(), phone, 0),
+            Waiter::new(owner.id(), owner.device_key(), 12),
+        ]
+    });
+    let code = |p: &Person| p.id().to_vec();
+    for p in [&bob, &carol, &dave, &erin] {
+        track(
+            &mut log,
+            &mut tracker,
+            &owner,
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: crate::community::invite_code_hash(&code(p)).to_vec(),
+                expires_at: 0,
+                max_uses: 0,
+                ..Default::default()
+            }),
+        );
+        track(
+            &mut log,
+            &mut tracker,
+            p,
+            Change::Join(pb::Join {
+                invite_code: code(p),
+                identity_document: Some(p.document()),
+            }),
+        );
+    }
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: "staff".into(),
+            category: 0,
+            topic: String::new(),
+            position: 0,
+        }),
+    );
+    let staff = log.state.head_sequence;
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        deny_everyone(staff, Permissions::VIEW_CHANNEL),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        deny_everyone(general, Permissions::READ_MESSAGE_HISTORY),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::SetCommunity(pb::SetCommunity {
+            name: Some("Renamed".into()),
+            ..Default::default()
+        }),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    // Carol rotates to a new identity key; her devices move with it.
+    let new_identity = SigningKey::generate();
+    let new_device = SigningKey::generate();
+    let mut rotated = Person {
+        certificate: issue_device_certificate(&new_identity, new_device.public(), "Phone", 2),
+        identity: new_identity,
+        device_seed: new_device.to_seed(),
+        recovery: std::mem::replace(&mut carol.recovery, RecoveryKey::generate()),
+    };
+    let statement =
+        crate::identity::sign_rotation(&rotated.recovery, carol.id(), rotated.id(), log.time + 10);
+    track(
+        &mut log,
+        &mut tracker,
+        &rotated,
+        Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(statement),
+            new_document: Some(rotated.document()),
+        }),
+    );
+    assert_eq!(
+        tracker.readers[&general].devices.get(&rotated.device_key()),
+        Some(&rotated.id())
+    );
+    // Someone else holding Carol's recovery key rotates her old key too:
+    // the identity is disputed, and its devices read no channel.
+    let thief_identity = SigningKey::generate();
+    let thief_device = SigningKey::generate();
+    let statement = crate::identity::sign_rotation(
+        &rotated.recovery,
+        carol.id(),
+        thief_identity.public(),
+        log.time + 20,
+    );
+    let thief = Person {
+        certificate: issue_device_certificate(&thief_identity, thief_device.public(), "Phone", 3),
+        identity: thief_identity,
+        device_seed: thief_device.to_seed(),
+        recovery: std::mem::replace(&mut rotated.recovery, RecoveryKey::generate()),
+    };
+    track(
+        &mut log,
+        &mut tracker,
+        &thief,
+        Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(statement),
+            new_document: Some(thief.document()),
+        }),
+    );
+    assert!(
+        !tracker.readers[&general]
+            .devices
+            .contains_key(&rotated.device_key())
+    );
+    track(&mut log, &mut tracker, &dave, Change::Leave(pb::Leave {}));
+
+    // A role that lets its holders into the staff channel, given to Erin,
+    // then a device added to her identity, then the role taken away.
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateRole(pb::CreateRole {
+            name: "staff".into(),
+            permissions: Permissions::SEND_MESSAGES.0,
+            ..Default::default()
+        }),
+    );
+    let role = log.state.head_sequence;
+    let allow_role = |target: pb::set_overwrite::Target, allow: Permissions| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(target),
+            subject: Some(pb::set_overwrite::Subject::Role(role)),
+            allow: allow.0,
+            deny: 0,
+        })
+    };
+    let set_roles = |roles: Vec<Id>| {
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: erin.id().to_vec(),
+            roles,
+        })
+    };
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        allow_role(
+            pb::set_overwrite::Target::Channel(staff),
+            Permissions::VIEW_CHANNEL,
+        ),
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
+    let certificate = issue_device_certificate(&erin.identity, phone, "Phone", 2);
+    let listing = crate::identity::next_document(&erin.identity, &erin.document(), |c| {
+        crate::identity::add_device(c, &certificate)
+    })
+    .unwrap();
+    track(
+        &mut log,
+        &mut tracker,
+        &erin,
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(listing),
+        }),
+    );
+    assert_eq!(
+        tracker.readers[&staff].devices.get(&phone),
+        Some(&erin.id())
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![]));
+
+    // An open channel before a hidden one, the role given to Erin, then
+    // let into the hidden channel by an overwrite (every member worked
+    // out again), then taken away.
+    let channel = |name: &str| {
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: name.into(),
+            ..Default::default()
+        })
+    };
+    track(&mut log, &mut tracker, &owner, channel("lobby"));
+    track(&mut log, &mut tracker, &owner, channel("vault"));
+    let vault = log.state.head_sequence;
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        deny_everyone(vault, Permissions::VIEW_CHANNEL),
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        allow_role(
+            pb::set_overwrite::Target::Channel(vault),
+            Permissions::VIEW_CHANNEL,
+        ),
+    );
+    track(&mut log, &mut tracker, &owner, set_roles(vec![]));
+
+    // A category whose overwrites reach only its synced channels, and a
+    // channel moved into it.
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateCategory(pb::CreateCategory {
+            name: "private".into(),
+            position: 0,
+        }),
+    );
+    let category = log.state.head_sequence;
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: "inside".into(),
+            category,
+            ..Default::default()
+        }),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Category(category)),
+            subject: Some(pb::set_overwrite::Subject::Role(crate::community::EVERYONE)),
+            allow: 0,
+            deny: Permissions::VIEW_CHANNEL.0,
+        }),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::EditChannel(pb::EditChannel {
+            channel: general,
+            category: Some(category),
+            synced_with_category: Some(true),
+            ..Default::default()
+        }),
+    );
+    track(
+        &mut log,
+        &mut tracker,
+        &owner,
+        Change::DeleteChannel(pb::DeleteChannel { channel: staff }),
+    );
+    assert!(tracker.newest(staff).is_none());
+    WAITERS.with(|w| {
+        let rebuilt: Vec<Option<u64>> = w.borrow().iter().map(|w| w.rebuilt).collect();
+        assert!(rebuilt.iter().all(Option::is_some), "{rebuilt:?}");
+    });
+}
+
+/// A log with Bob and Carol admitted, followed by a tracker and a shared
+/// assignment.
+struct Assigning {
+    owner: Person,
+    log: Log,
+    tracker: ReaderTracker,
+    assignment: Assignment,
+}
+
+impl Assigning {
+    fn new() -> Self {
+        let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+        let mut log = Log::found(&owner);
+        log.admit(&owner, &bob);
+        log.admit(&owner, &carol);
+        let mut tracker = ReaderTracker::default();
+        tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+        Assigning {
+            owner,
+            log,
+            tracker,
+            assignment: Assignment::new(GroupMode::Shared),
+        }
+    }
+
+    fn by_owner(&mut self, change: Change) -> AssignmentChange {
+        let applied = self.log.by(&self.owner, change);
+        let changed = self
+            .tracker
+            .observe(&self.log.state, &applied.effect, &|_| None);
+        self.assignment
+            .update(&self.log.state, &self.tracker, &changed)
+    }
+
+    fn text(&mut self, name: &str) -> Id {
+        self.by_owner(Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text as i32,
+            name: name.into(),
+            ..Default::default()
+        }));
+        self.log.state.head_sequence
+    }
+
+    fn view(&mut self, channel: Id, open: bool) -> AssignmentChange {
+        let deny = if open {
+            Permissions(0)
+        } else {
+            Permissions::VIEW_CHANNEL
+        };
+        self.by_owner(deny_everyone(channel, deny))
+    }
+
+    fn groups(&self) -> Vec<(Id, Vec<Id>)> {
+        groups_of(&self.assignment)
+    }
+}
+
+fn placed(channel: Id, from: Option<Id>, to: Id) -> Placement {
+    Placement { channel, from, to }
+}
+
+#[test]
+fn channels_read_by_the_same_devices_share_a_group_and_split_when_one_is_hidden() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let random = a.text("random");
+    let staff = a.text("staff");
+    // A new channel with the same readers joins the group, without a new one.
+    assert_eq!(a.groups(), vec![(general, vec![general, random, staff])]);
+
+    // Hiding staff: the two channels still open keep the group, and staff
+    // starts its own, named by itself.
+    let change = a.view(staff, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general, random]), (staff, vec![staff])]
+    );
+    assert_eq!(change.placed, vec![placed(staff, Some(general), staff)]);
+    assert_eq!(change.started, vec![staff]);
+    // general's group keeps its readers: only the new group needs a commit.
+    assert_eq!(change.changed, vec![staff]);
+    let hid = a.log.state.head_sequence;
+    assert_eq!(a.assignment.group_at(staff, hid - 1), Some(general));
+    assert_eq!(a.assignment.group_at(staff, hid), Some(staff));
+
+    // Hiding random too moves it into staff's group: equal readers, no
+    // new group.
+    let change = a.view(random, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general]), (staff, vec![random, staff])]
+    );
+    assert_eq!(change.placed, vec![placed(random, Some(general), staff)]);
+    assert!(change.started.is_empty() && change.ended.is_empty());
+
+    // Opening staff again: it moves back to general's group. Opening
+    // random leaves staff's group with no channel, and it ends.
+    let change = a.view(staff, true);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general, staff]), (staff, vec![random])]
+    );
+    assert_eq!(change.placed, vec![placed(staff, Some(staff), general)]);
+    let change = a.view(random, true);
+    assert_eq!(a.groups(), vec![(general, vec![general, random, staff])]);
+    assert_eq!(change.ended, vec![staff]);
+    assert_eq!(change.changed, vec![general]);
+}
+
+#[test]
+fn the_larger_class_keeps_a_group_whatever_its_name_and_a_deleted_anchor_keeps_naming_it() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let random = a.text("random");
+    let staff = a.text("staff");
+    // Hiding the channel the group is named by: the two others keep it,
+    // still named general.
+    let change = a.view(general, false);
+    // general names a group still standing, so its own new group takes the
+    // next free name: one past the highest id in the space.
+    assert_eq!(change.started, vec![staff + 1]);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![random, staff]), (staff + 1, vec![general])]
+    );
+
+    // Deleting general: its group ends; the group it named stands.
+    let change = a.by_owner(Change::DeleteChannel(pb::DeleteChannel {
+        channel: general,
+    }));
+    assert_eq!(change.ended, vec![staff + 1]);
+    assert_eq!(a.groups(), vec![(general, vec![random, staff])]);
+    assert_eq!(a.assignment.group_of(general), None);
+
+    // A tie between classes of one channel each: the lower channel keeps it.
+    let change = a.view(staff, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![random]), (staff, vec![staff])]
+    );
+    assert_eq!(change.placed, vec![placed(staff, Some(general), staff)]);
+}
+
+#[test]
+fn groups_whose_readers_become_equal_merge_into_the_lower_named() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let staff = a.text("staff");
+    let vault = a.text("vault");
+    a.view(staff, false);
+    // vault hidden: it joins staff's group.
+    a.view(vault, false);
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general]), (staff, vec![staff, vault])]
+    );
+    // Hiding general makes its readers equal staff's: general's group,
+    // the lower named, takes staff and vault in.
+    let change = a.view(general, false);
+    assert_eq!(a.groups(), vec![(general, vec![general, staff, vault])]);
+    assert_eq!(
+        change.placed,
+        vec![
+            placed(staff, Some(staff), general),
+            placed(vault, Some(staff), general)
+        ]
+    );
+    assert_eq!(change.ended, vec![staff]);
+    assert_eq!(change.changed, vec![general]);
+}
+
+#[test]
+fn per_channel_mode_gives_each_text_channel_its_own_group_and_voice_none() {
+    let mut a = Assigning::new();
+    a.assignment = Assignment::new(GroupMode::PerChannel);
+    let general = a.text("general");
+    let random = a.text("random");
+    a.by_owner(Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Voice as i32,
+        name: "talk".into(),
+        ..Default::default()
+    }));
+    let talk = a.log.state.head_sequence;
+    assert_eq!(
+        a.groups(),
+        vec![(general, vec![general]), (random, vec![random])]
+    );
+    assert_eq!(a.assignment.group_of(talk), None);
+    let change = a.view(random, false);
+    assert!(change.placed.is_empty());
+    assert_eq!(change.changed, vec![random]);
+}
+
+#[test]
+fn a_device_given_names_that_dont_match_its_groups_refuses_them() {
+    let mut a = Assigning::new();
+    let general = a.text("general");
+    let staff = a.text("staff");
+    a.view(staff, false);
+    let named = |pairs: &[(Id, &[Id])]| -> BTreeMap<Id, BTreeSet<Id>> {
+        pairs
+            .iter()
+            .map(|(n, c)| (*n, c.iter().copied().collect()))
+            .collect()
+    };
+    // A device that starts here: its groups are named by their lowest
+    // channels until it takes the others' names.
+    let all: Vec<Id> = a.log.state.channels.keys().copied().collect();
+    let started = || {
+        let mut fresh = Assignment::new(GroupMode::Shared);
+        fresh.update(&a.log.state, &a.tracker, &all);
+        fresh
+    };
+    let mut renamed = started();
+    for wrong in [
+        named(&[(general, &[general, staff])]),
+        named(&[(general, &[general]), (staff, &[])]),
+        named(&[(general, &[general]), (staff, &[staff]), (99, &[staff])]),
+        named(&[(1, &[general]), (2, &[general])]),
+        // Names no history makes, which would bring the next fallback name
+        // to the end of the range.
+        named(&[(general, &[general]), ((1 << 62) + 1, &[staff])]),
+    ] {
+        assert_eq!(renamed.rename(&wrong), Err(NamesMismatch), "{wrong:?}");
+        assert_eq!(renamed, started());
+    }
+    let right = named(&[(7, &[general]), (general, &[staff])]);
+    renamed.rename(&right).unwrap();
+    assert_eq!(
+        groups_of(&renamed),
+        vec![(general, vec![staff]), (7, vec![general])]
+    );
+    assert_eq!(
+        renamed.group_at(staff, a.log.state.head_sequence),
+        Some(general)
+    );
+    // Once it has taken in a later entry, names are no longer taken.
+    let mut later = started();
+    let applied = a
+        .log
+        .by(&a.owner, deny_everyone(general, Permissions::VIEW_CHANNEL));
+    let changed = a.tracker.observe(&a.log.state, &applied.effect, &|_| None);
+    later.update(&a.log.state, &a.tracker, &changed);
+    let names = later
+        .groups()
+        .iter()
+        .map(|(&n, g)| (n, g.channels.clone()))
+        .collect();
+    assert_eq!(later.rename(&names), Err(NamesMismatch));
+}
+
+#[test]
+fn shared_assignment_holds_its_rules_through_random_changes() {
+    for seed in 1..=24u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+        let mut log = Log::found(&owner);
+        log.admit(&owner, &bob);
+        log.admit(&owner, &carol);
+        let mut tracker = ReaderTracker::with_history();
+        let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+        // Restored devices whose groups stand later in the log: they build
+        // their first assignment there, mid-way through the changes.
+        WAITERS.with(|w| {
+            *w.borrow_mut() = vec![
+                Waiter::new(owner.id(), owner.device_key(), 20),
+                Waiter::new(bob.id(), bob.device_key(), 35),
+            ]
+        });
+        SEEN.with(|s| s.borrow_mut().clear());
+        start_assigned(&log, &tracker, &changed);
+        log.by(
+            &owner,
+            Change::CreateRole(pb::CreateRole {
+                name: "staff".into(),
+                ..Default::default()
+            }),
+        );
+        let role = log.state.head_sequence;
+        let changed = tracker.observe(&log.state, &Effect::AccessChanged, &|_| None);
+        ASSIGNED.with(|a| a.borrow_mut().take_in(&log, &tracker, &changed));
+        for step in 0..40 {
+            let channels: Vec<Id> = log.state.channels.keys().copied().collect();
+            let pick = |n: u64| channels[n as usize % channels.len().max(1)];
+            let change = match (next(7), channels.is_empty()) {
+                (0, _) | (_, true) => Change::CreateChannel(pb::CreateChannel {
+                    kind: if next(4) == 0 {
+                        pb::ChannelKind::Voice
+                    } else {
+                        pb::ChannelKind::Text
+                    } as i32,
+                    name: format!("c{step}"),
+                    ..Default::default()
+                }),
+                (1, _) => deny_everyone(pick(next(64)), Permissions::VIEW_CHANNEL),
+                (2, _) => deny_everyone(pick(next(64)), Permissions(0)),
+                (3, _) => Change::SetOverwrite(pb::SetOverwrite {
+                    target: Some(pb::set_overwrite::Target::Channel(pick(next(64)))),
+                    subject: Some(pb::set_overwrite::Subject::Role(role)),
+                    allow: Permissions::VIEW_CHANNEL.0,
+                    deny: 0,
+                }),
+                (4, _) => Change::SetMemberRoles(pb::SetMemberRoles {
+                    member: if next(2) == 0 { &bob } else { &carol }.id().to_vec(),
+                    roles: if next(2) == 0 { vec![role] } else { vec![] },
+                }),
+                (5, _) => Change::DeleteChannel(pb::DeleteChannel {
+                    channel: pick(next(64)),
+                }),
+                _ => Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text as i32,
+                    name: format!("t{step}"),
+                    ..Default::default()
+                }),
+            };
+            // Changes the log refuses (one that changes nothing) are skipped.
+            if log.accepts(&owner, &change) {
+                track(&mut log, &mut tracker, &owner, change);
+            }
+        }
+        ASSIGNED.with(|a| {
+            let a = a.borrow();
+            assert!(!a.shared.groups().is_empty(), "seed {seed}");
+        });
+    }
+}
+
+#[test]
+fn a_commits_framing_names_its_group_and_epoch_and_nothing_else_passes_for_one() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let owner_device = owner.device();
+    let mut group = owner_device.create_group(channel, 0, readers.head).unwrap();
+    let package = bob.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        commit_frame(&commit.commit),
+        Some((group_id(channel, 0).to_vec(), 0))
+    );
+    group.merge_own_commit(&owner_device).unwrap();
+    let sealed = owner_device.seal(&group, text("hi"), None, 5000).unwrap();
+    // An MLS message of the group at this epoch that is no commit.
+    let application = group
+        .mls
+        .create_message(
+            &owner_device.provider,
+            &DeviceSigner(&owner_device.key),
+            b"not a commit",
+        )
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert!(MlsMessageIn::tls_deserialize_exact(&application).is_ok());
+    for not_a_commit in [
+        vec![],
+        vec![0xAB; 64],
+        package,
+        commit.welcome.unwrap(),
+        sealed,
+        application,
+    ] {
+        assert_eq!(commit_frame(&not_a_commit), None);
+    }
+}
+
+#[test]
+fn a_last_resort_key_package_adds_its_device_to_more_than_one_group() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, bob_device) = (owner.device(), bob.device());
+    let last_resort = bob_device.last_resort_key_package().unwrap();
+    let ordinary = bob_device.key_package().unwrap();
+    for (package, reusable) in [(last_resort, true), (ordinary, false)] {
+        for n in 0..2u8 {
+            let id = u64::from(reusable) * 2 + u64::from(n);
+            let mut group = owner_device.create_group(id, 0, readers.head).unwrap();
+            let commit = owner_device
+                .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+                .unwrap()
+                .unwrap();
+            let joined = bob_device.join_at(
+                commit.welcome.as_ref().unwrap(),
+                commit.tree.as_deref().unwrap(),
+                commit_head_hint(&commit.commit),
+                |_| Ok(readers.clone()),
+            );
+            assert_eq!(
+                joined.is_ok(),
+                n == 0 || reusable,
+                "join {n}, reusable {reusable}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_group_replacing_another_opens_what_it_sealed_and_counts_its_epochs_on() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, old, _) = group_of(&owner, &[&bob], &readers);
+    assert_eq!(old.epoch(), 1);
+    let before = owner_device.seal(&old, text("before"), None, 1).unwrap();
+
+    // Replaced at the epoch the old group is at: the old group's key for
+    // that epoch stays, and the new group's first epoch has none.
+    let mut new = owner_device.create_group(1, 1, readers.head).unwrap();
+    new.adopt_keys(old.epoch_keys());
+    assert_eq!((new.start(), new.epoch()), (1, 1));
+    assert_eq!(body(&new.open(&before).unwrap()), "before");
+    let package = bob.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut new, &readers, &|_| Some(package.clone()), true)
+        .unwrap()
+        .unwrap();
+    new.merge_own_commit(&owner_device).unwrap();
+    assert_eq!(new.epoch(), 2);
+    assert_eq!(
+        commit_frame(&commit.commit),
+        Some((group_id(1, 1).to_vec(), 0))
+    );
+    let after = owner_device.seal(&new, text("after"), None, 2).unwrap();
+    assert_eq!(body(&new.open(&before).unwrap()), "before");
+    assert_eq!(body(&new.open(&after).unwrap()), "after");
+    // The old group can't open what the new one sealed.
+    assert!(old.open(&after).is_err());
+}
+
+#[test]
+fn call_group_ids_never_read_as_channel_group_ids_and_back() {
+    let call = call_group_id(7, 9);
+    assert_eq!(&call[..4], b"call");
+    assert_eq!(parse_call_group_id(&call), Some((7, 9)));
+    assert_eq!(
+        parse_group_id(&call),
+        None,
+        "a call group is no channel group"
+    );
+    assert_eq!(
+        parse_call_group_id(&group_id(7, 9)),
+        None,
+        "nor the reverse"
+    );
+    let mut other = call;
+    other[0] = b'C';
+    assert_eq!(parse_call_group_id(&other), None);
+}
+
+// -- Call groups --------------------------------------------------------------
+
+/// The id of a new voice channel.
+fn voice_channel(log: &mut Log, owner: &Person) -> Id {
+    log.by(
+        owner,
+        Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Voice as i32,
+            name: "lounge".into(),
+            category: 0,
+            topic: String::new(),
+            position: 0,
+        }),
+    );
+    *log.state.channels.keys().max().unwrap()
+}
+
+/// Each device's view of every member's frame key, by device.
+fn keys_by_device(group: &Group, device: &Device) -> BTreeMap<PublicKey, (u32, u8, [u8; 16])> {
+    group
+        .call_keys(device)
+        .unwrap()
+        .into_iter()
+        .map(|k| (k.device, (k.leaf, k.key_index, *k.key)))
+        .collect()
+}
+
+#[test]
+fn a_call_groups_members_derive_the_same_frame_key_for_each_sender() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = voice_channel(&mut log, &owner);
+    let readers = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    assert_eq!(readers.devices.len(), 2);
+    let owner_device = owner.device();
+    let mut owner_group = owner_device
+        .create_call_group(channel, 5, readers.head)
+        .unwrap();
+    assert!(owner_group.is_call());
+    assert_eq!(owner_group.group_id(), call_group_id(channel, 5));
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(
+            &mut owner_group,
+            &readers,
+            &|_| Some(package.clone()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let bob_group = bob_device
+        .join_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
+            |_| Ok(readers.clone()),
+        )
+        .unwrap();
+    assert!(bob_group.is_call());
+
+    let mine = keys_by_device(&owner_group, &owner_device);
+    let theirs = keys_by_device(&bob_group, &bob_device);
+    assert_eq!(mine, theirs, "both sides derive every sender's key alike");
+    assert_eq!(mine.len(), 2);
+    let (owner_leaf, slot, owner_key) = mine[&owner.device_key()];
+    let (bob_leaf, _, bob_key) = mine[&bob.device_key()];
+    assert_eq!((owner_leaf, bob_leaf), (0, 1));
+    assert_eq!(slot, 6, "call epoch 6 (start 5, one commit) uses slot 6");
+    assert_ne!(owner_key, bob_key, "each sender has its own key");
+    // A call group keeps no message keys and seals nothing.
+    assert!(owner_group.epoch_keys().is_empty());
+    assert!(
+        owner_device
+            .seal(&owner_group, text("hi"), None, 6000)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_call_group_admits_only_members_who_may_connect() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = voice_channel(&mut log, &owner);
+    log.by(&owner, deny_everyone(channel, Permissions::CONNECT));
+    let call = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    assert!(
+        log.readers(channel).devices.contains_key(&bob.device_key()),
+        "bob may still view the channel"
+    );
+    assert!(
+        !call.devices.contains_key(&bob.device_key()),
+        "but may not join its call"
+    );
+    assert!(call.devices.contains_key(&owner.device_key()));
+    assert!(call.history.is_empty(), "a call shares no history");
+
+    // An owner's device that adds bob anyway is refused by the welcome's
+    // own check.
+    let owner_device = owner.device();
+    let mut group = owner_device
+        .create_call_group(channel, 0, call.head)
+        .unwrap();
+    let mut forged = call.clone();
+    forged.devices.insert(bob.device_key(), bob.id());
+    let bob_device = bob.device();
+    let package = bob_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut group, &forged, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bob_device
+            .join_at(
+                commit.welcome.as_ref().unwrap(),
+                commit.tree.as_deref().unwrap(),
+                commit_head_hint(&commit.commit),
+                |_| Ok(call.clone())
+            )
+            .err(),
+        Some(EncryptionError::NotEntitled)
+    );
+}
+
+#[test]
+fn a_device_removed_from_a_call_gets_no_key_for_later_epochs() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = voice_channel(&mut log, &owner);
+    let call = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    let owner_device = owner.device();
+    let mut owner_group = owner_device
+        .create_call_group(channel, 0, call.head)
+        .unwrap();
+    let others = [bob.device(), carol.device()];
+    let packages: BTreeMap<PublicKey, Vec<u8>> = others
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let commit = owner_device
+        .reconcile(
+            &mut owner_group,
+            &call,
+            &|d| packages.get(d).cloned(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let [bob_device, carol_device] = others;
+    let welcome = commit.welcome.unwrap();
+    let tree = commit.tree.unwrap();
+    let mut bob_group = bob_device
+        .join(&welcome, &tree, |_| Ok(call.clone()))
+        .unwrap();
+    let mut carol_group = carol_device
+        .join(&welcome, &tree, |_| Ok(call.clone()))
+        .unwrap();
+    let before = keys_by_device(&bob_group, &bob_device);
+
+    log.by(&owner, deny_everyone(channel, Permissions::CONNECT));
+    let after = Readers::of_call(&log.state, channel, &|_| None, log.time);
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    // Only the owner keeps Connect, so both bob and carol leave the group.
+    for (device, group) in [
+        (&bob_device, &mut bob_group),
+        (&carol_device, &mut carol_group),
+    ] {
+        device
+            .process_commit(group, &commit.commit, |_| Ok(after.clone()))
+            .unwrap();
+        assert!(!group.is_active(), "removed from the call's group");
+    }
+    let now = keys_by_device(&owner_group, &owner_device);
+    assert_eq!(now.len(), 1);
+    let (_, slot, key) = now[&owner.device_key()];
+    assert_eq!(slot, 2);
+    for (_, old_slot, old_key) in before.values() {
+        assert_ne!(*old_key, key, "no key a removed device held is the new one");
+        assert_eq!(*old_slot, 1);
+    }
+    for (device, group) in [(&bob_device, &bob_group), (&carol_device, &carol_group)] {
+        assert!(
+            group.call_keys(device).is_err(),
+            "a removed device derives no key at all"
+        );
+    }
+}
+
+// -- Welcomes and trees -------------------------------------------------------
+
+/// The owner's commit adding `others` to a new group, with the packages
+/// it used, by device.
+fn adding(
+    owner: &Device,
+    others: &[&Device],
+    readers: &Readers,
+) -> (Group, Commit, BTreeMap<PublicKey, Vec<u8>>) {
+    let mut group = owner.create_group(1, 0, readers.head).unwrap();
+    let packages: BTreeMap<PublicKey, Vec<u8>> = others
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let commit = owner
+        .reconcile(&mut group, readers, &|d| packages.get(d).cloned(), false)
+        .unwrap()
+        .unwrap();
+    (group, commit, packages)
+}
+
+#[test]
+fn a_welcome_carries_no_tree_and_its_tree_travels_beside_it() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (bob_device, carol_device) = (bob.device(), carol.device());
+    let (_, commit, _) = adding(&owner.device(), &[&bob_device, &carol_device], &readers);
+    let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+    // Without the tree the welcome can't be joined: it isn't inside.
+    // (A failed join spends the package, so another device tries it.)
+    assert!(
+        carol_device
+            .join(&welcome, &[], |_| Ok(readers.clone()))
+            .is_err()
+    );
+    let joined = bob_device
+        .join(&welcome, &tree, |_| Ok(readers.clone()))
+        .unwrap();
+    assert_eq!(joined.epoch(), 1);
+}
+
+#[test]
+fn a_tree_other_than_the_one_the_welcome_names_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (bob_device, carol_device) = (bob.device(), carol.device());
+    let (_, commit, _) = adding(&owner.device(), &[&bob_device, &carol_device], &readers);
+    // A tree of the same members, made by another commit: as a server
+    // passing on someone else's tree would hand it over.
+    let (_, other, _) = adding(&owner.device(), &[&bob.device(), &carol.device()], &readers);
+    let refused = bob_device.join(
+        commit.welcome.as_ref().unwrap(),
+        other.tree.as_ref().unwrap(),
+        |_| Ok(readers.clone()),
+    );
+    match refused {
+        Err(EncryptionError::Mls(m)) => assert!(m.contains("tree hash does not match"), "{m}"),
+        other => panic!(
+            "expected a refused tree, got {:?}",
+            other.map(|g| g.epoch())
+        ),
+    }
+}
+
+#[test]
+fn a_trimmed_welcome_holds_only_the_named_packages_entries_and_still_joins() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (bob_device, carol_device) = (bob.device(), carol.device());
+    let (_, commit, packages) = adding(&owner.device(), &[&bob_device, &carol_device], &readers);
+    let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+    let bob_ref = key_package_ref(&packages[&bob.device_key()]).unwrap();
+    let carol_ref = key_package_ref(&packages[&carol.device_key()]).unwrap();
+    let for_bob = trim_welcome(&welcome, &[vec![9; 32], bob_ref.clone()]).unwrap();
+    assert!(for_bob.len() < welcome.len());
+    let both = trim_welcome(&welcome, &[bob_ref, carol_ref]).unwrap();
+    assert_eq!(
+        both, welcome,
+        "naming every entry keeps the welcome as it was"
+    );
+    // Carol's entry is gone from Bob's copy.
+    assert!(
+        carol_device
+            .join(&for_bob, &tree, |_| Ok(readers.clone()))
+            .is_err()
+    );
+    let joined = bob_device
+        .join(&for_bob, &tree, |_| Ok(readers.clone()))
+        .unwrap();
+    assert_eq!(joined.epoch(), 1);
+    assert_eq!(trim_welcome(&welcome, &[vec![9; 32]]), None);
+    assert_eq!(trim_welcome(&[1, 2, 3], &[vec![9; 32]]), None);
+    assert_eq!(key_package_ref(&[1, 2, 3]), None);
+}
+
+// -- Add-only commits ------------------------------------------------------------
+
+#[test]
+fn an_add_only_commit_whose_authenticated_head_is_altered_in_transit_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &readers);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    log.admit(&owner, &carol);
+    let after = log.readers(channel);
+    let package = carol.device().key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &after, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit_head_hint(&commit.commit), Some(after.head));
+    let at = commit
+        .commit
+        .windows(HEAD_AAD.len())
+        .position(|w| w == HEAD_AAD)
+        .unwrap();
+    let mut altered = commit.commit.clone();
+    altered[at + HEAD_AAD.len() + 7] ^= 1;
+    let epoch = bob_group.epoch();
+    let refused = bob_device.process_commit(&mut bob_group, &altered, |_| Ok(after.clone()));
+    assert!(
+        matches!(refused, Err(EncryptionError::Mls(_))),
+        "{refused:?}"
+    );
+    assert_eq!(bob_group.epoch(), epoch);
+    bob_device
+        .process_commit(&mut bob_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    assert_eq!(bob_group.head(), Some(after.head));
+}
+
+/// A device's replay, answering truthfully at these heads and at no other.
+fn replay(heads: &[&Readers]) -> impl Fn(Head) -> Result<Readers, EncryptionError> {
+    let heads: Vec<Readers> = heads.iter().map(|r| (*r).clone()).collect();
+    move |head| {
+        heads
+            .iter()
+            .find(|r| r.head == head)
+            .cloned()
+            .ok_or(EncryptionError::UnknownHead)
+    }
+}
+
+#[test]
+fn a_welcome_hint_older_than_the_group_context_head_is_ignored() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[&bob], &first);
+    // An entry that changes no reader: a commit moves the context's head.
+    log.channel(&owner);
+    let moved = log.readers(channel);
+    owner_device
+        .reconcile(&mut owner_group, &moved, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let carol_device = carol.device();
+    let package = carol_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &moved, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    // Whoever delivers the commit names the first head instead.
+    let group = carol_device
+        .join_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            Some(first.head),
+            replay(&[&first, &moved]),
+        )
+        .unwrap();
+    assert_eq!(group.head(), Some(moved.head));
+}
+
+#[test]
+fn a_welcome_hint_naming_a_head_at_which_a_member_is_not_entitled_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[&bob], &first);
+    let carol_device = carol.device();
+    let package = carol_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &first, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    // Bob is kicked later; whoever delivers the commit names that head.
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let later = log.readers(channel);
+    let refused = carol_device.join_at(
+        commit.welcome.as_ref().unwrap(),
+        commit.tree.as_deref().unwrap(),
+        Some(later.head),
+        replay(&[&first, &later]),
+    );
+    assert_eq!(refused.err(), Some(EncryptionError::NotEntitled));
+    // Nothing was kept: no group, so no epoch key.
+    assert_eq!(
+        carol_device.load_group(&group_id(1, 0), vec![], None).err(),
+        Some(EncryptionError::Malformed)
+    );
+}
+
+#[test]
+fn an_add_only_commit_naming_a_head_older_than_the_last_add_named_is_refused() {
+    let (owner, bob, carol, dave) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&bob, &carol, &dave] {
+        log.admit(&owner, person);
+    }
+    let channel = log.channel(&owner);
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &first);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    log.channel(&owner);
+    let middle = log.readers(channel);
+    log.channel(&owner);
+    let last = log.readers(channel);
+    // Carol is added at the last head: the group context keeps the first.
+    let package = carol.device().key_package().unwrap();
+    let add = owner_device
+        .reconcile(&mut owner_group, &last, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    bob_device
+        .process_commit(
+            &mut bob_group,
+            &add.commit,
+            replay(&[&first, &middle, &last]),
+        )
+        .unwrap();
+    assert_eq!(bob_group.head(), Some(last.head));
+    // Dave is added back at the middle head.
+    let package = dave.device().key_package().unwrap();
+    let rollback = owner_device
+        .reconcile(&mut owner_group, &middle, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit_head_hint(&rollback.commit), Some(middle.head));
+    let epoch = bob_group.epoch();
+    let refused = bob_device.process_commit(
+        &mut bob_group,
+        &rollback.commit,
+        replay(&[&first, &middle, &last]),
+    );
+    assert_eq!(refused, Err(EncryptionError::UnknownHead));
+    assert_eq!(bob_group.epoch(), epoch);
+    assert_eq!(bob_group.head(), Some(last.head));
+}
+
+/// Applies `commit` in each of `members`' groups.
+fn apply_all(members: &mut [(Device, Group)], commit: &Commit, readers: &Readers) {
+    for (device, group) in members {
+        device
+            .process_commit(group, &commit.commit, |_| Ok(readers.clone()))
+            .unwrap();
+    }
+}
+
+/// Takes `person`'s device and group out of `members`.
+fn take(members: &mut Vec<(Device, Group)>, person: &Person) -> (Device, Group) {
+    let at = members
+        .iter()
+        .position(|(d, _)| d.device_key() == person.device_key())
+        .unwrap();
+    members.remove(at)
+}
+
+#[test]
+fn a_commit_with_a_path_after_an_add_without_one_reaches_the_added_device() {
+    let people: Vec<Person> = (0..7).map(|_| Person::new()).collect();
+    let [owner, bob, carol, xavier, erin, frank, dave] = &people[..] else {
+        unreachable!()
+    };
+    let mut log = Log::found(owner);
+    for person in &people[1..] {
+        log.admit(owner, person);
+    }
+    let channel = log.channel(owner);
+    let kick = |log: &mut Log, person: &Person| {
+        log.by(
+            owner,
+            Change::Kick(pb::Kick {
+                member: person.id().to_vec(),
+            }),
+        );
+    };
+    // Leaves 0 to 5, each add taking the leftmost blank leaf: the owner,
+    // Bob, Carol, Xavier, Erin, Frank.
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, mut others) = group_of(owner, &[bob], &first);
+    for person in [carol, xavier, erin, frank] {
+        let device = person.device();
+        let package = device.key_package().unwrap();
+        let add = owner_device
+            .reconcile(&mut owner_group, &first, &|_| Some(package.clone()), false)
+            .unwrap()
+            .unwrap();
+        owner_group.merge_own_commit(&owner_device).unwrap();
+        apply_all(&mut others, &add, &first);
+        let group = device
+            .join_at(
+                add.welcome.as_ref().unwrap(),
+                add.tree.as_deref().unwrap(),
+                commit_head_hint(&add.commit),
+                |_| Ok(first.clone()),
+            )
+            .unwrap();
+        others.push((device, group));
+    }
+    // Xavier's removal leaves leaf 3 blank.
+    kick(&mut log, xavier);
+    let readers = log.readers(channel);
+    let removal = owner_device
+        .reconcile(&mut owner_group, &readers, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    take(&mut others, xavier);
+    apply_all(&mut others, &removal, &readers);
+    // Carol's path (from leaf 2) sets the parent of leaves 0 to 3 and the
+    // root; the parent of leaves 2 and 3 stays blank, as leaf 3 is.
+    log.channel(owner);
+    let readers = log.readers(channel);
+    let (carol_device, mut carol_group) = take(&mut others, carol);
+    let path = carol_device
+        .reconcile(&mut carol_group, &readers, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    carol_group.merge_own_commit(&carol_device).unwrap();
+    others.push((owner_device, owner_group));
+    apply_all(&mut others, &path, &readers);
+    others.push((carol_device, carol_group));
+    // Dave takes leaf 3 by an add without a path: an unmerged leaf of the
+    // two parents Carol set.
+    let dave_device = dave.device();
+    let package = dave_device.key_package().unwrap();
+    let (owner_device, mut owner_group) = take(&mut others, owner);
+    let add = owner_device
+        .reconcile(
+            &mut owner_group,
+            &readers,
+            &|_| Some(package.clone()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    apply_all(&mut others, &add, &readers);
+    let dave_group = dave_device
+        .join_at(
+            add.welcome.as_ref().unwrap(),
+            add.tree.as_deref().unwrap(),
+            commit_head_hint(&add.commit),
+            |_| Ok(readers.clone()),
+        )
+        .unwrap();
+    others.push((owner_device, owner_group));
+    others.push((dave_device, dave_group));
+    // Frank's removal, committed by Erin (leaf 4): her path reaches the
+    // left half through the parent Carol set, whose key Dave never got.
+    kick(&mut log, frank);
+    let readers = log.readers(channel);
+    let (erin_device, mut erin_group) = take(&mut others, erin);
+    take(&mut others, frank);
+    let removal = erin_device
+        .reconcile(&mut erin_group, &readers, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    erin_group.merge_own_commit(&erin_device).unwrap();
+    apply_all(&mut others, &removal, &readers);
+    let sealed = erin_device
+        .seal(&erin_group, text("after"), None, 1)
+        .unwrap();
+    for (_, group) in &others {
+        assert_eq!(group.head(), Some(readers.head));
+        assert_eq!(body(&group.open(&sealed).unwrap()), "after");
+    }
+}

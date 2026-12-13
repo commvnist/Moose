@@ -1,0 +1,582 @@
+//! The harness the server's integration tests share: a server on a fresh
+//! database per test, people with identities, and gateway connections.
+#![allow(dead_code, unused_imports)]
+
+pub use std::net::SocketAddr;
+pub use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use comvoip_core::address::Address;
+pub use comvoip_core::community::{
+    Community, entry_hash, invite_code_hash, sign_attestation, sign_entry,
+};
+pub use comvoip_core::identity::{
+    DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
+};
+pub use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
+pub use comvoip_proto::Message;
+pub use comvoip_proto::v1::{
+    self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
+    response::Result as Reply, server_frame::Frame,
+};
+pub use comvoip_server::config::Config;
+pub use futures_util::{SinkExt, StreamExt};
+pub use sqlx::PgPool;
+pub use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+pub use comvoip_core::encryption::{Device, Group, Head, Readers};
+
+pub const DOMAIN: &str = "chat.example";
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+// -- A server per test ------------------------------------------------------
+
+pub struct TestServer {
+    pub addr: SocketAddr,
+    pub pool: PgPool,
+    pub claim_token: Option<String>,
+    pub app: std::sync::Arc<comvoip_server::App>,
+    pub stop: Option<tokio::sync::oneshot::Sender<()>>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+/// A fresh folder for a test server's files, under the system's temporary
+/// folder.
+pub fn media_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "comvoip_media_{:016x}",
+        u64::from_le_bytes(comvoip_server::random_bytes())
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+pub async fn fresh_database() -> PgPool {
+    let admin_url = std::env::var("COMVOIP_TEST_DATABASE_URL")
+        .expect("set COMVOIP_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
+    let admin = PgPool::connect(&admin_url)
+        .await
+        .expect("connect to the test database server");
+    let name = format!(
+        "comvoip_test_{:016x}",
+        u64::from_le_bytes(comvoip_server::random_bytes())
+    );
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let url = match admin_url.rsplit_once('/') {
+        Some((base, _)) => format!("{base}/{name}"),
+        None => panic!("COMVOIP_TEST_DATABASE_URL needs a database path"),
+    };
+    comvoip_server::db::connect(&url).await.unwrap()
+}
+
+impl TestServer {
+    pub async fn start() -> Self {
+        Self::start_on(fresh_database().await).await
+    }
+
+    pub async fn start_on(pool: PgPool) -> Self {
+        Self::start_with(pool, std::time::Duration::from_secs(120)).await
+    }
+
+    pub async fn start_with(pool: PgPool, idle_timeout: std::time::Duration) -> Self {
+        Self::start_configured(pool, |config| config.idle_timeout = idle_timeout).await
+    }
+
+    pub async fn start_configured(pool: PgPool, configure: impl FnOnce(&mut Config)) -> Self {
+        let mut config = Config::from_lookup(|name| match name {
+            "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
+            "COMVOIP_DATABASE_URL" => Some("unused".into()),
+            "COMVOIP_LISTEN" => Some("127.0.0.1:0".into()),
+            _ => None,
+        })
+        .unwrap();
+        config.media_dir = media_dir();
+        configure(&mut config);
+        let started = comvoip_server::start_with_pool(config, pool.clone())
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let app = started.app.clone();
+        let task = tokio::spawn(async move {
+            comvoip_server::serve(listener, app, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+        });
+        TestServer {
+            addr,
+            pool,
+            claim_token: started.claim_token,
+            app: started.app,
+            stop: Some(stop),
+            task,
+        }
+    }
+
+    /// Starts a server on a fresh database with `configure`'s settings,
+    /// or says why it refused to.
+    pub async fn try_start(configure: impl FnOnce(&mut Config)) -> Result<(), String> {
+        let mut config = Config::from_lookup(|name| match name {
+            "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
+            "COMVOIP_DATABASE_URL" => Some("unused".into()),
+            _ => None,
+        })
+        .unwrap();
+        let made = media_dir();
+        config.media_dir = made.clone();
+        configure(&mut config);
+        let dir = config.media_dir.clone();
+        let started = comvoip_server::start_with_pool(config, fresh_database().await)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(made);
+        started
+    }
+
+    /// Stops this server and starts another on the same database.
+    pub async fn restart(mut self) -> Self {
+        let _ = self.stop.take().unwrap().send(());
+        self.task.abort();
+        Self::start_on(self.pool.clone()).await
+    }
+}
+
+impl Drop for TestServer {
+    /// Removes the server's media folder, so test runs leave no files.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.app.config.media_dir);
+    }
+}
+
+// -- People and their connections -----------------------------------------
+
+pub struct Person {
+    pub identity: SigningKey,
+    pub device: SigningKey,
+    pub recovery: RecoveryKey,
+}
+
+impl Person {
+    pub fn new() -> Self {
+        Self {
+            identity: SigningKey::generate(),
+            device: SigningKey::generate(),
+            recovery: RecoveryKey::generate(),
+        }
+    }
+
+    pub fn id(&self) -> PublicKey {
+        self.identity.public()
+    }
+
+    pub fn document(&self, version: u64, revoked: Vec<PublicKey>) -> Signed {
+        self.document_with("someone@home.example", version, revoked)
+    }
+
+    /// A document naming `address`.
+    pub fn document_at(&self, address: &str, version: u64) -> Signed {
+        self.document_with(address, version, vec![])
+    }
+
+    fn document_with(&self, address: &str, version: u64, revoked: Vec<PublicKey>) -> Signed {
+        sign_document(
+            &self.identity,
+            &DocumentContent {
+                recovery: self.recovery.public(),
+                address: Address::parse(address).unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![issue_device_certificate(
+                    &self.identity,
+                    self.device.public(),
+                    "Laptop",
+                    1,
+                )],
+                revoked,
+                version,
+            },
+        )
+    }
+}
+
+pub type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub struct Client {
+    pub socket: Socket,
+    pub next_id: u64,
+    pub events: Vec<pb::Event>,
+    /// The space requests name (0: the community).
+    pub space: u64,
+    /// The space of every frame received, in order.
+    pub frame_spaces: Vec<u64>,
+}
+
+impl Client {
+    pub async fn open(server: &TestServer) -> (Self, pb::Challenge) {
+        Client::open_from(server, None).await
+    }
+
+    /// Opens a connection, as a proxy would forward it for `forwarded_for`.
+    pub async fn open_from(
+        server: &TestServer,
+        forwarded_for: Option<&str>,
+    ) -> (Self, pb::Challenge) {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{}/v1/gateway", server.addr)
+            .into_client_request()
+            .unwrap();
+        if let Some(address) = forwarded_for {
+            request
+                .headers_mut()
+                .insert("x-forwarded-for", address.parse().unwrap());
+        }
+        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let mut client = Client {
+            socket,
+            next_id: 1,
+            events: Vec::new(),
+            space: 0,
+            frame_spaces: Vec::new(),
+        };
+        let Frame::Challenge(challenge) = client.frame().await else {
+            panic!("expected a challenge first")
+        };
+        (client, challenge)
+    }
+
+    /// Signs in with `document` and the person's device.
+    pub async fn login_with(
+        server: &TestServer,
+        person: &Person,
+        document: Signed,
+    ) -> (Self, Result<pb::Ready, pb::Error>) {
+        Client::login_from(server, person, document, None).await
+    }
+
+    pub async fn login_from(
+        server: &TestServer,
+        person: &Person,
+        document: Signed,
+        forwarded_for: Option<&str>,
+    ) -> (Self, Result<pb::Ready, pb::Error>) {
+        let (mut client, challenge) = Client::open_from(server, forwarded_for).await;
+        let signature = person.device.sign(
+            Purpose::LoginChallenge,
+            pb::LoginChallenge {
+                nonce: challenge.nonce,
+                server_name: challenge.server_name,
+            }
+            .encode_to_vec(),
+        );
+        let auth = pb::Auth {
+            identity_document: Some(document),
+            device_key: person.device.public().to_vec(),
+            challenge_signature: Some(signature),
+        };
+        let result = match client.request(Request::Auth(auth)).await {
+            Ok(Reply::Ready(ready)) => Ok(ready),
+            Ok(other) => panic!("unexpected reply {other:?}"),
+            Err(e) => Err(e),
+        };
+        (client, result)
+    }
+
+    pub async fn login(server: &TestServer, person: &Person) -> (Self, pb::Ready) {
+        let (client, ready) = Client::login_with(server, person, person.document(1, vec![])).await;
+        (client, ready.unwrap())
+    }
+
+    pub async fn frame(&mut self) -> Frame {
+        let bytes = loop {
+            let message =
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.socket.next())
+                    .await
+                    .expect("a frame within 10 s")
+                    .expect("the connection stays open")
+                    .unwrap();
+            match message {
+                WsMessage::Binary(bytes) => break bytes,
+                WsMessage::Pong(_) => continue,
+                other => panic!("expected a binary frame, got {other:?}"),
+            }
+        };
+        let frame = pb::ServerFrame::decode(bytes.as_ref()).unwrap();
+        self.frame_spaces.push(frame.space);
+        frame.frame.unwrap()
+    }
+
+    /// Sends a request and returns its reply, keeping events that arrive
+    /// meanwhile.
+    pub async fn request(&mut self, request: Request) -> Result<Reply, pb::Error> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = pb::ClientFrame {
+            request_id: id,
+            space: self.space,
+            request: Some(request),
+        };
+        self.socket
+            .send(WsMessage::Binary(frame.encode_to_vec().into()))
+            .await
+            .unwrap();
+        loop {
+            match self.frame().await {
+                Frame::Response(r) if r.request_id == id => {
+                    return match r.result.unwrap() {
+                        Reply::Error(e) => Err(e),
+                        other => Ok(other),
+                    };
+                }
+                Frame::Event(e) => self.events.push(e),
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    }
+
+    /// The next event, from those kept while waiting for replies or the
+    /// next frame.
+    pub async fn event(&mut self) -> pb::event::Event {
+        if !self.events.is_empty() {
+            return self.events.remove(0).event.unwrap();
+        }
+        match self.frame().await {
+            Frame::Event(e) => e.event.unwrap(),
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    /// Skips events until one `pick` returns something for.
+    pub async fn event_where<T>(&mut self, pick: impl Fn(pb::event::Event) -> Option<T>) -> T {
+        loop {
+            if let Some(found) = pick(self.event().await) {
+                return found;
+            }
+        }
+    }
+
+    pub async fn submit(&mut self, entry: Signed) -> Result<pb::EntryAccepted, pb::Error> {
+        self.submit_with_token(entry, "").await
+    }
+
+    pub async fn submit_with_token(
+        &mut self,
+        entry: Signed,
+        token: &str,
+    ) -> Result<pb::EntryAccepted, pb::Error> {
+        let request = Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(entry),
+            claim_token: token.into(),
+            relay: None,
+            key_packages: None,
+        });
+        self.request(request).await.map(|r| match r {
+            Reply::EntryAccepted(a) => a,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    /// Submits an entry someone else signed, or signed long ago, vouched
+    /// for by `relay`.
+    pub async fn relay(
+        &mut self,
+        entry: Signed,
+        relay: pb::Relay,
+    ) -> Result<pb::EntryAccepted, pb::Error> {
+        let request = Request::SubmitEntry(pb::SubmitEntry {
+            entry: Some(entry),
+            claim_token: String::new(),
+            relay: Some(relay),
+            key_packages: None,
+        });
+        self.request(request).await.map(|r| match r {
+            Reply::EntryAccepted(a) => a,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    pub async fn head(&mut self) -> pb::Head {
+        match self
+            .request(Request::GetHead(pb::GetHead {}))
+            .await
+            .unwrap()
+        {
+            Reply::Head(h) => h,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    /// The whole log, read a page at a time.
+    pub async fn entries(&mut self) -> Result<Vec<Signed>, pb::Error> {
+        let mut all: Vec<Signed> = Vec::new();
+        loop {
+            let request = Request::GetEntries(pb::GetEntries {
+                after: all.len().saturating_sub(1) as u64,
+                from_start: all.is_empty(),
+                limit: 500,
+            });
+            let page = match self.request(request).await? {
+                Reply::Entries(e) => e.entries,
+                other => panic!("unexpected reply {other:?}"),
+            };
+            if page.is_empty() {
+                return Ok(all);
+            }
+            all.extend(page);
+        }
+    }
+
+    /// Signs `change` by `author` on top of the server's current head.
+    pub async fn entry(&mut self, author: &SigningKey, change: Change) -> Signed {
+        let head = self.head().await;
+        sign_entry(
+            author,
+            head.sequence + 1,
+            Some(head.hash.try_into().unwrap()),
+            now(),
+            change,
+        )
+    }
+}
+
+pub fn code(e: &pb::Error) -> ErrorCode {
+    ErrorCode::try_from(e.code).unwrap()
+}
+
+pub fn found(owner: &Person) -> Signed {
+    let change = Change::Found(pb::Found {
+        name: "Friends".into(),
+        owner_document: Some(owner.document(1, vec![])),
+        ..Default::default()
+    });
+    sign_entry(&owner.identity, 0, None, now(), change)
+}
+
+pub fn invite(code: &[u8]) -> Change {
+    Change::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        expires_at: 0,
+        max_uses: 0,
+        ..Default::default()
+    })
+}
+
+pub fn join(person: &Person, code: &[u8]) -> Change {
+    Change::Join(pb::Join {
+        invite_code: code.to_vec(),
+        identity_document: Some(person.document(1, vec![])),
+    })
+}
+
+/// A founded server with its owner signed in.
+pub async fn founded() -> (TestServer, Person, Client) {
+    founded_with(|_| {}).await
+}
+
+/// A founded server giving each text channel a group of its own, for
+/// tests that build channel groups by hand, one per channel.
+#[allow(dead_code)]
+pub async fn founded_per_channel() -> (TestServer, Person, Client) {
+    founded_with(|c| c.group_mode = comvoip_core::encryption::GroupMode::PerChannel).await
+}
+
+/// A founded server, configured by `configure`, with its owner signed in.
+pub async fn founded_with(configure: impl FnOnce(&mut Config)) -> (TestServer, Person, Client) {
+    let server = TestServer::start_configured(fresh_database().await, configure).await;
+    let owner = Person::new();
+    let (mut client, ready) = Client::login(&server, &owner).await;
+    assert!(ready.needs_founding);
+    let token = server.claim_token.clone().unwrap();
+    client
+        .submit_with_token(found(&owner), &token)
+        .await
+        .unwrap();
+    (server, owner, client)
+}
+
+/// Makes `person`, signed in here at least once, a home account of
+/// `server`, as registering would.
+pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
+    sqlx::query("INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ($1, $2, $3)")
+        .bind(name)
+        .bind(person.id().as_bytes().as_slice())
+        .bind(name.as_bytes())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+impl Client {
+    /// Asks for an empty space of `kind`, on space 0.
+    pub async fn create_space(&mut self, kind: pb::SpaceKind) -> Result<u64, pb::Error> {
+        let at = self.space;
+        self.space = 0;
+        let reply = self
+            .request(Request::CreateSpace(pb::CreateSpace { kind: kind.into() }))
+            .await;
+        self.space = at;
+        reply.map(|r| match r {
+            Reply::SpaceCreated(c) => c.space,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    /// Opens `space` and directs requests there from now on.
+    pub async fn open_space(&mut self, space: u64) -> Result<pb::Ready, pb::Error> {
+        self.space = space;
+        self.request(Request::OpenSpace(pb::OpenSpace {}))
+            .await
+            .map(|r| match r {
+                Reply::Ready(ready) => ready,
+                other => panic!("unexpected reply {other:?}"),
+            })
+    }
+}
+
+/// The founding entry of a conversation of `kind`.
+pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
+    let change = Change::Found(pb::Found {
+        name: "Chat".into(),
+        owner_document: Some(owner.document(1, vec![])),
+        kind: kind.into(),
+    });
+    sign_entry(&owner.identity, 0, None, now(), change)
+}
+
+/// An invite only `invitee` may use.
+pub fn invite_for(code: &[u8], invitee: &Person) -> Change {
+    Change::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        invitee: invitee.id().to_vec(),
+        ..Default::default()
+    })
+}
+
+/// The person's device as the shared core holds it.
+pub fn device(person: &Person) -> Device {
+    Device::new(
+        SigningKey::from_seed(&person.device.to_seed()),
+        issue_device_certificate(&person.identity, person.device.public(), "Laptop", 1),
+    )
+    .unwrap()
+}
+
+/// Who may read `channel` at log sequence `through`, replayed from the
+/// server's entries, as a client computes it.
+pub fn readers_at(entries: &[Signed], channel: u64, through: u64) -> Readers {
+    let upto = usize::try_from(through).unwrap() + 1;
+    let state = Community::replay(&entries[..upto]).unwrap();
+    Readers::of_channel(&state, channel, &|_| None)
+}

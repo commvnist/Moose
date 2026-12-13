@@ -1,0 +1,86 @@
+//! Errors a client meets. Each carries a code, a message that says what to
+//! do next, and a reference that matches the server's log line, so a person
+//! reporting a problem can quote it.
+
+use comvoip_proto::v1::{self as pb, ErrorCode};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn malformed() -> Self {
+        Self::new(
+            ErrorCode::Malformed,
+            "The app sent something this server can't read. Update the app and try again.",
+        )
+    }
+
+    pub fn not_a_member() -> Self {
+        Self::new(
+            ErrorCode::NotAMember,
+            "You're not a member of this server yet. Join with an invite first.",
+        )
+    }
+
+    pub fn not_permitted() -> Self {
+        Self::new(
+            ErrorCode::NotPermitted,
+            "You don't have permission to do that. Ask a server admin.",
+        )
+    }
+
+    pub fn banned() -> Self {
+        Self::new(ErrorCode::Banned, "You're banned from this server.")
+    }
+
+    pub fn internal() -> Self {
+        Self::new(
+            ErrorCode::Internal,
+            "Something went wrong on this server. Try again in a moment.",
+        )
+    }
+
+    /// The error as sent, with a fresh reference that is logged beside the
+    /// cause.
+    pub fn to_proto(&self, cause: &str) -> pb::Error {
+        let reference = format!("{:08x}", u32::from_le_bytes(crate::random_bytes()));
+        if self.code == ErrorCode::Internal {
+            tracing::error!(reference, code = ?self.code, cause, "request failed");
+        } else {
+            tracing::info!(reference, code = ?self.code, cause, "request refused");
+        }
+        pb::Error {
+            code: self.code as i32,
+            message: self.message.clone(),
+            reference,
+        }
+    }
+}
+
+/// A failure inside the server (database, invariant). It is logged with its
+/// cause and reaches the client as [`ApiError::internal`].
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("database: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("stored data is corrupt: {0}")]
+    Corrupt(String),
+    #[error("Valkey at COMVOIP_VALKEY_URL: {0}")]
+    Valkey(String),
+    /// Attachments' files on disk.
+    #[error("file storage: {0}")]
+    Files(#[from] std::io::Error),
+    /// Settings that can't work together, or a folder that can't be used.
+    #[error("{0}")]
+    Config(String),
+}

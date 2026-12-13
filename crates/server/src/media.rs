@@ -1,0 +1,682 @@
+//! Attachments: sealed files the apps upload over HTTPS and attach to
+//! messages. The server never holds a file's key; it stores the sealed bytes
+//! under `COMVOIP_MEDIA_DIR`, named by the blob id, and serves them to
+//! whoever holds the read secret, while the message naming them is stored.
+//!
+//! Every blob counts against the server-wide media cap (`media_usage`) from
+//! `CreateUpload` until it is removed or marked for deletion; that total
+//! changes only in the transactions that change whether a blob counts, each
+//! under the `media_usage` row's lock, taken before any blob row's.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use comvoip_core::attachment::sealed_len;
+use comvoip_core::keys::PublicKey;
+use comvoip_core::permissions::Permissions;
+use comvoip_proto::v1::{self as pb, ErrorCode};
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+use tokio::io::AsyncWriteExt;
+
+use crate::App;
+use crate::community::{CommunityService, Failure};
+use crate::error::{ApiError, ServerError};
+use crate::gateway::now_seconds;
+use crate::identity::Session;
+use crate::limits::Limiter;
+
+/// Files a message may carry.
+pub const MAX_ATTACHMENTS: usize = 10;
+/// Uploads one identity may hold that aren't attached yet.
+pub const MAX_UNATTACHED: i64 = 20;
+/// How long an upload token works.
+pub const TOKEN_SECONDS: u64 = 3600;
+/// A blob not attached this long after its upload started is deleted.
+pub const UNATTACHED_SECONDS: u64 = 24 * 3600;
+/// Attaching refuses a blob started this long ago, so no message takes a
+/// file the sweep may be deleting.
+pub const ATTACH_WITHIN_SECONDS: u64 = 23 * 3600;
+/// Uploads an identity may start an hour, in bytes, when the file limit is
+/// small: 1 GiB.
+const ALLOWANCE_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
+
+const OUT_OF_SPACE: &str = "This server is out of space for files.";
+const GONE: &str = "That file is already gone.";
+
+pub struct Media {
+    pool: PgPool,
+    dir: PathBuf,
+    /// The largest file, sealed.
+    max_sealed: u64,
+    /// The largest file, in megabytes, as people are told.
+    max_file_mb: u64,
+    /// All files together, sealed.
+    cap: u64,
+    /// Upload bytes each identity may still start, per process.
+    allowance: Limiter<PublicKey>,
+}
+
+/// A blob id from its hex form in a path.
+fn blob_id(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+fn hex(id: &[u8]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+fn sha256(bytes: &[u8]) -> Vec<u8> {
+    Sha256::digest(bytes).to_vec()
+}
+
+fn status(code: StatusCode, message: &str) -> Response {
+    crate::account::Failure::new(
+        code,
+        match code {
+            StatusCode::NOT_FOUND => ErrorCode::NotFound,
+            StatusCode::UNAUTHORIZED => ErrorCode::NotAuthenticated,
+            StatusCode::PAYLOAD_TOO_LARGE => ErrorCode::TooLarge,
+            StatusCode::INSUFFICIENT_STORAGE => ErrorCode::Unavailable,
+            StatusCode::BAD_REQUEST => ErrorCode::Malformed,
+            _ => ErrorCode::Internal,
+        },
+        message,
+    )
+    .into_response()
+}
+
+impl Media {
+    /// Checks the settings agree and that files can be written to `dir`,
+    /// by writing and removing a probe file there.
+    pub async fn open(
+        pool: PgPool,
+        dir: PathBuf,
+        max_file_mb: u64,
+        cap_gb: u64,
+    ) -> Result<Self, ServerError> {
+        let max_sealed = sealed_len(max_file_mb.saturating_mul(1_000_000));
+        let cap = cap_gb.saturating_mul(1_000_000_000);
+        if max_sealed > cap {
+            return Err(ServerError::Config(format!(
+                "COMVOIP_MAX_FILE_MB ({max_file_mb}) is larger than COMVOIP_MEDIA_MAX_GB ({cap_gb}) allows; \
+                 lower the first or raise the second"
+            )));
+        }
+        // A name of its own, so processes starting together on one folder
+        // never delete each other's probe.
+        let probe = dir.join(format!(".probe-{}", hex(&crate::random_bytes::<8>())));
+        let written = async {
+            tokio::fs::write(&probe, b"probe").await?;
+            tokio::fs::remove_file(&probe).await
+        }
+        .await;
+        if let Err(e) = written {
+            let owner = owner_of(&dir);
+            return Err(ServerError::Config(format!(
+                "files can't be written to COMVOIP_MEDIA_DIR ({}, {owner}): {e}; \
+                 make it writable by the user comvoipd runs as",
+                dir.display()
+            )));
+        }
+        let per_hour = ALLOWANCE_BYTES.max(2.0 * max_sealed as f64);
+        Ok(Self {
+            pool,
+            dir,
+            max_sealed,
+            max_file_mb,
+            cap,
+            allowance: Limiter::new(per_hour / 3600.0, per_hour),
+        })
+    }
+
+    fn path(&self, id: &[u8]) -> PathBuf {
+        self.dir.join(hex(id))
+    }
+
+    fn part(&self, id: &[u8]) -> PathBuf {
+        self.dir.join(format!("{}.part", hex(id)))
+    }
+
+    /// Starts an upload: checks the member may attach files in the channel,
+    /// the size, the cap, the member's unattached uploads and allowance.
+    pub async fn create(
+        &self,
+        delivery: &crate::delivery::Delivery,
+        community: &CommunityService,
+        session: &Session,
+        c: &pb::CreateUpload,
+        now: u64,
+    ) -> Result<pb::UploadReady, Failure> {
+        if c.read_hash.len() != 32 || c.size == 0 {
+            return Err(ApiError::malformed().into());
+        }
+        let may = delivery.may_send(community, session, c.channel, now).await
+            && community
+                .channel_permissions(&session.identity, c.channel, now)
+                .await
+                .contains(Permissions::ATTACH_FILES);
+        if !may {
+            return Err(ApiError::not_permitted().into());
+        }
+        if c.size > self.max_sealed {
+            return Err(ApiError::new(
+                ErrorCode::TooLarge,
+                format!("Files can be up to {} MB here.", self.max_file_mb),
+            )
+            .into());
+        }
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM blobs
+             WHERE uploader = $1 AND attached_at IS NULL AND NOT removed AND NOT doomed
+               AND (complete OR token_expires > $2)",
+        )
+        .bind(session.identity.as_bytes().as_slice())
+        .bind(i(now))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        if waiting >= MAX_UNATTACHED {
+            return Err(ApiError::new(
+                ErrorCode::RateLimited,
+                "Send or remove the files you've added first.",
+            )
+            .into());
+        }
+        if (used as u64).saturating_add(c.size) > self.cap {
+            tracing::warn!(
+                used,
+                cap = self.cap,
+                "an upload was refused: the media cap is full"
+            );
+            return Err(ApiError::new(ErrorCode::Unavailable, OUT_OF_SPACE).into());
+        }
+        self.allowance
+            .take_amount(&session.identity, std::time::Instant::now(), c.size as f64)
+            .map_err(|wait| {
+                ApiError::new(
+                    ErrorCode::RateLimited,
+                    format!("That's a lot to upload at once. Try again in {wait} seconds."),
+                )
+            })?;
+        let blob: [u8; 16] = crate::random_bytes();
+        let token =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::random_bytes::<32>());
+        sqlx::query(
+            "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(blob.as_slice())
+        .bind(i(community.space()))
+        .bind(i(c.channel))
+        .bind(session.identity.as_bytes().as_slice())
+        .bind(i(c.size))
+        .bind(sha256(token.as_bytes()))
+        .bind(i(now + TOKEN_SECONDS))
+        .bind(&c.read_hash)
+        .bind(i(now))
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
+            .bind(i(c.size))
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        tx.commit().await.map_err(ServerError::from)?;
+        Ok(pb::UploadReady {
+            blob: blob.to_vec(),
+            token,
+        })
+    }
+
+    /// Gives up an upload of the asker's own that isn't attached.
+    pub async fn remove(&self, session: &Session, r: &pb::RemoveUpload) -> Result<(), Failure> {
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        let row = sqlx::query(
+            "SELECT size, removed, doomed, attached_at IS NOT NULL FROM blobs
+             WHERE id = $1 AND uploader = $2 FOR UPDATE",
+        )
+        .bind(&r.blob)
+        .bind(session.identity.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let Some(row) = row else {
+            return Err(ApiError::new(ErrorCode::NotFound, GONE).into());
+        };
+        let (size, removed, doomed, attached): (i64, bool, bool, bool) =
+            (row.get(0), row.get(1), row.get(2), row.get(3));
+        if removed {
+            return Ok(());
+        }
+        if attached {
+            return Err(ApiError::new(ErrorCode::NotFound, GONE).into());
+        }
+        sqlx::query("UPDATE blobs SET removed = true WHERE id = $1")
+            .bind(&r.blob)
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        if !doomed {
+            sqlx::query("UPDATE media_usage SET bytes = bytes - $1")
+                .bind(size)
+                .execute(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
+        }
+        tx.commit().await.map_err(ServerError::from)?;
+        Ok(())
+    }
+
+    /// Attaches `blobs` to message `message`, inside the transaction that
+    /// stores it.
+    pub async fn attach(
+        tx: &mut sqlx::PgConnection,
+        space: u64,
+        channel: u64,
+        uploader: &PublicKey,
+        blobs: &[Vec<u8>],
+        message: i64,
+        now: u64,
+    ) -> Result<(), Failure> {
+        let attached = sqlx::query(
+            "UPDATE blobs SET message = $1, attached_at = $2
+             WHERE id = ANY($3) AND uploader = $4 AND space = $5 AND channel = $6
+               AND complete AND attached_at IS NULL AND NOT removed AND NOT doomed
+               AND created_at > $7",
+        )
+        .bind(message)
+        .bind(i(now))
+        .bind(blobs)
+        .bind(uploader.as_bytes().as_slice())
+        .bind(i(space))
+        .bind(i(channel))
+        .bind(i(now.saturating_sub(ATTACH_WITHIN_SECONDS)))
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?
+        .rows_affected();
+        if attached as usize != blobs.len() {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                "A file didn't finish uploading. Attach it again.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Takes an upload's body, if its token is good, into a part file, and
+    /// makes it the blob's file only if the blob still counts.
+    async fn put(&self, id: [u8; 16], headers: &HeaderMap, body: Body) -> Response {
+        let Some(token) = bearer(headers) else {
+            return status(StatusCode::UNAUTHORIZED, "This upload has no token.");
+        };
+        let now = now_seconds();
+        let row = sqlx::query(
+            "SELECT size FROM blobs WHERE id = $1 AND token_hash = $2 AND token_expires > $3
+               AND NOT complete AND NOT removed AND NOT doomed",
+        )
+        .bind(id.as_slice())
+        .bind(sha256(token.as_bytes()))
+        .bind(i(now))
+        .fetch_optional(&self.pool)
+        .await;
+        let size = match row {
+            Ok(Some(row)) => row.get::<i64, _>(0) as u64,
+            Ok(None) => {
+                return status(
+                    StatusCode::UNAUTHORIZED,
+                    "This upload's token is wrong, used or too old. Attach the file again.",
+                );
+            }
+            Err(e) => return internal(e),
+        };
+        let part = self.part(&id);
+        // A second PUT of the same token finds the part file taken.
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .await;
+        let mut file = match file {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return status(
+                    StatusCode::UNAUTHORIZED,
+                    "This upload's token is wrong, used or too old. Attach the file again.",
+                );
+            }
+            Err(e) => return disk_error(e),
+        };
+        let mut received: u64 = 0;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(_) => {
+                    discard(&part).await;
+                    return status(StatusCode::BAD_REQUEST, "The upload was cut off.");
+                }
+            };
+            received += chunk.len() as u64;
+            if received > size {
+                discard(&part).await;
+                return status(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "The upload is longer than the size it was started with.",
+                );
+            }
+            if let Err(e) = file.write_all(&chunk).await {
+                discard(&part).await;
+                return disk_error(e);
+            }
+        }
+        if received < size {
+            discard(&part).await;
+            return status(
+                StatusCode::BAD_REQUEST,
+                "The upload is shorter than the size it was started with.",
+            );
+        }
+        if let Err(e) = file.sync_all().await {
+            discard(&part).await;
+            return disk_error(e);
+        }
+        drop(file);
+        match self.complete(id, &part).await {
+            Ok(true) => StatusCode::NO_CONTENT.into_response(),
+            Ok(false) => {
+                discard(&part).await;
+                status(
+                    StatusCode::UNAUTHORIZED,
+                    "This upload was removed while it was under way. Attach the file again.",
+                )
+            }
+            Err(e) => {
+                discard(&part).await;
+                internal(e)
+            }
+        }
+    }
+
+    /// Renames the part file into place and marks the blob complete, under
+    /// the blob's row lock, only if it is neither removed nor marked.
+    async fn complete(&self, id: [u8; 16], part: &Path) -> Result<bool, ServerError> {
+        let mut tx = self.pool.begin().await?;
+        let counts: Option<bool> = sqlx::query_scalar(
+            "SELECT NOT removed AND NOT doomed AND NOT complete FROM blobs WHERE id = $1 FOR UPDATE",
+        )
+        .bind(id.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if counts != Some(true) {
+            return Ok(false);
+        }
+        let to = self.path(&id);
+        tokio::fs::rename(part, &to).await.map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "moving upload {} into place at {}: {e}",
+                    hex(&id),
+                    to.display()
+                ),
+            )
+        })?;
+        sqlx::query("UPDATE blobs SET complete = true WHERE id = $1")
+            .bind(id.as_slice())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Serves a blob's sealed bytes to the holder of its read secret, while
+    /// a stored message names it; 404 otherwise, whatever the reason.
+    async fn get(&self, id: [u8; 16], request: Request) -> Response {
+        let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
+        let Some(secret) = bearer(request.headers()) else {
+            return not_found();
+        };
+        let Ok(secret) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(secret) else {
+            return not_found();
+        };
+        let served: Result<Option<bool>, _> = sqlx::query_scalar(
+            "SELECT true FROM blobs WHERE id = $1 AND read_hash = $2
+               AND complete AND NOT doomed AND message IS NOT NULL",
+        )
+        .bind(id.as_slice())
+        .bind(comvoip_core::attachment::read_hash(&secret).as_slice())
+        .fetch_optional(&self.pool)
+        .await;
+        match served {
+            Ok(Some(true)) => {}
+            Ok(_) => return not_found(),
+            Err(e) => return internal(e),
+        }
+        let (mut parts, body) = request.into_parts();
+        // One range or the whole file: several ranges get the whole file.
+        if parts
+            .headers
+            .get(header::RANGE)
+            .and_then(|r| r.to_str().ok())
+            .is_some_and(|r| r.contains(','))
+        {
+            parts.headers.remove(header::RANGE);
+        }
+        parts.headers.remove(header::IF_MODIFIED_SINCE);
+        parts.headers.remove(header::IF_UNMODIFIED_SINCE);
+        let request = Request::from_parts(parts, body);
+        let served = tower_http::services::ServeFile::new(self.path(&id))
+            .try_call(request)
+            .await;
+        match served {
+            Ok(response) if response.status() == StatusCode::NOT_FOUND => not_found(),
+            Ok(response) => {
+                let mut response = response.map(Body::new);
+                let h = response.headers_mut();
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                h.remove(header::LAST_MODIFIED);
+                response
+            }
+            Err(e) => internal(e),
+        }
+    }
+
+    /// Marks for deletion, in one transaction, the blobs whose message is
+    /// gone, the removed ones, those never attached within 24 hours and
+    /// those whose token lapsed with no completed upload, taking them off
+    /// the total; then deletes each marked blob's files and row.
+    pub async fn sweep(&self, now: u64) -> Result<u64, ServerError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
+            .execute(&mut *tx)
+            .await?;
+        let freed: Option<i64> = sqlx::query_scalar(
+            "WITH marked AS (
+                 UPDATE blobs SET doomed = true
+                 WHERE NOT doomed AND (
+                     (attached_at IS NOT NULL AND message IS NULL)
+                     OR removed
+                     OR (attached_at IS NULL AND created_at <= $1)
+                     OR (NOT complete AND token_expires <= $2))
+                 RETURNING size, removed)
+             SELECT sum(size)::bigint FROM marked WHERE NOT removed",
+        )
+        .bind(i(now.saturating_sub(UNATTACHED_SECONDS)))
+        .bind(i(now))
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(freed) = freed {
+            sqlx::query("UPDATE media_usage SET bytes = bytes - $1")
+                .bind(freed)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        let doomed: Vec<Vec<u8>> = sqlx::query_scalar("SELECT id FROM blobs WHERE doomed")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut deleted = 0;
+        for id in doomed {
+            let mut gone = true;
+            for path in [self.path(&id), self.part(&id)] {
+                match tokio::fs::remove_file(&path).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = %path.display(), "a swept file couldn't be deleted; trying again in an hour");
+                        gone = false;
+                    }
+                }
+            }
+            if gone {
+                sqlx::query("DELETE FROM blobs WHERE id = $1 AND doomed")
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+}
+
+/// Who owns a folder, for the message when it can't be written.
+fn owner_of(dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(dir) {
+        Ok(m) => format!("owned by {}:{}", m.uid(), m.gid()),
+        Err(e) => format!("not readable: {e}"),
+    }
+}
+
+async fn discard(part: &Path) {
+    if let Err(e) = tokio::fs::remove_file(part).await {
+        tracing::warn!(error = %e, "an upload's part file couldn't be deleted; the sweep will");
+    }
+}
+
+fn disk_error(e: std::io::Error) -> Response {
+    if e.raw_os_error() == Some(28) {
+        tracing::error!("the media folder's disk is full");
+        return status(StatusCode::INSUFFICIENT_STORAGE, OUT_OF_SPACE);
+    }
+    tracing::error!(error = %e, "writing an upload failed");
+    status(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "The upload couldn't be stored.",
+    )
+}
+
+fn internal(e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, "serving a file failed");
+    status(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Something went wrong on the server. Try again.",
+    )
+}
+
+pub async fn put(
+    State(app): State<Arc<App>>,
+    UrlPath(blob): UrlPath<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    match blob_id(&blob) {
+        Some(id) => app.media.put(id, &headers, body).await,
+        None => status(StatusCode::NOT_FOUND, "That file isn't available."),
+    }
+}
+
+pub async fn get(
+    State(app): State<Arc<App>>,
+    UrlPath(blob): UrlPath<String>,
+    request: Request,
+) -> Response {
+    match blob_id(&blob) {
+        Some(id) => app.media.get(id, request).await,
+        None => status(StatusCode::NOT_FOUND, "That file isn't available."),
+    }
+}
+
+pub async fn preflight() -> impl IntoResponse {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, PUT"),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization, range, content-type",
+            ),
+            (header::ACCESS_CONTROL_MAX_AGE, "86400"),
+        ],
+    )
+}
+
+/// Lets the app at any origin read the answer, and its range.
+pub async fn any_origin(mut response: Response) -> Response {
+    let h = response.headers_mut();
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    h.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("content-range, content-length"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blob_id_is_32_hex_digits() {
+        assert_eq!(blob_id(&"0a".repeat(16)), Some([10; 16]));
+        assert_eq!(blob_id(&"0a".repeat(15)), None);
+        assert_eq!(blob_id(&"zz".repeat(16)), None);
+        assert_eq!(blob_id(&format!("é{}", "0".repeat(30))), None);
+    }
+}

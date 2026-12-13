@@ -1,0 +1,1479 @@
+//! Delivery for channel groups: the server orders each channel group's
+//! commits (one per epoch), stores and forwards sealed messages, keeps key
+//! packages, and lets one device claim each keyring request. It reads none
+//! of them; every device checks commits and messages itself.
+//!
+//! Who may take part follows the signed log: only devices that may read a
+//! channel (as the shared core derives it) fetch or send there, and a
+//! message is refused while an entry that changed who may read the channel
+//! has no commit after it, so it never reaches a device the log removed.
+//!
+//! Writes that order a group (a commit, a message) take one lock and send
+//! their event under it, so every device connected to one process receives
+//! a channel's commits and messages in the order they were stored. Across
+//! processes the group's row lock keeps them stored in order, while their
+//! events may arrive out of it: a device waits for a commit before opening
+//! a message sealed past its epoch, and opens one sealed before a commit
+//! it has already taken in.
+
+use comvoip_core::keys::PublicKey;
+use comvoip_core::permissions::Permissions;
+use comvoip_proto::v1::{self as pb, ErrorCode};
+use sqlx::{PgPool, Row};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+use crate::Outgoing;
+use crate::bus::Events;
+use crate::community::{CommunityService, Failure};
+use crate::error::{ApiError, ServerError};
+use crate::identity::Session;
+use crate::limits::Limiter;
+
+/// An envelope's largest encoded size: 64 KiB of ciphertext and its header.
+pub const MAX_ENVELOPE_BYTES: usize = 66 * 1024;
+/// A commit with its welcome and the tree beside it: creating a group
+/// takes about 5.6 KB a device with X-Wing keys (16.6 MB at 3,000), so this
+/// holds about 5,500. Larger than a frame, it comes in parts
+/// (`SubmitCommitPart`). Every reply stays within a frame: the commit
+/// alone, and the welcome with the tree, are each at most
+/// `MAX_REPLY_PART_BYTES` (8.4 MB and 8.2 MB at 3,000 devices).
+pub const MAX_COMMIT_BYTES: usize = 32 * 1024 * 1024;
+/// The most of a commit one reply carries: below the 16 MiB frame that
+/// WebSocket clients accept by default.
+pub const MAX_REPLY_PART_BYTES: usize = 15 * 1024 * 1024;
+pub const MAX_KEY_PACKAGE_BYTES: usize = 16 * 1024;
+/// Key packages kept per device; publishing more drops the oldest.
+pub const MAX_KEY_PACKAGES: i64 = 100;
+pub const MAX_PAGE: u32 = 100;
+/// A page of commits stops once past this size (it always holds one).
+pub const MAX_COMMITS_PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Commits are kept this long; a device offline longer is added again.
+const COMMIT_DAYS: i32 = 30;
+/// How long a device holds the change a group needs (`ClaimCommit`).
+pub const COMMIT_LEASE_SECONDS: u64 = 60;
+/// Bytes a member may submit for storing (commits and messages) at once,
+/// refilled at this much an hour.
+pub const STORE_BUDGET_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
+/// How long a device's claim to answer a keyring request stands.
+pub const KEYRING_CLAIM_MINUTES: i32 = 5;
+
+pub struct Delivery {
+    pool: PgPool,
+    events: Arc<Events>,
+    /// Serialises the writes that order groups, and the events they send.
+    order: Mutex<()>,
+    /// Bytes (commits and messages) each member may still store.
+    stored_bytes: Limiter<PublicKey>,
+}
+
+fn stale_epoch(epoch: u64) -> ApiError {
+    ApiError::new(
+        ErrorCode::StaleEpoch,
+        format!("This channel moved on to epoch {epoch}. The app will catch up and try again."),
+    )
+}
+
+fn group_behind() -> ApiError {
+    ApiError::new(
+        ErrorCode::GroupBehind,
+        "Who can read this channel just changed. The app will update the channel's encryption and send again.",
+    )
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(ErrorCode::TooLarge, "That's too large to send.")
+}
+
+fn not_found(what: &str) -> ApiError {
+    ApiError::new(ErrorCode::NotFound, format!("No {what} is available."))
+}
+
+/// A page size asked for: 0 asks for the most, 100.
+fn page_limit(asked: u32) -> u32 {
+    if asked == 0 {
+        MAX_PAGE
+    } else {
+        asked.min(MAX_PAGE)
+    }
+}
+
+/// The space a service keeps, as stored.
+fn sp(community: &CommunityService) -> i64 {
+    i(community.space())
+}
+
+fn i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// A stored commit's welcome and the tree beside it.
+type WelcomeRow = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Which of a channel's groups a request is about: its channel group,
+/// whose devices read and send messages, or its call group, whose devices
+/// are in the call. Each has its own tables and its own right to commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Channel,
+    Call,
+}
+
+impl Kind {
+    fn of(call: bool) -> Self {
+        if call { Kind::Call } else { Kind::Channel }
+    }
+
+    // The table names below are the only text these requests build into
+    // SQL; nothing a client sends is.
+    fn groups(self) -> &'static str {
+        match self {
+            Kind::Channel => "groups",
+            Kind::Call => "call_groups",
+        }
+    }
+
+    fn commits(self) -> &'static str {
+        match self {
+            Kind::Channel => "group_commits",
+            Kind::Call => "call_commits",
+        }
+    }
+
+    /// The channel and start epoch a group id of this kind names.
+    fn parse(self, id: &[u8]) -> Option<(u64, u64)> {
+        match self {
+            Kind::Channel => comvoip_core::encryption::parse_group_id(id),
+            Kind::Call => comvoip_core::encryption::parse_call_group_id(id),
+        }
+    }
+}
+
+/// The group of text channels a request names: `group` when set (it must
+/// stand now), else `channel`'s group; None when there is none.
+fn named_group(community: &CommunityService, channel: u64, group: u64) -> Option<u64> {
+    match group {
+        0 => community.group_of(channel),
+        g => community.group(g).map(|_| g),
+    }
+}
+
+/// A channel's current segment: (channel_start, group, group_start).
+async fn current_segment(
+    tx: &mut sqlx::PgConnection,
+    space: i64,
+    channel: u64,
+) -> Result<Option<(u64, u64, u64)>, ServerError> {
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT channel_start, group_name, group_start FROM group_segments
+         WHERE space = $1 AND channel = $2 ORDER BY channel_start DESC LIMIT 1",
+    )
+    .bind(space)
+    .bind(i(channel))
+    .fetch_optional(&mut *tx)
+    .await?;
+    Ok(row.map(|(c, g, s)| (u(c), u(g), u(s))))
+}
+
+impl Delivery {
+    pub fn new(pool: PgPool, events: Arc<Events>) -> Self {
+        Self {
+            pool,
+            events,
+            order: Mutex::new(()),
+            stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
+        }
+    }
+
+    /// Stores this device's key packages, keeping its newest 100. Call
+    /// packages (`call`) replace all the device's earlier call packages:
+    /// their secrets live only as long as the app that made them.
+    pub async fn publish_key_packages(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        packages: &[Vec<u8>],
+        last_resort: &[u8],
+        call: bool,
+    ) -> Result<(), Failure> {
+        let _gate = community.write_gate().await?;
+        if !community.is_member(&session.identity).await {
+            return Err(ApiError::not_a_member().into());
+        }
+        check_key_packages(packages, last_resort)?;
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let had: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND NOT call)",
+        )
+        .bind(session.device.as_bytes().as_slice())
+        .bind(sp(community))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        if call {
+            sqlx::query("DELETE FROM key_packages WHERE space = $2 AND device_key = $1 AND call")
+                .bind(session.device.as_bytes().as_slice())
+                .bind(sp(community))
+                .execute(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
+        }
+        store_key_packages(
+            &mut tx,
+            community.space(),
+            &session.device,
+            packages,
+            last_resort,
+            call,
+        )
+        .await
+        .map_err(ServerError::from)?;
+        tx.commit().await.map_err(ServerError::from)?;
+        // Only a device's first last-resort package is news, since claims
+        // never remove it: announcing every publish, or one after its
+        // other packages were claimed, would let any member make every
+        // reader ask again at will. Call packages only serve calls, which
+        // add devices as they join.
+        if !call && !had && !last_resort.is_empty() {
+            community.announce_device(&session.device).await;
+        }
+        Ok(())
+    }
+
+    /// Takes the oldest key package of a member's device (of its call
+    /// packages, with `call`), removing it, or else its last-resort
+    /// package, which is kept: claiming every package never stops a
+    /// device from being added.
+    pub async fn claim_key_package(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        device: &PublicKey,
+        call: bool,
+    ) -> Result<pb::KeyPackage, Failure> {
+        if !community.is_member(&session.identity).await {
+            return Err(ApiError::not_a_member().into());
+        }
+        if !community.is_member_device(device).await {
+            return Err(not_found("key package for that device").into());
+        }
+        let key = device.as_bytes().as_slice();
+        // Handing a package out and keeping its reference land together,
+        // so no package is spent unrecorded.
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let mut package: Option<Vec<u8>> = sqlx::query_scalar(
+            "DELETE FROM key_packages WHERE id =
+               (SELECT id FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort
+                AND call = $3 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+             RETURNING package",
+        )
+        .bind(key)
+        .bind(sp(community))
+        .bind(call)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        if package.is_none() {
+            package = sqlx::query_scalar(
+                "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND call = $3",
+            )
+            .bind(key)
+            .bind(sp(community))
+            .bind(call)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        }
+        let package =
+            package.ok_or_else(|| Failure::from(not_found("key package for that device")))?;
+        // Kept so this device is later given only its own welcome entries.
+        // A package that names no reference (bytes no member could add)
+        // keeps none, and the device finds no welcome for it.
+        if let Some(reference) = comvoip_core::encryption::key_package_ref(&package) {
+            sqlx::query(
+                "INSERT INTO claimed_key_packages (space, device_key, reference) VALUES ($1, $2, $3)
+                 ON CONFLICT (space, device_key, reference) DO UPDATE SET claimed_at = now()",
+            )
+            .bind(sp(community))
+            .bind(key)
+            .bind(reference)
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        }
+        tx.commit().await.map_err(ServerError::from)?;
+        Ok(pb::KeyPackage { package })
+    }
+
+    /// Orders a commit: accepted only at the group's current epoch, made
+    /// under a log head no older than the group's and no newer than the
+    /// log's, by a device that may read the channel and send there (for a
+    /// channel group) or join its call (for a call group).
+    pub async fn submit_commit(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        c: &pb::SubmitCommit,
+        now: u64,
+    ) -> Result<pb::CommitAccepted, Failure> {
+        let result = self.order_commit(community, session, c, now).await;
+        if result.is_err() && !c.call {
+            // A refused commit ends its sender's lease on the change, so the
+            // next device need not wait the lease out.
+            if let Some(group) = named_group(community, c.channel, c.group)
+                && let Err(e) = sqlx::query(
+                    "DELETE FROM commit_leases WHERE space = $1 AND group_name = $2 AND device_key = $3",
+                )
+                .bind(sp(community))
+                .bind(i(group))
+                .bind(session.device.as_bytes().as_slice())
+                .execute(&self.pool)
+                .await
+            {
+                tracing::warn!(error = ?e, group, "ending the lease of a refused commit failed");
+            }
+        }
+        result
+    }
+
+    async fn order_commit(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        c: &pb::SubmitCommit,
+        now: u64,
+    ) -> Result<pb::CommitAccepted, Failure> {
+        let _gate = community.write_gate().await?;
+        if c.commit.is_empty()
+            || c.commit.len() + c.welcome.len() + c.tree.len() > MAX_COMMIT_BYTES
+            || c.commit.len() > MAX_REPLY_PART_BYTES
+            || c.welcome.len() + c.tree.len() > MAX_REPLY_PART_BYTES
+        {
+            return Err(if c.commit.is_empty() {
+                ApiError::malformed()
+            } else {
+                too_large()
+            }
+            .into());
+        }
+        // The framing is the one part of a commit the server can read: it
+        // must name this channel's group and the epoch it claims to start
+        // (checked once the group's state is read), so bytes no member
+        // could process are never ordered.
+        let wrong_frame = || {
+            Failure::from(ApiError::new(
+                ErrorCode::Malformed,
+                "That isn't a change to this channel's encryption at that point.",
+            ))
+        };
+        let (frame_group, frame_epoch) =
+            comvoip_core::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
+        let kind = Kind::of(c.call);
+        let (frame_name, frame_start) = kind.parse(&frame_group).ok_or_else(wrong_frame)?;
+        if frame_start.checked_add(frame_epoch) != Some(c.epoch) {
+            return Err(wrong_frame());
+        }
+        community.catch_up().await?;
+        // A channel group's commit names the group, which must hold the
+        // channel its sender sends in now; a call group is its channel's.
+        let group = match kind {
+            Kind::Call => c.channel,
+            Kind::Channel => {
+                let Some(group) = named_group(community, c.channel, c.group) else {
+                    return Err(wrong_frame());
+                };
+                if community.group_of(c.channel) != Some(group) {
+                    return Err(ApiError::new(
+                        ErrorCode::StaleHead,
+                        "That channel's encryption moved to another group. The app will catch up and try again.",
+                    )
+                    .into());
+                }
+                group
+            }
+        };
+        if frame_name != group {
+            return Err(wrong_frame());
+        }
+        // A member who may not send (timed out, or read-only) can't move
+        // the channel's group either; one who may not join the call can't
+        // move its group.
+        let permitted = match kind {
+            Kind::Channel => self.may_send(community, session, c.channel, now).await,
+            Kind::Call => may_join_call(community, session, c.channel, now).await,
+        };
+        if !permitted {
+            return Err(ApiError::not_permitted().into());
+        }
+        let log_head = community.head().await.map_or(0, |h| h.sequence);
+        if c.head_sequence > log_head {
+            return Err(ApiError::new(
+                ErrorCode::StaleHead,
+                "This server doesn't hold the changes your app has. The app will send them.",
+            )
+            .into());
+        }
+        let _order = self.order.lock().await;
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch, head_sequence, start_epoch FROM {} WHERE space = $2 AND channel = $1 FOR UPDATE",
+            kind.groups()
+        )))
+        .bind(i(group))
+        .bind(sp(community))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let (epoch, head, start) = match row {
+            Some(r) => (u(r.get(0)), u(r.get(1)), u(r.get(2))),
+            None => (0, 0, 0),
+        };
+        if c.epoch != epoch {
+            return Err(stale_epoch(epoch).into());
+        }
+        // A commit to the current group, or the first commit of a group
+        // that replaces it, starting at this epoch. A commit to an earlier
+        // group comes from a device that hasn't seen it replaced: it
+        // catches up as after any lost race.
+        let replaces = frame_start != start;
+        if replaces && (frame_start != epoch || frame_epoch != 0) {
+            return Err(stale_epoch(epoch).into());
+        }
+        if c.head_sequence < head {
+            return Err(ApiError::new(
+                ErrorCode::StaleHead,
+                "This change to the channel's encryption is older than the channel's. The app will catch up and try again.",
+            )
+            .into());
+        }
+        // Charged only once the commit will be stored, so commits that lose
+        // a race cost nothing.
+        self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
+        // A call group's row also says when it last moved, so a call read
+        // as ended before this commit never ends the group it carries.
+        let moved = match kind {
+            Kind::Channel => "",
+            Kind::Call => ", updated_at = clock_timestamp()",
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {groups} (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
+             ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
+                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch{moved}",
+            groups = kind.groups()
+        )))
+        .bind(i(group))
+        .bind(i(epoch + 1))
+        .bind(i(c.head_sequence))
+        .bind(i(frame_start))
+        .bind(sp(community))
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let welcome = (!c.welcome.is_empty()).then_some(c.welcome.as_slice());
+        let tree = welcome.and((!c.tree.is_empty()).then_some(c.tree.as_slice()));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {} (space, channel, epoch, commit, welcome, head_sequence, tree) VALUES ($6, $1, $2, $3, $4, $5, $7)",
+            kind.commits()
+        )))
+        .bind(i(group))
+        .bind(i(epoch))
+        .bind(&c.commit)
+        .bind(welcome)
+        .bind(i(c.head_sequence))
+        .bind(sp(community))
+        .bind(tree)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            // Two processes ordering a group's first commit at once both
+            // find no row to lock; the second meets the first's commit
+            // here, and has lost the race as at any other epoch.
+            if e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation())
+            {
+                Failure::from(stale_epoch(epoch + 1))
+            } else {
+                ServerError::from(e).into()
+            }
+        })?;
+        if kind == Kind::Channel {
+            self.record_segments(
+                community,
+                &mut tx,
+                group,
+                epoch,
+                start,
+                frame_start,
+                c.head_sequence,
+            )
+            .await?;
+            // The change it carried is done: whoever held it, holds it no more.
+            sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND group_name = $2")
+                .bind(sp(community))
+                .bind(i(group))
+                .execute(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
+        }
+        tx.commit().await.map_err(ServerError::from)?;
+        let event = pb::CommitOrdered {
+            channel: c.channel,
+            epoch,
+            head_sequence: c.head_sequence,
+            has_welcome: welcome.is_some(),
+            call: c.call,
+            group: if kind == Kind::Channel { group } else { 0 },
+        };
+        let readers = match kind {
+            Kind::Channel => community.group(group).map(|g| g.readers),
+            Kind::Call => community.readers(c.channel),
+        };
+        if let Some(mut readers) = readers {
+            if kind == Kind::Call {
+                readers = call_audience(community, readers, c.channel, now).await;
+            }
+            self.events.send(Outgoing::to_readers(
+                community.space(),
+                &readers,
+                pb::event::Event::Commit(event),
+            ));
+        }
+        Ok(pb::CommitAccepted { epoch: epoch + 1 })
+    }
+
+    /// Starts a segment in `group` for each of its channels that the commit
+    /// starting group epoch `epoch` (made under `head`) is the first to
+    /// carry: a channel placed in the group at or before `head` whose
+    /// current segment is in another group, or in this group before a
+    /// replacement (`frame_start` past `start`), or that has none. The
+    /// segment before it ends at the entry that placed the channel, or for
+    /// a replacement at the head the replacing commit names.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_segments(
+        &self,
+        community: &CommunityService,
+        tx: &mut sqlx::PgConnection,
+        group: u64,
+        epoch: u64,
+        start: u64,
+        frame_start: u64,
+        head: u64,
+    ) -> Result<(), Failure> {
+        let Some(view) = community.group(group) else {
+            return Ok(());
+        };
+        let space = sp(community);
+        let replaced = frame_start != start || epoch == 0;
+        for &channel in &view.channels {
+            let placed = community.placed_at(channel).unwrap_or(0);
+            if placed > head {
+                continue;
+            }
+            let current = current_segment(tx, space, channel).await?;
+            let channel_start = match current {
+                Some((_, g, _)) if g == group && !replaced => continue,
+                None => epoch + 1,
+                Some((channel_start, old_group, old_start)) => {
+                    // Its last epoch in the group it leaves: that group's
+                    // epoch now (this group's, before this commit).
+                    let old_epoch: Option<i64> = if old_group == group {
+                        Some(i(epoch))
+                    } else {
+                        sqlx::query_scalar(
+                            "SELECT epoch FROM groups WHERE space = $1 AND channel = $2",
+                        )
+                        .bind(space)
+                        .bind(i(old_group))
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(ServerError::from)?
+                    };
+                    let last = channel_start + u(old_epoch.unwrap_or(0)).saturating_sub(old_start);
+                    // A channel that moved left at the entry that moved it;
+                    // one whose group is replaced was used in the old group
+                    // until the replacing commit's head.
+                    let ended = if old_group == group { head } else { placed };
+                    sqlx::query(
+                        "UPDATE group_segments SET ended_at_head = $4
+                         WHERE space = $1 AND channel = $2 AND channel_start = $3",
+                    )
+                    .bind(space)
+                    .bind(i(channel))
+                    .bind(i(channel_start))
+                    .bind(i(ended))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(ServerError::from)?;
+                    last + 1
+                }
+            };
+            sqlx::query(
+                "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            )
+            .bind(space)
+            .bind(i(channel))
+            .bind(i(channel_start))
+            .bind(i(group))
+            .bind(i(epoch + 1))
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        }
+        Ok(())
+    }
+
+    /// Takes the change `group` needs at `head` for the asking device for
+    /// [`COMMIT_LEASE_SECONDS`], unless another device holds it.
+    pub async fn claim_commit(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        c: &pb::ClaimCommit,
+        now: u64,
+    ) -> Result<pb::CommitLease, Failure> {
+        // A head another process stored is known here before it is judged.
+        community.catch_up().await?;
+        let Some(view) = community.group(c.group) else {
+            return Err(not_found("group").into());
+        };
+        let mut may = false;
+        for &channel in &view.channels {
+            if self.may_send(community, session, channel, now).await {
+                may = true;
+                break;
+            }
+        }
+        if !may || !view.readers.devices.contains_key(&session.device) {
+            return Err(ApiError::not_permitted().into());
+        }
+        let log_head = community.head().await.map_or(0, |h| h.sequence);
+        if c.head_sequence < view.newest || c.head_sequence > log_head {
+            return Err(ApiError::new(
+                ErrorCode::StaleHead,
+                "That isn't the change this group needs now. The app will catch up and try again.",
+            )
+            .into());
+        }
+        // A change the group already carries needs no one.
+        let committed: Option<i64> = sqlx::query_scalar(
+            "SELECT head_sequence FROM groups WHERE space = $1 AND channel = $2",
+        )
+        .bind(sp(community))
+        .bind(i(c.group))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if committed.is_some_and(|h| u(h) >= c.head_sequence) {
+            return Err(ApiError::new(
+                ErrorCode::AlreadyDone,
+                "This change has already been made. The app will fetch it.",
+            )
+            .into());
+        }
+        let expires_at = now + COMMIT_LEASE_SECONDS;
+        // Taken when none is held or the holder's lapsed. The holder asking
+        // again keeps its lease as it is, and one whose lease lapsed waits
+        // out one more lease while other devices take their turn: so no
+        // device can hold a change for good.
+        let taken: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO commit_leases (space, group_name, head_sequence, device_key, expires_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (space, group_name) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
+                 device_key = EXCLUDED.device_key, expires_at = EXCLUDED.expires_at
+             WHERE commit_leases.expires_at <= $6
+                 AND (commit_leases.device_key <> EXCLUDED.device_key
+                      OR commit_leases.expires_at <= $6 - $7)
+             RETURNING expires_at",
+        )
+        .bind(sp(community))
+        .bind(i(c.group))
+        .bind(i(c.head_sequence))
+        .bind(session.device.as_bytes().as_slice())
+        .bind(i(expires_at))
+        .bind(i(now))
+        .bind(i(COMMIT_LEASE_SECONDS))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if taken.is_some() {
+            return Ok(pb::CommitLease { expires_at });
+        }
+        let held: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT expires_at, device_key FROM commit_leases WHERE space = $1 AND group_name = $2",
+        )
+        .bind(sp(community))
+        .bind(i(c.group))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let (lapses, holder) = held.unwrap_or_default();
+        let lapses = u(lapses);
+        if holder == session.device.as_bytes() {
+            if lapses > now {
+                return Ok(pb::CommitLease { expires_at: lapses });
+            }
+            let turn = lapses + COMMIT_LEASE_SECONDS;
+            return Err(ApiError::new(
+                ErrorCode::AlreadyDone,
+                format!("Your claim lapsed; other devices may make this change until {turn}."),
+            )
+            .into());
+        }
+        Err(ApiError::new(
+            ErrorCode::AlreadyDone,
+            format!("Another device is making this change; its claim lapses at {lapses}."),
+        )
+        .into())
+    }
+
+    /// A text channel's segments, oldest first, for a device that reads it.
+    pub async fn segments(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        g: &pb::GetSegments,
+    ) -> Result<pb::Segments, Failure> {
+        if g.group != 0 {
+            let Some(view) = community
+                .group(g.group)
+                .filter(|v| v.readers.devices.contains_key(&session.device))
+            else {
+                return Err(ApiError::not_permitted().into());
+            };
+            // Only the channels it carries now: one that moved out keeps an
+            // open segment here until its new group commits, and its
+            // readers may no longer include the asker.
+            let channels: Vec<i64> = view.channels.iter().map(|&c| i(c)).collect();
+            let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+                "SELECT channel, channel_start, group_start FROM group_segments
+                 WHERE space = $1 AND group_name = $2 AND ended_at_head IS NULL
+                 AND channel = ANY($3) ORDER BY channel",
+            )
+            .bind(sp(community))
+            .bind(i(g.group))
+            .bind(&channels)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+            return Ok(pb::Segments {
+                segments: rows
+                    .into_iter()
+                    .map(|(channel, c, s)| pb::Segment {
+                        channel: u(channel),
+                        channel_start: u(c),
+                        group: g.group,
+                        group_start: u(s),
+                        ended_at_head: 0,
+                    })
+                    .collect(),
+            });
+        }
+        if !community.is_reader(g.channel, &session.device) {
+            return Err(ApiError::not_permitted().into());
+        }
+        let rows: Vec<(i64, i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT channel_start, group_name, group_start, ended_at_head FROM group_segments
+             WHERE space = $1 AND channel = $2 ORDER BY channel_start",
+        )
+        .bind(sp(community))
+        .bind(i(g.channel))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        Ok(pb::Segments {
+            segments: rows
+                .into_iter()
+                .map(|(c, group, s, e)| pb::Segment {
+                    channel: g.channel,
+                    channel_start: u(c),
+                    group: u(group),
+                    group_start: u(s),
+                    ended_at_head: e.map_or(0, u),
+                })
+                .collect(),
+        })
+    }
+
+    /// The channel's commits after `after_epoch`, with the group's state.
+    pub async fn commits(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        g: &pb::GetCommits,
+        now: u64,
+    ) -> Result<pb::Commits, Failure> {
+        let kind = Kind::of(g.call);
+        let (group, channel) = self
+            .fetch_target(community, session, kind, g.channel, g.group, now)
+            .await?;
+        let limit = page_limit(g.limit);
+        // The page is chosen by size before any commit is read, so a reply
+        // never holds more than its 4 MiB (or its one commit) in memory.
+        let sizes: Vec<(i64, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch, octet_length(commit) FROM {}
+             WHERE space = $4 AND channel = $1 AND epoch >= $2 ORDER BY epoch LIMIT $3",
+            kind.commits()
+        )))
+        .bind(i(group))
+        .bind(i(g.from_epoch))
+        .bind(i64::from(limit))
+        .bind(sp(community))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let mut last = None;
+        let mut bytes = 0usize;
+        for (epoch, size) in &sizes {
+            bytes += usize::try_from(*size).unwrap_or(usize::MAX);
+            if bytes > MAX_COMMITS_PAGE_BYTES && last.is_some() {
+                break;
+            }
+            last = Some(*epoch);
+        }
+        let rows = match (sizes.first(), last) {
+            (Some(&(first, _)), Some(last)) => sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT epoch, commit, welcome IS NOT NULL, head_sequence FROM {}
+                 WHERE space = $4 AND channel = $1 AND epoch BETWEEN $2 AND $3 ORDER BY epoch",
+                kind.commits()
+            )))
+            .bind(i(group))
+            .bind(first)
+            .bind(last)
+            .bind(sp(community))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(ServerError::from)?,
+            _ => Vec::new(),
+        };
+        let state = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT epoch, head_sequence, start_epoch FROM {} WHERE space = $2 AND channel = $1",
+            kind.groups()
+        )))
+        .bind(i(group))
+        .bind(sp(community))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let (epoch, head_sequence, start) =
+            state.map_or((0, 0, 0), |r| (u(r.get(0)), u(r.get(1)), u(r.get(2))));
+        let commits = rows
+            .iter()
+            .map(|r| pb::GroupCommit {
+                channel,
+                epoch: u(r.get(0)),
+                commit: r.get(1),
+                head_sequence: u(r.get(3)),
+                has_welcome: r.get(2),
+                call: g.call,
+                group: if kind == Kind::Channel { group } else { 0 },
+            })
+            .collect();
+        Ok(pb::Commits {
+            commits,
+            epoch,
+            head_sequence,
+            newest_change: match kind {
+                Kind::Channel => community.group(group).map_or(0, |v| v.newest),
+                Kind::Call => 0,
+            },
+            start,
+        })
+    }
+
+    /// The welcome of the commit that started at `epoch`, for the devices
+    /// it added.
+    pub async fn welcome(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        w: &pb::GetWelcome,
+        now: u64,
+    ) -> Result<pb::Welcome, Failure> {
+        let kind = Kind::of(w.call);
+        let (group, _) = self
+            .fetch_target(community, session, kind, w.channel, w.group, now)
+            .await?;
+        let row: Option<WelcomeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT welcome, tree FROM {} WHERE space = $3 AND channel = $1 AND epoch = $2",
+            kind.commits()
+        )))
+        .bind(i(group))
+        .bind(i(w.epoch))
+        .bind(sp(community))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let missing = || Failure::from(not_found("welcome for that change"));
+        let Some((Some(welcome), tree)) = row else {
+            return Err(missing());
+        };
+        let references: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT reference FROM claimed_key_packages WHERE space = $1 AND device_key = $2",
+        )
+        .bind(sp(community))
+        .bind(session.device.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        // A welcome stored before trees travelled beside it carries its
+        // tree inside, and its devices' packages were never recorded: it
+        // goes whole, as it always did.
+        let Some(tree) = tree else {
+            return Ok(pb::Welcome {
+                welcome,
+                tree: vec![],
+            });
+        };
+        // Reading a welcome of thousands of entries takes a while: off the
+        // threads that serve connections.
+        let welcome = tokio::task::spawn_blocking(move || {
+            comvoip_core::encryption::trim_welcome(&welcome, &references)
+        })
+        .await
+        .map_err(|e| ServerError::Corrupt(format!("reading a welcome: {e}")))?
+        .ok_or_else(missing)?;
+        Ok(pb::Welcome { welcome, tree })
+    }
+
+    /// Charges `bytes` about to be stored to the member's budget: 64 MiB at
+    /// once, refilled at 64 MiB an hour, for commits and messages together.
+    fn charge(&self, session: &Session, bytes: usize) -> Result<(), Failure> {
+        self.stored_bytes
+            .take_amount(&session.identity, std::time::Instant::now(), bytes as f64)
+            .map_err(|wait| {
+                ApiError::new(
+                    ErrorCode::RateLimited,
+                    format!("That's a lot to store at once. Try again in {wait} seconds."),
+                )
+                .into()
+            })
+    }
+
+    /// Whether this device reads `channel` and its member may send there.
+    pub(crate) async fn may_send(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        channel: u64,
+        now: u64,
+    ) -> bool {
+        community.is_reader(channel, &session.device)
+            && community
+                .channel_permissions(&session.identity, channel, now)
+                .await
+                .contains(Permissions::SEND_MESSAGES)
+    }
+
+    /// The group a fetch names, and a channel of it, if the asker may read
+    /// its commits: a reader of its channels for a group of text channels,
+    /// one who may join the call for a call group.
+    async fn fetch_target(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        kind: Kind,
+        channel: u64,
+        group: u64,
+        now: u64,
+    ) -> Result<(u64, u64), Failure> {
+        let refused = || Failure::from(ApiError::not_permitted());
+        match kind {
+            Kind::Channel => {
+                let group = named_group(community, channel, group).ok_or_else(refused)?;
+                let view = community.group(group).ok_or_else(refused)?;
+                if !view.readers.devices.contains_key(&session.device) {
+                    return Err(refused());
+                }
+                let channel = if view.channels.contains(&channel) {
+                    channel
+                } else {
+                    *view.channels.first().ok_or_else(refused)?
+                };
+                Ok((group, channel))
+            }
+            Kind::Call if may_join_call(community, session, channel, now).await => {
+                Ok((channel, channel))
+            }
+            Kind::Call => Err(refused()),
+        }
+    }
+
+    /// Stores and forwards a sealed message at the group's current epoch.
+    /// A message whose `send_id` this device already stored here is not
+    /// stored again: the first one's acceptance answers it.
+    pub async fn send(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        m: &pb::SendMessage,
+        now: u64,
+    ) -> Result<pb::MessageAccepted, Failure> {
+        if !(m.send_id.is_empty() || m.send_id.len() == 16) {
+            return Err(ApiError::malformed().into());
+        }
+        if m.envelope.is_empty() || m.envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err(if m.envelope.is_empty() {
+                ApiError::malformed()
+            } else {
+                too_large()
+            }
+            .into());
+        }
+        let files = &m.attachments;
+        let distinct: std::collections::BTreeSet<&Vec<u8>> = files.iter().collect();
+        if files.len() > crate::media::MAX_ATTACHMENTS
+            || distinct.len() != files.len()
+            || files.iter().any(|b| b.len() != 16)
+            || (m.control && !files.is_empty())
+        {
+            return Err(ApiError::malformed().into());
+        }
+        let _gate = community.write_gate().await?;
+        community.catch_up().await?;
+        // Control messages carry keys, never text, so reading is enough.
+        let allowed = if m.control {
+            community.is_reader(m.channel, &session.device)
+        } else {
+            self.may_send(community, session, m.channel, now).await
+                && (files.is_empty()
+                    || community
+                        .channel_permissions(&session.identity, m.channel, now)
+                        .await
+                        .contains(Permissions::ATTACH_FILES))
+        };
+        if !allowed {
+            return Err(ApiError::not_permitted().into());
+        }
+        let _order = self.order.lock().await;
+        // Shared with other senders, exclusive of a commit to the group in
+        // any process, until the message is stored.
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let Some(group) = community.group_of(m.channel) else {
+            return Err(group_behind().into());
+        };
+        let row = sqlx::query(
+            "SELECT epoch, head_sequence, start_epoch FROM groups WHERE space = $2 AND channel = $1 FOR SHARE",
+        )
+        .bind(i(group))
+        .bind(sp(community))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let Some(row) = row else {
+            return Err(group_behind().into());
+        };
+        let (group_epoch, head, start) = (u(row.get(0)), u(row.get(1)), u(row.get(2)));
+        if community.group(group).is_some_and(|g| head < g.newest) {
+            return Err(group_behind().into());
+        }
+        // The channel's epoch, in the segment the group's commits started
+        // for it; none yet in this group (a move not committed) is behind.
+        let epoch = match current_segment(&mut tx, sp(community), m.channel).await? {
+            Some((channel_start, g, group_start)) if g == group && group_start >= start => {
+                channel_start + group_epoch.saturating_sub(group_start)
+            }
+            _ => return Err(group_behind().into()),
+        };
+        if m.epoch != epoch {
+            return Err(stale_epoch(epoch).into());
+        }
+        // A repeat is answered from the stored message and costs nothing;
+        // anything else is charged once stored with its files, and a refused
+        // charge rolls the row back.
+        if let Some(accepted) = self.sent_before(community, session, m).await? {
+            return Ok(accepted);
+        }
+        let id: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8)
+             ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
+             RETURNING id",
+        )
+        .bind(i(m.channel))
+        .bind(session.device.as_bytes().as_slice())
+        .bind(i(epoch))
+        .bind(&m.envelope)
+        .bind(i(now))
+        .bind(m.control)
+        .bind(sp(community))
+        .bind((!m.send_id.is_empty()).then_some(m.send_id.as_slice()))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let Some(id) = id else {
+            // An earlier try of it was stored meanwhile, by another process.
+            drop(tx);
+            return self
+                .sent_before(community, session, m)
+                .await?
+                .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
+        };
+        if !files.is_empty() {
+            crate::media::Media::attach(
+                &mut tx,
+                community.space(),
+                m.channel,
+                &session.identity,
+                files,
+                id,
+                now,
+            )
+            .await?;
+        }
+        self.charge(session, m.envelope.len())?;
+        tx.commit().await.map_err(ServerError::from)?;
+        let stored = pb::StoredMessage {
+            id: u(id),
+            channel: m.channel,
+            sender_device: session.device.to_vec(),
+            epoch,
+            envelope: m.envelope.clone(),
+            server_time: now,
+            control: m.control,
+        };
+        // A removal stored through another process meanwhile leaves the
+        // removed device out of the audience. The message is stored, so a
+        // failure here is logged rather than refused, which would make the
+        // client send it again.
+        if let Err(e) = community.catch_up().await {
+            tracing::warn!(error = ?e, "catching up before announcing a message failed");
+        }
+        if let Some(readers) = community.readers(m.channel) {
+            self.events.send(Outgoing::to_readers(
+                community.space(),
+                &readers,
+                pb::event::Event::Message(stored),
+            ));
+        }
+        Ok(pb::MessageAccepted {
+            id: u(id),
+            server_time: now,
+        })
+    }
+
+    /// The acceptance of the message this device already stored here with
+    /// `m`'s send id, if any.
+    async fn sent_before(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        m: &pb::SendMessage,
+    ) -> Result<Option<pb::MessageAccepted>, Failure> {
+        if m.send_id.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT id, server_time FROM messages WHERE space = $1 AND sender_device = $2 AND send_id = $3",
+        )
+        .bind(sp(community))
+        .bind(session.device.as_bytes().as_slice())
+        .bind(m.send_id.as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        Ok(row.map(|r| pb::MessageAccepted {
+            id: u(r.get(0)),
+            server_time: u(r.get(1)),
+        }))
+    }
+
+    /// Messages before `before`, newest first.
+    pub async fn history(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        h: &pb::GetHistory,
+    ) -> Result<pb::Messages, Failure> {
+        if !community.is_reader(h.channel, &session.device) {
+            return Err(ApiError::not_permitted().into());
+        }
+        let before = if h.before == 0 { i64::MAX } else { i(h.before) };
+        let rows = sqlx::query(
+            "SELECT id, sender_device, epoch, envelope, server_time, control FROM messages
+             WHERE space = $4 AND channel = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+        )
+        .bind(i(h.channel))
+        .bind(before)
+        .bind(i64::from(page_limit(h.limit)))
+        .bind(sp(community))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        Ok(pb::Messages {
+            messages: rows
+                .iter()
+                .map(|r| pb::StoredMessage {
+                    id: u(r.get(0)),
+                    channel: h.channel,
+                    sender_device: r.get(1),
+                    epoch: u(r.get(2)),
+                    envelope: r.get(3),
+                    server_time: u(r.get(4)),
+                    control: r.get(5),
+                })
+                .collect(),
+        })
+    }
+
+    /// Lets one reader claim the answer to a keyring request.
+    pub async fn claim_keyring_request(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        k: &pb::ClaimKeyringRequest,
+    ) -> Result<(), Failure> {
+        if !community.is_reader(k.channel, &session.device) {
+            return Err(ApiError::not_permitted().into());
+        }
+        let in_channel: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM messages WHERE id = $1 AND space = $3 AND channel = $2 AND control",
+        )
+        .bind(i(k.message_id))
+        .bind(i(k.channel))
+        .bind(sp(community))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if in_channel.is_none() {
+            return Err(not_found("such message").into());
+        }
+        let device = session.device.as_bytes().as_slice();
+        // A claim stands for 5 minutes, so a device that goes away after
+        // claiming doesn't leave the request unanswered.
+        let claimed: Option<Vec<u8>> = sqlx::query_scalar(
+            "INSERT INTO keyring_answers (message_id, device_key) VALUES ($1, $2)
+             ON CONFLICT (message_id) DO UPDATE SET device_key = EXCLUDED.device_key, claimed_at = now()
+             WHERE keyring_answers.device_key = EXCLUDED.device_key
+                OR keyring_answers.claimed_at < now() - make_interval(mins => $3)
+             RETURNING device_key",
+        )
+        .bind(i(k.message_id))
+        .bind(device)
+        .bind(KEYRING_CLAIM_MINUTES)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if claimed.is_none() {
+            return Err(ApiError::new(
+                ErrorCode::AlreadyDone,
+                "Another device is already answering this.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Drops commits older than 30 days, messages older than the
+    /// community's retention, what belonged to deleted channels, and the
+    /// key packages of devices no member lists.
+    pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
+        sqlx::query(
+            "DELETE FROM group_commits WHERE created_at < now() - make_interval(days => $1)",
+        )
+        .bind(COMMIT_DAYS)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "DELETE FROM claimed_key_packages WHERE claimed_at < now() - make_interval(days => $1)",
+        )
+        .bind(COMMIT_DAYS)
+        .execute(&self.pool)
+        .await?;
+        // A call's commits go when it ends; these are of calls never read
+        // as ended (LiveKit down for a month).
+        sqlx::query(
+            "DELETE FROM call_commits WHERE created_at < now() - make_interval(days => $1)",
+        )
+        .bind(COMMIT_DAYS)
+        .execute(&self.pool)
+        .await?;
+        let days = community.retention_days().await;
+        if days > 0 {
+            let cutoff = crate::gateway::now_seconds().saturating_sub(u64::from(days) * 86_400);
+            sqlx::query("DELETE FROM messages WHERE space = $2 AND server_time < $1")
+                .bind(i(cutoff))
+                .bind(sp(community))
+                .execute(&self.pool)
+                .await?;
+        }
+        // Channels are numbered by the entry that created them, so one
+        // created while this runs has an id above `head` and is never taken
+        // for deleted.
+        let (channels, head) = community.channel_ids().await;
+        let channels: Vec<i64> = channels.into_iter().map(i).collect();
+        // Every text channel that ever held a message has segments, so the
+        // deleted ones are found there rather than by scanning messages.
+        let gone: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT channel FROM group_segments
+             WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
+        )
+        .bind(&channels)
+        .bind(i(head))
+        .bind(sp(community))
+        .fetch_all(&self.pool)
+        .await?;
+        for delete in [
+            "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)",
+            "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
+        ] {
+            sqlx::query(delete)
+                .bind(&gone)
+                .bind(sp(community))
+                .execute(&self.pool)
+                .await?;
+        }
+        // A group's commits go once no channel belongs to it (deleting the
+        // channel it is named by alone keeps them) and no channel's current
+        // segment is still in it. Its row stays, so a group given the same
+        // name later starts at the epoch this one reached and never reuses
+        // an MLS group id. A group started after the names were read was
+        // committed under a later head, so it is never taken for gone.
+        let (groups, head) = community.groups().await;
+        let names: Vec<i64> = groups.into_iter().map(|(name, _)| i(name)).collect();
+        sqlx::query(
+            "DELETE FROM group_commits c USING groups g
+             WHERE c.space = g.space AND c.channel = g.channel
+             AND g.space = $3 AND g.channel <> ALL($1) AND g.head_sequence <= $2
+             AND NOT EXISTS (SELECT 1 FROM group_segments s WHERE s.space = g.space
+                             AND s.group_name = g.channel AND s.ended_at_head IS NULL)",
+        )
+        .bind(&names)
+        .bind(i(head))
+        .bind(sp(community))
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND expires_at < $2")
+            .bind(sp(community))
+            .bind(i(crate::gateway::now_seconds()))
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "DELETE FROM call_groups WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
+        )
+        .bind(&channels)
+        .bind(i(head))
+        .bind(sp(community))
+        .execute(&self.pool)
+        .await?;
+        // Under the community's read lock, so a device whose member joins
+        // meanwhile keeps the packages it publishes.
+        community
+            .with_member_devices(|devices| async move {
+                sqlx::query("DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)")
+                    .bind(devices)
+                    .bind(sp(community))
+                    .execute(&self.pool)
+                    .await
+                    .map(|_| ())
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+/// Refuses more packages than a device keeps, or any empty or oversized.
+pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<(), ApiError> {
+    if packages.len() > MAX_KEY_PACKAGES as usize {
+        return Err(too_large());
+    }
+    if packages
+        .iter()
+        .any(|p| p.is_empty() || p.len() > MAX_KEY_PACKAGE_BYTES)
+        || last_resort.len() > MAX_KEY_PACKAGE_BYTES
+    {
+        return Err(ApiError::malformed());
+    }
+    Ok(())
+}
+
+/// Stores `device`'s key packages, checked by [`check_key_packages`], in
+/// `tx`: keeps its newest 100, and replaces its last-resort package when
+/// one is given.
+pub async fn store_key_packages(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space: u64,
+    device: &PublicKey,
+    packages: &[Vec<u8>],
+    last_resort: &[u8],
+    call: bool,
+) -> Result<(), sqlx::Error> {
+    let device = device.as_bytes().as_slice();
+    let space = i(space);
+    for package in packages {
+        sqlx::query(
+            "INSERT INTO key_packages (space, device_key, package, call) VALUES ($3, $1, $2, $4)",
+        )
+        .bind(device)
+        .bind(package)
+        .bind(space)
+        .bind(call)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if !last_resort.is_empty() {
+        sqlx::query(
+            "INSERT INTO key_packages (space, device_key, package, last_resort, call) VALUES ($3, $1, $2, true, $4)
+             ON CONFLICT (space, device_key, call) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
+        )
+        .bind(device)
+        .bind(last_resort)
+        .bind(space)
+        .bind(call)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query(
+        "DELETE FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort AND call = $4
+           AND id NOT IN
+           (SELECT id FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort
+            AND call = $4 ORDER BY id DESC LIMIT $2)",
+    )
+    .bind(device)
+    .bind(MAX_KEY_PACKAGES)
+    .bind(space)
+    .bind(call)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Whether the asker's device may be in `channel`'s call now: a reader of a
+/// channel with calls whose member has View Channel and Connect there.
+async fn may_join_call(
+    community: &CommunityService,
+    session: &Session,
+    channel: u64,
+    now: u64,
+) -> bool {
+    community.is_reader(channel, &session.device)
+        && community.is_call_channel(channel).await
+        && crate::calls::entitled(
+            community
+                .channel_permissions(&session.identity, channel, now)
+                .await,
+        )
+}
+
+/// The channel's readers whose member may join its call: who hears of a
+/// call group's commits.
+async fn call_audience(
+    community: &CommunityService,
+    mut readers: comvoip_core::encryption::Readers,
+    channel: u64,
+    now: u64,
+) -> comvoip_core::encryption::Readers {
+    let mut allowed = std::collections::BTreeMap::new();
+    for identity in readers.devices.values() {
+        if !allowed.contains_key(identity) {
+            let permissions = community.channel_permissions(identity, channel, now).await;
+            allowed.insert(*identity, crate::calls::entitled(permissions));
+        }
+    }
+    readers.devices.retain(|_, identity| allowed[identity]);
+    readers
+}

@@ -1,0 +1,1621 @@
+//! The community's signed log on this server: every entry is checked by the
+//! shared core's replay before it is stored, and the replayed state is kept
+//! in memory.
+//!
+//! Appends are serialised by the state lock within a process and by the
+//! table's primary key across processes, so two writers can never store two
+//! entries at one sequence. When several processes serve the server, each
+//! catches up from the table before appending, when another process says it
+//! appended, and after any fan-out it may have missed.
+
+use std::net::IpAddr;
+
+use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Id, Invite};
+use comvoip_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
+use comvoip_core::identity::KnownIdentity;
+use comvoip_core::keys::PublicKey;
+use comvoip_proto::Message;
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use std::sync::Arc;
+
+use tokio::sync::RwLock;
+
+use crate::Outgoing;
+use crate::bus::Events;
+use crate::db;
+use crate::delivery::{check_key_packages, store_key_packages};
+use crate::error::{ApiError, ServerError};
+
+/// How far an entry's own time may be from the server's clock.
+pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
+pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
+const BAN_PREFIX_DAYS: i32 = 30;
+const CLAIM_TOKEN: &str = "claim_token_sha256";
+/// The most devices one `GroupBehind` ranks.
+const RANKED: usize = 8;
+
+/// A log's readers and groups, as it replays.
+struct Views {
+    tracker: ReaderTracker,
+    groups: Assignment,
+}
+
+impl Views {
+    fn new(mode: GroupMode) -> Self {
+        Views {
+            tracker: ReaderTracker::default(),
+            groups: Assignment::new(mode),
+        }
+    }
+
+    /// Takes in one more entry; returns the groups it left behind, each
+    /// with the readers its channels had before the entry when `live` (a
+    /// replay at start-up ranks no one, so it keeps none).
+    fn observe(
+        &mut self,
+        state: &Community,
+        effect: &Effect,
+        live: bool,
+    ) -> Vec<(Id, Option<Readers>)> {
+        // Who read each group before: kept only for an entry that can
+        // change readers, one reader set per group.
+        let before: std::collections::BTreeMap<Id, Readers> = match effect {
+            _ if !live => Default::default(),
+            Effect::None | Effect::MessageDeleted { .. } => Default::default(),
+            _ => self
+                .groups
+                .groups()
+                .iter()
+                .filter_map(|(&name, g)| {
+                    let channel = g.channels.first()?;
+                    Some((name, self.tracker.readers.get(channel)?.clone()))
+                })
+                .collect(),
+        };
+        let was: std::collections::BTreeMap<Id, Id> = if before.is_empty() {
+            Default::default()
+        } else {
+            self.groups
+                .groups()
+                .iter()
+                .flat_map(|(&name, g)| g.channels.iter().map(move |&c| (c, name)))
+                .collect()
+        };
+        let changed = self.tracker.observe(state, effect, &|_| None);
+        let change = self.groups.update(state, &self.tracker, &changed);
+        change
+            .changed
+            .into_iter()
+            .map(|group| {
+                // The readers its channels had: those of the group any of
+                // them was in, which held equal readers.
+                let earlier = self.groups.group(group).and_then(|g| {
+                    g.channels
+                        .iter()
+                        .find_map(|c| was.get(c))
+                        .and_then(|old| before.get(old).cloned())
+                });
+                (group, earlier)
+            })
+            .collect()
+    }
+}
+
+/// A group of text channels as it stands.
+pub struct GroupView {
+    pub channels: std::collections::BTreeSet<Id>,
+    pub newest: u64,
+    pub readers: Readers,
+}
+
+pub struct CommunityService {
+    pool: PgPool,
+    /// The log this service keeps: 0 is the server's community, any other
+    /// a conversation hosted beside it.
+    space: u64,
+    /// For a conversation, the home account's identity that made the
+    /// space, the only one that may found it, and the kind it was made for.
+    creator: Option<(PublicKey, pb::SpaceKind)>,
+    state: RwLock<Option<Community>>,
+    /// Who may read each channel, the newest entry that changed it, and
+    /// each text channel's group. Written only under the state's write
+    /// lock, so it never runs ahead of or behind the state for long.
+    views: std::sync::RwLock<Views>,
+    events: Arc<Events>,
+    /// Set, under the state's write lock, once the sweep deleted this
+    /// space; a request that still holds the service finds it gone.
+    deleted: std::sync::atomic::AtomicBool,
+    /// Held shared by each write outside the log (key packages, commits,
+    /// messages) from its access check to its insert, and exclusively by
+    /// the sweep's delete, so no such write lands in a deleted space.
+    /// Taken before the state lock wherever both are held.
+    writes: RwLock<()>,
+    /// Set once what writes here stored for a space another process
+    /// deleted is gone too.
+    purged: std::sync::atomic::AtomicBool,
+}
+
+/// The invite a code hash names, if it can still be used at `now`.
+fn valid_invite<'a>(c: &'a Community, code_hash: &[u8], now: u64) -> Result<&'a Invite, ApiError> {
+    let hash: Hash = code_hash.try_into().map_err(|_| ApiError::malformed())?;
+    let invite = c
+        .invites
+        .get(&hash)
+        .ok_or_else(|| refused(&EntryError::NotFound("invite")))?;
+    let expired = invite.expires_at != 0 && now > invite.expires_at;
+    let used_up = invite.max_uses != 0 && invite.uses >= invite.max_uses;
+    if invite.revoked || expired || used_up {
+        return Err(refused(&EntryError::Invalid(
+            "the invite is no longer valid",
+        )));
+    }
+    Ok(invite)
+}
+
+/// The network a ban extends to: the /64 of an IPv6 address, or the IPv4
+/// address itself.
+pub fn prefix(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}/32"),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => format!("{v4}/32"),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+    }
+}
+
+fn refused(e: &EntryError) -> ApiError {
+    match e {
+        EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(
+            ErrorCode::StaleHead,
+            "The server has newer changes. The app will catch up and try again.",
+        ),
+        EntryError::NotAMember => ApiError::not_a_member(),
+        EntryError::NotPermitted | EntryError::Hierarchy => ApiError::not_permitted(),
+        EntryError::Invalid("banned") => ApiError::banned(),
+        EntryError::Invalid("the invite is no longer valid") => ApiError::new(
+            ErrorCode::EntryRefused,
+            "This invite has expired. Ask for a new one.",
+        ),
+        EntryError::NotFound("invite") => ApiError::new(
+            ErrorCode::NotFound,
+            "This invite doesn't exist. Check the link, or ask for a new one.",
+        ),
+        other => ApiError::new(
+            ErrorCode::EntryRefused,
+            format!("The server refused this change: {other}."),
+        ),
+    }
+}
+
+fn head_of(c: &Community) -> pb::Head {
+    pb::Head {
+        root_hash: c.root_hash.to_vec(),
+        sequence: c.head_sequence,
+        hash: c.head_hash.to_vec(),
+    }
+}
+
+impl CommunityService {
+    /// Replays the community's stored log (space 0).
+    pub async fn load(pool: PgPool, events: Arc<Events>) -> Result<Self, ServerError> {
+        Self::load_space(pool, events, 0, None).await
+    }
+
+    /// Replays a space's stored log; `creator` names who made a
+    /// conversation's space and for which kind.
+    pub async fn load_space(
+        pool: PgPool,
+        events: Arc<Events>,
+        space: u64,
+        creator: Option<(PublicKey, pb::SpaceKind)>,
+    ) -> Result<Self, ServerError> {
+        let (state, views) = replay(&pool, space, events.group_mode()).await?;
+        Ok(Self {
+            pool,
+            space,
+            creator,
+            state: RwLock::new(state),
+            views: std::sync::RwLock::new(views),
+            events,
+            deleted: std::sync::atomic::AtomicBool::new(false),
+            purged: std::sync::atomic::AtomicBool::new(false),
+            writes: RwLock::new(()),
+        })
+    }
+
+    pub fn space(&self) -> u64 {
+        self.space
+    }
+
+    fn sql_space(&self) -> i64 {
+        self.space as i64
+    }
+
+    /// Whether this space's log has no members left (a conversation
+    /// everyone left, or one never founded).
+    pub async fn is_empty(&self) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_none_or(|c| c.members.is_empty())
+    }
+
+    /// Holds off the sweep's delete until dropped: take it before a
+    /// write's access check and keep it through the insert. Refused once
+    /// the space is deleted.
+    pub async fn write_gate(&self) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, ApiError> {
+        let gate = self.writes.read().await;
+        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(gone());
+        }
+        Ok(gate)
+    }
+
+    pub async fn is_founded(&self) -> bool {
+        self.state.read().await.is_some()
+    }
+
+    /// Deletes this conversation's space and everything stored for it, if
+    /// everyone has left it, or it was never founded and `stale` (made
+    /// over a day ago). Judged and done under the state's write lock and
+    /// the write gate ([`CommunityService::write_gate`]), so neither an
+    /// entry nor any other write lands between. True if deleted.
+    pub async fn delete_if_unused(&self, stale: bool) -> Result<bool, ServerError> {
+        let _writes = self.writes.write().await;
+        let mut guard = self.state.write().await;
+        if self.space != 0 && self.events.is_shared() {
+            // Another process may have stored entries (a join) since.
+            self.sync_locked(&mut guard).await?;
+        }
+        let unused = match guard.as_ref() {
+            None => stale,
+            Some(c) => c.members.is_empty(),
+        };
+        if self.space == 0 || !unused {
+            return Ok(false);
+        }
+        let space = self.sql_space();
+        let mut tx = self.pool.begin().await?;
+        // Every entry insert holds this row shared (store_entry, found), so
+        // none lands between the check below and the deletes, on any
+        // process.
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM spaces WHERE id = $1 FOR UPDATE")
+                .bind(space)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_some() {
+            let stored: Option<i64> =
+                sqlx::query_scalar("SELECT max(sequence) FROM governance_log WHERE space = $1")
+                    .bind(space)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if stored.map(|s| s as u64) != guard.as_ref().map(|c| c.head_sequence) {
+                // An entry landed since the sync: judged again next sweep.
+                return Ok(false);
+            }
+        }
+        for delete in [
+            "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM group_segments WHERE space = $1",
+            "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM key_packages WHERE space = $1",
+            "DELETE FROM attestations WHERE space = $1",
+            "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM call_rooms WHERE space = $1",
+            "DELETE FROM call_groups WHERE space = $1",
+            "DELETE FROM ban_prefixes WHERE space = $1",
+            "DELETE FROM governance_log WHERE space = $1",
+            "DELETE FROM spaces WHERE id = $1",
+        ] {
+            sqlx::query(delete).bind(space).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        self.purged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.deleted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Other processes drop it at once rather than at their next beat.
+        self.events.log_advanced(self.space);
+        Ok(true)
+    }
+
+    /// Takes in a state after one more entry and announces, to each
+    /// group's new readers, that it must be committed at this head before
+    /// messages in its channels open, ranking who commits it.
+    fn track(&self, state: &Community, effect: &Effect) {
+        let mut views = self.views.write().expect("views lock");
+        let now = crate::gateway::now_seconds();
+        for (group, before) in views.observe(state, effect, true) {
+            let Some(g) = views.groups.group(group) else {
+                continue;
+            };
+            let Some(readers) = views.groups.readers(&views.tracker, group) else {
+                continue;
+            };
+            let ranked = self.rank(state, group, &g.channels, readers, before.as_ref(), now);
+            // Every process derives this from the log itself, ranking the
+            // devices connected to it.
+            self.events.send_here(Outgoing::to_readers(
+                self.space,
+                readers,
+                pb::event::Event::GroupBehind(pb::GroupBehind {
+                    channel: g.channels.first().copied().unwrap_or(group),
+                    head_sequence: state.head_sequence,
+                    group,
+                    ranked,
+                }),
+            ));
+        }
+    }
+
+    /// Up to [`RANKED`] devices connected to this process that can commit
+    /// a change to `group`: readers before (`before`; None: none could) and
+    /// after, allowed to send in one of its channels, in committer order.
+    fn rank(
+        &self,
+        state: &Community,
+        group: Id,
+        channels: &std::collections::BTreeSet<Id>,
+        readers: &Readers,
+        before: Option<&Readers>,
+        now: u64,
+    ) -> Vec<Vec<u8>> {
+        // A group whose channels no one read before (a new channel's) may
+        // be started by any of its readers.
+        let before = before.unwrap_or(readers);
+        let mut candidates: Vec<([u8; 32], PublicKey, PublicKey)> = readers
+            .devices
+            .iter()
+            .filter(|(device, owner)| before.devices.get(device) == Some(owner))
+            .filter(|(device, _)| self.events.is_connected(self.space, device))
+            .map(|(device, owner)| {
+                let order =
+                    comvoip_core::encryption::committer_order(group, state.head_sequence, device);
+                (order, *device, *owner)
+            })
+            .collect();
+        candidates.sort_unstable();
+        candidates
+            .into_iter()
+            .filter(|(_, _, owner)| {
+                channels.iter().any(|&c| {
+                    state
+                        .channel_permissions(owner, c, now)
+                        .contains(comvoip_core::permissions::Permissions::SEND_MESSAGES)
+                })
+            })
+            .take(RANKED)
+            .map(|(_, device, _)| device.to_vec())
+            .collect()
+    }
+
+    /// Tells the readers of each channel `device` may read that it can be
+    /// added now: sent when a device first publishes key packages, so a
+    /// listed device that connects after members found it had none is
+    /// added at once rather than at their next change.
+    /// The devices ranked to add it are this process's, as for any change;
+    /// the device itself, which no group holds yet, is never one.
+    pub async fn announce_device(&self, device: &PublicKey) {
+        let guard = self.state.read().await;
+        if let Some(state) = guard.as_ref() {
+            self.announce_in(state, device);
+        }
+    }
+
+    /// [`Self::announce_device`] where the caller holds the state.
+    fn announce_in(&self, state: &Community, device: &PublicKey) {
+        let now = crate::gateway::now_seconds();
+        let views = self.views.read().expect("views lock");
+        for (&group, g) in views.groups.groups() {
+            let Some(readers) = views.groups.readers(&views.tracker, group) else {
+                continue;
+            };
+            if readers.devices.contains_key(device) {
+                let mut others = readers.clone();
+                others.devices.remove(device);
+                let ranked = self.rank(state, group, &g.channels, &others, None, now);
+                self.events.send(Outgoing::to_readers(
+                    self.space,
+                    readers,
+                    pb::event::Event::GroupBehind(pb::GroupBehind {
+                        channel: g.channels.first().copied().unwrap_or(group),
+                        head_sequence: g.newest,
+                        group,
+                        ranked,
+                    }),
+                ));
+            }
+        }
+    }
+
+    /// Sends `event` to every member now, wherever they are connected.
+    pub async fn announce(&self, event: pb::event::Event) {
+        let guard = self.state.read().await;
+        self.events
+            .send(Outgoing::to_members(self.space, guard.iter(), event));
+    }
+
+    /// Sends `event` to every member connected to this process: for events
+    /// each process makes itself, such as presence that Valkey announced.
+    pub async fn announce_here(&self, event: pb::event::Event) {
+        let guard = self.state.read().await;
+        self.events
+            .send_here(Outgoing::to_members(self.space, guard.iter(), event));
+    }
+
+    /// Takes in the entries other processes stored since this one's head,
+    /// announcing each to the connections here as if submitted here.
+    /// A conversation another process deleted is marked deleted here.
+    pub async fn sync(&self) -> Result<(), ServerError> {
+        let (stored, exists): (Option<i64>, bool) = sqlx::query_as(
+            "SELECT (SELECT max(sequence) FROM governance_log WHERE space = $1),
+                    $1 = 0 OR EXISTS (SELECT 1 FROM spaces WHERE id = $1)",
+        )
+        .bind(self.sql_space())
+        .fetch_one(&self.pool)
+        .await?;
+        self.sync_to(stored.map(|s| s as u64), exists).await
+    }
+
+    /// As [`Self::sync`], given the stored head and whether the space
+    /// still exists, as read for many spaces at once.
+    pub async fn sync_to(&self, stored: Option<u64>, exists: bool) -> Result<(), ServerError> {
+        if !exists {
+            let _guard = self.state.write().await;
+            self.deleted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        let head = self.state.read().await.as_ref().map(|c| c.head_sequence);
+        if stored == head {
+            return Ok(());
+        }
+        let mut guard = self.state.write().await;
+        self.sync_locked(&mut guard).await
+    }
+
+    /// Once another process deleted this space, deletes what writes here
+    /// that passed their checks just before stored for it. Waits for
+    /// those writes, so never call it holding the write gate.
+    pub async fn purge_if_deleted_elsewhere(&self) -> Result<(), ServerError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.is_deleted() || self.purged.load(Relaxed) {
+            return Ok(());
+        }
+        let _writes = self.writes.write().await;
+        let mut tx = self.pool.begin().await?;
+        for delete in [
+            "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM groups WHERE space = $1",
+            "DELETE FROM group_segments WHERE space = $1",
+            "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM key_packages WHERE space = $1",
+            "DELETE FROM attestations WHERE space = $1",
+            "DELETE FROM member_presence WHERE space = $1",
+            "DELETE FROM call_rooms WHERE space = $1",
+            "DELETE FROM call_groups WHERE space = $1",
+        ] {
+            sqlx::query(delete)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        self.purged.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Whether what writes here stored for this deleted space is gone.
+    pub fn is_purged(&self) -> bool {
+        self.purged.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the sweep, here or on another process, deleted this space.
+    pub fn is_deleted(&self) -> bool {
+        self.deleted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Catches up with entries other processes stored, when there are
+    /// others: before a write whose check rests on who may read. Refused
+    /// once another process deleted the space.
+    pub async fn catch_up(&self) -> Result<(), Failure> {
+        if self.events.is_shared() {
+            self.sync().await?;
+            if self.is_deleted() {
+                return Err(gone().into());
+            }
+        }
+        Ok(())
+    }
+
+    /// As [`Self::sync`], under the state's write lock.
+    async fn sync_locked(&self, guard: &mut Option<Community>) -> Result<(), ServerError> {
+        let after = guard.as_ref().map_or(-1, |c| c.head_sequence as i64);
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT sequence, entry FROM governance_log WHERE space = $2 AND sequence > $1
+             ORDER BY sequence",
+        )
+        .bind(after)
+        .bind(self.sql_space())
+        .fetch_all(&self.pool)
+        .await?;
+        for (sequence, row) in rows {
+            let corrupt = |e: EntryError| {
+                ServerError::Corrupt(format!(
+                    "stored entry {sequence} of space {} does not replay: {e}",
+                    self.space
+                ))
+            };
+            let signed =
+                Signed::decode(row.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+            let event = match guard {
+                None => {
+                    let (community, _) = Community::found(&signed).map_err(corrupt)?;
+                    self.track(&community, &Effect::AccessChanged);
+                    let event = Outgoing::to_members(
+                        self.space,
+                        [&community],
+                        pb::event::Event::EntryAppended(signed),
+                    );
+                    *guard = Some(community);
+                    event
+                }
+                Some(c) => {
+                    let mut next = c.clone();
+                    let applied = next.apply(&signed).map_err(corrupt)?;
+                    let event = Outgoing::to_members(
+                        self.space,
+                        [&*c, &next],
+                        pb::event::Event::EntryAppended(signed),
+                    );
+                    *c = next;
+                    self.track(c, &applied.effect);
+                    event
+                }
+            };
+            self.events.send_here(event);
+        }
+        Ok(())
+    }
+
+    /// The devices that may read a channel now, if it exists.
+    pub fn readers(&self, channel: Id) -> Option<Readers> {
+        self.views
+            .read()
+            .expect("views lock")
+            .tracker
+            .readers
+            .get(&channel)
+            .cloned()
+    }
+
+    /// Whether `device` may read `channel` now.
+    pub fn is_reader(&self, channel: Id, device: &PublicKey) -> bool {
+        self.views
+            .read()
+            .expect("views lock")
+            .tracker
+            .readers
+            .get(&channel)
+            .is_some_and(|r| r.devices.contains_key(device))
+    }
+
+    /// The sequence of the newest entry that changed who may read a
+    /// channel: its group must be committed at least there.
+    pub fn newest_change(&self, channel: Id) -> Option<u64> {
+        self.views
+            .read()
+            .expect("views lock")
+            .tracker
+            .newest(channel)
+    }
+
+    /// The group `channel` is in now, if it is a text channel.
+    pub fn group_of(&self, channel: Id) -> Option<Id> {
+        self.views
+            .read()
+            .expect("views lock")
+            .groups
+            .group_of(channel)
+    }
+
+    /// A group standing now: its channels, the newest entry its commits
+    /// must carry, and its readers.
+    pub fn group(&self, group: Id) -> Option<GroupView> {
+        let views = self.views.read().expect("views lock");
+        let g = views.groups.group(group)?;
+        Some(GroupView {
+            channels: g.channels.clone(),
+            newest: g.newest,
+            readers: views.groups.readers(&views.tracker, group)?.clone(),
+        })
+    }
+
+    /// When `channel` was placed in the group it is in now.
+    pub fn placed_at(&self, channel: Id) -> Option<u64> {
+        self.views
+            .read()
+            .expect("views lock")
+            .groups
+            .placed_at(channel)
+    }
+
+    /// Every group standing after the entry at `at` with its channels;
+    /// `None` past the head.
+    pub async fn groups_at(&self, at: u64) -> Option<Vec<(Id, Vec<Id>)>> {
+        let guard = self.state.read().await;
+        if guard.as_ref().is_none_or(|c| c.head_sequence < at) {
+            return None;
+        }
+        let views = self.views.read().expect("views lock");
+        Some(
+            views
+                .groups
+                .names_at(at)
+                .into_iter()
+                .map(|(name, channels)| (name, channels.into_iter().collect()))
+                .collect(),
+        )
+    }
+
+    /// Every group standing now with its channels, and the head they stand
+    /// at.
+    pub async fn groups(&self) -> (Vec<(Id, Vec<Id>)>, u64) {
+        let guard = self.state.read().await;
+        let head = guard.as_ref().map_or(0, |c| c.head_sequence);
+        let views = self.views.read().expect("views lock");
+        let groups = views
+            .groups
+            .groups()
+            .iter()
+            .map(|(&name, g)| (name, g.channels.iter().copied().collect()))
+            .collect();
+        (groups, head)
+    }
+
+    /// A member's permissions in a channel at `now`.
+    pub async fn channel_permissions(
+        &self,
+        member: &PublicKey,
+        channel: Id,
+        now: u64,
+    ) -> comvoip_core::permissions::Permissions {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.channel_permissions(member, channel, now))
+            .unwrap_or(comvoip_core::permissions::Permissions::NONE)
+    }
+
+    /// Whether `channel` has a call: a voice channel, or in a
+    /// conversation its text channel.
+    pub async fn is_call_channel(&self, channel: Id) -> bool {
+        let guard = self.state.read().await;
+        guard.as_ref().is_some_and(|c| {
+            c.channels.get(&channel).is_some_and(|ch| {
+                ch.kind == comvoip_core::community::ChannelKind::Voice || c.is_conversation()
+            })
+        })
+    }
+
+    /// Whether `device` is an unrevoked device of member `identity` now.
+    pub async fn is_member_device_of(&self, identity: &PublicKey, device: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        guard
+            .as_ref()
+            .and_then(|c| c.members.get(identity))
+            .is_some_and(|m| {
+                let d = m.identity.document();
+                d.devices.iter().any(|x| x.device_key == *device) && !d.revoked.contains(device)
+            })
+    }
+
+    /// Whether `device` belongs to a member now.
+    pub async fn is_member_device(&self, device: &PublicKey) -> bool {
+        let guard = self.state.read().await;
+        let Some(c) = guard.as_ref() else {
+            return false;
+        };
+        c.members.values().any(|m| {
+            let d = m.identity.document();
+            d.devices.iter().any(|x| x.device_key == *device) && !d.revoked.contains(device)
+        })
+    }
+
+    /// The channels that exist now, with the log head they were read at.
+    pub async fn channel_ids(&self) -> (Vec<Id>, u64) {
+        let guard = self.state.read().await;
+        guard.as_ref().map_or((Vec::new(), 0), |c| {
+            (c.channels.keys().copied().collect(), c.head_sequence)
+        })
+    }
+
+    /// Runs `f` with every unrevoked device key of every member, as the log
+    /// lists them, holding the state so no member joins until it finishes.
+    pub async fn with_member_devices<F, Fut, T>(&self, f: F) -> T
+    where
+        F: FnOnce(Vec<Vec<u8>>) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let guard = self.state.read().await;
+        let devices = guard
+            .as_ref()
+            .map(|c| {
+                c.members
+                    .values()
+                    .flat_map(|m| {
+                        let d = m.identity.document();
+                        d.devices
+                            .iter()
+                            .map(|x| x.device_key)
+                            .filter(|k| !d.revoked.contains(k))
+                            .map(|k| k.to_vec())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let out = f(devices).await;
+        drop(guard);
+        out
+    }
+
+    /// The retention in days (0: forever).
+    pub async fn retention_days(&self) -> u32 {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.retention_days)
+            .unwrap_or(0)
+    }
+
+    /// Makes a fresh one-time claim token, replacing any earlier one, and
+    /// returns it; `None` once the community is founded, checked in the
+    /// same statement that stores it. Whoever presents it may found the
+    /// community.
+    pub async fn new_claim_token(&self) -> Result<Option<String>, ServerError> {
+        const ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+        // 32 characters from a 32-letter alphabet: 160 bits, uniform.
+        let token: String = crate::random_bytes::<32>()
+            .iter()
+            .map(|b| ALPHABET[(b % 32) as usize] as char)
+            .collect();
+        let stored = sqlx::query(
+            "INSERT INTO server_settings (name, value)
+               SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM governance_log WHERE space = 0)
+             ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value
+               WHERE NOT EXISTS (SELECT 1 FROM governance_log WHERE space = 0)",
+        )
+        .bind(CLAIM_TOKEN)
+        .bind(Sha256::digest(token.as_bytes()).as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok((stored.rows_affected() == 1).then_some(token))
+    }
+
+    pub async fn head(&self) -> Option<pb::Head> {
+        self.state.read().await.as_ref().map(head_of)
+    }
+
+    /// Those of `identities` who are members now.
+    pub async fn members_of(&self, identities: &[PublicKey]) -> Vec<PublicKey> {
+        let guard = self.state.read().await;
+        let Some(c) = guard.as_ref() else {
+            return Vec::new();
+        };
+        identities
+            .iter()
+            .filter(|k| c.is_member(k))
+            .copied()
+            .collect()
+    }
+
+    pub async fn is_member(&self, identity: &PublicKey) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.is_member(identity))
+    }
+
+    pub async fn is_banned(&self, identity: &PublicKey) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.bans.contains_key(identity))
+    }
+
+    /// What the log knows of a member's identity.
+    pub async fn member_identity(&self, identity: &PublicKey) -> Option<KnownIdentity> {
+        self.state
+            .read()
+            .await
+            .as_ref()?
+            .members
+            .get(identity)
+            .map(|m| m.identity.clone())
+    }
+
+    pub async fn preview_invite(
+        &self,
+        code_hash: &[u8],
+        now: u64,
+    ) -> Result<pb::InvitePreview, ApiError> {
+        let guard = self.state.read().await;
+        let c = guard.as_ref().ok_or_else(not_founded)?;
+        valid_invite(c, code_hash, now)?;
+        Ok(pb::InvitePreview {
+            name: c.name.clone(),
+            icon: c.icon.clone(),
+            member_count: c.members.len() as u32,
+            root_hash: c.root_hash.to_vec(),
+        })
+    }
+
+    /// The use limit of a usable invite (0: unlimited), for making an
+    /// account. An invite naming one identity makes none: a new account
+    /// brings a new identity, never the one named.
+    pub async fn invite_max_uses(&self, code_hash: &[u8], now: u64) -> Result<u32, ApiError> {
+        let guard = self.state.read().await;
+        let c = guard.as_ref().ok_or_else(not_founded)?;
+        let invite = valid_invite(c, code_hash, now)?;
+        if invite.invitee.is_some() {
+            return Err(ApiError::new(
+                ErrorCode::NotPermitted,
+                "This invite is for someone who already has an account. Sign in with that account to use it.",
+            ));
+        }
+        Ok(invite.max_uses)
+    }
+
+    /// Whether `token` is the current claim token. False once the
+    /// community is founded, since founding deletes the token.
+    pub async fn claim_token_matches(&self, token: &str) -> Result<bool, ServerError> {
+        let stored = db::setting(&self.pool, CLAIM_TOKEN).await?;
+        Ok(stored.is_some_and(|hash| {
+            // Compare digests, so timing reveals nothing about the token.
+            hash.as_slice() == Sha256::digest(token.as_bytes()).as_slice()
+        }))
+    }
+
+    /// Entries after `after` (or from the founding entry), for members.
+    pub async fn entries(
+        &self,
+        reader: &PublicKey,
+        after: u64,
+        from_start: bool,
+        limit: u32,
+    ) -> Result<pb::Entries, Failure> {
+        let head = {
+            let guard = self.state.read().await;
+            let c = guard.as_ref().ok_or_else(not_founded)?;
+            if !c.is_member(reader) {
+                return Err(ApiError::not_a_member().into());
+            }
+            head_of(c)
+        };
+        let limit = match limit {
+            0 => 100,
+            n => n.min(MAX_ENTRIES_PER_PAGE),
+        };
+        let first: i64 = if from_start {
+            0
+        } else {
+            after.saturating_add(1).min(i64::MAX as u64) as i64
+        };
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT entry FROM governance_log WHERE space = $3 AND sequence >= $1 ORDER BY sequence LIMIT $2",
+        )
+        .bind(first)
+        .bind(limit as i64)
+        .bind(self.sql_space())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let entries = rows
+            .iter()
+            .map(|b| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string())))
+            .collect::<Result<_, _>>()?;
+        Ok(pb::Entries {
+            entries,
+            head: Some(head),
+        })
+    }
+
+    /// Checks an entry with the shared core and, if it replays, stores it.
+    /// `author` is the signed-in identity, which must have signed it, and
+    /// `device` its device; `packages`, that device's key packages, are
+    /// stored with the entry when it is the author's own and leaves the
+    /// author a member, so members told of it can add the device at once.
+    /// `ip` is the client's address, for ban prefixes; `now` is Unix
+    /// seconds.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit(
+        &self,
+        author: &PublicKey,
+        device: &PublicKey,
+        signed: &Signed,
+        claim_token: &str,
+        relay: Option<&pb::Relay>,
+        packages: Option<&pb::PublishKeyPackages>,
+        ip: IpAddr,
+        now: u64,
+    ) -> Result<pb::EntryAccepted, Failure> {
+        if let Some(p) = packages {
+            check_key_packages(&p.packages, &p.last_resort)?;
+        }
+        let (entry, signer) = community::open_entry(signed).map_err(|e| match e {
+            EntryError::BadSignature => ApiError::new(
+                ErrorCode::BadSignature,
+                "This change's signature doesn't verify.",
+            ),
+            _ => ApiError::malformed(),
+        })?;
+        // An entry is the submitter's own, signed now, unless it is relayed:
+        // one the community accepted before (a server restored from an old
+        // backup, or one that withheld it), vouched for by a member.
+        let own = signer == *author && entry.created_at.abs_diff(now) <= MAX_CLOCK_SKEW_SECONDS;
+        // A relayed entry may be old, never from the future: every later
+        // entry would be refused until its time.
+        let from_future = entry.created_at > now.saturating_add(MAX_CLOCK_SKEW_SECONDS);
+        if (!own && relay.is_none()) || from_future {
+            return Err(if signer != *author && relay.is_none() {
+                ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "Changes must be signed by the identity you're signed in as.",
+                )
+            } else {
+                ApiError::new(
+                    ErrorCode::Clock,
+                    "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
+                )
+            }
+            .into());
+        }
+        let hash = community::entry_hash(signed);
+        let accepted = pb::EntryAccepted {
+            sequence: entry.sequence,
+            hash: hash.to_vec(),
+        };
+
+        let mut guard = self.state.write().await;
+        if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(gone().into());
+        }
+        if self.events.is_shared() {
+            self.sync_locked(&mut guard).await?;
+        }
+        let Some(c) = guard.as_mut() else {
+            let packages = packages.filter(|_| own).map(|p| (device, p));
+            return self
+                .found(&mut guard, signed, claim_token, packages, accepted)
+                .await;
+        };
+        if entry.sequence <= c.head_sequence {
+            // A repeat of an entry already stored is accepted again, and not
+            // announced again.
+            let stored: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
+            )
+            .bind(entry.sequence as i64)
+            .bind(self.sql_space())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+            return match stored {
+                Some(h) if h == hash => {
+                    // Two devices of one identity that sign the same change on
+                    // the same head in the same second make the same entry:
+                    // the second device's key packages are still its own to
+                    // publish, or members could never add it.
+                    if let (true, Some(p)) = (own, packages)
+                        && c.is_member(author)
+                    {
+                        self.publish_repeat_packages(c, device, p).await?;
+                    }
+                    Ok(accepted)
+                }
+                _ => Err(refused(&EntryError::WrongSequence {
+                    expected: c.head_sequence + 1,
+                })
+                .into()),
+            };
+        }
+        if let (true, Some(Change::Join(join))) = (own, &entry.change) {
+            self.check_ban_prefix(c, join, ip).await?;
+        }
+        // Apply to a copy; the state moves only once the entry is stored.
+        let mut next = c.clone();
+        let applied = next.apply(signed).map_err(|e| Failure::from(refused(&e)))?;
+        if !own {
+            let relay = relay.expect("checked above");
+            if !vouches(c, &next, relay, &applied) {
+                return Err(ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "This change isn't vouched for by a current member, so it can't be added for someone else.",
+                )
+                .into());
+            }
+        }
+        let packages = packages
+            .filter(|_| own && next.is_member(author))
+            .map(|p| (device, p));
+        match self
+            .store_entry(signed, &applied, author, packages, ip)
+            .await
+        {
+            Err(Failure::Refused(e)) => Err(e.into()),
+            Ok(()) => {
+                // Sent under the lock, so members receive entries in order.
+                let event = Outgoing::to_members(
+                    self.space,
+                    [&*c, &next],
+                    pb::event::Event::EntryAppended(signed.clone()),
+                );
+                *c = next;
+                self.track(c, &applied.effect);
+                self.events.send_here(event);
+                self.events.log_advanced(self.space);
+                Ok(accepted)
+            }
+            Err(Failure::Server(e)) => {
+                // The commit may have landed with its acknowledgement lost,
+                // or another process may have stored an entry at this
+                // sequence first: catch up from the table if it can be read
+                // (announcing what it holds), else keep the old state.
+                if self.sync_locked(&mut guard).await.is_err() {
+                    return Err(e.into());
+                }
+                let stored: Result<Option<Vec<u8>>, _> = sqlx::query_scalar(
+                    "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
+                )
+                .bind(applied.sequence as i64)
+                .bind(self.sql_space())
+                .fetch_optional(&self.pool)
+                .await;
+                match stored {
+                    Ok(Some(h)) if h == applied.hash => {
+                        self.events.log_advanced(self.space);
+                        Ok(accepted)
+                    }
+                    Ok(Some(_)) => Err(refused(&EntryError::WrongPrevious).into()),
+                    _ => Err(e.into()),
+                }
+            }
+        }
+    }
+
+    /// Stores an applied entry and what it implies (ban prefixes, the
+    /// removed member's attestation, a joiner's network, the submitting
+    /// device's key packages) in one transaction.
+    async fn store_entry(
+        &self,
+        signed: &Signed,
+        applied: &community::Applied,
+        author: &PublicKey,
+        packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
+        ip: IpAddr,
+    ) -> Result<(), Failure> {
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        self.hold_space(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)",
+        )
+        .bind(applied.sequence as i64)
+        .bind(applied.hash.as_slice())
+        .bind(signed.encode_to_vec())
+        .bind(self.sql_space())
+        .execute(&mut *tx)
+        .await?;
+        match &applied.effect {
+            Effect::MemberRemoved { member, banned } => {
+                let key = member.as_bytes().as_slice();
+                if *banned {
+                    sqlx::query(
+                        "INSERT INTO ban_prefixes (space, prefix, ban_sequence, expires_at)
+                         SELECT $4, prefix, $2, now() + make_interval(days => $3)
+                         FROM member_presence
+                         WHERE space = $4 AND identity_key = $1 AND prefix IS NOT NULL",
+                    )
+                    .bind(key)
+                    .bind(applied.sequence as i64)
+                    .bind(BAN_PREFIX_DAYS)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
+                    .bind(key)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Effect::MemberJoined(member) if member == author => {
+                record_presence(&mut tx, self.space, member, ip).await?;
+            }
+            Effect::IdentityRotated { old, new } => {
+                // The member's network and attestations go with the key:
+                // the network to the new key (taken afresh when the new
+                // key submitted the change), the old key's attestations
+                // dropped, since it attests nothing now.
+                let (old, new) = (old.as_bytes().as_slice(), new.as_bytes().as_slice());
+                sqlx::query("DELETE FROM member_presence WHERE space = $2 AND identity_key = $1")
+                    .bind(new)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE member_presence SET identity_key = $2 WHERE space = $3 AND identity_key = $1",
+                )
+                .bind(old)
+                .bind(new)
+                .bind(self.sql_space())
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
+                    .bind(old)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                if new == author.as_bytes().as_slice() {
+                    record_presence(&mut tx, self.space, author, ip).await?;
+                }
+            }
+            Effect::MessageDeleted {
+                channel,
+                message_id,
+            } => {
+                // Ids are the server's message ids, 8 bytes big-endian; any
+                // other id names no message stored here.
+                if let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice()) {
+                    sqlx::query(
+                        "DELETE FROM messages WHERE space = $3 AND channel = $1 AND id = $2",
+                    )
+                    .bind(*channel as i64)
+                    .bind(u64::from_be_bytes(id) as i64)
+                    .bind(self.sql_space())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            _ => {}
+        }
+        if let Some((device, p)) = packages {
+            store_key_packages(
+                &mut tx,
+                self.space,
+                device,
+                &p.packages,
+                &p.last_resort,
+                false,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Stores key packages sent with a repeat of an entry already stored,
+    /// announcing the device if this gives it its first last-resort
+    /// package: members told of the entry before found it unclaimable.
+    async fn publish_repeat_packages(
+        &self,
+        state: &Community,
+        device: &PublicKey,
+        p: &pb::PublishKeyPackages,
+    ) -> Result<(), Failure> {
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        self.hold_space(&mut tx).await?;
+        let had: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND NOT call)",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(self.sql_space())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        store_key_packages(
+            &mut tx,
+            self.space,
+            device,
+            &p.packages,
+            &p.last_resort,
+            false,
+        )
+        .await
+        .map_err(ServerError::from)?;
+        tx.commit().await.map_err(ServerError::from)?;
+        if !had && !p.last_resort.is_empty() {
+            self.announce_in(state, device);
+        }
+        Ok(())
+    }
+
+    async fn found(
+        &self,
+        guard: &mut Option<Community>,
+        signed: &Signed,
+        claim_token: &str,
+        packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
+        accepted: pb::EntryAccepted,
+    ) -> Result<pb::EntryAccepted, Failure> {
+        let (community, applied) =
+            Community::found(signed).map_err(|e| Failure::from(refused(&e)))?;
+        match self.creator {
+            // A conversation is founded by the home account that made its
+            // space, as the kind it was made for.
+            Some((creator, kind)) => {
+                if applied.author != creator || community.kind != kind {
+                    return Err(ApiError::new(
+                        ErrorCode::NotPermitted,
+                        "Only the person who started this conversation can set it up.",
+                    )
+                    .into());
+                }
+            }
+            None => {
+                let expected = db::setting(&self.pool, CLAIM_TOKEN)
+                    .await
+                    .map_err(ServerError::from)?;
+                let presented: Vec<u8> = Sha256::digest(claim_token.as_bytes()).to_vec();
+                if claim_token.is_empty() || expected.as_deref() != Some(presented.as_slice()) {
+                    return Err(ApiError::new(
+                        ErrorCode::NotPermitted,
+                        "This server hasn't been set up yet. Open the setup link from the server's install output.",
+                    )
+                    .into());
+                }
+                if community.is_conversation() {
+                    return Err(ApiError::malformed().into());
+                }
+            }
+        }
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        self.hold_space(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($3, 0, $1, $2)",
+        )
+        .bind(applied.hash.as_slice())
+        .bind(signed.encode_to_vec())
+        .bind(self.sql_space())
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        if self.space == 0 {
+            sqlx::query("DELETE FROM server_settings WHERE name = $1")
+                .bind(CLAIM_TOKEN)
+                .execute(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
+        }
+        if let Some((device, p)) = packages {
+            store_key_packages(
+                &mut tx,
+                self.space,
+                device,
+                &p.packages,
+                &p.last_resort,
+                false,
+            )
+            .await
+            .map_err(ServerError::from)?;
+        }
+        tx.commit().await.map_err(ServerError::from)?;
+        self.track(&community, &Effect::AccessChanged);
+        let event = Outgoing::to_members(
+            self.space,
+            [&community],
+            pb::event::Event::EntryAppended(signed.clone()),
+        );
+        *guard = Some(community);
+        self.events.send_here(event);
+        self.events.log_advanced(self.space);
+        Ok(accepted)
+    }
+
+    /// Holds a conversation's row shared until `tx` ends, so the sweep on
+    /// any process can't delete the space under an entry being stored.
+    /// Refused, and marked deleted here, once the space is gone.
+    async fn hold_space(&self, tx: &mut sqlx::PgConnection) -> Result<(), Failure> {
+        if self.space == 0 {
+            return Ok(());
+        }
+        let held: Option<i64> = sqlx::query_scalar("SELECT id FROM spaces WHERE id = $1 FOR SHARE")
+            .bind(self.sql_space())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        if held.is_none() {
+            self.deleted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(gone().into());
+        }
+        Ok(())
+    }
+
+    /// A join from a network a ban extends to needs an invite created after
+    /// that ban.
+    async fn check_ban_prefix(
+        &self,
+        c: &Community,
+        join: &pb::Join,
+        ip: IpAddr,
+    ) -> Result<(), Failure> {
+        let newest_ban: Option<i64> = sqlx::query_scalar(
+            "SELECT max(ban_sequence) FROM ban_prefixes WHERE space = $2 AND prefix = $1 AND expires_at > now()",
+        )
+        .bind(prefix(ip))
+        .bind(self.sql_space())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let Some(ban) = newest_ban else { return Ok(()) };
+        let invite_created = (!join.invite_code.is_empty())
+            .then(|| {
+                c.invites
+                    .get(&community::invite_code_hash(&join.invite_code))
+                    .map(|i| i.created)
+            })
+            .flatten();
+        match invite_created {
+            Some(created) if created as i64 > ban => Ok(()),
+            _ => Err(ApiError::new(
+                ErrorCode::Banned,
+                "Someone on your network was banned from this server. Ask an admin for a new invite.",
+            )
+            .into()),
+        }
+    }
+
+    /// Records where a member connects from, so a ban can extend to that
+    /// network. Non-members leave no record.
+    pub async fn seen(&self, identity: &PublicKey, ip: IpAddr) -> Result<(), ServerError> {
+        if !self.is_member(identity).await {
+            return Ok(());
+        }
+        let mut conn = self.pool.acquire().await?;
+        record_presence(&mut conn, self.space, identity, ip).await
+    }
+
+    /// The latest attestation of each current moderator (a member holding
+    /// Kick, Ban or Manage Roles): the only ones a client's trust rests on,
+    /// so other members can't crowd them out. A removed member's is
+    /// deleted with them.
+    pub async fn attestations(&self) -> Result<pb::Attestations, Failure> {
+        let moderators: Vec<Vec<u8>> = {
+            let guard = self.state.read().await;
+            let c = guard.as_ref().ok_or_else(not_founded)?;
+            c.members
+                .keys()
+                .filter(|m| {
+                    c.base_permissions(m)
+                        .intersects(comvoip_core::gossip::MODERATION)
+                })
+                .map(|m| m.to_vec())
+                .collect()
+        };
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT signer, attestation FROM attestations WHERE space = $2 AND signer = ANY($1)",
+        )
+        .bind(&moderators)
+        .bind(self.sql_space())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let attestations = rows
+            .into_iter()
+            .filter_map(|(signer, encoded)| {
+                Some(pb::AttestationEvent {
+                    signer,
+                    attestation: Some(Signed::decode(encoded.as_slice()).ok()?),
+                })
+            })
+            .collect();
+        Ok(pb::Attestations { attestations })
+    }
+
+    /// Keeps a member's latest attestation of a head this server holds.
+    pub async fn attest(&self, signer: &PublicKey, signed: &Signed) -> Result<(), Failure> {
+        // Held until the row is stored, so a removal (which deletes the
+        // member's attestation) cannot land between the check and the insert.
+        let guard = self.state.read().await;
+        let attested = {
+            let c = guard.as_ref().ok_or_else(not_founded)?;
+            community::verify_attestation(c, signer, signed).map_err(|e| match e {
+                EntryError::NotAMember => ApiError::not_a_member(),
+                EntryError::BadSignature => ApiError::new(
+                    ErrorCode::BadSignature,
+                    "This attestation's signature doesn't verify.",
+                ),
+                _ => ApiError::malformed(),
+            })?
+        };
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
+        )
+        .bind(attested.head_sequence.min(i64::MAX as u64) as i64)
+        .bind(self.sql_space())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        if stored.as_deref() != Some(attested.head_hash.as_slice()) {
+            return Err(ApiError::new(
+                ErrorCode::StaleHead,
+                "This server doesn't hold the changes your app has. The app will send them.",
+            )
+            .into());
+        }
+        sqlx::query(
+            "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation) VALUES ($5, $1, $2, $3, $4)
+             ON CONFLICT (space, signer) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
+               created_at = EXCLUDED.created_at, attestation = EXCLUDED.attestation
+             WHERE attestations.created_at < EXCLUDED.created_at",
+        )
+        .bind(signer.as_bytes().as_slice())
+        .bind(attested.head_sequence as i64)
+        .bind(attested.created_at.min(i64::MAX as u64) as i64)
+        .bind(signed.encode_to_vec())
+        .bind(self.sql_space())
+        .execute(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let event = pb::AttestationEvent {
+            signer: signer.to_vec(),
+            attestation: Some(signed.clone()),
+        };
+        self.events.send(Outgoing::to_members(
+            self.space,
+            guard.iter(),
+            pb::event::Event::Attestation(event),
+        ));
+        drop(guard);
+        Ok(())
+    }
+
+    /// Clears network prefixes and ban extensions older than 30 days.
+    pub async fn expire(&self) -> Result<(), ServerError> {
+        sqlx::query(
+            "UPDATE member_presence SET prefix = NULL WHERE prefix IS NOT NULL AND last_seen < now() - interval '30 days'",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("DELETE FROM ban_prefixes WHERE expires_at <= now()")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn not_founded() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "This server hasn't been set up yet.")
+}
+
+async fn record_presence(
+    conn: &mut sqlx::PgConnection,
+    space: u64,
+    identity: &PublicKey,
+    ip: IpAddr,
+) -> Result<(), ServerError> {
+    sqlx::query(
+        "INSERT INTO member_presence (space, identity_key, prefix, last_seen) VALUES ($3, $1, $2, now())
+         ON CONFLICT (space, identity_key) DO UPDATE SET prefix = EXCLUDED.prefix, last_seen = now()",
+    )
+    .bind(identity.as_bytes().as_slice())
+    .bind(prefix(ip))
+    .bind(space as i64)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn replay(
+    pool: &PgPool,
+    space: u64,
+    mode: GroupMode,
+) -> Result<(Option<Community>, Views), ServerError> {
+    let rows: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT entry FROM governance_log WHERE space = $1 ORDER BY sequence")
+            .bind(space as i64)
+            .fetch_all(pool)
+            .await?;
+    let mut views = Views::new(mode);
+    let Some((first, rest)) = rows.split_first() else {
+        return Ok((None, views));
+    };
+    let decode =
+        |b: &Vec<u8>| Signed::decode(b.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()));
+    let corrupt = |index: usize, e: EntryError| {
+        ServerError::Corrupt(format!("stored entry {index} does not replay: {e}"))
+    };
+    let (mut community, applied) = Community::found(&decode(first)?).map_err(|e| corrupt(0, e))?;
+    views.observe(&community, &applied.effect, false);
+    for (index, row) in rest.iter().enumerate() {
+        let applied = community
+            .apply(&decode(row)?)
+            .map_err(|e| corrupt(index + 1, e))?;
+        views.observe(&community, &applied.effect, false);
+    }
+    Ok((Some(community), views))
+}
+
+fn gone() -> ApiError {
+    ApiError::new(ErrorCode::NotFound, "This conversation no longer exists.")
+}
+
+/// Why a request failed: refused for the client's reasons, or broken on the
+/// server's side.
+#[derive(Debug)]
+pub enum Failure {
+    Refused(ApiError),
+    Server(ServerError),
+}
+
+impl From<ApiError> for Failure {
+    fn from(e: ApiError) -> Self {
+        Failure::Refused(e)
+    }
+}
+
+impl From<sqlx::Error> for Failure {
+    fn from(e: sqlx::Error) -> Self {
+        Failure::Server(e.into())
+    }
+}
+
+impl From<ServerError> for Failure {
+    fn from(e: ServerError) -> Self {
+        Failure::Server(e)
+    }
+}
+
+/// Whether `relay` is a vouch for exactly the entry's sequence and hash by
+/// a member both before and after it: so no joiner vouches for their own
+/// (backdated) join, and a member the entry removes vouches for nothing.
+/// An author may vouch for their own entry: after a restore from an old
+/// backup, they may be the only one holding it.
+fn vouches(
+    before: &Community,
+    after: &Community,
+    relay: &pb::Relay,
+    applied: &community::Applied,
+) -> bool {
+    let Ok(attester) = PublicKey::from_bytes(&relay.attester) else {
+        return false;
+    };
+    let Some(attestation) = &relay.attestation else {
+        return false;
+    };
+    before.is_member(&attester)
+        && community::verify_vouch(after, &attester, attestation)
+            .is_ok_and(|a| a.head_sequence == applied.sequence && a.head_hash == applied.hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prefix_is_the_ipv4_address_or_the_ipv6_slash_64() {
+        assert_eq!(prefix("203.0.113.7".parse().unwrap()), "203.0.113.7/32");
+        assert_eq!(
+            prefix("2001:db8:aa:bb:1:2:3:4".parse().unwrap()),
+            "2001:db8:aa:bb::/64"
+        );
+        assert_eq!(
+            prefix("::ffff:203.0.113.7".parse().unwrap()),
+            "203.0.113.7/32"
+        );
+    }
+}

@@ -1,0 +1,123 @@
+//! `comvoipd`: the server. `comvoipd claim-link` prints a fresh link that
+//! finishes setting the server up; `comvoipd healthcheck` exits 0 when the
+//! running server answers its health check (for container health checks).
+
+use comvoip_server::config::Config;
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,sqlx=warn".into()),
+        )
+        .init();
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("comvoipd: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    match std::env::args().nth(1).as_deref() {
+        None | Some("serve") => serve(config).await,
+        Some("claim-link") => claim_link(&config).await,
+        Some("healthcheck") => healthcheck(&config).await,
+        Some(other) => {
+            eprintln!("comvoipd: unknown command {other:?}; use serve, claim-link or healthcheck");
+            std::process::ExitCode::from(2)
+        }
+    }
+}
+
+async fn serve(config: Config) -> std::process::ExitCode {
+    let listen = config.listen;
+    let started = match comvoip_server::start(config).await {
+        Ok(started) => started,
+        Err(e) => {
+            tracing::error!(error = %e, "could not start");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    // The link itself stays out of the log: the install command prints a
+    // fresh one, which replaces any logged earlier.
+    if started.claim_link().is_some() {
+        tracing::info!("Not set up yet: run the install command again for a setup link");
+    }
+    let listener = match tokio::net::TcpListener::bind(listen).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            tracing::error!(error = %e, %listen, "could not listen");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    tracing::info!(%listen, "serving");
+    match comvoip_server::serve(listener, started.app, stop_signal()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "server stopped");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Ctrl-C, or SIGTERM, which container runtimes send to stop a service.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    tracing::info!("stopping");
+}
+
+async fn claim_link(config: &Config) -> std::process::ExitCode {
+    match comvoip_server::new_claim_link(config).await {
+        Ok(Some(link)) => {
+            println!("{link}");
+            std::process::ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            eprintln!("comvoipd: this server is already set up; its owner manages it from the app");
+            std::process::ExitCode::from(3)
+        }
+        Err(e) => {
+            eprintln!("comvoipd: could not make a link: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Asks the server on this machine for /healthz over plain HTTP.
+async fn healthcheck(config: &Config) -> std::process::ExitCode {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], config.listen.port()));
+    let check = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut head = [0u8; 12];
+        stream.read_exact(&mut head).await.ok()?;
+        Some(head.starts_with(b"HTTP/1.1 200"))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
+        Ok(Some(true)) => std::process::ExitCode::SUCCESS,
+        _ => std::process::ExitCode::FAILURE,
+    }
+}

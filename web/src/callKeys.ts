@@ -1,0 +1,164 @@
+// When a call's frame keys go into LiveKit's keyring, and when they are
+// overwritten. Kept apart from LiveKit so its timing can be tested alone.
+//
+// Every change runs on one queue, in arrival order, and each timed step
+// checks that its epoch is still the latest when it starts: so a step of
+// an older epoch never puts back a key a newer one took away.
+
+/// LiveKit's per-participant keyring: 16 slots per device.
+export interface Keyring {
+  put(device: string, slot: number, key: Uint8Array): Promise<void>;
+}
+
+/// Runs `job` after `ms`; returns a function that cancels it.
+export type Timer = (job: () => void, ms: number) => () => void;
+
+export const SLOTS = 16;
+/// A sender moves to a new epoch's key this long after a commit that
+/// removes no one, so receivers that apply it a moment later still hear it.
+export const OWN_KEY_DELAY_MS = 1_000;
+/// Receivers keep the previous epoch's keys this long after a commit.
+export const OLD_KEYS_KEPT_MS = 5_000;
+
+export interface EpochKeys {
+  keys: { identity: string; device: string; keyIndex: number; key: string }[];
+  removed: string[];
+}
+
+function unb64(text: string): Uint8Array {
+  const plain = text.replace(/-/g, "+").replace(/_/g, "/");
+  return Uint8Array.from(atob(plain + "=".repeat((4 - (plain.length % 4)) % 4)), (c) => c.charCodeAt(0));
+}
+
+export class KeySchedule {
+  /// The latest epoch's keys by device.
+  current = new Map<string, { slot: number; key: Uint8Array; identity: string }>();
+  private epoch = 0;
+  /// Devices the call's group still holds that the log no longer entitles:
+  /// no key of theirs is held, and this device's own isn't set, until the
+  /// group drops them.
+  private unentitled = new Set<string>();
+  private queue: Promise<void> = Promise.resolve();
+  private cancels: (() => void)[] = [];
+  private stopped = false;
+
+  /// `me` is this device's LiveKit identity, once the room is joined.
+  /// `failed` hears of a key change that couldn't be made: the schedule
+  /// stops, since a key it couldn't overwrite may still be held, and the
+  /// call should end.
+  constructor(
+    private ring: Keyring,
+    private me: () => string | null,
+    private failed: (error: unknown) => void,
+    private timer: Timer = (job, ms) => {
+      const t = setTimeout(job, ms);
+      return () => clearTimeout(t);
+    },
+  ) {}
+
+  /// Resolves once every change asked for so far is in the keyring.
+  idle(): Promise<void> {
+    return this.queue;
+  }
+
+  stop() {
+    this.stopped = true;
+    for (const cancel of this.cancels) cancel();
+    this.cancels = [];
+  }
+
+  private run(job: () => Promise<void>): Promise<void> {
+    this.queue = this.queue.then(async () => {
+      if (this.stopped) return;
+      try {
+        await job();
+      } catch (error) {
+        this.stop();
+        this.failed(error);
+      }
+    });
+    return this.queue;
+  }
+
+  private later(ms: number, job: () => Promise<void>) {
+    this.cancels.push(this.timer(() => void this.run(job), ms));
+  }
+
+  private async scrub(device: string, keep: number | null = null) {
+    for (let slot = 0; slot < SLOTS; slot++) {
+      if (slot !== keep) await this.ring.put(device, slot, crypto.getRandomValues(new Uint8Array(16)));
+    }
+  }
+
+  /// The call's group moved to a new epoch.
+  keys(event: EpochKeys): Promise<void> {
+    return this.run(async () => {
+      const epoch = ++this.epoch;
+      const previous = this.current;
+      this.current = new Map(
+        event.keys.map((k) => [k.device, { slot: k.keyIndex, key: unb64(k.key), identity: k.identity }]),
+      );
+      for (const device of [...this.unentitled]) if (!this.current.has(device)) this.unentitled.delete(device);
+      const me = this.me();
+      for (const device of event.removed) await this.scrub(device);
+      if (event.keys.length === 0) {
+        // No group here now: hold no one's key, this device's own included.
+        for (const device of previous.keys()) await this.scrub(device);
+        return;
+      }
+      for (const [device, k] of this.current) {
+        if (device !== me && !this.unentitled.has(device)) await this.ring.put(device, k.slot, k.key);
+      }
+      if (me && this.current.has(me)) {
+        const setOwn = async () => {
+          const own = this.current.get(me);
+          if (this.epoch === epoch && own && this.unentitled.size === 0) await this.ring.put(me, own.slot, own.key);
+        };
+        if (event.removed.length > 0 || !previous.has(me)) await setOwn();
+        else this.later(OWN_KEY_DELAY_MS, setOwn);
+      }
+      this.later(OLD_KEYS_KEPT_MS, async () => {
+        if (this.epoch !== epoch) return;
+        const me = this.me();
+        for (const [device, k] of this.current) {
+          if (device === me || this.unentitled.has(device)) continue;
+          // The live key is set last, so LiveKit's current slot names it.
+          await this.scrub(device, k.slot);
+          await this.ring.put(device, k.slot, k.key);
+        }
+      });
+    });
+  }
+
+  /// The group holds `device`, but the log no longer entitles it.
+  isUnentitled(device: string): boolean {
+    return this.unentitled.has(device);
+  }
+
+  /// The group holds `devices`, which the log no longer entitles: hear
+  /// nothing more from them, and send nothing anyone can read under the
+  /// current key, until the group drops them.
+  unentitledDevices(devices: string[]): Promise<void> {
+    return this.run(async () => {
+      for (const device of devices) {
+        this.unentitled.add(device);
+        await this.scrub(device);
+      }
+      const me = this.me();
+      if (me) await this.scrub(me);
+    });
+  }
+
+  /// LiveKit's room is joined: put the keys that came before it, this
+  /// device's own among them.
+  connected(): Promise<void> {
+    return this.run(async () => {
+      const me = this.me();
+      for (const [device, k] of this.current) {
+        if (this.unentitled.has(device)) continue;
+        if (device === me && this.unentitled.size > 0) continue;
+        await this.ring.put(device, k.slot, k.key);
+      }
+    });
+  }
+}

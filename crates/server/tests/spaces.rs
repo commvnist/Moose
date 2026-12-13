@@ -1,0 +1,405 @@
+//! Conversations hosted beside the community: spaces, end to end against
+//! a real PostgreSQL (COMVOIP_TEST_DATABASE_URL, as for the gateway tests).
+
+mod common;
+
+use common::*;
+
+/// A founded server whose owner, Alice, is a home account with a group
+/// conversation she founded, and Bob, invited to it, signed in.
+async fn group_with_bob() -> (TestServer, Person, Client, Person, Client, u64) {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let space = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    let ready = a.open_space(space).await.unwrap();
+    assert!(ready.needs_founding && !ready.member);
+    a.submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let bob = Person::new();
+    let entry = a.entry(&alice.identity, invite_for(b"for-bob", &bob)).await;
+    a.submit(entry).await.unwrap();
+    let (mut b, ready) = Client::login(&server, &bob).await;
+    assert!(!ready.member, "Bob is no member of the community");
+    let ready = b.open_space(space).await.unwrap();
+    assert!(!ready.member && !ready.needs_founding);
+    let entry = b.entry(&bob.identity, join(&bob, b"for-bob")).await;
+    b.submit(entry).await.unwrap();
+    (server, alice, a, bob, b, space)
+}
+
+#[tokio::test]
+async fn only_home_accounts_start_conversations() {
+    let (server, owner, mut client) = founded().await;
+    let refused = client
+        .create_space(pb::SpaceKind::Direct)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    make_home_account(&server, &owner, "owner").await;
+    let space = client.create_space(pb::SpaceKind::Direct).await.unwrap();
+    assert_ne!(space, 0);
+    // The community is no conversation to make.
+    let refused = client
+        .create_space(pb::SpaceKind::Community)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Malformed);
+}
+
+#[tokio::test]
+async fn a_conversation_is_founded_only_by_its_maker_as_the_kind_it_was_made_for() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    let mallory = Person::new();
+    let (mut m, _) = Client::login(&server, &mallory).await;
+    m.open_space(space).await.unwrap();
+    let refused = m
+        .submit(found_conversation(&mallory, pb::SpaceKind::Direct))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    a.open_space(space).await.unwrap();
+    let refused = a
+        .submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    let refused = a.submit(found(&alice)).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    a.submit(found_conversation(&alice, pb::SpaceKind::Direct))
+        .await
+        .unwrap();
+    assert!(a.open_space(space).await.unwrap().member);
+}
+
+#[tokio::test]
+async fn a_space_is_reached_only_once_opened_and_keeps_its_log_and_events_apart() {
+    let (server, _alice, mut a, bob, mut b, space) = group_with_bob().await;
+    // Bob's requests reach the space, not the community, whose log he
+    // can't read.
+    assert_eq!(b.entries().await.unwrap().len(), 3);
+    b.space = 0;
+    assert_eq!(code(&b.entries().await.unwrap_err()), ErrorCode::NotAMember);
+    // The community's head and the conversation's differ.
+    a.space = 0;
+    let community = a.head().await;
+    a.space = space;
+    let conversation = a.head().await;
+    assert_ne!(community.root_hash, conversation.root_hash);
+    // A connection that hasn't opened the space can't use it.
+    let carol = Person::new();
+    let (mut c, _) = Client::login(&server, &carol).await;
+    c.space = space;
+    assert_eq!(
+        code(
+            &c.request(Request::GetHead(pb::GetHead {}))
+                .await
+                .unwrap_err()
+        ),
+        ErrorCode::NotFound
+    );
+    // Nor does it hear the space's events: Alice's second connection,
+    // which opened only the community, hears nothing of Bob leaving.
+    let (mut a2, _) = Client::login(&server, &_alice).await;
+    b.space = space;
+    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    b.submit(leave).await.unwrap();
+    a.event_where(|e| matches!(e, pb::event::Event::EntryAppended(_)).then_some(()))
+        .await;
+    assert!(a.frame_spaces.contains(&space));
+    a2.space = 0;
+    a2.head().await;
+    assert!(
+        a2.frame_spaces.iter().all(|s| *s == 0),
+        "{:?}",
+        a2.frame_spaces
+    );
+}
+
+#[tokio::test]
+async fn the_owner_may_leave_a_conversation_and_the_sweep_deletes_it_once_empty() {
+    let (server, alice, mut a, bob, mut b, space) = group_with_bob().await;
+    let leave = a.entry(&alice.identity, Change::Leave(pb::Leave {})).await;
+    a.submit(leave).await.unwrap();
+    // Bob, now its owner, keeps reading it: Found, invite, join, leave.
+    assert_eq!(b.entries().await.unwrap().len(), 4);
+    server.app.spaces.sweep().await.unwrap();
+    assert!(
+        server
+            .app
+            .spaces
+            .get(space)
+            .await
+            .expect("spaces readable")
+            .is_some()
+    );
+    let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
+    b.submit(leave).await.unwrap();
+    server.app.spaces.sweep().await.unwrap();
+    assert!(
+        server
+            .app
+            .spaces
+            .get(space)
+            .await
+            .expect("spaces readable")
+            .is_none()
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM governance_log WHERE space = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(
+        code(&b.open_space(space).await.unwrap_err()),
+        ErrorCode::NotFound
+    );
+    // The community is untouched.
+    a.space = 0;
+    assert_eq!(a.entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_space_never_founded_is_swept_after_a_day() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let fresh = a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    let old = a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    sqlx::query("UPDATE spaces SET created_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(old as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.app.spaces.sweep().await.unwrap();
+    assert!(
+        server
+            .app
+            .spaces
+            .get(fresh)
+            .await
+            .expect("spaces readable")
+            .is_some()
+    );
+    assert!(
+        server
+            .app
+            .spaces
+            .get(old)
+            .await
+            .expect("spaces readable")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn spaces_survive_a_restart() {
+    let (server, _alice, _a, bob, _b, space) = group_with_bob().await;
+    let server = server.restart().await;
+    let (mut b, _) = Client::login(&server, &bob).await;
+    assert!(b.open_space(space).await.unwrap().member);
+    assert_eq!(b.entries().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_person_keeps_at_most_500_conversations_on_a_server() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    // Stand-ins for 499 made earlier.
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind) SELECT g, $1, 1 FROM generate_series(1, 499) g",
+    )
+    .bind(alice.id().as_bytes().as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    a.create_space(pb::SpaceKind::Direct).await.unwrap();
+    let refused = a.create_space(pb::SpaceKind::Direct).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited);
+    // Someone else still may.
+    let bob = Person::new();
+    let (mut b, _) = Client::login(&server, &bob).await;
+    make_home_account(&server, &bob, "bob").await;
+    b.create_space(pb::SpaceKind::Direct).await.unwrap();
+}
+
+#[tokio::test]
+async fn founding_a_conversation_leaves_the_setup_link_working() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let owner = Person::new();
+    let (mut c, ready) = Client::login(&server, &owner).await;
+    assert!(ready.needs_founding);
+    make_home_account(&server, &owner, "owner").await;
+    let space = c.create_space(pb::SpaceKind::Direct).await.unwrap();
+    c.open_space(space).await.unwrap();
+    c.submit(found_conversation(&owner, pb::SpaceKind::Direct))
+        .await
+        .unwrap();
+    c.space = 0;
+    let token = server.claim_token.clone().unwrap();
+    c.submit_with_token(found(&owner), &token).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_spaces_history_holds_only_its_own_messages() {
+    let (server, alice, mut a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    let space = a.create_space(pb::SpaceKind::Group).await.unwrap();
+    a.open_space(space).await.unwrap();
+    a.submit(found_conversation(&alice, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    let create = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "chat".into(),
+        ..Default::default()
+    });
+    let entry = a.entry(&alice.identity, create).await;
+    let channel = a.submit(entry).await.unwrap().sequence;
+    // The same channel number holds a message in the community too.
+    for (in_space, envelope) in [
+        (0i64, b"community".as_slice()),
+        (space as i64, b"conversation"),
+    ] {
+        sqlx::query(
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time)
+             VALUES ($1, $2, $3, 1, $4, 1)",
+        )
+        .bind(in_space)
+        .bind(channel as i64)
+        .bind(alice.device.public().as_bytes().as_slice())
+        .bind(envelope)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    let reply = a
+        .request(Request::GetHistory(pb::GetHistory {
+            channel,
+            before: 0,
+            limit: 0,
+        }))
+        .await
+        .unwrap();
+    let Reply::Messages(m) = reply else {
+        panic!("unexpected reply {reply:?}")
+    };
+    let envelopes: Vec<&[u8]> = m.messages.iter().map(|m| m.envelope.as_slice()).collect();
+    assert_eq!(envelopes, vec![b"conversation".as_slice()]);
+}
+
+#[tokio::test]
+async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
+    let (_server, alice, mut a, bob, mut b, space) = group_with_bob().await;
+    a.space = 0;
+    let ban = Change::Ban(pb::Ban {
+        member: bob.id().to_vec(),
+        reason: "spam".into(),
+    });
+    let entry = a.entry(&alice.identity, ban).await;
+    a.submit(entry).await.unwrap();
+    b.space = 0;
+    let refused = b
+        .request(Request::GetHead(pb::GetHead {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Banned);
+    b.space = space;
+    assert_eq!(b.entries().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn opening_spaces_counts_against_the_connections_allowance() {
+    let (_server, _alice, mut a) = founded().await;
+    let mut limited = 0;
+    for _ in 0..100 {
+        match a.open_space(12345).await {
+            Err(e) if code(&e) == ErrorCode::RateLimited => limited += 1,
+            Err(e) => assert_eq!(code(&e), ErrorCode::NotFound),
+            Ok(_) => panic!("no such space"),
+        }
+    }
+    assert!(limited > 0, "100 frames at once, none limited");
+}
+
+#[tokio::test]
+async fn a_conversation_members_new_document_reaches_the_conversation() {
+    let (_server, _alice, mut a, bob, mut b, space) = group_with_bob().await;
+    // Events from before the publish are no answer to it.
+    a.events.clear();
+    let publish = Request::PublishIdentity(pb::PublishIdentity {
+        identity_document: Some(bob.document(2, vec![])),
+    });
+    b.request(publish).await.unwrap();
+    // Bob is no community member: the event comes in the conversation.
+    loop {
+        if let Frame::Event(e) = a.frame().await
+            && matches!(e.event, Some(pb::event::Event::IdentityUpdated(_)))
+        {
+            assert_eq!(a.frame_spaces.last(), Some(&space));
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_community_hears_nothing_of_who_signs_in_for_conversations() {
+    let (server, _alice, mut a, bob, b, space) = group_with_bob().await;
+    drop(b);
+    let (_b, ready) = Client::login(&server, &bob).await;
+    assert!(!ready.member);
+    let stranger = Person::new();
+    let (_s, _) = Client::login(&server, &stranger).await;
+    a.events.clear();
+    // Bob's presence may come in the conversation; none comes in the
+    // community, of Bob or the stranger.
+    let quiet = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    while let Ok(frame) = tokio::time::timeout_at(quiet, a.frame()).await {
+        if let Frame::Event(e) = frame
+            && let Some(pb::event::Event::Presence(p)) = e.event
+        {
+            let about = [bob.id().to_vec(), stranger.id().to_vec()];
+            assert!(
+                a.frame_spaces.last() == Some(&space) || !about.contains(&p.identity),
+                "presence of a non-member in the community"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_waits_for_a_write_under_way_and_later_writes_find_the_space_gone() {
+    let (server, alice, mut a, bob, mut b, space) = group_with_bob().await;
+    for (client, person) in [(&mut a, &alice), (&mut b, &bob)] {
+        let leave = client
+            .entry(&person.identity, Change::Leave(pb::Leave {}))
+            .await;
+        client.submit(leave).await.unwrap();
+    }
+    let service = server.app.spaces.get(space).await.unwrap().unwrap();
+    // A write that passed its access check before the last member left.
+    let gate = service.write_gate().await.unwrap();
+    let app = server.app.clone();
+    let sweep = tokio::spawn(async move { app.spaces.sweep().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces WHERE id = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "deleted while a write was under way");
+    drop(gate);
+    sweep.await.unwrap();
+    assert!(
+        server
+            .app
+            .spaces
+            .get(space)
+            .await
+            .expect("spaces readable")
+            .is_none()
+    );
+    assert!(service.write_gate().await.is_err());
+}

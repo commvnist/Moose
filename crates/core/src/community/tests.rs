@@ -1,0 +1,1564 @@
+use super::*;
+use crate::address::Address;
+use crate::identity::{
+    DocumentContent, RecoveryKey, sign_document, sign_recovery_change, sign_rotation,
+};
+
+struct Person {
+    key: SigningKey,
+    recovery: RecoveryKey,
+}
+
+impl Person {
+    fn new() -> Self {
+        Self {
+            key: SigningKey::generate(),
+            recovery: RecoveryKey::generate(),
+        }
+    }
+
+    fn id(&self) -> PublicKey {
+        self.key.public()
+    }
+
+    fn document_by(&self, key: &SigningKey, version: u64) -> Signed {
+        sign_document(
+            key,
+            &DocumentContent {
+                recovery: self.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![],
+                revoked: vec![],
+                version,
+            },
+        )
+    }
+
+    fn document(&self) -> Signed {
+        self.document_by(&self.key, 1)
+    }
+}
+
+/// A log under construction and the state it replays to.
+struct Log {
+    entries: Vec<Signed>,
+    state: Community,
+    time: u64,
+}
+
+impl Log {
+    fn found(owner: &Person) -> Self {
+        Self::found_kind(owner, pb::SpaceKind::Community)
+    }
+
+    fn found_kind(owner: &Person, kind: pb::SpaceKind) -> Self {
+        let change = PbChange::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(owner.document()),
+            kind: kind as i32,
+        });
+        let first = sign_entry(&owner.key, 0, None, 1000, change);
+        let (state, _) = Community::found(&first).unwrap();
+        Log {
+            entries: vec![first],
+            state,
+            time: 1000,
+        }
+    }
+
+    fn next(&mut self, author: &SigningKey, change: PbChange) -> Signed {
+        self.time += 10;
+        sign_entry(
+            author,
+            self.state.head_sequence + 1,
+            Some(self.state.head_hash),
+            self.time,
+            change,
+        )
+    }
+
+    fn try_key(&mut self, author: &SigningKey, change: PbChange) -> Result<Applied, EntryError> {
+        let signed = self.next(author, change);
+        let applied = self.state.apply(&signed)?;
+        self.entries.push(signed);
+        Ok(applied)
+    }
+
+    fn try_by(&mut self, author: &Person, change: PbChange) -> Result<Applied, EntryError> {
+        self.try_key(&author.key, change)
+    }
+
+    fn by(&mut self, author: &Person, change: PbChange) -> Applied {
+        self.try_by(author, change).unwrap()
+    }
+
+    /// Adds a member through a fresh invite created by `inviter`.
+    fn admit(&mut self, inviter: &Person, person: &Person) {
+        let code = person.id().to_vec();
+        self.by(inviter, invite(&code, 0, 0));
+        self.by(person, join(person, &code));
+    }
+}
+
+fn invite(code: &[u8], expires_at: u64, max_uses: u32) -> PbChange {
+    PbChange::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        expires_at,
+        max_uses,
+        ..Default::default()
+    })
+}
+
+fn join(person: &Person, code: &[u8]) -> PbChange {
+    PbChange::Join(pb::Join {
+        invite_code: code.to_vec(),
+        identity_document: Some(person.document()),
+    })
+}
+
+fn role(name: &str, permissions: Permissions) -> PbChange {
+    PbChange::CreateRole(pb::CreateRole {
+        name: name.into(),
+        color: 0,
+        permissions: permissions.0,
+        hoist: false,
+        mentionable: false,
+    })
+}
+
+fn set_roles(member: &Person, roles: &[Id]) -> PbChange {
+    PbChange::SetMemberRoles(pb::SetMemberRoles {
+        member: member.id().to_vec(),
+        roles: roles.to_vec(),
+    })
+}
+
+fn channel(name: &str, category: Id) -> PbChange {
+    PbChange::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text as i32,
+        name: name.into(),
+        category,
+        topic: String::new(),
+        position: 0,
+    })
+}
+
+fn category(name: &str) -> PbChange {
+    PbChange::CreateCategory(pb::CreateCategory {
+        name: name.into(),
+        position: 0,
+    })
+}
+
+fn overwrite(
+    target: pb::set_overwrite::Target,
+    subject: Subject,
+    allow: Permissions,
+    deny: Permissions,
+) -> PbChange {
+    PbChange::SetOverwrite(pb::SetOverwrite {
+        target: Some(target),
+        subject: Some(match subject {
+            Subject::Role(id) => pb::set_overwrite::Subject::Role(id),
+            Subject::Member(key) => pb::set_overwrite::Subject::Member(key.to_vec()),
+        }),
+        allow: allow.0,
+        deny: deny.0,
+    })
+}
+
+fn kick(member: &Person) -> PbChange {
+    PbChange::Kick(pb::Kick {
+        member: member.id().to_vec(),
+    })
+}
+
+fn ban(member: &Person) -> PbChange {
+    PbChange::Ban(pb::Ban {
+        member: member.id().to_vec(),
+        reason: String::new(),
+    })
+}
+
+fn rotate(statement: Signed, new_document: Signed) -> PbChange {
+    PbChange::RotateIdentity(pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(new_document),
+    })
+}
+
+const VIEW: Permissions = Permissions::VIEW_CHANNEL;
+
+// -- The log itself ---------------------------------------------------------
+
+#[test]
+fn replaying_the_log_reaches_the_state_built_entry_by_entry() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let moderators = log
+        .by(&owner, role("Moderators", Permissions::KICK_MEMBERS))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[moderators]));
+    log.by(&owner, channel("general", 0));
+
+    let replayed = Community::replay(&log.entries).unwrap();
+    assert_eq!(replayed.head_hash, log.state.head_hash);
+    assert_eq!(replayed.head_sequence, 5);
+    assert_eq!(
+        replayed.members[&alice.id()].roles,
+        BTreeSet::from([moderators])
+    );
+    assert_eq!(replayed.roles[&moderators].name, "Moderators");
+    assert_eq!(replayed.channels.len(), 1);
+}
+
+#[test]
+fn replay_reports_the_index_of_a_tampered_entry() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    log.by(&owner, channel("general", 0));
+    log.by(&owner, channel("random", 0));
+    log.entries[2].body[0] ^= 1;
+    let (index, _) = Community::replay(&log.entries).unwrap_err();
+    assert_eq!(index, 2);
+}
+
+#[test]
+fn an_entry_must_extend_the_head_and_a_refused_entry_changes_nothing() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let head = log.state.head_hash;
+    let make = |sequence, previous, time| {
+        sign_entry(&owner.key, sequence, previous, time, channel("general", 0))
+    };
+
+    assert_eq!(
+        log.state.apply(&make(2, Some(head), 2000)).unwrap_err(),
+        EntryError::WrongSequence { expected: 1 }
+    );
+    assert_eq!(
+        log.state.apply(&make(1, Some([7; 32]), 2000)).unwrap_err(),
+        EntryError::WrongPrevious
+    );
+    assert_eq!(
+        log.state.apply(&make(1, Some(head), 999)).unwrap_err(),
+        EntryError::TimeWentBackwards
+    );
+    // The same time as the previous entry is not going backwards.
+    log.state.apply(&make(1, Some(head), 1000)).unwrap();
+
+    let before = log.state.channels.len();
+    let refused = log.next(
+        &owner.key,
+        PbChange::DeleteChannel(pb::DeleteChannel { channel: 99 }),
+    );
+    assert!(log.state.apply(&refused).is_err());
+    assert_eq!(log.state.head_sequence, 1);
+    assert_eq!(log.state.channels.len(), before);
+}
+
+#[test]
+fn only_the_first_entry_founds_a_community() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let again = PbChange::Found(pb::Found {
+        name: "Again".into(),
+        owner_document: Some(owner.document()),
+        ..Default::default()
+    });
+    assert_eq!(
+        log.try_by(&owner, again).unwrap_err(),
+        EntryError::NotFounding
+    );
+
+    let first = sign_entry(&owner.key, 0, None, 1, channel("general", 0));
+    assert_eq!(
+        Community::found(&first).unwrap_err(),
+        EntryError::NotFounding
+    );
+
+    let other = Person::new();
+    let foreign = PbChange::Found(pb::Found {
+        name: "Mine".into(),
+        owner_document: Some(other.document()),
+        ..Default::default()
+    });
+    let first = sign_entry(&owner.key, 0, None, 1, foreign);
+    assert!(matches!(
+        Community::found(&first),
+        Err(EntryError::Invalid(_))
+    ));
+}
+
+#[test]
+fn an_entry_signed_by_someone_other_than_its_author_is_refused() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let mut signed = log.next(&owner.key, channel("general", 0));
+    let forger = SigningKey::generate();
+    signed.signature = forger
+        .sign(Purpose::CommunityEntry, signed.body.clone())
+        .signature;
+    assert_eq!(
+        log.state.apply(&signed).unwrap_err(),
+        EntryError::BadSignature
+    );
+}
+
+#[test]
+fn limits_are_enforced() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    assert_eq!(
+        log.try_by(&owner, channel(&"x".repeat(101), 0))
+            .unwrap_err(),
+        EntryError::Limit("name")
+    );
+    log.by(&owner, channel(&"x".repeat(100), 0));
+    assert_eq!(
+        log.try_by(&owner, channel("", 0)).unwrap_err(),
+        EntryError::Limit("name")
+    );
+    assert_eq!(
+        log.try_by(&owner, channel("tab\there", 0)).unwrap_err(),
+        EntryError::Limit("name")
+    );
+
+    let huge = PbChange::CreateChannel(pb::CreateChannel {
+        topic: "x".repeat(MAX_ENTRY_BYTES),
+        ..Default::default()
+    });
+    assert_eq!(log.try_by(&owner, huge).unwrap_err(), EntryError::TooLarge);
+}
+
+// -- Who may do what ------------------------------------------------------
+
+#[test]
+fn a_member_needs_the_permission_and_a_stranger_is_refused() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let stranger = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    assert_eq!(
+        log.try_by(&alice, channel("mine", 0)).unwrap_err(),
+        EntryError::NotPermitted
+    );
+    assert_eq!(
+        log.try_by(&stranger, channel("mine", 0)).unwrap_err(),
+        EntryError::NotAMember
+    );
+
+    let builders = log
+        .by(&owner, role("Builders", Permissions::MANAGE_CHANNELS))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[builders]));
+    log.by(&alice, channel("mine", 0));
+}
+
+#[test]
+fn nobody_grants_a_permission_they_do_not_hold() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let managers = log
+        .by(
+            &owner,
+            role(
+                "Managers",
+                Permissions::MANAGE_ROLES | Permissions::KICK_MEMBERS,
+            ),
+        )
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[managers]));
+
+    assert_eq!(
+        log.try_by(&alice, role("Banners", Permissions::BAN_MEMBERS))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let kickers = log
+        .by(&alice, role("Kickers", Permissions::KICK_MEMBERS))
+        .sequence;
+
+    let edit = |permissions: Permissions| {
+        PbChange::EditRole(pb::EditRole {
+            role: kickers,
+            permissions: Some(permissions.0),
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        log.try_by(&alice, edit(Permissions::BAN_MEMBERS))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    // Removing a permission needs no grant.
+    log.by(&alice, edit(Permissions::NONE));
+    // The owner gives the role a permission Alice lacks; Alice may still
+    // rename the role without taking it away.
+    log.by(&owner, edit(Permissions::BAN_MEMBERS));
+    log.by(
+        &alice,
+        PbChange::EditRole(pb::EditRole {
+            role: kickers,
+            name: Some("Banners".into()),
+            ..Default::default()
+        }),
+    );
+    log.by(&alice, edit(Permissions::BAN_MEMBERS));
+
+    let general = log.by(&owner, channel("general", 0)).sequence;
+    let grant_manage = overwrite(
+        pb::set_overwrite::Target::Channel(general),
+        Subject::Role(EVERYONE),
+        Permissions::MANAGE_MESSAGES,
+        Permissions::NONE,
+    );
+    assert_eq!(
+        log.try_by(&alice, grant_manage).unwrap_err(),
+        EntryError::NotPermitted
+    );
+}
+
+#[test]
+fn members_act_only_on_those_ranked_below_them() {
+    let owner = Person::new();
+    let (alice, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for p in [&alice, &bob, &carol] {
+        log.admit(&owner, p);
+    }
+    let helpers = log.by(&owner, role("Helpers", Permissions::NONE)).sequence;
+    let mods = log
+        .by(
+            &owner,
+            role(
+                "Mods",
+                Permissions::KICK_MEMBERS | Permissions::MANAGE_ROLES,
+            ),
+        )
+        .sequence;
+    // Order now: @everyone, Mods, Helpers. Put Mods on top.
+    log.by(
+        &owner,
+        PbChange::MoveRole(pb::MoveRole {
+            role: mods,
+            position: 2,
+        }),
+    );
+    assert_eq!(log.state.role_order, vec![EVERYONE, helpers, mods]);
+    log.by(&owner, set_roles(&alice, &[mods]));
+    log.by(&owner, set_roles(&bob, &[mods]));
+
+    // An equal rank is not above.
+    assert_eq!(
+        log.try_by(&alice, kick(&bob)).unwrap_err(),
+        EntryError::Hierarchy
+    );
+    assert_eq!(
+        log.try_by(&alice, kick(&owner)).unwrap_err(),
+        EntryError::Hierarchy
+    );
+    // Alice may give Carol a role below her own, but not her own.
+    log.by(&alice, set_roles(&carol, &[helpers]));
+    assert_eq!(
+        log.try_by(&alice, set_roles(&carol, &[helpers, mods]))
+            .unwrap_err(),
+        EntryError::Hierarchy
+    );
+    // Nor move a role to her own rank or above.
+    assert_eq!(
+        log.try_by(
+            &alice,
+            PbChange::MoveRole(pb::MoveRole {
+                role: helpers,
+                position: 2
+            })
+        )
+        .unwrap_err(),
+        EntryError::Hierarchy
+    );
+    assert!(matches!(
+        log.try_by(&alice, set_roles(&carol, &[EVERYONE]))
+            .unwrap_err(),
+        EntryError::Invalid(_)
+    ));
+    log.by(&alice, kick(&carol));
+    assert!(!log.state.is_member(&carol.id()));
+    assert_eq!(
+        log.try_by(&owner, PbChange::Leave(pb::Leave {}))
+            .unwrap_err(),
+        EntryError::Invalid("the owner cannot leave")
+    );
+}
+
+// -- Invites and joining --------------------------------------------------
+
+#[test]
+fn an_invite_is_valid_until_its_expiry_and_use_limit() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    // Entries are 10 seconds apart: the invite is at +10, the channel at
+    // +20 and Alice's join at +30.
+    let expires = log.time + 30;
+    log.by(&owner, invite(b"soon", expires, 0));
+    log.by(&owner, channel("general", 0));
+    let alice = Person::new();
+    log.by(&alice, join(&alice, b"soon")); // at the expiry: still valid
+    let bob = Person::new();
+    assert_eq!(
+        log.try_by(&bob, join(&bob, b"soon")).unwrap_err(),
+        EntryError::Invalid("the invite is no longer valid")
+    );
+
+    log.by(&owner, invite(b"once", 0, 1));
+    log.by(&bob, join(&bob, b"once"));
+    let carol = Person::new();
+    assert_eq!(
+        log.try_by(&carol, join(&carol, b"once")).unwrap_err(),
+        EntryError::Invalid("the invite is no longer valid")
+    );
+    assert_eq!(
+        log.try_by(&carol, join(&carol, b"never made")).unwrap_err(),
+        EntryError::NotFound("invite")
+    );
+
+    log.by(&owner, invite(b"revoked", 0, 0));
+    log.by(
+        &owner,
+        PbChange::RevokeInvite(pb::RevokeInvite {
+            code_hash: invite_code_hash(b"revoked").to_vec(),
+        }),
+    );
+    assert_eq!(
+        log.try_by(&carol, join(&carol, b"revoked")).unwrap_err(),
+        EntryError::Invalid("the invite is no longer valid")
+    );
+}
+
+#[test]
+fn joining_without_an_invite_needs_an_open_community() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    assert_eq!(
+        log.try_by(&alice, join(&alice, b"")).unwrap_err(),
+        EntryError::Invalid("this community needs an invite")
+    );
+    let open = PbChange::SetCommunity(pb::SetCommunity {
+        join_policy: Some(pb::JoinPolicy::Open as i32),
+        ..Default::default()
+    });
+    log.by(&owner, open);
+    assert_eq!(
+        log.by(&alice, join(&alice, b"")).effect,
+        Effect::MemberJoined(alice.id())
+    );
+    assert_eq!(
+        log.try_by(&alice, join(&alice, b"")).unwrap_err(),
+        EntryError::Invalid("already a member")
+    );
+}
+
+#[test]
+fn a_join_must_carry_the_joiners_own_document() {
+    let owner = Person::new();
+    let (alice, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite(b"code", 0, 0));
+    let wrong = PbChange::Join(pb::Join {
+        invite_code: b"code".to_vec(),
+        identity_document: Some(bob.document()),
+    });
+    assert!(matches!(
+        log.try_by(&alice, wrong).unwrap_err(),
+        EntryError::Invalid(_)
+    ));
+}
+
+#[test]
+fn a_ban_removes_the_member_and_keeps_them_out_until_lifted() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let effect = log.by(&owner, ban(&alice)).effect;
+    assert_eq!(
+        effect,
+        Effect::MemberRemoved {
+            member: alice.id(),
+            banned: true
+        }
+    );
+    log.by(&owner, invite(b"again", 0, 0));
+    assert_eq!(
+        log.try_by(&alice, join(&alice, b"again")).unwrap_err(),
+        EntryError::Invalid("banned")
+    );
+    log.by(
+        &owner,
+        PbChange::Unban(pb::Unban {
+            member: alice.id().to_vec(),
+        }),
+    );
+    log.by(&alice, join(&alice, b"again"));
+    assert_eq!(
+        log.try_by(&owner, ban(&owner)).unwrap_err(),
+        EntryError::Invalid("cannot ban yourself")
+    );
+}
+
+// -- Channels and overwrites ----------------------------------------------
+
+#[test]
+fn a_synced_channel_follows_its_category_until_its_own_overwrite_is_set() {
+    let owner = Person::new();
+    let (alice, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for p in [&alice, &bob, &carol] {
+        log.admit(&owner, p);
+    }
+    let staff = log.by(&owner, role("Staff", Permissions::NONE)).sequence;
+    log.by(&owner, set_roles(&alice, &[staff]));
+    let private = log.by(&owner, category("Staff only")).sequence;
+    let room = log.by(&owner, channel("staff-room", private)).sequence;
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Category(private),
+            Subject::Role(EVERYONE),
+            Permissions::NONE,
+            VIEW,
+        ),
+    );
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Category(private),
+            Subject::Role(staff),
+            VIEW,
+            Permissions::NONE,
+        ),
+    );
+
+    assert_eq!(
+        log.state.channel_viewers(room),
+        BTreeSet::from([owner.id(), alice.id()])
+    );
+
+    // Letting Bob in on the channel itself copies the category's overwrites
+    // first, so Staff keeps its access and the channel stops following.
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Channel(room),
+            Subject::Member(bob.id()),
+            VIEW,
+            Permissions::NONE,
+        ),
+    );
+    assert!(!log.state.channels[&room].synced);
+    assert_eq!(
+        log.state.channel_viewers(room),
+        BTreeSet::from([owner.id(), alice.id(), bob.id()])
+    );
+    // Later category changes no longer reach it.
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Category(private),
+            Subject::Role(staff),
+            Permissions::NONE,
+            VIEW,
+        ),
+    );
+    assert!(log.state.channel_viewers(room).contains(&alice.id()));
+}
+
+#[test]
+fn deleting_a_category_keeps_its_channels_access() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let private = log.by(&owner, category("Private")).sequence;
+    let room = log.by(&owner, channel("room", private)).sequence;
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Category(private),
+            Subject::Role(EVERYONE),
+            Permissions::NONE,
+            VIEW,
+        ),
+    );
+    log.by(
+        &owner,
+        PbChange::DeleteCategory(pb::DeleteCategory { category: private }),
+    );
+    assert_eq!(log.state.channels[&room].category, None);
+    assert_eq!(
+        log.state.channel_viewers(room),
+        BTreeSet::from([owner.id()])
+    );
+}
+
+#[test]
+fn an_overwrite_holds_only_channel_permissions_and_never_both_ways() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    let target = pb::set_overwrite::Target::Channel(room);
+    let server_wide = overwrite(
+        target,
+        Subject::Role(EVERYONE),
+        Permissions::BAN_MEMBERS,
+        Permissions::NONE,
+    );
+    assert!(matches!(
+        log.try_by(&owner, server_wide).unwrap_err(),
+        EntryError::Invalid(_)
+    ));
+    let both = overwrite(target, Subject::Role(EVERYONE), VIEW, VIEW);
+    assert!(matches!(
+        log.try_by(&owner, both).unwrap_err(),
+        EntryError::Invalid(_)
+    ));
+}
+
+#[test]
+fn a_timeout_stops_sending_but_not_reading() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    let until = log.time + 100;
+    log.by(
+        &owner,
+        PbChange::Timeout(pb::Timeout {
+            member: alice.id().to_vec(),
+            until,
+        }),
+    );
+    let during = log.state.channel_permissions(&alice.id(), room, until - 1);
+    assert!(!during.contains(Permissions::SEND_MESSAGES));
+    assert!(during.contains(VIEW));
+    assert!(
+        log.state
+            .channel_permissions(&alice.id(), room, until)
+            .contains(Permissions::SEND_MESSAGES)
+    );
+    assert!(log.state.channel_viewers(room).contains(&alice.id()));
+}
+
+#[test]
+fn deleting_a_message_needs_manage_messages_in_that_channel() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    let delete = || {
+        PbChange::DeleteMessage(pb::DeleteMessage {
+            channel: room,
+            message_id: vec![1; 16],
+        })
+    };
+    assert_eq!(
+        log.try_by(&alice, delete()).unwrap_err(),
+        EntryError::NotPermitted
+    );
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Channel(room),
+            Subject::Member(alice.id()),
+            Permissions::MANAGE_MESSAGES,
+            Permissions::NONE,
+        ),
+    );
+    assert_eq!(
+        log.by(&alice, delete()).effect,
+        Effect::MessageDeleted {
+            channel: room,
+            message_id: vec![1; 16]
+        }
+    );
+}
+
+// -- Identities -----------------------------------------------------------
+
+#[test]
+fn a_rotation_moves_the_member_their_roles_overwrites_and_ownership() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let staff = log.by(&owner, role("Staff", Permissions::NONE)).sequence;
+    log.by(&owner, set_roles(&alice, &[staff]));
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Channel(room),
+            Subject::Member(alice.id()),
+            Permissions::MANAGE_MESSAGES,
+            Permissions::NONE,
+        ),
+    );
+
+    // Alice lost her key: she posts the rotation with her new one.
+    let new_key = SigningKey::generate();
+    let statement = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
+    let effect = log
+        .try_key(&new_key, rotate(statement, alice.document_by(&new_key, 1)))
+        .unwrap()
+        .effect;
+    assert_eq!(
+        effect,
+        Effect::IdentityRotated {
+            old: alice.id(),
+            new: new_key.public()
+        }
+    );
+    assert!(!log.state.is_member(&alice.id()));
+    assert_eq!(
+        log.state.members[&new_key.public()].roles,
+        BTreeSet::from([staff])
+    );
+    assert!(
+        log.state
+            .channel_permissions(&new_key.public(), room, 0)
+            .contains(Permissions::MANAGE_MESSAGES)
+    );
+
+    let new_owner = SigningKey::generate();
+    let statement = sign_rotation(&owner.recovery, owner.id(), new_owner.public(), log.time);
+    log.by(&owner, rotate(statement, owner.document_by(&new_owner, 1)));
+    assert_eq!(log.state.owner, new_owner.public());
+    assert_eq!(
+        Community::replay(&log.entries).unwrap().owner,
+        new_owner.public()
+    );
+}
+
+#[test]
+fn a_rotation_not_signed_by_the_recovery_key_is_refused() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let thief = SigningKey::generate();
+    let forged = sign_rotation(
+        &RecoveryKey::generate(),
+        alice.id(),
+        thief.public(),
+        log.time,
+    );
+    let err = log
+        .try_key(&thief, rotate(forged, alice.document_by(&thief, 1)))
+        .unwrap_err();
+    assert_eq!(err, EntryError::Identity(IdentityError::NotRecoveryKey));
+    assert!(log.state.is_member(&alice.id()));
+}
+
+#[test]
+fn two_rotations_from_one_key_dispute_the_identity_until_someone_invites_it_again() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    log.by(&owner, invite(b"before", 0, 0));
+    let mine = SigningKey::generate();
+    let statement = sign_rotation(&alice.recovery, alice.id(), mine.public(), log.time);
+    log.try_key(&mine, rotate(statement, alice.document_by(&mine, 1)))
+        .unwrap();
+
+    // Someone else holding Alice's recovery key rotates the same old key.
+    let theirs = SigningKey::generate();
+    let statement = sign_rotation(&alice.recovery, alice.id(), theirs.public(), log.time);
+    let effect = log
+        .try_key(&theirs, rotate(statement, alice.document_by(&theirs, 1)))
+        .unwrap()
+        .effect;
+    assert_eq!(effect, Effect::IdentityDisputed(mine.public()));
+    assert!(!log.state.is_member(&mine.public()));
+    for key in [alice.id(), mine.public(), theirs.public()] {
+        assert!(log.state.disputed.contains_key(&key));
+    }
+
+    let rejoin = |code: &[u8]| {
+        PbChange::Join(pb::Join {
+            invite_code: code.to_vec(),
+            identity_document: Some(alice.document_by(&theirs, 2)),
+        })
+    };
+    // An invite made before the dispute vouches for nobody involved in it.
+    assert_eq!(
+        log.try_key(&theirs, rejoin(b"before")).unwrap_err(),
+        EntryError::Identity(IdentityError::Disputed)
+    );
+    let open = PbChange::SetCommunity(pb::SetCommunity {
+        join_policy: Some(pb::JoinPolicy::Open as i32),
+        ..Default::default()
+    });
+    log.by(&owner, open);
+    assert_eq!(
+        log.try_key(&theirs, rejoin(b"")).unwrap_err(),
+        EntryError::Identity(IdentityError::Disputed)
+    );
+    log.by(&owner, invite(b"after", 0, 0));
+    log.try_key(&theirs, rejoin(b"after")).unwrap();
+}
+
+#[test]
+fn a_replaced_recovery_key_naming_another_successor_disputes_the_identity() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let staff = log.by(&owner, role("Staff", Permissions::NONE)).sequence;
+    log.by(&owner, set_roles(&owner, &[staff]));
+
+    let change = |p: &Person, successor: &RecoveryKey, now| {
+        PbChange::ChangeRecovery(pb::ChangeRecovery {
+            statement: Some(sign_recovery_change(
+                &p.recovery,
+                p.id(),
+                successor.public(),
+                now,
+            )),
+        })
+    };
+    let next = RecoveryKey::generate();
+    log.by(&alice, change(&alice, &next, log.time));
+    assert_eq!(
+        log.state.members[&alice.id()]
+            .identity
+            .recovery()
+            .sign_key
+            .to_vec(),
+        next.public().sign_key
+    );
+    let other = RecoveryKey::generate();
+    assert_eq!(
+        log.by(&owner, change(&alice, &other, log.time)).effect,
+        Effect::IdentityDisputed(alice.id())
+    );
+    assert!(!log.state.is_member(&alice.id()));
+
+    // A disputed owner stays owner, without roles, and is marked.
+    log.by(&owner, change(&owner, &next, log.time));
+    log.by(&owner, change(&owner, &other, log.time));
+    assert_eq!(log.state.owner, owner.id());
+    assert!(log.state.members[&owner.id()].roles.is_empty());
+    assert!(log.state.members[&owner.id()].identity.is_disputed());
+}
+
+// -- Gossip ----------------------------------------------------------------
+
+#[test]
+fn equivocation_is_two_different_entries_by_one_author_at_one_place() {
+    let owner = Person::new();
+    let log = Log::found(&owner);
+    let head = Some(log.state.head_hash);
+    let a = sign_entry(&owner.key, 1, head, 2000, channel("a", 0));
+    let b = sign_entry(&owner.key, 1, head, 2000, channel("b", 0));
+    assert_eq!(equivocation(&a, &b), Some(owner.id()));
+    assert_eq!(equivocation(&a, &a.clone()), None);
+    let other = SigningKey::generate();
+    assert_eq!(
+        equivocation(&a, &sign_entry(&other, 1, head, 2000, channel("b", 0))),
+        None
+    );
+    assert_eq!(
+        equivocation(&a, &sign_entry(&owner.key, 2, head, 2000, channel("b", 0))),
+        None
+    );
+}
+
+#[test]
+fn an_attestation_verifies_only_for_a_member_of_the_same_community() {
+    let owner = Person::new();
+    let log = Log::found(&owner);
+    let signed = sign_attestation(&owner.key, &log.state, 5000);
+    let attested = verify_attestation(&log.state, &owner.id(), &signed).unwrap();
+    assert_eq!(
+        (
+            attested.head_sequence,
+            attested.head_hash,
+            attested.created_at
+        ),
+        (0, log.state.head_hash, 5000)
+    );
+
+    let stranger = Person::new();
+    let theirs = sign_attestation(&stranger.key, &log.state, 5000);
+    assert_eq!(
+        verify_attestation(&log.state, &stranger.id(), &theirs).unwrap_err(),
+        EntryError::NotAMember
+    );
+
+    let elsewhere = Log::found(&Person::new());
+    let foreign = sign_attestation(&owner.key, &elsewhere.state, 5000);
+    assert!(matches!(
+        verify_attestation(&log.state, &owner.id(), &foreign),
+        Err(EntryError::Invalid(_))
+    ));
+    assert_eq!(
+        verify_attestation(&log.state, &stranger.id(), &signed).unwrap_err(),
+        EntryError::NotAMember
+    );
+}
+
+#[test]
+fn a_rotation_is_posted_by_a_member_or_by_its_new_key() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let new_key = SigningKey::generate();
+    let statement = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
+    let stranger = SigningKey::generate();
+    let change = rotate(statement, alice.document_by(&new_key, 1));
+    assert_eq!(
+        log.try_key(&stranger, change.clone()).unwrap_err(),
+        EntryError::NotAMember
+    );
+    log.by(&owner, change);
+    assert!(log.state.is_member(&new_key.public()));
+}
+
+// -- Review round 1 --------------------------------------------------------
+
+#[test]
+fn a_role_manager_cannot_give_themselves_a_lower_role_holding_more() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let admins = log
+        .by(&owner, role("Admins", Permissions::ADMINISTRATOR))
+        .sequence;
+    let managers = log
+        .by(&owner, role("Managers", Permissions::MANAGE_ROLES))
+        .sequence;
+    // New roles start just above @everyone; put Managers above Admins.
+    log.by(
+        &owner,
+        PbChange::MoveRole(pb::MoveRole {
+            role: managers,
+            position: 2,
+        }),
+    );
+    log.by(&owner, set_roles(&alice, &[managers]));
+    assert_eq!(
+        log.try_by(&alice, set_roles(&alice, &[managers, admins]))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    assert!(
+        !log.state
+            .base_permissions(&alice.id())
+            .contains(Permissions::ADMINISTRATOR)
+    );
+}
+
+#[test]
+fn a_key_rotated_away_from_cannot_join_again() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let new_key = SigningKey::generate();
+    let statement = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
+    log.try_key(&new_key, rotate(statement, alice.document_by(&new_key, 1)))
+        .unwrap();
+
+    // Whoever still holds the old key tries to come back.
+    log.by(&owner, invite(b"open", 0, 0));
+    assert_eq!(
+        log.try_by(&alice, join(&alice, b"open")).unwrap_err(),
+        EntryError::Invalid("this key was rotated away from")
+    );
+    assert!(log.state.retired.contains(&alice.id()));
+}
+
+#[test]
+fn a_disputed_owner_keeps_the_owners_place_but_none_of_its_powers() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let change = |successor: &RecoveryKey, now| {
+        PbChange::ChangeRecovery(pb::ChangeRecovery {
+            statement: Some(sign_recovery_change(
+                &owner.recovery,
+                owner.id(),
+                successor.public(),
+                now,
+            )),
+        })
+    };
+    log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    assert_eq!(log.state.owner, owner.id());
+    assert!(!log.state.acts_as_owner(&owner.id()));
+    assert_eq!(
+        log.state.base_permissions(&owner.id()),
+        log.state.roles[&EVERYONE].permissions
+    );
+    assert_eq!(
+        log.try_by(&owner, kick(&alice)).unwrap_err(),
+        EntryError::NotPermitted
+    );
+}
+
+#[test]
+fn a_former_member_cannot_write_to_the_log() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    log.by(&alice, invite(b"alices", 0, 0));
+    log.by(&owner, ban(&alice));
+    let revoke = PbChange::RevokeInvite(pb::RevokeInvite {
+        code_hash: invite_code_hash(b"alices").to_vec(),
+    });
+    assert_eq!(
+        log.try_by(&alice, revoke.clone()).unwrap_err(),
+        EntryError::NotAMember
+    );
+    log.by(&owner, revoke.clone());
+    assert_eq!(
+        log.try_by(&owner, revoke).unwrap_err(),
+        EntryError::Invalid("the invite is already revoked")
+    );
+}
+
+#[test]
+fn nobody_kicks_themselves() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    assert_eq!(
+        log.try_by(&owner, kick(&owner)).unwrap_err(),
+        EntryError::Invalid("cannot kick yourself")
+    );
+    assert!(log.state.is_member(&owner.id()));
+}
+
+#[test]
+fn entries_that_change_nothing_are_refused() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let timeout = || {
+        PbChange::Timeout(pb::Timeout {
+            member: alice.id().to_vec(),
+            until: 5000,
+        })
+    };
+    log.by(&owner, timeout());
+    assert!(matches!(
+        log.try_by(&owner, timeout()),
+        Err(EntryError::Invalid(_))
+    ));
+    assert!(matches!(
+        log.try_by(&owner, set_roles(&alice, &[])),
+        Err(EntryError::Invalid(_))
+    ));
+    let nickname = || {
+        PbChange::SetNickname(pb::SetNickname {
+            member: alice.id().to_vec(),
+            nickname: "Al".into(),
+        })
+    };
+    log.by(&owner, nickname());
+    assert!(matches!(
+        log.try_by(&owner, nickname()),
+        Err(EntryError::Invalid(_))
+    ));
+}
+
+/// Every entry a non-owner can sign that changes roles or overwrites, tried
+/// against a community with ranked roles: whatever is accepted gives no
+/// member a permission that neither they nor the author held, and touches
+/// no member or role at or above the author.
+#[test]
+fn no_accepted_entry_grants_more_than_its_author_holds_or_reaches_above_them() {
+    let owner = Person::new();
+    let people: Vec<Person> = (0..4).map(|_| Person::new()).collect();
+    let mut log = Log::found(&owner);
+    for p in &people {
+        log.admit(&owner, p);
+    }
+    let low = log
+        .by(
+            &owner,
+            role("Low", Permissions::BAN_MEMBERS | Permissions::KICK_MEMBERS),
+        )
+        .sequence;
+    let mid = log
+        .by(
+            &owner,
+            role(
+                "Mid",
+                Permissions::MANAGE_ROLES
+                    | Permissions::KICK_MEMBERS
+                    | Permissions::VIEW_CHANNEL
+                    | Permissions::MANAGE_MESSAGES,
+            ),
+        )
+        .sequence;
+    let top = log
+        .by(&owner, role("Top", Permissions::ADMINISTRATOR))
+        .sequence;
+    // Low holds Ban Members, which Mid lacks, so Mid handing out Low is the
+    // escalation to catch. Order: @everyone, Top, Mid, Low -> make it
+    // @everyone, Low, Mid, Top.
+    log.by(
+        &owner,
+        PbChange::MoveRole(pb::MoveRole {
+            role: low,
+            position: 1,
+        }),
+    );
+    log.by(
+        &owner,
+        PbChange::MoveRole(pb::MoveRole {
+            role: top,
+            position: 3,
+        }),
+    );
+    assert_eq!(log.state.role_order, vec![EVERYONE, low, mid, top]);
+    log.by(&owner, set_roles(&people[0], &[mid]));
+    log.by(&owner, set_roles(&people[1], &[low]));
+    log.by(&owner, set_roles(&people[3], &[top]));
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    let hall = log.by(&owner, category("hall")).sequence;
+
+    let roles = [low, mid, top];
+    let mut members: Vec<PublicKey> = people.iter().map(Person::id).collect();
+    members.push(owner.id());
+    let mut candidates = Vec::new();
+    for target in &members {
+        for mask in 0..8u32 {
+            let set: Vec<Id> = (0..3)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| roles[i])
+                .collect();
+            candidates.push(PbChange::SetMemberRoles(pb::SetMemberRoles {
+                member: target.to_vec(),
+                roles: set,
+            }));
+        }
+    }
+    let mut subjects: Vec<Subject> = [EVERYONE, low, mid, top].map(Subject::Role).to_vec();
+    subjects.extend(members.iter().map(|m| Subject::Member(*m)));
+    for &(bit, _) in Permissions::NAMED {
+        candidates.push(role("New", bit));
+        for r in roles {
+            let current = log.state.roles[&r].permissions;
+            candidates.push(PbChange::EditRole(pb::EditRole {
+                role: r,
+                permissions: Some(current.union(bit).0),
+                ..Default::default()
+            }));
+        }
+        if Permissions::CHANNEL.contains(bit) {
+            for subject in &subjects {
+                for target in [
+                    pb::set_overwrite::Target::Channel(room),
+                    pb::set_overwrite::Target::Category(hall),
+                ] {
+                    candidates.push(overwrite(target, *subject, bit, Permissions::NONE));
+                }
+            }
+        }
+    }
+
+    let mut accepted = 0;
+    for author in &people {
+        let before = &log.state;
+        let author_holds = before.base_permissions(&author.id());
+        let author_rank = before.rank(&author.id());
+        for change in &candidates {
+            let mut after = before.clone();
+            let signed = sign_entry(
+                &author.key,
+                before.head_sequence + 1,
+                Some(before.head_hash),
+                log.time + 1,
+                change.clone(),
+            );
+            if after.apply(&signed).is_err() {
+                continue;
+            }
+            accepted += 1;
+            for m in &members {
+                let ceiling = before.base_permissions(m).union(author_holds);
+                assert!(
+                    ceiling.contains(after.base_permissions(m)),
+                    "{change:?} by a member holding {author_holds:?} raised {:?}",
+                    after.base_permissions(m)
+                );
+                let ceiling = before.channel_permissions(m, room, 0).union(author_holds);
+                assert!(
+                    ceiling.contains(after.channel_permissions(m, room, 0)),
+                    "{change:?} raised channel access"
+                );
+                if after.members[m].roles != before.members[m].roles && *m != author.id() {
+                    assert!(
+                        before.rank(m) < author_rank,
+                        "{change:?} reached a member at or above its author"
+                    );
+                }
+            }
+            for r in roles {
+                if after.roles.get(&r) != before.roles.get(&r) {
+                    assert!(
+                        before.role_rank(r).unwrap() < author_rank,
+                        "{change:?} edited a role at or above its author"
+                    );
+                }
+            }
+        }
+    }
+    // The check means something only if real changes got through.
+    assert!(accepted > 50, "only {accepted} entries were accepted");
+}
+
+#[test]
+fn a_disputed_owner_stands_above_nobody() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let mods = log.by(&owner, role("Mods", Permissions::NONE)).sequence;
+    let everyone = log.state.roles[&EVERYONE].permissions;
+    log.by(
+        &owner,
+        PbChange::EditRole(pb::EditRole {
+            role: EVERYONE,
+            permissions: Some(
+                everyone
+                    .union(Permissions::KICK_MEMBERS)
+                    .union(Permissions::MANAGE_ROLES)
+                    .0,
+            ),
+            ..Default::default()
+        }),
+    );
+    let change = |successor: &RecoveryKey, now| {
+        PbChange::ChangeRecovery(pb::ChangeRecovery {
+            statement: Some(sign_recovery_change(
+                &owner.recovery,
+                owner.id(),
+                successor.public(),
+                now,
+            )),
+        })
+    };
+    log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    log.by(&owner, change(&RecoveryKey::generate(), log.time));
+    // @everyone may kick and manage roles, but the owner's place no longer
+    // ranks above anyone.
+    assert_eq!(
+        log.try_by(&owner, kick(&alice)).unwrap_err(),
+        EntryError::Hierarchy
+    );
+    assert_eq!(
+        log.try_by(&owner, PbChange::DeleteRole(pb::DeleteRole { role: mods }))
+            .unwrap_err(),
+        EntryError::Hierarchy
+    );
+    assert!(log.state.is_member(&alice.id()));
+    assert!(log.state.roles.contains_key(&mods));
+}
+
+#[test]
+fn a_key_rotated_away_from_cannot_be_rotated_back_to() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let new_key = SigningKey::generate();
+    let away = sign_rotation(&alice.recovery, alice.id(), new_key.public(), log.time);
+    log.try_key(&new_key, rotate(away, alice.document_by(&new_key, 1)))
+        .unwrap();
+    let back = sign_rotation(&alice.recovery, new_key.public(), alice.id(), log.time);
+    assert_eq!(
+        log.try_key(&new_key, rotate(back, alice.document_by(&alice.key, 2)))
+            .unwrap_err(),
+        EntryError::Invalid("the new key is already in use here")
+    );
+    assert!(log.state.is_member(&new_key.public()));
+}
+
+#[test]
+fn a_join_carrying_the_largest_identity_document_fits_an_entry_and_a_larger_one_is_refused() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    let document = |revoked: usize| {
+        sign_document(
+            &alice.key,
+            &DocumentContent {
+                recovery: alice.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "x".repeat(64),
+                devices: vec![],
+                revoked: (0..revoked)
+                    .map(|_| SigningKey::generate().public())
+                    .collect(),
+                version: 1,
+            },
+        )
+    };
+    let largest = (0..400)
+        .map(document)
+        .take_while(|d| d.body.len() <= identity::MAX_DOCUMENT_BYTES)
+        .last()
+        .unwrap();
+    assert!(largest.body.len() > identity::MAX_DOCUMENT_BYTES - 40);
+    let code = b"alice";
+    log.by(&owner, invite(code, 0, 0));
+    let join_with = |doc: Signed| {
+        PbChange::Join(pb::Join {
+            invite_code: code.to_vec(),
+            identity_document: Some(doc),
+        })
+    };
+    let over = document(largest_revoked(&largest) + 1);
+    assert_eq!(
+        log.try_by(&alice, join_with(over)).unwrap_err(),
+        EntryError::Identity(IdentityError::TooLarge)
+    );
+    log.by(&alice, join_with(largest));
+}
+
+fn largest_revoked(document: &Signed) -> usize {
+    identity::verify_document(document).unwrap().revoked.len()
+}
+
+fn invite_for(code: &[u8], invitee: &Person) -> PbChange {
+    PbChange::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        invitee: invitee.id().to_vec(),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_conversation_holds_at_most_its_kinds_members() {
+    for (kind, limit) in [(pb::SpaceKind::Direct, 2), (pb::SpaceKind::Group, 10)] {
+        let owner = Person::new();
+        let mut log = Log::found_kind(&owner, kind);
+        assert!(log.state.is_conversation());
+        for _ in 1..limit {
+            log.admit(&owner, &Person::new());
+        }
+        assert_eq!(log.state.members.len(), limit);
+        let late = Person::new();
+        log.by(&owner, invite(b"late", 0, 0));
+        assert_eq!(
+            log.try_by(&late, join(&late, b"late")).unwrap_err(),
+            EntryError::Limit("members")
+        );
+    }
+}
+
+#[test]
+fn an_invite_naming_an_identity_admits_only_that_identity() {
+    let owner = Person::new();
+    let (bob, eve) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.by(&owner, invite_for(b"for-bob", &bob));
+    assert_eq!(
+        log.try_by(&eve, join(&eve, b"for-bob")).unwrap_err(),
+        EntryError::Invalid("the invite is for someone else")
+    );
+    log.by(&bob, join(&bob, b"for-bob"));
+    assert!(log.state.is_member(&bob.id()));
+}
+
+#[test]
+fn a_conversations_owner_may_leave_and_the_earliest_member_left_owns_it() {
+    let owner = Person::new();
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    log.by(&owner, PbChange::Leave(pb::Leave {}));
+    assert!(!log.state.is_member(&owner.id()));
+    assert_eq!(log.state.owner, bob.id());
+    // The new owner holds the owner's powers.
+    log.by(&bob, kick(&carol));
+    log.by(&bob, PbChange::Leave(pb::Leave {}));
+    assert!(log.state.members.is_empty());
+}
+
+#[test]
+fn a_later_joiner_dated_as_the_earlier_one_does_not_take_ownership() {
+    let owner = Person::new();
+    let carol = Person::new();
+    // Dave's key sorts before Carol's, so a tie on time would favour him.
+    let dave = std::iter::repeat_with(Person::new)
+        .find(|p| p.id() < carol.id())
+        .unwrap();
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    for person in [&carol, &dave] {
+        log.by(&owner, invite(&person.id().to_vec(), 0, 0));
+    }
+    log.by(&carol, join(&carol, &carol.id().to_vec()));
+    // Dave dates his Join with the time of Carol's, the entry before it.
+    log.time -= 10;
+    log.by(&dave, join(&dave, &dave.id().to_vec()));
+    assert_eq!(
+        log.state.members[&dave.id()].joined_at,
+        log.state.members[&carol.id()].joined_at
+    );
+    log.by(&owner, PbChange::Leave(pb::Leave {}));
+    assert_eq!(log.state.owner, carol.id(), "Carol joined first");
+}
+
+#[test]
+fn a_communitys_owner_still_cannot_leave() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    assert_eq!(
+        log.try_by(&owner, PbChange::Leave(pb::Leave {}))
+            .unwrap_err(),
+        EntryError::Invalid("the owner cannot leave")
+    );
+}
+
+/// `cargo test --release -p comvoip-core replay_benchmark -- --ignored --nocapture`
+#[test]
+#[ignore = "run by hand with --release"]
+fn replay_benchmark_a_year_of_a_1000_member_community() {
+    let start = std::time::Instant::now();
+    let result = benchmark_replay(1000, 4000, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    println!("{result:?}");
+    assert_eq!((result.entries, result.members), (4002, 1002));
+    // About 3,000 devices read the channels nobody is kept from.
+    assert!(result.devices >= 3000, "{result:?}");
+    // Under the 3 s join-time target, which the network also needs; the
+    // bound catches a return of per-entry work that grows with the
+    // community (it was 165 s before).
+    assert!(result.tracked_ms < 2000.0, "{result:?}");
+}
+
+#[test]
+fn the_replay_benchmark_runs_on_a_small_log() {
+    let start = std::time::Instant::now();
+    let result = benchmark_replay(3, 400, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
+    assert_eq!((result.entries, result.members), (402, 5));
+}

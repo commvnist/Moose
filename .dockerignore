@@ -1,0 +1,7 @@
+target
+!target/release/comvoipd
+.git
+**/node_modules
+web/dist
+web/src/wasm
+web/test-results

@@ -1,0 +1,467 @@
+// Messages between the page and the worker that holds the keys. The page
+// never sees a secret other than a passkey's PRF output, which only the
+// page can obtain and which it hands straight to the worker.
+
+import type { ConversationEntry, FriendEntry, ListEntry } from "./store";
+
+/// What lets this browser make an account here: the setup link's token, an
+/// invite, or, for a move, the identity another page of this account
+/// handed over (`moveTake`).
+export type Admission = { claimToken: string } | { inviteCode: string } | { move: true };
+
+/// What a moving account's page hands the new home's page: the identity
+/// and what its vault items hold, so the new home's page makes its own
+/// device and vault with them.
+export interface Handover {
+  identitySeed: string;
+  /// The identity's current document, base64url.
+  document: string;
+  /// When the account's keys last changed (the vault's identity item).
+  changedAt?: number;
+  list: ListEntry[];
+  friends: FriendEntry[];
+  conversations: ConversationEntry[];
+}
+
+export type Request =
+  | { op: "init" }
+  /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
+  /// participants (device keys), this device's own included.
+  | { op: "joinCall"; where: string; channel: number }
+  | { op: "callRoom"; where: string; channel: number; devices: string[] }
+  | { op: "leaveCall"; where: string; channel: number }
+  /// An invite's community; `host` names another server than this one.
+  | { op: "preview"; inviteCode: string; host?: string }
+  | { op: "passkeyStart"; displayName: string; admission: Admission; communityName?: string }
+  | { op: "passkeyFinish"; credential: unknown; prfOutput: string; credentialId: string }
+  | { op: "passwordRegister"; displayName: string; admission: Admission; communityName?: string; password: string }
+  /// Sends in the shown community's channel, or in a conversation's.
+  /// `files`: uploads (ids `attach` answered) sent with the text, which
+  /// may then be empty.
+  | { op: "send"; channel: number; text: string; conversation?: string; files?: string[] }
+  /// Seals and uploads `file` for the channel; answers the upload's id at
+  /// once, its progress showing in `uploads`.
+  | { op: "attach"; channel: number; conversation?: string; file: File }
+  /// Removes an upload from the composer.
+  | { op: "unattach"; id: string }
+  /// Fetches and opens a file a message carries: answers a Blob, typed
+  /// only for the image types shown inline. `where` is the server's host,
+  /// or the conversation's key.
+  | { op: "openFile"; where: string; channel: number; message: number; index: number }
+  | { op: "act"; action: Action }
+  | { op: "createInvite"; hours: number; maxUses: number }
+  | { op: "audit" }
+  | { op: "recoverySaved" }
+  /// The test call is done with on the server shown.
+  | { op: "callChecked" }
+  /** Signs this browser in to an existing account by passkey (the page
+   * runs the passkey prompt between start and finish) or by password. */
+  | { op: "signInPasskeyStart" }
+  | {
+      op: "signInPasskeyFinish";
+      credential: unknown;
+      prfOutput: string | null;
+      credentialId: string;
+      inviteCode?: string;
+    }
+  | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
+  /// Moving home. The two pages' workers talk over a message channel whose
+  /// ends the pages pass on, so the identity never reaches either page.
+  /// On the page of the account's current home: hands the identity over on
+  /// `port`; the move's document reaches this device through the new
+  /// home's community log.
+  | { op: "moveHandover"; port: MessagePort }
+  /// On the new home's page: takes what comes on `port`, sent by a page of
+  /// the origin `from`, and says which account it is.
+  | { op: "moveTake"; port: MessagePort; from: string }
+  /** Links this browser from a signed-in device: `linkStart` answers the
+   * link and its QR code (SVG), `linkCode` the code to type there once
+   * that device opened the link, `linkFinish` the address of the account
+   * it sent. `linkUse` signs in to that account once the person confirmed
+   * it, `linkDecline` refuses it, and `linkKept` answers the address of
+   * one still kept (a sign-in whose answer was lost), or null. */
+  | { op: "linkStart" }
+  | { op: "linkCode" }
+  | { op: "linkFinish" }
+  | { op: "linkKept" }
+  | { op: "linkUse"; inviteCode?: string }
+  | { op: "linkDecline" }
+  | { op: "linkCancel" }
+  /** On a signed-in device: opens a new device's link (answers the
+   * address it will sign in as), then sends the account once the code
+   * typed matches. */
+  | { op: "linkAccept"; link: string }
+  | { op: "linkConfirm"; code: string }
+  /// Joins the community on `host` with an invite; settles once a member.
+  | { op: "join"; host: string; inviteCode: string }
+  /// Shows another server's community.
+  | { op: "switch"; host: string }
+  /// Leaves the community shown; another server's is then forgotten.
+  | { op: "leave" }
+  /// Drops a server this account was removed from, from every device.
+  | { op: "forget"; host: string }
+  /// Shows Home: friends, requests and conversations; `conversation` opens
+  /// one there.
+  | { op: "home"; conversation?: string }
+  /// Sends a friend request to an address such as `bo@chat.example`.
+  | { op: "addFriend"; address: string }
+  /// Accepts or declines a friend request waiting in the inbox.
+  | { op: "answerRequest"; id: number; accept: boolean }
+  | { op: "removeFriend"; identity: string }
+  /// Withdraws a friend request not yet answered.
+  | { op: "cancelRequest"; identity: string }
+  /// Starts a group conversation with up to 9 friends.
+  | { op: "startGroup"; identities: string[]; name: string }
+  /// Starts a group again with the same friends, on this account's home,
+  /// in place of `key`, whose server is gone.
+  | { op: "restartGroup"; key: string }
+  | { op: "settings"; dmsAtHome: boolean }
+  | { op: "removeDevice"; device: string }
+  /// What a key change must make: a new password when the account has one.
+  | { op: "keyChangeNeeds" }
+  /// Starts a key change: checks the recovery key and asks the home for
+  /// the new credentials' ceremonies; answers the passkey's creation
+  /// options, or null when no passkey is made.
+  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null }
+  | {
+      op: "changeKeysFinish";
+      passkey: { credential: unknown; prfOutput: string; credentialId: string } | null;
+    };
+
+/// A change to the community the member asks for; members are hex
+/// identity keys and permissions bit sets.
+export type Action =
+  | { kind: "createCategory"; name: string }
+  | { kind: "createChannel"; name: string; voice?: boolean; category?: number }
+  | { kind: "editChannel"; channel: number; name?: string; topic?: string; category?: number; position?: number; synced?: boolean }
+  | { kind: "editCategory"; category: number; name?: string; position?: number }
+  | { kind: "deleteMessage"; channel: number; id: number }
+  | { kind: "deleteChannel"; channel: number }
+  | { kind: "deleteCategory"; category: number }
+  | { kind: "createRole"; name: string; color?: number; permissions?: number }
+  | { kind: "editRole"; role: number; name?: string; color?: number; permissions?: number; hoist?: boolean }
+  | { kind: "deleteRole"; role: number }
+  | { kind: "setMemberRoles"; member: string; roles: number[] }
+  | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
+  | { kind: "kick"; member: string }
+  | { kind: "ban"; member: string; reason?: string }
+  | { kind: "unban"; member: string }
+  | { kind: "timeout"; member: string; until: number }
+  | { kind: "setNickname"; member: string; nickname: string }
+  | { kind: "rename"; name: string };
+
+export type Reply =
+  | { ok: true; value?: unknown }
+  | { ok: false; message: string; code?: string };
+
+export interface Channel {
+  id: number;
+  name: string;
+  topic: string;
+  kind: "text" | "voice";
+  category: number | null;
+  position: number;
+  canView: boolean;
+  canSend: boolean;
+  canAttach: boolean;
+  canManageMessages: boolean;
+  canConnect: boolean;
+  canSpeak: boolean;
+  canVideo: boolean;
+  /// Who the server says is in the channel's call.
+  voice: { identity: string; device: string }[];
+  /// When (Unix ms) its call was seen to begin, for a call that began
+  /// while this device was connected; null otherwise.
+  callStarted: number | null;
+  /// The overwrites that apply here: the category's while synced.
+  overwrites: Overwrite[];
+  synced: boolean;
+  /// Members who may view the channel; null: every member.
+  viewers: string[] | null;
+}
+
+export interface Overwrite {
+  role?: number;
+  member?: string;
+  allow: number;
+  deny: number;
+}
+
+export interface Role {
+  id: number;
+  name: string;
+  color: number;
+  permissions: number;
+  everyone: boolean;
+  /// Its members are listed under it.
+  hoist: boolean;
+}
+
+export interface AuditEntry {
+  sequence: number;
+  author: string;
+  authorName?: string | null;
+  time: number;
+  kind: string;
+  target?: string;
+  targetName?: string | null;
+}
+
+export interface Category {
+  id: number;
+  name: string;
+  position: number;
+}
+
+export interface Member {
+  id: string;
+  name: string;
+  address: string;
+  nickname: string;
+  owner: boolean;
+  roles: number[];
+  timeoutUntil: number;
+  online: boolean;
+}
+
+export interface View {
+  me: string;
+  member: boolean;
+  /// Was a member and was removed (or left).
+  removed: boolean;
+  community: {
+    name: string;
+    /// The founding entry's hash, base64url: invite links carry it.
+    root: string;
+    channels: Channel[];
+    categories: Category[];
+    members: Member[];
+    /// Highest first; @everyone last.
+    roles: Role[];
+    bans: { id: string; name?: string | null; reason: string }[];
+    /// Hex identities the log holds an invite bound to.
+    invited: string[];
+    /// This member's permissions across the community.
+    permissions: number;
+    /// `channel`: one overwrites can change.
+    permissionNames: { value: number; name: string; channel: boolean }[];
+  } | null;
+}
+
+export interface ChatMessage {
+  id: number;
+  channel: number;
+  sender: string;
+  sentAt: number;
+  serverTime: number;
+  text: string;
+  /// Files sent with it, named to `openFile` by their place here.
+  attachments: FileInfo[];
+  /// Sent with a community state neither the server nor its sender could
+  /// show.
+  invalidState?: boolean;
+}
+
+/// Image types shown in a message, when no larger than `IMAGE_MAX`. Every
+/// other file is handed out as untyped bytes, so a file its sender labels
+/// as a page never runs as one of the app's own.
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+export const IMAGE_MAX = 20_000_000;
+/// Files one message carries at most.
+export const MAX_FILES = 10;
+
+/// Whether a file of `type` and `size` is shown in its message.
+export function shownInline(type: string, size: number): boolean {
+  return IMAGE_TYPES.includes(type) && size <= IMAGE_MAX;
+}
+
+export interface FileInfo {
+  blob: string;
+  name: string;
+  type: string;
+  size: number;
+}
+
+export interface PendingMessage {
+  key: number;
+  channel: number;
+  text: string;
+  /// The names of the files sent with it.
+  files: string[];
+  failed: boolean;
+}
+
+/// A file in the composer.
+export interface UploadChip {
+  id: string;
+  channel: number;
+  name: string;
+  /// Sealed bytes sent, of `total`.
+  sent: number;
+  total: number;
+  ready: boolean;
+}
+
+export type Connection = "connecting" | "online" | "offline";
+
+/// A server in the rail.
+export interface ServerTab {
+  host: string;
+  /// Its community's name, once known.
+  name: string | null;
+  connection: Connection;
+  /// New messages arrived since it was last shown.
+  unread: boolean;
+  /// The account lives here.
+  home: boolean;
+  /// This device has heard, on this connection, that the account is a
+  /// member of the community here (not while joining, nor where the app
+  /// halted on meeting another community).
+  member: boolean;
+}
+
+/// Everything the page shows, pushed by the worker after each change:
+/// the server rail, and the shown server's community.
+export interface Screen {
+  /// The server shown.
+  host: string;
+  servers: ServerTab[];
+  connection: Connection;
+  view: View | null;
+  messages: Record<number, ChatMessage[]>;
+  pending: PendingMessage[];
+  /// Files in the composer of the server shown.
+  uploads: UploadChip[];
+  ready: number[];
+  inviteLink: string | null;
+  /// Offer the owner who just set the server up a test call.
+  callCheck: boolean;
+  recovery: string | null;
+  /// A standing problem with the account (not the server), shown until it
+  /// clears.
+  warning: string | null;
+  notice: string | null;
+  /// Why this server was stopped, when it serves another community than
+  /// the one this account joined there. Nothing reconnects to it.
+  halted: string | null;
+  /// A standing warning about the server, shown until it clears.
+  banner: string | null;
+  /// How many failures were reported, so screens showing a change before
+  /// it lands can drop it when one is refused.
+  failures: number;
+  /// Home is shown in place of a server.
+  atHome: boolean;
+  home: HomeScreen | null;
+}
+
+export interface Friend {
+  identity: string;
+  address: string;
+  name: string;
+  /// The direct conversation, once there is one.
+  conversation: string | null;
+  /// An answer or invite to them waits to be delivered.
+  waiting: boolean;
+}
+
+export interface FriendRequest {
+  /// The inbox item's id.
+  id: number;
+  identity: string;
+  address: string;
+  name: string;
+  sentAt: number;
+}
+
+export interface ConversationTab {
+  key: string;
+  name: string;
+  kind: "direct" | "group";
+  unread: boolean;
+  /// Its call, while one is under way.
+  call: ConversationCall | null;
+}
+
+export interface ConversationCall {
+  /// The text channel the call belongs to.
+  channel: number;
+  /// Who is in it, other than this account, by name.
+  names: string[];
+  /// This account is in it, on any device.
+  mine: boolean;
+  /// As Channel.callStarted.
+  startedAt: number | null;
+  /// This member may join it.
+  canConnect: boolean;
+  canSpeak: boolean;
+  canVideo: boolean;
+}
+
+/// A conversation as shown: one text channel among a few people.
+export interface ConversationScreen {
+  key: string;
+  name: string;
+  kind: "direct" | "group";
+  connection: Connection;
+  view: View | null;
+  messages: Record<number, ChatMessage[]>;
+  pending: PendingMessage[];
+  uploads: UploadChip[];
+  ready: number[];
+  notice: string | null;
+  banner: string | null;
+  /// A group whose server has been out of reach for a week.
+  gone: boolean;
+}
+
+export interface HomeScreen {
+  friends: Friend[];
+  requests: FriendRequest[];
+  /// Friend requests sent and not yet answered.
+  asked: { identity: string; address: string; name: string; waiting: boolean }[];
+  conversations: ConversationTab[];
+  conversation: ConversationScreen | null;
+  dmsAtHome: boolean;
+  /// The devices this account's identity document lists, oldest first.
+  devices: { device: string; label: string; issuedAt: number; current: boolean }[];
+  /// This account's address, which names its home.
+  address: string;
+  /// Where the account moved, when its address names another server than
+  /// this device's home: the device stops writing there and shows how to
+  /// sign in at the new home.
+  moved: { address: string; host: string } | null;
+  notice: string | null;
+}
+
+/// What a call's engine says, for the page that holds LiveKit's room.
+/// `where` is the server's host for a community channel, or the
+/// conversation's key. Devices and keys are unpadded base64url; members
+/// are hex identities.
+export type CallEvent =
+  | { type: "callToken"; channel: number; url: string; token: string; room: string }
+  | {
+      type: "callKeys";
+      channel: number;
+      epoch: number;
+      keys: { identity: string; device: string; keyIndex: number; key: string }[];
+      removed: string[];
+    }
+  | { type: "callUnentitled"; channel: number; devices: string[] }
+  | { type: "callLeft"; channel: number; message: string };
+
+export type Push =
+  | { type: "screen"; screen: Screen }
+  | { type: "call"; where: string; event: CallEvent }
+  /// This device was removed from its account, or the account's keys
+  /// were changed on another device, and it kept nothing.
+  | { type: "removed"; keysChanged: boolean };
+
+export interface Envelope {
+  id: number;
+  request: Request;
+}
+
+export interface ReplyEnvelope {
+  id: number;
+  reply: Reply;
+}

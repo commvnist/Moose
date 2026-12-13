@@ -1,0 +1,130 @@
+syntax = "proto3";
+
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+import "comvoip/v1/encryption.proto";
+
+// A client engine's state, kept by the app between sessions (encrypted at
+// rest by the app, since it holds the device's secrets) so that a reload
+// keeps this device's place in every channel group. Never sent anywhere.
+message ClientState {
+  bytes identity_seed = 1;
+  bytes device_seed = 2;
+  Signed document = 3;
+  Signed certificate = 4;
+  // The community log, entry i at sequence i.
+  repeated Signed log = 5;
+  // The MLS store: every group's state and this device's key package
+  // secrets.
+  repeated StoreEntry store = 6;
+  repeated ChannelGroup groups = 7;
+  // The founding entry's hash the community must have (empty: none
+  // pinned), so a reload before the log arrives keeps the invite's pin.
+  bytes pinned_root = 8;
+  // The space this engine follows: 0 for the community, else a
+  // conversation hosted beside it.
+  uint64 space = 9;
+  // A log sequence at or below the head of every group this device held
+  // and of every channel it read: a restored engine works out no readers
+  // before it (0: from the start).
+  uint64 replay_from = 10;
+  // The groups this device holds, by name (from this version on; before
+  // it, each ChannelGroup with has_group held its channel's own group).
+  repeated SavedGroup saved_groups = 11;
+  // Text channels share groups by readers, as the server last said.
+  bool shared_groups = 12;
+  // With shared groups: the groups standing after the entry at
+  // `names_at`, with their channels, for a restored engine that starts
+  // working out readers there (0: none kept; the server is asked).
+  uint64 names_at = 13;
+  repeated GroupNames names = 14;
+}
+
+message GroupNames {
+  uint64 group = 1;
+  repeated uint64 channels = 2;
+}
+
+message SavedGroup {
+  uint64 name = 1;
+  // The group epoch the group started at (its MLS group id names it).
+  uint64 start = 2;
+  repeated CarriedChannel channels = 3;
+  // The group is a replacement started here (unordered) and the group it
+  // replaces, starting at previous_start, is kept until it is ordered.
+  bool has_previous = 4;
+  uint64 previous_start = 5;
+  repeated CarriedChannel previous_channels = 6;
+  // This device's commit sent and not yet answered.
+  bytes sent_commit = 7;
+  // The group was started here and its first commit isn't ordered yet.
+  bool unordered = 8;
+  // The log head the group was last committed under (an add-only commit
+  // names it outside the group context). A hash that isn't 32 bytes is
+  // read as no head kept: the group context's head.
+  uint64 head_sequence = 9;
+  bytes head_hash = 10;
+  // The same for the group it replaces (has_previous).
+  uint64 previous_head_sequence = 11;
+  bytes previous_head_hash = 12;
+}
+
+// A channel a group carries: its current segment, where channel epoch
+// channel_start is group epoch group_start, and its keys by channel epoch.
+message CarriedChannel {
+  uint64 channel = 1;
+  uint64 channel_start = 2;
+  uint64 group_start = 3;
+  repeated EpochKey epoch_keys = 4;
+}
+
+message StoreEntry {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+// A channel's state beside its group: its queued texts, and the keys it
+// holds outside any group (from a replaced group, or a key change), kept
+// until a group carrying the channel holds this device. Before
+// saved_groups, it also held the channel's own group (has_group).
+message ChannelGroup {
+  uint64 channel = 1;
+  repeated EpochKey epoch_keys = 2;
+  // Texts queued by an earlier version, which gave them no send id: read,
+  // never written.
+  repeated string outbox = 3;
+  // This device's commit sent and not yet answered.
+  bytes sent_commit = 4;
+  // The group was started here and its first commit isn't ordered yet.
+  bool unordered = 5;
+  // Whether this device holds the group (false: only queued texts, and
+  // epoch_keys, if any, are kept from a replaced group until this device
+  // joins the group that replaced it).
+  bool has_group = 6;
+  // The channel epoch the group started at.
+  uint64 start = 7;
+  // The group is a replacement started here (unordered) and the group it
+  // replaces, starting at previous_start, is kept until it is ordered.
+  bool has_previous = 8;
+  uint64 previous_start = 9;
+  // Without a group: epoch_keys came from the keys this device's account
+  // used before a key change, not from a replaced group, so they open
+  // history once a group holds this device but start no group of their own.
+  bool inherited = 10;
+  // Texts queued and not yet accepted by the server, oldest first.
+  repeated QueuedText queued = 11;
+  // epoch_keys came from a group that went on without this device (a
+  // replacement that left it out, or a change of the server's group mode),
+  // not from the channel moving between groups: with shared groups, only
+  // then may this device start a group for the channel.
+  bool left_out = 12;
+}
+
+message QueuedText {
+  string body = 1;
+  // As SendMessage.send_id: the same on every try.
+  bytes send_id = 2;
+  // Files uploaded for it, sent with it.
+  repeated Attachment attachments = 3;
+}

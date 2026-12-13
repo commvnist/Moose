@@ -1,0 +1,861 @@
+//! The gateway end to end, against a real PostgreSQL.
+//!
+//! Set COMVOIP_TEST_DATABASE_URL to a server URL whose user may create
+//! databases (`eval "$(scripts/test-db.sh)"` starts one). Each test makes
+//! its own `comvoip_test_*` database and leaves it in place; drop those
+//! databases when done.
+
+mod common;
+
+use common::*;
+
+// -- Tests ----------------------------------------------------------------
+
+#[tokio::test]
+async fn founding_needs_the_claim_token_once_and_the_log_survives_a_restart() {
+    let server = TestServer::start().await;
+    let owner = Person::new();
+    let (mut client, ready) = Client::login(&server, &owner).await;
+    assert!(ready.needs_founding && !ready.member);
+
+    let err = client
+        .submit_with_token(found(&owner), "wrong")
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let first = found(&owner);
+    let token = server.claim_token.clone().unwrap();
+    let accepted = client
+        .submit_with_token(first.clone(), &token)
+        .await
+        .unwrap();
+    assert_eq!(accepted.sequence, 0);
+    // A repeat of the same entry is accepted again, not stored twice.
+    assert_eq!(
+        client
+            .submit_with_token(first.clone(), &token)
+            .await
+            .unwrap()
+            .sequence,
+        0
+    );
+
+    let general = client
+        .entry(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "general".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    client.submit(general).await.unwrap();
+    let head = client.head().await;
+
+    // No new setup link can be made once the server is set up.
+    assert_eq!(server.app.community.new_claim_token().await.unwrap(), None);
+    let server = server.restart().await;
+    assert_eq!(server.claim_token, None);
+    let (mut client, ready) = Client::login(&server, &owner).await;
+    assert!(ready.member && !ready.needs_founding);
+    assert_eq!(ready.head.unwrap(), head);
+    let entries = client.entries().await.unwrap();
+    assert_eq!(Community::replay(&entries).unwrap().channels.len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_member_joins_by_invite_and_members_see_it_happen() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client
+        .entry(&owner.identity, invite(b"welcome"))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+
+    let alice = Person::new();
+    let (mut alice_client, ready) = Client::login(&server, &alice).await;
+    assert!(!ready.member);
+    let outsider = Person::new();
+    let (mut outsider_client, _) = Client::login(&server, &outsider).await;
+    let preview = match alice_client
+        .request(Request::PreviewInvite(pb::PreviewInvite {
+            code_hash: invite_code_hash(b"welcome").to_vec(),
+        }))
+        .await
+        .unwrap()
+    {
+        Reply::InvitePreview(p) => p,
+        other => panic!("unexpected reply {other:?}"),
+    };
+    assert_eq!(
+        (preview.name.as_str(), preview.member_count),
+        ("Friends", 1)
+    );
+    let missing = alice_client
+        .request(Request::PreviewInvite(pb::PreviewInvite {
+            code_hash: invite_code_hash(b"nope").to_vec(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&missing), ErrorCode::NotFound);
+    // The log is for members only.
+    assert_eq!(
+        code(&alice_client.entries().await.unwrap_err()),
+        ErrorCode::NotAMember
+    );
+
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"welcome"))
+        .await;
+    alice_client.submit(entry.clone()).await.unwrap();
+    let entries = alice_client.entries().await.unwrap();
+    let replayed = Community::replay(&entries).unwrap();
+    assert!(replayed.is_member(&alice.id()));
+    assert_eq!(replayed.root_hash.to_vec(), preview.root_hash);
+
+    // The owner's connection hears of the join.
+    owner_client.head().await;
+    let appended: Vec<_> = owner_client
+        .events
+        .iter()
+        .filter_map(|e| match &e.event {
+            Some(pb::event::Event::EntryAppended(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(appended.contains(&entry));
+    // Someone who is not a member hears nothing.
+    outsider_client.head().await;
+    assert!(outsider_client.events.is_empty());
+}
+
+#[tokio::test]
+async fn a_login_must_answer_this_challenge_with_a_listed_device() {
+    let server = TestServer::start().await;
+    let alice = Person::new();
+
+    // Signed over another server's name.
+    let (mut client, challenge) = Client::open(&server).await;
+    let signature = alice.device.sign(
+        Purpose::LoginChallenge,
+        pb::LoginChallenge {
+            nonce: challenge.nonce,
+            server_name: "other.example".into(),
+        }
+        .encode_to_vec(),
+    );
+    let auth = pb::Auth {
+        identity_document: Some(alice.document(1, vec![])),
+        device_key: alice.device.public().to_vec(),
+        challenge_signature: Some(signature),
+    };
+    assert_eq!(
+        code(&client.request(Request::Auth(auth)).await.unwrap_err()),
+        ErrorCode::BadSignature
+    );
+
+    // A device the document does not list.
+    let stranger = Person {
+        device: SigningKey::generate(),
+        ..Person::new()
+    };
+    let foreign = alice.document(1, vec![]);
+    let (_, result) = Client::login_with(&server, &stranger, foreign).await;
+    assert_eq!(code(&result.unwrap_err()), ErrorCode::DeviceRevoked);
+
+    // Once a newer document revokes the device, presenting the older one
+    // does not bring it back.
+    Client::login(&server, &alice).await;
+    let revoking = sign_document(
+        &alice.identity,
+        &DocumentContent {
+            recovery: alice.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![],
+            revoked: vec![alice.device.public()],
+            version: 2,
+        },
+    );
+    let (_, result) = Client::login_with(&server, &alice, revoking).await;
+    assert_eq!(code(&result.unwrap_err()), ErrorCode::DeviceRevoked);
+    let (_, result) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
+    assert_eq!(code(&result.unwrap_err()), ErrorCode::DeviceRevoked);
+}
+
+#[tokio::test]
+async fn entries_must_be_the_signers_own_recent_and_on_the_head() {
+    let (server, owner, mut owner_client) = founded().await;
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+
+    // Alice relays an entry signed by the owner, with no vouch: refused as
+    // not hers, whatever its time.
+    let entry = owner_client.entry(&owner.identity, invite(b"x")).await;
+    assert_eq!(
+        code(&alice_client.submit(entry).await.unwrap_err()),
+        ErrorCode::NotPermitted
+    );
+    let head = owner_client.head().await;
+    let future = sign_entry(
+        &owner.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now() + 3600,
+        invite(b"x"),
+    );
+    assert_eq!(
+        code(&alice_client.submit(future).await.unwrap_err()),
+        ErrorCode::NotPermitted
+    );
+
+    // An hour off the server's clock.
+    let head = owner_client.head().await;
+    let late = sign_entry(
+        &owner.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now() - 3600,
+        invite(b"y"),
+    );
+    assert_eq!(
+        code(&owner_client.submit(late).await.unwrap_err()),
+        ErrorCode::Clock
+    );
+
+    // Two entries on one head: the second is stale.
+    let a = owner_client.entry(&owner.identity, invite(b"a")).await;
+    let b = owner_client.entry(&owner.identity, invite(b"b")).await;
+    owner_client.submit(a).await.unwrap();
+    assert_eq!(
+        code(&owner_client.submit(b).await.unwrap_err()),
+        ErrorCode::StaleHead
+    );
+
+    // A refused change names a reason a person can act on.
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"never made"))
+        .await;
+    let err = alice_client.submit(entry).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    assert!(!err.reference.is_empty());
+}
+
+#[tokio::test]
+async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client.entry(&owner.identity, invite(b"old")).await;
+    owner_client.submit(entry).await.unwrap();
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"old"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+
+    let ban = Change::Ban(pb::Ban {
+        member: alice.id().to_vec(),
+        reason: "spam".into(),
+    });
+    let entry = owner_client.entry(&owner.identity, ban).await;
+    owner_client.submit(entry).await.unwrap();
+    // Her open connection is refused from its next request on, and so is
+    // a new one; she still signs in, for the server's conversations.
+    let refused = alice_client
+        .request(Request::GetHead(pb::GetHead {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Banned);
+    let (mut again, ready) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
+    assert!(!ready.unwrap().member);
+    let refused = again
+        .request(Request::GetHead(pb::GetHead {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Banned);
+
+    // Bob connects from the same network (all tests run on 127.0.0.1).
+    let bob = Person::new();
+    let (mut bob_client, _) = Client::login(&server, &bob).await;
+    let entry = bob_client.entry(&bob.identity, join(&bob, b"old")).await;
+    assert_eq!(
+        code(&bob_client.submit(entry).await.unwrap_err()),
+        ErrorCode::Banned
+    );
+    let entry = owner_client.entry(&owner.identity, invite(b"new")).await;
+    owner_client.submit(entry).await.unwrap();
+    let entry = bob_client.entry(&bob.identity, join(&bob, b"new")).await;
+    bob_client.submit(entry).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_member_attests_only_a_head_this_server_holds() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entries = owner_client.entries().await.unwrap();
+    let mut state = Community::replay(&entries).unwrap();
+    let attest = |signed| {
+        Request::Attest(pb::Attest {
+            attestation: Some(signed),
+        })
+    };
+    owner_client
+        .request(attest(sign_attestation(&owner.identity, &state, now())))
+        .await
+        .unwrap();
+
+    state.head_hash = [9; 32];
+    let err = owner_client
+        .request(attest(sign_attestation(&owner.identity, &state, now())))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleHead);
+
+    let stranger = Person::new();
+    let (mut client, _) = Client::login(&server, &stranger).await;
+    let err = client
+        .request(attest(sign_attestation(&stranger.identity, &state, now())))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotAMember);
+
+    // A member who moderates nothing attests too, but only moderators'
+    // attestations are given out, so no number of members crowds them out.
+    let entry = owner_client.entry(&owner.identity, invite(b"bob")).await;
+    owner_client.submit(entry).await.unwrap();
+    let bob = Person::new();
+    let (mut bob_client, _) = Client::login(&server, &bob).await;
+    let entry = bob_client.entry(&bob.identity, join(&bob, b"bob")).await;
+    bob_client.submit(entry).await.unwrap();
+    let joined = Community::replay(&bob_client.entries().await.unwrap()).unwrap();
+    bob_client
+        .request(attest(sign_attestation(&bob.identity, &joined, now() + 60)))
+        .await
+        .unwrap();
+
+    // Members read the kept attestations; others don't.
+    let Reply::Attestations(kept) = owner_client
+        .request(Request::GetAttestations(pb::GetAttestations {}))
+        .await
+        .unwrap()
+    else {
+        panic!("no attestations")
+    };
+    assert_eq!(kept.attestations.len(), 1);
+    assert_eq!(kept.attestations[0].signer, owner.id().to_vec());
+    let err = client
+        .request(Request::GetAttestations(pb::GetAttestations {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotAMember);
+}
+
+#[tokio::test]
+async fn sign_ins_from_one_address_are_rate_limited() {
+    let server = TestServer::start().await;
+    let alice = Person::new();
+    let mut limited = None;
+    for _ in 0..25 {
+        let (_, result) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
+        if let Err(e) = result {
+            limited = Some(e);
+            break;
+        }
+    }
+    let e = limited.expect("a refusal within 25 sign-ins");
+    assert_eq!(code(&e), ErrorCode::RateLimited);
+    assert!(e.message.starts_with("Slow down. Try again in"));
+}
+
+#[tokio::test]
+async fn entries_are_refused_past_five_minutes_from_the_servers_clock() {
+    let (_server, owner, mut owner_client) = founded().await;
+    let head = owner_client.head().await;
+    let at = |offset: u64, code_: &[u8]| {
+        sign_entry(
+            &owner.identity,
+            head.sequence + 1,
+            Some(head.hash.clone().try_into().unwrap()),
+            now() + offset,
+            invite(code_),
+        )
+    };
+    // Six minutes ahead: refused, and nothing is stored.
+    let err = owner_client.submit(at(360, b"six")).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Clock);
+    assert_eq!(owner_client.head().await, head);
+    // Four minutes ahead: within the bound.
+    owner_client.submit(at(240, b"four")).await.unwrap();
+}
+
+fn identity_updates(client: &Client) -> usize {
+    client
+        .events
+        .iter()
+        .filter(|e| matches!(e.event, Some(pb::event::Event::IdentityUpdated(_))))
+        .count()
+}
+
+#[tokio::test]
+async fn only_a_members_newer_document_reaches_other_members_once() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client.entry(&owner.identity, invite(b"in")).await;
+    owner_client.submit(entry).await.unwrap();
+    let publish = |document| {
+        Request::PublishIdentity(pb::PublishIdentity {
+            identity_document: Some(document),
+        })
+    };
+
+    let stranger = Person::new();
+    let (mut stranger_client, _) = Client::login(&server, &stranger).await;
+    let err = stranger_client
+        .request(publish(stranger.document(2, vec![])))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotAMember);
+
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"in"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    // Her own document again changes nothing and tells no one.
+    alice_client
+        .request(publish(alice.document(1, vec![])))
+        .await
+        .unwrap();
+    // Someone else's document is refused.
+    let err = alice_client
+        .request(publish(owner.document(2, vec![])))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    alice_client
+        .request(publish(alice.document(2, vec![])))
+        .await
+        .unwrap();
+    alice_client
+        .request(publish(alice.document(2, vec![])))
+        .await
+        .unwrap();
+
+    owner_client.head().await;
+    assert_eq!(identity_updates(&owner_client), 1);
+}
+
+#[tokio::test]
+async fn requests_are_limited_per_connection() {
+    let (_server, _owner, mut owner_client) = founded().await;
+    let mut refused = None;
+    for _ in 0..70 {
+        if let Err(e) = owner_client.request(Request::GetHead(pb::GetHead {})).await {
+            refused = Some(e);
+            break;
+        }
+    }
+    assert_eq!(
+        code(&refused.expect("a refusal within 70 requests")),
+        ErrorCode::RateLimited
+    );
+}
+
+#[tokio::test]
+async fn a_page_of_entries_holds_at_most_500() {
+    let owner = Person::new();
+    let mut entries = vec![found(&owner)];
+    let mut state = Community::replay(&entries).unwrap();
+    for n in 0..500u32 {
+        let entry = sign_entry(
+            &owner.identity,
+            state.head_sequence + 1,
+            Some(state.head_hash),
+            now(),
+            invite(&n.to_le_bytes()),
+        );
+        state.apply(&entry).unwrap();
+        entries.push(entry);
+    }
+    let pool = fresh_database().await;
+    for (sequence, entry) in entries.iter().enumerate() {
+        sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES ($1, $2, $3)")
+            .bind(sequence as i64)
+            .bind(comvoip_core::community::entry_hash(entry).as_slice())
+            .bind(entry.encode_to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let server = TestServer::start_on(pool).await;
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let request = Request::GetEntries(pb::GetEntries {
+        after: 0,
+        from_start: true,
+        limit: 1000,
+    });
+    let Ok(Reply::Entries(page)) = client.request(request).await else {
+        panic!("expected entries")
+    };
+    assert_eq!(page.entries.len(), 500);
+    assert_eq!(page.head.unwrap().sequence, 500);
+}
+
+#[tokio::test]
+async fn pings_keep_a_connection_open_and_silence_closes_it() {
+    let server =
+        TestServer::start_with(fresh_database().await, std::time::Duration::from_secs(2)).await;
+    let alice = Person::new();
+    let (mut client, _) = Client::login(&server, &alice).await;
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        client
+            .socket
+            .send(WsMessage::Ping(vec![1].into()))
+            .await
+            .unwrap();
+    }
+    // 3.2 s of pings, past the 2 s timeout: still open.
+    client.head().await;
+    // Then silence: the server closes the connection.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match client.socket.next().await {
+                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the server closes a silent connection");
+}
+
+#[tokio::test]
+async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
+    let (server, owner, mut owner_client) = founded().await;
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    // Inserts into the log now take 2 seconds, leaving time to cut the
+    // database off in the middle of one.
+    sqlx::query(
+        "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER slow BEFORE INSERT ON governance_log FOR EACH ROW EXECUTE FUNCTION slow_insert()")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let admin = PgPool::connect(&std::env::var("COMVOIP_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let cut = {
+        let admin = admin.clone();
+        let database = database.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            )
+            .bind(&database)
+            .execute(&admin)
+            .await
+            .unwrap();
+        })
+    };
+    let entry = owner_client.entry(&owner.identity, invite(b"lost")).await;
+    let err = owner_client.submit(entry).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Internal);
+    cut.await.unwrap();
+    // While the database is still unreachable, the head has not moved.
+    assert_eq!(owner_client.head().await.sequence, 0);
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER DATABASE {database} ALLOW_CONNECTIONS true"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    let pool = comvoip_server::db::connect(&format!(
+        "{}/{database}",
+        std::env::var("COMVOIP_TEST_DATABASE_URL")
+            .unwrap()
+            .rsplit_once('/')
+            .unwrap()
+            .0
+    ))
+    .await
+    .unwrap();
+    sqlx::query("DROP TRIGGER slow ON governance_log")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let entry = owner_client.entry(&owner.identity, invite(b"kept")).await;
+    assert_eq!(owner_client.submit(entry).await.unwrap().sequence, 1);
+    let sequences: Vec<i64> =
+        sqlx::query_scalar("SELECT sequence FROM governance_log ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sequences, vec![0, 1]);
+}
+
+#[tokio::test]
+async fn an_append_stored_without_its_acknowledgement_is_picked_up_from_the_table() {
+    let (server, owner, mut owner_client) = founded().await;
+    // The table moves ahead of the server's state, as when a commit lands
+    // and its acknowledgement is lost.
+    let landed = owner_client.entry(&owner.identity, invite(b"landed")).await;
+    sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (1, $1, $2)")
+        .bind(comvoip_core::community::entry_hash(&landed).as_slice())
+        .bind(landed.encode_to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let clash = owner_client.entry(&owner.identity, invite(b"clash")).await;
+    owner_client.submit(clash).await.unwrap_err();
+    // The failed append re-reads the table: the head is the stored entry,
+    // and the next append follows it.
+    let head = owner_client.head().await;
+    assert_eq!(head.sequence, 1);
+    assert_eq!(
+        head.hash,
+        comvoip_core::community::entry_hash(&landed).to_vec()
+    );
+    let next = owner_client.entry(&owner.identity, invite(b"next")).await;
+    assert_eq!(owner_client.submit(next).await.unwrap().sequence, 2);
+}
+
+#[tokio::test]
+async fn an_entry_whose_commit_landed_unacknowledged_is_accepted_and_announced() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client.entry(&owner.identity, invite(b"in")).await;
+    owner_client.submit(entry).await.unwrap();
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"in"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+
+    let landed = owner_client.entry(&owner.identity, invite(b"landed")).await;
+    sqlx::query("INSERT INTO governance_log (sequence, hash, entry) VALUES (3, $1, $2)")
+        .bind(comvoip_core::community::entry_hash(&landed).as_slice())
+        .bind(landed.encode_to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // The insert fails on the stored row; the re-read finds this very entry.
+    assert_eq!(
+        owner_client.submit(landed.clone()).await.unwrap().sequence,
+        3
+    );
+    alice_client.head().await;
+    let announced = alice_client
+        .events
+        .iter()
+        .any(|e| matches!(&e.event, Some(pb::event::Event::EntryAppended(s)) if *s == landed));
+    assert!(announced, "members hear of the entry");
+}
+
+#[tokio::test]
+async fn a_removed_members_attestation_is_not_kept() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client.entry(&owner.identity, invite(b"in")).await;
+    owner_client.submit(entry).await.unwrap();
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"in"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    let state = Community::replay(&alice_client.entries().await.unwrap()).unwrap();
+    // Storing an attestation now takes a second, so the ban arrives meanwhile.
+    sqlx::query(
+        "CREATE FUNCTION slow_attest() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_sleep(1); RETURN NEW; END $$",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER slow BEFORE INSERT ON attestations FOR EACH ROW EXECUTE FUNCTION slow_attest()")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let ban = owner_client
+        .entry(
+            &owner.identity,
+            Change::Ban(pb::Ban {
+                member: alice.id().to_vec(),
+                reason: String::new(),
+            }),
+        )
+        .await;
+    let attest = Request::Attest(pb::Attest {
+        attestation: Some(sign_attestation(&alice.identity, &state, now())),
+    });
+    let banning = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        owner_client.submit(ban).await
+    };
+    let (_, banned) = tokio::join!(alice_client.request(attest), banning);
+    banned.unwrap();
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM attestations WHERE signer = $1")
+        .bind(alice.id().as_bytes().as_slice())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0, "a removed member's attestation is kept");
+}
+
+#[tokio::test]
+async fn sign_ins_are_limited_per_network_behind_a_proxy() {
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    let alice = Person::new();
+    let mut refused_at = None;
+    for n in 0..25 {
+        // A different address in one /64 each time.
+        let address = format!("2001:db8:1:2::{:x}", n + 1);
+        let (_, result) =
+            Client::login_from(&server, &alice, alice.document(1, vec![]), Some(&address)).await;
+        if result.is_err() {
+            refused_at = Some(n);
+            break;
+        }
+    }
+    assert!(refused_at.is_some(), "one /64 shares one limit");
+    let (_, result) = Client::login_from(
+        &server,
+        &alice,
+        alice.document(1, vec![]),
+        Some("2001:db8:9::1"),
+    )
+    .await;
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn presence_is_kept_only_for_members() {
+    let (server, owner, _owner_client) = founded().await;
+    let stranger = Person::new();
+    Client::login(&server, &stranger).await;
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT identity_key FROM member_presence")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert!(!rows.contains(&stranger.id().to_vec()));
+    // The owner signed in before founding, so is recorded at the next sign-in.
+    Client::login(&server, &owner).await;
+    let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT identity_key FROM member_presence")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert!(rows.contains(&owner.id().to_vec()));
+}
+
+/// `attester`'s vouch for the entry at `sequence` with `hash`.
+fn vouch(attester: &Person, root: &[u8], sequence: u64, hash: &[u8]) -> pb::Relay {
+    let attestation = pb::Attestation {
+        root_hash: root.to_vec(),
+        head_sequence: sequence,
+        head_hash: hash.to_vec(),
+        created_at: now(),
+    };
+    pb::Relay {
+        attester: attester.id().to_vec(),
+        attestation: Some(
+            attester
+                .identity
+                .sign(Purpose::Vouch, attestation.encode_to_vec()),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn an_entry_signed_by_another_or_long_ago_is_added_only_with_a_members_vouch_for_it() {
+    let (server, owner, mut owner_client) = founded().await;
+    let root = entry_hash(&owner_client.entries().await.unwrap()[0]).to_vec();
+    let alice = Person::new();
+    let entry = owner_client.entry(&owner.identity, invite(b"alice")).await;
+    owner_client.submit(entry).await.unwrap();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"alice"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+
+    // An owner's entry that this server never stored (as after a restore
+    // from an old backup), relayed by alice.
+    let old = owner_client.entry(&owner.identity, invite(b"old")).await;
+    let sequence = owner_client.head().await.sequence + 1;
+    let hash = entry_hash(&old);
+    // A vouch must name this entry and this community, and be signed as a
+    // vouch: an attestation of the same head does not do.
+    let mut as_attestation = vouch(&alice, &root, sequence, &hash);
+    let body = as_attestation.attestation.as_ref().unwrap().body.clone();
+    as_attestation.attestation = Some(alice.identity.sign(Purpose::Attestation, body));
+    for relay in [
+        vouch(&alice, &root, sequence + 1, &hash),
+        vouch(&alice, &[0; 32], sequence, &hash),
+        as_attestation,
+    ] {
+        assert_eq!(
+            code(&alice_client.relay(old.clone(), relay).await.unwrap_err()),
+            ErrorCode::NotPermitted
+        );
+    }
+    // Another member's vouch adds it.
+    alice_client
+        .relay(old, vouch(&alice, &root, sequence, &hash))
+        .await
+        .unwrap();
+    assert_eq!(owner_client.head().await.hash, hash.to_vec());
+
+    // So does its author's own: after a restore from an old backup the
+    // author may be the only one still holding it.
+    let own = owner_client.entry(&owner.identity, invite(b"own")).await;
+    let sequence = owner_client.head().await.sequence + 1;
+    let relay = vouch(&owner, &root, sequence, &entry_hash(&own));
+    alice_client.relay(own, relay).await.unwrap();
+
+    // No vouch makes an entry from the future acceptable: it would stall
+    // every later entry until its time.
+    let head = owner_client.head().await;
+    let future = sign_entry(
+        &owner.identity,
+        head.sequence + 1,
+        Some(head.hash.clone().try_into().unwrap()),
+        now() + 3600,
+        invite(b"future"),
+    );
+    let relay = vouch(&alice, &root, head.sequence + 1, &entry_hash(&future));
+    assert_eq!(
+        code(&alice_client.relay(future, relay).await.unwrap_err()),
+        ErrorCode::Clock
+    );
+
+    // A newcomer's join, relayed by another newcomer and vouched for by
+    // the joiner: refused, the joiner was no member before it.
+    let entry = owner_client.entry(&owner.identity, invite(b"carol")).await;
+    owner_client.submit(entry).await.unwrap();
+    let (carol, dave) = (Person::new(), Person::new());
+    let (mut dave_client, _) = Client::login(&server, &dave).await;
+    let joining = dave_client
+        .entry(&carol.identity, join(&carol, b"carol"))
+        .await;
+    let sequence = dave_client.head().await.sequence + 1;
+    let relay = vouch(&carol, &root, sequence, &entry_hash(&joining));
+    assert_eq!(
+        code(&dave_client.relay(joining, relay).await.unwrap_err()),
+        ErrorCode::NotPermitted
+    );
+}
