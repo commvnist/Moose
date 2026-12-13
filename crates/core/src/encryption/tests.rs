@@ -3119,83 +3119,7 @@ fn a_trimmed_welcome_holds_only_the_named_packages_entries_and_still_joins() {
     assert_eq!(key_package_ref(&[1, 2, 3]), None);
 }
 
-/// Spike measurement: the size of a commit carrying an update path in a
-/// group of 3000 devices formed by one creation commit, as more distinct
-/// members commit (each commit fills its committer's direct path).
-/// `CARGO_TARGET_DIR=/tmp/spike/target cargo test --release -p comvoip-core path_fill -- --ignored --nocapture`
-#[test]
-#[ignore = "spike measurement; minutes in release"]
-fn path_fill_commit_sizes_after_distinct_committers() {
-    let size = 3000;
-    let committers = 32;
-    let devices: Vec<Device> = (0..size)
-        .map(|_| {
-            let (identity, device) = (SigningKey::generate(), SigningKey::generate());
-            let certificate = issue_device_certificate(&identity, device.public(), "bench", 0);
-            Device::new(device, certificate).unwrap()
-        })
-        .collect();
-    let mut readers = Readers {
-        head: Head {
-            sequence: 1,
-            hash: [1; 32],
-        },
-        devices: devices
-            .iter()
-            .map(|d| (d.device_key(), d.identity()))
-            .collect(),
-        history: BTreeSet::new(),
-    };
-    let packages: BTreeMap<PublicKey, Vec<u8>> = devices
-        .iter()
-        .map(|d| (d.device_key(), d.key_package().unwrap()))
-        .collect();
-    let lookup = |d: &PublicKey| packages.get(d).cloned();
-    let mut creator_group = devices[0].create_group(1, 0, readers.head).unwrap();
-    let creation = devices[0]
-        .reconcile(&mut creator_group, &readers, &lookup, false)
-        .unwrap()
-        .unwrap();
-    creator_group.merge_own_commit(&devices[0]).unwrap();
-    println!("creation commit bytes {}", creation.commit.len());
-    let (welcome, tree) = (creation.welcome.unwrap(), creation.tree.unwrap());
-    // Committers spread over the leaves, deterministically.
-    let chosen: Vec<usize> = (1..=committers).map(|i| (i * 977) % size).collect();
-    let mut groups: Vec<(usize, Group)> = chosen
-        .iter()
-        .map(|&i| {
-            let hint = commit_head_hint(&creation.commit);
-            (
-                i,
-                devices[i]
-                    .join_at(&welcome, &tree, hint, |_| Ok(readers.clone()))
-                    .unwrap(),
-            )
-        })
-        .collect();
-    for k in 0..committers {
-        readers.head = Head {
-            sequence: 2 + k as u64,
-            hash: [(k % 256) as u8; 32],
-        };
-        let (index, group) = &mut groups[k];
-        let device = &devices[*index];
-        let commit = device
-            .reconcile(group, &readers, &lookup, false)
-            .unwrap()
-            .unwrap();
-        group.merge_own_commit(device).unwrap();
-        println!(
-            "distinct committers before {k}: path commit bytes {}",
-            commit.commit.len()
-        );
-        for other in groups.iter_mut().skip(k + 1) {
-            devices[other.0]
-                .process_commit(&mut other.1, &commit.commit, |_| Ok(readers.clone()))
-                .unwrap();
-        }
-    }
-}
+// -- Add-only commits ------------------------------------------------------------
 
 #[test]
 fn an_add_only_commit_whose_authenticated_head_is_altered_in_transit_is_refused() {
@@ -3232,4 +3156,266 @@ fn an_add_only_commit_whose_authenticated_head_is_altered_in_transit_is_refused(
         .process_commit(&mut bob_group, &commit.commit, |_| Ok(after.clone()))
         .unwrap();
     assert_eq!(bob_group.head(), Some(after.head));
+}
+
+/// A device's replay, answering truthfully at these heads and at no other.
+fn replay(heads: &[&Readers]) -> impl Fn(Head) -> Result<Readers, EncryptionError> {
+    let heads: Vec<Readers> = heads.iter().map(|r| (*r).clone()).collect();
+    move |head| {
+        heads
+            .iter()
+            .find(|r| r.head == head)
+            .cloned()
+            .ok_or(EncryptionError::UnknownHead)
+    }
+}
+
+#[test]
+fn a_welcome_hint_older_than_the_group_context_head_is_ignored() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[&bob], &first);
+    // An entry that changes no reader: a commit moves the context's head.
+    log.channel(&owner);
+    let moved = log.readers(channel);
+    owner_device
+        .reconcile(&mut owner_group, &moved, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    let carol_device = carol.device();
+    let package = carol_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &moved, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    // Whoever delivers the commit names the first head instead.
+    let group = carol_device
+        .join_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            Some(first.head),
+            replay(&[&first, &moved]),
+        )
+        .unwrap();
+    assert_eq!(group.head(), Some(moved.head));
+}
+
+#[test]
+fn a_welcome_hint_naming_a_head_at_which_a_member_is_not_entitled_is_refused() {
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, _) = group_of(&owner, &[&bob], &first);
+    let carol_device = carol.device();
+    let package = carol_device.key_package().unwrap();
+    let commit = owner_device
+        .reconcile(&mut owner_group, &first, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    // Bob is kicked later; whoever delivers the commit names that head.
+    log.by(
+        &owner,
+        Change::Kick(pb::Kick {
+            member: bob.id().to_vec(),
+        }),
+    );
+    let later = log.readers(channel);
+    let refused = carol_device.join_at(
+        commit.welcome.as_ref().unwrap(),
+        commit.tree.as_deref().unwrap(),
+        Some(later.head),
+        replay(&[&first, &later]),
+    );
+    assert_eq!(refused.err(), Some(EncryptionError::NotEntitled));
+    // Nothing was kept: no group, so no epoch key.
+    assert_eq!(
+        carol_device.load_group(&group_id(1, 0), vec![], None).err(),
+        Some(EncryptionError::Malformed)
+    );
+}
+
+#[test]
+fn an_add_only_commit_naming_a_head_older_than_the_last_add_named_is_refused() {
+    let (owner, bob, carol, dave) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&bob, &carol, &dave] {
+        log.admit(&owner, person);
+    }
+    let channel = log.channel(&owner);
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&bob], &first);
+    let (bob_device, mut bob_group) = joined.pop().unwrap();
+    log.channel(&owner);
+    let middle = log.readers(channel);
+    log.channel(&owner);
+    let last = log.readers(channel);
+    // Carol is added at the last head: the group context keeps the first.
+    let package = carol.device().key_package().unwrap();
+    let add = owner_device
+        .reconcile(&mut owner_group, &last, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    bob_device
+        .process_commit(
+            &mut bob_group,
+            &add.commit,
+            replay(&[&first, &middle, &last]),
+        )
+        .unwrap();
+    assert_eq!(bob_group.head(), Some(last.head));
+    // Dave is added back at the middle head.
+    let package = dave.device().key_package().unwrap();
+    let rollback = owner_device
+        .reconcile(&mut owner_group, &middle, &|_| Some(package.clone()), false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(commit_head_hint(&rollback.commit), Some(middle.head));
+    let epoch = bob_group.epoch();
+    let refused = bob_device.process_commit(
+        &mut bob_group,
+        &rollback.commit,
+        replay(&[&first, &middle, &last]),
+    );
+    assert_eq!(refused, Err(EncryptionError::UnknownHead));
+    assert_eq!(bob_group.epoch(), epoch);
+    assert_eq!(bob_group.head(), Some(last.head));
+}
+
+/// Applies `commit` in each of `members`' groups.
+fn apply_all(members: &mut [(Device, Group)], commit: &Commit, readers: &Readers) {
+    for (device, group) in members {
+        device
+            .process_commit(group, &commit.commit, |_| Ok(readers.clone()))
+            .unwrap();
+    }
+}
+
+/// Takes `person`'s device and group out of `members`.
+fn take(members: &mut Vec<(Device, Group)>, person: &Person) -> (Device, Group) {
+    let at = members
+        .iter()
+        .position(|(d, _)| d.device_key() == person.device_key())
+        .unwrap();
+    members.remove(at)
+}
+
+#[test]
+fn a_commit_with_a_path_after_an_add_without_one_reaches_the_added_device() {
+    let people: Vec<Person> = (0..7).map(|_| Person::new()).collect();
+    let [owner, bob, carol, xavier, erin, frank, dave] = &people[..] else {
+        unreachable!()
+    };
+    let mut log = Log::found(owner);
+    for person in &people[1..] {
+        log.admit(owner, person);
+    }
+    let channel = log.channel(owner);
+    let kick = |log: &mut Log, person: &Person| {
+        log.by(
+            owner,
+            Change::Kick(pb::Kick {
+                member: person.id().to_vec(),
+            }),
+        );
+    };
+    // Leaves 0 to 5, each add taking the leftmost blank leaf: the owner,
+    // Bob, Carol, Xavier, Erin, Frank.
+    let first = log.readers(channel);
+    let (owner_device, mut owner_group, mut others) = group_of(owner, &[bob], &first);
+    for person in [carol, xavier, erin, frank] {
+        let device = person.device();
+        let package = device.key_package().unwrap();
+        let add = owner_device
+            .reconcile(&mut owner_group, &first, &|_| Some(package.clone()), false)
+            .unwrap()
+            .unwrap();
+        owner_group.merge_own_commit(&owner_device).unwrap();
+        apply_all(&mut others, &add, &first);
+        let group = device
+            .join_at(
+                add.welcome.as_ref().unwrap(),
+                add.tree.as_deref().unwrap(),
+                commit_head_hint(&add.commit),
+                |_| Ok(first.clone()),
+            )
+            .unwrap();
+        others.push((device, group));
+    }
+    // Xavier's removal leaves leaf 3 blank.
+    kick(&mut log, xavier);
+    let readers = log.readers(channel);
+    let removal = owner_device
+        .reconcile(&mut owner_group, &readers, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    take(&mut others, xavier);
+    apply_all(&mut others, &removal, &readers);
+    // Carol's path (from leaf 2) sets the parent of leaves 0 to 3 and the
+    // root; the parent of leaves 2 and 3 stays blank, as leaf 3 is.
+    log.channel(owner);
+    let readers = log.readers(channel);
+    let (carol_device, mut carol_group) = take(&mut others, carol);
+    let path = carol_device
+        .reconcile(&mut carol_group, &readers, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    carol_group.merge_own_commit(&carol_device).unwrap();
+    others.push((owner_device, owner_group));
+    apply_all(&mut others, &path, &readers);
+    others.push((carol_device, carol_group));
+    // Dave takes leaf 3 by an add without a path: an unmerged leaf of the
+    // two parents Carol set.
+    let dave_device = dave.device();
+    let package = dave_device.key_package().unwrap();
+    let (owner_device, mut owner_group) = take(&mut others, owner);
+    let add = owner_device
+        .reconcile(
+            &mut owner_group,
+            &readers,
+            &|_| Some(package.clone()),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    apply_all(&mut others, &add, &readers);
+    let dave_group = dave_device
+        .join_at(
+            add.welcome.as_ref().unwrap(),
+            add.tree.as_deref().unwrap(),
+            commit_head_hint(&add.commit),
+            |_| Ok(readers.clone()),
+        )
+        .unwrap();
+    others.push((owner_device, owner_group));
+    others.push((dave_device, dave_group));
+    // Frank's removal, committed by Erin (leaf 4): her path reaches the
+    // left half through the parent Carol set, whose key Dave never got.
+    kick(&mut log, frank);
+    let readers = log.readers(channel);
+    let (erin_device, mut erin_group) = take(&mut others, erin);
+    take(&mut others, frank);
+    let removal = erin_device
+        .reconcile(&mut erin_group, &readers, &|_| None, false)
+        .unwrap()
+        .unwrap();
+    erin_group.merge_own_commit(&erin_device).unwrap();
+    apply_all(&mut others, &removal, &readers);
+    let sealed = erin_device
+        .seal(&erin_group, text("after"), None, 1)
+        .unwrap();
+    for (_, group) in &others {
+        assert_eq!(group.head(), Some(readers.head));
+        assert_eq!(body(&group.open(&sealed).unwrap()), "after");
+    }
 }

@@ -1355,6 +1355,50 @@ async fn a_commit_whose_answer_is_lost_is_found_after_reconnecting() {
 }
 
 #[tokio::test]
+async fn an_add_sent_before_a_restart_and_ordered_meanwhile_needs_no_second_commit() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    // The owner's device adds Alice's by a commit without an update path,
+    // which names its head outside the group context, and the page reloads
+    // as the commit goes out: the server orders it all the same.
+    owner_peer.double.hold_commits = true;
+    alongside(&mut alice_peer, owner_peer.until_held()).await;
+    let state = owner_peer.engine.snapshot();
+    owner_peer.release_held().await;
+    // The server's answer arrives, and the reloaded page never reads it.
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(20), owner_peer.socket.next())
+            .await
+            .expect("an answer within 20 s")
+            .unwrap()
+            .unwrap();
+        if let WsMessage::Binary(bytes) = message
+            && let Some(Frame::Response(pb::Response {
+                result: Some(Reply::CommitAccepted(_)),
+                ..
+            })) = pb::ServerFrame::decode(&bytes[..]).unwrap().frame
+        {
+            break;
+        }
+    }
+    owner_peer.socket.close(None).await.unwrap();
+    drop(owner_peer);
+
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    owner_peer.send(general, "after the reload").await;
+    alongside(
+        &mut owner_peer,
+        alice_peer.text(general, "after the reload"),
+    )
+    .await;
+    // The restored group took the add's head with it: it is not behind.
+    assert_eq!(owner_peer.double.commits, 0);
+}
+
+#[tokio::test]
 async fn a_challenge_from_another_server_is_not_signed() {
     let server = TestServer::start_on(fresh_database().await).await;
     let person = Person::new();
