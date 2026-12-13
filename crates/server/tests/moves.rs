@@ -272,6 +272,120 @@ async fn a_conversation_moves_to_a_members_home_with_its_history_and_members() {
     assert_eq!(state.state, pb::move_state::State::Moved as i32);
 }
 
+/// Moved away and back again: the server it left keeps the copy that moved
+/// away for its log, and takes the conversation again beside it, files
+/// included, which then belong to the copy that is served.
+#[tokio::test]
+async fn a_conversation_moves_back_to_the_server_it_left() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    chat.at_a_bob.submit(moved).await.unwrap();
+    open_once_landed(&mut at_b_bob, id).await;
+
+    // Alice takes it back to her home, which it may move to only a week
+    // after it moved.
+    let (mut at_a_alice, _) =
+        Client::login_with(a, &chat.alice, chat.alice.document_at("alice@a.example", 1)).await;
+    let back = until_ready(&mut at_a_alice, B, id, &chat.root).await;
+    let moved = move_entry(&mut at_b_bob, &chat.bob.identity, A, back).await;
+    let refused = at_b_bob.submit(moved).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    assert!(
+        refused.message.contains("It can move again in 7 days."),
+        "{refused:?}"
+    );
+    sqlx::query(
+        "UPDATE governance_log SET appended_at = appended_at - interval '7 days' WHERE space = $1",
+    )
+    .bind(id as i64)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let moved = move_entry(&mut at_b_bob, &chat.bob.identity, A, back).await;
+    at_b_bob.submit(moved).await.unwrap();
+    assert!(open_once_landed(&mut at_a_alice, back).await.member);
+    let log = at_b_bob.entries().await.unwrap();
+    assert_eq!(at_a_alice.entries().await.unwrap(), log);
+    assert_eq!(messages(a, back).await, messages(b, id).await);
+    let files: Vec<i64> = sqlx::query_scalar("SELECT space FROM blobs")
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(files, [back as i64]);
+
+    let entry = at_a_alice
+        .entry(&chat.alice.identity, invite(b"back"))
+        .await;
+    let accepted = at_a_alice.submit(entry).await.unwrap();
+    assert_eq!(accepted.sequence, log.len() as u64);
+}
+
+/// A file already here passes to a copy only from the copy of the same
+/// conversation, never from another conversation, whatever the hub copied
+/// from lists.
+#[tokio::test]
+async fn a_copy_takes_no_file_of_another_conversation() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    // A copy here of another conversation, with a message 100 of its own.
+    let other = chat.space + 1;
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         VALUES ($1, $2, 1, false, 'b.example', 5, $3)",
+    )
+    .bind(other as i64)
+    .bind(chat.bob.id().as_bytes().as_slice())
+    .bind([1u8; 32].as_slice())
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES (100, $1, 5, $2, 2, '\\x01', 1700000000, false)",
+    )
+    .bind(other as i64)
+    .bind([1u8; 32].as_slice())
+    .execute(&a.pool)
+    .await
+    .unwrap();
+
+    // Its hub lists the first conversation's file, read secret and all.
+    let listed = pb::PeerBlob {
+        id: vec![7; 16],
+        channel: 5,
+        uploader: vec![7; 32],
+        size: 4,
+        read_hash: vec![7; 32],
+        message: 100,
+        attached_at: 1_700_000_001,
+        created_at: 1_700_000_000,
+    };
+    assert!(
+        a.app
+            .media
+            .store_copy(other, &listed, &[1; 4])
+            .await
+            .unwrap()
+    );
+    let files: Vec<i64> = sqlx::query_scalar("SELECT space FROM blobs")
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(files, [chat.space as i64]);
+    let hex = "07".repeat(16);
+    assert_eq!(
+        std::fs::read(a.app.config.media_dir.join(hex)).unwrap(),
+        [7, 1, 2, 3]
+    );
+}
+
 #[tokio::test]
 async fn a_server_copies_only_for_a_member_and_only_where_a_member_is_at_home() {
     let all = servers(&[A, B, C]).await;

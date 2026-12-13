@@ -567,7 +567,10 @@ impl Media {
 
     /// Keeps a copy of a file one of a moving conversation's messages
     /// carries, as its hub stored it, counted against the media cap. A
-    /// file already here stays as it is. `Ok(false)` when the cap is full.
+    /// file already here stays as it is; if the copy of this conversation
+    /// that moved away from here holds it, it passes to `space`, which is
+    /// served while that one is kept only for its log and purged a week
+    /// after its move. `Ok(false)` when the cap is full.
     pub async fn store_copy(
         &self,
         space: u64,
@@ -590,11 +593,23 @@ impl Media {
                 return Ok(false);
             }
             // No upload token: a copy is complete, and never uploaded to.
-            let inserted = sqlx::query(
+            // `inserted` is false for a file passed on from the copy that
+            // moved away (the same conversation: its founding entry is the
+            // one this copy was asked for), and no row comes back for one
+            // already here otherwise.
+            let inserted: Option<bool> = sqlx::query_scalar(
                 "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
                    read_hash, complete, message, attached_at, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, 0, $7, true, $8, $9, $10)
-                 ON CONFLICT (id) DO NOTHING",
+                 ON CONFLICT (id) DO UPDATE SET space = EXCLUDED.space, channel = EXCLUDED.channel,
+                   message = EXCLUDED.message, attached_at = EXCLUDED.attached_at
+                 WHERE blobs.space <> EXCLUDED.space AND blobs.size = EXCLUDED.size
+                   AND blobs.read_hash = EXCLUDED.read_hash
+                   AND blobs.complete AND NOT blobs.removed AND NOT blobs.doomed
+                   AND EXISTS (SELECT 1 FROM governance_log g, spaces s
+                     WHERE s.id = EXCLUDED.space AND g.space = blobs.space AND g.sequence = 0
+                       AND g.hash = s.moved_root)
+                 RETURNING xmax = 0",
             )
             .bind(&blob.id)
             .bind(i(space))
@@ -606,10 +621,9 @@ impl Media {
             .bind(i(blob.message))
             .bind(i(blob.attached_at))
             .bind(i(blob.created_at))
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if inserted == 1 {
+            .fetch_optional(&mut *tx)
+            .await?;
+            if inserted == Some(true) {
                 sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
                     .bind(i(blob.size))
                     .execute(&mut *tx)
