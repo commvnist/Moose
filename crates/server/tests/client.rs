@@ -4916,7 +4916,11 @@ async fn a_conversation_moved_to_a_members_home_keeps_its_history_and_members() 
     let root = bob_a.in_space(space).root_hash().unwrap();
     let to = bob_b.copy_ready(HOME_A, space, root).await;
     let now = bob_a.clock();
-    assert!(bob_a.in_space(space).move_hub(HOME_B, to, now));
+    assert!(
+        bob_a
+            .in_space(space)
+            .move_hub(HOME_B, to, pb::MoveReason::Manual, now)
+    );
     let moved = Event::Moved {
         domain: HOME_B.into(),
         space: to,
@@ -5177,4 +5181,146 @@ async fn history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it() {
         matches!(&failed, Event::Failed { message, .. } if message.contains("can't be reached")),
         "{failed:?}"
     );
+}
+
+// -- Placing a conversation by its members' round trips -------------------------
+
+/// The round trips `engine` keeps, its own and other devices' alike.
+fn measurements_kept(engine: &Engine) -> usize {
+    pb::ClientState::decode(engine.snapshot().as_slice())
+        .unwrap()
+        .measurements
+        .len()
+}
+
+/// `server`'s load card, named `domain`, checked against its server key
+/// and its clock.
+async fn load_card(server: &TestServer, domain: &str) -> pb::LoadCard {
+    let body = reqwest::get(format!("http://{}/.well-known/comvoip/load", server.addr))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let signed = pb::Signed::decode(body).unwrap();
+    let card = server
+        .app
+        .server
+        .public()
+        .verify(comvoip_core::keys::Purpose::LoadCard, &signed)
+        .expect("signed by the server key");
+    let card = pb::LoadCard::decode(card).unwrap();
+    assert_eq!(card.domain, domain);
+    assert!(
+        card.at.abs_diff(now_ms() / 1000) <= comvoip_core::placement::CARD_FRESH,
+        "{card:?}"
+    );
+    card
+}
+
+/// Alice's and Bob's devices share a day of round trips by which Bob's
+/// home, b.example, is far nearer than a.example, which hosts their
+/// conversation. Each takes the other's, both name b.example, and the one
+/// whose turn it is moves the conversation there for placement, after
+/// reading b.example's load card; both follow it.
+#[tokio::test]
+async fn round_trips_favouring_another_server_for_a_day_move_the_conversation_there() {
+    let (all, alice, mut alice_a, bob, mut bob_a, space, _chat) = conversation_across_homes().await;
+    let b = &all[1];
+    let bob_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
+    make_home_account(b, &bob, "bob").await;
+    let candidates = vec![HOME_B.to_string()];
+    // Bob's state now, as a device of his that is away would keep it.
+    let away = bob_a.in_space(space).snapshot();
+    let start = alice_a.clock();
+    let hours = 25;
+    for hours_ago in (0..=hours).rev() {
+        let at = start - hours_ago * 3_600_000;
+        alice_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 150), (HOME_B.into(), 20)], at);
+        bob_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 160), (HOME_B.into(), 30)], at);
+    }
+    let both = 2 * (hours as usize + 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while measurements_kept(alice_a.in_space(space)) < both
+        || measurements_kept(bob_a.in_space(space)) < both
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "measurements not shared within 20 s"
+        );
+        alice_a.run_for(Duration::from_millis(100)).await;
+        bob_a.run_for(Duration::from_millis(100)).await;
+    }
+    // The device that was away reads what it missed from the history.
+    let mut back = Peer::at(&all[0], HOME_A, &bob, "bob@b.example").await;
+    let mut engine = Engine::restore(&away, HOME_A).unwrap();
+    engine.open_space(back.clock());
+    back.spaces.push(engine);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while measurements_kept(back.in_space(space)) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no measurement read from the history within 20 s"
+        );
+        back.run_for(Duration::from_millis(100)).await;
+    }
+    drop(back);
+
+    // The test process runs every test at once, so the CPU its card gives
+    // says nothing of b.example's: the card counts as having room.
+    let card = load_card(b, HOME_B).await;
+    let loads = [(
+        HOME_B.to_string(),
+        comvoip_core::placement::Load {
+            at: card.at,
+            cpu_spare_pct: 100,
+        },
+    )];
+    let now = alice_a.clock();
+    for peer in [&mut alice_a, &mut bob_a] {
+        assert_eq!(
+            peer.in_space(space).hub_contenders(&candidates, now),
+            candidates
+        );
+    }
+    let alice_turn = alice_a.in_space(space).hub_choice(&candidates, &loads, now);
+    let bob_turn = bob_a.in_space(space).hub_choice(&candidates, &loads, now);
+    assert_eq!(
+        [alice_turn.clone(), bob_turn.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        candidates,
+        "one device's turn"
+    );
+    let (mover, follower, mut mover_b) = if alice_turn.is_some() {
+        let alice_b = Peer::at(b, HOME_B, &alice, "alice@a.example").await;
+        (&mut alice_a, &mut bob_a, alice_b)
+    } else {
+        (&mut bob_a, &mut alice_a, bob_b)
+    };
+    let root = mover.in_space(space).root_hash().unwrap();
+    let to = mover_b.copy_ready(HOME_A, space, root).await;
+    let now = mover.clock();
+    assert!(
+        mover
+            .in_space(space)
+            .move_hub(HOME_B, to, pb::MoveReason::Placement, now)
+    );
+    let moved = Event::Moved {
+        domain: HOME_B.into(),
+        space: to,
+    };
+    mover.until_in(space, |e| *e == moved).await;
+    alongside(mover, follower.until_in(space, |e| *e == moved)).await;
+    let entry = follower.in_space(space).log().last().unwrap().clone();
+    let entry = pb::CommunityEntry::decode(entry.body.as_slice()).unwrap();
+    let Some(Change::HubMove(m)) = entry.change else {
+        panic!("the last entry is {entry:?}");
+    };
+    assert_eq!(m.reason, pb::MoveReason::Placement as i32);
 }

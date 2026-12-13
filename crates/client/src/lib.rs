@@ -12,6 +12,7 @@
 
 mod call;
 mod catch_up;
+mod placement;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
@@ -769,6 +770,8 @@ pub struct Engine {
     offered_fork: Option<[u8; 32]>,
     gossip: Gossip,
     attestations: Attestations,
+    /// The round trips the member devices shared, to place the hub by.
+    measured: placement::Measured,
     /// Unix seconds and milliseconds, as last given.
     now: u64,
     now_ms: u64,
@@ -838,6 +841,7 @@ impl Engine {
             offered_fork: None,
             gossip: Gossip::default(),
             attestations: Attestations::default(),
+            measured: placement::Measured::default(),
             now: 0,
             now_ms: 0,
             out: Vec::new(),
@@ -1038,18 +1042,138 @@ impl Engine {
     /// Signs and submits the move of this conversation to `domain`, where
     /// a copy is ready as `space` ([`Engine::ask_move`]). Once it lands,
     /// [`Event::Moved`] follows; a refusal raises [`Event::MoveRefused`].
-    pub fn move_hub(&mut self, domain: &str, space: u64, now_ms: u64) -> bool {
+    /// `reason` is `Manual` for a person's choice, `Placement` for
+    /// [`Engine::hub_choice`]'s.
+    pub fn move_hub(
+        &mut self,
+        domain: &str,
+        space: u64,
+        reason: pb::MoveReason,
+        now_ms: u64,
+    ) -> bool {
         let base = self.community.as_ref().map_or(0, |c| c.head_sequence);
         self.change(
             Change::HubMove(pb::HubMove {
                 space,
                 to_domain: domain.to_owned(),
-                reason: pb::MoveReason::Manual as i32,
+                reason: reason as i32,
                 base_sequence: base,
                 reachability: vec![],
             }),
             now_ms,
         )
+    }
+
+    // -- Placement ------------------------------------------------------------
+
+    /// Whether this device is due to share its round trips at `now_ms`:
+    /// it hasn't in the hour before.
+    pub fn measure_due(&self, now_ms: u64) -> bool {
+        self.measured.due(&self.device.device_key(), now_ms / 1000)
+    }
+
+    /// Shares this device's round trips to the hub and the servers the
+    /// conversation may move to (`(domain, ms)`), measured at `now_ms`,
+    /// with its members, inside the group of its first text channel this
+    /// identity may view; keeps them as the others will. Does nothing
+    /// unless due, or with no such channel.
+    pub fn measure(&mut self, round_trips: &[(String, u32)], now_ms: u64) {
+        let device = self.device.device_key();
+        let at = now_ms / 1000;
+        let Some(&(channel, _)) = self.text_channels().first() else {
+            return;
+        };
+        if !self.measured.due(&device, at) {
+            return;
+        }
+        self.set_time(now_ms);
+        let m = pb::Measurements {
+            at,
+            round_trips: round_trips
+                .iter()
+                .map(|(domain, ms)| pb::RoundTrip {
+                    domain: domain.clone(),
+                    ms: *ms,
+                })
+                .collect(),
+            activity_weight: self.measured.weight(&device, at),
+        };
+        if !self.measured.take(device, &m, at, self.now) {
+            return;
+        }
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Measurements(m)),
+        };
+        self.channels
+            .entry(channel)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Control(content));
+        self.sync_channel(channel);
+        self.pump();
+    }
+
+    /// What placement weighs for this conversation: its hub now, the
+    /// `candidates` given (by domain; any not a domain is passed over),
+    /// what the members shared and when it last moved.
+    fn placing<T>(
+        &self,
+        candidates: &[String],
+        then: impl FnOnce(&comvoip_core::placement::Placement) -> T,
+    ) -> Option<T> {
+        let hub = comvoip_core::address::Host::parse(&self.server_name).ok()?;
+        let candidates: Vec<_> = candidates
+            .iter()
+            .filter_map(|c| comvoip_core::address::Host::parse(c).ok())
+            .collect();
+        let last_moved_at = self
+            .community
+            .as_ref()?
+            .hub_moved_at
+            .and_then(|sequence| self.log.get(usize::try_from(sequence).ok()?))
+            .and_then(|signed| pb::CommunityEntry::decode(signed.body.as_slice()).ok())
+            .map(|entry| entry.created_at);
+        Some(then(&comvoip_core::placement::Placement {
+            hub: &hub,
+            candidates: &candidates,
+            measurements: self.measured.list(),
+            last_moved_at,
+        }))
+    }
+
+    /// The `candidates` that have scored better than the hub by the
+    /// margin for the last 24 hours at `now_ms`, whose load cards
+    /// [`Engine::hub_choice`] weighs.
+    pub fn hub_contenders(&self, candidates: &[String], now_ms: u64) -> Vec<String> {
+        self.placing(candidates, |p| p.contenders(now_ms / 1000))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|h| h.to_string())
+            .collect()
+    }
+
+    /// The server this device should move the conversation to at `now_ms`,
+    /// by `loads` (each contender's verified load card), if it is this
+    /// device's turn to sign the move: then ask that server for a copy
+    /// ([`Engine::ask_move`]) and sign it with reason `Placement`.
+    pub fn hub_choice(
+        &self,
+        candidates: &[String],
+        loads: &[(String, comvoip_core::placement::Load)],
+        now_ms: u64,
+    ) -> Option<String> {
+        let now = now_ms / 1000;
+        let me = self.device.device_key();
+        if comvoip_core::placement::signer(self.measured.list(), now) != Some(me) {
+            return None;
+        }
+        let loads = loads
+            .iter()
+            .filter_map(|(d, l)| Some((comvoip_core::address::Host::parse(d).ok()?, *l)))
+            .collect();
+        self.placing(candidates, |p| p.choose(&loads, now))
+            .flatten()
+            .map(|h| h.to_string())
     }
 
     /// The founding entry's hash of this engine's log, once it has one.
@@ -1226,6 +1350,7 @@ impl Engine {
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { replay_from },
             names,
+            measurements: self.measured.saved(),
         }
         .encode_to_vec()
     }
@@ -1312,6 +1437,7 @@ impl Engine {
             let _ = engine.take_entry(entry);
         }
         engine.fetching_entries = false;
+        engine.measured = placement::Measured::restore(state.measurements, 0);
         engine.requests.clear();
         engine.queue.clear();
         let me = engine.identity();
@@ -4324,7 +4450,7 @@ impl Engine {
                     self.heard(channel, m.id, opened.device, gossip, m.server_time);
                 }
                 if m.control {
-                    self.control_content(channel, m.id, opened, newest);
+                    self.control_content(channel, m.id, m.server_time, opened, newest);
                 } else if let Some((text, attachments)) = text_of(&opened.content) {
                     self.events.push(Event::Message(Message {
                         channel,
@@ -4355,12 +4481,22 @@ impl Engine {
 
     /// A control message as it arrives: a request for entries, or their
     /// delivery (head gossip), or a keyring request or answer.
-    fn control_content(&mut self, channel: Id, id: u64, opened: Opened, newest: u64) {
+    fn control_content(
+        &mut self,
+        channel: Id,
+        id: u64,
+        server_time: u64,
+        opened: Opened,
+        newest: u64,
+    ) {
         match opened.content.kind.clone() {
             Some(pb::content::Kind::EntriesRequest(r)) => {
                 self.entries_requested(channel, opened.device, &r);
             }
             Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
+            Some(pb::content::Kind::Measurements(m)) => {
+                self.measured.take(opened.device, &m, server_time, self.now);
+            }
             _ => self.keyring_content(channel, id, &opened, newest),
         }
     }
@@ -4458,6 +4594,9 @@ impl Engine {
                         }
                         Some(pb::content::Kind::KeyringDelivery(d)) => {
                             answered.insert(d.request_seal_key.clone());
+                        }
+                        Some(pb::content::Kind::Measurements(r)) => {
+                            self.measured.take(o.device, r, m.server_time, self.now);
                         }
                         _ => {}
                     }

@@ -45,7 +45,26 @@ message Content {
     KeyringDelivery keyring_delivery = 3;
     EntriesRequest entries_request = 4;
     EntriesDelivery entries_delivery = 5;
+    Measurements measurements = 6;
   }
+}
+
+// A member device's round trips to a conversation's hub and to the
+// servers it may move to, sent as a control message at most hourly while
+// the device is active, so only the conversation's members learn which
+// servers each can reach. Each device keeps those of the last 7 days and
+// places the hub by them (comvoip-core `placement`).
+message Measurements {
+  uint64 at = 1;                   // Unix seconds, by the device's clock
+  repeated RoundTrip round_trips = 2;
+  uint32 activity_weight = 3;      // hours the device measured in the last 7 days, this one included
+}
+
+// The median of a device's timed probes of one server; a server it
+// couldn't reach is left out.
+message RoundTrip {
+  string domain = 1;
+  uint32 ms = 2;
 }
 
 // Asks a member whose message gossiped a head the server did not supply

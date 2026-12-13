@@ -39,6 +39,14 @@ message ClientState {
   // working out readers there (0: none kept; the server is asked).
   uint64 names_at = 13;
   repeated GroupNames names = 14;
+  // The round trips this conversation's member devices shared in the last
+  // 7 days, this device's own included.
+  repeated KeptMeasurements measurements = 15;
+}
+
+message KeptMeasurements {
+  bytes device = 1; // the device key that sent them
+  Measurements measurements = 2;
 }
 
 message GroupNames {

@@ -845,7 +845,9 @@ impl Session {
         let space: u64 = space
             .parse()
             .map_err(|_| JsError::new("a space is a decimal number"))?;
-        Ok(self.engine.move_hub(domain, space, now_ms as u64))
+        Ok(self
+            .engine
+            .move_hub(domain, space, pb::MoveReason::Manual, now_ms as u64))
     }
 
     /// Follows this conversation to the hub its log names (a `moved`
