@@ -1604,6 +1604,61 @@ fn a_community_never_moves() {
     );
 }
 
+fn replica_homes(homes: pb::ReplicaHomes) -> PbChange {
+    PbChange::ReplicaSet(pb::ReplicaSet {
+        add: vec![],
+        remove: vec![],
+        homes: homes as i32,
+    })
+}
+
+/// A server can't turn a conversation's copies off (or on) for its
+/// members, nor can anyone outside it; a community keeps none.
+#[test]
+fn only_a_member_turns_a_conversations_copies_on_homes_off_or_on() {
+    let owner = Person::new();
+    let bob = Person::new();
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Direct);
+    log.admit(&owner, &bob);
+    assert!(log.state.replicas_on_homes);
+
+    let server = SigningKey::generate();
+    assert_eq!(
+        log.try_key(&server, replica_homes(pb::ReplicaHomes::Off))
+            .unwrap_err(),
+        EntryError::NotAMember
+    );
+    let named = PbChange::ReplicaSet(pb::ReplicaSet {
+        add: vec!["c.example".into()],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    assert_eq!(
+        log.try_by(&bob, named).unwrap_err(),
+        EntryError::Invalid("copies are kept only on members' home servers")
+    );
+    assert_eq!(
+        log.try_by(&bob, replica_homes(pb::ReplicaHomes::On))
+            .unwrap_err(),
+        EntryError::Invalid("the copies change nothing")
+    );
+    assert!(log.state.replicas_on_homes);
+
+    let applied = log.by(&bob, replica_homes(pb::ReplicaHomes::Off));
+    assert_eq!(applied.effect, Effect::ReplicasOnHomes(false));
+    assert!(!log.state.replicas_on_homes);
+    log.by(&owner, replica_homes(pb::ReplicaHomes::On));
+    assert!(log.state.replicas_on_homes);
+
+    let mut community = Log::found(&owner);
+    assert_eq!(
+        community
+            .try_by(&owner, replica_homes(pb::ReplicaHomes::Off))
+            .unwrap_err(),
+        EntryError::Invalid("a community keeps no copies on other servers")
+    );
+}
+
 /// `cargo test --release -p comvoip-core replay_benchmark -- --ignored --nocapture`
 #[test]
 #[ignore = "run by hand with --release"]

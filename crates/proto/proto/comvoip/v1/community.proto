@@ -43,6 +43,7 @@ message CommunityEntry {
     ChangeRecovery change_recovery = 35;
     UpdateIdentity update_identity = 36;
     HubMove hub_move = 37;
+    ReplicaSet replica_set = 38;
   }
 }
 
@@ -241,6 +242,23 @@ message HubMove {
   MoveReason reason = 3;     // MANUAL only, for now
   uint64 base_sequence = 4;  // the entry it builds on: its own sequence less one
   repeated Signed reachability = 5; // none, for now (failover)
+}
+
+// Where copies of a conversation's history are kept besides its hub. A
+// member's home keeps one for its members unless `homes` is OFF; any
+// member may sign one (communities keep no copies elsewhere). Servers
+// named by `add` and `remove` come with networks: for now both are empty.
+// A server whose copy this turns off deletes it.
+message ReplicaSet {
+  repeated string add = 1;
+  repeated string remove = 2;
+  ReplicaHomes homes = 3;
+}
+
+enum ReplicaHomes {
+  REPLICA_HOMES_UNSPECIFIED = 0; // refused
+  REPLICA_HOMES_ON = 1;
+  REPLICA_HOMES_OFF = 2;
 }
 
 enum MoveReason {

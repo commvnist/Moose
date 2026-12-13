@@ -271,6 +271,10 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
                 Change::UpdateIdentity(_) => ("updated their devices", None),
                 Change::HubMove(_) => ("moved the conversation to another server", None),
+                Change::ReplicaSet(c) if c.homes == pb::ReplicaHomes::Off as i32 => {
+                    ("stopped copies on members' servers", None)
+                }
+                Change::ReplicaSet(_) => ("turned on copies on members' servers", None),
             };
             let mut v = json!({
                 "sequence": entry.sequence,

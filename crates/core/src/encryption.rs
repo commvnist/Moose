@@ -1968,7 +1968,10 @@ impl ReaderTracker {
             return self.recompute(after, documents, |_, _| true);
         }
         let members: Vec<PublicKey> = match effect {
-            Effect::None | Effect::MessageDeleted { .. } | Effect::HubMoved(_) => vec![],
+            Effect::None
+            | Effect::MessageDeleted { .. }
+            | Effect::HubMoved(_)
+            | Effect::ReplicasOnHomes(_) => vec![],
             Effect::MemberJoined(m) | Effect::IdentityDisputed(m) | Effect::MemberChanged(m) => {
                 vec![*m]
             }

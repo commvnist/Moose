@@ -184,6 +184,8 @@ pub enum Effect {
     IdentityDisputed(PublicKey),
     /// The space's hub is now `Hub`: its old hub takes no more writes.
     HubMoved(Hub),
+    /// Whether members' homes keep copies changed: to `on`.
+    ReplicasOnHomes(bool),
     MessageDeleted {
         channel: Id,
         message_id: Vec<u8>,
@@ -242,6 +244,9 @@ pub struct Community {
     pub hub: Option<Hub>,
     /// The sequence of the entry that named `hub`.
     pub hub_moved_at: Option<u64>,
+    /// Whether members' home servers keep copies of this conversation
+    /// (`ReplicaSet`): on until a member turns it off.
+    pub replicas_on_homes: bool,
 }
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -379,6 +384,7 @@ impl Community {
             retired: BTreeSet::new(),
             hub: None,
             hub_moved_at: None,
+            replicas_on_homes: true,
         };
         let applied = Applied {
             sequence: 0,
@@ -1310,6 +1316,30 @@ impl Community {
                 self.hub = Some(hub.clone());
                 self.hub_moved_at = Some(cx.sequence);
                 Ok(Effect::HubMoved(hub))
+            }
+            PbChange::ReplicaSet(c) => {
+                if !self.is_conversation() {
+                    return Err(EntryError::Invalid(
+                        "a community keeps no copies on other servers",
+                    ));
+                }
+                // As for a move: a conversation has no admins.
+                self.require_member(&author)?;
+                if !c.add.is_empty() || !c.remove.is_empty() {
+                    return Err(EntryError::Invalid(
+                        "copies are kept only on members' home servers",
+                    ));
+                }
+                let on = match pb::ReplicaHomes::try_from(c.homes) {
+                    Ok(pb::ReplicaHomes::On) => true,
+                    Ok(pb::ReplicaHomes::Off) => false,
+                    _ => return Err(EntryError::Malformed),
+                };
+                if on == self.replicas_on_homes {
+                    return Err(EntryError::Invalid("the copies change nothing"));
+                }
+                self.replicas_on_homes = on;
+                Ok(Effect::ReplicasOnHomes(on))
             }
         }
     }
