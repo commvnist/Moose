@@ -84,6 +84,7 @@ import {
   type KeptKeyChange,
   type ListEntry,
   type Saved,
+  type SavedSpace,
 } from "./store";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
@@ -1145,6 +1146,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
           startSpace(c, s, null, kept.intent);
           return;
         }
+        if (event.member && s.restored && kept && kept.invites.length > 0) resumeStart(s, kept.invites);
         changed = true;
         break;
       case "ready":
@@ -1220,6 +1222,16 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     void persist();
   }
   push();
+}
+
+/// Started here, and restored before its log held every invite: what a
+/// restart cut off after the founding landed (its channel, the invites)
+/// is added, as the start that founded it asked.
+function resumeStart(s: Space, invites: SavedSpace["invites"]) {
+  const entry = saved?.conversations.find((e) => e.conversation === s.key);
+  if (!entry) return;
+  const invitees = invites.map((i) => ({ identity: i.identity, inviteCode: i.code }));
+  s.session?.resume_start(JSON.stringify({ start: { kind: entry.kind, name: entry.name, invitees } }));
 }
 
 /// An identity's key as hex, as views name members.

@@ -52,6 +52,54 @@ fn key32(text: &str) -> Result<[u8; 32], JsError> {
         .map_err(|_| JsError::new("expected 32 bytes"))
 }
 
+/// An intent as the app keeps it, as JSON (see [`Session::in_space`]),
+/// with the root it pins, if any.
+fn intent_of(intent: &str) -> Result<(Intent, Option<[u8; 32]>), JsError> {
+    let intent: Value = serde_json::from_str(intent).map_err(err)?;
+    let root = match intent.get("root").and_then(Value::as_str) {
+        Some(root) => Some(key32(root)?),
+        None => None,
+    };
+    let code = |v: &Value| -> Result<Vec<u8>, JsError> {
+        unb64(v["inviteCode"].as_str().unwrap_or_default())
+    };
+    let intent = if let Some(f) = intent.get("found") {
+        Intent::Found {
+            claim_token: f["claimToken"].as_str().unwrap_or_default().to_owned(),
+            name: f["name"].as_str().unwrap_or_default().to_owned(),
+            invite_code: code(f)?,
+        }
+    } else if let Some(j) = intent.get("join") {
+        Intent::Join {
+            invite_code: code(j)?,
+        }
+    } else if let Some(r) = intent.get("rotate") {
+        Intent::Rotate {
+            statement: signed(r["statement"].as_str().unwrap_or_default())?,
+        }
+    } else if let Some(s) = intent.get("start") {
+        let invitees = s["invitees"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| {
+                let key =
+                    PublicKey::from_bytes(&unb64(i["identity"].as_str().unwrap_or_default())?)
+                        .map_err(err)?;
+                Ok((key, code(i)?))
+            })
+            .collect::<Result<Vec<_>, JsError>>()?;
+        Intent::Start {
+            kind: inbox::space_kind(s["kind"].as_str().unwrap_or_default())?,
+            name: s["name"].as_str().unwrap_or_default().to_owned(),
+            invitees,
+        }
+    } else {
+        Intent::SignIn
+    };
+    Ok((intent, root))
+}
+
 fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
@@ -787,48 +835,7 @@ impl Session {
             document: Signed::decode(field("document")?.as_slice()).map_err(err)?,
             certificate: Signed::decode(field("certificate")?.as_slice()).map_err(err)?,
         };
-        let intent: Value = serde_json::from_str(intent).map_err(err)?;
-        let root = match intent.get("root").and_then(Value::as_str) {
-            Some(root) => Some(key32(root)?),
-            None => None,
-        };
-        let code = |v: &Value| -> Result<Vec<u8>, JsError> {
-            unb64(v["inviteCode"].as_str().unwrap_or_default())
-        };
-        let intent = if let Some(f) = intent.get("found") {
-            Intent::Found {
-                claim_token: f["claimToken"].as_str().unwrap_or_default().to_owned(),
-                name: f["name"].as_str().unwrap_or_default().to_owned(),
-                invite_code: code(f)?,
-            }
-        } else if let Some(j) = intent.get("join") {
-            Intent::Join {
-                invite_code: code(j)?,
-            }
-        } else if let Some(r) = intent.get("rotate") {
-            Intent::Rotate {
-                statement: signed(r["statement"].as_str().unwrap_or_default())?,
-            }
-        } else if let Some(s) = intent.get("start") {
-            let invitees = s["invitees"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|i| {
-                    let key =
-                        PublicKey::from_bytes(&unb64(i["identity"].as_str().unwrap_or_default())?)
-                            .map_err(err)?;
-                    Ok((key, code(i)?))
-                })
-                .collect::<Result<Vec<_>, JsError>>()?;
-            Intent::Start {
-                kind: inbox::space_kind(s["kind"].as_str().unwrap_or_default())?,
-                name: s["name"].as_str().unwrap_or_default().to_owned(),
-                invitees,
-            }
-        } else {
-            Intent::SignIn
-        };
+        let (intent, root) = intent_of(intent)?;
         let mut engine = if space == 0 {
             Engine::new(keys, server, intent)
         } else {
@@ -850,6 +857,15 @@ impl Session {
             engine: Engine::restore(state, server).map_err(err)?,
             names: Default::default(),
         })
+    }
+
+    /// Gives a session restored as a member the `{"start": ...}` intent of
+    /// the conversation it started, while invites of it are still to send:
+    /// once caught up, it adds the channel and invites the log lacks (see
+    /// [`Engine::resume_start`]).
+    pub fn resume_start(&mut self, intent: &str) -> Result<(), JsError> {
+        self.engine.resume_start(intent_of(intent)?.0);
+        Ok(())
     }
 
     /// Display names from the log, read on from where the last call

@@ -1168,6 +1168,18 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Gives an engine restored as a member the [`Intent::Start`] of the
+    /// conversation it started, while the app still has invites of it to
+    /// send: once caught up, it submits the channel and invites the log
+    /// lacks. Restored, it would sign in only, and what a restart cut off
+    /// after the founding would never be sent. Ignored for any other
+    /// intent, or by a non-member, whose founding the app starts again.
+    pub fn resume_start(&mut self, intent: Intent) {
+        if self.member && matches!(intent, Intent::Start { .. }) {
+            self.intent = intent;
+        }
+    }
+
     /// Frames to send, in order, and events to show, since the last call.
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         (
@@ -2113,36 +2125,20 @@ impl Engine {
                 ]);
                 self.submit(found, claim_token);
             }
-            Intent::Start {
-                kind,
-                name,
-                invitees,
-            } if ready.needs_founding => {
+            // Its channel and invites follow once the founding lands
+            // (caught_up).
+            Intent::Start { kind, name, .. } if ready.needs_founding => {
                 let found = sign_entry(
                     &self.keys.identity,
                     0,
                     None,
                     self.now,
                     Change::Found(pb::Found {
-                        name: name.clone(),
+                        name,
                         owner_document: Some(self.keys.document.clone()),
                         kind: kind.into(),
                     }),
                 );
-                self.changes
-                    .push_back(Change::CreateChannel(pb::CreateChannel {
-                        kind: pb::ChannelKind::Text.into(),
-                        name,
-                        ..Default::default()
-                    }));
-                for (identity, code) in invitees {
-                    self.changes
-                        .push_back(Change::CreateInvite(pb::CreateInvite {
-                            code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
-                            invitee: identity.to_vec(),
-                            ..Default::default()
-                        }));
-                }
                 self.submit(found, String::new());
             }
             Intent::Found { .. } => self.events.push(Event::AdmissionRefused {
@@ -2330,8 +2326,16 @@ impl Engine {
             return;
         }
         self.removed = false;
-        // The join or founding is done; a later sign-in only signs in.
-        self.intent = Intent::SignIn;
+        // The join or founding is done; a later sign-in only signs in. A
+        // conversation's start goes on to what the log lacks of it, judged
+        // on the whole log, so waits for a fetch under way.
+        let starting = matches!(self.intent, Intent::Start { .. });
+        if !(starting && self.fetching_entries) {
+            let intent = std::mem::replace(&mut self.intent, Intent::SignIn);
+            if let Intent::Start { name, invitees, .. } = intent {
+                self.queue_start(name, invitees);
+            }
+        }
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
@@ -2357,6 +2361,39 @@ impl Engine {
             }
             self.sync_calls();
             self.attest_if_due();
+        }
+    }
+
+    /// Queues what [`Intent::Start`] adds after the founding: the text
+    /// channel `name` and an invite for each of `invitees`, each only where
+    /// the log holds none yet. A restart can cut these off after the
+    /// founding lands, as they are kept only in memory; a session resumed
+    /// with the intent ([`Engine::resume_start`]) then adds just what is
+    /// missing.
+    fn queue_start(&mut self, name: String, invitees: Vec<(PublicKey, Vec<u8>)>) {
+        let Some(c) = &self.community else { return };
+        if !c
+            .channels
+            .values()
+            .any(|ch| ch.kind == comvoip_core::community::ChannelKind::Text)
+        {
+            self.changes
+                .push_back(Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text.into(),
+                    name,
+                    ..Default::default()
+                }));
+        }
+        for (identity, code) in invitees {
+            let code_hash = comvoip_core::community::invite_code_hash(&code);
+            if !c.invites.contains_key(&code_hash) {
+                self.changes
+                    .push_back(Change::CreateInvite(pb::CreateInvite {
+                        code_hash: code_hash.to_vec(),
+                        invitee: identity.to_vec(),
+                        ..Default::default()
+                    }));
+            }
         }
     }
 

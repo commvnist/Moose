@@ -3406,6 +3406,79 @@ async fn a_conversation_invite_admits_only_the_invitee() {
     assert!(!carol_peer.in_space(space).is_member());
 }
 
+/// The owner's page closes once a conversation's founding lands, before
+/// its channel and invite, which were queued in memory only, are sent.
+/// Reopened from its snapshots and given the start again, as the app does
+/// while an invite is still to send, the engine adds both, and Bob joins.
+/// Reopened once more after they landed, it adds nothing twice.
+#[tokio::test]
+async fn a_conversation_reopened_right_after_its_founding_still_invites_its_people() {
+    let (server, owner, mut owner_peer, _general) = set_up().await;
+    make_home_account(&server, &owner, "owner").await;
+    let now = owner_peer.clock();
+    owner_peer.engine.create_space(pb::SpaceKind::Group, now);
+    let Event::SpaceCreated { space } = owner_peer
+        .until(|e| matches!(e, Event::SpaceCreated { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let bob = Person::new();
+    let start = Intent::Start {
+        kind: pb::SpaceKind::Group,
+        name: "chat".into(),
+        invitees: vec![(bob.id(), b"for-bob".to_vec())],
+    };
+    owner_peer.open(&owner, space, start.clone());
+    // Nothing is sent after the frame that lands the founding.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !owner_peer.in_space(space).is_member() {
+        owner_peer.flush().await;
+        owner_peer.step(deadline).await;
+    }
+
+    let reopen = async |peer: Peer| {
+        let state = peer.engine.snapshot();
+        let space_state = peer.spaces[0].snapshot();
+        let mut socket = peer.socket;
+        socket.close(None).await.unwrap();
+        let engine = Engine::restore(&state, DOMAIN).unwrap();
+        let mut peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        let mut restored = Engine::restore(&space_state, DOMAIN).unwrap();
+        restored.open_space(peer.clock());
+        peer.spaces.push(restored);
+        peer.until_in(space, |e| *e == Event::SignedIn { member: true })
+            .await;
+        peer.in_space(space).resume_start(start.clone());
+        peer
+    };
+    let mut owner_peer = reopen(owner_peer).await;
+    let Event::ChannelReady { channel: chat } = owner_peer
+        .until_in(space, |e| matches!(e, Event::ChannelReady { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    let join = Intent::Join {
+        invite_code: b"for-bob".to_vec(),
+    };
+    bob_peer.open(&bob, space, join);
+    let ready = Event::ChannelReady { channel: chat };
+    alongside(&mut owner_peer, bob_peer.until_in(space, |e| *e == ready)).await;
+
+    let mut owner_peer = reopen(owner_peer).await;
+    owner_peer.run_for(Duration::from_millis(500)).await;
+    let c = owner_peer.in_space(space).community().unwrap();
+    assert_eq!((c.channels.len(), c.invites.len()), (1, 1));
+    let failed = |e: &(u64, Event)| matches!(e.1, Event::Failed { .. });
+    assert!(
+        !owner_peer.space_events.iter().any(failed),
+        "{:?}",
+        owner_peer.space_events
+    );
+}
+
 // -- Calls ----------------------------------------------------------------------
 
 /// A server set up as [`set_up`] does, with LiveKit settings (no LiveKit
