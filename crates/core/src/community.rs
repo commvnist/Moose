@@ -28,6 +28,7 @@ use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change as PbChange};
 use sha2::{Digest, Sha256};
 
+use crate::address::Host;
 use crate::identity::{self, IdentityError, KnownIdentity};
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
 use crate::permissions::{self, Evaluation, Overwrite, Permissions};
@@ -47,6 +48,15 @@ const MAX_NICKNAME: usize = 32;
 const MAX_ROLES: usize = 250;
 const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
 const MAX_MEMBERS: usize = 10_000;
+/// The most servers a conversation's log names to keep copies of it.
+pub const MAX_REPLICA_SERVERS: usize = 16;
+/// How long a member must have been unable to reach the hub, by their
+/// reachability report, for a failover to take the report.
+pub const FAILOVER_AFTER_SECONDS: u64 = 15 * 60;
+/// How old a reachability report a failover takes may be: its `at` lies in
+/// the hour before the move's time (or up to 5 minutes after, for clocks).
+const REPORT_FRESH_SECONDS: u64 = 3600;
+const REPORT_SKEW_SECONDS: u64 = 300;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EntryError {
@@ -181,10 +191,23 @@ pub enum Effect {
         new: PublicKey,
     },
     IdentityDisputed(PublicKey),
+    /// The space's hub is now `Hub`: its old hub takes no more writes.
+    HubMoved(Hub),
+    /// Where copies are kept changed: on members' homes, or on the
+    /// servers named (the state holds both).
+    ReplicasChanged,
     MessageDeleted {
         channel: Id,
         message_id: Vec<u8>,
     },
+}
+
+/// The server that orders a space, and the space's id there, as a
+/// `HubMove` entry named it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hub {
+    pub domain: Host,
+    pub space: u64,
 }
 
 /// A verified entry and what it did.
@@ -226,6 +249,27 @@ pub struct Community {
     /// Every identity key rotated away from here. Its holder may have been
     /// a thief, so none of them may join again or be rotated to.
     pub retired: BTreeSet<PublicKey>,
+    /// The hub the latest `HubMove` named; `None` while the space is on
+    /// the server it was founded on, which no entry names.
+    pub hub: Option<Hub>,
+    /// The sequence of the entry that named `hub`.
+    pub hub_moved_at: Option<u64>,
+    /// Whether the move that named `hub` was a failover carrying
+    /// reachability reports from more than half the members, which exempts
+    /// it from the one-move-a-week limit servers keep.
+    pub hub_move_exempt: bool,
+    /// After a failover: the state the move built on, where the old hub's
+    /// side of a split starts.
+    pub failover_base: Option<Box<Community>>,
+    /// After a failover whose losing side was carried here (`LostBranch`),
+    /// the state that side replays to, as far as carried.
+    pub lost: Option<Box<Community>>,
+    /// Whether members' home servers keep copies of this conversation
+    /// (`ReplicaSet`): on until a member turns it off.
+    pub replicas_on_homes: bool,
+    /// The servers that keep copies of this conversation besides its
+    /// members' homes, as `ReplicaSet` entries added and removed them.
+    pub replica_servers: BTreeSet<Host>,
 }
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -361,6 +405,13 @@ impl Community {
             invites: BTreeMap::new(),
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
+            hub: None,
+            hub_moved_at: None,
+            hub_move_exempt: false,
+            failover_base: None,
+            lost: None,
+            replicas_on_homes: true,
+            replica_servers: BTreeSet::new(),
         };
         let applied = Applied {
             sequence: 0,
@@ -1090,13 +1141,7 @@ impl Community {
                 }
                 self.members.remove(&author);
                 if author == self.owner {
-                    // Ownership passes to the member who joined first; with
-                    // nobody left, the space is empty and awaits deletion.
-                    if let Some((&next, _)) =
-                        self.members.iter().min_by_key(|(_, m)| m.joined_sequence)
-                    {
-                        self.owner = next;
-                    }
+                    self.pass_ownership();
                 }
                 Ok(Effect::MemberRemoved {
                     member: author,
@@ -1260,7 +1305,318 @@ impl Community {
                     _ => Err(EntryError::Invalid("the document changes nothing")),
                 }
             }
+            PbChange::HubMove(c) => {
+                if !self.is_conversation() {
+                    return Err(EntryError::Invalid(
+                        "a community can't move to another server",
+                    ));
+                }
+                // Any member may move a conversation: it has no admins, and
+                // any member may need to rescue it from a hub gone bad.
+                self.require_member(&author)?;
+                if c.base_sequence.checked_add(1) != Some(cx.sequence) {
+                    return Err(EntryError::Invalid("a move builds on the entry before it"));
+                }
+                let domain = Host::parse(&c.to_domain)
+                    .map_err(|_| EntryError::Invalid("a move names a server by its domain"))?;
+                let exempt = match pb::MoveReason::try_from(c.reason) {
+                    Ok(pb::MoveReason::Manual | pb::MoveReason::Placement) => {
+                        if !c.reachability.is_empty() {
+                            return Err(EntryError::Invalid(
+                                "only a failover carries reachability reports",
+                            ));
+                        }
+                        false
+                    }
+                    Ok(pb::MoveReason::Failover) => {
+                        let reporters =
+                            self.reporters(&author, &domain, cx.time, &c.reachability)?;
+                        reporters * 2 > self.members.len()
+                    }
+                    Err(_) => return Err(EntryError::Malformed),
+                };
+                if c.space == 0 {
+                    return Err(EntryError::Invalid(
+                        "a moved conversation's space is never 0",
+                    ));
+                }
+                let hub = Hub {
+                    domain,
+                    space: c.space,
+                };
+                if self.hub.as_ref() == Some(&hub) {
+                    return Err(EntryError::Invalid("the conversation is already there"));
+                }
+                let failover = c.reason == pb::MoveReason::Failover as i32;
+                let base = failover.then(|| {
+                    let mut base = self.clone();
+                    base.failover_base = None;
+                    base.lost = None;
+                    Box::new(base)
+                });
+                self.failover_base = base;
+                self.lost = None;
+                self.hub = Some(hub.clone());
+                self.hub_moved_at = Some(cx.sequence);
+                self.hub_move_exempt = exempt;
+                Ok(Effect::HubMoved(hub))
+            }
+            PbChange::LostBranch(c) => {
+                if !self.is_conversation() {
+                    return Err(EntryError::Invalid("a community can't fail over"));
+                }
+                self.require_member(&author)?;
+                self.carry_lost(&c.entries)?;
+                Ok(Effect::AccessChanged)
+            }
+            PbChange::ReplicaSet(c) => {
+                if !self.is_conversation() {
+                    return Err(EntryError::Invalid(
+                        "a community keeps no copies on other servers",
+                    ));
+                }
+                // As for a move: a conversation has no admins.
+                self.require_member(&author)?;
+                let on = match pb::ReplicaHomes::try_from(c.homes) {
+                    Ok(pb::ReplicaHomes::On) => true,
+                    Ok(pb::ReplicaHomes::Off) => false,
+                    _ => return Err(EntryError::Malformed),
+                };
+                let named = |d: &String| {
+                    Host::parse(d).map_err(|_| {
+                        EntryError::Invalid("copies are kept on servers named by domain")
+                    })
+                };
+                let mut servers = self.replica_servers.clone();
+                for removed in &c.remove {
+                    if !servers.remove(&named(removed)?) {
+                        return Err(EntryError::Invalid(
+                            "only a server keeping copies is removed",
+                        ));
+                    }
+                }
+                for added in &c.add {
+                    let added = named(added)?;
+                    if !servers.insert(added) {
+                        return Err(EntryError::Invalid(
+                            "a server is added only while it keeps no copies",
+                        ));
+                    }
+                }
+                if servers.len() > MAX_REPLICA_SERVERS {
+                    return Err(EntryError::Invalid("copies are kept on at most 16 servers"));
+                }
+                if on == self.replicas_on_homes && servers == self.replica_servers {
+                    return Err(EntryError::Invalid("the copies change nothing"));
+                }
+                self.replicas_on_homes = on;
+                self.replica_servers = servers;
+                Ok(Effect::ReplicasChanged)
+            }
         }
+    }
+
+    /// Checks a failover's reachability reports against this state (the
+    /// one the move builds on) and the move's time: each signed by a
+    /// different member, for this conversation, naming a hub other than
+    /// `to`, out of reach for 15 minutes or more, and fresh; the signer's
+    /// own among them. The number of members who reported.
+    fn reporters(
+        &self,
+        signer: &PublicKey,
+        to: &Host,
+        time: u64,
+        reports: &[Signed],
+    ) -> Result<usize, EntryError> {
+        if reports.len() > self.members.len() {
+            return Err(EntryError::Invalid(
+                "a failover carries a report per member at most",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for signed in reports {
+            let report = verify_reachability(self, signed)?;
+            if !seen.insert(report.member) {
+                return Err(EntryError::Invalid(
+                    "a failover carries one report per member",
+                ));
+            }
+            let current = self.hub.as_ref().map(|h| &h.domain);
+            if report.hub == *to || current.is_some_and(|h| *h != report.hub) {
+                return Err(EntryError::Invalid(
+                    "a reachability report names the hub the conversation leaves",
+                ));
+            }
+            if report.at < report.since.saturating_add(FAILOVER_AFTER_SECONDS) {
+                return Err(EntryError::Invalid(
+                    "a failover waits until the hub was out of reach for 15 minutes",
+                ));
+            }
+            if report.at > time.saturating_add(REPORT_SKEW_SECONDS)
+                || report.at.saturating_add(REPORT_FRESH_SECONDS) < time
+            {
+                return Err(EntryError::Invalid("a reachability report is out of date"));
+            }
+        }
+        if !seen.contains(signer) {
+            return Err(EntryError::Invalid(
+                "a failover carries its signer's own report",
+            ));
+        }
+        Ok(seen.len())
+    }
+
+    /// Takes a part of the losing side of the latest failover's split
+    /// (`LostBranch`): the entries must replay on from where the last part
+    /// left off (the failover's base at first), hold no move, and narrow
+    /// what they narrow here.
+    fn carry_lost(&mut self, entries: &[Signed]) -> Result<(), EntryError> {
+        let base = self.failover_base.as_ref().ok_or(EntryError::Invalid(
+            "only a failed-over conversation carries a lost branch",
+        ))?;
+        if entries.is_empty() {
+            return Err(EntryError::Invalid("a lost branch carries entries"));
+        }
+        let mut lost = self.lost.as_deref().unwrap_or(base).clone();
+        for entry in entries {
+            if let Some(PbChange::HubMove(_) | PbChange::LostBranch(_)) =
+                open_entry(entry)?.0.change
+            {
+                return Err(EntryError::Invalid(
+                    "a lost branch holding a move would have won",
+                ));
+            }
+            let before = lost.clone();
+            lost.apply(entry)?;
+            self.narrow(&before, &lost);
+        }
+        self.lost = Some(Box::new(lost));
+        Ok(())
+    }
+
+    /// This state with what `lost_side`, the losing side of the latest
+    /// failover's split (its entries after the split, as its old hub
+    /// stored them), narrows beyond what `LostBranch` entries carried
+    /// already: the access a hub holds members to until a member carries
+    /// the rest. `None` when nothing is left to carry, or no failover
+    /// split this log. Refused as a `LostBranch` carrying the rest would
+    /// be: entries that don't replay on from where the carried part left
+    /// off (the split at first), or that hold a move.
+    pub fn narrowed_by_lost(&self, lost_side: &[Signed]) -> Result<Option<Community>, EntryError> {
+        let Some(base) = self.failover_base.as_deref() else {
+            return Ok(None);
+        };
+        let carried = self.lost.as_deref().unwrap_or(base).head_sequence;
+        let rest: Vec<Signed> = lost_side
+            .iter()
+            .filter(|e| open_entry(e).map_or(true, |(e, _)| e.sequence > carried))
+            .cloned()
+            .collect();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let mut held = self.clone();
+        held.carry_lost(&rest)?;
+        Ok(Some(held))
+    }
+
+    /// Takes here what one step of another branch, from `before` to
+    /// `after`, narrowed: members gone (and bans), timeouts, permissions
+    /// taken from roles, overwrites and members, removed devices. Widening
+    /// is never taken, and a member or role this branch no longer has is
+    /// left alone.
+    fn narrow(&mut self, before: &Community, after: &Community) {
+        for (key, was) in &before.members {
+            let Some(now) = after.members.get(key) else {
+                if after.retired.contains(key) {
+                    // Rotated to another key there: the member stays here
+                    // under the old one until their devices rotate again.
+                    continue;
+                }
+                if let Some(reason) = after.bans.get(key) {
+                    self.bans.entry(*key).or_insert_with(|| reason.clone());
+                }
+                if self.members.remove(key).is_some() && *key == self.owner {
+                    self.pass_ownership();
+                }
+                continue;
+            };
+            // A role that denies is kept, since losing it would widen.
+            let denying: BTreeSet<Id> = self.denying_roles();
+            if let Some(here) = self.members.get_mut(key) {
+                here.timeout_until = here.timeout_until.max(now.timeout_until);
+                for role in was.roles.difference(&now.roles) {
+                    if !denying.contains(role) {
+                        here.roles.remove(role);
+                    }
+                }
+                if now.identity.current_key() == here.identity.current_key()
+                    && now.identity.document().version > here.identity.document().version
+                {
+                    here.identity = now.identity.clone();
+                }
+            }
+        }
+        for (id, was) in &before.roles {
+            let taken = after
+                .roles
+                .get(id)
+                .map_or(Permissions::NONE, |r| was.permissions.minus(r.permissions));
+            if let Some(here) = self.roles.get_mut(id) {
+                here.permissions = here.permissions.minus(taken);
+            }
+        }
+        let narrowed = |here: &mut BTreeMap<Subject, Overwrite>,
+                        was: &BTreeMap<Subject, Overwrite>,
+                        now: &BTreeMap<Subject, Overwrite>| {
+            for subject in was.keys().chain(now.keys()) {
+                let (w, n) = (
+                    was.get(subject).copied().unwrap_or_default(),
+                    now.get(subject).copied().unwrap_or_default(),
+                );
+                let (allow_taken, deny_added) = (w.allow.minus(n.allow), n.deny.minus(w.deny));
+                if allow_taken.is_empty() && deny_added.is_empty() {
+                    continue;
+                }
+                let o = here.entry(*subject).or_default();
+                o.allow = o.allow.minus(allow_taken);
+                o.deny = o.deny.union(deny_added);
+            }
+        };
+        for (id, was) in &before.channels {
+            if let (Some(here), Some(now)) = (self.channels.get_mut(id), after.channels.get(id)) {
+                narrowed(&mut here.overwrites, &was.overwrites, &now.overwrites);
+            }
+        }
+        for (id, was) in &before.categories {
+            if let (Some(here), Some(now)) = (self.categories.get_mut(id), after.categories.get(id))
+            {
+                narrowed(&mut here.overwrites, &was.overwrites, &now.overwrites);
+            }
+        }
+    }
+
+    /// Ownership of a conversation its owner left passes to the member who
+    /// joined first; with nobody left, the space is empty and awaits
+    /// deletion.
+    fn pass_ownership(&mut self) {
+        if let Some((&next, _)) = self.members.iter().min_by_key(|(_, m)| m.joined_sequence) {
+            self.owner = next;
+        }
+    }
+
+    /// Roles some overwrite here denies anything to.
+    fn denying_roles(&self) -> BTreeSet<Id> {
+        self.channels
+            .values()
+            .map(|c| &c.overwrites)
+            .chain(self.categories.values().map(|c| &c.overwrites))
+            .flat_map(|o| o.iter())
+            .filter_map(|(subject, o)| match subject {
+                Subject::Role(id) if !o.deny.is_empty() => Some(*id),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Moves a member, their roles, overwrites, ownership and the invites
@@ -1433,6 +1789,142 @@ pub fn equivocation(a: &Signed, b: &Signed) -> Option<PublicKey> {
         && ea.sequence == eb.sequence
         && a.body != b.body)
         .then_some(author_a)
+}
+
+/// A verified reachability report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reachability {
+    pub member: PublicKey,
+    pub hub: Host,
+    pub since: u64,
+    pub at: u64,
+}
+
+/// Signs `member`'s report that from `since` to `at` neither their devices
+/// nor their home reached `community`'s hub at `hub`.
+pub fn sign_reachability(
+    member: &SigningKey,
+    community: &Community,
+    hub: &Host,
+    since: u64,
+    at: u64,
+) -> Signed {
+    let report = pb::Reachability {
+        member: member.public().to_vec(),
+        root_hash: community.root_hash.to_vec(),
+        hub: hub.to_string(),
+        since,
+        at,
+    };
+    member.sign(Purpose::Reachability, report.encode_to_vec())
+}
+
+/// Verifies a reachability report by a member of `community`.
+pub fn verify_reachability(
+    community: &Community,
+    signed: &Signed,
+) -> Result<Reachability, EntryError> {
+    let report =
+        pb::Reachability::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+    let member = key(&report.member)?;
+    community.require_member(&member)?;
+    member
+        .verify(Purpose::Reachability, signed)
+        .map_err(|_| EntryError::BadSignature)?;
+    if report.root_hash != community.root_hash {
+        return Err(EntryError::Invalid("a report for another conversation"));
+    }
+    let hub = Host::parse(&report.hub)
+        .map_err(|_| EntryError::Invalid("a report names the hub by its domain"))?;
+    Ok(Reachability {
+        member,
+        hub,
+        since: report.since,
+        at: report.at,
+    })
+}
+
+/// Which side of a split a conversation follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Ours,
+    Theirs,
+}
+
+/// Settles a split of a conversation's log after the entry `at_fork`
+/// replays to: two branches, each the entries after it, that differ at
+/// their first. A branch that starts with a failover (a move signed while
+/// its hub was out of reach, stored by a replica) wins, unless it is void:
+/// its signer is no member at the head of the other branch (removed there,
+/// so the move was backdated), or the other branch moved by its own
+/// entries (a move made by hand or placement while the old hub could be
+/// reached). Of two failovers, both void or neither, the one whose entry
+/// hashes lower wins. A branch that doesn't replay loses. None when
+/// neither branch starts with a failover: a split no failover explains is
+/// an equivocation, not settled here.
+pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> Option<Side> {
+    struct Branch {
+        head: Option<Community>,
+        failover: Option<(PublicKey, Hash)>,
+        moves_after: bool,
+    }
+    let branch = |entries: &[Signed]| {
+        let mut state = at_fork.clone();
+        let head = entries
+            .iter()
+            .try_for_each(|e| state.apply(e).map(|_| ()))
+            .ok()
+            .map(|()| state);
+        let is_move = |e: &Signed| {
+            open_entry(e).ok().and_then(|(e, author)| match e.change {
+                Some(PbChange::HubMove(m)) => Some((author, m.reason)),
+                _ => None,
+            })
+        };
+        let failover = entries.first().and_then(|first| {
+            is_move(first)
+                .filter(|(_, reason)| *reason == pb::MoveReason::Failover as i32)
+                .map(|(author, _)| (author, entry_hash(first)))
+        });
+        let skip = usize::from(failover.is_some());
+        let moves_after = entries.iter().skip(skip).any(|e| is_move(e).is_some());
+        Branch {
+            head,
+            failover,
+            moves_after,
+        }
+    };
+    let (a, b) = (branch(ours), branch(theirs));
+    match (&a.head, &b.head) {
+        (None, None) => return None,
+        (None, Some(_)) => return a.failover.or(b.failover).map(|_| Side::Theirs),
+        (Some(_), None) => return a.failover.or(b.failover).map(|_| Side::Ours),
+        _ => {}
+    }
+    let void = |x: &Branch, other: &Branch| {
+        let (signer, _) = x.failover.expect("only failovers are judged");
+        let head = other.head.as_ref().expect("both replay");
+        !head.is_member(&signer) || other.moves_after
+    };
+    match (a.failover, b.failover) {
+        (None, None) => None,
+        (Some(_), None) => Some(if void(&a, &b) {
+            Side::Theirs
+        } else {
+            Side::Ours
+        }),
+        (None, Some(_)) => Some(if void(&b, &a) {
+            Side::Ours
+        } else {
+            Side::Theirs
+        }),
+        (Some((_, ha)), Some((_, hb))) => Some(match (void(&a, &b), void(&b, &a)) {
+            (false, true) => Side::Ours,
+            (true, false) => Side::Theirs,
+            _ if ha < hb => Side::Ours,
+            _ => Side::Theirs,
+        }),
+    }
 }
 
 /// Times replaying a log the size of a year in a community of the target

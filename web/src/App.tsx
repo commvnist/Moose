@@ -1790,30 +1790,182 @@ function Me({ screen, members }: { screen: Screen; members: Map<string, Member> 
   );
 }
 
-/// A group whose server has been out of reach for a week: it can be
-/// started again here with the same friends.
-function GoneBanner({ conversation }: { conversation: string }) {
+/// A conversation whose server has been out of reach for a week, or that
+/// another one replaced: what this device kept of it can be read. A gone
+/// group can be started again here with the same friends; a replaced
+/// conversation or a gone group can be removed from the list.
+function GoneBanner({
+  conversation,
+  kind,
+  replaced,
+}: {
+  conversation: string;
+  kind: "direct" | "group";
+  replaced: boolean;
+}) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const act = (request: Parameters<typeof client.request>[0]) => {
+    setBusy(true);
+    setError(null);
+    client
+      .request(request)
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
   return (
-    <div className="banner" role="region" aria-label="This conversation's server is gone">
-      <p>This conversation's server is gone: it hasn't been reachable for a week.</p>
-      <div className="row">
-        <button
-          className="primary"
-          disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            setError(null);
-            client
-              .request({ op: "restartGroup", key: conversation })
-              .catch((e: Error) => setError(e.message))
-              .finally(() => setBusy(false));
-          }}
-        >
-          Start a new group
-        </button>
-      </div>
+    <div
+      className="banner"
+      role="region"
+      aria-label={replaced ? "This conversation was replaced" : "This conversation's server is gone"}
+    >
+      <p>
+        {replaced
+          ? "A new conversation took this one's place. You can still read the messages this device received."
+          : "This conversation's server is gone: it hasn't been reachable for a week. You can still read the messages this device received."}
+      </p>
+      {(replaced || kind === "group") && (
+        <div className="row">
+          {!replaced && (
+            <button className="primary" disabled={busy} onClick={() => act({ op: "restartGroup", key: conversation })}>
+              Start a new group
+            </button>
+          )}
+          <button
+            disabled={busy}
+            onClick={() => {
+              if (confirm("Remove this conversation from your list? The messages your devices kept of it are deleted.")) {
+                act({ op: "removeConversation", key: conversation });
+              }
+            }}
+          >
+            Remove from list
+          </button>
+        </div>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/// Which server a conversation is on, and moving it to the home of one of
+/// its members, where everyone's app follows it; whether its members'
+/// homes keep copies of it (`copies`, null where none could; `keptAtHome`
+/// once this account's does), and the servers of its server's network
+/// (`network`) besides, those named (`named`) keeping them: any member
+/// turns either on or off for all.
+function MoveConversation({
+  conversation,
+  host,
+  moveTo,
+  copies,
+  keptAtHome,
+  network,
+  named,
+}: {
+  conversation: string;
+  host: string;
+  moveTo: string[];
+  copies: boolean | null;
+  keptAtHome: boolean;
+  network: string[];
+  named: string[];
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const setCopies = (on: boolean) => {
+    setBusy("copies");
+    setError(null);
+    client
+      .request({ op: "setReplicas", key: conversation, on })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
+  const setNetworkCopies = (on: boolean) => {
+    setBusy("copies");
+    setError(null);
+    client
+      .request({ op: "setNetworkCopies", key: conversation, on })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
+  const move = (to: string) => {
+    setBusy(to);
+    setError(null);
+    client
+      .request({ op: "moveConversation", key: conversation, to })
+      .then(() => setOpen(false))
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(null));
+  };
+  return (
+    <div className="banner" role="region" aria-label="Conversation's server">
+      <p>This conversation is on {host}.</p>
+      {copies === true && (
+        <div className="row">
+          <p>
+            {keptAtHome ? "Your home server keeps a copy" : "Its members' home servers keep copies"} of its history, so it can be
+            read while {host} is down.
+          </p>
+          <button disabled={busy !== null} onClick={() => setCopies(false)}>
+            Stop keeping copies
+          </button>
+        </div>
+      )}
+      {copies === false && (
+        <div className="row">
+          <p>Its history depends on {host} alone: no member's home server keeps a copy.</p>
+          <button disabled={busy !== null} onClick={() => setCopies(true)}>
+            Keep copies on members' servers
+          </button>
+        </div>
+      )}
+      {named.length > 0 && (
+        <div className="row">
+          <p>Copies are also kept on {named.join(", ")}.</p>
+          <button disabled={busy !== null} onClick={() => setNetworkCopies(false)}>
+            Stop keeping copies on the network
+          </button>
+        </div>
+      )}
+      {named.length === 0 && network.length > 0 && (
+        <div className="row">
+          <p>
+            {host} is in a network with {network.join(", ")}, which can keep copies of its history.
+          </p>
+          <button disabled={busy !== null} onClick={() => setNetworkCopies(true)}>
+            Keep copies on {host}'s network
+          </button>
+        </div>
+      )}
+      {!open && moveTo.length > 0 && (
+        <div className="row">
+          <button onClick={() => setOpen(true)}>Move it…</button>
+        </div>
+      )}
+      {open && (
+        <>
+          <p>
+            Moving it copies its messages to the new server, then everyone's app follows it there. Do this if {host} is slow or
+            unreliable.
+          </p>
+          <div className="row">
+            {moveTo.map((to) => (
+              <button key={to} disabled={busy !== null} onClick={() => move(to)}>
+                {busy === to ? `Moving to ${to}…` : `Move this conversation to ${to}`}
+              </button>
+            ))}
+            <button disabled={busy !== null} onClick={() => setOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -2010,9 +2162,10 @@ function Conversation({
   conversation,
   title,
   call,
+  readOnly = null,
 }: {
   channel: Channel;
-  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "banner" | "notice">;
+  screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "earlier" | "banner" | "notice">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -2023,6 +2176,9 @@ function Conversation({
   title?: string;
   /// A conversation's call under way.
   call?: ConversationCall | null;
+  /// Its server is gone, or can't be reached (its history is read from a
+  /// copy), or another conversation replaced it: nothing can be sent.
+  readOnly?: "gone" | "reading" | "replaced" | null;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -2033,7 +2189,8 @@ function Conversation({
   const end = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const ready = screen.ready.includes(channel.id);
-  const mayAttach = channel.canSend && channel.canAttach;
+  const maySend = channel.canSend && !readOnly;
+  const mayAttach = maySend && channel.canAttach;
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
@@ -2142,6 +2299,15 @@ function Conversation({
         onDragOver={onDragOver}
         onDrop={onDrop}
       >
+        {screen.earlier.includes(channel.id) && (
+          <button
+            type="button"
+            className="earlier"
+            onClick={() => void client.request({ op: "earlier", channel: channel.id, conversation })}
+          >
+            Show earlier messages
+          </button>
+        )}
         {messages.length === 0 && pending.length === 0 && (
           <div className="empty">
             {ready
@@ -2246,8 +2412,18 @@ function Conversation({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={onKey}
           onPaste={onPaste}
-          placeholder={channel.canSend ? `Message ${title ?? `#${channel.name}`}` : "You can't send messages here"}
-          disabled={!channel.canSend}
+          placeholder={
+            readOnly === "replaced"
+              ? "Read-only: a new conversation replaced it"
+              : readOnly === "gone"
+                ? "Read-only: its server is gone"
+                : readOnly === "reading"
+                  ? "Read-only: its server can't be reached"
+                  : channel.canSend
+                ? `Message ${title ?? `#${channel.name}`}`
+                : "You can't send messages here"
+          }
+          disabled={!maySend}
           rows={1}
           aria-label={`Message ${title ?? `#${channel.name}`}`}
           maxLength={4000}
@@ -2255,7 +2431,7 @@ function Conversation({
         <button
           className="primary"
           type="submit"
-          disabled={!channel.canSend || waiting || (!draft.trim() && files.length === 0)}
+          disabled={!maySend || waiting || (!draft.trim() && files.length === 0)}
         >
           {waiting ? "Sending after upload…" : "Send"}
         </button>
@@ -2550,8 +2726,13 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                   <span className="channel-name" aria-hidden="true">
                     {c.name}
                   </span>
+                  {c.replaced && (
+                    <span className="fine" aria-hidden="true">
+                      replaced
+                    </span>
+                  )}
                   <span className="visually-hidden">
-                    {`${c.name}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
+                    {`${c.name}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
                   </span>
                   {c.call && (
                     <span className="in-call" aria-hidden="true" title="Call in progress">
@@ -2578,7 +2759,30 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         )}
         {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
-        {open?.gone && <GoneBanner conversation={open.key} />}
+        {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
+        {open?.reading && !open.gone && (
+          <div className="banner" role="status">
+            {open.reading} can't be reached, so this is the history your home server keeps. Nothing can be sent until{" "}
+            {open.reading} is back.
+          </div>
+        )}
+        {open &&
+          !open.gone &&
+          (open.moveTo.length > 0 ||
+            open.homes.length > 0 ||
+            open.network.length > 0 ||
+            (open.view?.community?.replicaServers.length ?? 0) > 0) && (
+            <MoveConversation
+              key={open.key}
+              conversation={open.key}
+              host={open.host}
+              moveTo={open.moveTo}
+              copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}
+              keptAtHome={open.keptAtHome}
+              network={open.network}
+              named={open.view?.community?.replicaServers ?? []}
+            />
+          )}
         {open ? (
           <ConversationPane
             conversation={open}
@@ -2617,6 +2821,9 @@ function ConversationPane({
     <Conversation
       key={conversation.key}
       channel={plain}
+      readOnly={
+        conversation.replaced ? "replaced" : conversation.gone ? "gone" : conversation.reading ? "reading" : null
+      }
       screen={conversation}
       where={conversation.key}
       members={members}

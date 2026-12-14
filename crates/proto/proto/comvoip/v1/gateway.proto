@@ -15,6 +15,7 @@ package comvoip.v1;
 
 import "comvoip/v1/identity.proto";
 import "comvoip/v1/community.proto";
+import "comvoip/v1/servers.proto";
 
 // Every frame names the space it is about: 0 is the server's community,
 // any other a conversation hosted beside it. A connection signs in once
@@ -50,6 +51,10 @@ message ClientFrame {
     ClaimCommit claim_commit = 34;
     GetSegments get_segments = 35;
     GetGroups get_groups = 36;
+    CallPresence call_presence = 37;
+    MoveSpace move_space = 38;
+    KeepReplica keep_replica = 39;
+    ToHub to_hub = 40;
   }
 }
 
@@ -58,8 +63,50 @@ message ServerFrame {
     Challenge challenge = 1;
     Response response = 2;
     Event event = 3;
+    bytes from_hub = 5;          // a ServerFrame from the hub, as it sent it (ToHub)
+    RelayEnded relay_ended = 6;  // ToHub
   }
   uint64 space = 4; // the space the reply or event is about
+}
+
+// What a device signs (Purpose: hub request) for its home to pass on to a
+// conversation's hub. `frame` is the request as the device would send it
+// to the hub directly, its space `space`. The hub refuses it
+// RELAY_UNSIGNED unless `device_key` signed it for this hub and space, and
+// once its nonce was seen; CLOCK more than 5 minutes from its own clock.
+message HubRequest {
+  string hub = 1;          // the hub's domain
+  uint64 space = 2;        // the conversation's id at the hub
+  ClientFrame frame = 3;
+  uint64 time = 4;         // Unix seconds
+  bytes nonce = 5;         // 16 random bytes, never sent again
+  bytes device_key = 6;
+}
+
+// On a frame naming a replica this server keeps for the device's own
+// account (its id here): passes `request`, a signed HubRequest naming that
+// replica's hub, on to the hub, and answers with the hub's reply in
+// `from_hub`. The first, an OpenSpace, opens the relay: the hub's Ready
+// and every event of the conversation for this device follow in
+// `from_hub`, in the order the hub sent them, each reply before the
+// events after the request it answers. A request whose encoding passes
+// the frame limit goes in parts, each frame carrying the next in `part`,
+// with `more` on all but the last; the whole is answered once. A ToHub
+// with neither ends the relay. Refused NOT_FOUND for a replica this server
+// doesn't keep or whose log doesn't name the account a member,
+// NOT_PERMITTED where relaying is off.
+message ToHub {
+  Signed request = 1;
+  bytes part = 2;
+  bool more = 3;
+}
+
+// The relay of this space to its hub ended: the hub couldn't be reached,
+// stopped answering, or the relay was replaced. Requests in flight have
+// unknown outcomes, as on a dropped connection; open it again, or reach
+// the hub directly.
+message RelayEnded {
+  string reason = 1;
 }
 
 message Challenge {
@@ -89,6 +136,44 @@ message Ready {
   // Text channels share groups by readers (else one group per channel,
   // named by it).
   bool shared_groups = 5;
+  // A failover settled a split of this conversation against this
+  // server's copy: writes here are refused SPACE_MOVED.
+  Superseded superseded = 6;
+  // At the hub a failover moved this conversation to: the old hub's side
+  // of the split, as it answered when it gave way, while some of it is
+  // yet to be carried here (by any member, as LostBranch entries). Until
+  // then this server holds members to what that side narrows: a member
+  // removed or banned there is served as no member here (their requests
+  // and entries refused, their devices sent no messages), and a timeout
+  // or permission taken there holds for what members send and for calls.
+  // Who may read a channel otherwise changes only once carried.
+  LostBranch lost_branch = 7;
+}
+
+// The side of a split of a conversation's log that won against this
+// server's copy, by the rule of failovers (comvoip-core
+// `community::winning_side`): it is hosted at `domain` as `space`, and
+// `entries` are its entries after the split, as far as this server holds
+// them (the failover's move, or the old hub's entries). Each member's app
+// settles the split against its own log by the same rule, follows the
+// side that wins there, and sends again its own texts the losing side
+// stored after `messages_after` (the message ids that side's hub gave out
+// before the split are at most that).
+//
+// `refused`, where this side won not by the rule but because the hub a
+// failover left refused that failover once back (another member reached
+// it while the failover's signer reported it out of reach, or the signer
+// wrote to it since): the failover itself, which this server took, and
+// `entries` are the old hub's after the split, possibly none. An app
+// gives way to such a side only where its log holds that failover right
+// after the split and the failover moved the conversation to the server
+// it is connected to as hub: only the failover's own server undoes it.
+message Superseded {
+  string domain = 1;
+  uint64 space = 2;
+  repeated Signed entries = 3;
+  uint64 messages_after = 4;
+  Signed refused = 5;
 }
 
 message Head {
@@ -471,6 +556,9 @@ message Response {
     CommitLease commit_lease = 28;
     Segments segments = 29;
     Groups groups = 30;
+    CallTicketIssued call_ticket = 31;
+    MoveState move_state = 32;
+    ReplicaState replica_state = 33;
   }
 }
 
@@ -533,6 +621,15 @@ enum ErrorCode {
   ERROR_CODE_ALREADY_DONE = 16;
   ERROR_CODE_TOO_LARGE = 17;
   ERROR_CODE_UNAVAILABLE = 18; // a service this server relies on (calls) isn't set up or answering
+  ERROR_CODE_TICKET_EXPIRED = 19;    // a call ticket past its time, or presented at a time more than 5 minutes off
+  ERROR_CODE_TICKET_FORGED = 20;     // a call ticket or its presentation not signed as it must be, or presented twice
+  ERROR_CODE_TICKET_NOT_SERVED = 21; // a call ticket for another server, or for an identity this one doesn't serve
+  ERROR_CODE_PEER_UNKNOWN = 22;      // a server's request whose sender's card couldn't be read, or whose signature its card's key doesn't verify
+  ERROR_CODE_PEER_CLOCK = 23;        // a server's request signed more than 5 minutes from now
+  ERROR_CODE_PEER_NOT_NAMED = 24;    // a server's request about a space whose log names that server in no role here, or that isn't here
+  ERROR_CODE_SPACE_MOVED = 25;       // a write to a space that moved to another server: its log names where
+  ERROR_CODE_SPACE_MOVING = 26;      // a space being moved here, not served until its move lands; or a move whose new server isn't ready
+  ERROR_CODE_RELAY_UNSIGNED = 27;    // a relayed request its device didn't sign for this hub and space, or one relayed before
 }
 
 message Event {
@@ -546,6 +643,8 @@ message Event {
     Presence presence = 7;
     InboxChanged inbox_changed = 8;
     VoiceChanged voice_changed = 9;
+    Superseded superseded = 10; // a conversation's: see Ready.superseded
+    LostBranch lost_branch = 11; // a conversation's: see Ready.lost_branch
   }
 }
 
@@ -573,6 +672,60 @@ message SpaceCreated {
   uint64 space = 1;
 }
 
+// Space 0, at the server a conversation is to move to: copy the
+// conversation `space` hosted at `from` here, from its hub, server to
+// server. Asked again, it answers how far the copy got. Once READY, a
+// member signs a HubMove naming this server and `MoveState.space` and
+// submits it at the old hub, which accepts it only while this server
+// holds the copy ready; this server then takes the last of it and serves
+// it. A copy no move follows within 10 minutes is dropped.
+// NOT_PERMITTED when this server doesn't take the conversation: moves are
+// off here, or no member of it calls this server home and this server
+// doesn't host conversations for its community's members, or not all
+// members belong to its community.
+message MoveSpace {
+  string from = 1;
+  uint64 space = 2;
+  bytes root_hash = 3; // the conversation's founding entry's hash
+  Signed grant = 4;    // a CopyGrant (peers.proto) to this server, by the asker
+}
+
+message MoveState {
+  enum State {
+    STATE_COPYING = 0;
+    STATE_READY = 1;   // copied: sign the move
+    STATE_MOVED = 2;   // the move landed and this server serves it
+  }
+  State state = 1;
+  uint64 space = 2;    // its id here
+}
+
+// Space 0, at a member's home server: keep a copy of the conversation
+// `space` hosted at `from` here, pulled from its hub and kept in step, so
+// members read its history here when its hub can't be reached. Asked
+// again, it answers how far the copy got; once READY, `ReplicaState.space`
+// opens it here, read-only (writes are refused SPACE_MOVED, naming the
+// hub). The copy is kept for this server's home accounts among its
+// members while its log keeps copies on homes (ReplicaSet), and deleted
+// once it doesn't.
+// NOT_PERMITTED when this server keeps no copies, no member of the
+// conversation has an account here, or its log turned copies on homes off.
+message KeepReplica {
+  string from = 1;
+  uint64 space = 2;
+  bytes root_hash = 3; // the conversation's founding entry's hash
+}
+
+message ReplicaState {
+  enum State {
+    STATE_COPYING = 0;
+    STATE_READY = 1;  // complete, and followed: open `space` to read it
+    STATE_HUB = 2;    // the conversation is hosted here, as `space`
+  }
+  State state = 1;
+  uint64 space = 2;   // its id here
+}
+
 message Online {
   repeated bytes identities = 1;
 }
@@ -593,8 +746,34 @@ message AttestationEvent {
 // conversation's text channel. Needs View Channel and Connect there; what
 // the token may publish follows Speak, Video and Share Screen. UNAVAILABLE
 // when this server has no call service.
+//
+// `via` names the server whose call service the device would rather use
+// (empty: this one). The first device to join a call names its server;
+// every later one gets that server, whatever it names. Only a
+// conversation's call goes elsewhere, and only to the home of one of its
+// members; any other `via` names this server. Where the call is
+// on this server the answer is a VoiceToken, as before; where it is on
+// another, a CallTicket for that server (a server that doesn't run calls
+// for others answers as if `via` were empty).
 message JoinVoice {
   uint64 channel = 1;
+  string via = 2;
+}
+
+// A CallTicket for `via`, which the device presents there
+// (RedeemTicket, servers.proto) for its VoiceToken.
+message CallTicketIssued {
+  Signed ticket = 1;
+  string via = 2;
+}
+
+// A device in a call held on another server says it is in the room
+// (`here`), every 60 seconds while it stays, and when it leaves. Whoever
+// hasn't said so for 150 seconds is taken to have left. Only for a call
+// whose JoinVoice answered a CallTicket; NOT_FOUND otherwise.
+message CallPresence {
+  uint64 channel = 1;
+  bool here = 2;
 }
 
 message VoiceToken {

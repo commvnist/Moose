@@ -115,6 +115,20 @@ export type Request =
   /// Starts a group again with the same friends, on this account's home,
   /// in place of `key`, whose server is gone.
   | { op: "restartGroup"; key: string }
+  /// Takes `key` off the list, deleting what each device kept of it: a
+  /// conversation that was replaced, or a group whose server is gone.
+  | { op: "removeConversation"; key: string }
+  /// Moves conversation `key` to `to`, a server one of its members calls
+  /// home: copied there, then followed by every member's app.
+  | { op: "moveConversation"; key: string; to: string }
+  /// Turns the copies of conversation `key` that its members' home servers
+  /// keep on or off, for every member.
+  | { op: "setReplicas"; key: string; on: boolean }
+  /// Turns copies of conversation `key` on the servers of its server's
+  /// network on (naming each of them in its log) or off (naming none).
+  | { op: "setNetworkCopies"; key: string; on: boolean }
+  /// Shows the messages this device kept of `channel` before those shown.
+  | { op: "earlier"; channel: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
   | { op: "removeDevice"; device: string }
   /// What a key change must make: a new password when the account has one.
@@ -229,6 +243,8 @@ export interface View {
   member: boolean;
   /// Was a member and was removed (or left).
   removed: boolean;
+  /// Read from a replica, read-only, while its hub can't be reached.
+  reading: boolean;
   community: {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.
@@ -241,6 +257,10 @@ export interface View {
     bans: { id: string; name?: string | null; reason: string }[];
     /// Hex identities the log holds an invite bound to.
     invited: string[];
+    /// A conversation's members' home servers keep copies of it.
+    replicasOnHomes: boolean;
+    /// The servers its log names to keep copies of it besides members' homes.
+    replicaServers: string[];
     /// This member's permissions across the community.
     permissions: number;
     /// `channel`: one overwrites can change.
@@ -333,6 +353,8 @@ export interface Screen {
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
   ready: number[];
+  /// Channels with messages kept on this device before those shown.
+  earlier: number[];
   inviteLink: string | null;
   /// Offer the owner who just set the server up a test call.
   callCheck: boolean;
@@ -377,6 +399,8 @@ export interface ConversationTab {
   key: string;
   name: string;
   kind: "direct" | "group";
+  /// As `ConversationScreen.replaced`.
+  replaced: boolean;
   unread: boolean;
   /// Its call, while one is under way.
   call: ConversationCall | null;
@@ -408,10 +432,31 @@ export interface ConversationScreen {
   pending: PendingMessage[];
   uploads: UploadChip[];
   ready: number[];
+  /// As `Screen.earlier`.
+  earlier: number[];
   notice: string | null;
   banner: string | null;
-  /// A group whose server has been out of reach for a week.
+  /// Its server has been out of reach for a week, or it was replaced:
+  /// read-only, from what this device kept.
   gone: boolean;
+  /// Another conversation took its place: kept listed until removed.
+  replaced: boolean;
+  /// The server it is on now, by name, and the others it may move to:
+  /// its members' homes.
+  host: string;
+  moveTo: string[];
+  /// Its members' homes but the server it is on: the servers that may
+  /// keep copies of it.
+  homes: string[];
+  /// This account's home keeps a copy of it, read while its server can't
+  /// be reached.
+  keptAtHome: boolean;
+  /// The servers in a network with the server it is on, which can keep
+  /// copies of it once its log names them.
+  network: string[];
+  /// While its server (this name) can't be reached: its history is read
+  /// from the copy this account's home keeps, and nothing can be sent.
+  reading: string | null;
 }
 
 export interface HomeScreen {

@@ -22,6 +22,15 @@ pub enum Purpose {
     Message,
     InboxItem,
     MoveProof,
+    ServerCard,
+    LoadCard,
+    CallTicket,
+    TicketPresentation,
+    PeerRequest,
+    CopyGrant,
+    HubRequest,
+    NetworkList,
+    Reachability,
 }
 
 impl Purpose {
@@ -38,6 +47,15 @@ impl Purpose {
             Purpose::Message => b"comvoip.v1 message",
             Purpose::InboxItem => b"comvoip.v1 inbox-item",
             Purpose::MoveProof => b"comvoip.v1 move-proof",
+            Purpose::ServerCard => b"comvoip.v1 server-card",
+            Purpose::LoadCard => b"comvoip.v1 load-card",
+            Purpose::CallTicket => b"comvoip.v1 call-ticket",
+            Purpose::TicketPresentation => b"comvoip.v1 ticket-presentation",
+            Purpose::PeerRequest => b"comvoip.v1 peer-request",
+            Purpose::CopyGrant => b"comvoip.v1 copy-grant",
+            Purpose::HubRequest => b"comvoip.v1 hub-request",
+            Purpose::NetworkList => b"comvoip.v1 network-list",
+            Purpose::Reachability => b"comvoip.v1 reachability",
         }
     }
 

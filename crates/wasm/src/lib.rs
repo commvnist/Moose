@@ -13,7 +13,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys, Notice, Trust};
+use comvoip_client::{Engine, Event, Intent, Keys, MoveStage, Notice, Trust};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::attachment;
@@ -817,6 +817,189 @@ impl Session {
         Ok(())
     }
 
+    /// Asks this server (a space 0 session) to copy the conversation
+    /// `space` hosted at `from`, whose founding entry's hash is `root`
+    /// (base64url), for a move here; `moveProgress` events say how far it
+    /// got, `moveRefused` why not.
+    pub fn ask_move(
+        &mut self,
+        from: &str,
+        space: &str,
+        root: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        let root: [u8; 32] = unb64(root)?
+            .try_into()
+            .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
+        self.engine.ask_move(from, space, root, now_ms as u64);
+        Ok(())
+    }
+
+    /// Signs and submits the move of this conversation to `domain`, where
+    /// its copy is ready as `space`, made by hand or (`placement`) by
+    /// `hub_choice`: a `moved` event follows once it lands, a
+    /// `moveRefused` one if it doesn't.
+    pub fn move_hub(
+        &mut self,
+        domain: &str,
+        space: &str,
+        placement: bool,
+        now_ms: f64,
+    ) -> Result<bool, JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        let reason = if placement {
+            pb::MoveReason::Placement
+        } else {
+            pb::MoveReason::Manual
+        };
+        Ok(self.engine.move_hub(domain, space, reason, now_ms as u64))
+    }
+
+    /// Whether this device is due to share its round trips with this
+    /// conversation's members: it hasn't in the last hour.
+    pub fn measure_due(&self, now_ms: f64) -> bool {
+        self.engine.measure_due(now_ms as u64)
+    }
+
+    /// Shares this device's round trips, JSON `[[domain, ms], ...]`, to the
+    /// conversation's hub and the servers it may move to, with its members
+    /// (only they can read them).
+    pub fn measure(&mut self, round_trips: &str, now_ms: f64) -> Result<(), JsError> {
+        let round_trips: Vec<(String, u32)> = serde_json::from_str(round_trips).map_err(err)?;
+        self.engine.measure(&round_trips, now_ms as u64);
+        Ok(())
+    }
+
+    /// Of `candidates` (JSON `[domain, ...]`), those placement would move
+    /// the conversation to but for their load cards, as JSON.
+    pub fn hub_contenders(&self, candidates: &str, now_ms: f64) -> Result<String, JsError> {
+        let candidates: Vec<String> = serde_json::from_str(candidates).map_err(err)?;
+        Ok(json!(self.engine.hub_contenders(&candidates, now_ms as u64)).to_string())
+    }
+
+    /// The server this device should move the conversation to now, by the
+    /// verified load cards `loads` (JSON `[{domain, at, cpuSparePct}]`,
+    /// as `load_card` reads them), if it is this device's turn.
+    pub fn hub_choice(
+        &self,
+        candidates: &str,
+        loads: &str,
+        now_ms: f64,
+    ) -> Result<Option<String>, JsError> {
+        let candidates: Vec<String> = serde_json::from_str(candidates).map_err(err)?;
+        let loads: Vec<Value> = serde_json::from_str(loads).map_err(err)?;
+        let loads: Vec<(String, comvoip_core::placement::Load)> = loads
+            .iter()
+            .filter_map(|l| {
+                Some((
+                    l.get("domain")?.as_str()?.to_owned(),
+                    comvoip_core::placement::Load {
+                        at: l.get("at")?.as_u64()?,
+                        cpu_spare_pct: u32::try_from(l.get("cpuSparePct")?.as_u64()?).ok()?,
+                    },
+                ))
+            })
+            .collect();
+        Ok(self.engine.hub_choice(&candidates, &loads, now_ms as u64))
+    }
+
+    /// While reading this conversation's replica at this device's home
+    /// because its hub can't be reached (since `since_ms`, Unix ms, 15
+    /// minutes or more ago): signs and submits the failover to the
+    /// replica, after which a `moved` event follows to it. False when not
+    /// reading a replica as a member, or too soon.
+    pub fn fail_over(&mut self, since_ms: f64, now_ms: f64) -> bool {
+        self.engine.fail_over(since_ms as u64, now_ms as u64)
+    }
+
+    /// Follows this conversation to the hub its log names (a `moved`
+    /// event's `domain` and `space`); open it on that server's connection
+    /// next.
+    pub fn move_to(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        self.engine.move_to(domain, space).map_err(err)
+    }
+
+    /// Asks this server (a space 0 session) to keep a replica of the
+    /// conversation `space` hosted at `from`, whose founding entry's hash
+    /// is `root` (base64url); `replicaProgress` events say how far it got,
+    /// `replicaRefused` why it keeps none.
+    pub fn ask_replica(
+        &mut self,
+        from: &str,
+        space: &str,
+        root: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        let root: [u8; 32] = unb64(root)?
+            .try_into()
+            .map_err(|_| JsError::new("a root hash is 32 bytes"))?;
+        self.engine.ask_replica(from, space, root, now_ms as u64);
+        Ok(())
+    }
+
+    /// Reads this conversation from its replica `space` on `domain` while
+    /// its hub can't be reached, read-only: open it on that server's
+    /// connection next; `back_to_hub` returns.
+    pub fn read_at(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        self.engine.read_at(domain, space).map_err(err)
+    }
+
+    /// Reaches this conversation's hub through this device's home
+    /// `domain`, which keeps its replica `space`, sending as well as
+    /// reading: open it on the home's connection next; `relayEnded` says
+    /// when the relay ends, and `back_to_hub` returns.
+    pub fn relay_through(&mut self, domain: &str, space: &str) -> Result<(), JsError> {
+        let space: u64 = space
+            .parse()
+            .map_err(|_| JsError::new("a space is a decimal number"))?;
+        self.engine.relay_through(domain, space).map_err(err)
+    }
+
+    /// Stops reading a replica, or relaying through the home: send this
+    /// session's frames on the connection it was on, then open it on its
+    /// hub's connection. False when neither.
+    pub fn back_to_hub(&mut self) -> bool {
+        self.engine.back_to_hub()
+    }
+
+    /// Signs the change that turns copies of this conversation on its
+    /// members' homes on or off.
+    pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: f64) -> bool {
+        self.engine.set_replicas_on_homes(on, now_ms as u64)
+    }
+
+    /// Signs the change that adds `add` to the servers keeping copies of
+    /// this conversation and removes `remove` (domains).
+    pub fn set_replica_servers(
+        &mut self,
+        add: Vec<String>,
+        remove: Vec<String>,
+        now_ms: f64,
+    ) -> bool {
+        self.engine
+            .set_replica_servers(&add, &remove, now_ms as u64)
+    }
+
+    /// The founding entry's hash of this session's log (base64url), once
+    /// it has one.
+    pub fn root_hash(&self) -> Option<String> {
+        self.engine.root_hash().map(|r| b64(&r))
+    }
+
     fn make(identity: &str, server: &str, space: &str, intent: &str) -> Result<Session, JsError> {
         let space: u64 = space
             .parse()
@@ -977,10 +1160,12 @@ impl Session {
         Ok(())
     }
 
-    /// Joins `channel`'s call: a `callToken` event follows, then
-    /// `callKeys` events as its group moves.
-    pub fn join_call(&mut self, channel: f64, now_ms: f64) {
-        self.engine.join_call(channel as Id, now_ms as u64);
+    /// Joins `channel`'s call, preferring `via`'s LiveKit (a server's
+    /// name; this server's own for none other): a `callToken` event
+    /// follows, or a `callTicket` to redeem at the server the call is
+    /// held on, then `callKeys` events as its group moves.
+    pub fn join_call(&mut self, channel: f64, via: &str, now_ms: f64) {
+        self.engine.join_call(channel as Id, via, now_ms as u64);
     }
 
     /// LiveKit's participants in the call's room, as the JSON array of
@@ -1219,6 +1404,8 @@ impl Session {
                     .filter(|i| !i.revoked)
                     .filter_map(|i| i.invitee.as_ref().map(hex))
                     .collect::<Vec<_>>(),
+                "replicasOnHomes": c.replicas_on_homes,
+                "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
             })
@@ -1227,6 +1414,7 @@ impl Session {
             "me": hex(&me),
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
+            "reading": self.engine.is_reading(),
             "community": community,
         })
         .to_string()
@@ -1324,6 +1512,58 @@ fn event_json(event: &Event) -> Value {
         Event::SpaceCreated { space } => {
             json!({"type": "spaceCreated", "space": space.to_string()})
         }
+        Event::Moved { domain, space } => {
+            json!({"type": "moved", "domain": domain, "space": space.to_string()})
+        }
+        Event::Superseded { domain, space } => {
+            json!({"type": "superseded", "domain": domain, "space": space.to_string()})
+        }
+        Event::MoveProgress {
+            from,
+            space,
+            stage,
+            to,
+        } => json!({
+            "type": "moveProgress",
+            "from": from,
+            "space": space.to_string(),
+            "stage": match stage {
+                MoveStage::Copying => "copying",
+                MoveStage::Ready => "ready",
+                MoveStage::Moved => "moved",
+            },
+            "to": to.to_string(),
+        }),
+        Event::ReplicaProgress {
+            from,
+            space,
+            stage,
+            to,
+        } => json!({
+            "type": "replicaProgress",
+            "from": from,
+            "space": space.to_string(),
+            "stage": match stage {
+                MoveStage::Copying => "copying",
+                MoveStage::Ready => "ready",
+                MoveStage::Moved => "hub",
+            },
+            "to": to.to_string(),
+        }),
+        Event::RelayEnded { reason } => json!({"type": "relayEnded", "reason": reason}),
+        Event::ReplicaRefused {
+            from,
+            space,
+            message,
+        } => json!({
+            "type": "replicaRefused",
+            "from": from,
+            "space": space.to_string(),
+            "message": message,
+        }),
+        Event::MoveRefused { message, again } => {
+            json!({"type": "moveRefused", "message": message, "again": again})
+        }
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})
         }
@@ -1340,6 +1580,13 @@ fn event_json(event: &Event) -> Value {
             room,
         } => {
             json!({"type": "callToken", "channel": channel, "url": url, "token": token, "room": room})
+        }
+        Event::CallTicket {
+            channel,
+            via,
+            redeem,
+        } => {
+            json!({"type": "callTicket", "channel": channel, "via": via, "redeem": b64(redeem)})
         }
         // Devices as LiveKit names its participants (unpadded base64url);
         // keys likewise.

@@ -35,13 +35,13 @@ or run the `curl … | sudo sh -s -- --update` form of the command above.
 
 By default the server runs `ghcr.io/commvnist/comvoip:latest`, the newest
 build of `main`, and each update moves to it. Each release is also
-published under its version, such as `ghcr.io/commvnist/comvoip:v0.1.0`.
+published under its version, such as `ghcr.io/commvnist/comvoip:v0.2.0`.
 A release's image expects the `compose.yaml` of the same release, so pin
 both: `COMVOIP_IMAGE` names the image, and `COMVOIP_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.1.0/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.1.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.1.0/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.2.0/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.2.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.2.0/deploy sh -s chat.example.org
 ```
 
 The installer keeps `COMVOIP_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
@@ -51,12 +51,16 @@ already installed, or to move to a later release, set `COMVOIP_IMAGE` in
 `.env` already has), then update from that release:
 
 ```sh
-sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.1.0/deploy sh /opt/comvoip/install.sh --update
+sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.2.0/deploy sh /opt/comvoip/install.sh --update
 ```
 
 To follow `main` again, delete the `COMVOIP_IMAGE` line from `.env` and run
 the update command without `COMVOIP_SOURCE`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
+A server updated past 0.1.0 can't move back to 0.1.0: its database no
+longer has a key 0.1.0 needs to store members' key requests. To go back,
+restore the backup of `comvoip_postgres` and `comvoip_media` taken before
+the update, which loses everything written since.
 
 ## Where things live
 
@@ -80,6 +84,157 @@ the disk the database needs. Once the cap is reached, members are told the
 server is out of space for files, and text keeps working. To allow more
 (after adding disk space, say), raise it in `.env` and run the update
 command; the installer keeps the value you set.
+
+## Calls for other servers
+
+A conversation's call can run on the call service of one of its members'
+homes when that is nearer to them than the server hosting the
+conversation. Your server answers such calls only for its own accounts and
+the members of its community, and only for calls another server vouches
+for with its server key; the call's encryption keys still come from its
+callers alone. To keep every call of your server on your own call service
+and run none for other servers, set `COMVOIP_FEDERATED_CALLS=false` in
+`/opt/comvoip/.env` and run the update command.
+
+A member of a conversation can move it to the home server of one of its
+members, for example when the server hosting it is slow for them. Your
+server then copies the conversation, still encrypted, from the server
+hosting it, and serves it once a member signs the move; a conversation
+hosted on your server can move away the same way, and your server keeps
+what it stored of it for a week after it moved. Your server takes a
+conversation only when one of its members has an account on your server,
+one conversation at a time for each such account, and at most a tenth of
+`COMVOIP_MEDIA_MAX_GB` for each conversation, messages and files together.
+It answers other servers only about conversations whose members it is home
+to, or that a member asked it to copy for another server, and a
+conversation moves at most once a week. To keep
+conversations where they were started, set `COMVOIP_HUB_MOVES=false` in
+`/opt/comvoip/.env` and run the update command.
+
+Your server also keeps a copy of each conversation hosted elsewhere that
+one of its accounts is in, still encrypted, kept up to date within
+seconds, so its members still read the conversation's history when the
+server hosting it is down or gone. Each copy is held to the same tenth of
+`COMVOIP_MEDIA_MAX_GB`, at most 500 for each account, and its files count
+towards `COMVOIP_MEDIA_MAX_GB`. A copy is deleted once no member of the
+conversation has an account on your server, or once any member turns
+copies on members' servers off for that conversation; your server can't
+make other servers delete theirs. Copies let your server see who is in
+those conversations and when messages are sent, as the hosting server
+does, but not what they say. To keep no copies, set
+`COMVOIP_REPLICAS=false` in `/opt/comvoip/.env` and run the update
+command: the copies your server holds are then deleted.
+
+When the server hosting a conversation has been out of reach from your
+server for 15 minutes, a member at home on your server can take the
+conversation over to your server's copy, so its members can send again:
+your server then hosts it, as after a move. Such a takeover counts as the
+conversation's move for the week, unless most members signed that they
+couldn't reach the old server either. Within a week of the conversation's
+last move, your server takes it over only when the home servers of all
+its other members can't reach the old server either: it asks each, for
+at most 5 seconds, and one that doesn't answer counts as cut off too. Your server then tells the old
+server, and every server keeping a copy, until each answers. If the old
+server was only cut off and took changes meanwhile, the takeover still
+wins, unless the member who signed it was removed on the old server's
+side or that side moved the conversation itself; the side that loses
+stops taking writes, its members' apps move to the side that won, and
+copies that took the losing side are deleted and copied again. Until a
+member's app carries over what the losing side removed (members kicked
+or banned, permissions taken), the side that won holds members to it.
+An old server that can still be reached refuses a takeover within a
+week of the conversation's last move, unless most members signed or no
+other member reached it meanwhile (by sending it something, or by their
+home server keeping its copy up to date from it), and one by a member
+who sent it something after they reported it out of reach. Your server
+then gives way to the old server, as when the old server's side wins:
+it stops taking writes there, its members' apps move back to the old
+server and send their texts again, and copies that took the takeover are
+deleted and copied again. A copy your server keeps of a conversation whose server it can
+still reach stays with that server when told of a takeover, and follows
+it only once that server takes it or can't be reached. Your server
+answers about a takeover only to servers that
+conversation's log names. To take no conversations over, set `COMVOIP_FAILOVER=false` in
+`/opt/comvoip/.env` and run the update command; your server still settles
+takeovers made elsewhere, and members can still move conversations by
+hand.
+
+For the conversations it keeps a copy of, your server also passes its
+accounts' traffic on to the server hosting each one, so their apps need
+one connection, to your server, rather than one to every server their
+conversations are on. Each request is signed by the member's device for
+the hosting server, which checks it as if the device had connected
+directly, so your server can't make or repeat a request its members
+didn't; it sees what the hosting server would see of them (who sends
+when, and how much), not what they say. In the same way, the servers
+your members are at home on pass their traffic on to the conversations
+your server hosts, at up to 20 requests a second for each device and up
+to 10,000 open conversations for each of those servers at once, in each
+server process (past that, their apps connect directly). Files and calls
+still go to the hosting server directly. To have apps connect
+to every conversation's server themselves, and to take no traffic
+passed on by other servers, set `COMVOIP_RELAY=false` in
+`/opt/comvoip/.env` and run the update command.
+
+Apps move a conversation by themselves to the server nearest its members
+once it has been clearly nearer for a day, among the servers that would
+take it. Your server publishes how busy it is at
+`/.well-known/comvoip/load` (the share of CPU it left unused over the last
+minute, signed with its server key), and apps pass it over while it has
+less than a tenth spare.
+
+Your server can also host conversations for people who aren't at home on
+it but all belong to its community, so that members who share your
+community can talk through your server when it is the nearest for all of
+them. This costs your server bandwidth and storage for people it isn't
+home to, so it is off unless you set `COMVOIP_HOST_FOR_MEMBERS=true` in
+`/opt/comvoip/.env` and run the update command. Each such conversation
+counts against the member who asked for it as one of the 500
+conversations an account may keep, one copy at a time, within the same
+size bounds.
+
+## Server networks
+
+Servers can join into a network so that each keeps copies of the others'
+conversations, still encrypted, and their history outlives any one of
+them. One server keeps the network's list. Its operator lists the other
+servers in `/opt/comvoip/.env`, comma-separated, and runs the update
+command:
+
+```sh
+COMVOIP_NETWORK_SERVERS=friend.example.net,other.example.com
+```
+
+then prints the network's invite and sends it to the other operators:
+
+```sh
+cd /opt/comvoip && sudo docker compose exec comvoipd comvoipd network-invite
+```
+
+Each other operator pastes the invite into their own `.env` and runs the
+update command:
+
+```sh
+COMVOIP_NETWORK=comvoip-network:…#chat.example.org
+```
+
+A server is in the network while the keeping server lists it and its own
+`.env` names the invite; servers notice a change within the hour. Members
+of a conversation hosted on a server in a network then see "Keep copies on
+chat.example.org's network" (naming that server) under the conversation's
+server: any member turns it on, which names the network's servers in the
+conversation's signed log, and each of them copies it within a minute and
+keeps it up to date, as a member's home does (the same bounds, at most 500
+for each server hosting them). Any member can turn it off again ("Stop keeping copies on the
+network"), and those servers then delete their copies. They see who is in
+those conversations and when messages are sent, as the hosting server
+does, but not what they say.
+
+To leave a network, remove `COMVOIP_NETWORK` (or, on the keeping server,
+the server from `COMVOIP_NETWORK_SERVERS`) and run the update command: the
+copies kept for the network are deleted within about 70 minutes. Your server
+can't make other servers delete theirs. A server keeps no copies for its
+network while `COMVOIP_REPLICAS=false`.
 
 ## More capacity
 

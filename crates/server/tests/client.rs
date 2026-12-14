@@ -116,12 +116,20 @@ struct Double {
     held: Vec<Vec<u8>>,
     /// New log entries are never announced.
     drop_entry_events: bool,
+    /// The texts and log entries the home relays from the hub arrive
+    /// altered, as a home that tampers with them would pass them on.
+    alter_relayed: bool,
 }
 
 impl Double {
     /// The frame the device gets instead of `bytes`, if any.
     fn incoming(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let mut frame = pb::ServerFrame::decode(bytes).unwrap();
+        if let Some(Frame::FromHub(inner)) = &mut frame.frame
+            && self.alter_relayed
+        {
+            *inner = altered(inner);
+        }
         let hidden = |e: &Signed| {
             let (entry, _) = comvoip_core::community::open_entry(e).unwrap();
             self.hide_from.is_some_and(|from| entry.sequence >= from)
@@ -161,6 +169,38 @@ impl Double {
         }
         Some(frame.encode_to_vec())
     }
+}
+
+/// A frame from the hub with each text's envelope and each log entry's
+/// signature changed in their last byte.
+fn altered(bytes: &[u8]) -> Vec<u8> {
+    let flip = |bytes: &mut Vec<u8>| {
+        if let Some(last) = bytes.last_mut() {
+            *last ^= 1;
+        }
+    };
+    let mut frame = pb::ServerFrame::decode(bytes).unwrap();
+    match &mut frame.frame {
+        Some(Frame::Event(pb::Event { event: Some(e) })) => match e {
+            pb::event::Event::EntryAppended(entry) => flip(&mut entry.signature),
+            pb::event::Event::Message(m) if !m.control => flip(&mut m.envelope),
+            _ => {}
+        },
+        Some(Frame::Response(pb::Response {
+            result: Some(reply),
+            ..
+        })) => match reply {
+            Reply::Entries(e) => e.entries.iter_mut().for_each(|x| flip(&mut x.signature)),
+            Reply::Messages(page) => page
+                .messages
+                .iter_mut()
+                .filter(|m| !m.control)
+                .for_each(|m| flip(&mut m.envelope)),
+            _ => {}
+        },
+        _ => {}
+    }
+    frame.encode_to_vec()
 }
 
 fn keys_for(person: &Person, device: &SigningKey, document: Signed) -> Keys {
@@ -3379,6 +3419,11 @@ impl Peer {
 /// conversation inviting Bob, who is no member of the community; both
 /// reach its channel. Returns the space and the channel.
 async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64) {
+    group_conversation_with(&Person::new()).await
+}
+
+/// As [`group_conversation`], with `bob` as Bob.
+async fn group_conversation_with(bob: &Person) -> (TestServer, Person, Peer, u64, Peer, u64, u64) {
     let (server, owner, mut owner_peer, general) = set_up().await;
     make_home_account(&server, &owner, "owner").await;
     let now = owner_peer.clock();
@@ -3389,7 +3434,6 @@ async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64)
     else {
         unreachable!()
     };
-    let bob = Person::new();
     let start = Intent::Start {
         kind: pb::SpaceKind::Group,
         name: "chat".into(),
@@ -3402,11 +3446,11 @@ async fn group_conversation() -> (TestServer, Person, Peer, u64, Peer, u64, u64)
     else {
         unreachable!()
     };
-    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    let mut bob_peer = Peer::of(&server, bob, Intent::SignIn).await;
     let join = Intent::Join {
         invite_code: b"for-bob".to_vec(),
     };
-    bob_peer.open(&bob, space, join);
+    bob_peer.open(bob, space, join);
     let ready = Event::ChannelReady { channel: chat };
     alongside(&mut owner_peer, bob_peer.until_in(space, |e| *e == ready)).await;
     (server, owner, owner_peer, general, bob_peer, space, chat)
@@ -3589,7 +3633,7 @@ impl Peer {
 
     /// Joins the call and waits for its token.
     async fn join_call(&mut self, channel: u64) {
-        self.engine.join_call(channel, self.clock());
+        self.engine.join_call(channel, "", self.clock());
         self.until(|e| matches!(e, Event::CallToken { channel: c, .. } if *c == channel))
             .await;
     }
@@ -4771,4 +4815,665 @@ async fn a_slow_answer_for_the_log_is_waited_for_not_taken_for_hiding() {
         "{:?}",
         bob_peer.events
     );
+}
+
+// -- Moving a conversation to another server ----------------------------------
+
+const HOME_A: &str = "a.example";
+const HOME_B: &str = "b.example";
+
+impl Peer {
+    /// Signs `person` in at `server`, named `domain`, with a document
+    /// giving `address`.
+    async fn at(server: &TestServer, domain: &str, person: &Person, address: &str) -> Self {
+        let keys = keys_for(person, &person.device, person.document_at(address, 1));
+        let engine = Engine::new(keys, domain, Intent::SignIn).unwrap();
+        Self::connect_engine(server, engine, Double::default()).await
+    }
+
+    /// Opens `space` on this connection, to `domain`, for `person` with
+    /// the document giving `address`.
+    fn open_at(
+        &mut self,
+        domain: &str,
+        person: &Person,
+        address: &str,
+        space: u64,
+        intent: Intent,
+    ) {
+        let keys = keys_for(person, &person.device, person.document_at(address, 1));
+        let mut engine = Engine::in_space(keys, domain, space, intent).unwrap();
+        engine.open_space(self.clock());
+        self.spaces.push(engine);
+    }
+
+    /// Takes `space`'s engine off this connection.
+    fn take_space(&mut self, space: u64) -> Engine {
+        let i = self
+            .spaces
+            .iter()
+            .position(|e| e.space() == space)
+            .unwrap_or_else(|| panic!("space {space} not opened"));
+        self.space_events.retain(|(s, _)| *s != space);
+        self.spaces.remove(i)
+    }
+
+    /// Follows a conversation that moved to `domain` as `space`: its
+    /// engine `engine`, moved there, opened on this connection.
+    async fn follow(&mut self, mut engine: Engine, domain: &str, space: u64) {
+        engine.move_to(domain, space).unwrap();
+        engine.open_space(self.clock());
+        self.spaces.push(engine);
+        self.until_in(space, |e| *e == Event::SignedIn { member: true })
+            .await;
+    }
+
+    /// Asks this server for a copy of `space` at `from` until it is
+    /// complete; its space here.
+    async fn copy_ready(&mut self, from: &str, space: u64, root: [u8; 32]) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = self.clock();
+            self.engine.ask_move(from, space, root, now);
+            let progress = self
+                .until(|e| matches!(e, Event::MoveProgress { .. } | Event::MoveRefused { .. }))
+                .await;
+            match progress {
+                Event::MoveProgress {
+                    stage: comvoip_client::MoveStage::Ready,
+                    to,
+                    ..
+                } => return to,
+                Event::MoveProgress { .. } => {}
+                other => panic!("the copy was refused: {other:?}"),
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no copy in 30 s");
+            self.run_for(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Asks this server, the device's home, to keep a replica of `space`
+    /// at `from` until it is complete; its space here.
+    async fn replica_ready(&mut self, from: &str, space: u64, root: [u8; 32]) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = self.clock();
+            self.engine.ask_replica(from, space, root, now);
+            let progress = self
+                .until(|e| {
+                    matches!(
+                        e,
+                        Event::ReplicaProgress { .. } | Event::ReplicaRefused { .. }
+                    )
+                })
+                .await;
+            match progress {
+                Event::ReplicaProgress {
+                    stage: comvoip_client::MoveStage::Ready,
+                    to,
+                    ..
+                } => return to,
+                Event::ReplicaProgress { .. } => {}
+                refused => panic!("{refused:?}"),
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no replica in 30 s");
+            self.run_for(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+/// Alice, homed at a.example, starts a direct conversation there with
+/// Bob, homed at b.example; both reach its channel through their engines
+/// on a.example. Returns both servers, both people and peers, the space
+/// and the channel.
+async fn conversation_across_homes() -> (Vec<TestServer>, Person, Peer, Person, Peer, u64, u64) {
+    let all = servers(&[HOME_A, HOME_B]).await;
+    let a = &all[0];
+    let alice = Person::new();
+    let mut alice_a = Peer::at(a, HOME_A, &alice, "alice@a.example").await;
+    make_home_account(a, &alice, "alice").await;
+    let now = alice_a.clock();
+    alice_a.engine.create_space(pb::SpaceKind::Direct, now);
+    let Event::SpaceCreated { space } = alice_a
+        .until(|e| matches!(e, Event::SpaceCreated { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let bob = Person::new();
+    let start = Intent::Start {
+        kind: pb::SpaceKind::Direct,
+        name: "chat".into(),
+        invitees: vec![(bob.id(), b"for-bob".to_vec())],
+    };
+    alice_a.open_at(HOME_A, &alice, "alice@a.example", space, start);
+    let Event::ChannelReady { channel: chat } = alice_a
+        .until_in(space, |e| matches!(e, Event::ChannelReady { .. }))
+        .await
+    else {
+        unreachable!()
+    };
+    let mut bob_a = Peer::at(a, HOME_A, &bob, "bob@b.example").await;
+    let join = Intent::Join {
+        invite_code: b"for-bob".to_vec(),
+    };
+    bob_a.open_at(HOME_A, &bob, "bob@b.example", space, join);
+    let ready = Event::ChannelReady { channel: chat };
+    alongside(&mut alice_a, bob_a.until_in(space, |e| *e == ready)).await;
+    (all, alice, alice_a, bob, bob_a, space, chat)
+}
+
+/// Bob moves the conversation to his home: both members follow it there
+/// and keep its history and membership, the next message goes through the
+/// new hub, and a device that was away follows it from the old hub's log;
+/// a copied message altered at the new hub is shown to no one.
+#[tokio::test]
+async fn a_conversation_moved_to_a_members_home_keeps_its_history_and_members() {
+    let (all, alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across_homes().await;
+    let b = &all[1];
+    // Bob's state now, as a device of his that goes away would keep it.
+    let away = bob_a.in_space(space).snapshot();
+    for body in ["before one", "before two"] {
+        let now = alice_a.clock();
+        alice_a.in_space(space).send_text(chat, body, now);
+        alongside(&mut alice_a, bob_a.text_in(space, chat, body)).await;
+    }
+    let before = bob_a.in_space(space).log().len();
+
+    let mut bob_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
+    make_home_account(b, &bob, "bob").await;
+    let root = bob_a.in_space(space).root_hash().unwrap();
+    let to = bob_b.copy_ready(HOME_A, space, root).await;
+    let now = bob_a.clock();
+    assert!(
+        bob_a
+            .in_space(space)
+            .move_hub(HOME_B, to, pb::MoveReason::Manual, now)
+    );
+    let moved = Event::Moved {
+        domain: HOME_B.into(),
+        space: to,
+    };
+    bob_a.until_in(space, |e| *e == moved).await;
+    alongside(&mut bob_a, alice_a.until_in(space, |e| *e == moved)).await;
+
+    // Both follow it to b.example, as members with the whole log.
+    let engine = bob_a.take_space(space);
+    bob_b.follow(engine, HOME_B, to).await;
+    let mut alice_b = Peer::at(b, HOME_B, &alice, "alice@a.example").await;
+    let engine = alice_a.take_space(space);
+    alongside(&mut bob_b, alice_b.follow(engine, HOME_B, to)).await;
+    let c = bob_b.in_space(to).community().unwrap();
+    assert_eq!(c.members.len(), 2);
+    assert_eq!(bob_b.in_space(to).log().len(), before + 1);
+
+    // The next message goes through the new hub.
+    let now = alice_b.clock();
+    alice_b.in_space(to).send_text(chat, "after", now);
+    alongside(&mut alice_b, bob_b.text_in(to, chat, "after")).await;
+
+    // At the new hub, the first copied message is altered.
+    let first: i64 =
+        sqlx::query_scalar("SELECT min(id) FROM messages WHERE space = $1 AND NOT control")
+            .bind(to as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE messages SET envelope = set_byte(envelope, length(envelope) - 1,
+           get_byte(envelope, length(envelope) - 1) # 1) WHERE space = $1 AND id = $2",
+    )
+    .bind(to as i64)
+    .bind(first)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+
+    // Bob's device that was away comes back to the old hub, whose log
+    // sends it on; at the new hub it reads what it missed, but for the
+    // altered copy.
+    let a = &all[0];
+    let mut back = Peer::at(a, HOME_A, &bob, "bob@b.example").await;
+    let mut engine = Engine::restore(&away, HOME_A).unwrap();
+    engine.open_space(back.clock());
+    back.spaces.push(engine);
+    back.until_in(space, |e| *e == moved).await;
+    let engine = back.take_space(space);
+    let mut back_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
+    back_b.follow(engine, HOME_B, to).await;
+    back_b.text_in(to, chat, "before two").await;
+    back_b.text_in(to, chat, "after").await;
+    back_b.run_for(Duration::from_secs(1)).await;
+    assert!(
+        !back_b
+            .space_events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Message(m) if m.text == "before one")),
+        "an altered copy is shown to no one"
+    );
+}
+
+/// A move entry signed by a server's key, or by a member already removed
+/// naming the head from before their removal, is followed by no engine.
+#[tokio::test]
+async fn a_move_signed_by_anyone_but_a_member_is_followed_by_no_one() {
+    let bob = Person::new();
+    let (_server, _owner, mut owner_peer, _general, _bob_peer, space, _chat) =
+        group_conversation_with(&bob).await;
+    let before_kick = owner_peer
+        .in_space(space)
+        .community()
+        .unwrap()
+        .head_sequence;
+    let now = owner_peer.clock();
+    let kick = Change::Kick(pb::Kick {
+        member: bob.id().to_vec(),
+    });
+    assert!(owner_peer.in_space(space).change(kick, now));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while owner_peer
+        .in_space(space)
+        .community()
+        .unwrap()
+        .is_member(&bob.id())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Bob not removed in 20 s"
+        );
+        owner_peer.run_for(Duration::from_millis(100)).await;
+    }
+    let c = owner_peer.in_space(space).community().unwrap().clone();
+    let forged = |author: &SigningKey, base: u64| {
+        let entry = sign_entry(
+            author,
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            now / 1000,
+            Change::HubMove(pb::HubMove {
+                space: 9,
+                to_domain: "elsewhere.example".into(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence: base,
+                reachability: vec![],
+            }),
+        );
+        pb::ServerFrame {
+            space,
+            frame: Some(Frame::Event(pb::Event {
+                event: Some(pb::event::Event::EntryAppended(entry)),
+            })),
+        }
+        .encode_to_vec()
+    };
+    let server_key = SigningKey::generate();
+    for frame in [
+        forged(&server_key, c.head_sequence),
+        forged(&bob.identity, before_kick),
+    ] {
+        let now = owner_peer.clock();
+        owner_peer.in_space(space).receive(&frame, now).unwrap();
+    }
+    owner_peer.run_for(Duration::from_millis(300)).await;
+    assert!(
+        !owner_peer
+            .space_events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Moved { .. })),
+        "no forged move is followed"
+    );
+    let after = owner_peer.in_space(space).community().unwrap();
+    assert_eq!(after.hub, None);
+    assert_eq!(after.head_sequence, c.head_sequence);
+}
+
+// -- Replicas ---------------------------------------------------------------------
+
+/// Bob's device misses two texts of a conversation hosted at a.example;
+/// his home, b.example, keeps a replica, altered there in one of them.
+/// Once a.example stops, Bob reads through his home: the text left alone
+/// shows, the altered one never does, and nothing can be sent.
+#[tokio::test]
+async fn history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it() {
+    let (mut all, _alice, mut alice_a, bob, mut bob_a, space, chat) =
+        conversation_across_homes().await;
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "one", now);
+    alongside(&mut alice_a, bob_a.text_in(space, chat, "one")).await;
+
+    // Bob's device goes away before the next two.
+    let mut engine = bob_a.take_space(space);
+    drop(bob_a);
+    let mut sent = Vec::new();
+    for body in ["two", "three"] {
+        let now = alice_a.clock();
+        alice_a.in_space(space).send_text(chat, body, now);
+        sent.push(alice_a.text_in(space, chat, body).await.id);
+    }
+
+    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
+    make_home_account(&all[1], &bob, "bob").await;
+    let root = engine.root_hash().unwrap();
+    let replica = bob_b.replica_ready(HOME_A, space, root).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let held: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+        )
+        .bind(replica as i64)
+        .bind(sent[1] as i64)
+        .fetch_one(&all[1].pool)
+        .await
+        .unwrap();
+        if held {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replica didn't follow"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    sqlx::query(
+        "UPDATE messages SET envelope = set_byte(envelope, length(envelope) - 1,
+           get_byte(envelope, length(envelope) - 1) # 1) WHERE space = $1 AND id = $2",
+    )
+    .bind(replica as i64)
+    .bind(sent[1] as i64)
+    .execute(&all[1].pool)
+    .await
+    .unwrap();
+    let _ = all[0].stop.take().unwrap().send(());
+    all[0].task.abort();
+
+    engine.read_at(HOME_B, replica).unwrap();
+    engine.open_space(bob_b.clock());
+    bob_b.spaces.push(engine);
+    let two = bob_b.text_in(replica, chat, "two").await;
+    assert!(two.history && two.id == sent[0], "{two:?}");
+    bob_b.run_for(Duration::from_secs(1)).await;
+    let texts: Vec<&str> = bob_b
+        .space_events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::Message(m) => Some(m.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.is_empty(),
+        "only what its group opens shows: {texts:?}"
+    );
+
+    let now = bob_b.clock();
+    bob_b.in_space(replica).send_text(chat, "hello?", now);
+    let failed = bob_b
+        .until_in(replica, |e| matches!(e, Event::Failed { .. }))
+        .await;
+    assert!(
+        matches!(&failed, Event::Failed { message, .. } if message.contains("can't be reached")),
+        "{failed:?}"
+    );
+    // A change, too, fails at once rather than going unanswered.
+    bob_b.space_events.clear();
+    let now = bob_b.clock();
+    let off = Change::ReplicaSet(pb::ReplicaSet {
+        add: vec![],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    assert!(!bob_b.in_space(replica).change(off, now));
+    let failed = bob_b
+        .until_in(replica, |e| matches!(e, Event::Failed { .. }))
+        .await;
+    assert!(
+        matches!(&failed, Event::Failed { message, .. } if message.contains("can't be reached")),
+        "{failed:?}"
+    );
+}
+
+// -- Relaying through the home ----------------------------------------------------
+
+/// Bob's device reaches a conversation hosted at a.example through his
+/// home, b.example, alone: texts and changes go both ways. What the home
+/// passes on is checked as if from the hub: texts and entries it alters
+/// are shown and taken by no one, and the relay goes on.
+#[tokio::test]
+async fn a_conversation_reached_through_the_home_is_checked_as_from_the_hub() {
+    let (all, _alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across_homes().await;
+    let mut engine = bob_a.take_space(space);
+    drop(bob_a);
+    let mut bob_b = Peer::at(&all[1], HOME_B, &bob, "bob@b.example").await;
+    make_home_account(&all[1], &bob, "bob").await;
+    let root = engine.root_hash().unwrap();
+    let replica = bob_b.replica_ready(HOME_A, space, root).await;
+    engine.relay_through(HOME_B, replica).unwrap();
+    engine.open_space(bob_b.clock());
+    bob_b.spaces.push(engine);
+    bob_b
+        .until_in(replica, |e| *e == Event::SignedIn { member: true })
+        .await;
+
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "one", now);
+    alongside(&mut alice_a, bob_b.text_in(replica, chat, "one")).await;
+    let now = bob_b.clock();
+    bob_b.in_space(replica).send_text(chat, "hi", now);
+    bob_b.text_in(replica, chat, "hi").await;
+    alongside(&mut bob_b, alice_a.text_in(space, chat, "hi")).await;
+
+    // The home alters what it passes on.
+    bob_b.double.alter_relayed = true;
+    let held = bob_b.in_space(replica).log().len();
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "two", now);
+    alice_a.text_in(space, chat, "two").await;
+    let now = alice_a.clock();
+    assert!(alice_a.in_space(space).change(invite(b"later"), now));
+    let grown = held + 1;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while alice_a.in_space(space).log().len() < grown {
+        assert!(tokio::time::Instant::now() < deadline, "no invite in 20 s");
+        alice_a.run_for(Duration::from_millis(100)).await;
+    }
+    bob_b.run_for(Duration::from_secs(2)).await;
+    assert_eq!(bob_b.in_space(replica).log().len(), held);
+    assert!(
+        !bob_b
+            .space_events
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Message(m) if m.text == "two")),
+        "an altered text is shown to no one"
+    );
+
+    // Passed on as the hub sent it, the next text and the entry are taken.
+    bob_b.double.alter_relayed = false;
+    let now = alice_a.clock();
+    alice_a.in_space(space).send_text(chat, "three", now);
+    alongside(&mut alice_a, bob_b.text_in(replica, chat, "three")).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while bob_b.in_space(replica).log().len() < grown {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the entry not taken in 20 s"
+        );
+        bob_b.run_for(Duration::from_millis(100)).await;
+    }
+    assert_eq!(bob_b.in_space(replica).log(), alice_a.in_space(space).log());
+}
+
+/// A device that reaches the conversation through its home weighs the
+/// same contenders as on its own connection to the hub.
+#[tokio::test]
+async fn placement_weighs_the_hub_not_the_home_while_relayed() {
+    let (_all, _alice, mut alice_a, _bob, mut bob_a, space, _chat) =
+        conversation_across_homes().await;
+    let candidates = vec![HOME_B.to_string()];
+    let start = alice_a.clock();
+    let hours = 25;
+    for hours_ago in (0..=hours).rev() {
+        let at = start - hours_ago * 3_600_000;
+        alice_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 150), (HOME_B.into(), 20)], at);
+        bob_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 160), (HOME_B.into(), 30)], at);
+    }
+    let both = 2 * (hours as usize + 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while measurements_kept(bob_a.in_space(space)) < both {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "measurements not shared within 20 s"
+        );
+        alice_a.run_for(Duration::from_millis(100)).await;
+        bob_a.run_for(Duration::from_millis(100)).await;
+    }
+    let now = bob_a.clock();
+    let mut engine = bob_a.take_space(space);
+    engine.relay_through(HOME_B, 1).unwrap();
+    assert_eq!(engine.hub_contenders(&candidates, now), candidates);
+}
+
+// -- Placing a conversation by its members' round trips -------------------------
+
+/// The round trips `engine` keeps, its own and other devices' alike.
+fn measurements_kept(engine: &Engine) -> usize {
+    pb::ClientState::decode(engine.snapshot().as_slice())
+        .unwrap()
+        .measurements
+        .len()
+}
+
+/// `server`'s load card, named `domain`, checked against its server key
+/// and its clock.
+async fn load_card(server: &TestServer, domain: &str) -> pb::LoadCard {
+    let body = reqwest::get(format!("http://{}/.well-known/comvoip/load", server.addr))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let signed = pb::Signed::decode(body).unwrap();
+    let card = server
+        .app
+        .server
+        .public()
+        .verify(comvoip_core::keys::Purpose::LoadCard, &signed)
+        .expect("signed by the server key");
+    let card = pb::LoadCard::decode(card).unwrap();
+    assert_eq!(card.domain, domain);
+    assert!(
+        card.at.abs_diff(now_ms() / 1000) <= comvoip_core::placement::CARD_FRESH,
+        "{card:?}"
+    );
+    card
+}
+
+/// Alice's and Bob's devices share a day of round trips by which Bob's
+/// home, b.example, is far nearer than a.example, which hosts their
+/// conversation. Each takes the other's, both name b.example, and the one
+/// whose turn it is moves the conversation there for placement, after
+/// reading b.example's load card; both follow it.
+#[tokio::test]
+async fn round_trips_favouring_another_server_for_a_day_move_the_conversation_there() {
+    let (all, alice, mut alice_a, bob, mut bob_a, space, _chat) = conversation_across_homes().await;
+    let b = &all[1];
+    let bob_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
+    make_home_account(b, &bob, "bob").await;
+    let candidates = vec![HOME_B.to_string()];
+    // Bob's state now, as a device of his that is away would keep it.
+    let away = bob_a.in_space(space).snapshot();
+    let start = alice_a.clock();
+    let hours = 25;
+    for hours_ago in (0..=hours).rev() {
+        let at = start - hours_ago * 3_600_000;
+        alice_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 150), (HOME_B.into(), 20)], at);
+        bob_a
+            .in_space(space)
+            .measure(&[(HOME_A.into(), 160), (HOME_B.into(), 30)], at);
+    }
+    let both = 2 * (hours as usize + 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while measurements_kept(alice_a.in_space(space)) < both
+        || measurements_kept(bob_a.in_space(space)) < both
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "measurements not shared within 20 s"
+        );
+        alice_a.run_for(Duration::from_millis(100)).await;
+        bob_a.run_for(Duration::from_millis(100)).await;
+    }
+    // The device that was away reads what it missed from the history.
+    let mut back = Peer::at(&all[0], HOME_A, &bob, "bob@b.example").await;
+    let mut engine = Engine::restore(&away, HOME_A).unwrap();
+    engine.open_space(back.clock());
+    back.spaces.push(engine);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while measurements_kept(back.in_space(space)) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no measurement read from the history within 20 s"
+        );
+        back.run_for(Duration::from_millis(100)).await;
+    }
+    drop(back);
+
+    // The test process runs every test at once, so the CPU its card gives
+    // says nothing of b.example's: the card counts as having room.
+    let card = load_card(b, HOME_B).await;
+    let loads = [(
+        HOME_B.to_string(),
+        comvoip_core::placement::Load {
+            at: card.at,
+            cpu_spare_pct: 100,
+        },
+    )];
+    let now = alice_a.clock();
+    for peer in [&mut alice_a, &mut bob_a] {
+        assert_eq!(
+            peer.in_space(space).hub_contenders(&candidates, now),
+            candidates
+        );
+    }
+    let alice_turn = alice_a.in_space(space).hub_choice(&candidates, &loads, now);
+    let bob_turn = bob_a.in_space(space).hub_choice(&candidates, &loads, now);
+    assert_eq!(
+        [alice_turn.clone(), bob_turn.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        candidates,
+        "one device's turn"
+    );
+    let (mover, follower, mut mover_b) = if alice_turn.is_some() {
+        let alice_b = Peer::at(b, HOME_B, &alice, "alice@a.example").await;
+        (&mut alice_a, &mut bob_a, alice_b)
+    } else {
+        (&mut bob_a, &mut alice_a, bob_b)
+    };
+    let root = mover.in_space(space).root_hash().unwrap();
+    let to = mover_b.copy_ready(HOME_A, space, root).await;
+    let now = mover.clock();
+    assert!(
+        mover
+            .in_space(space)
+            .move_hub(HOME_B, to, pb::MoveReason::Placement, now)
+    );
+    let moved = Event::Moved {
+        domain: HOME_B.into(),
+        space: to,
+    };
+    mover.until_in(space, |e| *e == moved).await;
+    alongside(mover, follower.until_in(space, |e| *e == moved)).await;
+    let entry = follower.in_space(space).log().last().unwrap().clone();
+    let entry = pb::CommunityEntry::decode(entry.body.as_slice()).unwrap();
+    let Some(Change::HubMove(m)) = entry.change else {
+        panic!("the last entry is {entry:?}");
+    };
+    assert_eq!(m.reason, pb::MoveReason::Placement as i32);
 }

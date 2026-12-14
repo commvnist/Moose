@@ -64,7 +64,7 @@ pub struct Media {
 }
 
 /// A blob id from its hex form in a path.
-fn blob_id(hex: &str) -> Option<[u8; 16]> {
+pub(crate) fn blob_id(hex: &str) -> Option<[u8; 16]> {
     if hex.len() != 32 {
         return None;
     }
@@ -521,6 +521,129 @@ impl Media {
             }
             Err(e) => internal(e),
         }
+    }
+
+    /// Serves a blob's sealed bytes, whole, to a server copying space
+    /// `space`: only a complete blob a stored message of that space names.
+    pub async fn serve_copy(&self, space: u64, id: [u8; 16]) -> Response {
+        let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
+        let served: Result<Option<bool>, _> = sqlx::query_scalar(
+            "SELECT true FROM blobs WHERE id = $1 AND space = $2
+               AND complete AND NOT doomed AND message IS NOT NULL",
+        )
+        .bind(id.as_slice())
+        .bind(i(space))
+        .fetch_optional(&self.pool)
+        .await;
+        match served {
+            Ok(Some(true)) => {}
+            Ok(_) => return not_found(),
+            Err(e) => return internal(e),
+        }
+        let served = tower_http::services::ServeFile::new(self.path(&id))
+            .try_call(Request::new(Body::empty()))
+            .await;
+        match served {
+            Ok(response) if response.status() == StatusCode::OK => {
+                let mut response = response.map(Body::new);
+                let h = response.headers_mut();
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                h.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/octet-stream"),
+                );
+                h.remove(header::LAST_MODIFIED);
+                response
+            }
+            Ok(_) => not_found(),
+            Err(e) => internal(e),
+        }
+    }
+
+    /// The largest sealed file this server takes.
+    pub fn max_sealed(&self) -> u64 {
+        self.max_sealed
+    }
+
+    /// Keeps a copy of a file one of a moving conversation's messages
+    /// carries, as its hub stored it, counted against the media cap. A
+    /// file already here stays as it is; if the copy of this conversation
+    /// that moved away from here holds it, it passes to `space`, which is
+    /// served while that one is kept only for its log and purged a week
+    /// after its move. `Ok(false)` when the cap is full.
+    pub async fn store_copy(
+        &self,
+        space: u64,
+        blob: &pb::PeerBlob,
+        bytes: &[u8],
+    ) -> Result<bool, ServerError> {
+        let part = self.part(&blob.id);
+        tokio::fs::write(&part, bytes).await?;
+        let stored = async {
+            let mut tx = self.pool.begin().await?;
+            let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
+                .fetch_one(&mut *tx)
+                .await?;
+            if (used as u64).saturating_add(blob.size) > self.cap {
+                tracing::warn!(
+                    used,
+                    cap = self.cap,
+                    "a moving conversation's file was refused: the media cap is full"
+                );
+                return Ok(false);
+            }
+            // No upload token: a copy is complete, and never uploaded to.
+            // `inserted` is false for a file passed on from the copy that
+            // moved away (the same conversation: its founding entry is the
+            // one this copy was asked for), or left behind by this
+            // conversation's earlier copy, deleted since (its message gone,
+            // its space this one or no longer here), and no row comes back
+            // for one already here otherwise: a file whose message went in
+            // another conversation is never attached again.
+            let inserted: Option<bool> = sqlx::query_scalar(
+                "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                   read_hash, complete, message, attached_at, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, true, $8, $9, $10)
+                 ON CONFLICT (id) DO UPDATE SET space = EXCLUDED.space, channel = EXCLUDED.channel,
+                   message = EXCLUDED.message, attached_at = EXCLUDED.attached_at
+                 WHERE blobs.size = EXCLUDED.size
+                   AND blobs.read_hash = EXCLUDED.read_hash
+                   AND blobs.complete AND NOT blobs.removed AND NOT blobs.doomed
+                   AND ((blobs.message IS NULL AND (blobs.space = EXCLUDED.space
+                     OR NOT EXISTS (SELECT 1 FROM spaces WHERE id = blobs.space)))
+                   OR (blobs.space <> EXCLUDED.space
+                   AND EXISTS (SELECT 1 FROM governance_log g, spaces s
+                     WHERE s.id = EXCLUDED.space AND g.space = blobs.space AND g.sequence = 0
+                       AND g.hash = s.moved_root)))
+                 RETURNING xmax = 0",
+            )
+            .bind(&blob.id)
+            .bind(i(space))
+            .bind(i(blob.channel))
+            .bind(&blob.uploader)
+            .bind(i(blob.size))
+            .bind([0u8; 32].as_slice())
+            .bind(&blob.read_hash)
+            .bind(i(blob.message))
+            .bind(i(blob.attached_at))
+            .bind(i(blob.created_at))
+            .fetch_optional(&mut *tx)
+            .await?;
+            if inserted == Some(true) {
+                sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
+                    .bind(i(blob.size))
+                    .execute(&mut *tx)
+                    .await?;
+                tokio::fs::rename(&part, self.path(&blob.id)).await?;
+            }
+            tx.commit().await?;
+            Ok::<_, ServerError>(true)
+        }
+        .await;
+        if tokio::fs::try_exists(&part).await.unwrap_or(true) {
+            discard(&part).await;
+        }
+        stored
     }
 
     /// Marks for deletion, in one transaction, the blobs whose message is

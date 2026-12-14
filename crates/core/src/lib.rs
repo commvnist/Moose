@@ -16,5 +16,6 @@ pub mod inbox;
 pub mod keys;
 pub mod link;
 pub mod permissions;
+pub mod placement;
 pub mod qr;
 mod sealed_box;

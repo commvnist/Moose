@@ -1,0 +1,768 @@
+//! Requests between servers: signing the ones this server makes, and
+//! checking the ones it answers.
+//!
+//! A request carries `ComVOIP-Peer: {from} {time} {signature}`, the
+//! signature by `from`'s server key over a `PeerRequest` that names both
+//! servers, the method, the path with its query, the body's SHA-256 and
+//! the time. The receiver rebuilds that from the request it got, so a
+//! signature fits only the request it came with, and only at the server
+//! it names. It answers, cheapest check first, so nothing is fetched for a
+//! request that fails a local one:
+//!
+//! 1. within the sending network's rate limit;
+//! 2. signed within 5 minutes of now (`PEER_CLOCK`);
+//! 3. by the key the card at `from`'s own domain gives (`PEER_UNKNOWN`),
+//!    read as call tickets read it (servers.rs);
+//! 4. within `from`'s own rate limit: 50 requests a second;
+//! 5. about a space whose log names `from` in a role here (a member's
+//!    home, or a server keeping copies that shares a network with this
+//!    one), or that one of its members granted `from` a copy of
+//!    (`PEER_NOT_NAMED`, also for a space that isn't here, so a peer
+//!    learns nothing of spaces it has no part in).
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use comvoip_core::address::Host;
+use comvoip_core::keys::{PublicKey, Purpose};
+use comvoip_proto::Message as _;
+use comvoip_proto::v1::{self as pb, ErrorCode};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::account::Failure;
+use crate::community::CommunityService;
+use crate::gateway::{client_ip, now_seconds};
+use crate::{App, community};
+
+/// The header a server's request is signed in.
+pub const HEADER: &str = "comvoip-peer";
+/// The header a member's `CopyGrant` travels in, for a server that is no
+/// member's home.
+pub const GRANT_HEADER: &str = "comvoip-grant";
+/// The longest a `CopyGrant` may run: a copy may take 6 hours, and one
+/// whose move is unsettled is read again for a week.
+pub const GRANT_FOR: u64 = 8 * 24 * 3600;
+/// How far a request's time may be from this server's clock.
+pub const SIGNED_WITHIN: u64 = 300;
+/// Requests one peer may make each second, and at once.
+pub const PEER_PER_SECOND: f64 = 50.0;
+pub const PEER_BURST: f64 = 100.0;
+/// Entries in one answer to a log pull.
+pub const LOG_PAGE: i64 = 500;
+
+/// The bytes a server signs for one request.
+fn request_body(
+    from: &Host,
+    to: &Host,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    time: u64,
+) -> Vec<u8> {
+    pb::PeerRequest {
+        from: from.to_string(),
+        to: to.to_string(),
+        method: method.to_string(),
+        path: path.to_string(),
+        body_sha256: Sha256::digest(body).to_vec(),
+        time,
+    }
+    .encode_to_vec()
+}
+
+/// The `ComVOIP-Peer` header value for this server's request to `to`.
+pub fn sign(app: &App, to: &Host, method: &str, path: &str, body: &[u8], time: u64) -> String {
+    let from = &app.config.domain;
+    let signed = app.server.sign(
+        Purpose::PeerRequest,
+        request_body(from, to, method, path, body, time),
+    );
+    format!("{from} {time} {}", B64.encode(&signed.signature))
+}
+
+pub(crate) fn refused(status: StatusCode, code: ErrorCode, message: &str, cause: &str) -> Failure {
+    Failure::new(status, code, message).because(cause)
+}
+
+fn unknown(cause: &str) -> Failure {
+    refused(
+        StatusCode::UNAUTHORIZED,
+        ErrorCode::PeerUnknown,
+        "This server couldn't verify the requesting server by its card.",
+        cause,
+    )
+}
+
+fn clock(cause: &str) -> Failure {
+    refused(
+        StatusCode::UNAUTHORIZED,
+        ErrorCode::PeerClock,
+        "The requesting server's clock is more than 5 minutes off.",
+        cause,
+    )
+}
+
+/// A space this server doesn't hold, or whose log names the requesting
+/// server in no role: told apart by no one but this server's log.
+pub fn not_named(cause: &str) -> Failure {
+    refused(
+        StatusCode::NOT_FOUND,
+        ErrorCode::PeerNotNamed,
+        "This server serves nothing of that to the requesting server.",
+        cause,
+    )
+}
+
+/// The server that signed this request, once it passes checks 1 to 4.
+pub async fn authenticate(
+    app: &App,
+    ip: IpAddr,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Host, Failure> {
+    app.peer_ip_limits
+        .take(&community::prefix(ip), Instant::now())
+        .map_err(Failure::limited)?;
+    let from = signed_by(app, method, path, headers, body).await?;
+    app.peer_limits
+        .take(&from, Instant::now())
+        .map_err(Failure::limited)?;
+    Ok(from)
+}
+
+/// The server that signed this request, once it passes checks 2 and 3;
+/// the caller applies the rate limits.
+pub async fn signed_by(
+    app: &App,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Host, Failure> {
+    let malformed =
+        || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
+    let value = headers
+        .get(HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(malformed)?;
+    let mut parts = value.split(' ');
+    let (Some(from), Some(time), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(malformed());
+    };
+    let from = Host::parse(from).map_err(|_| malformed())?;
+    let time: u64 = time.parse().map_err(|_| malformed())?;
+    let signature = B64.decode(signature).map_err(|_| malformed())?;
+    if time.abs_diff(now_seconds()) > SIGNED_WITHIN {
+        return Err(clock("a peer request more than 5 minutes from now"));
+    }
+    let signed = pb::Signed {
+        body: request_body(&from, &app.config.domain, method, path, body, time),
+        signature,
+    };
+    let verifies = |key: PublicKey| key.verify(Purpose::PeerRequest, &signed).is_ok();
+    let key = app
+        .peers
+        .key(&from, false)
+        .await
+        .map_err(|e| unknown(&e.to_string()))?;
+    if !verifies(key) {
+        // Its key may have changed since its card was read.
+        let again = app
+            .peers
+            .key(&from, true)
+            .await
+            .map_err(|e| unknown(&e.to_string()))?;
+        if !verifies(again) {
+            return Err(unknown("a peer request its sender's key didn't sign"));
+        }
+    }
+    Ok(from)
+}
+
+/// The space `space` if it is here and its log names `peer` in a role
+/// (the home of one of its members, or a server keeping copies that
+/// shares a network with this one), or `grant` (the `ComVOIP-Grant`
+/// header's) lets `peer` copy it. A server named to keep copies stays
+/// named after the member who named it leaves: outside this server's
+/// network it is served nothing.
+pub async fn space_naming(
+    app: &App,
+    space: u64,
+    peer: &Host,
+    grant: Option<&pb::Signed>,
+) -> Result<Arc<CommunityService>, Failure> {
+    let service = app
+        .spaces
+        .get(space)
+        .await
+        .map_err(Failure::from)?
+        .ok_or_else(|| not_named("no such space"))?;
+    let named = service.is_member_home(peer).await
+        || (service.names_keeper(peer).await
+            && app.network.shares(app, peer).await == crate::network::Shared::Yes);
+    if !named {
+        let granted = match grant {
+            Some(g) => granted(app, &service, peer, g).await,
+            None => false,
+        };
+        if !granted {
+            return Err(not_named("a space whose log doesn't name the peer"));
+        }
+    }
+    Ok(service)
+}
+
+/// Whether `grant` lets `to` copy `conversation`, hosted here: a
+/// `CopyGrant` naming this server, the conversation's id here and `to`,
+/// unexpired and running at most 8 days, signed by a member now.
+pub async fn granted(
+    app: &App,
+    conversation: &CommunityService,
+    to: &Host,
+    grant: &pb::Signed,
+) -> bool {
+    let Ok(g) = pb::CopyGrant::decode(grant.body.as_slice()) else {
+        return false;
+    };
+    let Ok(member) = PublicKey::from_bytes(&g.member) else {
+        return false;
+    };
+    let now = now_seconds();
+    g.hub == app.config.domain.to_string()
+        && g.space == conversation.space()
+        && Host::parse(&g.to).ok().as_ref() == Some(to)
+        && g.expires > now
+        && g.expires <= now.saturating_add(GRANT_FOR)
+        && member.verify(Purpose::CopyGrant, grant).is_ok()
+        && conversation.is_member(&member).await
+}
+
+/// The `ComVOIP-Grant` header's grant, if it carries one; a header that
+/// isn't one counts as none.
+fn grant_of(headers: &HeaderMap) -> Option<pb::Signed> {
+    let value = headers.get(GRANT_HEADER)?.to_str().ok()?;
+    pb::Signed::decode(B64.decode(value).ok()?.as_slice()).ok()
+}
+
+/// A protobuf answer, which a repeat of the request gets again unchanged.
+pub(crate) fn answer(message: impl comvoip_proto::Message) -> Response {
+    answer_bytes(message.encode_to_vec())
+}
+
+/// An answer of encoded protobuf bytes.
+pub(crate) fn answer_bytes(bytes: impl Into<axum::body::Body>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-protobuf"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes.into(),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct After {
+    after: Option<u64>,
+}
+
+/// `GET /v1/peer/spaces/{space}/log?after={sequence}`: up to 500 entries
+/// after `sequence` (from the founding entry without it), the head, and
+/// each signer's latest attestation. A server the log no longer names in
+/// a role, but did at `sequence`, gets the entries through the one that
+/// stopped naming it, and neither head nor attestations, so its replica
+/// sees that it is to go: as a member's home always, as a server keeping
+/// copies only while it shares a network with this one, as `space_naming`
+/// serves it while named.
+pub async fn log(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(after): Query<After>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let ip = client_ip(app.config.behind_proxy, addr, &headers);
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = authenticate(&app, ip, "GET", path, &headers, &[]).await?;
+    let first = after.after.map_or(0, |a| a.saturating_add(1));
+    let service = match space_naming(&app, space, &peer, grant_of(&headers).as_ref()).await {
+        Ok(service) => service,
+        Err(refused) => {
+            let Some(after) = after.after else {
+                return Err(refused);
+            };
+            let Some(service) = app.spaces.get(space).await.map_err(Failure::from)? else {
+                return Err(refused);
+            };
+            let home = service.stopped_naming_home(&peer, after);
+            let keeper = match service.stopped_naming_keeper(&peer, after) {
+                Some(through)
+                    if app.network.shares(&app, &peer).await == crate::network::Shared::Yes =>
+                {
+                    Some(through)
+                }
+                _ => None,
+            };
+            let Some(through) = home.max(keeper) else {
+                return Err(refused);
+            };
+            let limit = LOG_PAGE.min(i64::try_from(through - after).unwrap_or(LOG_PAGE));
+            let (entries, _) = service.stored_entries(first, limit).await?;
+            return Ok(answer(pb::PeerLog {
+                entries,
+                head: None,
+                attestations: Vec::new(),
+            }));
+        }
+    };
+    let (entries, head) = service.stored_entries(first, LOG_PAGE).await?;
+    let attestations = service.stored_attestations().await?;
+    Ok(answer(pb::PeerLog {
+        entries,
+        head,
+        attestations,
+    }))
+}
+
+/// Bytes past which a page of commits or messages ends early.
+pub const PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Commits in one page.
+pub const COMMITS_PAGE: i64 = 100;
+/// Messages in one page, at most and by default.
+pub const MESSAGES_PAGE: u32 = 1000;
+
+/// The peer a request came from, and the space it names if that space's
+/// log names the peer.
+async fn peer_and_space(
+    app: &App,
+    addr: SocketAddr,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    space: u64,
+) -> Result<Arc<CommunityService>, Failure> {
+    let ip = client_ip(app.config.behind_proxy, addr, headers);
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = authenticate(app, ip, "GET", path, headers, &[]).await?;
+    space_naming(app, space, &peer, grant_of(headers).as_ref()).await
+}
+
+fn i(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+/// `GET /v1/peer/spaces/{space}/groups`: the space's text channel groups
+/// and every channel's segments, as stored.
+pub async fn groups(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let space = i(service.space());
+    let groups: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT channel, epoch, head_sequence, start_epoch FROM groups WHERE space = $1 ORDER BY channel",
+    )
+    .bind(space)
+    .fetch_all(&app.pool)
+    .await?;
+    let segments: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT channel, channel_start, group_name, group_start, ended_at_head FROM group_segments
+         WHERE space = $1 ORDER BY channel, channel_start",
+    )
+    .bind(space)
+    .fetch_all(&app.pool)
+    .await?;
+    Ok(answer(pb::PeerGroups {
+        groups: groups
+            .into_iter()
+            .map(|(name, epoch, head, start)| pb::PeerGroup {
+                name: u(name),
+                epoch: u(epoch),
+                head_sequence: u(head),
+                start_epoch: u(start),
+            })
+            .collect(),
+        segments: segments
+            .into_iter()
+            .map(
+                |(channel, start, group, group_start, ended)| pb::PeerSegment {
+                    channel: u(channel),
+                    channel_start: u(start),
+                    group_name: u(group),
+                    group_start: u(group_start),
+                    ended: ended.is_some(),
+                    ended_at_head: ended.map_or(0, u),
+                },
+            )
+            .collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct GroupAfter {
+    group: u64,
+    after: Option<u64>,
+}
+
+/// `GET /v1/peer/spaces/{space}/events?group={name}&after={epoch}`: the
+/// group's commits after `epoch` (from its first without it), oldest
+/// first, as stored: up to 100, ending early past 8 MiB.
+pub async fn events(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(q): Query<GroupAfter>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let first = q.after.map_or(0, |a| a.saturating_add(1));
+    type Row = (i64, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>, i64, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT epoch, commit, welcome, tree, head_sequence, extract(epoch FROM created_at)::bigint
+         FROM group_commits WHERE space = $1 AND channel = $2 AND epoch >= $3
+         ORDER BY epoch LIMIT $4",
+    )
+    .bind(i(service.space()))
+    .bind(i(q.group))
+    .bind(i(first))
+    .bind(COMMITS_PAGE)
+    .fetch_all(&app.pool)
+    .await?;
+    let mut commits = Vec::new();
+    let mut bytes = 0;
+    for (epoch, commit, welcome, tree, head, created) in rows {
+        let size =
+            commit.len() + welcome.as_ref().map_or(0, Vec::len) + tree.as_ref().map_or(0, Vec::len);
+        if !commits.is_empty() && bytes + size > PAGE_BYTES {
+            break;
+        }
+        bytes += size;
+        commits.push(pb::PeerCommit {
+            epoch: u(epoch),
+            commit,
+            has_welcome: welcome.is_some(),
+            welcome: welcome.unwrap_or_default(),
+            has_tree: tree.is_some(),
+            tree: tree.unwrap_or_default(),
+            head_sequence: u(head),
+            created_at: u(created),
+        });
+    }
+    Ok(answer(pb::PeerCommits { commits }))
+}
+
+#[derive(Deserialize)]
+pub struct MessagesAfter {
+    after: Option<u64>,
+    limit: Option<u32>,
+}
+
+/// `GET /v1/peer/spaces/{space}/messages?after={id}&limit={n}`: the
+/// space's messages after `after` by id, as stored, with the files they
+/// carry: up to `limit` (at most 1,000), ending early past 8 MiB. Every
+/// message in (after, through] is in the page.
+pub async fn messages(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(q): Query<MessagesAfter>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let space = i(service.space());
+    let after = q.after.unwrap_or(0);
+    let limit = match q.limit {
+        None | Some(0) => MESSAGES_PAGE,
+        Some(n) => n.min(MESSAGES_PAGE),
+    };
+    // One snapshot, so the files listed are those of the messages read.
+    let mut tx = app.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    type Row = (i64, i64, Vec<u8>, i64, Vec<u8>, i64, bool, Option<Vec<u8>>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, channel, sender_device, epoch, envelope, server_time, control, send_id
+         FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
+    )
+    .bind(space)
+    .bind(i(after))
+    .bind(i64::from(limit))
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut messages = Vec::new();
+    let mut bytes = 0;
+    for (id, channel, sender_device, epoch, envelope, server_time, control, send_id) in rows {
+        if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
+            break;
+        }
+        bytes += envelope.len();
+        messages.push(pb::PeerMessage {
+            id: u(id),
+            channel: u(channel),
+            sender_device,
+            epoch: u(epoch),
+            envelope,
+            server_time: u(server_time),
+            control,
+            send_id: send_id.unwrap_or_default(),
+        });
+    }
+    // Rows are read in id order, so every message in (after, through] is
+    // in the page, whether it ended at the limit, at 8 MiB or at the last.
+    let through = messages.last().map_or(after, |m| m.id);
+    let ids: Vec<i64> = messages.iter().map(|m| i(m.id)).collect();
+    type BlobRow = (Vec<u8>, i64, Vec<u8>, i64, Vec<u8>, i64, i64, i64);
+    let blobs: Vec<BlobRow> = sqlx::query_as(
+        "SELECT id, channel, uploader, size, read_hash, message, attached_at, created_at FROM blobs
+         WHERE space = $1 AND message = ANY($2) AND complete AND NOT doomed ORDER BY message, id",
+    )
+    .bind(space)
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(answer(pb::PeerMessages {
+        messages,
+        through,
+        blobs: blobs
+            .into_iter()
+            .map(
+                |(id, channel, uploader, size, read_hash, message, attached_at, created_at)| {
+                    pb::PeerBlob {
+                        id,
+                        channel: u(channel),
+                        uploader,
+                        size: u(size),
+                        read_hash,
+                        message: u(message),
+                        attached_at: u(attached_at),
+                        created_at: u(created_at),
+                    }
+                },
+            )
+            .collect(),
+    }))
+}
+
+/// Ids in one page of `message-ids`.
+pub const MESSAGE_IDS_PAGE: i64 = 10_000;
+
+/// `GET /v1/peer/spaces/{space}/message-ids?after={id}`: the ids of the
+/// space's messages after `after`, in order, up to 10,000; every id in
+/// (after, through] is listed.
+pub async fn message_ids(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(space): Path<u64>,
+    Query(after): Query<After>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let after = after.after.unwrap_or(0);
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
+    )
+    .bind(i(service.space()))
+    .bind(i(after))
+    .bind(MESSAGE_IDS_PAGE)
+    .fetch_all(&app.pool)
+    .await?;
+    let ids: Vec<u64> = ids.into_iter().map(u).collect();
+    Ok(answer(pb::PeerMessageIds {
+        through: ids.last().copied().unwrap_or(after),
+        ids,
+    }))
+}
+
+/// `GET /v1/peer/spaces/{space}/blobs/{id as hex}`: a file one of the
+/// space's stored messages carries, its sealed bytes whole.
+pub async fn blob(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path((space, id)): Path<(u64, String)>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let service = peer_and_space(&app, addr, &headers, &uri, space).await?;
+    let Some(id) = crate::media::blob_id(&id) else {
+        return Err(not_named("no such file"));
+    };
+    Ok(app.media.serve_copy(service.space(), id).await)
+}
+
+/// Spaces in one question about heads.
+pub const HEADS_PAGE: usize = 100;
+
+#[derive(Deserialize)]
+pub struct SpacesNamed {
+    spaces: String,
+}
+
+/// `GET /v1/peer/heads?spaces={id},{id},...`: for each space named (up to
+/// 100) whose log names the asker, its last entry's sequence, its highest
+/// message id and its groups' epochs, so a replica that follows it pulls
+/// only what moved; the others are left out. Each named space notes the
+/// asker's contact (`failover::note_contact`).
+pub async fn heads(
+    State(app): State<Arc<App>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<SpacesNamed>,
+    uri: axum::http::Uri,
+) -> Result<Response, Failure> {
+    let ip = client_ip(app.config.behind_proxy, addr, &headers);
+    let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
+    let peer = authenticate(&app, ip, "GET", path, &headers, &[]).await?;
+    let asked: Vec<u64> = q
+        .spaces
+        .split(',')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| Failure::bad_request("A list of spaces must be numbers, comma-separated."))?;
+    if asked.len() > HEADS_PAGE {
+        return Err(Failure::bad_request(
+            "Ask about at most 100 spaces at once.",
+        ));
+    }
+    let mut named = Vec::new();
+    for space in asked {
+        if space_naming(&app, space, &peer, None).await.is_ok() {
+            named.push(i(space));
+        }
+    }
+    crate::failover::note_contact(&app, &named, &peer).await;
+    let rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT s, (SELECT max(sequence) FROM governance_log WHERE space = s),
+                (SELECT max(id) FROM messages WHERE space = s)
+         FROM unnest($1::bigint[]) s",
+    )
+    .bind(&named)
+    .fetch_all(&app.pool)
+    .await?;
+    let groups: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT space, channel, epoch FROM groups WHERE space = ANY($1) ORDER BY space, channel",
+    )
+    .bind(&named)
+    .fetch_all(&app.pool)
+    .await?;
+    Ok(answer(pb::PeerHeads {
+        heads: rows
+            .into_iter()
+            .map(|(space, log, messages)| pb::PeerHead {
+                space: u(space),
+                log_head: log.map_or(0, u),
+                messages_through: messages.map_or(0, u),
+                groups: groups
+                    .iter()
+                    .filter(|g| g.0 == space)
+                    .map(|&(_, name, epoch)| pb::PeerGroup {
+                        name: u(name),
+                        epoch: u(epoch),
+                        head_sequence: 0,
+                        start_epoch: 0,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }))
+}
+
+/// Why a pull from another server failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PullError {
+    /// It didn't answer, or answered something unreadable: tried again.
+    #[error("{0}")]
+    Unreachable(String),
+    /// It answered with a refusal.
+    #[error("{domain} refused: {code} {message}")]
+    Refused {
+        domain: String,
+        code: String,
+        message: String,
+    },
+}
+
+/// `GET path` at `domain`, signed by this server, decoded as `T`; within
+/// `timeout`, and refused past `max_bytes`.
+pub async fn pull<T: comvoip_proto::Message + Default>(
+    app: &App,
+    domain: &Host,
+    path: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<T, PullError> {
+    pull_granted(app, domain, path, None, timeout, max_bytes).await
+}
+
+/// As [`pull`], carrying `grant` (a signed `CopyGrant`) when given.
+pub async fn pull_granted<T: comvoip_proto::Message + Default>(
+    app: &App,
+    domain: &Host,
+    path: &str,
+    grant: Option<&pb::Signed>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<T, PullError> {
+    let body = pull_bytes(app, domain, path, grant, timeout, max_bytes).await?;
+    T::decode(body.as_slice()).map_err(|e| PullError::Unreachable(format!("{domain}{path}: {e}")))
+}
+
+/// As [`pull_granted`], the answer's bytes as they came.
+pub async fn pull_bytes(
+    app: &App,
+    domain: &Host,
+    path: &str,
+    grant: Option<&pb::Signed>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PullError> {
+    let signature = sign(app, domain, "GET", path, &[], now_seconds());
+    let grant = grant.map(|g| B64.encode(g.encode_to_vec()));
+    let (status, body) = app
+        .peers
+        .get(
+            domain,
+            path,
+            &signature,
+            grant.as_deref(),
+            timeout,
+            max_bytes,
+        )
+        .await
+        .map_err(PullError::Unreachable)?;
+    if status != reqwest::StatusCode::OK {
+        let refusal: Option<crate::account::ErrorBody> = serde_json::from_slice(&body).ok();
+        return Err(match refusal {
+            Some(r) => PullError::Refused {
+                domain: domain.to_string(),
+                code: r.code,
+                message: r.message,
+            },
+            None => PullError::Unreachable(format!("{domain}{path} answered {status}")),
+        });
+    }
+    Ok(body)
+}

@@ -17,6 +17,12 @@
 //! Call secrets never reach saved state: call groups live in a device
 //! state of their own ([`Engine`]'s `call_device`) that is never exported,
 //! with key packages of its own that each publish replaces.
+//!
+//! A call may be held on another server's LiveKit (the one the first
+//! device to join named): the server then answers with a ticket, which the
+//! engine signs over to present there ([`Event::CallTicket`]), and since
+//! that LiveKit tells this server nothing, the device says itself that it
+//! is in the call, every [`PRESENCE_EVERY_MS`] while LiveKit lists it.
 
 use super::*;
 
@@ -36,6 +42,9 @@ pub const COMMIT_WAIT_MS: u64 = 3_000;
 pub const UPDATE_EVERY_MS: u64 = 300_000;
 /// Call key packages published at a time.
 const CALL_KEY_PACKAGES: usize = 5;
+/// How often a device in a call held on another server says it is there
+/// (the server forgets one silent for 150 seconds).
+pub const PRESENCE_EVERY_MS: u64 = 60_000;
 /// How long a device whose call package couldn't be claimed waits before
 /// it is tried again, and how long a refused commit waits before the next.
 const CALL_RETRY_MS: u64 = COMMIT_WAIT_MS;
@@ -93,6 +102,11 @@ pub(crate) struct Call {
     keyed: BTreeSet<PublicKey>,
     /// Devices the log no longer entitles were reported held.
     told_unentitled: BTreeSet<PublicKey>,
+    /// The server the call is held on, when not this one.
+    held_on: Option<String>,
+    /// When (ms) this device last said it is in the call held elsewhere;
+    /// None while it isn't in LiveKit's room there.
+    present_at: Option<u64>,
 }
 
 impl Call {
@@ -101,6 +115,12 @@ impl Call {
     /// wait to be added counts: the other deadlines belong to a group and
     /// are cleared only once there is one again.
     fn wakeup(&self) -> Option<u64> {
+        let presence = self.present_at.map(|t| t + PRESENCE_EVERY_MS);
+        let group = self.group_wakeup();
+        [presence, group].into_iter().flatten().min()
+    }
+
+    fn group_wakeup(&self) -> Option<u64> {
         if self.group.is_none() {
             return self.waiting_since.map(|t| t + ADD_WAIT_MS);
         }
@@ -121,11 +141,14 @@ impl Call {
 
 impl Engine {
     /// Joins `channel`'s call: publishes this run's call key packages,
-    /// asks the server for a LiveKit token ([`Event::CallToken`]), and
-    /// from then on keeps the call's group in step, giving its keys as
-    /// [`Event::CallKeys`]. Report LiveKit's participants with
-    /// [`Engine::call_room`].
-    pub fn join_call(&mut self, channel: Id, now_ms: u64) {
+    /// asks the server for a LiveKit token ([`Event::CallToken`]), or for
+    /// a ticket when the call is held elsewhere ([`Event::CallTicket`]),
+    /// and from then on keeps the call's group in step, giving its keys as
+    /// [`Event::CallKeys`]. `via` is the server whose LiveKit this device
+    /// would rather use, as the app measured (this server's own name for
+    /// none other); the server keeps it only for the first device to join.
+    /// Report LiveKit's participants with [`Engine::call_room`].
+    pub fn join_call(&mut self, channel: Id, via: &str, now_ms: u64) {
         self.set_time(now_ms);
         if !self.member || !self.is_call_channel(channel) {
             return self.fail(Some(channel), "There's no call here.");
@@ -138,7 +161,10 @@ impl Engine {
         self.publish_call_packages(channel);
         self.request(
             Pending::CallToken { channel },
-            Request::JoinVoice(pb::JoinVoice { channel }),
+            Request::JoinVoice(pb::JoinVoice {
+                channel,
+                via: via.into(),
+            }),
         );
         self.pump();
     }
@@ -164,17 +190,36 @@ impl Engine {
         if !call.in_room {
             call.waiting_since = None;
         }
+        // Held elsewhere: this server hears of the room only from its
+        // devices.
+        if call.held_on.is_some() && call.in_room != call.present_at.is_some() {
+            let here = call.in_room;
+            self.tell_presence(channel, here);
+        }
         self.sync_call(channel);
         self.pump();
+    }
+
+    /// Tells the server this device is (`here`) or isn't in `channel`'s
+    /// call held elsewhere.
+    fn tell_presence(&mut self, channel: Id, here: bool) {
+        let now = self.now_ms;
+        if let Some(call) = self.calls.get_mut(&channel) {
+            call.present_at = here.then_some(now);
+        }
+        if self.signed_in {
+            self.request(
+                Pending::CallPresence,
+                Request::CallPresence(pb::CallPresence { channel, here }),
+            );
+        }
     }
 
     /// Leaves `channel`'s call: forgets its group and withdraws this
     /// run's call key packages. The app leaves LiveKit's room itself.
     pub fn leave_call(&mut self, channel: Id, now_ms: u64) {
         self.set_time(now_ms);
-        if let Some(call) = self.calls.remove(&channel) {
-            drop_group(&self.call_device, call.group);
-        }
+        self.forget_call(channel);
         if self.calls.is_empty() {
             self.request(
                 Pending::CallPublish { channel },
@@ -247,15 +292,49 @@ impl Engine {
         }
     }
 
+    /// Whether this space's calls may be held at `via`: this server, or
+    /// in a conversation the home of one of its members, as this device's
+    /// copy of the log says.
+    fn may_hold_call(&self, via: &str) -> bool {
+        if via == self.server_name {
+            return true;
+        }
+        let Ok(via) = comvoip_core::address::Host::parse(via) else {
+            return false;
+        };
+        self.community.as_ref().is_some_and(|c| {
+            c.is_conversation()
+                && c.members
+                    .values()
+                    .any(|m| m.identity.document().address.host() == &via)
+        })
+    }
+
     /// Leaves the call on this device's own account and says why.
     fn leave_with(&mut self, channel: Id, message: &str) {
-        if let Some(call) = self.calls.remove(&channel) {
-            drop_group(&self.call_device, call.group);
-        }
+        self.forget_call(channel);
         self.events.push(Event::CallLeft {
             channel,
             message: message.into(),
         });
+    }
+
+    /// Drops `channel`'s call here, telling the server of a call held
+    /// elsewhere that this device has left it.
+    fn forget_call(&mut self, channel: Id) {
+        let Some(call) = self.calls.remove(&channel) else {
+            return;
+        };
+        if call.held_on.is_some() && self.signed_in {
+            self.request(
+                Pending::CallPresence,
+                Request::CallPresence(pb::CallPresence {
+                    channel,
+                    here: false,
+                }),
+            );
+        }
+        drop_group(&self.call_device, call.group);
     }
 
     /// After reconnecting, or after the log moved: every call goes on.
@@ -263,9 +342,14 @@ impl Engine {
         let channels: Vec<Id> = self.calls.keys().copied().collect();
         for channel in channels {
             let call = self.calls.get_mut(&channel).expect("listed above");
+            // A server reached again may have taken the silence as leaving.
+            let present = call.present_at.is_some();
             if !call.published && self.signed_in {
                 call.published = true;
                 self.publish_call_packages(channel);
+            }
+            if present {
+                self.tell_presence(channel, true);
             }
             self.sync_call(channel);
         }
@@ -291,11 +375,23 @@ impl Engine {
         let due: Vec<Id> = self
             .calls
             .iter()
-            .filter(|(_, call)| call.wakeup().is_some_and(|t| t <= now))
+            .filter(|(_, call)| call.group_wakeup().is_some_and(|t| t <= now))
             .map(|(id, _)| *id)
             .collect();
         for channel in due {
             self.sync_call(channel);
+        }
+        let present: Vec<Id> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| {
+                call.present_at
+                    .is_some_and(|t| t + PRESENCE_EVERY_MS <= now)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for channel in present {
+            self.tell_presence(channel, true);
         }
     }
 
@@ -349,7 +445,8 @@ impl Engine {
                 }
             }
             (Pending::CallToken { channel }, Reply::VoiceToken(t)) => {
-                if self.calls.contains_key(&channel) {
+                if let Some(call) = self.calls.get_mut(&channel) {
+                    call.held_on = None;
                     self.events.push(Event::CallToken {
                         channel,
                         url: t.livekit_url,
@@ -358,6 +455,49 @@ impl Engine {
                     });
                 }
             }
+            (Pending::CallToken { channel }, Reply::CallTicket(issued)) => {
+                let Some(ticket) = issued.ticket else {
+                    return Err(ClientError::Malformed);
+                };
+                if !self.calls.contains_key(&channel) {
+                    return Ok(());
+                }
+                if !self.may_hold_call(&issued.via) {
+                    // A server that would get this device's address,
+                    // identity and keys, named by no one here.
+                    self.leave_with(
+                        channel,
+                        &format!(
+                            "This call was sent to {}, which no one here calls home, so this device didn't go.",
+                            issued.via
+                        ),
+                    );
+                    return Ok(());
+                }
+                let presentation = pb::TicketPresentation {
+                    ticket: Some(ticket),
+                    via: issued.via.clone(),
+                    time: self.now,
+                    nonce: comvoip_core::keys::random_bytes::<16>().to_vec(),
+                };
+                let redeem = pb::RedeemTicket {
+                    presentation: Some(
+                        self.keys
+                            .device
+                            .sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
+                    ),
+                    identity_document: Some(self.keys.document.clone()),
+                };
+                if let Some(call) = self.calls.get_mut(&channel) {
+                    call.held_on = Some(issued.via.clone());
+                }
+                self.events.push(Event::CallTicket {
+                    channel,
+                    via: issued.via,
+                    redeem: redeem.encode_to_vec(),
+                });
+            }
+            (Pending::CallPresence, Reply::Ok(_)) => {}
             (Pending::CallCommits { channel }, Reply::Commits(page)) => {
                 self.call_commits(channel, page)?;
             }
@@ -397,6 +537,8 @@ impl Engine {
     ) -> Result<(), ClientError> {
         let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
         match pending {
+            // The next report, or the server's own expiry, settles it.
+            Pending::CallPresence => {}
             Pending::CallPublish { channel } | Pending::CallToken { channel } => {
                 if self.calls.contains_key(&channel) {
                     self.leave_with(channel, &e.message);

@@ -39,6 +39,25 @@ message ClientState {
   // working out readers there (0: none kept; the server is asked).
   uint64 names_at = 13;
   repeated GroupNames names = 14;
+  // The round trips this conversation's member devices shared in the last
+  // 7 days, this device's own included.
+  repeated KeptMeasurements measurements = 15;
+  // This device's texts each hub took lately (the newest 200), so a split
+  // that a failover settles against that hub sends them again.
+  repeated SentText sent = 16;
+}
+
+message SentText {
+  string hub = 1;     // the hub's domain
+  uint64 space = 2;   // the conversation's id there
+  uint64 id = 3;      // the message's id there
+  uint64 channel = 4;
+  QueuedText text = 5;
+}
+
+message KeptMeasurements {
+  bytes device = 1; // the device key that sent them
+  Measurements measurements = 2;
 }
 
 message GroupNames {

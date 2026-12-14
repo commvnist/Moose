@@ -121,6 +121,12 @@ impl Failure {
         }
     }
 
+    /// The same failure, logged with `cause`.
+    pub(crate) fn because(mut self, cause: &str) -> Self {
+        self.cause = cause.into();
+        self
+    }
+
     pub(crate) fn bad_request(message: &str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, ErrorCode::Malformed, message)
     }
@@ -1344,8 +1350,9 @@ pub async fn invite_preview(
     }
 }
 
-/// The browser's check before another origin posts an invite code here:
-/// any origin may, with a JSON body and no credentials.
+/// The browser's check before another origin posts here (an invite code,
+/// an inbox item, a call ticket): any origin may, with a body and no
+/// credentials.
 pub async fn invite_preflight() -> impl IntoResponse {
     (
         StatusCode::NO_CONTENT,

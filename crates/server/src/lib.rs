@@ -13,13 +13,21 @@ pub mod config;
 pub mod db;
 pub mod delivery;
 pub mod error;
+pub mod failover;
 pub mod gateway;
 pub mod identity;
 pub mod inbox;
 pub mod limits;
 pub mod link;
 pub mod media;
+pub mod moves;
+pub mod network;
+pub mod peer;
+pub mod relay;
+pub mod replicas;
+pub mod servers;
 pub mod spaces;
+pub mod tickets;
 pub mod web;
 
 use std::net::SocketAddr;
@@ -82,6 +90,15 @@ impl Outgoing {
             .into_iter()
             .flat_map(|c| c.members.keys().copied())
             .collect();
+        Self::new(space, event, Audience::Members(members))
+    }
+
+    /// To `members`' signed-in devices, about `space`.
+    pub fn to_these(
+        space: u64,
+        members: std::collections::BTreeSet<comvoip_core::keys::PublicKey>,
+        event: pb::event::Event,
+    ) -> Arc<Self> {
         Self::new(space, event, Audience::Members(members))
     }
 
@@ -178,6 +195,27 @@ pub struct App {
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
+    /// Call tickets presented here per client network: 30 a minute, 30
+    /// at once. Each costs reads, and may cost reading the issuer's card.
+    pub ticket_limits: Limiter<String>,
+    /// Probes per client network: 2 a second, 60 at once (an app times 5
+    /// per server it weighs for a call).
+    pub probe_limits: Limiter<String>,
+    /// Other servers' requests per sending network, before their
+    /// signature is checked (which may read the sender's card).
+    pub peer_ip_limits: Limiter<String>,
+    /// Other servers' requests per sending server, once verified.
+    pub peer_limits: Limiter<comvoip_core::address::Host>,
+    /// Requests members' homes relay here, per sending network, before
+    /// their signature is checked: a home relays for all its users.
+    pub relay_ip_limits: Limiter<String>,
+    /// Relayed requests per device, once verified: as one connection's.
+    pub relay_limits: Limiter<comvoip_core::keys::PublicKey>,
+    /// Streams of conversations hosted here that members' homes hold open
+    /// (relay.rs).
+    pub relay_streams: std::sync::Mutex<relay::Streams>,
+    /// Set once the server stops, so streams it serves (relay.rs) end.
+    pub stopping: tokio::sync::watch::Sender<bool>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
     /// The link relay's limits and wake-ups.
@@ -186,6 +224,14 @@ pub struct App {
     pub calls: calls::Calls,
     /// Attachments' sealed files.
     pub media: media::Media,
+    /// This server's key and card.
+    pub server: servers::ServerIdentity,
+    /// Other servers' keys, from their cards.
+    pub peers: servers::Peers,
+    /// Places for copying conversations moving here (moves.rs).
+    pub copies: Arc<tokio::sync::Semaphore>,
+    /// The server network this server is in, if any.
+    pub network: network::Network,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -242,9 +288,13 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         community.new_claim_token().await?
     };
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
-    let spaces = crate::spaces::Spaces::load(pool.clone(), events.clone()).await?;
+    let spaces =
+        crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
-    let calls = calls::Calls::new(config.livekit.clone());
+    let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
+    let server = servers::ServerIdentity::load(&pool, &config).await?;
+    let peers = servers::Peers::new(config.peer_origins.clone());
+    let network = network::Network::load(&pool, &config, &server).await?;
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
@@ -267,11 +317,23 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         events,
         bus,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
+        ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
+        probe_limits: Limiter::new(2.0, 60.0),
+        peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
+        peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
+        relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
+        relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
+        relay_streams: std::sync::Mutex::new(relay::Streams::default()),
+        stopping: tokio::sync::watch::channel(false).0,
         accounts,
         inbox: inbox::Limits::default(),
         link: link::Relay::default(),
         calls,
         media,
+        server,
+        peers,
+        copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
+        network,
     });
     Ok(Started { app, claim_token })
 }
@@ -374,6 +436,38 @@ pub fn router(app: Arc<App>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable())
                 .layer(axum::middleware::map_response(media::any_origin)),
         )
+        .route(
+            "/.well-known/comvoip/server",
+            get(servers::card).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/.well-known/comvoip/load",
+            get(servers::load_card).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/.well-known/comvoip/network",
+            get(network::list).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/v1/network",
+            get(network::servers).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/v1/probe",
+            get(servers::probe).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        // Apps redeem call tickets from whichever server's page they run.
+        .route(
+            "/v1/calls/ticket",
+            post(tickets::redeem)
+                .options(account::invite_preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    tickets::MAX_REDEEM_BYTES,
+                ))
+                .layer(axum::middleware::map_response(account::any_origin)),
+        )
+        // Other servers, each request signed with its server key.
+        .merge(peer_routes(&app.config))
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
@@ -383,6 +477,53 @@ pub fn router(app: Arc<App>) -> Router {
     match web {
         Some(web) => api.merge(web),
         None => api,
+    }
+}
+
+/// What other servers may ask of this one: only relayed requests while
+/// both hub moves and replicas are off (`COMVOIP_HUB_MOVES`,
+/// `COMVOIP_REPLICAS`), and those only while relaying is on
+/// (`COMVOIP_RELAY`), so the other paths are unknown here; whether a copy
+/// is ready for a move only while moves are on.
+fn peer_routes(config: &Config) -> Router<Arc<App>> {
+    let relayed = if config.relay {
+        Router::new()
+            .route("/v1/peer/spaces/{space}/submit", post(relay::submit))
+            .route("/v1/peer/spaces/{space}/listen", post(relay::listen))
+    } else {
+        Router::new()
+    };
+    if !config.hub_moves && !config.replicas {
+        return relayed;
+    }
+    let routes = Router::new()
+        .route("/v1/peer/spaces/{space}/log", get(peer::log))
+        .route("/v1/peer/spaces/{space}/groups", get(peer::groups))
+        .route("/v1/peer/spaces/{space}/events", get(peer::events))
+        .route("/v1/peer/spaces/{space}/messages", get(peer::messages))
+        .route(
+            "/v1/peer/spaces/{space}/message-ids",
+            get(peer::message_ids),
+        )
+        .route("/v1/peer/spaces/{space}/blobs/{id}", get(peer::blob))
+        .route("/v1/peer/heads", get(peer::heads))
+        .route("/v1/peer/replicas", get(network::replicas))
+        .merge(relayed);
+    let routes = if config.hub_moves && config.replicas {
+        // Told by every server that held a copy, whether this server's
+        // own failover setting is on or not: the split settles either way.
+        // Asked by a member's home taking a failover whether the replica
+        // here reaches its hub.
+        routes
+            .route("/v1/peer/failover", post(failover::told))
+            .route("/v1/peer/reach", get(failover::reach))
+    } else {
+        routes
+    };
+    if config.hub_moves {
+        routes.route("/v1/peer/moves/{space}", get(moves::ready))
+    } else {
+        routes
     }
 }
 
@@ -427,6 +568,15 @@ pub async fn serve(
             if let Err(e) = inbox::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring inbox items failed; retrying in an hour");
             }
+            if let Err(e) = tickets::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring call ticket nonces failed; retrying in an hour");
+            }
+            if let Err(e) = failover::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring servers' spans of contact failed; retrying in an hour");
+            }
+            if let Err(e) = relay::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
+            }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");
             }
@@ -444,6 +594,42 @@ pub async fn serve(
             }
         }
     });
+    // Copies of moving conversations whose copier stopped, resumed here
+    // at start and then as soon as their lease lapses.
+    let copying = app.clone();
+    let copies = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(moves::LEASE_SECONDS as u64));
+        loop {
+            tick.tick().await;
+            if let Err(e) = moves::sweep(&copying).await {
+                tracing::warn!(error = %e, "resuming copies of moving conversations failed; retrying in 90 seconds");
+            }
+        }
+    });
+    // Replicas kept here, followed by every process.
+    let replicas = tokio::spawn(replicas::follow(app.clone()));
+    // The servers each failover that landed here names, told until each
+    // answers.
+    let telling = tokio::spawn(failover::tell(app.clone()));
+    // The network's list, and the conversations network peers ask to copy.
+    let networking = tokio::spawn(network::follow(app.clone()));
+    // The load card, measured a second after start, then each minute.
+    let measuring = app.clone();
+    let load = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut tick = tokio::time::interval(servers::LOAD_EVERY);
+        loop {
+            tick.tick().await;
+            measuring.server.measure_load();
+        }
+    });
+    // Streams never finish by themselves: they end as the server stops,
+    // so its graceful shutdown doesn't wait on them.
+    let stopping = app.clone();
+    let shutdown = async move {
+        shutdown.await;
+        stopping.stopping.send_replace(true);
+    };
     let result = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
@@ -452,6 +638,11 @@ pub async fn serve(
     .await;
     bus::leave(&app_for_leave).await;
     expiry.abort();
+    copies.abort();
+    replicas.abort();
+    telling.abort();
+    networking.abort();
+    load.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();
     }

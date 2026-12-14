@@ -14,6 +14,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::*;
+use comvoip_core::address::Host;
 use comvoip_core::permissions::Permissions;
 use comvoip_server::calls;
 use comvoip_server::config::LiveKitConfig;
@@ -192,11 +193,20 @@ async fn with_livekit() -> (TestServer, Person, Client, LiveKit) {
 }
 
 async fn create_voice(client: &mut Client, owner: &Person, name: &str) -> u64 {
+    create_channel(client, owner, pb::ChannelKind::Voice, name).await
+}
+
+async fn create_channel(
+    client: &mut Client,
+    owner: &Person,
+    kind: pb::ChannelKind,
+    name: &str,
+) -> u64 {
     let entry = client
         .entry(
             &owner.identity,
             Change::CreateChannel(pb::CreateChannel {
-                kind: pb::ChannelKind::Voice.into(),
+                kind: kind.into(),
                 name: name.into(),
                 ..Default::default()
             }),
@@ -239,7 +249,10 @@ fn deny(channel: u64, bits: Permissions) -> Change {
 
 async fn join_voice(client: &mut Client, channel: u64) -> Result<pb::VoiceToken, pb::Error> {
     client
-        .request(Request::JoinVoice(pb::JoinVoice { channel }))
+        .request(Request::JoinVoice(pb::JoinVoice {
+            channel,
+            via: String::new(),
+        }))
         .await
         .map(|r| match r {
             Reply::VoiceToken(t) => t,
@@ -760,4 +773,609 @@ async fn forgetting_another_spaces_call_tells_this_community_nothing() {
         voice(&mut owner_client).await.rooms[0].participants.len(),
         1
     );
+}
+
+// -- Calls held on another server ----------------------------------------------
+
+const HUB: &str = "hub.example";
+const VIA: &str = "via.example";
+
+/// A server hosting a community with a voice channel ("the hub"), and a
+/// conversation there between its owner and Bob, whose home account is on
+/// another server with LiveKit that runs calls for it ("via"), reading the
+/// hub's card at its local address. Bob is a member of the community too.
+struct Federation {
+    hub: TestServer,
+    owner: Person,
+    /// The owner's connection, its requests directed at the conversation.
+    owner_client: Client,
+    /// The community's voice channel.
+    lounge: u64,
+    /// The conversation, and its channel.
+    space: u64,
+    chat: u64,
+    via: TestServer,
+    via_livekit: LiveKit,
+    /// The hub's LiveKit, where it has one, kept running with the hub.
+    _hub_livekit: Option<LiveKit>,
+    bob: Person,
+    /// Bob's connection, its requests directed at the conversation.
+    bob_client: Client,
+}
+
+/// Bob's identity document, naming his home on via.
+fn bob_document(bob: &Person) -> Signed {
+    bob.document_at(&format!("bob@{VIA}"), 1)
+}
+
+async fn federation() -> Federation {
+    federation_with(false).await
+}
+
+/// A federation whose hub has a LiveKit of its own too, if `hub_livekit`.
+async fn federation_with(hub_livekit: bool) -> Federation {
+    let hub_port = free_port();
+    let (hub, owner, mut owner_client) = founded_with(|c| {
+        c.domain = Host::parse(HUB).unwrap();
+        c.federated_calls = true;
+        if hub_livekit {
+            c.livekit = Some(LiveKit::config(hub_port));
+        }
+    })
+    .await;
+    let hub_livekit = match hub_livekit {
+        true => Some(LiveKit::start(hub_port, hub.addr).await),
+        false => None,
+    };
+    let lounge = create_voice(&mut owner_client, &owner, "Lounge").await;
+    change(&mut owner_client, &owner, invite(b"bob-code")).await;
+    let bob = Person::new();
+    let (mut bob_client, ready) = Client::login_with(&hub, &bob, bob_document(&bob)).await;
+    ready.unwrap();
+    let joined = Change::Join(pb::Join {
+        invite_code: b"bob-code".to_vec(),
+        identity_document: Some(bob_document(&bob)),
+    });
+    let entry = bob_client.entry(&bob.identity, joined).await;
+    bob_client.submit(entry).await.unwrap();
+
+    make_home_account(&hub, &owner, "owner").await;
+    let space = owner_client
+        .create_space(pb::SpaceKind::Group)
+        .await
+        .unwrap();
+    owner_client.open_space(space).await.unwrap();
+    owner_client
+        .submit(found_conversation(&owner, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    change(&mut owner_client, &owner, invite_for(b"bob-chat", &bob)).await;
+    let chat = create_channel(&mut owner_client, &owner, pb::ChannelKind::Text, "chat").await;
+    bob_client.open_space(space).await.unwrap();
+    let joined = Change::Join(pb::Join {
+        invite_code: b"bob-chat".to_vec(),
+        identity_document: Some(bob_document(&bob)),
+    });
+    let entry = bob_client.entry(&bob.identity, joined).await;
+    bob_client.submit(entry).await.unwrap();
+
+    let port = free_port();
+    let hub_origin = webauthn_rs::prelude::Url::parse(&format!("http://{}", hub.addr)).unwrap();
+    let via = TestServer::start_configured(fresh_database().await, |c| {
+        c.domain = Host::parse(VIA).unwrap();
+        c.federated_calls = true;
+        c.livekit = Some(LiveKit::config(port));
+        c.peer_origins.insert(Host::parse(HUB).unwrap(), hub_origin);
+    })
+    .await;
+    let via_livekit = LiveKit::start(port, via.addr).await;
+    Client::login_with(&via, &bob, bob_document(&bob))
+        .await
+        .1
+        .unwrap();
+    make_home_account(&via, &bob, "bob").await;
+    Federation {
+        hub,
+        owner,
+        owner_client,
+        lounge,
+        space,
+        chat,
+        via,
+        via_livekit,
+        _hub_livekit: hub_livekit,
+        bob,
+        bob_client,
+    }
+}
+
+async fn join_via(client: &mut Client, channel: u64, via: &str) -> Result<Reply, pb::Error> {
+    client
+        .request(Request::JoinVoice(pb::JoinVoice {
+            channel,
+            via: via.into(),
+        }))
+        .await
+}
+
+fn ticket(reply: Reply) -> pb::CallTicketIssued {
+    match reply {
+        Reply::CallTicket(t) => t,
+        other => panic!("expected a ticket, got {other:?}"),
+    }
+}
+
+fn presented(device: &SigningKey, ticket: Signed, via: &str, time: u64) -> Signed {
+    device.sign(
+        Purpose::TicketPresentation,
+        pb::TicketPresentation {
+            ticket: Some(ticket),
+            via: via.into(),
+            time,
+            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+        }
+        .encode_to_vec(),
+    )
+}
+
+/// Redeems at `via`: the status, and the JSON answer.
+async fn redeem(via: &TestServer, presentation: Signed, document: Signed) -> (u16, Value) {
+    let body = pb::RedeemTicket {
+        presentation: Some(presentation),
+        identity_document: Some(document),
+    }
+    .encode_to_vec();
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/calls/ticket", via.addr))
+        .header("content-type", "application/x-protobuf")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+/// A ticket for `device` of `identity` to the call in `channel` of
+/// `space`, signed by `signer` as the hub would sign it.
+fn ticket_signed_by(
+    signer: impl Fn(Vec<u8>) -> Signed,
+    space: u64,
+    channel: u64,
+    identity: PublicKey,
+    device: PublicKey,
+    expires: u64,
+) -> Signed {
+    signer(
+        pb::CallTicket {
+            issuer: HUB.into(),
+            via: VIA.into(),
+            space,
+            channel,
+            identity: identity.to_vec(),
+            device: device.to_vec(),
+            publish: vec!["microphone".into()],
+            expires,
+        }
+        .encode_to_vec(),
+    )
+}
+
+#[tokio::test]
+async fn a_call_held_elsewhere_admits_its_ticket_to_a_room_there_named_by_the_hub() {
+    let mut f = federation().await;
+    change(
+        &mut f.owner_client,
+        &f.owner,
+        deny(f.chat, Permissions::VIDEO),
+    )
+    .await;
+
+    let issued = ticket(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap());
+    assert_eq!(issued.via, VIA);
+    let (status, token) = redeem(
+        &f.via,
+        presented(&f.bob.device, issued.ticket.unwrap(), VIA, now()),
+        bob_document(&f.bob),
+    )
+    .await;
+    assert_eq!(status, 200, "{token}");
+    let room = format!("{HUB}/{}/{}", f.space, f.chat);
+    assert_eq!(token["room"], room.as_str());
+    let token = pb::VoiceToken {
+        livekit_url: token["livekit_url"].as_str().unwrap().into(),
+        token: token["token"].as_str().unwrap().into(),
+        room: room.clone(),
+    };
+    let _socket = connect(&token).await;
+    // What the hub's log lets Bob publish travels with the ticket.
+    f.via_livekit
+        .wait_for(&room, |p| {
+            p == [(
+                device_name(&f.bob),
+                vec![
+                    "MICROPHONE".to_string(),
+                    "SCREEN_SHARE".into(),
+                    "SCREEN_SHARE_AUDIO".into(),
+                ],
+            )]
+        })
+        .await;
+
+    // The hub hears who is in it from its devices.
+    f.bob_client
+        .request(Request::CallPresence(pb::CallPresence {
+            channel: f.chat,
+            here: true,
+        }))
+        .await
+        .unwrap();
+    let rooms = voice(&mut f.owner_client).await.rooms;
+    assert_eq!(rooms.len(), 1);
+    assert_eq!(rooms[0].participants[0].identity, f.bob.id().to_vec());
+
+    // A later device gets the call's server, whatever it names.
+    let later = ticket(join_via(&mut f.owner_client, f.chat, HUB).await.unwrap());
+    assert_eq!(later.via, VIA);
+    // An app that can't take a ticket is told why it can't join.
+    let e = join_via(&mut f.owner_client, f.chat, "").await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::Unavailable);
+
+    f.bob_client
+        .request(Request::CallPresence(pb::CallPresence {
+            channel: f.chat,
+            here: false,
+        }))
+        .await
+        .unwrap();
+    assert!(voice(&mut f.owner_client).await.rooms.is_empty());
+}
+
+#[tokio::test]
+async fn a_ticket_its_issuer_never_signed_is_refused() {
+    let mut f = federation().await;
+    let issued = ticket(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap());
+    // The same ticket, signed by a key that isn't the hub's.
+    let body = issued.ticket.unwrap().body;
+    let forger = SigningKey::generate();
+    let forged = forger.sign(Purpose::CallTicket, body);
+    let (status, answer) = redeem(
+        &f.via,
+        presented(&f.bob.device, forged, VIA, now()),
+        bob_document(&f.bob),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_FORGED")),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_for_someone_via_does_not_serve_is_refused() {
+    let mut f = federation().await;
+    // Carol is in the conversation, with no account on via. Bob's home
+    // may still hold the call.
+    let carol = Person::new();
+    change(
+        &mut f.owner_client,
+        &f.owner,
+        invite_for(b"carol-code", &carol),
+    )
+    .await;
+    let (mut carol_client, _) = Client::login(&f.hub, &carol).await;
+    carol_client.open_space(f.space).await.unwrap();
+    let entry = carol_client
+        .entry(&carol.identity, join(&carol, b"carol-code"))
+        .await;
+    carol_client.submit(entry).await.unwrap();
+    let issued = ticket(join_via(&mut carol_client, f.chat, VIA).await.unwrap());
+    let (status, answer) = redeem(
+        &f.via,
+        presented(&carol.device, issued.ticket.unwrap(), VIA, now()),
+        carol.document(1, vec![]),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_NOT_SERVED")),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_the_hub_signed_for_one_of_vias_users_needs_that_devices_own_signature() {
+    let f = federation().await;
+    let hub_signs = |body| f.hub.app.server.sign(Purpose::CallTicket, body);
+    let document = bob_document(&f.bob);
+    // The hub presents a ticket naming Bob's device, signed by a key of
+    // its own choosing.
+    let mallory = SigningKey::generate();
+    let for_bob = ticket_signed_by(
+        hub_signs,
+        f.space,
+        f.chat,
+        f.bob.id(),
+        f.bob.device.public(),
+        now() + 60,
+    );
+    let (status, answer) = redeem(
+        &f.via,
+        presented(&mallory, for_bob, VIA, now()),
+        document.clone(),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_FORGED")),
+        "{answer}"
+    );
+    // Or naming a device of its own as Bob's: Bob's document lists no such
+    // device.
+    let for_mallory = ticket_signed_by(
+        hub_signs,
+        f.space,
+        f.chat,
+        f.bob.id(),
+        mallory.public(),
+        now() + 60,
+    );
+    let (status, answer) = redeem(
+        &f.via,
+        presented(&mallory, for_mallory, VIA, now()),
+        document.clone(),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_FORGED")),
+        "{answer}"
+    );
+    // Signed by Bob's device, the same ticket is honoured.
+    let for_bob = ticket_signed_by(
+        hub_signs,
+        f.space,
+        f.chat,
+        f.bob.id(),
+        f.bob.device.public(),
+        now() + 60,
+    );
+    let (status, answer) = redeem(
+        &f.via,
+        presented(&f.bob.device, for_bob, VIA, now()),
+        document,
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn a_ticket_is_redeemed_once_and_only_in_its_time() {
+    let f = federation().await;
+    let hub_signs = |body| f.hub.app.server.sign(Purpose::CallTicket, body);
+    let document = bob_document(&f.bob);
+    let device = f.bob.device.public();
+    let fresh = || ticket_signed_by(hub_signs, f.space, f.chat, f.bob.id(), device, now() + 60);
+
+    let once = presented(&f.bob.device, fresh(), VIA, now());
+    assert_eq!(redeem(&f.via, once.clone(), document.clone()).await.0, 200);
+    let (status, answer) = redeem(&f.via, once, document.clone()).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_FORGED")),
+        "{answer}"
+    );
+
+    let past = ticket_signed_by(hub_signs, f.space, f.chat, f.bob.id(), device, now() - 1);
+    let (status, answer) = redeem(
+        &f.via,
+        presented(&f.bob.device, past, VIA, now()),
+        document.clone(),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_EXPIRED")),
+        "{answer}"
+    );
+
+    let late = presented(&f.bob.device, fresh(), VIA, now() - 301);
+    let (status, answer) = redeem(&f.via, late, document.clone()).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_EXPIRED")),
+        "{answer}"
+    );
+    let on_time = presented(&f.bob.device, fresh(), VIA, now() - 290);
+    assert_eq!(redeem(&f.via, on_time, document.clone()).await.0, 200);
+
+    // Presented to another server, it is no ticket for this one.
+    let elsewhere = presented(&f.bob.device, fresh(), "other.example", now());
+    let (status, answer) = redeem(&f.via, elsewhere, document).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_NOT_SERVED")),
+        "{answer}"
+    );
+}
+
+fn token(reply: Reply) -> pb::VoiceToken {
+    match reply {
+        Reply::VoiceToken(t) => t,
+        other => panic!("expected a token for the hub's LiveKit, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_first_device_to_join_names_the_calls_server_and_a_call_here_stays_here() {
+    // The hub has LiveKit too: a call that starts here goes on as before.
+    let mut f = federation_with(true).await;
+    let here = token(join_via(&mut f.owner_client, f.chat, HUB).await.unwrap());
+    assert_eq!(here.room, format!("{}.{}", f.space, f.chat));
+    token(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap());
+
+    let attic = create_channel(
+        &mut f.owner_client,
+        &f.owner,
+        pb::ChannelKind::Text,
+        "attic",
+    )
+    .await;
+    assert_eq!(
+        ticket(join_via(&mut f.bob_client, attic, VIA).await.unwrap()).via,
+        VIA
+    );
+    // The device that named it, while no one is in the call and no other
+    // device has its ticket, may name another: its app tries the host
+    // when the server it chose refuses it.
+    token(join_via(&mut f.bob_client, attic, HUB).await.unwrap());
+}
+
+#[tokio::test]
+async fn once_another_device_has_a_calls_ticket_the_call_keeps_its_server() {
+    let mut f = federation_with(true).await;
+    assert_eq!(
+        ticket(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap()).via,
+        VIA
+    );
+    assert_eq!(
+        ticket(join_via(&mut f.owner_client, f.chat, HUB).await.unwrap()).via,
+        VIA
+    );
+    // Named again by the device that named it, before anyone says they
+    // are in it, the call stays where the owner's device was sent.
+    assert_eq!(
+        ticket(join_via(&mut f.bob_client, f.chat, HUB).await.unwrap()).via,
+        VIA
+    );
+}
+
+#[tokio::test]
+async fn a_call_goes_elsewhere_only_to_a_conversation_members_home() {
+    let mut f = federation_with(true).await;
+    // A member naming a server no member of the conversation calls home
+    // gets the hub's own call, and so does whoever joins next.
+    let named = token(
+        join_via(&mut f.bob_client, f.chat, "evil.example")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(named.room, format!("{}.{}", f.space, f.chat));
+    token(join_via(&mut f.owner_client, f.chat, VIA).await.unwrap());
+
+    // A community's call stays on its server, even named for a member's
+    // home.
+    f.bob_client.space = 0;
+    f.owner_client.space = 0;
+    let named = token(join_via(&mut f.bob_client, f.lounge, VIA).await.unwrap());
+    assert_eq!(named.room, format!("0.{}", f.lounge));
+    token(join_via(&mut f.owner_client, f.lounge, HUB).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_call_held_elsewhere_forgets_devices_gone_quiet_and_ends_a_while_after() {
+    let mut f = federation_with(true).await;
+    let issued = ticket(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap());
+    assert_eq!(issued.via, VIA);
+    f.bob_client
+        .request(Request::CallPresence(pb::CallPresence {
+            channel: f.chat,
+            here: true,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(voice(&mut f.owner_client).await.rooms.len(), 1);
+    let age = |table: &'static str, column: &'static str| {
+        let pool = f.hub.pool.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET {column} = {column} - interval '10 minutes'"
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // Silent past its time, Bob is taken to have left; the call keeps its
+    // server while it was named a moment ago.
+    age("call_presence", "seen_at").await;
+    f.hub.app.calls.settle(&f.hub.app).await.unwrap();
+    assert!(voice(&mut f.owner_client).await.rooms.is_empty());
+    assert_eq!(
+        ticket(join_via(&mut f.owner_client, f.chat, HUB).await.unwrap()).via,
+        VIA
+    );
+
+    // Long after, the call has ended: the next device names afresh.
+    age("call_servers", "named_at").await;
+    f.hub.app.calls.settle(&f.hub.app).await.unwrap();
+    token(join_via(&mut f.owner_client, f.chat, HUB).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_member_who_loses_the_right_is_dropped_from_a_call_held_elsewhere() {
+    let mut f = federation().await;
+    ticket(join_via(&mut f.bob_client, f.chat, VIA).await.unwrap());
+    f.bob_client
+        .request(Request::CallPresence(pb::CallPresence {
+            channel: f.chat,
+            here: true,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(voice(&mut f.owner_client).await.rooms.len(), 1);
+    change(
+        &mut f.owner_client,
+        &f.owner,
+        deny(f.chat, Permissions::CONNECT),
+    )
+    .await;
+    f.hub.app.calls.settle(&f.hub.app).await.unwrap();
+    assert!(voice(&mut f.owner_client).await.rooms.is_empty());
+    let e = f
+        .bob_client
+        .request(Request::CallPresence(pb::CallPresence {
+            channel: f.chat,
+            here: true,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), ErrorCode::NotPermitted);
+}
+
+#[tokio::test]
+async fn probes_and_presented_tickets_from_one_network_are_rate_limited() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.federated_calls = true;
+    })
+    .await;
+    let http = reqwest::Client::new();
+    // Whatever refills while they are sent, each burst ends in a refusal.
+    let statuses = |path: &'static str, burst: usize| {
+        let http = http.clone();
+        let base = format!("http://{}", server.addr);
+        async move {
+            let mut statuses = Vec::new();
+            for _ in 0..burst + 40 {
+                let request = match path {
+                    "/v1/probe" => http.get(format!("{base}{path}")),
+                    _ => http.post(format!("{base}{path}")).body(Vec::<u8>::new()),
+                };
+                let status = request.send().await.unwrap().status().as_u16();
+                statuses.push(status);
+                if status == 429 {
+                    break;
+                }
+            }
+            statuses
+        }
+    };
+    let probes = statuses("/v1/probe", 60).await;
+    assert!(probes[..60].iter().all(|&s| s == 204), "{probes:?}");
+    assert_eq!(probes.last(), Some(&429), "{probes:?}");
+    // Refused for want of LiveKit, after the limit.
+    let tickets = statuses("/v1/calls/ticket", 30).await;
+    assert!(tickets[..30].iter().all(|&s| s == 503), "{tickets:?}");
+    assert_eq!(tickets.last(), Some(&429), "{tickets:?}");
 }

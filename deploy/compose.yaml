@@ -55,6 +55,29 @@ services:
       COMVOIP_LIVEKIT_API_URL: http://livekit:7880
       COMVOIP_LIVEKIT_API_KEY: comvoip
       COMVOIP_LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?run install.sh --update, which sets it}
+      # Whether calls may run on a nearer server, and this one's call
+      # service for others' calls.
+      COMVOIP_FEDERATED_CALLS: ${COMVOIP_FEDERATED_CALLS:-true}
+      # Whether conversations may move between this server and members'
+      # home servers.
+      COMVOIP_HUB_MOVES: ${COMVOIP_HUB_MOVES:-true}
+      # Whether this server keeps copies of conversations hosted elsewhere
+      # for its accounts, and serves its own to members' home servers.
+      COMVOIP_REPLICAS: ${COMVOIP_REPLICAS:-true}
+      # Whether this server passes its accounts' traffic for conversations
+      # it keeps copies of on to the servers hosting them, and takes what
+      # other servers pass on for their own accounts.
+      COMVOIP_RELAY: ${COMVOIP_RELAY:-true}
+      # Whether a member at home here may take a conversation over to this
+      # server's copy once its server has been out of reach for 15 minutes.
+      COMVOIP_FAILOVER: ${COMVOIP_FAILOVER:-true}
+      # Whether conversations may move here when all their members belong
+      # to this server's community, though none has an account here.
+      COMVOIP_HOST_FOR_MEMBERS: ${COMVOIP_HOST_FOR_MEMBERS:-false}
+      # A server network: the other servers this one lists (it keeps the
+      # list), or the invite it joined by; at most one of the two.
+      COMVOIP_NETWORK_SERVERS: ${COMVOIP_NETWORK_SERVERS:-}
+      COMVOIP_NETWORK: ${COMVOIP_NETWORK:-}
       # Attachments: the largest file (MB) and all files together (GB).
       COMVOIP_MAX_FILE_MB: ${COMVOIP_MAX_FILE_MB:-100}
       COMVOIP_MEDIA_MAX_GB: ${COMVOIP_MEDIA_MAX_GB:-20}

@@ -4,6 +4,112 @@ Notable changes to ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/); each release is published as
 the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
+## [0.2.0] - 2026-12-14
+
+### Added
+
+- **A conversation outlives its server.** When the server hosting a
+  conversation has been out of reach for 15 minutes, the app of a member
+  whose home server keeps a copy of it takes the conversation over to
+  that copy, and its members can send again there. Other members' apps
+  follow, as after a move. If the old server was only cut off and took
+  changes meanwhile, every server settles the split by the same rule:
+  the takeover wins unless the member who signed it was removed on the
+  other side or that side moved the conversation itself. Removals, bans
+  and permissions taken away on the losing side are carried over, and
+  nothing it added is; until a member's app carries them, the server
+  that won treats them as made; texts the losing side took are sent again once,
+  without their files. A takeover counts as the conversation's move for
+  the week, unless every other member's home server can't reach the old
+  server either, so a conversation that just moved still outlives its
+  new server. An old server that comes back having been reached
+  meanwhile (by another member, or by the member who took it over)
+  refuses the takeover, and the takeover gives way to it, so the
+  conversation never stays split. Operators can turn taking conversations over off with
+  `COMVOIP_FAILOVER=false`; apps built with `VITE_COMVOIP_FAILOVER=0`
+  don't take them over, and follow those others make.
+- **One connection for conversations hosted elsewhere.** When a member's
+  home server keeps a copy of a conversation hosted on another server,
+  the app sends and receives that conversation through the home server,
+  so a device needs no connection of its own to every server its
+  conversations are on. The device signs each request for the server
+  hosting the conversation, which takes it only from that member's own
+  home, only once and only within 5 minutes of when it was signed, and
+  checks it as if the device had connected directly; the home passes on
+  only encrypted messages, and the app checks everything that comes back
+  as it does from the conversation's own server. Files and calls still
+  go to the hosting server directly. When relaying fails, the app
+  connects to the hosting server directly again. Operators can turn
+  this off with `COMVOIP_RELAY=false`; apps built with
+  `VITE_COMVOIP_RELAY=0` don't relay.
+- **Server networks.** Self-hosters can join their servers into a
+  network: one operator lists the others (`COMVOIP_NETWORK_SERVERS`) and
+  prints an invite (`comvoipd network-invite`), which each other operator
+  pastes into `COMVOIP_NETWORK`. Any member of a conversation hosted on a
+  server in a network can then turn on "Keep copies on the network" (the
+  button names the server): the network's servers are named in the
+  conversation's signed log, each copies its encrypted history within a
+  minute and keeps it up to date, and turning it off deletes their
+  copies. A server keeps copies only for servers in its network, and only
+  of conversations whose log names it.
+- **Read a conversation while its server is down.** Each member's home
+  server keeps a copy of the conversations hosted elsewhere that the
+  member is in, copied from the server hosting it and followed within
+  seconds. When the server hosting a conversation can't be reached, the
+  app reads its history through the member's home, read-only, and returns
+  to the conversation's server once it is back. Copies hold only encrypted messages, and the
+  apps check everything read from them as they do from the conversation's
+  own server. Any member can turn copies off for a conversation ("Stop
+  keeping copies"); its history then depends on its own server alone, and
+  the homes delete theirs. Operators can turn this off with
+  `COMVOIP_REPLICAS=false`.
+- **Conversations move to the server nearest their members.** Each
+  member's app times its round trip to the conversation's server and to
+  the others it could move to, at most hourly while open, and shares the
+  result only with the conversation's members, encrypted. Once another
+  server has been at least 30% and 40 ms nearer them for a whole day, and
+  its published load (`/.well-known/comvoip/load`, signed by its server
+  key) shows room, one member's app moves the conversation there, at most
+  once a week. Nobody picks a server. Apps built with
+  `VITE_COMVOIP_PLACEMENT=0` don't do this.
+- **Move a conversation to another server.** Any member can move a
+  conversation to the home server of one of its members, for example
+  when the server hosting it is slow for them: open the conversation and
+  choose "Move it…". The new server copies the conversation's encrypted
+  history from the old one, server to server; once a member signs the
+  move in the conversation's log, everyone's app follows it there, and
+  the old server takes no more messages. A conversation moves at most
+  once a week, and a server copies one only when one of its members has
+  an account there. Servers can't move a conversation on their own, and
+  a copied message altered on the way is refused by the apps. Operators
+  can turn this off with `COMVOIP_HUB_MOVES=false`. An operator can also
+  let their server host conversations whose members all belong to its
+  community, though none has an account there, with
+  `COMVOIP_HOST_FOR_MEMBERS=true` (off by default).
+- **Calls on the nearest server.** A conversation's call can run on one of
+  its members' home servers when that answers its callers sooner than the
+  server hosting the conversation. The host vouches for each caller with a
+  short-lived ticket signed by its new server key, which the other server
+  checks against the host's published server card
+  (`/.well-known/comvoip/server`). Calls stay end-to-end encrypted with
+  keys only the callers hold. Operators can turn this off with
+  `COMVOIP_FEDERATED_CALLS=false`.
+- **Messages stay on your devices.** Each device keeps the messages it
+  received, encrypted at rest, and shows them when their server can't be
+  reached. A conversation whose server has been gone a week stays
+  readable, marked read-only; a group can still be started again, and
+  the old one stays readable beside the new one until removed from the
+  list. "Show earlier messages" pages back through what the device kept.
+
+### Upgrade and operation notes
+
+- **This release can't be moved back to 0.1.0.** Its database keys each
+  message by its conversation as well as its id, so a moved conversation
+  keeps its messages' ids; 0.1.0 can then no longer store members' key
+  requests. To go back, restore a backup taken before the update, which
+  loses everything written since (see
+  [docs/self-hosting.md](docs/self-hosting.md#pinning-a-release)).
+
 ## [0.1.0] - 2026-12-13
 
 The first release: a self-hosted, end-to-end encrypted voice and text
@@ -81,4 +187,5 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.2.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.2.0
 [0.1.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.1.0

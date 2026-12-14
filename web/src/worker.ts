@@ -37,6 +37,8 @@ import init, {
   public_key_of,
   qr_svg,
   rotated_away,
+  load_card,
+  server_card,
   suggest_name,
   vault_key,
   vault_open,
@@ -76,13 +78,16 @@ import type {
 import { shownInline } from "./protocol";
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
+  History,
   Store,
   socialDefaults,
   upgrade,
   type ConversationEntry,
   type FriendEntry,
   type KeptKeyChange,
+  type KeptMessage,
   type ListEntry,
+  type Place,
   type Saved,
   type SavedSpace,
 } from "./store";
@@ -164,6 +169,8 @@ function socketUrl(host: string): string {
 // -- State ------------------------------------------------------------------
 
 let store: Store | null = null;
+/// The messages this device keeps; null while the app flag is off.
+let history: History | null = null;
 let saved: Saved | null = null;
 let saving: Promise<void> = Promise.resolve();
 let pendingKey = 0;
@@ -178,6 +185,7 @@ function emptyScreen(host: string): Screen {
     pending: [],
     uploads: [],
     ready: [],
+    earlier: [],
     inviteLink: null,
     callCheck: false,
     recovery: null,
@@ -223,7 +231,13 @@ interface Conn {
   spaces: Map<string, Space>;
   /// Spaces asked for, answered in order.
   creating: { resolve: (space: string) => void; reject: (e: Problem) => void }[];
+  /// Copies asked for, for a move here, answered in order.
+  moving: ((answer: MoveAnswer) => void)[];
+  keptFor: Session | null;
+  dropped: Set<string>;
 }
+
+type MoveAnswer = Extract<EngineEvent, { type: "moveProgress" } | { type: "moveRefused" }>;
 
 /// A conversation's session, on its host's connection.
 interface Space {
@@ -233,8 +247,39 @@ interface Space {
   session: Session | null;
   restored: boolean;
   wakeTimer: ReturnType<typeof setTimeout> | null;
-  screen: Omit<ConversationScreen, "name" | "kind" | "connection" | "gone"> & { failures: number };
+  screen: Omit<
+    ConversationScreen,
+    | "name"
+    | "kind"
+    | "connection"
+    | "gone"
+    | "replaced"
+    | "host"
+    | "moveTo"
+    | "homes"
+    | "keptAtHome"
+    | "network"
+    | "reading"
+  > & { failures: number };
   unread: boolean;
+  keptFor: Session | null;
+  dropped: Set<string>;
+  /// A move of this conversation signed and not yet landed or refused.
+  moving: ((refused: { message: string; again: boolean } | null) => void) | null;
+  /// Read from the replica at `host` (its connection's) while its hub,
+  /// this host and space, can't be reached; or, with `relayed`, reached
+  /// through that replica, this account's home.
+  reading: { host: string; space: string } | null;
+  /// With `reading`: sent to and heard from the hub through the home,
+  /// which relays it, rather than read from the home's copy alone.
+  relayed: boolean;
+  /// When relaying it last failed, so it isn't tried again at once.
+  relayFailedAt: number;
+  /// Servers a placement move of this conversation failed to since this
+  /// device last shared its round trips: passed over like a full server
+  /// until it shares them again, an hour on, so a server that refuses
+  /// moves isn't asked again every round.
+  placementFailed: Set<string>;
 }
 
 const conns = new Map<string, Conn>();
@@ -349,6 +394,8 @@ function connect(c: Conn) {
       setConnection(c, "offline");
     }
     if (c.closed || c.halted) return;
+    readReplicasLater(c);
+    unrelayLater(c);
     // Back off, with jitter, so a restarted server isn't met by every
     // client at once.
     const wait = c.backoff * (0.5 + Math.random());
@@ -412,6 +459,13 @@ type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
+  | { type: "moved"; domain: string; space: string }
+  | { type: "superseded"; domain: string; space: string }
+  | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
+  | { type: "moveRefused"; message: string; again: boolean }
+  | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
+  | { type: "replicaRefused"; from: string; space: string; message: string }
+  | { type: "relayEnded"; reason: string }
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
@@ -429,15 +483,159 @@ type EngineEvent =
   | { type: "deviceRevoked" }
   | { type: "keysChanged"; statement: string }
   | { type: "memberKeysChanged"; old: string; new: string }
+  | { type: "callTicket"; channel: number; via: string; redeem: string }
   | CallEvent;
 
-/// Hands a call's event to the page, which holds LiveKit's room.
+/// Hands a call's event to the page, which holds LiveKit's room; a ticket
+/// for a call held on another server is redeemed there first.
 function callEvent(where: string, event: EngineEvent): boolean {
   if (event.type === "callToken" || event.type === "callKeys" || event.type === "callUnentitled" || event.type === "callLeft") {
+    if (event.type === "callLeft") callRetried.delete(`${where}#${event.channel}`);
     postMessage({ type: "call", where, event } satisfies Push);
     return true;
   }
+  if (event.type === "callTicket") {
+    void redeemTicket(where, event);
+    return true;
+  }
   return false;
+}
+
+// -- Choosing a call's server -------------------------------------------------
+
+/// Whether a conversation's call may run on a server nearer its callers
+/// than its host (on unless the app is built with
+/// `VITE_COMVOIP_CALL_CHOICE=0`).
+const CHOOSE_CALL_SERVER = import.meta.env.VITE_COMVOIP_CALL_CHOICE !== "0";
+/// Round trips timed per server; the median counts.
+const PROBES = 5;
+/// The whole of a server's card and probes, and a ticket's redeem.
+const CALL_SERVER_TIMEOUT_MS = 3_000;
+/// How much nearer another server must be than the conversation's host
+/// for the call to go there: within it, the host serves as before.
+const CALL_SERVER_MARGIN_MS = 10;
+
+/// Calls whose ticket was refused once and were asked for again at their
+/// host, by `where#channel`.
+const callRetried = new Set<string>();
+
+/// What a server's card says it does for others, and the median of
+/// `PROBES` round trips to it, timed after reading the card over the same
+/// connection; null when it doesn't answer within the time allowed.
+async function timeServer(
+  origin: string,
+  domain: string,
+): Promise<{ ms: number; calls: boolean; members: boolean; card: Uint8Array } | null> {
+  const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${origin}/.well-known/comvoip/server`, { signal });
+    if (!response.ok) return null;
+    const card = new Uint8Array(await response.arrayBuffer());
+    const read = JSON.parse(server_card(card)) as { domain: string; calls: boolean; members: boolean };
+    if (read.domain !== domain) return null;
+    const times: number[] = [];
+    for (let i = 0; i < PROBES; i++) {
+      const start = performance.now();
+      const probe = await fetch(`${origin}/v1/probe`, { cache: "no-store", signal });
+      if (probe.status !== 204) return null;
+      times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    return { ms: times[Math.floor(times.length / 2)], calls: read.calls, members: read.members, card };
+  } catch {
+    return null;
+  }
+}
+
+/// As `timeServer`, null too when the server doesn't run calls for
+/// others.
+async function callServerRoundTrip(origin: string, domain: string): Promise<number | null> {
+  const timed = await timeServer(origin, domain);
+  return timed?.calls ? timed.ms : null;
+}
+
+/// The server whose LiveKit `channel`'s call at `where` should use, by
+/// this device's round trips: the conversation's host, or the home of its
+/// members that serves every one of them and answers sooner by more than
+/// the margin. A call under way, or a community's, stays with its host,
+/// which names the server it already uses.
+async function chooseCallServer(where: string, channel: number): Promise<string> {
+  const space = where.includes("/") ? findSpace(where) : null;
+  const host = space ? hubOf(space).host : where;
+  const hub = serverName(host);
+  const view = space?.screen.view;
+  if (!CHOOSE_CALL_SERVER || !view?.community) return hub;
+  if (view.community.channels.find((c) => c.id === channel)?.voice.length) return hub;
+  const members = view.community.members;
+  /// Whether `domain` serves `member`: its home, or a member of the
+  /// community there, as this device's copy of that community's log says.
+  const serves = (domain: string, member: { id: string; address: string }) => {
+    if (domainOf(member.address) === domain) return true;
+    const there = [...conns.values()].find((c) => serverName(c.host) === domain);
+    return there?.screen.view?.community?.members.some((m) => m.id === member.id) ?? false;
+  };
+  const homes = new Set(members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== hub));
+  const candidates = [...homes].filter((home) => members.every((m) => serves(home, m)));
+  if (candidates.length === 0) return hub;
+  const [atHub, ...elsewhere] = await Promise.all([
+    callServerRoundTrip(originOf(host), hub),
+    ...candidates.map((home) => callServerRoundTrip(originOf(home), home)),
+  ]);
+  let best: { domain: string; ms: number } | null = null;
+  candidates.forEach((domain, i) => {
+    const ms = elsewhere[i];
+    if (ms !== null && (best === null || ms < best.ms)) best = { domain, ms };
+  });
+  const chosen = best as { domain: string; ms: number } | null;
+  if (!chosen) return hub;
+  if (atHub !== null && chosen.ms + CALL_SERVER_MARGIN_MS >= atHub) return hub;
+  return chosen.domain;
+}
+
+/// Presents a call's ticket at the server holding the call and hands its
+/// LiveKit token to the page. Refused there, the call is asked for once
+/// more at its host, which may name its own LiveKit; refused again, it
+/// ends with the reason.
+async function redeemTicket(where: string, event: { channel: number; via: string; redeem: string }) {
+  const key = `${where}#${event.channel}`;
+  const end = (message: string) => {
+    callRetried.delete(key);
+    const sending = sessionOf(where);
+    sending?.session.leave_call(event.channel, Date.now());
+    sending?.flush();
+    postMessage({ type: "call", where, event: { type: "callLeft", channel: event.channel, message } } satisfies Push);
+  };
+  const again = (message: string) => {
+    const sending = sessionOf(where);
+    if (callRetried.has(key) || !sending) return end(message);
+    callRetried.add(key);
+    sending.session.join_call(event.channel, serverName(sending.host), Date.now());
+    sending.flush();
+  };
+  let response: Response;
+  try {
+    response = await fetch(`${originOf(event.via)}/v1/calls/ticket`, {
+      method: "POST",
+      headers: { "content-type": "application/x-protobuf" },
+      body: unb64(event.redeem) as BufferSource,
+      signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+    });
+  } catch {
+    return again(`This call is on ${event.via}, which can't be reached right now.`);
+  }
+  if (!response.ok) {
+    const refusal = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
+    const message = refusal?.message ?? `${event.via} answered ${response.status}.`;
+    if (refusal?.code === "TICKET_NOT_SERVED" || refusal?.code === "UNAVAILABLE") return again(message);
+    return end(message);
+  }
+  const token = (await response.json()) as { livekit_url: string; token: string; room: string };
+  callRetried.delete(key);
+  postMessage({
+    type: "call",
+    where,
+    event: { type: "callToken", channel: event.channel, url: token.livekit_url, token: token.token, room: token.room },
+  } satisfies Push);
 }
 
 function handle(c: Conn, events: EngineEvent[]) {
@@ -479,6 +677,8 @@ function handle(c: Conn, events: EngineEvent[]) {
           void persist();
         }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
+        backToHub(c);
+        if (c.host === saved?.home) relayAll();
         if (c.host === saved?.home) {
           void syncInbox();
           void startDms();
@@ -487,6 +687,14 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "spaceCreated":
         c.creating.shift()?.resolve(event.space);
+        break;
+      case "moveProgress":
+      case "moveRefused":
+        c.moving.shift()?.(event);
+        break;
+      case "replicaProgress":
+      case "replicaRefused":
+        replicaAnswered(c, event);
         break;
       case "spaceRefused":
         c.creating.shift()?.reject(new Problem(event.message));
@@ -506,16 +714,14 @@ function handle(c: Conn, events: EngineEvent[]) {
         uploadAnswered(c.host, event);
         break;
       case "message":
-        addMessage(screen, event, c.host);
+        received(c.host, c, event);
         if (!event.history && c.host !== active && event.sender !== screen.view?.me) c.unread = true;
         changed = true;
         break;
-      case "deleted": {
-        const list = screen.messages[event.channel];
-        if (list) screen.messages[event.channel] = list.filter((m) => m.id !== event.id);
+      case "deleted":
+        deleted(c.host, c, event.channel, event.id);
         changed = true;
         break;
-      }
       case "admissionRefused":
         if (kept?.intent?.includes('"rotate"')) {
           // The key change's entry was refused here: say why, and try
@@ -559,12 +765,14 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "notice":
         notice(screen, event);
+        if (event.notice === "invalidState") keepAgain(c.host, c, event.channel, event.id);
         changed = true;
         break;
     }
   }
   if (!changed || !c.session) return;
   screen.view = JSON.parse(c.session.view(Date.now())) as View;
+  showKept(c.host, c);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
@@ -627,15 +835,19 @@ function notice(
   }
 }
 
+/// Shows `m` at `where`, unless shown already; answers whether it was new.
+/// A message this device kept stands for none sent from here meanwhile
+/// (`sentHere` false), though one of its sender's own sent here may have
+/// the same text.
 function addMessage(
   screen: Pick<Screen, "messages" | "pending"> & { view: View | null },
-  m: Omit<ChatMessage, "attachments"> & { attachments: ArrivedFile[] },
+  m: KeptMessage,
   where: string,
-) {
-  const list = (screen.messages[m.channel] ??= []);
-  if (list.some((x) => x.id === m.id)) return;
+  sentHere = true,
+): boolean {
   // Kept by the message that carries them, so another message naming the
-  // same file with other secrets changes nothing of this one's.
+  // same file with other secrets changes nothing of this one's. A message
+  // shown from what this device kept takes them again as it arrives.
   m.attachments.forEach((a, index) =>
     fileSecrets.set(where, m.channel, m.id, index, {
       blob: a.blob,
@@ -645,6 +857,8 @@ function addMessage(
       size: a.size,
     }),
   );
+  const list = (screen.messages[m.channel] ??= []);
+  if (list.some((x) => x.id === m.id)) return false;
   const message: ChatMessage = {
     id: m.id,
     channel: m.channel,
@@ -653,17 +867,132 @@ function addMessage(
     serverTime: m.serverTime,
     text: m.text,
     attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
+    ...(m.invalidState ? { invalidState: true } : {}),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
   while (i > 0 && list[i - 1].id > m.id) i--;
   list.splice(i, 0, message);
-  if (screen.view && m.sender === screen.view.me) {
+  if (sentHere && screen.view && m.sender === screen.view.me) {
     const p = screen.pending.findIndex(
       (x) => x.channel === m.channel && x.text === m.text && x.files.length === m.attachments.length,
     );
     if (p >= 0) screen.pending.splice(p, 1);
   }
+  return true;
+}
+
+// -- Messages kept on this device ----------------------------------------------
+
+/// Whether this device keeps the messages it receives, so it shows them
+/// with no server reachable: the app flag `VITE_COMVOIP_LOCAL_HISTORY`,
+/// on unless built with "0". Off, what was kept is erased when the app
+/// starts.
+const KEEP_HISTORY = import.meta.env.VITE_COMVOIP_LOCAL_HISTORY !== "0";
+/// Kept messages shown per channel when a session starts: as many as the
+/// engine's first page of history, so a community of many channels opens
+/// holding no more than it did.
+const KEPT_FIRST = 50;
+/// Kept messages added by each "Show earlier messages".
+const KEPT_PAGE = 200;
+
+/// A community's or conversation's session, as its kept messages need it.
+interface Keeper {
+  session: Session | null;
+  screen: Pick<Screen, "messages" | "pending" | "earlier"> & { view: View | null };
+  /// The session whose kept messages were shown, so a new one shows them
+  /// again.
+  keptFor: Session | null;
+  /// Messages deleted for everyone while kept ones were being read, as
+  /// `channel:id`, which the reading mustn't show again.
+  dropped: Set<string>;
+}
+
+/// Where `k`'s messages are kept: under its log's root, read from the
+/// session where the shown view has none yet.
+function placeOf(where: string, k: Keeper): Place | null {
+  if (!history || !k.session) return null;
+  const root = k.screen.view?.community?.root ?? (JSON.parse(k.session.view(Date.now())) as View).community?.root;
+  return root ? { where, root } : null;
+}
+
+/// A message the engine opened: shown, and kept if it is new here.
+function received(where: string, k: Keeper, event: KeptMessage) {
+  const m: KeptMessage = {
+    id: event.id,
+    channel: event.channel,
+    sender: event.sender,
+    sentAt: event.sentAt,
+    serverTime: event.serverTime,
+    text: event.text,
+    attachments: event.attachments.map((a) => ({
+      blob: a.blob,
+      name: a.name,
+      type: a.type,
+      size: a.size,
+      readSecret: a.readSecret,
+      key: a.key,
+    })),
+  };
+  if (!addMessage(k.screen, m, where)) return;
+  const place = placeOf(where, k);
+  if (place) history!.keep(place, m);
+}
+
+/// A message deleted for everyone, as the log says: it goes from the
+/// screen and from what this device kept. One deleted while this device
+/// heard nothing stays as last seen.
+function deleted(where: string, k: Keeper, channel: number, id: number) {
+  const list = k.screen.messages[channel];
+  if (list) k.screen.messages[channel] = list.filter((m) => m.id !== id);
+  k.dropped.add(`${channel}:${id}`);
+  const place = placeOf(where, k);
+  if (place) history!.drop(place, channel, id);
+}
+
+/// Keeps message `id` again as it is now shown: marked, say.
+function keepAgain(where: string, k: Keeper, channel: number, id: number) {
+  const m = k.screen.messages[channel]?.find((x) => x.id === id);
+  const place = placeOf(where, k);
+  if (!m || !place) return;
+  const attachments = m.attachments.flatMap((a, index) => {
+    const secret = fileSecrets.get(where, channel, id, index);
+    return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key }] : [];
+  });
+  history!.keep(place, { ...m, attachments });
+}
+
+/// Shows what this device kept for `k`'s current session, once its root
+/// is known: the newest of each channel, beside what the server sends.
+function showKept(where: string, k: Keeper) {
+  const session = k.session;
+  if (!history || !session || k.keptFor === session) return;
+  const place = placeOf(where, k);
+  if (!place) return;
+  k.keptFor = session;
+  void history.newest(place, KEPT_FIRST).then(({ messages, earlier }) => {
+    if (k.session !== session) return;
+    for (const m of messages) {
+      if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+    }
+    k.screen.earlier = earlier;
+    push();
+  });
+}
+
+/// Shows the kept messages of `channel` before those shown.
+async function showEarlier(where: string, k: Keeper, channel: number) {
+  const session = k.session;
+  const place = placeOf(where, k);
+  const first = k.screen.messages[channel]?.[0];
+  if (!history || !place || !first) return;
+  const { messages, more } = await history.earlier(place, channel, first.id, KEPT_PAGE);
+  if (k.session !== session) return;
+  for (const m of messages) {
+    if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+  }
+  k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
+  push();
 }
 
 function newConn(host: string): Conn {
@@ -687,6 +1016,9 @@ function newConn(host: string): Conn {
     signedInAt: 0,
     spaces: new Map(),
     creating: [],
+    moving: [],
+    keptFor: null,
+    dropped: new Set(),
   };
   conns.set(host, c);
   return c;
@@ -716,7 +1048,9 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.restored = fromSnapshot;
   c.screen.messages = {};
   c.screen.ready = [];
+  c.screen.earlier = [];
   c.screen.view = JSON.parse(session.view(Date.now())) as View;
+  showKept(c.host, c);
   if (c.socket) {
     const old = c.socket;
     c.socket = null;
@@ -777,6 +1111,7 @@ function fail(c: Conn, message: string) {
 /// Stops `c`'s community. Conversations hosted on the same server go on:
 /// its community session gives way to one that only signs in.
 function dropCommunity(c: Conn) {
+  history?.forget(c.host);
   if (c.spaces.size === 0 || !saved) {
     close(c);
     return;
@@ -797,6 +1132,7 @@ function forget(host: string) {
   if (!saved || host === saved.home) return;
   const c = conns.get(host);
   if (c) dropCommunity(c);
+  else history?.forget(host);
   delete saved.servers[host];
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
   void persist();
@@ -882,7 +1218,7 @@ function sessionOf(where: string): {
     const s = findSpace(where);
     const c = s && conns.get(s.host);
     if (!s?.session || !c) return null;
-    return { session: s.session, host: s.host, screen: s.screen, flush: () => afterSpace(c, s) };
+    return { session: s.session, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
   }
   const c = conns.get(where);
   if (!c?.session) return null;
@@ -994,7 +1330,7 @@ function removeBlob(u: Upload) {
 /// unasked is at most 20 MB), and no more than that is read.
 async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
   const f = fileSecrets.get(where, channel, message, index);
-  const host = where.includes("/") ? where.slice(0, where.lastIndexOf("/")) : where;
+  const host = where.includes("/") ? hostOf(where) : where;
   if (!f) throw new Problem(UNOPENABLE);
   let response: Response;
   try {
@@ -1027,8 +1363,8 @@ function spaceKey(host: string, space: string): string {
 }
 
 function findSpace(key: string): Space | null {
-  const host = key.slice(0, key.lastIndexOf("/"));
-  return conns.get(host)?.spaces.get(key) ?? null;
+  const replica = saved?.spaces[key]?.replica;
+  return conns.get(hostOf(key))?.spaces.get(key) ?? (replica && conns.get(replica.host)?.spaces.get(key)) ?? null;
 }
 
 /// Starts the session of conversation `key` from what this device keeps.
@@ -1036,9 +1372,8 @@ function openSpace(key: string) {
   if (!saved || findSpace(key)) return;
   const kept = saved.spaces[key];
   if (!kept) return;
-  const cut = key.lastIndexOf("/");
-  const host = key.slice(0, cut);
-  const space = key.slice(cut + 1);
+  const host = hostOf(key);
+  const space = kept.at?.space ?? key.slice(key.lastIndexOf("/") + 1);
   const c = connFor(host);
   const s: Space = {
     key,
@@ -1047,8 +1382,26 @@ function openSpace(key: string) {
     session: null,
     restored: false,
     wakeTimer: null,
-    screen: { key, view: null, messages: {}, pending: [], uploads: [], ready: [], notice: null, banner: null, failures: 0 },
+    screen: {
+      key,
+      view: null,
+      messages: {},
+      pending: [],
+      uploads: [],
+      ready: [],
+      earlier: [],
+      notice: null,
+      banner: null,
+      failures: 0,
+    },
     unread: false,
+    keptFor: null,
+    dropped: new Set(),
+    moving: null,
+    reading: null,
+    relayed: false,
+    relayFailedAt: 0,
+    placementFailed: new Set(),
   };
   c.spaces.set(key, s);
   startSpace(c, s, kept.snapshot ? restore(kept.snapshot, host) : null, kept.intent);
@@ -1077,7 +1430,9 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.restored = restored !== null;
   s.screen.messages = {};
   s.screen.ready = [];
+  s.screen.earlier = [];
   s.screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  showKept(s.key, s);
   if (c.signedIn) {
     s.session.open_space(Date.now());
     afterSpace(c, s);
@@ -1163,16 +1518,27 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         uploadAnswered(s.key, event);
         break;
       case "message":
-        addMessage(screen, event, s.key);
+        received(s.key, s, event);
         if (!event.history && event.sender !== screen.view?.me && !(atHome && selected === s.key)) s.unread = true;
         changed = true;
         break;
-      case "deleted": {
-        const list = screen.messages[event.channel];
-        if (list) screen.messages[event.channel] = list.filter((m) => m.id !== event.id);
+      case "deleted":
+        deleted(s.key, s, event.channel, event.id);
         changed = true;
         break;
-      }
+      case "moved":
+        followMove(c, s, event.domain, event.space);
+        return;
+      case "superseded":
+        giveWay(c, s, event.domain, event.space);
+        return;
+      case "relayEnded":
+        unrelay(c, s, true);
+        return;
+      case "moveRefused":
+        s.moving?.({ message: event.message, again: event.again });
+        s.moving = null;
+        break;
       case "failed":
       case "admissionRefused":
         screen.notice = event.message;
@@ -1182,6 +1548,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "notice":
         notice(screen, event);
+        if (event.notice === "invalidState") keepAgain(s.key, s, event.channel, event.id);
         changed = true;
         break;
       case "changed":
@@ -1193,6 +1560,8 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   }
   if (!changed || !s.session || !saved || !kept) return;
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
+  showKept(s.key, s);
+  askReplica(s);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept.intent) {
     kept.intent = null;
@@ -1215,8 +1584,8 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     for (const invite of ready) {
       enqueue(invite.address, invite.identity, {
         type: "conversationInvite",
-        host: s.host,
-        space: s.space,
+        host: hubOf(s).host,
+        space: hubOf(s).space,
         root,
         inviteCode: invite.code,
         kind: entry?.kind ?? "direct",
@@ -1358,16 +1727,14 @@ function homeScreen(): HomeScreen | null {
       name: title(shown, s),
       kind: shown.kind,
       connection: conns.get(s.host)?.screen.connection ?? "offline",
-      // Judged only while this device reaches its home, so a device that
-      // was itself offline a week doesn't count every group gone.
-      gone:
-        shown.kind === "group" &&
-        conns.get(saved.home)?.signedIn === true &&
-        // and has failed to reach the group's server since, so a week's
-        // outage of this device's own network doesn't show it gone before
-        // that server had its chance.
-        (conns.get(s.host)?.failedAt ?? 0) > (conns.get(saved.home)?.signedInAt ?? Infinity) &&
-        Date.now() - (saved.unreachable?.[s.host] ?? Infinity) >= GONE_AFTER_MS,
+      replaced: shown.replaced === true,
+      gone: isGone(shown),
+      host: serverName(hubOf(s).host),
+      moveTo: readOnly(s) ? [] : moveCandidates(s),
+      homes: readOnly(s) ? [] : otherHomes(s),
+      keptAtHome: saved.spaces[s.key]?.replica !== undefined,
+      network: readOnly(s) ? [] : networkOf(hubOf(s).host),
+      reading: readOnly(s) ? serverName(hubOf(s).host) : null,
     };
   }
   return {
@@ -1395,6 +1762,7 @@ function homeScreen(): HomeScreen | null {
         key: e.conversation,
         name: title(e, space),
         kind: e.kind,
+        replaced: e.replaced === true,
         unread: space?.unread ?? false,
         call: conversationCall(space?.screen.view ?? null),
       };
@@ -1408,9 +1776,27 @@ function homeScreen(): HomeScreen | null {
   };
 }
 
-/// How long a group's server is out of reach before the group is shown as
-/// gone, with a way to start it again.
+/// How long a conversation's server is out of reach before it is shown as
+/// gone: read-only, and for a group, with a way to start it again.
 const GONE_AFTER_MS = 7 * 24 * 3600 * 1000;
+
+/// Whether conversation `e` is shown as gone: replaced, or its server out
+/// of reach a week.
+function isGone(e: ConversationEntry): boolean {
+  if (e.replaced) return true;
+  if (!saved) return false;
+  const home = conns.get(saved.home);
+  return (
+    // Judged only while this device reaches its home, so a device that
+    // was itself offline a week doesn't count every conversation gone,
+    home?.signedIn === true &&
+    // and has failed to reach the conversation's server since, so a
+    // week's outage of this device's own network doesn't show it gone
+    // before that server had its chance.
+    (conns.get(hostOf(e.conversation))?.failedAt ?? 0) > home.signedInAt &&
+    Date.now() - (saved.unreachable?.[hostOf(e.conversation)] ?? Infinity) >= GONE_AFTER_MS
+  );
+}
 
 /// Where this account moved, when its newest document names another
 /// server than this device's home, with the host this device reaches that
@@ -1736,17 +2122,17 @@ async function settleMove() {
     if (was && hostOf(was) === old) {
       try {
         await startConversation("direct", [friend], "chat");
-        dropConversation(was);
+        replaceConversation(was, friend.name);
       } catch {
         left = true;
       }
     }
   }
   // A direct conversation on the old home that no friend's entry names
-  // any longer was replaced, though a reload came before it was dropped.
+  // any longer was replaced, though a reload came before it was marked.
   for (const e of present(saved.conversations)) {
     if (e.kind === "direct" && hostOf(e.conversation) === old && !saved.friends.some((f) => f.dm === e.conversation)) {
-      dropConversation(e.conversation);
+      replaceConversation(e.conversation);
     }
   }
   if (!left) {
@@ -1755,19 +2141,676 @@ async function settleMove() {
   }
 }
 
-/// The host of conversation `key`.
-function hostOf(key: string): string {
-  return key.slice(0, key.lastIndexOf("/"));
+// -- Moving a conversation to another server ---------------------------------------
+
+/// How long a move may take, from asking for the copy to the move landing.
+const MOVE_TIMEOUT_MS = 120_000;
+/// How long one ask for a copy waits for the server's answer.
+const ASK_TIMEOUT_MS = 15_000;
+/// `promise`'s value, or `otherwise` if it hasn't settled within `ms`.
+function within<T, U = null>(promise: Promise<T>, ms: number, otherwise: U = null as U): Promise<T | U> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<U>((done) => (timer = setTimeout(() => done(otherwise), ms)));
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+/// Whether the app offers to move conversations (on unless the app is
+/// built with `VITE_COMVOIP_HUB_MOVES=0`). A move another member makes is
+/// followed either way.
+const OFFER_MOVES = import.meta.env.VITE_COMVOIP_HUB_MOVES !== "0";
+
+/// The servers conversation `s` may move to by hand: its members' homes,
+/// but the one it is on.
+function moveCandidates(s: Space): string[] {
+  return OFFER_MOVES ? otherHomes(s) : [];
 }
 
-/// Stops conversation `key` and takes it off the shared list: a direct
-/// conversation another one replaced.
+/// The homes of conversation `s`'s members but the server it is on.
+function otherHomes(s: Space): string[] {
+  const members = s.screen.view?.community?.members ?? [];
+  const here = serverName(hubOf(s).host);
+  const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== here);
+  return [...new Set(homes)].sort();
+}
+
+/// The host this app reaches server `domain` at: one it already uses for
+/// that server (a development server answers at a port), else the domain.
+function hostFor(domain: string): string | null {
+  const known = [...conns.keys(), ...Object.keys(saved?.servers ?? {})].find((h) => serverName(h) === domain);
+  return known ?? parseHost(domain);
+}
+
+/// Follows conversation `s`, whose log names `domain` as its hub now, as
+/// `space` there: its session goes to that server's connection, its key
+/// stays.
+function followMove(from: Conn, s: Space, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.spaces[s.key];
+  if (!host || !s.session || !kept) return;
+  if (s.relayed && s.session.back_to_hub()) {
+    // The relay's end goes to the home before the session leaves it.
+    afterSpace(from, s);
+    if (s.wakeTimer) clearTimeout(s.wakeTimer);
+    s.wakeTimer = null;
+    s.relayed = false;
+  }
+  try {
+    s.session.move_to(domain, space);
+  } catch (e) {
+    console.error("comvoip: couldn't follow a conversation's move:", e);
+    return;
+  }
+  kept.at = { host, space };
+  kept.snapshot = b64(s.session.snapshot());
+  void persist();
+  from.spaces.delete(s.key);
+  s.host = host;
+  s.space = space;
+  s.reading = null;
+  const to = connFor(host);
+  to.spaces.set(s.key, s);
+  s.moving?.(null);
+  s.moving = null;
+  if (to.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(to, s);
+  }
+  push();
+}
+
+/// Follows conversation `s` to the side of a split that won against the
+/// server it was followed at (the session, rebuilt on that side's log,
+/// follows `domain`'s space `space` already), dropping what the losing
+/// side showed: its history is read again from the winner.
+function giveWay(from: Conn, s: Space, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.spaces[s.key];
+  if (!host || !s.session || !kept) return;
+  kept.at = { host, space };
+  kept.snapshot = b64(s.session.snapshot());
+  void persist();
+  from.spaces.delete(s.key);
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  s.host = host;
+  s.space = space;
+  s.reading = null;
+  s.relayed = false;
+  s.screen.messages = {};
+  s.screen.ready = [];
+  s.screen.earlier = [];
+  s.moving?.(null);
+  s.moving = null;
+  const to = connFor(host);
+  to.spaces.set(s.key, s);
+  if (to.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(to, s);
+  }
+  push();
+}
+
+/// Moves conversation `key` to `to`: asks that server for a copy until it
+/// is complete, then signs the move at the conversation's server, and
+/// settles once the move lands there, so this device follows it. A move
+/// by `placement` may go to any of `placementCandidates`.
+async function moveConversation(key: string, to: string, placement = false) {
+  const s = findSpace(key);
+  const root = s?.session?.root_hash();
+  if (!s || !root) throw new Problem("Open the conversation first.");
+  const allowed = placement ? placementCandidates(s) : moveCandidates(s);
+  if (!allowed.includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
+  const from = serverName(hubOf(s).host);
+  const fromSpace = hubOf(s).space;
+  const host = hostFor(to);
+  if (!host) throw new Problem(`${to} isn't a server's name.`);
+  const target = connFor(host);
+  const deadline = Date.now() + MOVE_TIMEOUT_MS;
+  const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const late = () => new Problem(`${to} didn't take the conversation in time. Try again later.`);
+  for (let signed = 0; ; signed++) {
+    // The copy, asked for until it is complete.
+    let copy: string | null = null;
+    while (copy === null) {
+      if (Date.now() > deadline) throw late();
+      if (!target.signedIn || !target.session) {
+        await later(500);
+        continue;
+      }
+      // An answer lost with a dropped connection is asked for again.
+      let answered: ((answer: MoveAnswer) => void) | null = null;
+      const answer = await within(
+        new Promise<MoveAnswer>((done) => {
+          answered = done;
+          target.moving.push(done);
+          target.session!.ask_move(from, fromSpace, root, Date.now());
+          after(target);
+        }),
+        Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
+      );
+      if (answer === null) {
+        target.moving = target.moving.filter((waiting) => waiting !== answered);
+        continue;
+      }
+      if (answer.type === "moveRefused") throw new Problem(answer.message);
+      if (answer.stage === "moved") return;
+      if (answer.stage === "ready") copy = answer.to;
+      else await later(1000);
+    }
+    // The move, signed on the conversation's log at its server.
+    const at = findSpace(key);
+    if (!at?.session) throw new Problem("The conversation closed. Try again.");
+    if (serverName(hubOf(at).host) === to) return;
+    const refused = await within(
+      new Promise<{ message: string; again: boolean } | null>((done) => {
+        at.moving = done;
+        if (!at.session!.move_hub(to, copy!, placement, Date.now())) {
+          at.moving = null;
+          done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
+          return;
+        }
+        afterSpace(conns.get(at.host)!, at);
+      }),
+      Math.max(0, deadline - Date.now()),
+      "late" as const,
+    );
+    if (refused === "late") {
+      at.moving = null;
+      throw late();
+    }
+    if (refused === null) return;
+    if (!refused.again || signed >= 5 || Date.now() > deadline) throw new Problem(refused.message);
+    await later(1000);
+  }
+}
+
+// -- Placing conversations by their members' round trips --------------------------
+
+/// Whether the app moves a conversation to the server nearest its members
+/// by itself (on unless the app is built with `VITE_COMVOIP_PLACEMENT=0`):
+/// it shares this device's round trips with the conversation's members,
+/// and the device whose turn it is moves the conversation once placement
+/// (comvoip-core `placement`) names a server. Off, it does neither; moves
+/// others' apps make are followed either way.
+const PLACE_CONVERSATIONS = import.meta.env.VITE_COMVOIP_PLACEMENT !== "0";
+/// How often the app looks whether a conversation is due a measurement or
+/// a move: often, so a device back from sleep measures within seconds.
+/// Each look that isn't due costs no request.
+const PLACEMENT_TICK_MS = 10_000;
+/// Only a conversation with a message in the last week is measured.
+const ACTIVE_FOR_MS = 7 * 24 * 3600 * 1000;
+/// How long a server's load card is used before it is read again: as long
+/// as the server says it may be cached.
+const LOAD_KEPT_MS = 60_000;
+
+type Load = { domain: string; at: number; cpuSparePct: number };
+/// Load cards read, by server name, with when they were read.
+const loads = new Map<string, { readAt: number; load: Load | null }>();
+/// A round of placement is under way.
+let placing = false;
+
+/// The servers conversation `s` may move to by placement: its members'
+/// homes, and each server whose community, as this device's copy of its
+/// log says, every member belongs to; but the one it is on. A server of
+/// the second kind takes it only if its card says it hosts for its
+/// community's members.
+function placementCandidates(s: Space): string[] {
+  const members = s.screen.view?.community?.members ?? [];
+  const here = serverName(hubOf(s).host);
+  const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null);
+  const shared = [...conns.values()]
+    .filter((c) => {
+      const community = c.screen.view?.community;
+      return community && members.every((m) => community.members.some((n) => n.id === m.id));
+    })
+    .map((c) => serverName(c.host));
+  return [...new Set([...homes, ...shared])].filter((d) => d !== here).sort();
+}
+
+/// Whether `domain` is the home of a member of conversation `s`.
+function isMemberHome(s: Space, domain: string): boolean {
+  return (s.screen.view?.community?.members ?? []).some((m) => domainOf(m.address) === domain);
+}
+
+/// `domain`'s load card, checked against its server card, if it takes the
+/// conversation (`home`: it is a member's home; else its card must say it
+/// hosts for its community's members); null when it can't be read or
+/// doesn't. Read at most once a minute.
+async function loadOf(domain: string, home: boolean): Promise<Load | null> {
+  const kept = loads.get(domain);
+  if (kept && Math.abs(Date.now() - kept.readAt) < LOAD_KEPT_MS) return kept.load;
+  let load: Load | null = null;
+  const host = hostFor(domain);
+  if (host) {
+    try {
+      const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
+      const [card, loadCard] = await Promise.all([
+        fetch(`${originOf(host)}/.well-known/comvoip/server`, { signal }),
+        fetch(`${originOf(host)}/.well-known/comvoip/load`, { signal, cache: "no-store" }),
+      ]);
+      if (card.ok && loadCard.ok) {
+        const serverCard = new Uint8Array(await card.arrayBuffer());
+        const read = JSON.parse(server_card(serverCard)) as { domain: string; members: boolean };
+        if (read.domain === domain && (home || read.members)) {
+          load = JSON.parse(load_card(new Uint8Array(await loadCard.arrayBuffer()), serverCard)) as Load;
+        }
+      }
+    } catch (e) {
+      console.warn(`comvoip: couldn't read ${domain}'s load card:`, e);
+    }
+  }
+  loads.set(domain, { readAt: Date.now(), load });
+  return load;
+}
+
+/// One round of placement over every conversation this device has open:
+/// each servers' round trips are timed once a round.
+async function placeConversations() {
+  if (!PLACE_CONVERSATIONS || placing || !saved) return;
+  placing = true;
+  const timed = new Map<string, ReturnType<typeof timeServer>>();
+  const time = (domain: string) => {
+    let t = timed.get(domain);
+    if (!t) {
+      const host = hostFor(domain);
+      t = host ? timeServer(originOf(host), domain) : Promise.resolve(null);
+      timed.set(domain, t);
+    }
+    return t;
+  };
+  try {
+    for (const c of [...conns.values()]) {
+      for (const s of [...c.spaces.values()]) await placeConversation(c, s, time);
+    }
+  } catch (e) {
+    console.error("comvoip: placing conversations failed:", e);
+  } finally {
+    placing = false;
+  }
+}
+
+/// Shares this device's round trips with conversation `s`'s members when
+/// due, and moves it when placement names a server and it is this
+/// device's turn.
+async function placeConversation(c: Conn, s: Space, time: (domain: string) => ReturnType<typeof timeServer>) {
+  if (!s.session || !c.signedIn || s.moving || readOnly(s) || !s.screen.view?.community) return;
+  const now = Date.now();
+  const active = Object.values(s.screen.messages).some((list) => list.some((m) => now - m.serverTime * 1000 < ACTIVE_FOR_MS));
+  if (!active) return;
+  const hub = serverName(hubOf(s).host);
+  const candidates = placementCandidates(s);
+  if (s.session.measure_due(now)) {
+    const servers = [hub, ...candidates];
+    const results = await Promise.all(servers.map(time));
+    const roundTrips: [string, number][] = [];
+    servers.forEach((domain, i) => {
+      const r = results[i];
+      if (!r || (i > 0 && !isMemberHome(s, domain) && !r.members)) return;
+      roundTrips.push([domain, Math.round(r.ms)]);
+    });
+    if (!s.session || serverName(hubOf(s).host) !== hub) return;
+    s.session.measure(JSON.stringify(roundTrips), Date.now());
+    s.placementFailed.clear();
+    afterSpace(c, s);
+  }
+  const contenders = (JSON.parse(s.session.hub_contenders(JSON.stringify(candidates), Date.now())) as string[]).filter(
+    (domain) => !s.placementFailed.has(domain),
+  );
+  if (contenders.length === 0) return;
+  const cards = await Promise.all(contenders.map((domain) => loadOf(domain, isMemberHome(s, domain))));
+  if (!s.session || s.moving || serverName(hubOf(s).host) !== hub) return;
+  const to = s.session.hub_choice(
+    JSON.stringify(candidates),
+    JSON.stringify(cards.filter((l): l is Load => l !== null)),
+    Date.now(),
+  );
+  if (!to) return;
+  try {
+    await moveConversation(s.key, to, true);
+  } catch (e) {
+    s.placementFailed.add(to);
+    console.warn(`comvoip: couldn't move a conversation to ${to}, nearer its members; not trying it again before the next measurement:`, e);
+  }
+}
+
+setInterval(() => void placeConversations(), PLACEMENT_TICK_MS);
+
+/// The host of conversation `key` now: the one its key names, or the one
+/// its log moved it to.
+function hostOf(key: string): string {
+  return saved?.spaces[key]?.at?.host ?? key.slice(0, key.lastIndexOf("/"));
+}
+
+// -- Replicas on members' homes -----------------------------------------------------
+
+/// How often this account's home is asked again to keep a conversation's
+/// replica: asking again restarts one it dropped (its setting turned off
+/// and on again, say).
+const REPLICA_ASK_MS = 10 * 60 * 1000;
+/// How long a conversation's server stays unreachable before its history
+/// is read from the replica: a dropped connection is usually back sooner.
+const READ_REPLICA_AFTER_MS = 5_000;
+/// When each conversation's replica was last asked for, by key.
+const replicaAsked = new Map<string, number>();
+
+/// Asks this account's home to keep a replica of conversation `s` while
+/// it is hosted on another server and its log keeps copies on homes;
+/// forgets the replica once the log turns them off.
+function askReplica(s: Space, again = false) {
+  const kept = saved?.spaces[s.key];
+  const view = s.screen.view;
+  const root = view?.community?.root;
+  const hub = hubOf(s);
+  if (!saved || !kept || !root || !view.member || readOnly(s) || hub.host === saved.home) return;
+  if (!view.community!.replicasOnHomes) {
+    if (kept.replica) {
+      delete kept.replica;
+      void persist();
+    }
+    if (s.relayed) unrelay(conns.get(s.host)!, s, false);
+    return;
+  }
+  const home = conns.get(saved.home);
+  const asked = replicaAsked.get(s.key);
+  if (!home?.signedIn || !home.session || (!again && asked !== undefined && Date.now() - asked < REPLICA_ASK_MS)) return;
+  replicaAsked.set(s.key, Date.now());
+  home.session.ask_replica(serverName(hub.host), hub.space, root, Date.now());
+  after(home);
+}
+
+/// The home's answer to `askReplica`: the replica is kept once complete,
+/// asked for again while it is copied, and forgotten if refused.
+function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>) {
+  if (!saved) return;
+  const s = [...conns.values()]
+    .flatMap((c) => [...c.spaces.values()])
+    .find((x) => !readOnly(x) && serverName(hubOf(x).host) === event.from && hubOf(x).space === event.space);
+  const kept = s && saved.spaces[s.key];
+  if (!s || !kept) return;
+  if (event.type === "replicaRefused" || event.stage === "hub") {
+    if (kept.replica) {
+      delete kept.replica;
+      void persist();
+    }
+    if (s.relayed) unrelay(conns.get(s.host)!, s, false);
+  } else if (event.stage === "copying") {
+    setTimeout(() => askReplica(s, true), 2_000);
+  } else {
+    if (kept.replica?.host !== home.host || kept.replica.space !== event.to) {
+      kept.replica = { host: home.host, space: event.to };
+      void persist();
+      push();
+    }
+    relay(s);
+  }
+}
+
+/// Whether the app fails a conversation over to this account's home when
+/// its server has been out of reach for 15 minutes (on unless the app is
+/// built with `VITE_COMVOIP_FAILOVER=0`).
+const FAILOVER = import.meta.env.VITE_COMVOIP_FAILOVER !== "0";
+/// How long a conversation's server stays out of reach before the app
+/// fails it over to the home's replica, as the home itself waits.
+const FAILOVER_AFTER_MS = 15 * 60 * 1000;
+/// How long after a failover was signed it is signed again, if it didn't
+/// land (the home may not yet have waited as long).
+const FAILOVER_AGAIN_MS = 5 * 60 * 1000;
+/// When each conversation's failover was last signed, by key.
+const failedOver = new Map<string, number>();
+
+/// Fails each conversation read from this account's home's replica over
+/// to it once its server has been out of reach for 15 minutes, so its
+/// members can send again.
+function failOver() {
+  if (!FAILOVER || !saved) return;
+  const now = Date.now();
+  for (const c of [...conns.values()]) {
+    if (!c.signedIn || c.host !== saved.home) continue;
+    for (const s of [...c.spaces.values()]) {
+      const since = s.reading && saved.unreachable?.[s.reading.host];
+      if (!s.session || !readOnly(s) || s.moving || since === undefined || since === null) continue;
+      if (now - since < FAILOVER_AFTER_MS || now - (failedOver.get(s.key) ?? 0) < FAILOVER_AGAIN_MS) continue;
+      if (!s.session.fail_over(since, now)) continue;
+      failedOver.set(s.key, now);
+      afterSpace(c, s);
+    }
+  }
+}
+
+setInterval(failOver, PLACEMENT_TICK_MS);
+
+/// Once `c` has stayed unreachable a while, reads each conversation it
+/// hosts from this account's home's replica of it, read-only.
+function readReplicasLater(c: Conn) {
+  setTimeout(() => {
+    if (c.signedIn || c.closed) return;
+    for (const s of [...c.spaces.values()]) readReplica(c, s);
+  }, READ_REPLICA_AFTER_MS);
+}
+
+function readReplica(hub: Conn, s: Space) {
+  const replica = saved?.spaces[s.key]?.replica;
+  if (!replica || !s.session || s.reading || s.moving) return;
+  try {
+    s.session.read_at(serverName(replica.host), replica.space);
+  } catch {
+    return;
+  }
+  hub.spaces.delete(s.key);
+  s.reading = { host: s.host, space: s.space };
+  s.host = replica.host;
+  s.space = replica.space;
+  const home = connFor(replica.host);
+  home.spaces.set(s.key, s);
+  if (home.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(home, s);
+  }
+  push();
+}
+
+/// `hub` signed in again: the conversations read from replicas meanwhile
+/// return to it.
+function backToHub(hub: Conn) {
+  for (const c of [...conns.values()]) {
+    for (const s of [...c.spaces.values()]) {
+      if (s.reading?.host !== hub.host || s.relayed || !s.session?.back_to_hub()) continue;
+      c.spaces.delete(s.key);
+      s.host = s.reading.host;
+      s.space = s.reading.space;
+      s.reading = null;
+      hub.spaces.set(s.key, s);
+      s.session.open_space(Date.now());
+      afterSpace(hub, s);
+    }
+  }
+  push();
+}
+
+// -- Relaying through the home ------------------------------------------------------
+
+/// Whether the app reaches conversations hosted elsewhere through this
+/// account's home where it keeps their replicas (on unless the app is
+/// built with `VITE_COMVOIP_RELAY=0`), so the device keeps one connection,
+/// to its home, for all of them. Off, it connects to each hub itself.
+const RELAY = import.meta.env.VITE_COMVOIP_RELAY !== "0";
+/// How long after relaying a conversation failed it is tried again.
+const RELAY_AGAIN_MS = 10 * 60 * 1000;
+
+/// Where conversation `s`'s hub is: the server and space of its
+/// connection, unless it is read from or relayed through the home.
+function hubOf(s: Space): { host: string; space: string } {
+  return s.reading ?? { host: s.host, space: s.space };
+}
+
+/// Whether conversation `s` is read from a replica, and sends nothing.
+function readOnly(s: Space): boolean {
+  return s.reading !== null && !s.relayed;
+}
+
+/// Reaches conversation `s` through this account's home, which keeps its
+/// replica, rather than at its hub: unless the device keeps a connection
+/// to the hub for its community anyway, or relaying it failed lately.
+/// The hub's connection closes once nothing else uses it.
+function relay(s: Space) {
+  const replica = saved?.spaces[s.key]?.replica;
+  const home = saved && conns.get(saved.home);
+  if (
+    !RELAY ||
+    !saved ||
+    !replica ||
+    !home?.signedIn ||
+    replica.host !== saved.home ||
+    !s.session ||
+    s.reading ||
+    s.moving ||
+    s.host === saved.home ||
+    saved.servers[s.host] ||
+    Date.now() - s.relayFailedAt < RELAY_AGAIN_MS
+  ) {
+    return;
+  }
+  try {
+    s.session.relay_through(serverName(replica.host), replica.space);
+  } catch {
+    return;
+  }
+  const hub = conns.get(s.host);
+  hub?.spaces.delete(s.key);
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  s.reading = { host: s.host, space: s.space };
+  s.relayed = true;
+  s.host = replica.host;
+  s.space = replica.space;
+  home.spaces.set(s.key, s);
+  s.session.open_space(Date.now());
+  afterSpace(home, s);
+  if (hub && hub.spaces.size === 0 && !saved.servers[hub.host]) close(hub);
+  push();
+}
+
+/// Relays every conversation that can be, once the home signed in.
+function relayAll() {
+  for (const c of [...conns.values()]) {
+    for (const s of [...c.spaces.values()]) relay(s);
+  }
+}
+
+/// Stops relaying conversation `s` through the home `home`, and reaches
+/// its hub directly: after the relay ended (`failed`, so it isn't tried
+/// again for a while), or once the home keeps no replica of it.
+function unrelay(home: Conn, s: Space, failed: boolean) {
+  if (!s.relayed || !s.session?.back_to_hub()) return;
+  // The relay's end goes to the home before the session leaves it.
+  afterSpace(home, s);
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  home.spaces.delete(s.key);
+  const hub = s.reading!;
+  s.host = hub.host;
+  s.space = hub.space;
+  s.reading = null;
+  s.relayed = false;
+  if (failed) s.relayFailedAt = Date.now();
+  const to = connFor(hub.host);
+  to.spaces.set(s.key, s);
+  if (to.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(to, s);
+  }
+  push();
+}
+
+/// Once the home `c` has stayed unreachable a while, reaches each
+/// conversation relayed through it at its hub directly.
+function unrelayLater(c: Conn) {
+  if (c.host !== saved?.home) return;
+  setTimeout(() => {
+    if (c.signedIn || c.closed) return;
+    for (const s of [...c.spaces.values()]) if (s.relayed) unrelay(c, s, true);
+  }, READ_REPLICA_AFTER_MS);
+}
+
+/// Turns copies of conversation `key` on its members' homes on or off.
+function setReplicas(key: string, on: boolean) {
+  const s = findSpace(key);
+  if (!s?.session || readOnly(s)) throw new Problem("Open the conversation first.");
+  if (!s.session.set_replicas_on_homes(on, Date.now())) {
+    throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
+  }
+  afterSpace(conns.get(s.host)!, s);
+}
+
+/// How long a server's network peers, as it lists them, are shown
+/// before it is asked again: a server it can't read the card of yet is
+/// left out for a minute.
+const NETWORK_KEPT_MS = 60 * 1000;
+/// Each server's network peers as it last listed them (`/v1/network`), by
+/// its connection's host, and when; asked once at a time.
+const networks = new Map<string, { at: number; servers: string[] }>();
+const networksAsked = new Set<string>();
+
+/// The servers in a network with `host`, as it last listed them; asks it
+/// again, showing the answer once it comes, when that is over a minute old.
+function networkOf(host: string): string[] {
+  const kept = networks.get(host);
+  if ((!kept || Date.now() - kept.at > NETWORK_KEPT_MS) && !networksAsked.has(host)) {
+    networksAsked.add(host);
+    void (async () => {
+      let servers = kept?.servers ?? [];
+      try {
+        const response = await fetch(`${originOf(host)}/v1/network`, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+        });
+        if (response.ok) servers = ((await response.json()) as { servers: string[] }).servers;
+      } catch (e) {
+        console.warn(`comvoip: couldn't read ${host}'s network:`, e);
+      }
+      networks.set(host, { at: Date.now(), servers });
+      networksAsked.delete(host);
+      push();
+    })();
+  }
+  return kept?.servers ?? [];
+}
+
+/// Names the servers in a network with conversation `key`'s server in its
+/// log to keep copies of it (`on`), up to 16 named in all, or stops naming
+/// every server named.
+function setNetworkCopies(key: string, on: boolean) {
+  const s = findSpace(key);
+  if (!s?.session || s.reading) throw new Problem("Open the conversation first.");
+  const named = s.screen.view?.community?.replicaServers ?? [];
+  const add = on ? networkOf(s.host).filter((d) => !named.includes(d)).slice(0, 16 - named.length) : [];
+  const remove = on ? [] : named;
+  if (add.length === 0 && remove.length === 0) {
+    throw new Problem(on ? "No other server is in a network with this one now." : "No copies are kept on other servers.");
+  }
+  if (!s.session.set_replica_servers(add, remove, Date.now())) {
+    throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
+  }
+  afterSpace(conns.get(s.host)!, s);
+}
+
+/// Takes conversation `key` off the shared list, and off this device with
+/// the messages it kept of it.
 function dropConversation(key: string) {
   if (!saved) return;
   saved.conversations = JSON.parse(
     mark_entry(JSON.stringify(saved.conversations), "conversation", key, false, Date.now(), "{}"),
   ) as ConversationEntry[];
+  stopConversation(key);
+  void persist();
+  void syncVault("conversations");
+  push();
+}
+
+/// Stops conversation `key` on this device and deletes what it kept of it.
+function stopConversation(key: string) {
+  if (!saved) return;
   delete saved.spaces[key];
+  history?.forget(key);
   const s = findSpace(key);
   if (s) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
@@ -1775,8 +2818,23 @@ function dropConversation(key: string) {
     conns.get(s.host)?.spaces.delete(key);
   }
   if (selected === key) selected = null;
-  void persist();
-  void syncVault("conversations");
+}
+
+/// Marks conversation `key`, which another one took the place of, as
+/// replaced: it stays listed, read-only, so the messages each device kept
+/// of it can still be read until it is removed. Shown by `name` when given
+/// (a direct one's friend's, as their entry names the new one now). With
+/// the app flag off this device keeps nothing to read, so it is dropped.
+function replaceConversation(key: string, name?: string) {
+  if (!saved) return;
+  if (!history) {
+    dropConversation(key);
+    return;
+  }
+  const entry = present(saved.conversations).find((e) => e.conversation === key);
+  if (!entry || entry.replaced) return;
+  const { addedAt: _added, removedAt: _removed, ...kept } = entry;
+  listConversation({ ...kept, ...(name ? { name } : {}), replaced: true });
   push();
 }
 
@@ -1914,7 +2972,7 @@ async function inboxOnce() {
             hostName !== serverName(saved.home) &&
             hostName !== domainOf(now?.address ?? who.address)
           ) {
-            dropConversation(was);
+            replaceConversation(was, friend.name);
           }
           await drop(id);
         } else if (asked) {
@@ -2175,6 +3233,13 @@ async function vaultOnce(item: "friends" | "conversations"): Promise<boolean> {
       }
     } else {
       saved.conversations = JSON.parse(merged) as ConversationEntry[];
+      // One another device took off the list goes from this one too, with
+      // what it kept of it. What is kept of each one off the list is
+      // deleted again at every merge, as a page closed before a deletion
+      // landed would otherwise keep it.
+      const listed = new Set(present(saved.conversations).map((e) => e.conversation));
+      for (const key of Object.keys(saved.spaces)) if (!listed.has(key)) stopConversation(key);
+      for (const e of saved.conversations) if (!listed.has(e.conversation)) history?.forget(e.conversation);
       openListed();
     }
     await persist();
@@ -2207,6 +3272,7 @@ function apply(list: ListEntry[]) {
       open(e.server);
     } else if (!present && saved.servers[e.server] && !saved.servers[e.server].intent && !c?.joining) {
       if (c) dropCommunity(c);
+      else history?.forget(e.server);
       delete saved.servers[e.server];
     }
   }
@@ -2366,6 +3432,7 @@ async function removed(keysChanged = false) {
   inboxTimer = null;
   outboxTimer = null;
   await saving;
+  history = null;
   await store?.forget();
   postMessage({ type: "removed", keysChanged } satisfies Push);
 }
@@ -2551,7 +3618,7 @@ async function takeNewKeys(change: KeptKeyChange) {
     }
   };
   for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, host, kept.snapshot);
-  for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, key.slice(0, key.lastIndexOf("/")), kept.snapshot);
+  for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, kept.at?.host ?? key.slice(0, key.lastIndexOf("/")), kept.snapshot);
   for (const c of [...conns.values()]) close(c);
   const rotate = (root: string | undefined) =>
     JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}) });
@@ -3348,20 +4415,27 @@ async function serve(request: Request): Promise<unknown> {
     case "joinCall":
     case "callRoom":
     case "leaveCall": {
+      // Measured before the session is read, since measuring takes round
+      // trips.
+      const via = request.op === "joinCall" ? await chooseCallServer(request.where, request.channel) : "";
       const c = conns.get(request.where);
       const s = c ? null : findSpace(request.where);
       const session = c ? c.session : s?.session;
       if (!session) throw new Problem("Not connected yet. Try again in a moment.");
-      if (request.op === "joinCall") session.join_call(request.channel, Date.now());
+      if (request.op === "joinCall") session.join_call(request.channel, via, Date.now());
       else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else session.leave_call(request.channel, Date.now());
       if (c) after(c);
-      else if (s) afterSpace(conns.get(request.where.slice(0, request.where.lastIndexOf("/")))!, s);
+      else if (s) afterSpace(conns.get(hostOf(request.where))!, s);
       return null;
     }
     case "init": {
       store = await Store.open();
       const raw = await store.load();
+      // Messages kept without an account here, or while the app flag is
+      // off, go.
+      if (!raw || !KEEP_HISTORY) await History.erase();
+      if (KEEP_HISTORY) history = await store.openHistory();
       if (!raw) {
         push();
         return { account: false };
@@ -3558,6 +4632,11 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "openFile":
       return fetchFile(request.where, request.channel, request.message, request.index);
+    case "earlier": {
+      const k = request.conversation ? findSpace(request.conversation) : conns.get(active);
+      if (k) await showEarlier(request.conversation ?? active, k, request.channel);
+      return null;
+    }
     case "home": {
       atHome = true;
       homeNotice = null;
@@ -3646,17 +4725,44 @@ async function serve(request: Request): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       const entry = present(saved.conversations).find((e) => e.conversation === request.key);
       if (!entry) throw new Problem("That conversation is gone already.");
+      if (entry.replaced) throw new Problem("This group was started again already.");
       const members = findSpace(request.key)?.screen.view?.community?.members ?? [];
       const chosen = present(saved.friends).filter((f) =>
         members.some((m) => m.id === hexOf(f.identity) && m.id !== me!.hex),
       );
       if (chosen.length === 0) throw new Problem("No one else in this group is your friend, so there's no one to invite.");
       const key = await startConversation("group", chosen.slice(0, 9), entry.name || title(entry, findSpace(request.key)));
-      dropConversation(request.key);
+      replaceConversation(request.key);
       atHome = true;
       selected = key;
       push();
       return key;
+    }
+    case "moveConversation": {
+      await moveConversation(request.key, request.to);
+      push();
+      return null;
+    }
+    case "setReplicas": {
+      setReplicas(request.key, request.on);
+      push();
+      return null;
+    }
+    case "setNetworkCopies": {
+      setNetworkCopies(request.key, request.on);
+      push();
+      return null;
+    }
+    case "removeConversation": {
+      if (!saved) return null;
+      const entry = present(saved.conversations).find((e) => e.conversation === request.key);
+      if (!entry) return null;
+      // A direct conversation still a friend's is theirs to keep reading.
+      if (!entry.replaced && !(entry.kind === "group" && isGone(entry))) {
+        throw new Problem("Only a conversation that was replaced, or a group whose server is gone, can be removed.");
+      }
+      dropConversation(request.key);
+      return null;
     }
     case "removeDevice": {
       if (!saved) return null;

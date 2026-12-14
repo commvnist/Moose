@@ -1246,8 +1246,8 @@ impl Delivery {
         // A claim stands for 5 minutes, so a device that goes away after
         // claiming doesn't leave the request unanswered.
         let claimed: Option<Vec<u8>> = sqlx::query_scalar(
-            "INSERT INTO keyring_answers (message_id, device_key) VALUES ($1, $2)
-             ON CONFLICT (message_id) DO UPDATE SET device_key = EXCLUDED.device_key, claimed_at = now()
+            "INSERT INTO keyring_answers (space, message_id, device_key) VALUES ($4, $1, $2)
+             ON CONFLICT (space, message_id) DO UPDATE SET device_key = EXCLUDED.device_key, claimed_at = now()
              WHERE keyring_answers.device_key = EXCLUDED.device_key
                 OR keyring_answers.claimed_at < now() - make_interval(mins => $3)
              RETURNING device_key",
@@ -1255,6 +1255,7 @@ impl Delivery {
         .bind(i(k.message_id))
         .bind(device)
         .bind(KEYRING_CLAIM_MINUTES)
+        .bind(sp(community))
         .fetch_optional(&self.pool)
         .await
         .map_err(ServerError::from)?;

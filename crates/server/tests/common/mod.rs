@@ -25,6 +25,8 @@ pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 pub use comvoip_core::encryption::{Device, Group, Head, Readers};
 
+pub mod kept;
+
 pub const DOMAIN: &str = "chat.example";
 
 pub fn now() -> u64 {
@@ -91,6 +93,17 @@ impl TestServer {
     }
 
     pub async fn start_configured(pool: PgPool, configure: impl FnOnce(&mut Config)) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_listening(listener, pool, configure).await
+    }
+
+    /// As [`TestServer::start_configured`], on `listener`: servers that
+    /// must reach each other are each given the other's address first.
+    pub async fn start_listening(
+        listener: tokio::net::TcpListener,
+        pool: PgPool,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
         let mut config = Config::from_lookup(|name| match name {
             "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
             "COMVOIP_DATABASE_URL" => Some("unused".into()),
@@ -103,7 +116,6 @@ impl TestServer {
         let started = comvoip_server::start_with_pool(config, pool.clone())
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let app = started.app.clone();
@@ -151,6 +163,24 @@ impl TestServer {
         let _ = self.stop.take().unwrap().send(());
         self.task.abort();
         Self::start_on(self.pool.clone()).await
+    }
+}
+
+impl TestServer {
+    /// Stops this server, its background work included, and starts
+    /// another on the same database, address and settings, changed by
+    /// `configure`.
+    pub async fn restart_with(mut self, configure: impl FnOnce(&mut Config)) -> Self {
+        let _ = self.stop.take().unwrap().send(());
+        tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task)
+            .await
+            .expect("the server stops within 10 seconds")
+            .unwrap();
+        let mut config = self.app.config.clone();
+        config.media_dir = media_dir();
+        configure(&mut config);
+        let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
+        Self::start_listening(listener, self.pool.clone(), |c| *c = config).await
     }
 }
 
@@ -508,6 +538,126 @@ pub async fn founded_with(configure: impl FnOnce(&mut Config)) -> (TestServer, P
 
 /// Makes `person`, signed in here at least once, a home account of
 /// `server`, as registering would.
+/// Servers named `domains`, with hub moves on, each reaching the others
+/// at their test addresses.
+pub async fn servers(domains: &[&str]) -> Vec<TestServer> {
+    servers_with(domains, |_| {}).await
+}
+
+/// As [`servers`], each also configured by `configure`.
+pub async fn servers_with(
+    domains: &[&str],
+    configure: impl Fn(&mut Config) + Clone,
+) -> Vec<TestServer> {
+    servers_each(domains, |_, _, c| configure(c)).await
+}
+
+/// As [`servers`], started in order, the `i`th also configured by
+/// `configure(i, the servers started before it, its config)`.
+pub async fn servers_each(
+    domains: &[&str],
+    configure: impl Fn(usize, &[TestServer], &mut Config),
+) -> Vec<TestServer> {
+    let mut listeners = Vec::new();
+    for _ in domains {
+        listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let origins: Vec<(comvoip_core::address::Host, webauthn_rs::prelude::Url)> = domains
+        .iter()
+        .zip(&listeners)
+        .map(|(d, l)| {
+            let origin = format!("http://{}", l.local_addr().unwrap());
+            (
+                comvoip_core::address::Host::parse(d).unwrap(),
+                origin.parse().unwrap(),
+            )
+        })
+        .collect();
+    let mut started: Vec<TestServer> = Vec::new();
+    for (i, (domain, listener)) in domains.iter().zip(listeners).enumerate() {
+        let origins = origins.clone();
+        let server = TestServer::start_listening(listener, fresh_database().await, |c| {
+            c.domain = comvoip_core::address::Host::parse(domain).unwrap();
+            c.hub_moves = true;
+            c.peer_origins = origins.into_iter().collect();
+            configure(i, &started, c);
+        })
+        .await;
+        started.push(server);
+    }
+    started
+}
+
+/// Stores, for `space` on `server`, a group with two commits (one with a
+/// welcome and a tree), a segment, three messages from `first_id` on (one
+/// carrying a file) and the file itself, as delivery would have.
+pub async fn stored_traffic(server: &TestServer, space: u64, first_id: i64, tag: u8) {
+    let pool = &server.pool;
+    let space = space as i64;
+    sqlx::query("INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 5, 2, 3, 0)")
+        .bind(space)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (epoch, welcome, tree) in [
+        (1i64, None, None),
+        (2, Some(vec![tag, 2]), Some(vec![tag, 3])),
+    ] {
+        sqlx::query(
+            "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence)
+             VALUES ($1, 5, $2, $3, $4, $5, 3)",
+        )
+        .bind(space)
+        .bind(epoch)
+        .bind(vec![tag, epoch as u8])
+        .bind(welcome)
+        .bind(tree)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO group_segments (space, channel, channel_start, group_name, group_start)
+         VALUES ($1, 5, 0, 5, 0)",
+    )
+    .bind(space)
+    .execute(pool)
+    .await
+    .unwrap();
+    for n in 0..3 {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control, send_id)
+             VALUES ($1, $2, 5, $3, 2, $4, $5, $6, $7)",
+        )
+        .bind(first_id + n)
+        .bind(space)
+        .bind(vec![tag; 32])
+        .bind(vec![tag, n as u8, 9])
+        .bind(1_700_000_000 + n)
+        .bind(n == 1)
+        .bind((n == 0).then(|| vec![tag; 16]))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let blob = [tag; 16];
+    sqlx::query(
+        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires, read_hash,
+                            complete, message, attached_at, created_at)
+         VALUES ($1, $2, 5, $3, 4, '\\x00', 0, $4, true, $5, 1700000001, 1700000000)",
+    )
+    .bind(blob.as_slice())
+    .bind(space)
+    .bind(vec![tag; 32])
+    .bind(vec![tag; 32])
+    .bind(first_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let hex: String = blob.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(server.app.config.media_dir.join(hex), [tag, 1, 2, 3]).unwrap();
+}
+
 pub async fn make_home_account(server: &TestServer, person: &Person, name: &str) {
     sqlx::query("INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ($1, $2, $3)")
         .bind(name)

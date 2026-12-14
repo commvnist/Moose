@@ -19,6 +19,7 @@ use crate::error::ApiError;
 use crate::identity::{self, LoginError, Session};
 use crate::limits::Bucket;
 use crate::random_bytes;
+use crate::spaces::Lookup;
 use comvoip_core::keys::PublicKey;
 
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
@@ -29,14 +30,14 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OPEN_SPACES: usize = 1_000;
 /// A place for assembling a commit from parts, held by one identity
 /// (one each), given back when dropped.
-struct AssemblySlot {
+pub(crate) struct AssemblySlot {
     app: Arc<App>,
     member: PublicKey,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl AssemblySlot {
-    fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
+    pub(crate) fn take(app: &Arc<App>, member: PublicKey) -> Option<Self> {
         let mut by = app.assembling_by.lock().expect("assembling lock");
         if by.contains(&member) {
             return None;
@@ -63,7 +64,7 @@ impl Drop for AssemblySlot {
 
 /// The spaces a connection opened (the community from the start), each
 /// counted as connected for its device while the connection lasts.
-struct Opened {
+pub(crate) struct Opened {
     events: Arc<crate::bus::Events>,
     device: PublicKey,
     spaces: std::collections::HashSet<u64>,
@@ -71,12 +72,17 @@ struct Opened {
 
 impl Opened {
     fn new(events: Arc<crate::bus::Events>, device: PublicKey) -> Self {
+        Self::only(events, device, 0)
+    }
+
+    /// `space` alone open, for `device`: a relay's (relay.rs).
+    pub(crate) fn only(events: Arc<crate::bus::Events>, device: PublicKey, space: u64) -> Self {
         let mut opened = Opened {
             events,
             device,
             spaces: std::collections::HashSet::new(),
         };
-        opened.open(0);
+        opened.open(space);
         opened
     }
 
@@ -310,13 +316,13 @@ impl Drop for LargeReply {
 /// One signed-in connection, counted toward its identity's presence:
 /// members hear when an identity's first connection opens and its last
 /// one closes.
-struct Connected {
+pub(crate) struct Connected {
     app: Arc<App>,
     identity: PublicKey,
 }
 
 impl Connected {
-    async fn new(app: &Arc<App>, identity: PublicKey) -> Self {
+    pub(crate) async fn new(app: &Arc<App>, identity: PublicKey) -> Self {
         let first = {
             let mut counts = app.presence.lock().expect("presence lock");
             let count = counts.entry(identity).or_insert(0);
@@ -411,7 +417,7 @@ fn reply_len(message: &WsMessage) -> usize {
     }
 }
 
-fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
+pub(crate) fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
     WsMessage::Binary(
         pb::ServerFrame {
             frame: Some(f),
@@ -424,10 +430,10 @@ fn frame(space: u64, f: pb::server_frame::Frame) -> WsMessage {
 
 /// Replies to requests in one space.
 #[derive(Clone, Copy)]
-struct To(u64);
+pub(crate) struct To(pub(crate) u64);
 
 impl To {
-    fn reply(self, request_id: u64, result: Reply) -> WsMessage {
+    pub(crate) fn reply(self, request_id: u64, result: Reply) -> WsMessage {
         frame(
             self.0,
             pb::server_frame::Frame::Response(pb::Response {
@@ -437,11 +443,11 @@ impl To {
         )
     }
 
-    fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
+    pub(crate) fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
         self.reply(request_id, Reply::Error(error.to_proto(cause)))
     }
 
-    fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
+    pub(crate) fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
         match failure {
             Failure::Refused(e) => self.error(request_id, &e, "refused"),
             Failure::Server(e) => self.error(request_id, &ApiError::internal(), &e.to_string()),
@@ -450,6 +456,28 @@ impl To {
 }
 
 const COMMUNITY: To = To(0);
+
+/// The `Ready` answering `identity`'s opening of the conversation
+/// `community`, on a connection or through a relay. A failover's split
+/// (the side that superseded this copy, or the losing side to carry)
+/// holds member keys, names and roles, so only a member is told of it.
+pub(crate) async fn opened_ready(
+    app: &App,
+    community: &CommunityService,
+    identity: &PublicKey,
+    session: Vec<u8>,
+) -> pb::Ready {
+    let member = community.is_member(identity).await;
+    pb::Ready {
+        session,
+        member,
+        head: community.head().await,
+        needs_founding: !community.is_founded().await,
+        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+        superseded: community.superseded().filter(|_| member),
+        lost_branch: community.lost_side_to_carry().filter(|_| member),
+    }
+}
 
 fn not_open() -> ApiError {
     ApiError::new(
@@ -535,6 +563,8 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
         head: app.community.head().await,
         needs_founding: !app.community.is_founded().await,
         shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+        superseded: None,
+        lost_branch: None,
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
@@ -551,6 +581,10 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
     // each conversation opened since.
     let mut opened = Opened::new(app.events.clone(), session.device);
     let mut assembly: Option<Assembly> = None;
+    // Conversations relayed to their hubs (relay.rs), whose frames come
+    // back here.
+    let (relayed, mut from_relays) = tokio::sync::mpsc::channel(crate::relay::QUEUE);
+    let mut relays = crate::relay::Relays::new(app.clone(), session.clone(), relayed);
     loop {
         let due = assembly.as_ref().map(|a| a.due);
         tokio::select! {
@@ -563,6 +597,13 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 if let Err(wait) = limit.take(Instant::now()) {
                     let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again in {wait} seconds."));
                     tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
+                    continue;
+                }
+                // For a conversation's hub, through the replica kept here.
+                if let Some(Request::ToHub(t)) = request.request {
+                    if let Some(reply) = relays.take(request.space, request.request_id, t).await {
+                        tx.send(reply).await.map_err(|_| "send failed")?;
+                    }
                     continue;
                 }
                 // A community ban shuts its identity out of the community
@@ -579,9 +620,18 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 let space = if request.space == 0 {
                     None
                 } else if opening || opened.contains(&request.space) {
-                    match app.spaces.get(request.space).await {
-                        Ok(Some(space)) => Some(space),
-                        Ok(None) => {
+                    match app.spaces.lookup(request.space).await {
+                        Ok(Lookup::Served(space)) => Some(space),
+                        // One being moved here is served once its move lands.
+                        Ok(Lookup::Landing) => {
+                            if let Err(e) = crate::moves::resume(&app, request.space).await {
+                                tracing::warn!(error = %e, space = request.space, "resuming a conversation's copy failed");
+                            }
+                            let e = ApiError::new(ErrorCode::SpaceMoving, "This conversation is moving to this server. The app will open it here in a moment.");
+                            tx.send(to.error(request.request_id, &e, "space landing")).await.map_err(|_| "send failed")?;
+                            continue;
+                        }
+                        Ok(Lookup::Missing) => {
                             tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
                             continue;
                         }
@@ -628,14 +678,9 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                         to.error(request.request_id, &e, "open spaces")
                     } else {
                         opened.open(request.space);
-                        let ready = pb::Ready {
-                            session: session_id.to_vec(),
-                            member: community.is_member(&session.identity).await,
-                            head: community.head().await,
-                            needs_founding: !community.is_founded().await,
-                            shared_groups: app.events.group_mode()
-                                == comvoip_core::encryption::GroupMode::Shared,
-                        };
+                        let ready =
+                            opened_ready(&app, community, &session.identity, session_id.to_vec())
+                                .await;
                         to.reply(request.request_id, Reply::Ready(ready))
                     };
                     tx.send(response).await.map_err(|_| "send failed")?;
@@ -685,6 +730,9 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 }
                 drop(large);
             }
+            Some(relayed) = from_relays.recv() => {
+                tx.send(relayed).await.map_err(|_| "send failed")?;
+            }
             event = events.recv() => {
                 match event {
                     Ok(out) => {
@@ -721,7 +769,7 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
 }
 
 async fn respond(
-    app: &App,
+    app: &Arc<App>,
     community: &CommunityService,
     session: &Session,
     ip: IpAddr,
@@ -730,6 +778,84 @@ async fn respond(
     let id = request.request_id;
     let to = To(request.space);
     handle(app, community, to, session, ip, id, request.request).await
+}
+
+/// Answers a request a member's home relayed from one of its devices
+/// (relay.rs) as that device's own connection, with `community`'s space
+/// open, would: the encoded `ServerFrame`. Commits come whole, and
+/// nothing of space 0 or of opening spaces is relayed.
+pub(crate) async fn answer_relayed(
+    app: &Arc<App>,
+    community: &CommunityService,
+    session: &Session,
+    ip: IpAddr,
+    frame: pb::ClientFrame,
+) -> axum::body::Bytes {
+    let to = To(frame.space);
+    let id = frame.request_id;
+    let relayed = matches!(
+        frame.request,
+        Some(
+            Request::GetHead(_)
+                | Request::GetEntries(_)
+                | Request::SubmitEntry(_)
+                | Request::Attest(_)
+                | Request::PublishIdentity(_)
+                | Request::PublishKeyPackages(_)
+                | Request::ClaimKeyPackage(_)
+                | Request::SubmitCommit(_)
+                | Request::GetCommits(_)
+                | Request::SendMessage(_)
+                | Request::GetHistory(_)
+                | Request::ClaimKeyringRequest(_)
+                | Request::GetWelcome(_)
+                | Request::GetAttestations(_)
+                | Request::GetPresence(_)
+                | Request::JoinVoice(_)
+                | Request::GetVoice(_)
+                | Request::CreateUpload(_)
+                | Request::RemoveUpload(_)
+                | Request::ClaimCommit(_)
+                | Request::GetSegments(_)
+                | Request::GetGroups(_)
+                | Request::CallPresence(_)
+        )
+    );
+    let reply = if !relayed {
+        to.error(id, &ApiError::malformed(), "not a request a home relays")
+    } else {
+        // Held to the same allowance of large replies as on a connection.
+        let large = match frame.request {
+            Some(Request::GetCommits(_) | Request::GetWelcome(_))
+                if community.is_member(&session.identity).await =>
+            {
+                let open =
+                    matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
+                match LargeReply::reserve(app, session.identity) {
+                    Some(slot) => slot.acquire(open).await.ok(),
+                    None => None,
+                }
+                .ok_or(())
+                .map(Some)
+            }
+            _ => Ok(None),
+        };
+        match large {
+            Ok(large) => {
+                let reply = handle(app, community, to, session, ip, id, frame.request).await;
+                drop(large);
+                reply
+            }
+            Err(()) => {
+                let busy = ApiError::new(
+                    ErrorCode::RateLimited,
+                    "Too many downloads at once. The app will try again in a moment.",
+                );
+                to.error(id, &busy, "large replies per member")
+            }
+        }
+    };
+    reply.into_data()
 }
 
 /// The next client message: a frame, or `None` for a ping or pong (axum
@@ -763,7 +889,7 @@ async fn next_frame(
 /// Answers one request about `community`'s space (the community, or a
 /// conversation the connection opened).
 async fn handle(
-    app: &App,
+    app: &Arc<App>,
     community: &CommunityService,
     to: To,
     session: &Session,
@@ -774,10 +900,53 @@ async fn handle(
     let Some(request) = request else {
         return to.error(id, &ApiError::malformed(), "empty request");
     };
+    // A conversation that moved to another server is read here, never
+    // written: its members follow it to the hub its log names. A failover
+    // is the one write a replica takes, once its hub is out of reach.
+    let failover = matches!(&request, Request::SubmitEntry(s)
+        if s.entry.as_ref().is_some_and(|e| crate::failover::failover_move(e).is_some()));
+    if to.0 != 0
+        && !failover
+        && !matches!(
+            request,
+            Request::GetHead(_)
+                | Request::GetEntries(_)
+                | Request::GetAttestations(_)
+                | Request::GetCommits(_)
+                | Request::GetWelcome(_)
+                | Request::GetSegments(_)
+                | Request::GetGroups(_)
+                | Request::GetHistory(_)
+                | Request::GetPresence(_)
+                | Request::GetVoice(_)
+        )
+        && let Some(hub) = community.moved_to().await
+    {
+        return to.error(id, &crate::community::moved(&hub), "moved away");
+    }
     match request {
         Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
         Request::SubmitCommitPart(_) => {
             to.error(id, &ApiError::malformed(), "commit part handled above")
+        }
+        Request::ToHub(_) => to.error(id, &ApiError::malformed(), "to hub handled above"),
+        Request::MoveSpace(m) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "move space outside space 0");
+            }
+            match crate::moves::ask(app, session, &m).await {
+                Ok(state) => to.reply(id, Reply::MoveState(state)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::KeepReplica(k) => {
+            if to.0 != 0 {
+                return to.error(id, &ApiError::malformed(), "keep replica outside space 0");
+            }
+            match crate::replicas::ask(app, session, &k).await {
+                Ok(state) => to.reply(id, Reply::ReplicaState(state)),
+                Err(f) => to.failure(id, f),
+            }
         }
         Request::CreateSpace(c) => {
             if to.0 != 0 {
@@ -824,6 +993,20 @@ async fn handle(
             let Some(entry) = s.entry else {
                 return to.error(id, &ApiError::malformed(), "no entry");
             };
+            if community.space() != 0 && crate::failover::failover_move(&entry).is_some() {
+                // Taken at a replica of a conversation whose hub is out
+                // of reach, not at its hub.
+                return match crate::failover::take(app, community, &session.identity, &entry).await
+                {
+                    Ok(accepted) => to.reply(id, Reply::EntryAccepted(accepted)),
+                    Err(f) => to.failure(id, f),
+                };
+            }
+            if community.space() != 0
+                && let Err(f) = crate::moves::check_ready(app, community, &entry).await
+            {
+                return to.failure(id, f);
+            }
             let was_member = community.is_member(&session.identity).await;
             let result = community
                 .submit(
@@ -874,12 +1057,19 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        // A call group's commits are deleted when LiveKit reads its call
-        // ended; without LiveKit there is no call to end.
-        Request::SubmitCommit(c) if c.call && !app.calls.available() => {
-            to.failure(id, crate::calls::Calls::unavailable().into())
-        }
         Request::SubmitCommit(c) => {
+            // A call group's commits are deleted when the call is read as
+            // ended; without LiveKit, only a call held on another server
+            // has an end to read.
+            if c.call
+                && !app.calls.available()
+                && !app
+                    .calls
+                    .held_elsewhere(app, community.space(), c.channel)
+                    .await
+            {
+                return to.failure(id, crate::calls::Calls::unavailable().into());
+            }
             match app
                 .delivery
                 .submit_commit(community, session, &c, now_seconds())
@@ -986,16 +1176,39 @@ async fn handle(
             match app
                 .calls
                 .join(
+                    app,
                     community,
                     &session.identity,
                     &session.device,
                     j.channel,
+                    &j.via,
                     now_seconds(),
                 )
                 .await
             {
-                Ok(token) => to.reply(id, Reply::VoiceToken(token)),
+                Ok(crate::calls::Admission::Token(token)) => to.reply(id, Reply::VoiceToken(token)),
+                Ok(crate::calls::Admission::Ticket(ticket)) => {
+                    to.reply(id, Reply::CallTicket(ticket))
+                }
                 Err(e) => to.error(id, &e, "join voice refused"),
+            }
+        }
+        Request::CallPresence(p) => {
+            match app
+                .calls
+                .presence(
+                    app,
+                    community,
+                    &session.identity,
+                    &session.device,
+                    p.channel,
+                    p.here,
+                    now_seconds(),
+                )
+                .await
+            {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(e) => to.error(id, &e, "call presence refused"),
             }
         }
         Request::GetVoice(_) => {

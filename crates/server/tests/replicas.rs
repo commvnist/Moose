@@ -1,0 +1,539 @@
+//! Replicas: a member's home keeps a copy of a conversation hosted
+//! elsewhere, follows its hub within seconds, serves its history to
+//! members read-only, also once the hub has stopped, answers no other
+//! server about it, and deletes it once its log turns copies off; against
+//! real servers on real PostgreSQL (COMVOIP_TEST_DATABASE_URL).
+
+mod common;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use common::kept::*;
+use common::*;
+use comvoip_core::address::Host;
+use comvoip_server::peer::{self, PullError};
+
+const A: &str = "a.example";
+const B: &str = "b.example";
+const C: &str = "c.example";
+
+/// Stores a message in `channel` of `space` on `server`, as delivery
+/// would; its id.
+async fn store_message(server: &TestServer, space: u64, channel: u64, envelope: &[u8]) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES ($1, $2, '\\x01', 1, $3, 1700000000, false) RETURNING id",
+    )
+    .bind(space as i64)
+    .bind(channel as i64)
+    .bind(envelope)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap()
+}
+
+type Stored = (i64, i64, Vec<u8>);
+
+async fn stored(server: &TestServer, space: u64) -> Vec<Stored> {
+    sqlx::query_as("SELECT id, channel, envelope FROM messages WHERE space = $1 ORDER BY id")
+        .bind(space as i64)
+        .fetch_all(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// The design's load is about 100,000 messages a day (about 1.2 a second)
+/// per conversation; here twenty a second for ten seconds, and every
+/// message must reach the replica within 5 seconds of being stored.
+#[tokio::test]
+async fn a_replica_follows_its_hub_within_seconds_under_load() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    store_message(a, chat.space, chat.channel, b"before").await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    assert_eq!(stored(b, id).await, stored(a, chat.space).await);
+
+    let sent: std::sync::Arc<std::sync::Mutex<HashMap<i64, Instant>>> = Default::default();
+    let writing = {
+        let (pool, sent) = (a.pool.clone(), sent.clone());
+        let (space, channel) = (chat.space as i64, chat.channel as i64);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            for n in 0..200u32 {
+                tick.tick().await;
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+                     VALUES ($1, $2, '\\x01', 1, $3, 1700000000, false) RETURNING id",
+                )
+                .bind(space)
+                .bind(channel)
+                .bind(n.to_be_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                sent.lock().unwrap().insert(id, Instant::now());
+            }
+        })
+    };
+    // Midway, an entry joins the log.
+    let mut entered: Option<(Instant, u64)> = None;
+    let mut seen: HashMap<i64, Instant> = HashMap::new();
+    let mut entry_lag = None;
+    let started = Instant::now();
+    loop {
+        if entered.is_none() && started.elapsed() >= Duration::from_secs(5) {
+            let entry = chat
+                .at_a_alice
+                .entry(&chat.alice.identity, invite(b"midway"))
+                .await;
+            let at = Instant::now();
+            let sequence = chat.at_a_alice.submit(entry).await.unwrap().sequence;
+            entered = Some((at, sequence));
+        }
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM messages WHERE space = $1")
+            .bind(id as i64)
+            .fetch_all(&b.pool)
+            .await
+            .unwrap();
+        let now = Instant::now();
+        for i in ids {
+            seen.entry(i).or_insert(now);
+        }
+        if let (None, Some((at, sequence))) = (entry_lag, entered) {
+            let head: Option<i64> =
+                sqlx::query_scalar("SELECT max(sequence) FROM governance_log WHERE space = $1")
+                    .bind(id as i64)
+                    .fetch_one(&b.pool)
+                    .await
+                    .unwrap();
+            if head == Some(sequence as i64) {
+                entry_lag = Some(now - at);
+            }
+        }
+        let done = writing.is_finished()
+            && entry_lag.is_some()
+            && sent.lock().unwrap().keys().all(|i| seen.contains_key(i));
+        if done {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the replica didn't catch up within 60 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sent = sent.lock().unwrap().clone();
+    let mut lags: Vec<Duration> = sent.iter().map(|(i, at)| seen[i] - *at).collect();
+    lags.sort();
+    let (p95, most) = (lags[lags.len() * 95 / 100], *lags.last().unwrap());
+    println!(
+        "replication lag over {} messages: median {:?}, 95th percentile {p95:?}, most {most:?}; an entry {:?}",
+        lags.len(),
+        lags[lags.len() / 2],
+        entry_lag.unwrap()
+    );
+    assert!(most < Duration::from_secs(5), "a message took {most:?}");
+    assert!(entry_lag.unwrap() < Duration::from_secs(5));
+    assert_eq!(stored(b, id).await, stored(a, chat.space).await);
+}
+
+/// `GET /v1/peer/spaces/{path}` from `from` to `at`.
+async fn pull_log(from: &TestServer, at: &str, path: &str) -> Result<pb::PeerLog, PullError> {
+    peer::pull(
+        &from.app,
+        &Host::parse(at).unwrap(),
+        &format!("/v1/peer/spaces/{path}"),
+        Duration::from_secs(10),
+        1 << 20,
+    )
+    .await
+}
+
+/// A replica serves its copy to a member's home, as its hub does, and to
+/// no other server; a server no member calls home keeps none.
+#[tokio::test]
+async fn a_replica_answers_a_member_home_and_no_other_server() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    // Alice's home is named: it gets the copy's log as stored.
+    let log = pull_log(a, B, &format!("{id}/log")).await.unwrap();
+    assert_eq!(log.entries, chat.at_a_alice.entries().await.unwrap());
+    // c.example is named in no role, here or at the hub, at any entry.
+    for (at, space) in [(B, id), (A, chat.space)] {
+        for after in ["", "?after=0", "?after=3"] {
+            match pull_log(c, at, &format!("{space}/log{after}")).await {
+                Err(PullError::Refused { code, .. }) => assert_eq!(code, "PEER_NOT_NAMED"),
+                other => panic!("expected PEER_NOT_NAMED from {at}, got {other:?}"),
+            }
+        }
+    }
+    let heads: pb::PeerHeads = peer::pull(
+        &c.app,
+        &Host::parse(B).unwrap(),
+        &format!("/v1/peer/heads?spaces={id}"),
+        Duration::from_secs(10),
+        1 << 20,
+    )
+    .await
+    .unwrap();
+    assert!(heads.heads.is_empty(), "{heads:?}");
+
+    // Bob signed in at c.example, where no member has an account.
+    let (mut at_c_bob, _) =
+        Client::login_with(c, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    let refused = keep(&mut at_c_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces")
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(copies, 0);
+}
+
+/// Once the hub is gone, a member reads the conversation's log and
+/// history at their home, as the hub last held them, and writes nothing
+/// there.
+#[tokio::test]
+async fn a_replica_serves_history_after_its_hub_stops() {
+    let mut all = servers(&[A, B]).await;
+    let mut chat = conversation(&all[0], pb::SpaceKind::Direct).await;
+    for text in [b"one".as_slice(), b"two"] {
+        store_message(&all[0], chat.space, chat.channel, text).await;
+    }
+    let mut at_b_bob = at_home(&all[1], &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    // Written after the copy was complete: followed.
+    store_message(&all[0], chat.space, chat.channel, b"three").await;
+    let entry = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, invite(b"later"))
+        .await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+    let log = chat.at_a_alice.entries().await.unwrap();
+    let history = stored(&all[0], chat.space).await;
+    let b = &all[1];
+    until("the replica taking the last message and entry", || async {
+        stored(b, id).await == history
+            && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM governance_log WHERE space = $1")
+                .bind(id as i64)
+                .fetch_one(&b.pool)
+                .await
+                .unwrap()
+                == log.len() as i64
+    })
+    .await;
+    stop(&mut all[0]);
+
+    let b = &all[1];
+    let ready = at_b_bob.open_space(id).await.unwrap();
+    assert!(ready.member);
+    assert_eq!(at_b_bob.entries().await.unwrap(), log);
+    let reply = at_b_bob
+        .request(Request::GetHistory(pb::GetHistory {
+            channel: chat.channel,
+            before: 0,
+            limit: 0,
+        }))
+        .await
+        .unwrap();
+    let Reply::Messages(m) = reply else {
+        panic!("unexpected reply {reply:?}")
+    };
+    let mut read: Vec<Stored> = m
+        .messages
+        .into_iter()
+        .map(|m| (m.id as i64, m.channel as i64, m.envelope))
+        .collect();
+    read.sort();
+    assert_eq!(read, history);
+
+    // Read-only: a change or a message is refused, naming the hub.
+    let entry = at_b_bob.entry(&chat.bob.identity, invite(b"here")).await;
+    assert_eq!(
+        code(&at_b_bob.submit(entry).await.unwrap_err()),
+        ErrorCode::SpaceMoved
+    );
+    let refused = at_b_bob
+        .request(Request::SendMessage(pb::SendMessage {
+            channel: chat.channel,
+            epoch: 1,
+            envelope: vec![1],
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved);
+    assert_eq!(stored(b, id).await, history);
+}
+
+/// A member turns copies on homes off: the home deletes its copy, and
+/// keeps none again while the log says so.
+#[tokio::test]
+async fn turning_copies_on_homes_off_deletes_the_replica() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    assert_eq!(stored(b, id).await.len(), 3);
+
+    let off = Change::ReplicaSet(pb::ReplicaSet {
+        add: vec![],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    let entry = chat.at_a_alice.entry(&chat.alice.identity, off).await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+    until("the replica being deleted", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM spaces) + (SELECT count(*) FROM messages)
+                  + (SELECT count(*) FROM governance_log WHERE space <> 0)
+                  + (SELECT count(*) FROM group_commits)",
+        )
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+            == 0
+    })
+    .await;
+    assert!(at_b_bob.open_space(id).await.is_err());
+    let refused = keep(&mut at_b_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    assert!(refused.message.contains("keeps no copies"), "{refused:?}");
+}
+
+/// A new replica's history comes from the hub alone: another member's
+/// home that keeps an altered copy can't pass it on.
+#[tokio::test]
+async fn another_members_home_cannot_alter_a_new_replica() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let carol = Person::new();
+    join_by_invite(
+        a,
+        &mut chat.at_a_alice,
+        &chat.alice,
+        &carol,
+        "carol@c.example",
+    )
+    .await;
+    for n in 0..50u8 {
+        store_message(a, chat.space, chat.channel, &[n]).await;
+    }
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    assert_eq!(at_b, chat.space, "kept under the hub's id, which is free");
+    // Bob's home alters its copy of one message.
+    let marked = stored(b, at_b).await[10].0;
+    sqlx::query("UPDATE messages SET envelope = '\\xbb' WHERE space = $1 AND id = $2")
+        .bind(at_b as i64)
+        .bind(marked)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+
+    let mut at_c_carol = at_home(c, &carol, "carol@c.example").await;
+    let at_c = until_kept(&mut at_c_carol, A, chat.space, &chat.root).await;
+    assert_eq!(stored(c, at_c).await, stored(a, chat.space).await);
+}
+
+/// A member's leaving, the entry that stops the log naming their home,
+/// reaches that home's replica, which is deleted.
+#[tokio::test]
+async fn the_last_member_at_home_leaving_deletes_the_replica() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    store_message(a, chat.space, chat.channel, b"before").await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    let (mut at_a_bob, _) =
+        Client::login_with(a, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    at_a_bob.open_space(chat.space).await.unwrap();
+    let leave = at_a_bob
+        .entry(&chat.bob.identity, Change::Leave(pb::Leave {}))
+        .await;
+    let left = at_a_bob.submit(leave).await.unwrap().sequence;
+    // Bob's home reads the log through his leaving, and no further.
+    let log = pull_log(b, A, &format!("{}/log?after={}", chat.space, left - 1))
+        .await
+        .unwrap();
+    assert_eq!(log.entries.len(), 1);
+    match pull_log(b, A, &format!("{}/log?after={left}", chat.space)).await {
+        Err(PullError::Refused { code, .. }) => assert_eq!(code, "PEER_NOT_NAMED"),
+        other => panic!("expected PEER_NOT_NAMED, got {other:?}"),
+    }
+    until("the replica being deleted", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM spaces WHERE id = $1)
+                  + (SELECT count(*) FROM governance_log WHERE space = $1)",
+        )
+        .bind(id as i64)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+            == 0
+    })
+    .await;
+}
+
+/// The last member at home moving their home elsewhere deletes the
+/// replica: the hub no longer names this server, though the member's
+/// account here remains.
+#[tokio::test]
+async fn the_last_member_at_home_moving_home_deletes_the_replica() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    let (mut at_a_bob, _) =
+        Client::login_with(a, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    at_a_bob.open_space(chat.space).await.unwrap();
+    let moved = at_a_bob
+        .entry(
+            &chat.bob.identity,
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(chat.bob.document_at("bob@c.example", 2)),
+            }),
+        )
+        .await;
+    at_a_bob.submit(moved).await.unwrap();
+    until("the replica being deleted", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM spaces WHERE id = $1)
+                  + (SELECT count(*) FROM governance_log WHERE space = $1)",
+        )
+        .bind(id as i64)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+            == 0
+    })
+    .await;
+}
+
+/// Moving a conversation to a home that keeps a replica of it lands that
+/// replica: it is the copy the move names, served as the hub from then on.
+#[tokio::test]
+async fn a_move_to_a_home_keeping_a_replica_lands_the_replica() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Direct).await;
+    store_message(a, chat.space, chat.channel, b"before").await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    at_b_bob.space = 0;
+    let state = match at_b_bob
+        .request(Request::MoveSpace(pb::MoveSpace {
+            from: A.into(),
+            space: chat.space,
+            root_hash: chat.root.clone(),
+            grant: None,
+        }))
+        .await
+        .unwrap()
+    {
+        Reply::MoveState(s) => s,
+        other => panic!("unexpected reply {other:?}"),
+    };
+    assert_eq!(
+        (state.state, state.space),
+        (pb::move_state::State::Ready as i32, id)
+    );
+    let (mut at_a_bob, _) =
+        Client::login_with(a, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    at_a_bob.open_space(chat.space).await.unwrap();
+    let head = at_a_bob.head().await;
+    let moved = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space: id,
+            to_domain: B.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: head.sequence,
+            reachability: vec![],
+        }),
+    );
+    at_a_bob.submit(moved).await.unwrap();
+    until("the replica landing", || async {
+        sqlx::query_scalar::<_, bool>("SELECT landed AND NOT replica FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    at_b_bob.open_space(id).await.unwrap();
+    let entry = at_b_bob.entry(&chat.bob.identity, invite(b"at b")).await;
+    at_b_bob.submit(entry).await.unwrap();
+    assert_eq!(stored(b, id).await, stored(a, chat.space).await);
+}
+
+/// A copy deleted and copied again before the media sweep keeps its
+/// files: the new copy's messages own them again.
+#[tokio::test]
+async fn a_replica_copied_again_keeps_its_files() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    for homes in [pb::ReplicaHomes::Off, pb::ReplicaHomes::On] {
+        let change = Change::ReplicaSet(pb::ReplicaSet {
+            add: vec![],
+            remove: vec![],
+            homes: homes as i32,
+        });
+        let entry = chat.at_a_alice.entry(&chat.alice.identity, change).await;
+        chat.at_a_alice.submit(entry).await.unwrap();
+        if homes == pb::ReplicaHomes::Off {
+            until("the replica being deleted", || async {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM spaces")
+                    .fetch_one(&b.pool)
+                    .await
+                    .unwrap()
+                    == 0
+            })
+            .await;
+        }
+    }
+    let again = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    b.app
+        .media
+        .sweep(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await
+        .unwrap();
+    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
+        .fetch_all(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(files, [(again as i64, Some(100))]);
+    assert!(b.app.config.media_dir.join("07".repeat(16)).exists());
+}

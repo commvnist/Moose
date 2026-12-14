@@ -1,0 +1,254 @@
+syntax = "proto3";
+
+// Requests one server makes of another, and the copies of a space they
+// carry. Every request is signed by the sending server's key, as its card
+// (servers.proto) publishes it; a server answers only about spaces whose
+// log names the sender in a role (a member's home, a server keeping
+// copies that shares a network with the answering server, or the hub).
+// Answers carry the stored bytes unchanged, so the receiver checks each
+// signature and hash itself, and a repeat returns the same bytes.
+package comvoip.v1;
+
+import "comvoip/v1/identity.proto";
+import "comvoip/v1/gateway.proto";
+
+// Signed by `from`'s server key for one request to `to`. Sent in the
+// `ComVOIP-Peer` header as `{from} {time} {signature as base64url}`; the
+// receiver rebuilds the rest from the request itself, so a signature
+// covers exactly the method, path (with its query), body and time it came
+// with. Refused PEER_CLOCK more than 5 minutes from the receiver's clock,
+// PEER_UNKNOWN when `from`'s card can't be read or its key didn't sign it.
+message PeerRequest {
+  string from = 1;
+  string to = 2;
+  string method = 3;
+  string path = 4;        // as sent, with its query
+  bytes body_sha256 = 5;
+  uint64 time = 6;        // Unix seconds
+}
+
+// GET /v1/peer/spaces/{space}/log?after={sequence}: entries after
+// `sequence` (from the founding entry without it), up to 500, in order;
+// the head now; and the latest attestation of each member that signed one.
+// A server the log named as a member's home at `sequence` but names no
+// longer gets the entries through the one that stopped naming it, with
+// neither head nor attestations, so its replica sees that it is to go.
+message PeerLog {
+  repeated Signed entries = 1;
+  Head head = 2;
+  repeated AttestationEvent attestations = 3;
+}
+
+// GET /v1/peer/spaces/{space}/groups: every text channel group of the
+// space as stored now, and every channel's segments (which group carried
+// it from which epoch).
+message PeerGroups {
+  repeated PeerGroup groups = 1;
+  repeated PeerSegment segments = 2;
+}
+
+message PeerGroup {
+  uint64 name = 1;          // the group's name, as `groups.channel` holds it
+  uint64 epoch = 2;
+  uint64 head_sequence = 3;
+  uint64 start_epoch = 4;
+}
+
+message PeerSegment {
+  uint64 channel = 1;
+  uint64 channel_start = 2;
+  uint64 group_name = 3;
+  uint64 group_start = 4;
+  bool ended = 5;           // whether `ended_at_head` holds one
+  uint64 ended_at_head = 6;
+}
+
+// GET /v1/peer/spaces/{space}/events?group={name}&after={epoch}: the
+// group's commits after `epoch`, oldest first, as stored: up to 100, and
+// fewer past 8 MiB (always at least one).
+message PeerCommits {
+  repeated PeerCommit commits = 1;
+}
+
+message PeerCommit {
+  uint64 epoch = 1;
+  bytes commit = 2;
+  bool has_welcome = 3;
+  bytes welcome = 4;
+  bool has_tree = 5;
+  bytes tree = 6;
+  uint64 head_sequence = 7;
+  uint64 created_at = 8;    // Unix seconds, kept so the copy expires when the original would
+}
+
+// GET /v1/peer/spaces/{space}/messages?after={id}&limit={n}: the space's
+// messages after `after`, by id, as stored: up to `limit` (at most and by
+// default 1,000), fewer past 8 MiB. Every message the hub holds in
+// (after, through] is in the page: the page is that range's complete
+// list. The files they carry are listed beside them.
+message PeerMessages {
+  repeated PeerMessage messages = 1;
+  uint64 through = 2;
+  repeated PeerBlob blobs = 3;
+}
+
+message PeerMessage {
+  uint64 id = 1;
+  uint64 channel = 2;
+  bytes sender_device = 3;
+  uint64 epoch = 4;
+  bytes envelope = 5;
+  uint64 server_time = 6;
+  bool control = 7;
+  bytes send_id = 8;        // empty when the sender chose none
+}
+
+// GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the
+// space's messages after `after`, in order, up to 10,000. Every id the hub
+// holds in (after, through] is listed. A copy checks against it that it
+// holds every message, since messages needn't be stored in id order.
+message PeerMessageIds {
+  repeated uint64 ids = 1;
+  uint64 through = 2;
+}
+
+// A sealed file attached to one of the page's messages; its bytes are at
+// GET /v1/peer/spaces/{space}/blobs/{id as hex}.
+message PeerBlob {
+  bytes id = 1;
+  uint64 channel = 2;
+  bytes uploader = 3;
+  uint64 size = 4;
+  bytes read_hash = 5;
+  uint64 message = 6;
+  uint64 attached_at = 7;
+  uint64 created_at = 8;
+}
+
+// GET /v1/peer/moves/{space}?from={id}: asked by the hub a copy here comes
+// from before it accepts a move here; answered only to that hub, about
+// the copy of its space `from` taking id `space` here, once complete.
+message PeerMoveReady {
+  uint64 head_sequence = 1; // the last entry the copy holds
+  Signed grant = 2;         // the CopyGrant the copy was asked for with
+}
+
+// Signed by `member`'s identity key, a member of the conversation `space`
+// hosted at `hub`: `to` may copy it, for a move there, until `expires`.
+// A server that is no member's home reads the conversation at its hub
+// only with one, sent as the `ComVOIP-Grant` header (base64url of the
+// `Signed`), and the hub takes a move there only with one; each holds
+// only while `member` is a member. The member's app signs one with every
+// `MoveSpace`.
+message CopyGrant {
+  string hub = 1;
+  uint64 space = 2;   // the conversation's id at `hub`
+  string to = 3;
+  uint64 expires = 4; // Unix seconds
+  bytes member = 5;   // the signer's identity key
+}
+
+// GET /v1/peer/heads?spaces={id},{id},...: how far each named space has
+// got here, for a replica that follows it to tell which it must pull. Up
+// to 100 spaces; one whose log doesn't name the asker, or that isn't here,
+// is left out, as PEER_NOT_NAMED would answer it alone.
+message PeerHeads {
+  repeated PeerHead heads = 1;
+}
+
+message PeerHead {
+  uint64 space = 1;
+  uint64 log_head = 2;          // the last entry's sequence
+  uint64 messages_through = 3;  // the highest message id, 0 for none
+  repeated PeerGroup groups = 4; // name and epoch only
+}
+
+// POST /v1/peer/spaces/{space}/submit, from a member's home: a request one
+// of that member's devices signed for this hub (a HubRequest), answered
+// with the encoded ServerFrame it gets, as if the device had sent it over
+// its own connection. Only for a member whose identity document, as the
+// log knows it, names the requesting server as its home; refused
+// RELAY_UNSIGNED without the device's signature.
+//
+// POST /v1/peer/spaces/{space}/listen: the same with an OpenSpace request,
+// answered with a stream: each ServerFrame the device would get on its own
+// connection with the space open (its Ready first, then the space's
+// events), each after its length as 4 bytes big-endian. A length of 0,
+// every 20 seconds, says the stream is alive. The device counts as
+// connected here while the stream lasts.
+message PeerRelay {
+  Signed request = 1;            // a HubRequest, signed by its device key
+  Signed identity_document = 2;  // the device's identity, listing it
+}
+
+// GET /v1/peer/replicas: the conversations the asking server's network
+// peer hosts whose log names the asker among the servers keeping copies
+// (ReplicaSet), up to 1,000, by their id there and founding entry's hash;
+// the asker copies each it doesn't hold yet as a replica. Refused
+// PEER_NOT_NAMED to a server that isn't in the answering server's network.
+message PeerReplicas {
+  repeated PeerReplica replicas = 1;
+}
+
+message PeerReplica {
+  uint64 space = 1;
+  bytes root_hash = 2;
+}
+
+// POST /v1/peer/failover: a failover landed here the replica of the
+// conversation hosted at `from_domain` as `from_space`, as `space`, by the
+// move `entry`; told to its old hub and to every server its log names as
+// a member's home or among those keeping copies, from the new hub, until
+// each answers. The receiver settles it against its own copy: an old hub
+// whose log the move extends takes it as an entry (and so moved); one
+// whose log split from it, or another failover's hub, follows the side
+// the rule picks; a replica follows the new hub, or deletes a copy that
+// split from it. `messages_through` is the highest message id the replica
+// held when it landed. Refused PEER_NOT_NAMED by a server holding no copy
+// whose log names the sender.
+//
+// `superseded`, once another server's side of the split won against the
+// failover: told again to every server but the winner, which settles its
+// copy against that side by the same rule (a replica that took the
+// failover is deleted, one that didn't follows the winner) and answers
+// nothing; where the old hub refused the failover (`superseded.refused`,
+// the move `entry`), a replica that took the failover or follows its
+// sender is deleted, and other copies are left as they are.
+message PeerFailover {
+  string from_domain = 1;
+  uint64 from_space = 2;
+  uint64 space = 3;
+  Signed entry = 4;
+  uint64 messages_through = 5;
+  Superseded superseded = 6;
+}
+
+// The receiver's answer. `lost`: the receiver's side won, hosted at
+// `domain` as `space`; `entries` are its entries after the split (the
+// sender checks them by the same rule, then gives way). Not `lost`, from
+// an old hub that gave way: `entries` are its own entries after the split
+// (the losing side), which the sender holds its members to until carried
+// (Ready.lost_branch). `refused`, from the old hub the failover left: it
+// was reached meanwhile and doesn't take the failover (see
+// Superseded.refused); `entries` are its own entries after the split, and
+// the sender gives way to them, keeping its members' apps from writing on
+// in a copy of their own.
+message PeerFailoverAnswer {
+  bool lost = 1;
+  string domain = 2;
+  uint64 space = 3;
+  repeated Signed entries = 4;
+  bool refused = 5;
+}
+
+// GET /v1/peer/reach?hub={domain}&space={id}: whether the follower of the
+// replica kept here of the conversation hosted at `hub` as `space` finds
+// that hub out of reach now, answered only to a server its log names as a
+// member's home. The server taking a failover within a week of the
+// conversation's last move asks each other member's home, and takes it
+// only where none answers that it reaches the hub. Refused PEER_NOT_NAMED
+// by a server keeping no such replica, or whose log doesn't name the
+// asker.
+message PeerReach {
+  bool out_of_reach = 1;
+}
