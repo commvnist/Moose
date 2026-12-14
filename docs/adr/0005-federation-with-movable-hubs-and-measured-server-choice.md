@@ -1,7 +1,7 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-12
-decision-makers: Nick (project owner; asked for federation and performance-based server choice on 2026-12-12, record awaits his yes)
+decision-makers: Nick (project owner; chose option 2 on 2026-12-12)
 ---
 
 # Federation with movable hubs, replicas on members' servers, and measured server choice
@@ -34,7 +34,7 @@ The choice decides the server-to-server trust model and where each space's data 
 
 ## Decision Outcome
 
-Recommended (awaiting the owner's choice): option 2, **hub and replicas with measured placement**, delivered in stages whose first two are option 1's parts. It is the only option that meets drivers 1 and 2 for a space whose host is gone and whose members' devices are offline or new, while keeping driver 3: everything that crosses between servers is either ciphertext or an entry signed by a member, which servers today already store and forward without being able to forge.
+Chosen by the owner: option 2, **hub and replicas with measured placement**, delivered in stages whose first two are option 1's parts. It is the only option that meets drivers 1 and 2 for a space whose host is gone and whose members' devices are offline or new, while keeping driver 3: everything that crosses between servers is either ciphertext or an entry signed by a member, which servers today already store and forward without being able to forge.
 
 1. **One hub orders each space.** MLS needs one agreed order of commits per group (RFC 9420 §14), and the signed log needs one sequence (record 0003 item 2). Each space therefore keeps exactly one hub, which does what today's host does: it assigns log sequence numbers, compare-and-sets each group's epoch, and gives each message its id. No other server accepts writes for the space.
 2. **The hub is named in the signed log.** The founding entry names the first hub. A *hub move* entry, signed by a member entitled to make it, names the next. In a community, that is a member with the "manage server" permission, or the app on such a member's device acting by the community's signed placement policy. In a conversation, any member. Clients accept traffic only from the hub their own replay of the log names, so a server cannot make itself hub. A client follows a hub move only if its signer is entitled both at the entry the move builds on and at the client's own latest accepted entry, so a member removed since cannot sign a move that would undo their removal, and honest clients on either side of a split reach the same hub.
