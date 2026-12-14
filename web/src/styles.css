@@ -2,16 +2,33 @@
   --accent: #5b5bd6;
   --accent-strong: #4646c0;
   --accent-soft: #ececfd;
+  /* The logo's and primary buttons' gradient. */
+  --accent-from: #6d6ae8;
+  --accent-to: #4f4fcf;
   --bg: #ffffff;
-  --bg-soft: #f6f6f9;
-  --bg-sunken: #eeeef3;
+  --bg-soft: #f7f7fa;
+  --bg-sunken: #efeff4;
+  --bg-hover: #ececf2;
   --text: #1c1c24;
   --muted: #6b6b7b;
-  --line: #e3e3ea;
+  --line: #e4e4eb;
   --danger: #c03535;
+  --danger-strong: #a82828;
   --danger-soft: #fdeeee;
+  --success: #1f7a47;
+  --success-strong: #18663a;
+  --success-soft: #e6f5ec;
+  --radius-sm: 8px;
   --radius: 10px;
-  --shadow: 0 10px 40px rgb(20 20 40 / 0.08), 0 2px 6px rgb(20 20 40 / 0.05);
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px rgb(20 20 40 / 0.06);
+  --shadow: 0 12px 40px rgb(20 20 40 / 0.1), 0 2px 6px rgb(20 20 40 / 0.05);
+  /* A switch's track, off and on: the same in both themes, since each sits
+     at 3:1 or more against both backgrounds and against its white knob. */
+  --switch-off: #6b6b7b;
+  --switch-on: #5b5bd6;
+  --ring: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent);
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
   font-family:
     Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 15px;
@@ -19,6 +36,8 @@
   color: var(--text);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  accent-color: var(--accent);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -26,16 +45,34 @@
     --accent: #8080f0;
     --accent-strong: #9a9af5;
     --accent-soft: #2a2a4a;
-    --bg: #17171c;
-    --bg-soft: #1e1e25;
-    --bg-sunken: #121216;
+    --accent-from: #7676ee;
+    --accent-to: #5a5ad8;
+    --bg: #16161b;
+    --bg-soft: #1c1c23;
+    --bg-sunken: #111115;
+    --bg-hover: #26262f;
     --text: #ececf1;
     --muted: #9a9aab;
-    --line: #2c2c36;
+    --line: #2b2b35;
     --danger: #f07a7a;
+    --danger-strong: #f59393;
     --danger-soft: #3a1f22;
-    --shadow: 0 10px 40px rgb(0 0 0 / 0.4);
+    --success: #5fd08d;
+    --success-strong: #79dba1;
+    --success-soft: #1a3326;
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
+    --shadow: 0 12px 40px rgb(0 0 0 / 0.45);
   }
+}
+
+/* Thin scrollbars that keep out of the way. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 * {
@@ -69,13 +106,25 @@ button {
   background: var(--bg);
   border-radius: var(--radius);
   padding: 0.55rem 0.95rem;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
   transition:
     background 0.15s,
-    border-color 0.15s;
+    border-color 0.15s,
+    color 0.15s,
+    box-shadow 0.15s,
+    transform 0.1s var(--ease);
 }
 
 button:hover:not(:disabled) {
   background: var(--bg-soft);
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 button:disabled {
@@ -95,10 +144,14 @@ button.primary {
   border-color: var(--accent);
   color: #fff;
   font-weight: 600;
+  box-shadow:
+    var(--shadow-sm),
+    inset 0 1px 0 rgb(255 255 255 / 0.12);
 }
 
 button.primary:hover:not(:disabled) {
   background: var(--accent-strong);
+  border-color: var(--accent-strong);
 }
 
 button.link {
@@ -108,6 +161,12 @@ button.link {
   padding: 0.25rem;
 }
 
+button.link:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 input,
 textarea {
   width: 100%;
@@ -115,6 +174,23 @@ textarea {
   border-radius: var(--radius);
   padding: 0.65rem 0.8rem;
   background: var(--bg);
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: color-mix(in srgb, var(--muted) 85%, transparent);
+}
+
+/* A text field shows focus by its accent border and a soft ring around it,
+   in place of an outline drawn apart from it. */
+input:not([type="checkbox"], [type="radio"], [type="color"]):focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--ring);
 }
 
 .muted {
@@ -168,9 +244,9 @@ textarea {
   width: min(420px, 100%);
   background: var(--bg);
   border: 1px solid var(--line);
-  border-radius: 18px;
+  border-radius: 20px;
   box-shadow: var(--shadow);
-  padding: 2rem;
+  padding: 2.25rem 2rem 2rem;
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
@@ -217,12 +293,27 @@ textarea {
   justify-content: center;
 }
 
-.logo-bg {
-  fill: var(--accent);
+.logo svg {
+  filter: drop-shadow(0 6px 14px color-mix(in srgb, var(--accent) 35%, transparent));
+}
+
+.logo-from {
+  stop-color: var(--accent-from);
+}
+
+.logo-to {
+  stop-color: var(--accent-to);
 }
 
 .logo-fg {
   fill: #fff;
+}
+
+.logo-bars {
+  fill: none;
+  stroke: var(--accent-to);
+  stroke-width: 2.2;
+  stroke-linecap: round;
 }
 
 /* -- The chat ------------------------------------------------------------- */
@@ -275,7 +366,11 @@ textarea {
   color: var(--text);
   font-weight: 600;
   font-size: 0.85rem;
-  transition: border-radius 0.15s;
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-radius 0.2s var(--ease),
+    background 0.15s,
+    color 0.15s;
 }
 
 .server:hover:not(:disabled),
@@ -285,14 +380,40 @@ textarea {
   color: #fff;
 }
 
-.server.add {
-  color: var(--accent);
-  font-size: 1.4rem;
-  font-weight: 400;
+/* The pill at the rail's edge: short on hover, tall for the server open. */
+.server::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: 50%;
+  width: 4px;
+  height: 0;
+  border-radius: 0 4px 4px 0;
+  background: var(--text);
+  transform: translateY(-50%);
+  transition: height 0.2s var(--ease);
 }
 
-.server.add:hover {
+.server:hover:not(:disabled)::before {
+  height: 18px;
+}
+
+.server.active::before {
+  height: 34px;
+}
+
+.server.add {
+  color: var(--success);
+  background: var(--bg);
+}
+
+.server.add:hover:not(:disabled) {
   color: #fff;
+  background: var(--success);
+}
+
+.server.add::before {
+  display: none;
 }
 
 .server .dot {
@@ -347,6 +468,10 @@ textarea {
   font-weight: 600;
 }
 
+.invite:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, var(--bg));
+}
+
 .sidebar nav {
   flex: 1;
   overflow-y: auto;
@@ -375,16 +500,23 @@ textarea {
   border: none;
   background: none;
   padding: 0.4rem 0.6rem;
-  border-radius: 8px;
+  margin: 1px 0;
+  border-radius: var(--radius-sm);
   color: var(--muted);
   display: flex;
-  gap: 0.45rem;
+  justify-content: flex-start;
+  gap: 0.5rem;
   align-items: center;
+  font-weight: 500;
 }
 
 .channel:hover:not(:disabled) {
-  background: var(--bg-sunken);
+  background: var(--bg-hover);
   color: var(--text);
+}
+
+.channel:active:not(:disabled) {
+  transform: none;
 }
 
 .channel.active {
@@ -393,35 +525,36 @@ textarea {
   font-weight: 600;
 }
 
+.channel.active .sigil {
+  color: var(--accent);
+}
+
 .sigil {
   color: var(--muted);
-  width: 1rem;
-  text-align: center;
+  width: 1.1rem;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
 }
 
 .icon {
-  fill: currentColor;
-  vertical-align: -2px;
-}
-
-.icon-line {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.4;
-  stroke-linecap: round;
+  flex: none;
+  vertical-align: -3px;
 }
 
 .me {
   border-top: 1px solid var(--line);
-  padding: 0.75rem 1rem;
+  padding: 0.65rem 0.75rem 0.65rem 1rem;
   display: flex;
   gap: 0.6rem;
   align-items: center;
   min-width: 0;
+  background: var(--bg-sunken);
 }
 
 .me > div {
   min-width: 0;
+  flex: 1;
 }
 
 .me .fine {
@@ -464,17 +597,21 @@ textarea {
 }
 
 .channel-header {
-  padding: 0.85rem 1.25rem;
+  min-height: 3.5rem;
+  padding: 0.6rem 1.25rem;
   border-bottom: 1px solid var(--line);
   display: flex;
   gap: 0.75rem;
-  align-items: baseline;
+  align-items: center;
+  box-shadow: 0 1px 0 rgb(20 20 40 / 0.02);
 }
 
 .channel-header h2 {
   font-size: 1.05rem;
   display: flex;
   gap: 0.35rem;
+  align-items: center;
+  white-space: nowrap;
 }
 
 .channel-header .muted {
@@ -487,10 +624,19 @@ textarea {
 .lock {
   margin-left: auto;
   font-size: 0.75rem;
-  color: var(--muted);
-  border: 1px solid var(--line);
+  font-weight: 600;
+  color: var(--success);
+  background: var(--success-soft);
   border-radius: 999px;
-  padding: 0.1rem 0.55rem;
+  padding: 0.2rem 0.6rem 0.2rem 0.5rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  white-space: nowrap;
+}
+
+.lock .icon {
+  vertical-align: 0;
 }
 
 .messages {
@@ -499,7 +645,26 @@ textarea {
   padding: 1rem 1.25rem;
   display: flex;
   flex-direction: column;
-  gap: 0.15rem;
+  gap: 0.1rem;
+}
+
+/* A day's first message, under a line naming the day. */
+.day-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 1rem 0 0.25rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.day-divider::before,
+.day-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
 }
 
 .messages > .earlier {
@@ -512,21 +677,46 @@ textarea {
   color: var(--muted);
   text-align: center;
   padding: 2rem;
+  max-width: 28rem;
 }
 
 .message {
   display: flex;
   gap: 0.75rem;
-  padding: 0.35rem 0.5rem;
-  border-radius: 8px;
+  padding: 0.3rem 0.5rem;
+  border-radius: var(--radius-sm);
+  transition: background 0.1s;
 }
 
 .message:not(.grouped) {
   margin-top: 0.6rem;
 }
 
+.day-divider + .message {
+  margin-top: 0.25rem;
+}
+
 .message:hover {
   background: var(--bg-soft);
+}
+
+.message .meta strong {
+  font-weight: 600;
+}
+
+/* A grouped message's time sits in the avatar's place, shown on hover. */
+.message .gutter {
+  font-size: 0.65rem;
+  line-height: 1.6rem;
+  text-align: right;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+
+.message:hover .gutter,
+.message:focus-within .gutter {
+  opacity: 1;
 }
 
 .message .body {
@@ -574,7 +764,8 @@ textarea {
   font-weight: 700;
   font-size: 0.85rem;
   color: #fff;
-  background: hsl(var(--hue) 55% 55%);
+  background: linear-gradient(135deg, hsl(var(--hue) 60% 60%), hsl(calc(var(--hue) + 25) 55% 48%));
+  text-shadow: 0 1px 1px rgb(0 0 0 / 0.15);
 }
 
 .notice {
@@ -585,14 +776,49 @@ textarea {
 
 .composer {
   display: flex;
-  gap: 0.5rem;
-  padding: 0.75rem 1.25rem 1.1rem;
+  align-items: flex-end;
+  gap: 0.25rem;
+  margin: 0.5rem 1.25rem 1.1rem;
+  padding: 0.3rem;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
 }
 
-.composer textarea {
+.composer:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.composer textarea,
+.composer textarea:focus-visible {
   resize: none;
-  min-height: 2.75rem;
+  min-height: 2.5rem;
   max-height: 10rem;
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  padding: 0.55rem 0.5rem;
+  field-sizing: content;
+}
+
+.composer textarea:disabled {
+  cursor: not-allowed;
+}
+
+.composer .send {
+  flex: none;
+  height: 2.5rem;
+  border-radius: 10px;
+}
+
+.composer .send.icon-only {
+  width: 2.5rem;
+  padding: 0;
 }
 
 .members {
@@ -605,17 +831,22 @@ textarea {
 .members .member {
   width: 100%;
   display: flex;
+  justify-content: flex-start;
   gap: 0.6rem;
   align-items: center;
   padding: 0.35rem 0.6rem;
   border: none;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   background: none;
   text-align: left;
 }
 
-.members .member:hover {
-  background: var(--bg-sunken);
+.members .member:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.members .member:active:not(:disabled) {
+  transform: none;
 }
 
 .members .member.offline > :not(.badge) {
@@ -695,13 +926,21 @@ textarea {
   }
 }
 
+@media (min-width: 601px) {
+  .narrow-settings {
+    display: none;
+  }
+}
+
 .warning {
   display: block;
   color: var(--danger);
   font-size: 0.8rem;
 }
 
-.banner {
+/* A standing warning about the server, under a conversation's messages;
+   the banners above them keep the accent. */
+p.banner {
   margin: 0 1.25rem 0.5rem;
   padding: 0.5rem 0.75rem;
   border-radius: 0.5rem;
@@ -750,27 +989,20 @@ input[type="radio"]:focus-visible {
   color: var(--muted);
   font-size: 1.1rem;
   line-height: 1;
+  border-radius: var(--radius-sm);
 }
 
 .icon-button:hover:not(:disabled) {
   color: var(--text);
-  background: var(--bg-sunken);
+  background: var(--bg-hover);
 }
 
 .icon-button.small {
   min-width: 1.5rem;
   height: 1.5rem;
+  padding: 0 0.2rem;
   font-size: 0.95rem;
-}
-
-.icon-button .icon {
-  fill: currentColor;
-}
-
-.icon-button .icon-line {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.3;
+  border-radius: 6px;
 }
 
 .sidebar h3.category {
@@ -786,6 +1018,7 @@ input[type="radio"]:focus-visible {
 button.danger {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  font-weight: 600;
 }
 
 button.danger:hover:not(:disabled) {
@@ -796,8 +1029,8 @@ button.danger:hover:not(:disabled) {
   width: min(28rem, calc(100vw - 2rem));
   max-height: calc(100vh - 4rem);
   border: 1px solid var(--line);
-  border-radius: 14px;
-  padding: 1.25rem;
+  border-radius: var(--radius-lg);
+  padding: 1.25rem 1.4rem 1.4rem;
   background: var(--bg);
   color: var(--text);
   box-shadow: var(--shadow);
@@ -808,7 +1041,18 @@ button.danger:hover:not(:disabled) {
 }
 
 .dialog::backdrop {
-  background: rgb(10 10 20 / 0.45);
+  background: rgb(10 10 20 / 0.5);
+  backdrop-filter: blur(3px);
+}
+
+/* Two classes, to win over the sidebar's own headings when the dialog is
+   opened from there. */
+.dialog .dialog-section {
+  padding: 0;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
 }
 
 /* Space between the parts of a dialog, so its controls don't touch. */
@@ -830,10 +1074,15 @@ button.danger:hover:not(:disabled) {
 .close {
   border: none;
   background: none;
-  font-size: 1.4rem;
   line-height: 1;
-  padding: 0.2rem 0.5rem;
+  padding: 0.35rem;
+  border-radius: var(--radius-sm);
   color: var(--muted);
+}
+
+.close:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-hover);
 }
 
 .row {
@@ -925,8 +1174,58 @@ label.toggle {
 }
 
 label.toggle input {
-  width: auto;
-  margin-top: 0.2rem;
+  appearance: none;
+  flex: none;
+  position: relative;
+  width: 2.25rem;
+  height: 1.3rem;
+  margin: 0.1rem 0 0;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: var(--switch-off);
+  cursor: pointer;
+  transition: background 0.2s var(--ease);
+}
+
+label.toggle input::after {
+  content: "";
+  position: absolute;
+  top: 0.15rem;
+  left: 0.15rem;
+  width: 1rem;
+  height: 1rem;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  transition: transform 0.2s var(--ease);
+}
+
+label.toggle input:checked {
+  background: var(--switch-on);
+}
+
+label.toggle input:checked::after {
+  transform: translateX(0.95rem);
+}
+
+label.toggle input:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* High-contrast modes draw no backgrounds: there the browser's own
+   checkbox shows the state. */
+@media (forced-colors: active) {
+  label.toggle input {
+    appearance: auto;
+    width: auto;
+    height: auto;
+  }
+
+  label.toggle input::after {
+    display: none;
+  }
 }
 
 label.toggle span {
@@ -944,6 +1243,7 @@ label.toggle span {
 .role-item {
   width: 100%;
   display: flex;
+  justify-content: flex-start;
   gap: 0.5rem;
   align-items: center;
   border: none;
@@ -980,6 +1280,7 @@ label.toggle span {
 
 .subject {
   width: 100%;
+  justify-content: flex-start;
   text-align: left;
   margin-top: 0.4rem;
   font-weight: 600;
@@ -1144,6 +1445,7 @@ label.inline {
 .members-dialog .member {
   width: 100%;
   display: flex;
+  justify-content: flex-start;
   gap: 0.6rem;
   align-items: center;
   border: none;
@@ -1248,6 +1550,10 @@ label.inline {
   background: var(--bg-soft);
 }
 
+.people .who strong {
+  font-weight: 600;
+}
+
 .people .who {
   flex: 1;
   display: flex;
@@ -1296,7 +1602,7 @@ label.inline {
 }
 
 .voice-people li.speaking .avatar {
-  outline-color: #23784a;
+  outline-color: var(--success);
 }
 
 .voice-people li.joining {
@@ -1305,11 +1611,12 @@ label.inline {
 
 .call-bar {
   border-top: 1px solid var(--line);
-  padding: 0.6rem 1rem;
+  padding: 0.7rem 0.75rem 0.75rem 1rem;
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+  gap: 0.55rem;
   font-size: 0.9rem;
+  background: var(--bg-soft);
 }
 
 .call-bar > div:first-child {
@@ -1319,22 +1626,65 @@ label.inline {
 }
 
 .call-bar strong.connected {
-  color: #23784a;
+  color: var(--success);
+}
+
+.call-bar small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.call-controls {
+  gap: 0.4rem;
+  flex-wrap: nowrap;
+}
+
+.call-control {
+  width: 2.4rem;
+  height: 2.4rem;
+  padding: 0;
+  border-radius: 50%;
+  border-color: transparent;
+  background: var(--bg-sunken);
+  color: var(--text);
+}
+
+.call-control:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+/* Muted or deafened: what others won't hear, or what this device won't. */
+.call-control[aria-pressed="true"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.call-control[aria-pressed="true"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 22%, var(--bg));
+}
+
+/* The camera pressed is on, not silenced. */
+.call-control.camera[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.call-control.leave {
+  margin-left: auto;
+  width: 3rem;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+}
+
+.call-control.leave:hover:not(:disabled) {
+  background: var(--danger-strong);
 }
 
 @media (prefers-color-scheme: dark) {
-  .call-bar strong.connected {
-    color: #5fd08d;
+  .call-control.leave {
+    color: #1c1c24;
   }
-}
-
-.call-bar .row {
-  gap: 0.4rem;
-}
-
-.call-bar button[aria-pressed="true"] {
-  background: var(--danger-soft);
-  color: var(--danger);
 }
 
 .sr-only {
@@ -1360,26 +1710,14 @@ label.inline {
 }
 
 .call-status {
-  color: #23784a;
+  color: var(--success);
   font-size: 0.9rem;
   font-weight: 600;
 }
 
-@media (prefers-color-scheme: dark) {
-  .call-status {
-    color: #5fd08d;
-  }
-}
-
-.call-start svg,
-.in-call svg {
-  width: 16px;
-  height: 16px;
-}
-
 .in-call {
   margin-left: auto;
-  color: #23784a;
+  color: var(--success);
   display: inline-flex;
 }
 
@@ -1401,11 +1739,11 @@ label.inline {
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  max-width: min(26rem, calc(100vw - 2.5rem));
+  max-width: min(28rem, calc(100vw - 2.5rem));
   padding: 0.9rem 1rem;
   background: var(--bg);
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
 }
 
@@ -1421,8 +1759,19 @@ label.inline {
 }
 
 .ringing .accept {
-  background: #23784a;
-  border-color: #23784a;
+  background: var(--success);
+  border-color: var(--success);
+}
+
+.ringing .accept:hover:not(:disabled) {
+  background: var(--success-strong);
+  border-color: var(--success-strong);
+}
+
+@media (prefers-color-scheme: dark) {
+  .ringing .accept {
+    color: #10241a;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -1433,7 +1782,40 @@ label.inline {
 
 @keyframes ring-pulse {
   50% {
-    box-shadow: 0 0 0 6px rgb(35 120 74 / 0.25);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--success) 25%, transparent);
+  }
+}
+
+/* Things that appear: dialogs, the ring, prompts and toasts. */
+@media (prefers-reduced-motion: no-preference) {
+  .dialog[open] {
+    animation: rise 0.2s var(--ease);
+  }
+
+  .dialog[open]::backdrop {
+    animation: fade 0.2s ease-out;
+  }
+
+  .ringing,
+  .update-prompt,
+  .toast {
+    animation: rise 0.25s var(--ease);
+  }
+
+}
+
+/* Movement only: what appears is never drawn faint, so its contrast holds
+   from the first frame. */
+@keyframes rise {
+  from {
+    translate: 0 8px;
+    scale: 0.98;
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
   }
 }
 
@@ -1462,7 +1844,7 @@ label.inline {
 }
 
 .call-videos figure.speaking {
-  outline-color: #23784a;
+  outline-color: var(--success);
 }
 
 .call-videos video {
@@ -1539,9 +1921,10 @@ label.inline {
 
 /* Files: in the composer, and in messages. */
 .composer .attach {
-  align-self: center;
-  font-size: 1.25rem;
-  line-height: 1;
+  flex: none;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 10px;
 }
 
 .uploads {
@@ -1557,9 +1940,9 @@ label.inline {
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  padding: 0.35rem 0.6rem;
+  padding: 0.35rem 0.4rem 0.35rem 0.7rem;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius);
   background: var(--bg-soft);
   max-width: 100%;
 }
@@ -1595,10 +1978,23 @@ label.inline {
   justify-content: space-between;
   gap: 0.75rem;
   max-width: 24rem;
-  padding: 0.5rem 0.75rem;
+  padding: 0.6rem 0.75rem;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius);
   background: var(--bg-soft);
+}
+
+.attachment.file > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.attachment.file .file-icon {
+  color: var(--accent);
+}
+
+.attachment.image img {
+  box-shadow: var(--shadow-sm);
 }
 
 .toast {
@@ -1607,9 +2003,10 @@ label.inline {
   left: 50%;
   transform: translateX(-50%);
   padding: 0.6rem 1rem;
-  border-radius: 8px;
-  background: var(--bg-sunken);
+  border-radius: var(--radius);
+  background: var(--bg);
   border: 1px solid var(--line);
+  box-shadow: var(--shadow);
   z-index: 50;
 }
 

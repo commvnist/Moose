@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useMemo,
   useRef,
@@ -28,6 +29,33 @@ import {
   mayManage,
   type Community,
 } from "./Manage";
+import {
+  CloseIcon,
+  CopyIcon,
+  DownloadIcon,
+  FileIcon,
+  FolderPlusIcon,
+  HashIcon,
+  HeadphonesIcon,
+  HeadphonesOffIcon,
+  HomeIcon,
+  LockIcon,
+  LogOutIcon,
+  MicIcon,
+  MicOffIcon,
+  PaperclipIcon,
+  PhoneIcon,
+  PhoneOffIcon,
+  PlusIcon,
+  SendIcon,
+  SettingsIcon,
+  SpeakerIcon,
+  TrashIcon,
+  UsersIcon,
+  VideoIcon,
+  VideoOffIcon,
+} from "./icons";
+import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { MAX_FILES, shownInline } from "./protocol";
 import type {
@@ -501,9 +529,16 @@ function Centered({ children }: { children: React.ReactNode }) {
 function Logo() {
   return (
     <div className="logo" aria-hidden="true">
-      <svg viewBox="0 0 48 48" width="48" height="48">
-        <rect x="2" y="2" width="44" height="44" rx="14" className="logo-bg" />
-        <path d="M14 18h20a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4H22l-6 5v-5h-2a4 4 0 0 1-4-4v-8a4 4 0 0 1 4-4z" className="logo-fg" />
+      <svg viewBox="0 0 48 48" width="52" height="52">
+        <defs>
+          <linearGradient id="logo-gradient" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" className="logo-from" />
+            <stop offset="1" className="logo-to" />
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="44" height="44" rx="14" fill="url(#logo-gradient)" />
+        <path d="M15 13h18a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5H23l-7 5.5V32h-1a5 5 0 0 1-5-5v-9a5 5 0 0 1 5-5z" className="logo-fg" />
+        <path d="M18 22.5v2M22 19.5v8M26 18v11M30 21v5" className="logo-bars" />
       </svg>
     </div>
   );
@@ -904,6 +939,75 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
 
 // -- Servers ------------------------------------------------------------------
 
+/// How recent a message must be to chime: older ones arriving are history
+/// being caught up on, not news.
+const FRESH_SECONDS = 60;
+
+/// Chimes for a message from someone else that lands in a channel of
+/// `messages` other than the one `shown`, or in any while the app is in the
+/// background. Only a channel's newest message counts, and only once it
+/// replaces the newest seen before, so loading history never chimes.
+function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | undefined, shown: number | null) {
+  const newest = useRef<Map<number, number> | null>(null);
+  useEffect(() => {
+    const before = newest.current;
+    const now = new Map<number, number>();
+    let chime = false;
+    for (const [key, list] of Object.entries(messages)) {
+      const m = list.at(-1);
+      if (!m) continue;
+      const channel = Number(key);
+      now.set(channel, m.id);
+      if (!before || before.get(channel) === m.id || m.sender === me) continue;
+      if (Date.now() / 1000 - m.serverTime > FRESH_SECONDS) continue;
+      if (channel !== shown || document.hidden || !document.hasFocus()) chime = true;
+    }
+    newest.current = now;
+    if (chime) play("messageIn");
+  }, [messages, me, shown]);
+}
+
+/// Chimes when a server or conversation the person isn't looking at gets
+/// new messages: as its unread mark appears.
+function useUnreadSound(screen: Screen) {
+  const marked = (screen.servers.filter((s) => s.unread).length) + (screen.home?.conversations.filter((c) => c.unread).length ?? 0);
+  const before = useRef(marked);
+  useEffect(() => {
+    if (marked > before.current) play("messageIn");
+    before.current = marked;
+  }, [marked]);
+}
+
+/// Sounds for the call this device is in: joining and leaving it, others
+/// joining and leaving (unless deafened), mute and deafen.
+function useCallSounds() {
+  const { call } = useCall();
+  const before = useRef<CallState | null>(null);
+  useEffect(() => {
+    const was = before.current;
+    before.current = call;
+    const connected = call?.status === "connected";
+    const wasConnected = was?.status === "connected";
+    if (connected && !wasConnected) {
+      play("callJoin");
+      return;
+    }
+    if (!connected && wasConnected) {
+      play("callLeave");
+      return;
+    }
+    if (!call || !was || !connected) return;
+    if (call.muted !== was.muted) play(call.muted ? "mute" : "unmute");
+    if (call.deafened !== was.deafened) play(call.deafened ? "deafen" : "undeafen");
+    if (call.deafened) return;
+    const others = (c: CallState) => new Set(c.participants.filter((p) => !p.me && !p.joining).map((p) => p.device));
+    const then = others(was);
+    const nowIn = others(call);
+    if ([...nowIn].some((d) => !then.has(d))) play("peerJoin");
+    else if ([...then].some((d) => !nowIn.has(d))) play("peerLeave");
+  }, [call]);
+}
+
 /// The server rail beside the shown server's community, and a join the
 /// page was opened for.
 function Shell({
@@ -918,6 +1022,8 @@ function Shell({
   const [joining, setJoining] = useState(join);
   const [adding, setAdding] = useState(false);
   const [linkingFrom, setLinkingFrom] = useState(link);
+  useUnreadSound(screen);
+  useCallSounds();
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
@@ -960,7 +1066,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
         title="Home: friends and conversations"
         onClick={() => void client.request({ op: "home" })}
       >
-        <HomeIcon />
+        <HomeIcon size={20} />
         {!screen.atHome && (screen.home?.conversations.some((c) => c.unread) || !!screen.home?.requests.length) && (
           <span className="dot" aria-hidden="true" />
         )}
@@ -989,7 +1095,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
         })}
       </ul>
       <button className="server add" onClick={onAdd} aria-label="Add a server" title="Add a server">
-        +
+        <PlusIcon size={20} />
       </button>
     </nav>
   );
@@ -1124,6 +1230,7 @@ function Chat({ screen }: { screen: Screen }) {
   const channel =
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  useIncomingSound(screen.messages, screen.view?.me, channel?.id ?? null);
 
   if (!community && screen.halted) {
     const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
@@ -1176,7 +1283,7 @@ function Chat({ screen }: { screen: Screen }) {
           <h2>{community.name}</h2>
           {mayManage(community.permissions) && (
             <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
-              <GearIcon />
+              <SettingsIcon size={16} />
             </button>
           )}
           {!owner && (
@@ -1188,7 +1295,7 @@ function Chat({ screen }: { screen: Screen }) {
               aria-label={`Leave ${community.name}`}
               title="Leave community"
             >
-              <LeaveIcon />
+              <LogOutIcon size={16} />
             </button>
           )}
         </header>
@@ -1196,16 +1303,17 @@ function Chat({ screen }: { screen: Screen }) {
           <div className="sidebar-actions">
             {can(community.permissions, P.createInvite) && (
               <button className="invite" onClick={() => setOpen({ dialog: "invite" })}>
+                <UsersIcon size={16} />
                 Invite people
               </button>
             )}
             {manageChannels && (
               <>
                 <button className="icon-button" onClick={() => setOpen({ dialog: "createChannel", category: null })} aria-label="Create channel" title="Create channel">
-                  +
+                  <PlusIcon size={16} />
                 </button>
                 <button className="icon-button" onClick={() => setOpen({ dialog: "createCategory" })} aria-label="Create category" title="Create category">
-                  <FolderIcon />
+                  <FolderPlusIcon size={16} />
                 </button>
               </>
             )}
@@ -1225,7 +1333,7 @@ function Chat({ screen }: { screen: Screen }) {
                         aria-label={`Create channel in ${g.name}`}
                         title="Create channel"
                       >
-                        +
+                        <PlusIcon size={14} />
                       </button>
                       <button
                         className="icon-button small"
@@ -1233,7 +1341,7 @@ function Chat({ screen }: { screen: Screen }) {
                         aria-label={`Edit category ${g.name}`}
                         title="Edit category"
                       >
-                        <GearIcon />
+                        <SettingsIcon size={16} />
                       </button>
                     </span>
                   )}
@@ -1249,7 +1357,7 @@ function Chat({ screen }: { screen: Screen }) {
                         aria-current={c.id === channel?.id ? "page" : undefined}
                       >
                         <span className="sigil" aria-hidden="true">
-                          #
+                          <HashIcon size={16} />
                         </span>
                         {c.name}
                       </button>
@@ -1263,7 +1371,7 @@ function Chat({ screen }: { screen: Screen }) {
                         aria-label={`Edit ${c.kind === "text" ? "#" : ""}${c.name}`}
                         title="Edit channel"
                       >
-                        <GearIcon />
+                        <SettingsIcon size={16} />
                       </button>
                     )}
                   </li>
@@ -1425,50 +1533,6 @@ function roleColor(roles: { id: number; color: number }[], held: number[]): stri
   return top ? colorOf(top.color) : null;
 }
 
-function GearIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
-      <path
-        d="M8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM6.9 1h2.2l.4 1.9 1.3.6 1.7-1 1.5 1.5-1 1.7.6 1.3 1.9.4v2.2l-1.9.4-.6 1.3 1 1.7-1.5 1.5-1.7-1-1.3.6-.4 1.9H6.9l-.4-1.9-1.3-.6-1.7 1-1.5-1.5 1-1.7-.6-1.3L1 9.1V6.9l1.9-.4.6-1.3-1-1.7 1.5-1.5 1.7 1 1.3-.6z"
-        fillRule="evenodd"
-      />
-    </svg>
-  );
-}
-
-function LeaveIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
-      <path d="M9.5 2.5h-6v11h6M7 8h7M11.5 5.5 14 8l-2.5 2.5" className="icon-line" />
-    </svg>
-  );
-}
-
-function TrashIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="14" height="14" className="icon" aria-hidden="true">
-      <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9" className="icon-line" />
-    </svg>
-  );
-}
-
-function FolderIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="16" height="16" className="icon" aria-hidden="true">
-      <path d="M1.5 3.5h5l1.5 1.5h6.5v8h-13z" className="icon-line" />
-    </svg>
-  );
-}
-
-function SpeakerIcon() {
-  return (
-    <svg viewBox="0 0 16 16" width="14" height="14" className="icon">
-      <path d="M2 6h3l4-3v10l-4-3H2z" />
-      <path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.5 3.5a6 6 0 0 1 0 9" className="icon-line" />
-    </svg>
-  );
-}
-
 function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
@@ -1510,7 +1574,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         }}
       >
         <span className="sigil" aria-hidden="true">
-          <SpeakerIcon />
+          <SpeakerIcon size={16} />
         </span>
         {channel.name}
       </button>
@@ -1555,7 +1619,7 @@ function CallButton({
         aria-label={joining ? "Join the call" : undefined}
         onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak, channel.canVideo)}
       >
-        <SpeakerIcon />
+        <PhoneIcon size={16} />
         {joining ? "Join" : "Call"}
       </button>
     </span>
@@ -1638,6 +1702,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
             className="danger"
             onClick={() => setDeclined((d) => new Set(d).add(`${c.key} ${call.startedAt}`))}
           >
+            <PhoneOffIcon size={16} />
             Decline
           </button>
           <button
@@ -1647,6 +1712,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
               void calls.join(c.key, call.channel, c.name, call.canSpeak, call.canVideo);
             }}
           >
+            <PhoneIcon size={16} />
             Join
           </button>
         </div>
@@ -1655,35 +1721,11 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
   );
 }
 
-/// A soft two-tone ring while `on`: two seconds of tone, four of quiet.
-/// A browser that hasn't yet heard from the person here may keep it
-/// silent; the ring shows either way.
+/// Rings while `on` (sounds.ts's `startRing`). A browser that hasn't yet
+/// heard from the person here may keep it silent; the ring shows either
+/// way.
 function useRingTone(on: boolean) {
-  useEffect(() => {
-    if (!on || typeof AudioContext === "undefined") return;
-    const audio = new AudioContext();
-    const gain = audio.createGain();
-    gain.gain.value = 0;
-    gain.connect(audio.destination);
-    for (const frequency of [440, 480]) {
-      const tone = audio.createOscillator();
-      tone.frequency.value = frequency;
-      tone.connect(gain);
-      tone.start();
-    }
-    const ring = () => {
-      const t = audio.currentTime;
-      gain.gain.setValueAtTime(0.06, t);
-      gain.gain.setValueAtTime(0, t + 2);
-    };
-    ring();
-    const timer = setInterval(ring, 6000);
-    void audio.resume().catch(() => undefined);
-    return () => {
-      clearInterval(timer);
-      void audio.close().catch(() => undefined);
-    };
-  }, [on]);
+  useEffect(() => (on ? startRing() : undefined), [on]);
 }
 
 /// The cameras shown in the call this device is in, this device's own
@@ -1746,30 +1788,40 @@ function ActiveCall({ call, error }: { call: CallState; error: string | null }) 
         {call.encrypted === false && <small className="error">Someone in this call isn't encrypting what they send.</small>}
         {error && <small className="error">{error}</small>}
       </div>
-      <div className="row">
+      {/* Each control is named by what it does and shows its state by
+          aria-pressed; the icon changes with it for those who see it. */}
+      <div className="row call-controls">
         <button
-          className="icon-button"
+          className="call-control"
+          aria-label="Mute"
           aria-pressed={call.muted}
           onClick={() => void calls.setMuted(!call.muted)}
           disabled={call.status !== "connected" || !call.canSpeak}
-          title={call.canSpeak ? undefined : "You can't speak in this channel"}
+          title={call.canSpeak ? (call.muted ? "Unmute" : "Mute") : "You can't speak in this channel"}
         >
-          Mute
-        </button>
-        <button className="icon-button" aria-pressed={call.deafened} onClick={() => calls.setDeafened(!call.deafened)}>
-          Deafen
+          {call.muted || !call.canSpeak ? <MicOffIcon /> : <MicIcon />}
         </button>
         <button
-          className="icon-button"
+          className="call-control"
+          aria-label="Deafen"
+          aria-pressed={call.deafened}
+          onClick={() => calls.setDeafened(!call.deafened)}
+          title={call.deafened ? "Undeafen" : "Deafen"}
+        >
+          {call.deafened ? <HeadphonesOffIcon /> : <HeadphonesIcon />}
+        </button>
+        <button
+          className="call-control camera"
+          aria-label="Camera"
           aria-pressed={call.camera}
           onClick={() => void calls.setCamera(!call.camera)}
           disabled={call.status !== "connected" || !call.canVideo}
-          title={call.canVideo ? undefined : "You can't show video here"}
+          title={call.canVideo ? (call.camera ? "Turn camera off" : "Turn camera on") : "You can't show video here"}
         >
-          Camera
+          {call.camera ? <VideoIcon /> : <VideoOffIcon />}
         </button>
-        <button className="danger" aria-label="Leave call" onClick={() => void calls.leave()}>
-          Leave
+        <button className="call-control leave" aria-label="Leave call" title="Leave call" onClick={() => void calls.leave()}>
+          <PhoneOffIcon />
         </button>
       </div>
     </section>
@@ -1778,15 +1830,64 @@ function ActiveCall({ call, error }: { call: CallState; error: string | null }) 
 
 function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
   const me = screen.view ? members.get(screen.view.me) : undefined;
-  if (!me) return null;
+  return me ? <Account name={label(me)} address={me.address} /> : null;
+}
+
+/// Who is signed in, at the foot of the sidebar, with this device's settings.
+function Account({ name, address }: { name: string; address: string }) {
+  const [settings, setSettings] = useState(false);
   return (
-    <footer className="me">
-      <Avatar name={label(me)} />
-      <div>
-        <div className="member-name">{label(me)}</div>
-        <div className="fine">{me.address}</div>
+    <>
+      <footer className="me">
+        <Avatar name={name} />
+        <div>
+          <div className="member-name">{name}</div>
+          <div className="fine">{address}</div>
+        </div>
+        <button className="icon-button" onClick={() => setSettings(true)} aria-label="Settings" title="Settings">
+          <SettingsIcon size={16} />
+        </button>
+      </footer>
+      {settings && <Settings onClose={() => setSettings(false)} />}
+    </>
+  );
+}
+
+/// This device's own settings, kept in its browser: its sounds.
+function Settings({ onClose }: { onClose: () => void }) {
+  const sounds = useSoundSettings();
+  return (
+    <Dialog title="Settings" onClose={onClose}>
+      <div className="stack">
+        <h3 className="dialog-section">Sounds</h3>
+        <label className="toggle">
+          <input
+            type="checkbox"
+            checked={sounds.effects}
+            onChange={(e) => setSoundSettings({ effects: e.target.checked })}
+          />
+          <span>
+            <strong>Sound effects</strong>
+            <small className="muted">
+              A soft chime for messages that arrive while you're elsewhere, and sounds for calls, mute and deafen.
+            </small>
+          </span>
+        </label>
+        <label className="toggle">
+          <input type="checkbox" checked={sounds.ring} onChange={(e) => setSoundSettings({ ring: e.target.checked })} />
+          <span>
+            <strong>Ring for incoming calls</strong>
+            <small className="muted">Plays while a friend or a group is calling you.</small>
+          </span>
+        </label>
+        <div className="row">
+          <button type="button" disabled={!sounds.effects} onClick={() => play("messageIn")}>
+            Play a sample
+          </button>
+        </div>
+        <p className="fine">These settings are kept on this device only.</p>
       </div>
-    </footer>
+    </Dialog>
   );
 }
 
@@ -2123,7 +2224,10 @@ function RecoveryBanner({ recovery }: { recovery: string }) {
           <p>Keep this somewhere safe, like a password manager. You need it to lock out a lost device that someone else may be using.</p>
           <code className="recovery-key">{recovery}</code>
           <div className="row">
-            <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>Copy</button>
+            <button onClick={() => navigator.clipboard?.writeText(recovery).catch(() => undefined)}>
+              <CopyIcon size={16} />
+              Copy
+            </button>
             <button className="primary" onClick={() => client.request({ op: "recoverySaved" })}>
               I've saved it
             </button>
@@ -2142,6 +2246,30 @@ function RecoveryBanner({ recovery }: { recovery: string }) {
       )}
     </div>
   );
+}
+
+/// The day a message was sent, as its divider in a conversation names it.
+function day(seconds: number): string {
+  const date = new Date(seconds * 1000);
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return date.toLocaleDateString([], {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: date.getFullYear() === today.getFullYear() ? undefined : "numeric",
+  });
+}
+
+function sameDay(a: number, b: number): boolean {
+  return new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
+}
+
+function full(seconds: number): string {
+  return new Date(seconds * 1000).toLocaleString([], { dateStyle: "full", timeStyle: "short" });
 }
 
 function time(seconds: number): string {
@@ -2224,6 +2352,7 @@ function Conversation({
     setWaiting(false);
     setDraft("");
     setFileProblem(null);
+    play("messageOut");
     void client.request({ op: "send", channel: channel.id, text, conversation, files: files.map((f) => f.id) });
   }
 
@@ -2275,18 +2404,20 @@ function Conversation({
         <h2>
           {!title && (
             <span className="sigil" aria-hidden="true">
-              #
+              <HashIcon size={18} />
             </span>
           )}
           {title ?? channel.name}
         </h2>
         {channel.topic && <p className="muted">{channel.topic}</p>}
         <span className="lock" title="End-to-end encrypted">
+          <LockIcon size={12} />
           Encrypted
         </span>
         {conversation && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
         {onMembers && (
           <button className="narrow-only" onClick={onMembers}>
+            <UsersIcon size={16} />
             Members
           </button>
         )}
@@ -2315,16 +2446,26 @@ function Conversation({
               : "Setting up encryption for this conversation…"}
           </div>
         )}
-        {messages.map((m, i) => (
-          <MessageRow
-            key={m.id}
-            message={m}
-            previous={messages[i - 1]}
-            members={members}
-            where={where}
-            onDelete={channel.canManageMessages ? () => deleteMessage(m, label(members.get(m.sender))) : undefined}
-          />
-        ))}
+        {messages.map((m, i) => {
+          const previous = messages[i - 1];
+          const newDay = !previous || !sameDay(previous.serverTime, m.serverTime);
+          return (
+            <Fragment key={m.id}>
+              {newDay && (
+                <div className="day-divider" role="separator" aria-label={day(m.serverTime)}>
+                  <span aria-hidden="true">{day(m.serverTime)}</span>
+                </div>
+              )}
+              <MessageRow
+                message={m}
+                previous={newDay ? undefined : previous}
+                members={members}
+                where={where}
+                onDelete={channel.canManageMessages ? () => deleteMessage(m, label(members.get(m.sender))) : undefined}
+              />
+            </Fragment>
+          );
+        })}
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
             <div className="body">
@@ -2369,7 +2510,7 @@ function Conversation({
                 title="Remove"
                 onClick={() => void client.request({ op: "unattach", id: f.id })}
               >
-                ×
+                <CloseIcon size={14} />
               </button>
             </li>
           ))}
@@ -2393,7 +2534,7 @@ function Conversation({
               title="Attach files"
               onClick={() => picker.current?.click()}
             >
-              +
+              <PaperclipIcon size={18} />
             </button>
             <input
               ref={picker}
@@ -2429,11 +2570,19 @@ function Conversation({
           maxLength={4000}
         />
         <button
-          className="primary"
+          className={waiting ? "primary send" : "primary send icon-only"}
           type="submit"
           disabled={!maySend || waiting || (!draft.trim() && files.length === 0)}
+          title={waiting ? undefined : "Send (Enter)"}
         >
-          {waiting ? "Sending after upload…" : "Send"}
+          {waiting ? (
+            "Sending after upload…"
+          ) : (
+            <>
+              <SendIcon size={18} />
+              <span className="visually-hidden">Send</span>
+            </>
+          )}
         </button>
       </form>
     </>
@@ -2463,12 +2612,20 @@ function MessageRow({
     previous && previous.sender === message.sender && message.serverTime - previous.serverTime < 300;
   return (
     <div className={grouped ? "message grouped" : "message"}>
-      {grouped ? <span className="gutter" /> : <Avatar name={label(sender)} />}
+      {grouped ? (
+        <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
+          {new Date(message.serverTime * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
+        </time>
+      ) : (
+        <Avatar name={label(sender)} />
+      )}
       <div className="body">
         {!grouped && (
           <div className="meta">
             <strong>{label(sender)}</strong>
-            <time className="muted">{time(message.serverTime)}</time>
+            <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
+              {time(message.serverTime)}
+            </time>
           </div>
         )}
         {message.text && <p>{message.text}</p>}
@@ -2486,7 +2643,7 @@ function MessageRow({
       </div>
       {onDelete && (
         <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
-          <TrashIcon />
+          <TrashIcon size={15} />
         </button>
       )}
     </div>
@@ -2595,11 +2752,13 @@ function AttachedFile({ file, at, problem }: { file: FileInfo; at: FileRef; prob
   }
   return (
     <div className="attachment file">
+      <FileIcon size={20} className="file-icon" />
       <div>
         <span className="file-name">{file.name}</span> <small className="muted">{size(file.size)}</small>
         {failed && <small className="error"> {failed}</small>}
       </div>
       <button type="button" onClick={() => void download()} disabled={busy}>
+        <DownloadIcon size={16} />
         {busy ? "Downloading…" : "Download"}
       </button>
     </div>
@@ -2665,14 +2824,6 @@ function alertSaved(where: string) {
   setTimeout(() => note.remove(), 4000);
 }
 
-function HomeIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M3 11.5 12 4l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" fill="currentColor" />
-    </svg>
-  );
-}
-
 /// Friends, friend requests and conversations with friends.
 function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [grouping, setGrouping] = useState(false);
@@ -2706,7 +2857,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                   aria-label="Start a group"
                   title="Start a group"
                 >
-                  +
+                  <PlusIcon size={14} />
                 </button>
               </span>
             )}
@@ -2736,7 +2887,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                   </span>
                   {c.call && (
                     <span className="in-call" aria-hidden="true" title="Call in progress">
-                      <SpeakerIcon />
+                      <SpeakerIcon size={16} />
                     </span>
                   )}
                   {c.unread && <span className="dot inline" aria-hidden="true" />}
@@ -2746,6 +2897,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           </ul>
         </nav>
         <CallBar />
+        <Account name={home.address.split("@")[0]} address={home.address} />
       </aside>
       <main className="conversation">
         <CallVideos
@@ -2807,6 +2959,7 @@ function ConversationPane({
   const community = conversation.view?.community ?? null;
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  useIncomingSound(conversation.messages, conversation.view?.me, channel?.id ?? null);
   if (!community || !channel) {
     return (
       <Centered>
@@ -2841,6 +2994,7 @@ function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) 
   const [busy, setBusy] = useState(false);
   const [changingKeys, setChangingKeys] = useState(false);
   const [linkingDevice, setLinkingDevice] = useState(false);
+  const [settings, setSettings] = useState(false);
 
   async function run(action: () => Promise<unknown>) {
     setError(null);
@@ -2975,7 +3129,7 @@ function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) 
                       }
                     }}
                   >
-                    <TrashIcon />
+                    <TrashIcon size={15} />
                   </button>
                 </li>
               ))}
@@ -3021,7 +3175,7 @@ function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) 
                       }
                     }}
                   >
-                    <TrashIcon />
+                    <TrashIcon size={15} />
                   </button>
                 )}
               </li>
@@ -3037,6 +3191,17 @@ function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) 
           </div>
           {linkingDevice && <LinkDevice onClose={() => setLinkingDevice(false)} />}
           {changingKeys && <ChangeKeys onClose={() => setChangingKeys(false)} />}
+        </section>
+        {/* Settings opens from the sidebar's foot too, which narrow screens hide. */}
+        <section aria-label="This device" className="narrow-settings">
+          <h3>This device</h3>
+          <div className="row">
+            <button type="button" onClick={() => setSettings(true)}>
+              <SettingsIcon size={16} />
+              Settings…
+            </button>
+          </div>
+          {settings && <Settings onClose={() => setSettings(false)} />}
         </section>
         <section aria-label="Your home">
           <h3>Your home</h3>
