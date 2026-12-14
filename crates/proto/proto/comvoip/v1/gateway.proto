@@ -136,6 +136,44 @@ message Ready {
   // Text channels share groups by readers (else one group per channel,
   // named by it).
   bool shared_groups = 5;
+  // A failover settled a split of this conversation against this
+  // server's copy: writes here are refused SPACE_MOVED.
+  Superseded superseded = 6;
+  // At the hub a failover moved this conversation to: the old hub's side
+  // of the split, as it answered when it gave way, while some of it is
+  // yet to be carried here (by any member, as LostBranch entries). Until
+  // then this server holds members to what that side narrows: a member
+  // removed or banned there is served as no member here (their requests
+  // and entries refused, their devices sent no messages), and a timeout
+  // or permission taken there holds for what members send and for calls.
+  // Who may read a channel otherwise changes only once carried.
+  LostBranch lost_branch = 7;
+}
+
+// The side of a split of a conversation's log that won against this
+// server's copy, by the rule of failovers (comvoip-core
+// `community::winning_side`): it is hosted at `domain` as `space`, and
+// `entries` are its entries after the split, as far as this server holds
+// them (the failover's move, or the old hub's entries). Each member's app
+// settles the split against its own log by the same rule, follows the
+// side that wins there, and sends again its own texts the losing side
+// stored after `messages_after` (the message ids that side's hub gave out
+// before the split are at most that).
+//
+// `refused`, where this side won not by the rule but because the hub a
+// failover left refused that failover once back (another member reached
+// it while the failover's signer reported it out of reach, or the signer
+// wrote to it since): the failover itself, which this server took, and
+// `entries` are the old hub's after the split, possibly none. An app
+// gives way to such a side only where its log holds that failover right
+// after the split and the failover moved the conversation to the server
+// it is connected to as hub: only the failover's own server undoes it.
+message Superseded {
+  string domain = 1;
+  uint64 space = 2;
+  repeated Signed entries = 3;
+  uint64 messages_after = 4;
+  Signed refused = 5;
 }
 
 message Head {
@@ -605,6 +643,8 @@ message Event {
     Presence presence = 7;
     InboxChanged inbox_changed = 8;
     VoiceChanged voice_changed = 9;
+    Superseded superseded = 10; // a conversation's: see Ready.superseded
+    LostBranch lost_branch = 11; // a conversation's: see Ready.lost_branch
   }
 }
 

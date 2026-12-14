@@ -35,12 +35,12 @@ use comvoip_core::community::Community;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use futures_util::StreamExt;
 
-use crate::App;
 use crate::community::Failure;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::moves::{self, Copied, Copying, Source, Stage};
 use crate::peer;
+use crate::{App, failover};
 
 /// How often each process asks the hubs it follows how far they got.
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
@@ -98,6 +98,9 @@ struct Followed {
     retry_at: Option<Instant>,
     /// How far the hub said it got this round, if it said.
     head: Option<pb::PeerHead>,
+    /// Whether the hub answered when last asked, as noted for failover
+    /// (`spaces.hub_unreachable_since`); unknown until first asked.
+    reached: Option<bool>,
 }
 
 impl Followed {
@@ -197,13 +200,20 @@ async fn round(
     followed.retain(|id, _| ids.contains(id));
     for (id, from, space, checked) in claimed {
         let id = id as u64;
-        if followed.contains_key(&id) {
-            continue;
-        }
         let Ok(from) = Host::parse(&from) else {
             tracing::error!(space = id, "a replica follows a bad domain; left alone");
             continue;
         };
+        if let Some(f) = followed.get_mut(&id) {
+            // A failover elsewhere pointed the copy at its new hub
+            // (failover.rs).
+            if f.source.from != from || f.source.space != space as u64 {
+                f.source = f.source.at(from, space as u64);
+                f.reached = None;
+                f.retry_at = None;
+            }
+            continue;
+        }
         let source = Source {
             id,
             from,
@@ -231,6 +241,7 @@ async fn round(
                 failures: 0,
                 retry_at: None,
                 head: None,
+                reached: None,
             },
         );
     }
@@ -264,6 +275,11 @@ async fn round(
             let heads = peer::pull::<pb::PeerHeads>(app, &hub, &path, PULL_TIMEOUT, 1 << 20).await;
             for id in page {
                 let f = followed.get_mut(id).expect("listed above");
+                let reached = !matches!(heads, Err(peer::PullError::Unreachable(_)));
+                if f.reached != Some(reached) {
+                    failover::note_reachable(app, *id, reached).await;
+                    f.reached = Some(reached);
+                }
                 let behind = match &heads {
                     Ok(h) => {
                         // Left out: its hub doesn't name this server for

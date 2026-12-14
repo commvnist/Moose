@@ -624,7 +624,8 @@ pub struct SpacesNamed {
 /// `GET /v1/peer/heads?spaces={id},{id},...`: for each space named (up to
 /// 100) whose log names the asker, its last entry's sequence, its highest
 /// message id and its groups' epochs, so a replica that follows it pulls
-/// only what moved; the others are left out.
+/// only what moved; the others are left out. Each named space notes the
+/// asker's contact (`failover::note_contact`).
 pub async fn heads(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -652,6 +653,7 @@ pub async fn heads(
             named.push(i(space));
         }
     }
+    crate::failover::note_contact(&app, &named, &peer).await;
     let rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT s, (SELECT max(sequence) FROM governance_log WHERE space = s),
                 (SELECT max(id) FROM messages WHERE space = s)

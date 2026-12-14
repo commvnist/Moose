@@ -13,6 +13,7 @@ pub mod config;
 pub mod db;
 pub mod delivery;
 pub mod error;
+pub mod failover;
 pub mod gateway;
 pub mod identity;
 pub mod inbox;
@@ -89,6 +90,15 @@ impl Outgoing {
             .into_iter()
             .flat_map(|c| c.members.keys().copied())
             .collect();
+        Self::new(space, event, Audience::Members(members))
+    }
+
+    /// To `members`' signed-in devices, about `space`.
+    pub fn to_these(
+        space: u64,
+        members: std::collections::BTreeSet<comvoip_core::keys::PublicKey>,
+        event: pb::event::Event,
+    ) -> Arc<Self> {
         Self::new(space, event, Audience::Members(members))
     }
 
@@ -499,6 +509,17 @@ fn peer_routes(config: &Config) -> Router<Arc<App>> {
         .route("/v1/peer/heads", get(peer::heads))
         .route("/v1/peer/replicas", get(network::replicas))
         .merge(relayed);
+    let routes = if config.hub_moves && config.replicas {
+        // Told by every server that held a copy, whether this server's
+        // own failover setting is on or not: the split settles either way.
+        // Asked by a member's home taking a failover whether the replica
+        // here reaches its hub.
+        routes
+            .route("/v1/peer/failover", post(failover::told))
+            .route("/v1/peer/reach", get(failover::reach))
+    } else {
+        routes
+    };
     if config.hub_moves {
         routes.route("/v1/peer/moves/{space}", get(moves::ready))
     } else {
@@ -550,6 +571,9 @@ pub async fn serve(
             if let Err(e) = tickets::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring call ticket nonces failed; retrying in an hour");
             }
+            if let Err(e) = failover::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring servers' spans of contact failed; retrying in an hour");
+            }
             if let Err(e) = relay::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
             }
@@ -584,6 +608,9 @@ pub async fn serve(
     });
     // Replicas kept here, followed by every process.
     let replicas = tokio::spawn(replicas::follow(app.clone()));
+    // The servers each failover that landed here names, told until each
+    // answers.
+    let telling = tokio::spawn(failover::tell(app.clone()));
     // The network's list, and the conversations network peers ask to copy.
     let networking = tokio::spawn(network::follow(app.clone()));
     // The load card, measured a second after start, then each minute.
@@ -613,6 +640,7 @@ pub async fn serve(
     expiry.abort();
     copies.abort();
     replicas.abort();
+    telling.abort();
     networking.abort();
     load.abort();
     for task in bus.into_iter().chain(calls) {

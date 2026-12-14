@@ -194,3 +194,61 @@ message PeerReplica {
   uint64 space = 1;
   bytes root_hash = 2;
 }
+
+// POST /v1/peer/failover: a failover landed here the replica of the
+// conversation hosted at `from_domain` as `from_space`, as `space`, by the
+// move `entry`; told to its old hub and to every server its log names as
+// a member's home or among those keeping copies, from the new hub, until
+// each answers. The receiver settles it against its own copy: an old hub
+// whose log the move extends takes it as an entry (and so moved); one
+// whose log split from it, or another failover's hub, follows the side
+// the rule picks; a replica follows the new hub, or deletes a copy that
+// split from it. `messages_through` is the highest message id the replica
+// held when it landed. Refused PEER_NOT_NAMED by a server holding no copy
+// whose log names the sender.
+//
+// `superseded`, once another server's side of the split won against the
+// failover: told again to every server but the winner, which settles its
+// copy against that side by the same rule (a replica that took the
+// failover is deleted, one that didn't follows the winner) and answers
+// nothing; where the old hub refused the failover (`superseded.refused`,
+// the move `entry`), a replica that took the failover or follows its
+// sender is deleted, and other copies are left as they are.
+message PeerFailover {
+  string from_domain = 1;
+  uint64 from_space = 2;
+  uint64 space = 3;
+  Signed entry = 4;
+  uint64 messages_through = 5;
+  Superseded superseded = 6;
+}
+
+// The receiver's answer. `lost`: the receiver's side won, hosted at
+// `domain` as `space`; `entries` are its entries after the split (the
+// sender checks them by the same rule, then gives way). Not `lost`, from
+// an old hub that gave way: `entries` are its own entries after the split
+// (the losing side), which the sender holds its members to until carried
+// (Ready.lost_branch). `refused`, from the old hub the failover left: it
+// was reached meanwhile and doesn't take the failover (see
+// Superseded.refused); `entries` are its own entries after the split, and
+// the sender gives way to them, keeping its members' apps from writing on
+// in a copy of their own.
+message PeerFailoverAnswer {
+  bool lost = 1;
+  string domain = 2;
+  uint64 space = 3;
+  repeated Signed entries = 4;
+  bool refused = 5;
+}
+
+// GET /v1/peer/reach?hub={domain}&space={id}: whether the follower of the
+// replica kept here of the conversation hosted at `hub` as `space` finds
+// that hub out of reach now, answered only to a server its log names as a
+// member's home. The server taking a failover within a week of the
+// conversation's last move asks each other member's home, and takes it
+// only where none answers that it reaches the hub. Refused PEER_NOT_NAMED
+// by a server keeping no such replica, or whose log doesn't name the
+// asker.
+message PeerReach {
+  bool out_of_reach = 1;
+}

@@ -75,6 +75,16 @@ pub struct Config {
     /// reach those hubs directly. Relaying for its own accounts needs
     /// `replicas`.
     pub relay: bool,
+    /// Whether a member may fail a conversation over to its replica here
+    /// once its hub has been out of reach from here for `failover_after`
+    /// (`COMVOIP_FAILOVER`, default on). Off, such moves are refused here,
+    /// and moves made by hand still go through the old hub. Needs
+    /// `replicas` and `hub_moves`.
+    pub failover: bool,
+    /// How long a replica's hub must have been out of reach from here
+    /// before a failover to it is taken (15 minutes). Not read from the
+    /// environment.
+    pub failover_after: std::time::Duration,
     /// The server network this server is in, if any: the one it keeps the
     /// list of (`COMVOIP_NETWORK_SERVERS`, the other servers' domains,
     /// comma-separated), or the one it joined by the invite pasted into
@@ -215,6 +225,7 @@ impl Config {
         let replicas = switch(&lookup, "COMVOIP_REPLICAS", true)?;
         let host_for_members = switch(&lookup, "COMVOIP_HOST_FOR_MEMBERS", false)?;
         let relay = switch(&lookup, "COMVOIP_RELAY", true)?;
+        let failover = switch(&lookup, "COMVOIP_FAILOVER", true)?;
         let peer_origins = peer_origins(&lookup)?;
         let network = network(&lookup, &domain)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
@@ -246,6 +257,10 @@ impl Config {
             replicas,
             host_for_members,
             relay,
+            failover,
+            failover_after: std::time::Duration::from_secs(
+                comvoip_core::community::FAILOVER_AFTER_SECONDS,
+            ),
             network,
             network_every: std::time::Duration::from_secs(30),
             recount_every: std::time::Duration::from_secs(3600),

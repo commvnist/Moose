@@ -457,6 +457,28 @@ impl To {
 
 const COMMUNITY: To = To(0);
 
+/// The `Ready` answering `identity`'s opening of the conversation
+/// `community`, on a connection or through a relay. A failover's split
+/// (the side that superseded this copy, or the losing side to carry)
+/// holds member keys, names and roles, so only a member is told of it.
+pub(crate) async fn opened_ready(
+    app: &App,
+    community: &CommunityService,
+    identity: &PublicKey,
+    session: Vec<u8>,
+) -> pb::Ready {
+    let member = community.is_member(identity).await;
+    pb::Ready {
+        session,
+        member,
+        head: community.head().await,
+        needs_founding: !community.is_founded().await,
+        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+        superseded: community.superseded().filter(|_| member),
+        lost_branch: community.lost_side_to_carry().filter(|_| member),
+    }
+}
+
 fn not_open() -> ApiError {
     ApiError::new(
         ErrorCode::NotFound,
@@ -541,6 +563,8 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
         head: app.community.head().await,
         needs_founding: !app.community.is_founded().await,
         shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
+        superseded: None,
+        lost_branch: None,
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await
@@ -654,14 +678,9 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                         to.error(request.request_id, &e, "open spaces")
                     } else {
                         opened.open(request.space);
-                        let ready = pb::Ready {
-                            session: session_id.to_vec(),
-                            member: community.is_member(&session.identity).await,
-                            head: community.head().await,
-                            needs_founding: !community.is_founded().await,
-                            shared_groups: app.events.group_mode()
-                                == comvoip_core::encryption::GroupMode::Shared,
-                        };
+                        let ready =
+                            opened_ready(&app, community, &session.identity, session_id.to_vec())
+                                .await;
                         to.reply(request.request_id, Reply::Ready(ready))
                     };
                     tx.send(response).await.map_err(|_| "send failed")?;
@@ -882,8 +901,12 @@ async fn handle(
         return to.error(id, &ApiError::malformed(), "empty request");
     };
     // A conversation that moved to another server is read here, never
-    // written: its members follow it to the hub its log names.
+    // written: its members follow it to the hub its log names. A failover
+    // is the one write a replica takes, once its hub is out of reach.
+    let failover = matches!(&request, Request::SubmitEntry(s)
+        if s.entry.as_ref().is_some_and(|e| crate::failover::failover_move(e).is_some()));
     if to.0 != 0
+        && !failover
         && !matches!(
             request,
             Request::GetHead(_)
@@ -970,6 +993,15 @@ async fn handle(
             let Some(entry) = s.entry else {
                 return to.error(id, &ApiError::malformed(), "no entry");
             };
+            if community.space() != 0 && crate::failover::failover_move(&entry).is_some() {
+                // Taken at a replica of a conversation whose hub is out
+                // of reach, not at its hub.
+                return match crate::failover::take(app, community, &session.identity, &entry).await
+                {
+                    Ok(accepted) => to.reply(id, Reply::EntryAccepted(accepted)),
+                    Err(f) => to.failure(id, f),
+                };
+            }
             if community.space() != 0
                 && let Err(f) = crate::moves::check_ready(app, community, &entry).await
             {

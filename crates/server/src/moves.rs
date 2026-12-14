@@ -1592,15 +1592,7 @@ pub(crate) async fn drop_copy(app: &App, source: &Source) {
         .fetch_optional(&mut *tx)
         .await?;
         if gone.is_some() {
-            for delete in [
-                "DELETE FROM messages WHERE space = $1",
-                "DELETE FROM groups WHERE space = $1",
-                "DELETE FROM group_segments WHERE space = $1",
-                "DELETE FROM attestations WHERE space = $1",
-                "DELETE FROM governance_log WHERE space = $1",
-            ] {
-                sqlx::query(delete).bind(i(id)).execute(&mut *tx).await?;
-            }
+            delete_stored(&mut tx, id).await?;
         }
         tx.commit().await
     }
@@ -1609,6 +1601,46 @@ pub(crate) async fn drop_copy(app: &App, source: &Source) {
         Ok(()) => app.spaces.forget(id).await,
         Err(e) => {
             tracing::warn!(error = %e, space = id, "a dropped copy couldn't be deleted; the sweep resumes it, to be given up again");
+        }
+    }
+}
+
+/// Deletes what is stored for space `id`, whose row was just deleted.
+async fn delete_stored(tx: &mut sqlx::PgConnection, id: u64) -> Result<(), sqlx::Error> {
+    for delete in [
+        "DELETE FROM messages WHERE space = $1",
+        "DELETE FROM groups WHERE space = $1",
+        "DELETE FROM group_segments WHERE space = $1",
+        "DELETE FROM attestations WHERE space = $1",
+        "DELETE FROM governance_log WHERE space = $1",
+    ] {
+        sqlx::query(delete).bind(i(id)).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
+/// Deletes replica `id`, whichever process follows it, with everything
+/// stored for it: its log split from its conversation's (failover.rs).
+/// Members' apps ask for a copy again, copied afresh from the hub.
+pub(crate) async fn delete_replica(app: &App, id: u64) {
+    let dropped = async {
+        let mut tx = app.pool.begin().await?;
+        let gone: Option<i64> = sqlx::query_scalar(
+            "DELETE FROM spaces WHERE id = $1 AND replica AND NOT landed RETURNING id",
+        )
+        .bind(i(id))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if gone.is_some() {
+            delete_stored(&mut tx, id).await?;
+        }
+        tx.commit().await
+    }
+    .await;
+    match dropped {
+        Ok(()) => app.spaces.forget(id).await,
+        Err(e) => {
+            tracing::warn!(error = %e, space = id, "a replica whose log split couldn't be deleted; its follower keeps failing on it");
         }
     }
 }
@@ -1711,26 +1743,29 @@ async fn still_hosts(app: &App, id: u64, head: i64, granted: bool) -> Result<boo
     Ok(home || hosts_for_members(app, granted, &state).await)
 }
 
-/// Refuses a move of `conversation` within `MOVE_EVERY_DAYS` of its last,
-/// as this server stored that one (a move made elsewhere is stored here
-/// when copied, seconds after), so members can't bounce it between
-/// servers. A failover (S6) is to be exempt here only with signed
-/// reachability reports from most members; until then the core takes
-/// manual moves alone.
-async fn once_a_week(
+/// Refuses a move of `conversation` made at `at` (Unix seconds) within
+/// `MOVE_EVERY_DAYS` of its last, as this server stored that one (a move
+/// made elsewhere is stored here when copied, seconds after), so members
+/// can't bounce it between servers. A failover carrying signed
+/// reachability reports from most members is exempt, and one whose other
+/// members are all out of reach is let through (failover.rs decides both
+/// before or after calling this).
+pub(crate) async fn once_a_week(
     app: &App,
     conversation: &crate::community::CommunityService,
+    at: u64,
 ) -> Result<(), Failure> {
     let Some(last) = conversation.last_moved_at().await else {
         return Ok(());
     };
     let left: Option<f64> = sqlx::query_scalar(
-        "SELECT extract(epoch FROM appended_at + make_interval(days => $3) - now())::float8
+        "SELECT extract(epoch FROM appended_at + make_interval(days => $3) - to_timestamp($4))::float8
          FROM governance_log WHERE space = $1 AND sequence = $2",
     )
     .bind(i(conversation.space()))
     .bind(i(last))
     .bind(MOVE_EVERY_DAYS)
+    .bind(at as f64)
     .fetch_optional(&app.pool)
     .await
     .map_err(ServerError::from)?;
@@ -1780,6 +1815,12 @@ pub async fn check_ready(
             "Moving conversations is turned off on this server.",
         ));
     }
+    if m.reason == pb::MoveReason::Failover as i32 {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "This conversation's server can be reached, so it doesn't fail over. Move it instead.",
+        ));
+    }
     let Ok(to) = Host::parse(&m.to_domain) else {
         return Ok(());
     };
@@ -1790,7 +1831,7 @@ pub async fn check_ready(
         ));
     }
     // Checked before anything is fetched from the server the move names.
-    once_a_week(app, conversation).await?;
+    once_a_week(app, conversation, crate::gateway::now_seconds()).await?;
     let path = format!("/v1/peer/moves/{}?from={space}", m.space);
     let ready = peer::pull::<pb::PeerMoveReady>(app, &to, &path, PULL_TIMEOUT, 4096).await;
     if !conversation.is_member_home(&to).await {

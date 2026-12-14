@@ -297,13 +297,13 @@ pub async fn listen(
     let connected = gateway::Connected::new(&app, r.session.identity).await;
     let opened = gateway::Opened::only(app.events.clone(), r.session.device, space);
     let community = &r.service;
-    let ready = pb::Ready {
-        session: crate::random_bytes::<16>().to_vec(),
-        member: community.is_member(&r.session.identity).await,
-        head: community.head().await,
-        needs_founding: !community.is_founded().await,
-        shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
-    };
+    let ready = gateway::opened_ready(
+        &app,
+        community,
+        &r.session.identity,
+        crate::random_bytes::<16>().to_vec(),
+    )
+    .await;
     let first = To(space)
         .reply(r.frame.request_id, pb::response::Result::Ready(ready))
         .into_data();

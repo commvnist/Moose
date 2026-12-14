@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use comvoip_core::address::Host;
 use comvoip_core::keys::PublicKey;
+use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sqlx::PgPool;
 use tokio::sync::RwLock;
@@ -223,17 +224,36 @@ impl Spaces {
             return Ok(());
         }
         let ids: Vec<i64> = loaded.iter().map(|s| s.space() as i64).collect();
-        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-            "SELECT s.id, (SELECT max(sequence) FROM governance_log g WHERE g.space = s.id)
+        type Row = (i64, Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT s.id, (SELECT max(sequence) FROM governance_log g WHERE g.space = s.id),
+                    s.superseded, s.lost_side
              FROM spaces s WHERE s.id = ANY($1)",
         )
         .bind(&ids)
         .fetch_all(&self.pool)
         .await?;
+        let mut superseded = HashMap::new();
+        let mut lost_sides = HashMap::new();
         let stored: HashMap<u64, Option<u64>> = rows
             .into_iter()
-            .map(|(id, head)| (id as u64, head.map(|h| h as u64)))
+            .map(|(id, head, side, lost)| {
+                if let Some(side) = side.and_then(|b| pb::Superseded::decode(b.as_slice()).ok()) {
+                    superseded.insert(id as u64, side);
+                }
+                if let Some(lost) = lost.and_then(|b| pb::LostBranch::decode(b.as_slice()).ok()) {
+                    lost_sides.insert(id as u64, lost.entries);
+                }
+                (id as u64, head.map(|h| h as u64))
+            })
             .collect();
+        // A failover's split another process settled.
+        for service in &loaded {
+            service.adopt_superseded(superseded.remove(&service.space()));
+            service
+                .adopt_lost_side(lost_sides.remove(&service.space()))
+                .await;
+        }
         // One space that fails holds up none of the others.
         for service in &loaded {
             let found = stored.get(&service.space());

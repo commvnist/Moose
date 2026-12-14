@@ -68,6 +68,9 @@ services:
       # it keeps copies of on to the servers hosting them, and takes what
       # other servers pass on for their own accounts.
       COMVOIP_RELAY: ${COMVOIP_RELAY:-true}
+      # Whether a member at home here may take a conversation over to this
+      # server's copy once its server has been out of reach for 15 minutes.
+      COMVOIP_FAILOVER: ${COMVOIP_FAILOVER:-true}
       # Whether conversations may move here when all their members belong
       # to this server's community, though none has an account here.
       COMVOIP_HOST_FOR_MEMBERS: ${COMVOIP_HOST_FOR_MEMBERS:-false}

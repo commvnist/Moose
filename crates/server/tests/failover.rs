@@ -1,0 +1,1020 @@
+//! Failover: a conversation whose hub is cut off fails over to a member's
+//! home that keeps a replica, and once the link is back the split settles
+//! by the shared rule at every server holding a copy; three real servers
+//! on real PostgreSQL (COMVOIP_TEST_DATABASE_URL), the hub reached through
+//! a link the test cuts.
+
+mod common;
+
+use std::time::Duration;
+
+use common::kept::*;
+use common::*;
+use comvoip_core::address::Host;
+use comvoip_core::community::{FAILOVER_AFTER_SECONDS, open_entry, sign_reachability};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+const A: &str = "a.example";
+const B: &str = "b.example";
+const C: &str = "c.example";
+const D: &str = "d.example";
+
+/// Forwards each connection `listener` takes to `target` while the link
+/// is up; once `cut`, refuses new connections and drops open ones.
+fn link(listener: TcpListener, target: SocketAddr, cut: &watch::Sender<bool>) {
+    let watching = cut.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                return;
+            };
+            let mut down = watching.subscribe();
+            if *down.borrow() {
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(mut outbound) = TcpStream::connect(target).await else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = down.wait_for(|cut| *cut) => {}
+                }
+            });
+        }
+    });
+}
+
+/// Servers a, b and c, b and c reaching a only through a link the test
+/// cuts; each takes a failover once its replica's hub was out of reach
+/// for a second.
+async fn three() -> (Vec<TestServer>, watch::Sender<bool>) {
+    three_linking(&[B, C]).await
+}
+
+/// As [`three`], with only the servers `linked` reaching a through the
+/// link; the others reach it directly.
+async fn three_linking(linked: &[&str]) -> (Vec<TestServer>, watch::Sender<bool>) {
+    let links: Vec<(&str, &str)> = linked.iter().map(|from| (*from, A)).collect();
+    servers_linking(&[A, B, C], &links).await
+}
+
+/// Servers `domains`, each `(from, to)` of `links` reaching `to` only
+/// through a link the test cuts (all at once); each takes a failover once
+/// its replica's hub was out of reach for a second.
+async fn servers_linking(
+    domains: &[&str],
+    links: &[(&str, &str)],
+) -> (Vec<TestServer>, watch::Sender<bool>) {
+    let mut fronts = Vec::new();
+    for _ in links {
+        fronts.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let origins: Vec<webauthn_rs::prelude::Url> = fronts
+        .iter()
+        .map(|f| {
+            format!("http://{}", f.local_addr().unwrap())
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    let all = servers_each(domains, |_, _, c| {
+        c.failover_after = Duration::from_secs(1);
+        for ((from, to), origin) in links.iter().zip(&origins) {
+            if c.domain.to_string() == *from {
+                c.peer_origins
+                    .insert(Host::parse(to).unwrap(), origin.clone());
+            }
+        }
+    })
+    .await;
+    let (cut, _) = watch::channel(false);
+    for ((_, to), front) in links.iter().zip(fronts) {
+        let target = domains.iter().position(|d| d == to).unwrap();
+        link(front, all[target].addr, &cut);
+    }
+    (all, cut)
+}
+
+/// Alice's conversation on a with Bob (homed at b) and Carol (homed at
+/// c), each home keeping a replica; Bob and Carol signed in at home.
+struct Split {
+    chat: Conversation,
+    carol: Person,
+    at_b_bob: Client,
+    at_b: u64,
+    at_c: u64,
+}
+
+async fn split_conversation(all: &[TestServer]) -> Split {
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let carol = Person::new();
+    join_by_invite(
+        a,
+        &mut chat.at_a_alice,
+        &chat.alice,
+        &carol,
+        "carol@c.example",
+    )
+    .await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let mut at_c_carol = at_home(c, &carol, "carol@c.example").await;
+    let at_c = until_kept(&mut at_c_carol, A, chat.space, &chat.root).await;
+    // Both replicas hold the whole log before the link is cut.
+    let head = chat.at_a_alice.head().await.sequence as i64;
+    for (server, id) in [(b, at_b), (c, at_c)] {
+        until("a replica to take the whole log", || async {
+            log_head(server, id).await == head
+        })
+        .await;
+    }
+    Split {
+        chat,
+        carol,
+        at_b_bob,
+        at_b,
+        at_c,
+    }
+}
+
+async fn log_head(server: &TestServer, space: u64) -> i64 {
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT max(sequence) FROM governance_log WHERE space = $1",
+    )
+    .bind(space as i64)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap()
+    .unwrap_or(-1)
+}
+
+/// Waits until `server`'s follower found replica `space`'s hub out of
+/// reach for longer than the failover setting asks.
+async fn until_out_of_reach(server: &TestServer, space: u64) {
+    until(
+        "the replica's hub to be out of reach for a second",
+        || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT coalesce(hub_unreachable_since < now() - interval '1 second', false)
+             FROM spaces WHERE id = $1",
+            )
+            .bind(space as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+        },
+    )
+    .await;
+}
+
+/// `person`'s failover of the conversation `client` has open, on the log
+/// its server holds, to `to`'s space `space`, carrying their report that
+/// a.example was out of reach for 15 minutes.
+async fn failover_entry(client: &mut Client, person: &Person, to: &str, space: u64) -> Signed {
+    failover_entry_naming(client, person, to, space, A).await
+}
+
+/// As [`failover_entry`], the report naming `hub` as the hub out of reach.
+async fn failover_entry_naming(
+    client: &mut Client,
+    person: &Person,
+    to: &str,
+    space: u64,
+    hub: &str,
+) -> Signed {
+    let log = client.entries().await.unwrap();
+    let state = Community::replay(&log).unwrap();
+    let at = now();
+    let report = sign_reachability(
+        &person.identity,
+        &state,
+        &Host::parse(hub).unwrap(),
+        at - FAILOVER_AFTER_SECONDS,
+        at,
+    );
+    client
+        .entry(
+            &person.identity,
+            Change::HubMove(pb::HubMove {
+                space,
+                to_domain: to.into(),
+                reason: pb::MoveReason::Failover as i32,
+                base_sequence: state.head_sequence,
+                reachability: vec![report],
+            }),
+        )
+        .await
+}
+
+fn kick(person: &Person) -> Change {
+    Change::Kick(pb::Kick {
+        member: person.id().to_vec(),
+    })
+}
+
+/// Sends `server`'s failover notices now rather than at their next try.
+async fn tell_now(server: &TestServer) {
+    sqlx::query("UPDATE failover_notices SET next_at = now()")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+async fn superseded_by(server: &TestServer, space: u64) -> Option<String> {
+    let side: Option<Vec<u8>> = sqlx::query_scalar("SELECT superseded FROM spaces WHERE id = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    side.map(|s| pb::Superseded::decode(s.as_slice()).unwrap().domain)
+}
+
+/// Whether `server` holds the old hub's side of conversation `space`'s
+/// split, as the old hub answered when it gave way.
+async fn holds_lost_side(server: &TestServer, space: u64) -> bool {
+    sqlx::query_scalar("SELECT lost_side IS NOT NULL FROM spaces WHERE id = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Tells `to` now of the failover that landed `space` at `server`, and
+/// waits until `to` took it (the notice is gone) or refused it twice since
+/// (two tries after this call, so not one under way before it): whether
+/// the notice is still held, that is, refused.
+async fn tell_until_answered(server: &TestServer, space: u64, to: &str) -> bool {
+    sqlx::query(
+        "UPDATE failover_notices SET tries = 0, next_at = now() WHERE space = $1 AND domain = $2",
+    )
+    .bind(space as i64)
+    .bind(to)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let tries = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT tries FROM failover_notices WHERE space = $1 AND domain = $2",
+        )
+        .bind(space as i64)
+        .bind(to)
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap()
+    };
+    until("the notice to be taken or refused", || async {
+        tries().await.is_none_or(|t| t >= 2)
+    })
+    .await;
+    tries().await.is_some()
+}
+
+async fn followed_from(server: &TestServer, space: u64) -> Option<String> {
+    sqlx::query_scalar("SELECT moved_from FROM spaces WHERE id = $1 AND replica")
+        .bind(space as i64)
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_way_once_back() {
+    let (all, cut) = three().await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let Split {
+        mut chat,
+        carol,
+        mut at_b_bob,
+        at_b,
+        at_c,
+    } = split_conversation(&all).await;
+
+    cut.send_replace(true);
+    // Meanwhile, on the hub's side of the cut, Alice kicks Carol.
+    let kicked = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, kick(&carol))
+        .await;
+    chat.at_a_alice.submit(kicked.clone()).await.unwrap();
+
+    // Bob's home takes no failover before its replica's hub was out of
+    // reach for the setting's time.
+    at_b_bob.open_space(at_b).await.unwrap();
+    let early = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    let refused = at_b_bob.submit(early).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
+
+    until_out_of_reach(b, at_b).await;
+    // Nor one whose report names a hub other than the one its replica
+    // follows, which a device following a losing failover would go to.
+    let elsewhere = failover_entry_naming(&mut at_b_bob, &chat.bob, B, at_b, C).await;
+    let refused = at_b_bob.submit(elsewhere).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
+
+    // Carol's home finds a out of reach too, so follows the failover.
+    until_out_of_reach(c, at_c).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved.clone()).await.unwrap();
+    // The members can write again, at Bob's home.
+    let entry = at_b_bob
+        .entry(&chat.bob.identity, invite(b"after the failover"))
+        .await;
+    at_b_bob.submit(entry).await.unwrap();
+
+    // Carol's home, which b reaches, follows the conversation to b.
+    until("c's replica to follow the new hub", || async {
+        followed_from(c, at_c).await.as_deref() == Some(B)
+    })
+    .await;
+    until("c's replica to take the failover", || async {
+        log_head(c, at_c).await == log_head(b, at_b).await
+    })
+    .await;
+
+    // The link is back: the old hub learns of the failover, and the
+    // failover wins against its kick.
+    cut.send_replace(false);
+    tell_now(b).await;
+    until("the old hub to give way", || async {
+        superseded_by(a, chat.space).await.as_deref() == Some(B)
+    })
+    .await;
+    let told = chat
+        .at_a_alice
+        .event_where(|e| match e {
+            pb::event::Event::Superseded(s) => Some(s),
+            _ => None,
+        })
+        .await;
+    assert_eq!((told.domain.as_str(), told.space), (B, at_b));
+    assert_eq!(told.entries, vec![moved]);
+    let late = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, invite(b"late"))
+        .await;
+    let refused = chat.at_a_alice.submit(late).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved);
+    let ready = chat.at_a_alice.open_space(chat.space).await.unwrap();
+    assert_eq!(ready.superseded.map(|s| s.domain).as_deref(), Some(B));
+    // Anyone else with an account there opening it learns nothing of the
+    // side that won.
+    let erin = Person::new();
+    let (mut at_a_erin, _) =
+        Client::login_with(a, &erin, erin.document_at("erin@a.example", 1)).await;
+    let ready = at_a_erin.open_space(chat.space).await.unwrap();
+    assert!(!ready.member);
+    assert_eq!(ready.superseded, None);
+
+    // The old hub answered its side, the kick, and Bob's home holds Carol
+    // out until a member carries it there: she is served as no member,
+    // and members are offered the side to carry.
+    until("the new hub to hold the old hub's side", || async {
+        holds_lost_side(b, at_b).await
+    })
+    .await;
+    let (mut at_b_carol, _) =
+        Client::login_with(b, &carol, carol.document_at("carol@c.example", 1)).await;
+    let ready = at_b_carol.open_space(at_b).await.unwrap();
+    assert!(!ready.member);
+    assert_eq!(ready.lost_branch, None);
+    let refused = at_b_carol.entries().await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotAMember, "{refused:?}");
+    let written = at_b_carol.entry(&carol.identity, invite(b"held out")).await;
+    let refused = at_b_carol.submit(written).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotAMember, "{refused:?}");
+    let ready = at_b_bob.open_space(at_b).await.unwrap();
+    assert!(ready.member);
+    assert_eq!(
+        ready.lost_branch.map(|l| l.entries),
+        Some(vec![kicked.clone()])
+    );
+    // Nor does anyone with an account at the new hub who isn't a member.
+    let dave = Person::new();
+    let (mut at_b_dave, _) =
+        Client::login_with(b, &dave, dave.document_at("dave@b.example", 1)).await;
+    let ready = at_b_dave.open_space(at_b).await.unwrap();
+    assert!(!ready.member);
+    assert_eq!(ready.lost_branch, None);
+
+    // Alice carries the kick over to the side that won.
+    let (mut at_b_alice, _) =
+        Client::login_with(b, &chat.alice, chat.alice.document_at("alice@a.example", 1)).await;
+    at_b_alice.open_space(at_b).await.unwrap();
+    let carried = at_b_alice
+        .entry(
+            &chat.alice.identity,
+            Change::LostBranch(pb::LostBranch {
+                entries: vec![kicked],
+            }),
+        )
+        .await;
+    at_b_alice.submit(carried).await.unwrap();
+    let state = Community::replay(&at_b_alice.entries().await.unwrap()).unwrap();
+    assert!(state.members.contains_key(&chat.bob.id()));
+    assert!(!state.members.contains_key(&carol.id()));
+    // Carried: nothing is offered any more.
+    assert_eq!(at_b_bob.open_space(at_b).await.unwrap().lost_branch, None);
+}
+
+#[tokio::test]
+async fn a_failover_by_a_member_kicked_on_the_cut_off_side_gives_way_to_that_side() {
+    let (all, cut) = three().await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let Split {
+        mut chat,
+        mut at_b_bob,
+        at_b,
+        at_c,
+        ..
+    } = split_conversation(&all).await;
+
+    cut.send_replace(true);
+    // On the hub's side, Alice kicks Bob, who then fails over at his home
+    // on a log that hasn't seen the kick: a backdated move.
+    let kicked = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, kick(&chat.bob))
+        .await;
+    let kicked_at = chat.at_a_alice.submit(kicked).await.unwrap().sequence as i64;
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    until_out_of_reach(c, at_c).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved).await.unwrap();
+    until("c's replica to follow the failover", || async {
+        followed_from(c, at_c).await.as_deref() == Some(B)
+    })
+    .await;
+
+    // The link is back: the old hub's side wins, and Bob's home gives way.
+    cut.send_replace(false);
+    tell_now(b).await;
+    until("the failover's server to give way", || async {
+        superseded_by(b, at_b).await.as_deref() == Some(A)
+    })
+    .await;
+    let late = at_b_bob.entry(&chat.bob.identity, invite(b"late")).await;
+    let refused = at_b_bob.submit(late).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved);
+    let ready = at_b_bob.open_space(at_b).await.unwrap();
+    assert_eq!(ready.superseded.map(|s| s.domain).as_deref(), Some(A));
+    // The old hub holds no failover and still takes writes.
+    assert_eq!(log_head(a, chat.space).await, kicked_at);
+    assert_eq!(superseded_by(a, chat.space).await, None);
+    let entry = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, invite(b"still here"))
+        .await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+
+    // Carol's home, told that the failover lost, drops the copy that took
+    // it, or follows a.example again where it hadn't.
+    tell_now(b).await;
+    until("c's replica to leave the failover's side", || async {
+        followed_from(c, at_c).await.as_deref() != Some(B)
+    })
+    .await;
+}
+
+/// A message from Bob's device that a took just now, in `chat`.
+async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation) {
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES (1000000, $1, $2, $3, 0, $4, $5, false)",
+    )
+    .bind(chat.space as i64)
+    .bind(chat.channel as i64)
+    .bind(chat.bob.device.public().to_vec())
+    .bind(vec![1u8])
+    .bind(now() as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+}
+
+/// A reachable old hub doesn't take a failover a member whose report says
+/// it was out of reach can't have needed: here, while the link to it was
+/// cut, it took a message from that member's device. The failover's
+/// server gives way to it, and a replica that still reaches the old hub
+/// keeps following it.
+#[tokio::test]
+async fn an_old_hub_refuses_a_failover_whose_reporter_wrote_to_it_since() {
+    let (all, cut) = three_linking(&[B]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let Split {
+        mut chat,
+        mut at_b_bob,
+        at_b,
+        at_c,
+        ..
+    } = split_conversation(&all).await;
+
+    cut.send_replace(true);
+    bob_wrote_to_a(a, &chat).await;
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved.clone()).await.unwrap();
+
+    // Carol's home, which still reaches a, is told and keeps following a.
+    let refused = tell_until_answered(b, at_b, C).await;
+    assert_eq!(followed_from(c, at_c).await.as_deref(), Some(A));
+    assert!(refused);
+
+    cut.send_replace(false);
+    let before = log_head(a, chat.space).await;
+    tell_now(b).await;
+    gives_way_to_a(b, at_b, &mut at_b_bob, &chat.bob, &moved, &[]).await;
+    assert_eq!(log_head(a, chat.space).await, before);
+    assert_eq!(superseded_by(a, chat.space).await, None);
+    // Told that a refused it, Carol's home stays with a.
+    let refused = tell_until_answered(b, at_b, C).await;
+    assert_eq!(followed_from(c, at_c).await.as_deref(), Some(A));
+    assert!(!refused);
+    let entry = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, invite(b"still here"))
+        .await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+}
+
+/// A replica that followed a failover the old hub then refused (here
+/// since Bob, who signed it, wrote to a meanwhile) is deleted once the
+/// failover's server gives way to a, to be copied again.
+#[tokio::test]
+async fn a_replica_that_followed_a_failover_the_old_hub_refused_is_deleted() {
+    let (all, cut) = three().await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let Split {
+        chat,
+        mut at_b_bob,
+        at_b,
+        at_c,
+        ..
+    } = split_conversation(&all).await;
+
+    cut.send_replace(true);
+    bob_wrote_to_a(a, &chat).await;
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    until_out_of_reach(c, at_c).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved.clone()).await.unwrap();
+    until("c's replica to follow the failover", || async {
+        followed_from(c, at_c).await.as_deref() == Some(B)
+    })
+    .await;
+
+    cut.send_replace(false);
+    tell_now(b).await;
+    gives_way_to_a(b, at_b, &mut at_b_bob, &chat.bob, &moved, &[]).await;
+    tell_now(b).await;
+    until(
+        "c's replica of the refused failover to be deleted",
+        || async { followed_from(c, at_c).await.is_none() },
+    )
+    .await;
+}
+
+/// A server the conversation's log names can't make its hub give way to a
+/// side that moves nothing: a member's entry it holds, passed off as the
+/// side that won against a failover.
+#[tokio::test]
+async fn a_hub_gives_way_to_no_side_that_moves_nothing() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let head = chat.at_a_alice.head().await;
+    let previous: [u8; 32] = head.hash.clone().try_into().unwrap();
+    let held = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(previous),
+        now(),
+        invite(b"never submitted"),
+    );
+    let failover = sign_entry(
+        &chat.bob.identity,
+        head.sequence + 1,
+        Some(previous),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space: 9,
+            to_domain: B.into(),
+            reason: pb::MoveReason::Failover as i32,
+            base_sequence: head.sequence,
+            reachability: vec![],
+        }),
+    );
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: chat.space,
+        space: 9,
+        entry: Some(failover),
+        messages_through: 0,
+        superseded: Some(pb::Superseded {
+            domain: "elsewhere.example".into(),
+            space: 9,
+            entries: vec![held],
+            messages_after: 0,
+            refused: None,
+        }),
+    };
+    let (to, path, body) = (
+        Host::parse(A).unwrap(),
+        "/v1/peer/failover",
+        notice.encode_to_vec(),
+    );
+    let signature = comvoip_server::peer::sign(&b.app, &to, "POST", path, &body, now());
+    let (status, _) = b
+        .app
+        .peers
+        .post(
+            &to,
+            path,
+            &signature,
+            body,
+            Duration::from_secs(10),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.as_u16(), 409);
+    assert_eq!(superseded_by(a, chat.space).await, None);
+    let entry = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, invite(b"still here"))
+        .await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+}
+
+/// A conversation started at a server no member is at home on, then
+/// moved by hand to a, Alice's home.
+struct Moved {
+    chat: Conversation,
+    at_a_alice: Client,
+    /// Its id at a.
+    id: u64,
+    /// The move's sequence.
+    last_move: i64,
+}
+
+async fn moved_to_a(a: &TestServer, start: &TestServer, start_domain: &str) -> Moved {
+    let mut chat = conversation(start, pb::SpaceKind::Group).await;
+    let mut at_a_alice = at_home(a, &chat.alice, "alice@a.example").await;
+    let id = loop {
+        at_a_alice.space = 0;
+        let asked = Request::MoveSpace(pb::MoveSpace {
+            from: start_domain.into(),
+            space: chat.space,
+            root_hash: chat.root.clone(),
+            grant: None,
+        });
+        let Reply::MoveState(state) = at_a_alice.request(asked).await.unwrap() else {
+            panic!("a move's state was expected");
+        };
+        if state.state == pb::move_state::State::Ready as i32 {
+            break state.space;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let head = chat.at_a_alice.head().await;
+    let moved_by_hand = sign_entry(
+        &chat.alice.identity,
+        head.sequence + 1,
+        Some(head.hash.try_into().unwrap()),
+        now(),
+        Change::HubMove(pb::HubMove {
+            space: id,
+            to_domain: A.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: head.sequence,
+            reachability: vec![],
+        }),
+    );
+    let last_move = chat
+        .at_a_alice
+        .submit(moved_by_hand)
+        .await
+        .unwrap()
+        .sequence as i64;
+    let started = std::time::Instant::now();
+    while let Err(e) = at_a_alice.open_space(id).await {
+        assert_eq!(code(&e), ErrorCode::SpaceMoving, "{e:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the move didn't land"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Moved {
+        chat,
+        at_a_alice,
+        id,
+        last_move,
+    }
+}
+
+/// `person`, at home on `server` as `address`, keeps a replica there of
+/// the conversation moved to `a`; its id there, once it holds the whole
+/// log.
+async fn kept_at(
+    server: &TestServer,
+    person: &Person,
+    address: &str,
+    a: &TestServer,
+    moved: &Moved,
+) -> (Client, u64) {
+    let mut client = at_home(server, person, address).await;
+    let kept = until_kept(&mut client, A, moved.id, &moved.chat.root).await;
+    let head = log_head(a, moved.id).await;
+    until("a replica to take the whole log", || async {
+        log_head(server, kept).await == head
+    })
+    .await;
+    (client, kept)
+}
+
+/// The owner's rule: a two-member conversation that moved this week, whose
+/// hub (the other member's home) is out of reach, fails over at the
+/// signer's home, and the old hub, told once back, takes it, since no
+/// other member reached it meanwhile.
+#[tokio::test]
+async fn a_conversation_that_moved_this_week_fails_over_while_every_other_member_is_out_of_reach() {
+    let (all, cut) = three_linking(&[B]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let moved = moved_to_a(a, c, C).await;
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+    // Bob's home followed a before the cut, within the time his report
+    // (which starts 15 minutes ago) says a was out of reach: the signer's
+    // own home is no other member's.
+    until("a to note b's contact", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM peer_contact WHERE space = $1 AND domain = $2)",
+        )
+        .bind(moved.id as i64)
+        .bind(B)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    // Bob's report alone, a week not passed since the move.
+    let failover = failover_entry(&mut at_b_bob, &moved.chat.bob, B, at_b).await;
+    at_b_bob.submit(failover).await.unwrap();
+
+    cut.send_replace(false);
+    let refused = tell_until_answered(b, at_b, A).await;
+    assert!(!refused);
+    assert_eq!(log_head(a, moved.id).await, moved.last_move + 1);
+}
+
+/// Within a week of the last move, the member's home takes no failover
+/// while another member's home answers that its replica still reaches the
+/// hub: here Carol's, which reaches a directly.
+#[tokio::test]
+async fn a_failover_within_a_week_is_refused_while_another_members_home_reaches_the_hub() {
+    let (all, cut) = servers_linking(&[A, B, C, D], &[(B, A)]).await;
+    let (a, b, c, d) = (&all[0], &all[1], &all[2], &all[3]);
+    let mut moved = moved_to_a(a, d, D).await;
+    let carol = Person::new();
+    join_by_invite(
+        a,
+        &mut moved.at_a_alice,
+        &moved.chat.alice,
+        &carol,
+        "carol@c.example",
+    )
+    .await;
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+    let (_at_c_carol, at_c) = kept_at(c, &carol, "carol@c.example", a, &moved).await;
+
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let failover = failover_entry(&mut at_b_bob, &moved.chat.bob, B, at_b).await;
+    let refused = at_b_bob.submit(failover).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
+    assert!(
+        refused.message.contains("less than a week ago"),
+        "{refused:?}"
+    );
+    assert_eq!(followed_from(c, at_c).await.as_deref(), Some(A));
+}
+
+/// Whether `server`'s copy `space` gave way to a.example because a refused
+/// the failover it took, `failover`.
+async fn gave_way_to_refusal(server: &TestServer, space: u64, failover: &Signed) -> bool {
+    let side: Option<Vec<u8>> = sqlx::query_scalar("SELECT superseded FROM spaces WHERE id = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    side.map(|s| pb::Superseded::decode(s.as_slice()).unwrap())
+        .is_some_and(|s| s.domain == A && s.refused.as_ref() == Some(failover))
+}
+
+/// The failover's server gives way to the old hub that refused it: it
+/// refuses writes, naming the old hub, and tells its members the old
+/// hub's side, marked as the refusal of their failover.
+async fn gives_way_to_a(
+    b: &TestServer,
+    at_b: u64,
+    at_b_bob: &mut Client,
+    bob: &Person,
+    failover: &Signed,
+    side: &[Signed],
+) {
+    until(
+        "the failover's server to give way to the old hub",
+        || async { gave_way_to_refusal(b, at_b, failover).await },
+    )
+    .await;
+    let late = at_b_bob.entry(&bob.identity, invite(b"late")).await;
+    let refused = at_b_bob.submit(late).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
+    let told = at_b_bob.open_space(at_b).await.unwrap().superseded.unwrap();
+    assert_eq!(told.domain, A);
+    assert_eq!(told.refused.as_ref(), Some(failover));
+    assert_eq!(told.entries, side);
+}
+
+/// An old hub keeps the weekly limit where another member's home reached
+/// it while the signer's report says it was out of reach: here b, cut off
+/// from both a and Carol's home c, takes the failover, but c's replica
+/// went on following a meanwhile. Once a refuses it, b gives way to a, so
+/// the split doesn't stand.
+#[tokio::test]
+async fn an_old_hub_refuses_a_failover_within_a_week_once_another_members_home_reached_it() {
+    let (all, cut) = servers_linking(&[A, B, C, D], &[(B, A), (B, C)]).await;
+    let (a, b, c, d) = (&all[0], &all[1], &all[2], &all[3]);
+    let mut moved = moved_to_a(a, d, D).await;
+    let carol = Person::new();
+    join_by_invite(
+        a,
+        &mut moved.at_a_alice,
+        &moved.chat.alice,
+        &carol,
+        "carol@c.example",
+    )
+    .await;
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+    let (_at_c_carol, at_c) = kept_at(c, &carol, "carol@c.example", a, &moved).await;
+    let head = log_head(a, moved.id).await;
+
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    // b can't ask c, so takes it.
+    let failover = failover_entry(&mut at_b_bob, &moved.chat.bob, B, at_b).await;
+    at_b_bob.submit(failover.clone()).await.unwrap();
+
+    cut.send_replace(false);
+    tell_now(b).await;
+    gives_way_to_a(b, at_b, &mut at_b_bob, &moved.chat.bob, &failover, &[]).await;
+    assert_eq!(log_head(a, moved.id).await, head);
+    assert_eq!(superseded_by(a, moved.id).await, None);
+    assert_eq!(followed_from(c, at_c).await.as_deref(), Some(A));
+    let entry = moved
+        .at_a_alice
+        .entry(&moved.chat.alice.identity, invite(b"still here"))
+        .await;
+    moved.at_a_alice.submit(entry).await.unwrap();
+}
+
+/// A short cut between a member's home and the hub, within a week of the
+/// conversation's last move: b takes Bob's failover, since the only other
+/// member's home is the hub itself, but Alice wrote to a meanwhile, so a
+/// refuses it once back. b gives way to a, rather than both writing on in
+/// copies of their own.
+#[tokio::test]
+async fn a_failover_the_old_hub_refuses_once_back_gives_way_to_the_old_hub() {
+    let (all, cut) = three_linking(&[B]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut moved = moved_to_a(a, c, C).await;
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+
+    cut.send_replace(true);
+    let entry = moved
+        .at_a_alice
+        .entry(&moved.chat.alice.identity, invite(b"on a"))
+        .await;
+    moved.at_a_alice.submit(entry.clone()).await.unwrap();
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let failover = failover_entry(&mut at_b_bob, &moved.chat.bob, B, at_b).await;
+    at_b_bob.submit(failover.clone()).await.unwrap();
+
+    cut.send_replace(false);
+    let head = log_head(a, moved.id).await;
+    tell_now(b).await;
+    gives_way_to_a(b, at_b, &mut at_b_bob, &moved.chat.bob, &failover, &[entry]).await;
+    assert_eq!(log_head(a, moved.id).await, head);
+    assert_eq!(superseded_by(a, moved.id).await, None);
+    let entry = moved
+        .at_a_alice
+        .entry(&moved.chat.alice.identity, invite(b"still here"))
+        .await;
+    moved.at_a_alice.submit(entry).await.unwrap();
+}
+
+/// The old hub keeps the weekly limit for a failover that most members'
+/// reports don't exempt where another member reached it meanwhile (here
+/// Alice wrote to it), judged at the failover's own time: the server that
+/// takes the failover holds the move as more than a week old (as a server
+/// that skips the check would), and a holds it as a week old 3 seconds
+/// after the failover was signed, and is told only after that. The
+/// failover's server then gives way to a.
+#[tokio::test]
+async fn an_old_hub_refuses_a_failover_within_a_week_of_its_last_move() {
+    let (all, cut) = three_linking(&[B]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut moved = moved_to_a(a, c, C).await;
+    let (id, last_move) = (moved.id, moved.last_move);
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+    sqlx::query(
+        "UPDATE governance_log SET appended_at = now() - interval '8 days'
+         WHERE space = $1 AND sequence = $2",
+    )
+    .bind(at_b as i64)
+    .bind(last_move)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+
+    cut.send_replace(true);
+    // Alice, at home on a, still reaches it.
+    let entry = moved
+        .at_a_alice
+        .entry(&moved.chat.alice.identity, invite(b"still here"))
+        .await;
+    let written = moved
+        .at_a_alice
+        .submit(entry.clone())
+        .await
+        .unwrap()
+        .sequence as i64;
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    // Bob's report alone: one of two members, not most.
+    let failover = failover_entry(&mut at_b_bob, &moved.chat.bob, B, at_b).await;
+    let signed_at = open_entry(&failover).unwrap().0.created_at;
+    sqlx::query(
+        "UPDATE governance_log
+         SET appended_at = to_timestamp($3) - interval '7 days' + interval '3 seconds'
+         WHERE space = $1 AND sequence = $2",
+    )
+    .bind(id as i64)
+    .bind(last_move)
+    .bind(signed_at as f64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    at_b_bob.submit(failover.clone()).await.unwrap();
+    while now() < signed_at + 5 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    cut.send_replace(false);
+    tell_now(b).await;
+    gives_way_to_a(b, at_b, &mut at_b_bob, &moved.chat.bob, &failover, &[entry]).await;
+    assert_eq!(log_head(a, id).await, written);
+    assert_eq!(superseded_by(a, id).await, None);
+}
+
+/// A member's home answers whether its replica reaches the hub only to the
+/// home of another member: any other server learns nothing of which
+/// conversations it keeps.
+#[tokio::test]
+async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() {
+    let all = servers(&[A, B, C]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let path = format!("/v1/peer/reach?hub={A}&space={}", chat.space);
+    let ask = |from: &TestServer| {
+        let to = Host::parse(B).unwrap();
+        let signature = comvoip_server::peer::sign(&from.app, &to, "GET", &path, &[], now());
+        let app = from.app.clone();
+        let path = path.clone();
+        async move {
+            app.peers
+                .get(&to, &path, &signature, None, Duration::from_secs(10), 1024)
+                .await
+                .unwrap()
+        }
+    };
+    let (status, body) = ask(a).await;
+    assert_eq!(status.as_u16(), 200);
+    assert!(!pb::PeerReach::decode(body.as_slice()).unwrap().out_of_reach);
+    let (status, _) = ask(c).await;
+    assert_eq!(status.as_u16(), 404);
+}

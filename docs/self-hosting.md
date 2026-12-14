@@ -125,6 +125,29 @@ does, but not what they say. To keep no copies, set
 `COMVOIP_REPLICAS=false` in `/opt/comvoip/.env` and run the update
 command: the copies your server holds are then deleted.
 
+When the server hosting a conversation has been out of reach from your
+server for 15 minutes, a member at home on your server can take the
+conversation over to your server's copy, so its members can send again:
+your server then hosts it, as after a move. Such a takeover counts as the
+conversation's move for the week, unless most members signed that they
+couldn't reach the old server either. Your server then tells the old
+server, and every server keeping a copy, until each answers. If the old
+server was only cut off and took changes meanwhile, the takeover still
+wins, unless the member who signed it was removed on the old server's
+side or that side moved the conversation itself; the side that loses
+stops taking writes, its members' apps move to the side that won, and
+copies that took the losing side are deleted and copied again. Until a
+member's app carries over what the losing side removed (members kicked
+or banned, permissions taken), the side that won holds members to it.
+An old server that can still be reached refuses a takeover within a
+week of the conversation's last move, unless most members signed, and
+one by a member who sent it something after they reported it out of
+reach. Your server answers about a takeover only to servers that
+conversation's log names. To take no conversations over, set `COMVOIP_FAILOVER=false` in
+`/opt/comvoip/.env` and run the update command; your server still settles
+takeovers made elsewhere, and members can still move conversations by
+hand.
+
 For the conversations it keeps a copy of, your server also passes its
 accounts' traffic on to the server hosting each one, so their apps need
 one connection, to your server, rather than one to every server their
