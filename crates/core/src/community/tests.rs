@@ -41,6 +41,7 @@ impl Person {
 }
 
 /// A log under construction and the state it replays to.
+#[derive(Clone)]
 struct Log {
     entries: Vec<Signed>,
     state: Community,
@@ -1747,4 +1748,375 @@ fn the_replay_benchmark_runs_on_a_small_log() {
     let start = std::time::Instant::now();
     let result = benchmark_replay(3, 400, &|| start.elapsed().as_secs_f64() * 1000.0).unwrap();
     assert_eq!((result.entries, result.members), (402, 5));
+}
+
+fn failover(to: &str, space: u64, base_sequence: u64, reports: Vec<Signed>) -> PbChange {
+    PbChange::HubMove(pb::HubMove {
+        space,
+        to_domain: to.into(),
+        reason: pb::MoveReason::Failover as i32,
+        base_sequence,
+        reachability: reports,
+    })
+}
+
+/// `member`'s report that the hub at a.example was out of reach from
+/// `since` until the log's next entry's time.
+fn report(log: &Log, member: &Person, since_before: u64) -> Signed {
+    let at = log.time + 10;
+    sign_reachability(
+        &member.key,
+        &log.state,
+        &Host::parse("a.example").unwrap(),
+        at - since_before,
+        at,
+    )
+}
+
+#[test]
+fn a_failover_takes_its_signers_report_and_fresh_reports_from_members_and_most_exempt_it() {
+    let owner = Person::new();
+    let (bob, carol, stranger) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let head = log.state.head_sequence;
+    let long = FAILOVER_AFTER_SECONDS;
+    let refusals = [
+        (vec![], "a failover carries its signer's own report"),
+        (
+            vec![report(&log, &carol, long)],
+            "a failover carries its signer's own report",
+        ),
+        (
+            vec![report(&log, &bob, long - 1)],
+            "a failover waits until the hub was out of reach for 15 minutes",
+        ),
+        (
+            vec![report(&log, &bob, long), report(&log, &bob, long)],
+            "a failover carries one report per member",
+        ),
+    ];
+    for (reports, why) in refusals {
+        assert_eq!(
+            log.clone()
+                .try_by(&bob, failover("b.example", 7, head, reports))
+                .unwrap_err(),
+            EntryError::Invalid(why)
+        );
+    }
+    let mut stale = log.clone();
+    let old = report(&stale, &bob, long);
+    stale.time += REPORT_FRESH_SECONDS + 10;
+    assert_eq!(
+        stale
+            .try_by(&bob, failover("b.example", 7, head, vec![old]))
+            .unwrap_err(),
+        EntryError::Invalid("a reachability report is out of date")
+    );
+    assert_eq!(
+        log.clone()
+            .try_by(
+                &bob,
+                failover(
+                    "b.example",
+                    7,
+                    head,
+                    vec![report(&log, &bob, long), report(&log, &stranger, long)]
+                )
+            )
+            .unwrap_err(),
+        EntryError::NotAMember
+    );
+    // A report naming the server the move goes to is no reason to go there.
+    assert_eq!(
+        log.clone()
+            .try_by(
+                &bob,
+                failover("a.example", 7, head, vec![report(&log, &bob, long)])
+            )
+            .unwrap_err(),
+        EntryError::Invalid("a reachability report names the hub the conversation leaves")
+    );
+    // A move made by hand carries none.
+    let mut by_hand = log.clone();
+    let mut change = hub_move("b.example", 7, head);
+    if let PbChange::HubMove(m) = &mut change {
+        m.reachability = vec![report(&by_hand, &bob, long)];
+    }
+    assert_eq!(
+        by_hand.try_by(&bob, change).unwrap_err(),
+        EntryError::Invalid("only a failover carries reachability reports")
+    );
+
+    // One of three reporting: taken, but counted against the weekly limit.
+    let mut one = log.clone();
+    one.by(
+        &bob,
+        failover("b.example", 7, head, vec![report(&log, &bob, long)]),
+    );
+    assert!(!one.state.hub_move_exempt);
+    assert_eq!(
+        one.state.failover_base.as_ref().unwrap().head_sequence,
+        head
+    );
+    // Two of three: exempt.
+    let both = vec![report(&log, &bob, long), report(&log, &carol, long)];
+    log.by(&bob, failover("b.example", 7, head, both));
+    assert!(log.state.hub_move_exempt);
+    assert_eq!(
+        log.state.hub.as_ref().unwrap().domain.to_string(),
+        "b.example"
+    );
+
+    // In a direct conversation, half is not most.
+    let mut direct = Log::found_kind(&owner, pb::SpaceKind::Direct);
+    direct.admit(&owner, &bob);
+    let head = direct.state.head_sequence;
+    let own = vec![report(&direct, &bob, long)];
+    direct.by(&bob, failover("b.example", 7, head, own));
+    assert!(!direct.state.hub_move_exempt);
+}
+
+/// A group of three at the fork point (owner, Bob, Carol); the old hub's
+/// side and the side failing over to b.example, its move by `signer`.
+fn split(signer_is_bob: bool) -> (Person, Person, Person, Log, Log, Log) {
+    let owner = Person::new();
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let at_fork = log.clone();
+    let signer = if signer_is_bob { &bob } else { &carol };
+    let mut failed_over = log.clone();
+    let head = log.state.head_sequence;
+    let reports = vec![report(&failed_over, signer, FAILOVER_AFTER_SECONDS)];
+    failed_over.by(signer, failover("b.example", 7, head, reports));
+    (owner, bob, carol, at_fork, log, failed_over)
+}
+
+fn after_fork(log: &Log, at_fork: &Log) -> Vec<Signed> {
+    log.entries[at_fork.entries.len()..].to_vec()
+}
+
+#[test]
+fn a_split_follows_the_failover_unless_its_signer_was_removed_on_the_other_side_or_that_side_moved()
+{
+    // The old hub took a message's worth of change meanwhile.
+    let (owner, _bob, carol, at_fork, mut old, mut new) = split(true);
+    old.by(&owner, invite(b"later", 0, 0));
+    new.by(&carol, invite(b"other", 0, 0));
+    let (o, n) = (after_fork(&old, &at_fork), after_fork(&new, &at_fork));
+    assert_eq!(winning_side(&at_fork.state, &o, &n), Some(Side::Theirs));
+    assert_eq!(winning_side(&at_fork.state, &n, &o), Some(Side::Ours));
+
+    // Bob, kicked on the old hub's side, signed the failover on the
+    // replica's, built on an entry from before his kick: void.
+    let (owner, bob, _carol, at_fork, mut old, new) = split(true);
+    old.by(&owner, kick(&bob));
+    let (o, n) = (after_fork(&old, &at_fork), after_fork(&new, &at_fork));
+    assert_eq!(winning_side(&at_fork.state, &o, &n), Some(Side::Ours));
+    assert_eq!(winning_side(&at_fork.state, &n, &o), Some(Side::Theirs));
+    // Carol's failover stands though Bob was kicked.
+    let (owner, bob, _carol, at_fork, mut old, new) = split(false);
+    old.by(&owner, kick(&bob));
+    let (o, n) = (after_fork(&old, &at_fork), after_fork(&new, &at_fork));
+    assert_eq!(winning_side(&at_fork.state, &o, &n), Some(Side::Theirs));
+
+    // The old hub's side moved by hand meanwhile: its move stands.
+    let (owner, _bob, _carol, at_fork, mut old, new) = split(true);
+    let head = old.state.head_sequence;
+    old.by(&owner, invite(b"x", 0, 0));
+    old.by(&owner, hub_move("c.example", 9, head + 1));
+    let (o, n) = (after_fork(&old, &at_fork), after_fork(&new, &at_fork));
+    assert_eq!(winning_side(&at_fork.state, &o, &n), Some(Side::Ours));
+
+    // Two replicas failed over at once: the lower hash wins, either way.
+    let (_owner, _bob, carol, at_fork, _old, by_bob) = split(true);
+    let mut by_carol = at_fork.clone();
+    let head = at_fork.state.head_sequence;
+    let carol_report = report(&by_carol, &carol, FAILOVER_AFTER_SECONDS);
+    by_carol.by(&carol, failover("c.example", 9, head, vec![carol_report]));
+    let (b, c) = (
+        after_fork(&by_bob, &at_fork),
+        after_fork(&by_carol, &at_fork),
+    );
+    let lower = if entry_hash(&b[0]) < entry_hash(&c[0]) {
+        Side::Ours
+    } else {
+        Side::Theirs
+    };
+    assert_eq!(winning_side(&at_fork.state, &b, &c), Some(lower));
+    let flipped = if lower == Side::Ours {
+        Side::Theirs
+    } else {
+        Side::Ours
+    };
+    assert_eq!(winning_side(&at_fork.state, &c, &b), Some(flipped));
+
+    // No failover: a split this rule doesn't settle.
+    let (owner, bob, _carol, at_fork, mut one, _) = split(true);
+    let mut other = at_fork.clone();
+    one.by(&owner, invite(b"1", 0, 0));
+    other.by(&bob, invite(b"2", 0, 0));
+    let (a, b) = (after_fork(&one, &at_fork), after_fork(&other, &at_fork));
+    assert_eq!(winning_side(&at_fork.state, &a, &b), None);
+}
+
+#[test]
+fn a_hub_holds_members_to_what_the_lost_side_narrows_until_it_is_carried() {
+    let (owner, bob, carol, at_fork, mut old, mut new) = split(true);
+    old.by(&owner, kick(&carol));
+    old.by(&owner, invite(b"later", 0, 0));
+    let lost = after_fork(&old, &at_fork);
+
+    let held = new.state.narrowed_by_lost(&lost).unwrap().unwrap();
+    assert!(!held.is_member(&carol.id()) && held.is_member(&bob.id()));
+    // Entries that don't follow on from the split narrow nothing.
+    assert_eq!(
+        new.state.narrowed_by_lost(&lost[1..]).unwrap_err(),
+        EntryError::WrongSequence {
+            expected: at_fork.state.head_sequence + 1
+        }
+    );
+    // Once a member carried the first entry, the rest is still held;
+    // once all of it, nothing is.
+    new.by(
+        &bob,
+        PbChange::LostBranch(pb::LostBranch {
+            entries: lost[..1].to_vec(),
+        }),
+    );
+    assert!(new.state.narrowed_by_lost(&lost).unwrap().is_some());
+    new.by(
+        &bob,
+        PbChange::LostBranch(pb::LostBranch {
+            entries: lost[1..].to_vec(),
+        }),
+    );
+    assert!(new.state.narrowed_by_lost(&lost).unwrap().is_none());
+    assert!(at_fork.state.narrowed_by_lost(&lost).unwrap().is_none());
+}
+
+#[test]
+fn a_lost_branch_narrows_access_here_and_widens_none() {
+    let (owner, bob, carol, at_fork, mut old, mut new) = split(true);
+    let dave = Person::new();
+    // On the old hub's side: Carol kicked, @everyone loses a permission,
+    // and Dave joins.
+    old.by(&owner, kick(&carol));
+    old.by(
+        &owner,
+        PbChange::EditRole(pb::EditRole {
+            role: EVERYONE,
+            permissions: Some(
+                Permissions::EVERYONE_DEFAULT
+                    .minus(Permissions::EMBED_LINKS)
+                    .0,
+            ),
+            ..Default::default()
+        }),
+    );
+    old.admit(&owner, &dave);
+    let lost = after_fork(&old, &at_fork);
+
+    // Before the failover, nothing is carried.
+    let mut plain = at_fork.clone();
+    assert_eq!(
+        plain
+            .try_by(
+                &bob,
+                PbChange::LostBranch(pb::LostBranch {
+                    entries: lost.clone()
+                })
+            )
+            .unwrap_err(),
+        EntryError::Invalid("only a failed-over conversation carries a lost branch")
+    );
+    // A branch holding a move isn't one this side won against.
+    let mut moved = at_fork.clone();
+    let head = moved.state.head_sequence;
+    moved.by(&owner, hub_move("c.example", 3, head));
+    let with_move = after_fork(&moved, &at_fork);
+    assert_eq!(
+        new.clone()
+            .try_by(
+                &bob,
+                PbChange::LostBranch(pb::LostBranch { entries: with_move })
+            )
+            .unwrap_err(),
+        EntryError::Invalid("a lost branch holding a move would have won")
+    );
+
+    // In two parts, each following on from the last.
+    let (first, second) = lost.split_at(2);
+    new.by(
+        &bob,
+        PbChange::LostBranch(pb::LostBranch {
+            entries: first.to_vec(),
+        }),
+    );
+    assert!(!new.state.is_member(&carol.id()));
+    assert!(
+        !new.state.roles[&EVERYONE]
+            .permissions
+            .contains(Permissions::EMBED_LINKS)
+    );
+    // The first part again doesn't follow on.
+    assert_eq!(
+        new.clone()
+            .try_by(
+                &bob,
+                PbChange::LostBranch(pb::LostBranch {
+                    entries: first.to_vec()
+                })
+            )
+            .unwrap_err(),
+        EntryError::WrongSequence {
+            expected: at_fork.state.head_sequence + 3
+        }
+    );
+    new.by(
+        &bob,
+        PbChange::LostBranch(pb::LostBranch {
+            entries: second.to_vec(),
+        }),
+    );
+    // Dave's joining there widened: not taken.
+    assert!(!new.state.is_member(&dave.id()));
+    assert!(new.state.is_member(&bob.id()) && new.state.is_member(&owner.id()));
+
+    // A role an overwrite on the winning side denies something to stays
+    // with a member the losing side took it from: losing it would widen.
+    let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    let muted = log.by(&owner, role("Muted", Permissions::NONE)).sequence;
+    log.by(&owner, set_roles(&carol, &[muted]));
+    let general = log.by(&owner, channel("general", 0)).sequence;
+    let at_fork = log.clone();
+    let mut old = log.clone();
+    old.by(&owner, set_roles(&carol, &[]));
+    let lost = after_fork(&old, &at_fork);
+    let mut new = log;
+    let head = new.state.head_sequence;
+    let reports = vec![report(&new, &bob, FAILOVER_AFTER_SECONDS)];
+    new.by(&bob, failover("b.example", 7, head, reports));
+    new.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Channel(general),
+            Subject::Role(muted),
+            Permissions::NONE,
+            Permissions::SEND_MESSAGES,
+        ),
+    );
+    new.by(&bob, PbChange::LostBranch(pb::LostBranch { entries: lost }));
+    assert!(new.state.members[&carol.id()].roles.contains(&muted));
+    assert!(
+        !new.state
+            .channel_permissions(&carol.id(), general, 0)
+            .contains(Permissions::SEND_MESSAGES)
+    );
 }

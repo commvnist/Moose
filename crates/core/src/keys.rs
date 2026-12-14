@@ -30,6 +30,7 @@ pub enum Purpose {
     CopyGrant,
     HubRequest,
     NetworkList,
+    Reachability,
 }
 
 impl Purpose {
@@ -54,6 +55,7 @@ impl Purpose {
             Purpose::CopyGrant => b"comvoip.v1 copy-grant",
             Purpose::HubRequest => b"comvoip.v1 hub-request",
             Purpose::NetworkList => b"comvoip.v1 network-list",
+            Purpose::Reachability => b"comvoip.v1 reachability",
         }
     }
 

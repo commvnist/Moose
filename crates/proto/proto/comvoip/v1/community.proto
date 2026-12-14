@@ -44,6 +44,7 @@ message CommunityEntry {
     UpdateIdentity update_identity = 36;
     HubMove hub_move = 37;
     ReplicaSet replica_set = 38;
+    LostBranch lost_branch = 39;
   }
 }
 
@@ -235,13 +236,41 @@ message UpdateIdentity {
 // conversation was founded on. Any member may sign one (communities don't
 // move). Clients take traffic only from the hub their own replay names;
 // the old hub takes no write after it, and the new one holds a complete
-// copy before the old one accepts it.
+// copy before the old one accepts it. A FAILOVER is signed while the hub
+// can't be reached and stored by the replica it names, not by the old hub:
+// it carries the signer's own Reachability report and any others the
+// signer holds, each from a different member; with reports from more than
+// half the members it is exempt from the one-move-a-week limit.
 message HubMove {
   uint64 space = 1;          // the space's id at `to_domain`, never 0
   string to_domain = 2;      // as the new hub's card and addresses name it
-  MoveReason reason = 3;     // MANUAL or PLACEMENT; FAILOVER is not taken yet
+  MoveReason reason = 3;
   uint64 base_sequence = 4;  // the entry it builds on: its own sequence less one
-  repeated Signed reachability = 5; // none, for now (failover)
+  repeated Signed reachability = 5; // FAILOVER only: Reachability reports
+}
+
+// Signed by a member's identity key (purpose comvoip.v1 reachability):
+// from `since` to `at` (Unix seconds) neither this member's devices nor
+// their home reached the conversation's hub `hub`. A failover takes it only
+// when the two are 15 minutes or more apart and `at` is within the hour
+// before the move (or 5 minutes after it).
+message Reachability {
+  bytes member = 1;    // the member's identity key
+  bytes root_hash = 2; // the conversation's founding entry
+  string hub = 3;      // the hub the member's log names, by domain
+  uint64 since = 4;
+  uint64 at = 5;
+}
+
+// The entries a conversation's old hub took after the entry its latest
+// failover built on (the losing side of a split), as they were stored
+// there, signed by their authors; any member carries them onto the
+// winning side, in parts that follow on from each other. What each part
+// narrows takes effect here (a member kicked, banned or gone; a timeout;
+// a permission taken from a role, a member or a channel; a device
+// removed); nothing in them widens anyone's access.
+message LostBranch {
+  repeated Signed entries = 1;
 }
 
 // Where copies of a conversation's history are kept besides its hub. A

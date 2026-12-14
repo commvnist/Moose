@@ -275,6 +275,7 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
                     ("stopped copies on members' servers", None)
                 }
                 Change::ReplicaSet(_) => ("turned on copies on members' servers", None),
+                Change::LostBranch(_) => ("carried over what changed during a split", None),
             };
             let mut v = json!({
                 "sequence": entry.sequence,
