@@ -595,20 +595,26 @@ impl Media {
             // No upload token: a copy is complete, and never uploaded to.
             // `inserted` is false for a file passed on from the copy that
             // moved away (the same conversation: its founding entry is the
-            // one this copy was asked for), and no row comes back for one
-            // already here otherwise.
+            // one this copy was asked for), or left behind by this
+            // conversation's earlier copy, deleted since (its message gone,
+            // its space this one or no longer here), and no row comes back
+            // for one already here otherwise: a file whose message went in
+            // another conversation is never attached again.
             let inserted: Option<bool> = sqlx::query_scalar(
                 "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
                    read_hash, complete, message, attached_at, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, 0, $7, true, $8, $9, $10)
                  ON CONFLICT (id) DO UPDATE SET space = EXCLUDED.space, channel = EXCLUDED.channel,
                    message = EXCLUDED.message, attached_at = EXCLUDED.attached_at
-                 WHERE blobs.space <> EXCLUDED.space AND blobs.size = EXCLUDED.size
+                 WHERE blobs.size = EXCLUDED.size
                    AND blobs.read_hash = EXCLUDED.read_hash
                    AND blobs.complete AND NOT blobs.removed AND NOT blobs.doomed
+                   AND ((blobs.message IS NULL AND (blobs.space = EXCLUDED.space
+                     OR NOT EXISTS (SELECT 1 FROM spaces WHERE id = blobs.space)))
+                   OR (blobs.space <> EXCLUDED.space
                    AND EXISTS (SELECT 1 FROM governance_log g, spaces s
                      WHERE s.id = EXCLUDED.space AND g.space = blobs.space AND g.sequence = 0
-                       AND g.hash = s.moved_root)
+                       AND g.hash = s.moved_root)))
                  RETURNING xmax = 0",
             )
             .bind(&blob.id)

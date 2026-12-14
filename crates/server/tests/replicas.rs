@@ -489,3 +489,51 @@ async fn a_move_to_a_home_keeping_a_replica_lands_the_replica() {
     at_b_bob.submit(entry).await.unwrap();
     assert_eq!(stored(b, id).await, stored(a, chat.space).await);
 }
+
+/// A copy deleted and copied again before the media sweep keeps its
+/// files: the new copy's messages own them again.
+#[tokio::test]
+async fn a_replica_copied_again_keeps_its_files() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    for homes in [pb::ReplicaHomes::Off, pb::ReplicaHomes::On] {
+        let change = Change::ReplicaSet(pb::ReplicaSet {
+            add: vec![],
+            remove: vec![],
+            homes: homes as i32,
+        });
+        let entry = chat.at_a_alice.entry(&chat.alice.identity, change).await;
+        chat.at_a_alice.submit(entry).await.unwrap();
+        if homes == pb::ReplicaHomes::Off {
+            until("the replica being deleted", || async {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM spaces")
+                    .fetch_one(&b.pool)
+                    .await
+                    .unwrap()
+                    == 0
+            })
+            .await;
+        }
+    }
+    let again = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    b.app
+        .media
+        .sweep(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await
+        .unwrap();
+    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
+        .fetch_all(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(files, [(again as i64, Some(100))]);
+    assert!(b.app.config.media_dir.join("07".repeat(16)).exists());
+}

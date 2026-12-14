@@ -934,3 +934,131 @@ async fn a_server_all_members_belong_to_hosts_their_conversation_if_its_operator
     chat.at_a_bob.submit(moved).await.unwrap();
     assert!(open_once_landed(&mut at_c_bob, id).await.member);
 }
+
+/// A file whose message went in one conversation is never attached
+/// again by another conversation's copy listing the same file.
+#[tokio::test]
+async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    // The conversation's message carrying the file is deleted (expired or
+    // removed): the row stays, message null, until the hourly sweep.
+    sqlx::query("DELETE FROM messages WHERE space = $1 AND id = 100")
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let other = chat.space + 1;
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         VALUES ($1, $2, 1, false, 'b.example', 5, $3)",
+    )
+    .bind(other as i64)
+    .bind(chat.bob.id().as_bytes().as_slice())
+    .bind([1u8; 32].as_slice())
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES (100, $1, 5, $2, 2, '\\x01', 1700000000, false)",
+    )
+    .bind(other as i64)
+    .bind([1u8; 32].as_slice())
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    let listed = pb::PeerBlob {
+        id: vec![7; 16],
+        channel: 5,
+        uploader: vec![7; 32],
+        size: 4,
+        read_hash: vec![7; 32],
+        message: 100,
+        attached_at: 1_700_000_001,
+        created_at: 1_700_000_000,
+    };
+    assert!(
+        a.app
+            .media
+            .store_copy(other, &listed, &[1; 4])
+            .await
+            .unwrap()
+    );
+    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(files, [(chat.space as i64, None)]);
+}
+
+/// A copy made again under another id, before the media sweep, keeps
+/// the files of the deleted copy whose space is gone.
+#[tokio::test]
+async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let chat = conversation(a).await;
+    stored_traffic(a, chat.space, 100, 7).await;
+    // The earlier copy is deleted as drop_copy deletes it: row, then messages.
+    sqlx::query("DELETE FROM spaces WHERE id = $1")
+        .bind(chat.space as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    for t in [
+        "DELETE FROM messages WHERE space = $1",
+        "DELETE FROM groups WHERE space = $1",
+        "DELETE FROM group_segments WHERE space = $1",
+        "DELETE FROM attestations WHERE space = $1",
+        "DELETE FROM governance_log WHERE space = $1",
+    ] {
+        sqlx::query(t)
+            .bind(chat.space as i64)
+            .execute(&a.pool)
+            .await
+            .unwrap();
+    }
+    let other = chat.space + 1;
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
+         VALUES ($1, $2, 1, false, 'b.example', 5, $3)",
+    )
+    .bind(other as i64)
+    .bind(chat.bob.id().as_bytes().as_slice())
+    .bind([1u8; 32].as_slice())
+    .execute(&a.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES (100, $1, 5, $2, 2, '\\x01', 1700000000, false)",
+    )
+    .bind(other as i64)
+    .bind([1u8; 32].as_slice())
+    .execute(&a.pool).await.unwrap();
+    let listed = pb::PeerBlob {
+        id: vec![7; 16],
+        channel: 5,
+        uploader: vec![7; 32],
+        size: 4,
+        read_hash: vec![7; 32],
+        message: 100,
+        attached_at: 1_700_000_001,
+        created_at: 1_700_000_000,
+    };
+    assert!(
+        a.app
+            .media
+            .store_copy(other, &listed, &[1; 4])
+            .await
+            .unwrap()
+    );
+    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
+        .fetch_all(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(files, [(other as i64, Some(100))]);
+}
