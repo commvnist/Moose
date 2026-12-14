@@ -6,6 +6,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Client } from "./client";
+import { CloseIcon } from "./icons";
 import type { Action, AuditEntry, Category, Channel, Member, Overwrite, Role, Screen, View } from "./protocol";
 
 export type Community = NonNullable<View["community"]>;
@@ -92,8 +93,8 @@ export function Dialog({
     >
       <header className="dialog-header">
         <h2>{title}</h2>
-        <button className="close" onClick={onClose} aria-label="Close">
-          ×
+        <button className="close" onClick={onClose} aria-label="Close" title="Close">
+          <CloseIcon size={18} />
         </button>
       </header>
       {children}

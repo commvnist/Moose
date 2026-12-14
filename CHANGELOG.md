@@ -4,6 +4,29 @@ Notable changes to ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/); each release is published as
 the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
+## [Unreleased]
+
+### Changed
+
+- **A more refined app.** One consistent set of line icons
+  ([Lucide](https://lucide.dev), ISC License) replaces the app's
+  hand-drawn icons and text symbols. The call controls are round icon
+  buttons that show mute, deafen and camera at a glance; the composer is
+  one box with attach and send inside it; conversations name each day
+  above its first message, and every message's full time shows on hover.
+  Colours, spacing, focus rings, switches, dialogs and the logo are
+  refreshed, in light and dark themes, and things that appear ease in
+  unless the device asks for reduced motion.
+
+### Added
+
+- **Sound effects.** Soft sounds, drawn by the app as they play (no sound
+  files), for a message arriving while you're elsewhere, sending one,
+  joining and leaving a call, others joining and leaving it, mute and
+  deafen, and a gentler ring for incoming calls. Settings (the gear beside
+  your name) turns the effects and the ring off separately, on that
+  device.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

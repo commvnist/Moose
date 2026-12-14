@@ -581,6 +581,15 @@ test.describe.serial("a community from its setup link", () => {
     await expect(members.getByText("Ada")).toBeVisible();
     await expect(members.getByText("Erin")).toBeVisible();
 
+    // Sounds are this device's own setting, kept across the reload below.
+    const settings = erin.getByRole("dialog", { name: "Settings" });
+    const effects = settings.getByRole("checkbox", { name: /Sound effects/ });
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    await expect(effects).toBeChecked();
+    await screen(erin, "3c-settings");
+    await effects.uncheck();
+    await settings.getByRole("button", { name: "Close" }).click();
+
     // After a reload the device picks up where it was: same identity,
     // history from the server, and it can still send.
     await erin.reload();
@@ -589,6 +598,9 @@ test.describe.serial("a community from its setup link", () => {
     await send(erin, "back after a reload");
     await expect(log(owner).getByText("back after a reload")).toBeVisible({ timeout: 30_000 });
     await expect(erin.getByRole("heading", { name: "Book club" })).toBeVisible();
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    await expect(effects).not.toBeChecked();
+    await settings.getByRole("button", { name: "Close" }).click();
   });
 
   test("a member sends an image and a file, and another sees the image and saves the file byte for byte", async () => {
@@ -958,7 +970,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
 
     const rail = owner.getByRole("navigation", { name: "Servers" });
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "GC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "GC", ""]);
     await expect(log(owner).getByText("first stone")).toBeVisible({ timeout: 30_000 });
     await send(owner, "hello from another server");
     await expect(log(bea).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
@@ -987,7 +999,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(await keptMessages(owner, goClub)).toBeGreaterThan(0);
     owner.once("dialog", (d) => d.accept());
     await owner.getByRole("button", { name: "Leave Go club" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"], { timeout: 30_000 });
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""], { timeout: 30_000 });
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible();
     await expect(bea.getByRole("complementary", { name: "Members" }).locator('button[title="ada@localhost"]')).toHaveCount(0, {
       timeout: 30_000,
@@ -997,7 +1009,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(await keptMessages(owner)).toBeGreaterThan(0);
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
 
     // A session unused for 30 days lapses; the list then can't be saved,
     // and the app says so instead of failing quietly.
@@ -1021,7 +1033,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
     await join.getByRole("button", { name: "Not now" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
   });
 
   test("an invite whose community the server doesn't serve joins nothing", async () => {
@@ -1036,7 +1048,7 @@ test.describe.serial("a community from its setup link", () => {
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("isn't serving the community your invite is for", { timeout: 30_000 });
     await join.getByRole("button", { name: "Not now" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
   });
 
   for (const [what, root] of [
@@ -1055,7 +1067,7 @@ test.describe.serial("a community from its setup link", () => {
     await join.getByRole("button", { name: "Not now" }).click();
     await owner.reload();
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
   });
 
   test("a server that refuses the sign-in says why, and nothing is kept", async () => {
@@ -1069,7 +1081,7 @@ test.describe.serial("a community from its setup link", () => {
     await join.getByRole("button", { name: "Join Go club" }).click();
     await expect(join.getByRole("alert")).toContainText("Slow down", { timeout: 30_000 });
     await join.getByRole("button", { name: "Not now" }).click();
-    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", "+"]);
+    await expect(rail.locator("button:not(.home)")).toHaveText(["BC", ""]);
   });
 
   test("two people on different servers become friends, then talk directly and in a group", async ({ browser }) => {
