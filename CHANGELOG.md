@@ -4,7 +4,7 @@ Notable changes to ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/); each release is published as
 the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-14
 
 ### Added
 
@@ -187,4 +187,5 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.2.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.2.0
 [0.1.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.1.0
