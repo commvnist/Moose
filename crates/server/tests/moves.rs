@@ -284,6 +284,23 @@ async fn a_conversation_moves_to_a_members_home_with_its_history_and_members() {
     assert_eq!(state.state, pb::move_state::State::Moved as i32);
 }
 
+/// A move marks its copy landed before the process serves it: a member
+/// opening it in between finds it, never "not found".
+#[tokio::test]
+async fn a_copy_marked_landed_opens_before_its_process_serves_it() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    sqlx::query("UPDATE spaces SET landed = true WHERE id = $1")
+        .bind(id as i64)
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    at_b_bob.open_space(id).await.unwrap();
+}
+
 /// Moved away and back again: the server it left keeps the copy that moved
 /// away for its log, and takes the conversation again beside it, files
 /// included, which then belong to the copy that is served.

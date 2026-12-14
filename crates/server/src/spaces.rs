@@ -22,6 +22,14 @@ pub const MAX_SPACES_PER_CREATOR: i64 = 500;
 /// How long a space made but never founded is kept.
 const UNFOUNDED_HOURS: i32 = 24;
 
+/// Where a space stands here, as [`Spaces::lookup`] finds it.
+pub enum Lookup {
+    Served(Arc<CommunityService>),
+    /// Being moved here, and not served until its move lands.
+    Landing,
+    Missing,
+}
+
 pub struct Spaces {
     pool: PgPool,
     events: Arc<Events>,
@@ -113,6 +121,38 @@ impl Spaces {
     /// The space, if it exists: one another process made is loaded from
     /// the database on first use; one deleted anywhere is dropped.
     pub async fn get(&self, space: u64) -> Result<Option<Arc<CommunityService>>, ServerError> {
+        self.find(space, self.events.is_shared()).await
+    }
+
+    /// The space a client names, or whether it is being moved here. A move
+    /// marks its space landed before this process serves it, so one found
+    /// neither served nor landing is read again, from the database: it may
+    /// have landed since it was first looked for.
+    pub async fn lookup(&self, space: u64) -> Result<Lookup, ServerError> {
+        if let Some(service) = self.get(space).await? {
+            return Ok(Lookup::Served(service));
+        }
+        match self.is_landing(space).await {
+            Ok(true) => return Ok(Lookup::Landing),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, space, "reading whether a conversation is landing failed; answered as not found");
+                return Ok(Lookup::Missing);
+            }
+        }
+        Ok(match self.find(space, true).await? {
+            Some(service) => Lookup::Served(service),
+            None => Lookup::Missing,
+        })
+    }
+
+    /// As [`Self::get`], reading one not loaded here from the database
+    /// only where `from_database`.
+    async fn find(
+        &self,
+        space: u64,
+        from_database: bool,
+    ) -> Result<Option<Arc<CommunityService>>, ServerError> {
         if let Some(service) = self.map.read().await.get(&space) {
             return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
         }
@@ -124,7 +164,7 @@ impl Spaces {
             // One deleted stays until the catch-up purges and drops it.
             return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
         }
-        if !self.events.is_shared() {
+        if !from_database {
             return Ok(None);
         }
         self.load_locked(&mut map, space).await
@@ -163,7 +203,7 @@ impl Spaces {
     }
 
     /// Whether `space` is being moved here and isn't served yet.
-    pub async fn is_landing(&self, space: u64) -> Result<bool, ServerError> {
+    async fn is_landing(&self, space: u64) -> Result<bool, ServerError> {
         let Ok(id) = i64::try_from(space) else {
             return Ok(false);
         };

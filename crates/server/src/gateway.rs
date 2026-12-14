@@ -19,6 +19,7 @@ use crate::error::ApiError;
 use crate::identity::{self, LoginError, Session};
 use crate::limits::Bucket;
 use crate::random_bytes;
+use crate::spaces::Lookup;
 use comvoip_core::keys::PublicKey;
 
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
@@ -579,20 +580,19 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
                 let space = if request.space == 0 {
                     None
                 } else if opening || opened.contains(&request.space) {
-                    match app.spaces.get(request.space).await {
-                        Ok(Some(space)) => Some(space),
-                        Ok(None) => {
-                            // One being moved here is served once its move lands.
-                            let refusal = match app.spaces.is_landing(request.space).await {
-                                Ok(true) => {
-                                    if let Err(e) = crate::moves::resume(&app, request.space).await {
-                                        tracing::warn!(error = %e, space = request.space, "resuming a conversation's copy failed");
-                                    }
-                                    ApiError::new(ErrorCode::SpaceMoving, "This conversation is moving to this server. The app will open it here in a moment.")
-                                }
-                                _ => not_open(),
-                            };
-                            tx.send(to.error(request.request_id, &refusal, "no such space")).await.map_err(|_| "send failed")?;
+                    match app.spaces.lookup(request.space).await {
+                        Ok(Lookup::Served(space)) => Some(space),
+                        // One being moved here is served once its move lands.
+                        Ok(Lookup::Landing) => {
+                            if let Err(e) = crate::moves::resume(&app, request.space).await {
+                                tracing::warn!(error = %e, space = request.space, "resuming a conversation's copy failed");
+                            }
+                            let e = ApiError::new(ErrorCode::SpaceMoving, "This conversation is moving to this server. The app will open it here in a moment.");
+                            tx.send(to.error(request.request_id, &e, "space landing")).await.map_err(|_| "send failed")?;
+                            continue;
+                        }
+                        Ok(Lookup::Missing) => {
+                            tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
                             continue;
                         }
                         Err(e) => {
