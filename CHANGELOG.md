@@ -8,6 +8,26 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
+- **A conversation outlives its server.** When the server hosting a
+  conversation has been out of reach for 15 minutes, the app of a member
+  whose home server keeps a copy of it takes the conversation over to
+  that copy, and its members can send again there. Other members' apps
+  follow, as after a move. If the old server was only cut off and took
+  changes meanwhile, every server settles the split by the same rule:
+  the takeover wins unless the member who signed it was removed on the
+  other side or that side moved the conversation itself. Removals, bans
+  and permissions taken away on the losing side are carried over, and
+  nothing it added is; until a member's app carries them, the server
+  that won treats them as made; texts the losing side took are sent again once,
+  without their files. A takeover counts as the conversation's move for
+  the week, unless every other member's home server can't reach the old
+  server either, so a conversation that just moved still outlives its
+  new server. An old server that comes back having been reached
+  meanwhile (by another member, or by the member who took it over)
+  refuses the takeover, and the takeover gives way to it, so the
+  conversation never stays split. Operators can turn taking conversations over off with
+  `COMVOIP_FAILOVER=false`; apps built with `VITE_COMVOIP_FAILOVER=0`
+  don't take them over, and follow those others make.
 - **One connection for conversations hosted elsewhere.** When a member's
   home server keeps a copy of a conversation hosted on another server,
   the app sends and receives that conversation through the home server,

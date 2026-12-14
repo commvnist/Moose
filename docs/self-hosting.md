@@ -130,7 +130,10 @@ server for 15 minutes, a member at home on your server can take the
 conversation over to your server's copy, so its members can send again:
 your server then hosts it, as after a move. Such a takeover counts as the
 conversation's move for the week, unless most members signed that they
-couldn't reach the old server either. Your server then tells the old
+couldn't reach the old server either. Within a week of the conversation's
+last move, your server takes it over only when the home servers of all
+its other members can't reach the old server either: it asks each, for
+at most 5 seconds, and one that doesn't answer counts as cut off too. Your server then tells the old
 server, and every server keeping a copy, until each answers. If the old
 server was only cut off and took changes meanwhile, the takeover still
 wins, unless the member who signed it was removed on the old server's
@@ -140,9 +143,17 @@ copies that took the losing side are deleted and copied again. Until a
 member's app carries over what the losing side removed (members kicked
 or banned, permissions taken), the side that won holds members to it.
 An old server that can still be reached refuses a takeover within a
-week of the conversation's last move, unless most members signed, and
-one by a member who sent it something after they reported it out of
-reach. Your server answers about a takeover only to servers that
+week of the conversation's last move, unless most members signed or no
+other member reached it meanwhile (by sending it something, or by their
+home server keeping its copy up to date from it), and one by a member
+who sent it something after they reported it out of reach. Your server
+then gives way to the old server, as when the old server's side wins:
+it stops taking writes there, its members' apps move back to the old
+server and send their texts again, and copies that took the takeover are
+deleted and copied again. A copy your server keeps of a conversation whose server it can
+still reach stays with that server when told of a takeover, and follows
+it only once that server takes it or can't be reached. Your server
+answers about a takeover only to servers that
 conversation's log names. To take no conversations over, set `COMVOIP_FAILOVER=false` in
 `/opt/comvoip/.env` and run the update command; your server still settles
 takeovers made elsewhere, and members can still move conversations by

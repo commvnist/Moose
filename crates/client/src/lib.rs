@@ -153,6 +153,13 @@ fn replaces(channel: Id, commit: &pb::GroupCommit) -> bool {
         .is_some_and(|((c, start), epoch)| c == channel && start == commit.epoch && epoch == 0)
 }
 
+/// How many of this device's texts a hub took are kept to send again
+/// should a failover's split drop them ([`Engine::fail_over`]).
+const SENT_KEPT: usize = 200;
+/// The most bytes of entries one `LostBranch` part carries, below the
+/// largest entry a log takes.
+const LOST_PART_BYTES: usize = 12 * 1024;
+
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
 /// Why nothing is sent once the server refuses changes other members hold.
@@ -250,6 +257,14 @@ pub enum Event {
     /// space `space`. Nothing more is taken from this server; follow it
     /// with [`Engine::move_to`] and open it there.
     Moved {
+        domain: String,
+        space: u64,
+    },
+    /// The server this conversation was followed at gave way to the side
+    /// of a split a failover settled: the engine now follows `domain`,
+    /// where it is space `space`, with that side's log, and sends again
+    /// what the split dropped. Open it on that server's connection.
+    Superseded {
         domain: String,
         space: u64,
     },
@@ -589,6 +604,17 @@ impl Queued {
     }
 }
 
+/// A text of this device's a hub took, as `id` in `channel` of its space
+/// `space` on `hub`.
+#[derive(Clone)]
+struct SentText {
+    hub: String,
+    space: u64,
+    id: u64,
+    channel: Id,
+    text: Queued,
+}
+
 /// Files a message may carry, as the server allows.
 pub const MAX_ATTACHMENTS: usize = 10;
 
@@ -789,6 +815,15 @@ pub struct Engine {
     attestations: Attestations,
     /// The round trips the member devices shared, to place the hub by.
     measured: placement::Measured,
+    /// This device's texts hubs took lately, newest last, at most
+    /// `SENT_KEPT`: sent again if a split drops them.
+    sent: VecDeque<SentText>,
+    /// The entries of a side this log lost to a failover, still to be
+    /// carried over as `LostBranch` parts once the log is caught up.
+    lost_branch: Vec<Signed>,
+    /// A side of a split the server said won, starting past this log's
+    /// head: settled once the log is caught up ([`Engine::give_way`]).
+    pending_side: Option<pb::Superseded>,
     /// Unix seconds and milliseconds, as last given.
     now: u64,
     now_ms: u64,
@@ -860,6 +895,9 @@ impl Engine {
             gossip: Gossip::default(),
             attestations: Attestations::default(),
             measured: placement::Measured::default(),
+            sent: VecDeque::new(),
+            lost_branch: Vec::new(),
+            pending_side: None,
             now: 0,
             now_ms: 0,
             out: Vec::new(),
@@ -910,6 +948,13 @@ impl Engine {
         self.reading
             .as_ref()
             .map_or(&self.server_name, |(hub, _)| hub)
+    }
+
+    /// This conversation's space at its own server ([`Engine::hub_name`]).
+    fn hub_space(&self) -> u64 {
+        self.reading
+            .as_ref()
+            .map_or(self.space, |(_, space)| *space)
     }
 
     /// The hub this conversation's log names, if it isn't this engine's
@@ -1154,6 +1199,63 @@ impl Engine {
             }),
             now_ms,
         )
+    }
+
+    /// While reading this conversation's replica at this device's home
+    /// ([`Engine::read_at`]) because its hub can't be reached: signs this
+    /// member's report that the hub has been out of reach since
+    /// `since_ms`, and the failover move to the replica, and submits it to
+    /// the replica's server, which takes it once it too has found the hub
+    /// out of reach for 15 minutes. Once it lands, [`Event::Moved`]
+    /// follows to the replica, now the hub; a refusal raises
+    /// [`Event::Failed`]. False, sending nothing, unless reading a replica
+    /// as a member with the whole log, or with the report under 15 minutes.
+    pub fn fail_over(&mut self, since_ms: u64, now_ms: u64) -> bool {
+        self.set_time(now_ms);
+        let since = since_ms / 1000;
+        let Some(c) = self
+            .community
+            .clone()
+            .filter(|_| self.member && self.is_reading())
+        else {
+            return false;
+        };
+        let Ok(hub) = comvoip_core::address::Host::parse(self.hub_name()) else {
+            return false;
+        };
+        if self.now.saturating_sub(since) < comvoip_core::community::FAILOVER_AFTER_SECONDS
+            || self.fetching_entries
+        {
+            return false;
+        }
+        let report = comvoip_core::community::sign_reachability(
+            &self.keys.identity,
+            &c,
+            &hub,
+            since,
+            self.now,
+        );
+        let entry = sign_entry(
+            &self.keys.identity,
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            self.now,
+            Change::HubMove(pb::HubMove {
+                space: self.space,
+                to_domain: self.server_name.clone(),
+                reason: pb::MoveReason::Failover as i32,
+                base_sequence: c.head_sequence,
+                reachability: vec![report],
+            }),
+        );
+        if let Err(e) = c.clone().apply(&entry) {
+            self.fail(None, change_refused(&e));
+            return false;
+        }
+        // Nothing else is submitted while reading, so nothing is in flight.
+        self.submit(entry, String::new());
+        self.pump();
+        true
     }
 
     // -- Placement ------------------------------------------------------------
@@ -1443,6 +1545,21 @@ impl Engine {
             names_at: if names.is_empty() { 0 } else { replay_from },
             names,
             measurements: self.measured.saved(),
+            sent: self
+                .sent
+                .iter()
+                .map(|t| pb::SentText {
+                    hub: t.hub.clone(),
+                    space: t.space,
+                    id: t.id,
+                    channel: t.channel,
+                    text: Some(pb::QueuedText {
+                        body: t.text.body.clone(),
+                        send_id: t.text.send_id.to_vec(),
+                        attachments: t.text.attachments.clone(),
+                    }),
+                })
+                .collect(),
         }
         .encode_to_vec()
     }
@@ -1530,6 +1647,24 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.measured = placement::Measured::restore(state.measurements, 0);
+        engine.sent = state
+            .sent
+            .into_iter()
+            .filter_map(|t| {
+                let text = t.text?;
+                Some(SentText {
+                    hub: t.hub,
+                    space: t.space,
+                    id: t.id,
+                    channel: t.channel,
+                    text: Queued {
+                        body: text.body,
+                        send_id: text.send_id.try_into().ok()?,
+                        attachments: text.attachments,
+                    },
+                })
+            })
+            .collect();
         engine.requests.clear();
         engine.queue.clear();
         let me = engine.identity();
@@ -2124,8 +2259,12 @@ impl Engine {
 
     /// Queues a request; [`Engine::pump`] sends it within the rate.
     fn request(&mut self, pending: Pending, request: Request) {
-        // A replica serves reads only, and is no place to write to.
+        // A replica serves reads only, and is no place to write to, but
+        // for a failover to it.
+        let failover = matches!(&request, Request::SubmitEntry(s)
+            if s.entry.as_ref().is_some_and(is_failover));
         if self.is_reading()
+            && !failover
             && !matches!(
                 request,
                 Request::OpenSpace(_)
@@ -2435,13 +2574,20 @@ impl Engine {
             (Pending::Send { channel, slot }, Reply::MessageAccepted(a)) => {
                 self.slots.entry(slot).or_default().busy = false;
                 let ch = self.channels.entry(channel).or_default();
-                if let Some(Outgoing::Text(Queued {
-                    body: text,
-                    attachments,
-                    ..
-                })) = ch.outbox.pop_front()
+                if let Some(Outgoing::Text(queued)) = ch.outbox.pop_front()
                     && ch.seen.insert(a.id)
                 {
+                    let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
+                    if self.sent.len() >= SENT_KEPT {
+                        self.sent.pop_front();
+                    }
+                    self.sent.push_back(SentText {
+                        hub,
+                        space,
+                        id: a.id,
+                        channel,
+                        text: queued.clone(),
+                    });
                     self.events.push(Event::Message(Message {
                         channel,
                         id: a.id,
@@ -2449,8 +2595,8 @@ impl Engine {
                         device: self.keys.device.public(),
                         sent_at: self.now,
                         server_time: a.server_time,
-                        text,
-                        attachments,
+                        text: queued.body,
+                        attachments: queued.attachments,
                         history: false,
                     }));
                 }
@@ -2737,6 +2883,15 @@ impl Engine {
     // -- Signing in and the log ---------------------------------------------
 
     fn ready(&mut self, ready: pb::Ready) {
+        if let Some(side) = ready.superseded
+            && self.give_way(side)
+        {
+            return;
+        }
+        if let Some(side) = ready.lost_branch {
+            // Carried once caught up.
+            self.offered_lost_branch(side);
+        }
         self.signed_in = true;
         if ready.shared_groups != self.shared() {
             if self.log.is_empty() {
@@ -2938,6 +3093,7 @@ impl Engine {
             }),
             other => other,
         };
+        let carrying = matches!(change, Change::LostBranch(_));
         let entry = sign_entry(
             &self.keys.identity,
             c.head_sequence + 1,
@@ -2945,6 +3101,10 @@ impl Engine {
             self.now,
             change,
         );
+        if carrying && c.clone().apply(&entry).is_err() {
+            // Another member's device carried it meanwhile.
+            return self.submit_next();
+        }
         self.submit(entry, String::new());
     }
 
@@ -2984,8 +3144,227 @@ impl Engine {
         if behind && got > 0 {
             return self.fetch_entries();
         }
+        if let Some(side) = self.pending_side.take()
+            && self.give_way(side)
+        {
+            return;
+        }
         self.caught_up();
         self.fetched_for_catch_up();
+    }
+
+    /// Gives way to `side`, the side of a split of this conversation's log
+    /// that its server says won against the copy this engine follows, by
+    /// the rule a failover settles splits by (the server stored it, and
+    /// refuses writes), once the same rule picks it against this log too:
+    /// this engine is rebuilt on the log up to the entry the side split
+    /// at followed by the side's entries, then follows the hub that log
+    /// names, raising [`Event::Superseded`]. Its own texts that copy took
+    /// after the side's `messages_after` are sent again; where the side
+    /// starts with a failover, the entries this log took after the split
+    /// are carried over once caught up ([`Engine::carry_lost_branch`]).
+    /// A log that doesn't reach the split yet settles it once caught up.
+    /// False, changing nothing, where the side doesn't follow on from
+    /// this log, this log holds it already, or the rule keeps this log's
+    /// side.
+    ///
+    /// A side the old hub won by refusing a failover (`side.refused`) is
+    /// given way to whatever the rule picks, but only where this log holds
+    /// that failover right after the split and the failover named this
+    /// engine's hub: so only the failover's own server, which could refuse
+    /// this log's writes anyway, undoes it, and only back to the hub the
+    /// log named before it.
+    fn give_way(&mut self, side: pb::Superseded) -> bool {
+        let Some(from) = side.refused.as_ref().or(side.entries.first()) else {
+            return false;
+        };
+        let Some((base, previous_hash)) = decode_entry(from).and_then(|e| {
+            Some((
+                usize::try_from(e.sequence.checked_sub(1)?).ok()?,
+                e.previous_hash,
+            ))
+        }) else {
+            return false;
+        };
+        let reaches = if side.refused.is_some() {
+            base + 1
+        } else {
+            base
+        };
+        if self.log.len() <= reaches {
+            // Settled once the log reaches the split.
+            self.pending_side = Some(side);
+            return false;
+        }
+        if entry_hash(&self.log[base]).as_slice() != previous_hash.as_slice() {
+            return false;
+        }
+        let lost: Vec<Signed> = self.log.iter().skip(base + 1).cloned().collect();
+        if let Some(first) = side.entries.first()
+            && lost.first().map(entry_hash) == Some(entry_hash(first))
+        {
+            return false;
+        }
+        let Ok(at_fork) = Community::replay(&self.log[..=base]) else {
+            return false;
+        };
+        match &side.refused {
+            Some(refused) => {
+                if lost.first().map(entry_hash) != Some(entry_hash(refused))
+                    || !self.failover_to_hub(refused)
+                {
+                    return false;
+                }
+            }
+            None => {
+                if !lost.is_empty()
+                    && comvoip_core::community::winning_side(&at_fork, &lost, &side.entries)
+                        != Some(comvoip_core::community::Side::Theirs)
+                {
+                    return false;
+                }
+            }
+        }
+        let mut rebuilt = at_fork;
+        if side.entries.iter().any(|e| rebuilt.apply(e).is_err()) {
+            return false;
+        }
+        // The hub the rebuilt log names; one that names none is on the
+        // server it was founded on, which no entry names: the server the
+        // lost failover left (its signer's own report names it), else the
+        // one this engine treats as its hub.
+        let (to_domain, to_space) = match rebuilt.hub {
+            Some(hub) => (hub.domain.to_string(), hub.space),
+            None => match lost.first().and_then(left_by_failover) {
+                Some(domain) => (domain, side.space),
+                None if lost.is_empty() => (self.hub_name().to_owned(), self.hub_space()),
+                None => return false,
+            },
+        };
+        let Ok(mut state) = pb::ClientState::decode(self.snapshot().as_slice()) else {
+            return false;
+        };
+        state.log.truncate(base + 1);
+        state.log.extend(side.entries.iter().cloned());
+        if !lost.is_empty() {
+            state.replay_from = state.replay_from.min(base as u64);
+            if state.names_at > base as u64 {
+                state.names_at = 0;
+                state.names.clear();
+            }
+        }
+        state.space = to_space;
+        let Ok(mut next) = Self::restore(&state.encode_to_vec(), &to_domain) else {
+            return false;
+        };
+        next.set_time(self.now_ms);
+        if side.refused.is_none() && side.entries.first().is_some_and(is_failover) {
+            next.lost_branch = lost;
+        }
+        // The texts the losing copy took after the split are gone with it;
+        // their files too, so they go again as text alone.
+        let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
+        let (dropped, kept): (Vec<SentText>, Vec<SentText>) = std::mem::take(&mut self.sent)
+            .into_iter()
+            .partition(|t| t.hub == hub && t.space == space && t.id > side.messages_after);
+        next.sent = kept.into();
+        for t in dropped.into_iter().filter(|t| !t.text.body.is_empty()) {
+            let text = Queued {
+                attachments: Vec::new(),
+                ..t.text
+            };
+            next.channels
+                .entry(t.channel)
+                .or_default()
+                .outbox
+                .push_back(Outgoing::Text(text));
+        }
+        let mut events = std::mem::take(&mut self.events);
+        events.append(&mut next.events);
+        events.push(Event::Superseded {
+            domain: to_domain,
+            space: to_space,
+        });
+        next.events = events;
+        *self = next;
+        true
+    }
+
+    /// Whether `entry` is a failover that moved this conversation to the
+    /// hub this engine follows.
+    fn failover_to_hub(&self, entry: &Signed) -> bool {
+        let Some(Change::HubMove(m)) = decode_entry(entry).and_then(|e| e.change) else {
+            return false;
+        };
+        m.reason == pb::MoveReason::Failover as i32
+            && m.space == self.hub_space()
+            && comvoip_core::address::Host::parse(&m.to_domain)
+                .is_ok_and(|to| to.to_string() == self.hub_name())
+    }
+
+    /// Carries the entries of the side this log lost to a failover over as
+    /// `LostBranch` parts, each following on from the last, so what they
+    /// took away (members removed, permissions taken) holds here too.
+    /// Carried only as far as the log as it is takes them: another member
+    /// may have carried them, or their start, already.
+    fn carry_lost_branch(&mut self) {
+        if self.lost_branch.is_empty() || self.is_reading() {
+            return;
+        }
+        let Some(mut c) = self.community.clone() else {
+            return;
+        };
+        let carried = c
+            .lost
+            .as_deref()
+            .or(c.failover_base.as_deref())
+            .map(|s| s.head_sequence);
+        let lost = std::mem::take(&mut self.lost_branch);
+        let Some(carried) = carried else {
+            return;
+        };
+        let rest = lost
+            .into_iter()
+            .filter(|e| decode_entry(e).is_some_and(|e| e.sequence > carried));
+        let mut parts: Vec<Vec<Signed>> = vec![Vec::new()];
+        let mut size = 0;
+        for entry in rest {
+            let n = entry.encoded_len();
+            if n > LOST_PART_BYTES {
+                // Past what one part carries: the rest no longer follows on.
+                break;
+            }
+            if size + n > LOST_PART_BYTES {
+                parts.push(Vec::new());
+                size = 0;
+            }
+            size += n;
+            parts.last_mut().expect("one part at least").push(entry);
+        }
+        for entries in parts.into_iter().filter(|p| !p.is_empty()) {
+            let change = Change::LostBranch(pb::LostBranch { entries });
+            let entry = sign_entry(
+                &self.keys.identity,
+                c.head_sequence + 1,
+                Some(c.head_hash),
+                self.now,
+                change.clone(),
+            );
+            if c.apply(&entry).is_err() {
+                break;
+            }
+            self.changes.push_back(change);
+        }
+    }
+
+    /// Takes the losing side of this conversation's latest failover's
+    /// split, as the hub offers it while some of it is yet to be carried
+    /// ([`Engine::carry_lost_branch`] carries it as far as the log takes
+    /// it), unless this device holds a side of its own to carry.
+    fn offered_lost_branch(&mut self, side: pb::LostBranch) {
+        if self.lost_branch.is_empty() {
+            self.lost_branch = side.entries;
+        }
     }
 
     /// The log reaches the server's head: list this device if the log
@@ -2999,6 +3378,7 @@ impl Engine {
             return;
         }
         self.removed = false;
+        self.carry_lost_branch();
         // The join or founding is done; a later sign-in only signs in. A
         // founding goes on to what the log lacks of its setup, judged on
         // the whole log, so waits for a fetch under way.
@@ -3395,6 +3775,16 @@ impl Engine {
     fn event(&mut self, event: Option<pb::event::Event>) {
         use pb::event::Event as E;
         match event {
+            Some(E::Superseded(side)) => {
+                self.give_way(side);
+            }
+            Some(E::LostBranch(side)) => {
+                self.offered_lost_branch(side);
+                if !self.fetching_entries && self.member {
+                    self.carry_lost_branch();
+                    self.submit_next();
+                }
+            }
             // While fetching, the fetch brings it.
             Some(E::EntryAppended(entry)) if !self.fetching_entries => {
                 let changed = self.take_entry(&entry);
@@ -5006,6 +5396,29 @@ pub fn benchmark_join(
     })
 }
 
+/// Whether `entry` is a failover move ([`Engine::fail_over`]).
+fn is_failover(entry: &Signed) -> bool {
+    matches!(decode_entry(entry).and_then(|e| e.change),
+        Some(Change::HubMove(m)) if m.reason == pb::MoveReason::Failover as i32)
+}
+
+/// The hub a failover move, `entry`, left, as its signer's own report
+/// names it.
+fn left_by_failover(entry: &Signed) -> Option<String> {
+    let (e, author) = comvoip_core::community::open_entry(entry).ok()?;
+    let Some(Change::HubMove(m)) = e.change else {
+        return None;
+    };
+    if m.reason != pb::MoveReason::Failover as i32 {
+        return None;
+    }
+    m.reachability.iter().find_map(|r| {
+        let report = pb::Reachability::decode(r.body.as_slice()).ok()?;
+        let hub = comvoip_core::address::Host::parse(&report.hub).ok()?;
+        (report.member == author.to_vec()).then(|| hub.to_string())
+    })
+}
+
 /// An entry's content, decoded without checking its signature: only for
 /// an entry the community's replay checks before anything acts on it.
 fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
@@ -5633,6 +6046,455 @@ mod tests {
             ["older", "oldest"]
         );
         assert_ne!(older[0].send_id, older[1].send_id);
+    }
+
+    #[test]
+    fn a_side_its_server_says_won_is_given_way_to_only_where_a_failover_wins_against_this_log() {
+        let mut e = engine();
+        let me = &SigningKey::from_seed(&e.keys.identity.to_seed());
+        let at = 1_700_000_000;
+        let found = sign_entry(
+            me,
+            0,
+            None,
+            at,
+            Change::Found(pb::Found {
+                name: "Chat".into(),
+                owner_document: Some(e.keys.document.clone()),
+                kind: pb::SpaceKind::Group.into(),
+            }),
+        );
+        let channel = |at, name: &str| {
+            sign_entry(
+                me,
+                1,
+                Some(entry_hash(&found)),
+                at,
+                Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text.into(),
+                    name: name.into(),
+                    ..Default::default()
+                }),
+            )
+        };
+        // Two entries a member signed at one sequence: no failover
+        // explains the split, so the entry this log accepted stays.
+        let (accepted, other) = (channel(at + 1, "accepted"), channel(at + 2, "other"));
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        state.log = vec![found.clone(), accepted.clone()];
+        state.space = 3;
+        e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        e.take();
+        let superseded = |entries: Vec<Signed>| {
+            pb::ServerFrame {
+                frame: Some(Frame::Event(pb::Event {
+                    event: Some(pb::event::Event::Superseded(pb::Superseded {
+                        domain: "elsewhere.example".into(),
+                        space: 7,
+                        entries,
+                        messages_after: 0,
+                        refused: None,
+                    })),
+                })),
+                space: 3,
+            }
+            .encode_to_vec()
+        };
+        e.receive(&superseded(vec![other.clone()]), T0).unwrap();
+        // A side starting past this log's head waits for the log to
+        // reach it.
+        let past = sign_entry(
+            me,
+            5,
+            Some([1; 32]),
+            at + 3,
+            Change::CreateChannel(Default::default()),
+        );
+        e.receive(&superseded(vec![past]), T0).unwrap();
+        assert!(
+            !e.take()
+                .1
+                .iter()
+                .any(|ev| matches!(ev, Event::Superseded { .. }))
+        );
+        assert_eq!((e.server_name.as_str(), e.space), ("chat.example", 3));
+        assert_eq!(e.log, vec![found, accepted]);
+        assert!(e.lost_branch.is_empty());
+    }
+
+    #[test]
+    fn a_split_won_by_a_failover_rebuilds_the_log_and_sends_again_only_texts_it_dropped() {
+        let mut e = engine();
+        let me = &e.keys.identity;
+        let at = 1_700_000_000;
+        let found = sign_entry(
+            me,
+            0,
+            None,
+            at,
+            Change::Found(pb::Found {
+                name: "Chat".into(),
+                owner_document: Some(e.keys.document.clone()),
+                kind: pb::SpaceKind::Group.into(),
+            }),
+        );
+        let (at_fork, _) = Community::found(&found).unwrap();
+        let channel = Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text.into(),
+            name: "chat".into(),
+            ..Default::default()
+        });
+        let lost = sign_entry(me, 1, Some(entry_hash(&found)), at + 1, channel);
+        let report = comvoip_core::community::sign_reachability(
+            me,
+            &at_fork,
+            &comvoip_core::address::Host::parse("chat.example").unwrap(),
+            at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+            at + 1,
+        );
+        let moved = sign_entry(
+            me,
+            1,
+            Some(entry_hash(&found)),
+            at + 1,
+            Change::HubMove(pb::HubMove {
+                space: 7,
+                to_domain: "b.example".into(),
+                reason: pb::MoveReason::Failover as i32,
+                base_sequence: 0,
+                reachability: vec![report],
+            }),
+        );
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        state.log = vec![found.clone(), lost.clone()];
+        state.space = 3;
+        e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        // Texts the losing copy took, before and after the failover's
+        // replica last copied its messages (id 7).
+        for (id, body) in [(6, "copied"), (8, "dropped"), (9, "")] {
+            e.sent.push_back(SentText {
+                hub: "chat.example".into(),
+                space: 3,
+                id,
+                channel: 1,
+                text: Queued::new(body.into(), vec![]),
+            });
+        }
+        e.take();
+
+        // The side names the hub its server gives; the app follows the
+        // one the rebuilt log names.
+        let event = pb::ServerFrame {
+            frame: Some(Frame::Event(pb::Event {
+                event: Some(pb::event::Event::Superseded(pb::Superseded {
+                    domain: "elsewhere.example".into(),
+                    space: 9,
+                    entries: vec![moved.clone()],
+                    messages_after: 7,
+                    refused: None,
+                })),
+            })),
+            space: 3,
+        };
+        e.receive(&event.encode_to_vec(), T0).unwrap();
+        assert!(e.take().1.contains(&Event::Superseded {
+            domain: "b.example".into(),
+            space: 7
+        }));
+        assert_eq!((e.server_name.as_str(), e.space), ("b.example", 7));
+        assert_eq!(e.log, vec![found, moved]);
+        assert_eq!(e.lost_branch, vec![lost]);
+        let resent: Vec<&str> = e.channels[&1]
+            .outbox
+            .iter()
+            .filter_map(|o| match o {
+                Outgoing::Text(t) => Some(t.body.as_str()),
+                Outgoing::Control(_) => None,
+            })
+            .collect();
+        assert_eq!(resent, ["dropped"]);
+        assert_eq!(e.sent.iter().map(|t| t.id).collect::<Vec<_>>(), [6]);
+    }
+
+    #[test]
+    fn a_failover_the_old_hub_refused_is_undone_only_by_the_failovers_own_server() {
+        let base = engine();
+        let me = &base.keys.identity;
+        let at = 1_700_000_000;
+        let found = sign_entry(
+            me,
+            0,
+            None,
+            at,
+            Change::Found(pb::Found {
+                name: "Chat".into(),
+                owner_document: Some(base.keys.document.clone()),
+                kind: pb::SpaceKind::Group.into(),
+            }),
+        );
+        let (at_fork, _) = Community::found(&found).unwrap();
+        let failover = |signed_at: u64| {
+            let report = comvoip_core::community::sign_reachability(
+                me,
+                &at_fork,
+                &comvoip_core::address::Host::parse("a.example").unwrap(),
+                at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+                signed_at,
+            );
+            sign_entry(
+                me,
+                1,
+                Some(entry_hash(&found)),
+                signed_at,
+                Change::HubMove(pb::HubMove {
+                    space: 7,
+                    to_domain: "b.example".into(),
+                    reason: pb::MoveReason::Failover as i32,
+                    base_sequence: 0,
+                    reachability: vec![report],
+                }),
+            )
+        };
+        let moved = failover(at + 1);
+        // The conversation moved on from b.example to d.example's space 9.
+        let moved_on = sign_entry(
+            me,
+            2,
+            Some(entry_hash(&moved)),
+            at + 2,
+            Change::HubMove(pb::HubMove {
+                space: 9,
+                to_domain: "d.example".into(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence: 1,
+                reachability: vec![],
+            }),
+        );
+        // This log follows `log`'s hub, `hub` as `space`.
+        let following = |log: &[Signed], hub: &str, space: u64| {
+            let mut state = pb::ClientState::decode(base.snapshot().as_slice()).unwrap();
+            state.log = log.to_vec();
+            state.space = space;
+            let mut e = Engine::restore(&state.encode_to_vec(), hub).unwrap();
+            e.sent.push_back(SentText {
+                hub: hub.into(),
+                space,
+                id: 8,
+                channel: 1,
+                text: Queued::new("written at b".into(), vec![]),
+            });
+            e.take();
+            e
+        };
+        let told = |refused: &Signed, space: u64| {
+            pb::ServerFrame {
+                frame: Some(Frame::Event(pb::Event {
+                    event: Some(pb::event::Event::Superseded(pb::Superseded {
+                        domain: "a.example".into(),
+                        space: 3,
+                        entries: vec![],
+                        messages_after: 7,
+                        refused: Some(refused.clone()),
+                    })),
+                })),
+                space,
+            }
+            .encode_to_vec()
+        };
+        let unchanged = |e: &mut Engine, log: &[Signed], hub: &str, space: u64| {
+            assert!(
+                !e.take()
+                    .1
+                    .iter()
+                    .any(|ev| matches!(ev, Event::Superseded { .. }))
+            );
+            assert_eq!((e.server_name.as_str(), e.space), (hub, space));
+            assert_eq!(e.log, log);
+        };
+
+        // The hub the conversation moved on to can't undo the failover
+        // before it, nor can b.example undo another failover to it, one
+        // this log doesn't hold.
+        let log = [found.clone(), moved.clone(), moved_on];
+        let mut e = following(&log, "d.example", 9);
+        e.receive(&told(&moved, 9), T0).unwrap();
+        unchanged(&mut e, &log, "d.example", 9);
+        let log = [found.clone(), moved.clone()];
+        let mut e = following(&log, "b.example", 7);
+        e.receive(&told(&failover(at + 2), 7), T0).unwrap();
+        unchanged(&mut e, &log, "b.example", 7);
+
+        // b.example undoes its own: the log goes back to the split, the app
+        // follows the hub the failover left, and sends again what it wrote
+        // at b.
+        e.receive(&told(&moved, 7), T0).unwrap();
+        assert!(e.take().1.contains(&Event::Superseded {
+            domain: "a.example".into(),
+            space: 3
+        }));
+        assert_eq!((e.server_name.as_str(), e.space), ("a.example", 3));
+        assert_eq!(e.log, vec![found.clone()]);
+        assert!(e.lost_branch.is_empty());
+        let resent: Vec<&str> = e.channels[&1]
+            .outbox
+            .iter()
+            .filter_map(|o| match o {
+                Outgoing::Text(t) => Some(t.body.as_str()),
+                Outgoing::Control(_) => None,
+            })
+            .collect();
+        assert_eq!(resent, ["written at b"]);
+    }
+
+    #[test]
+    fn the_lost_side_a_hub_offers_is_carried_from_where_the_log_carried_it_to() {
+        let e = engine();
+        let me = &SigningKey::from_seed(&e.keys.identity.to_seed());
+        let at = T0 / 1000;
+        let found = sign_entry(
+            me,
+            0,
+            None,
+            at,
+            Change::Found(pb::Found {
+                name: "Chat".into(),
+                owner_document: Some(e.keys.document.clone()),
+                kind: pb::SpaceKind::Group.into(),
+            }),
+        );
+        let (at_fork, _) = Community::found(&found).unwrap();
+        let channel = |sequence, previous: &Signed, name: &str| {
+            sign_entry(
+                me,
+                sequence,
+                Some(entry_hash(previous)),
+                at,
+                Change::CreateChannel(pb::CreateChannel {
+                    kind: pb::ChannelKind::Text.into(),
+                    name: name.into(),
+                    ..Default::default()
+                }),
+            )
+        };
+        let first = channel(1, &found, "first");
+        let second = channel(2, &first, "second");
+        let report = comvoip_core::community::sign_reachability(
+            me,
+            &at_fork,
+            &comvoip_core::address::Host::parse("chat.example").unwrap(),
+            at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+            at,
+        );
+        let moved = sign_entry(
+            me,
+            1,
+            Some(entry_hash(&found)),
+            at,
+            Change::HubMove(pb::HubMove {
+                space: 7,
+                to_domain: "b.example".into(),
+                reason: pb::MoveReason::Failover as i32,
+                base_sequence: 0,
+                reachability: vec![report],
+            }),
+        );
+        let carried = sign_entry(
+            me,
+            2,
+            Some(entry_hash(&moved)),
+            at,
+            Change::LostBranch(pb::LostBranch {
+                entries: vec![first.clone()],
+            }),
+        );
+        let offered = pb::ServerFrame {
+            frame: Some(Frame::Event(pb::Event {
+                event: Some(pb::event::Event::LostBranch(pb::LostBranch {
+                    entries: vec![first.clone(), second.clone()],
+                })),
+            })),
+            space: 7,
+        }
+        .encode_to_vec();
+        let saved = e.snapshot();
+        let submitted = |log: Vec<Signed>| {
+            let mut state = pb::ClientState::decode(saved.as_slice()).unwrap();
+            state.log = log;
+            state.space = 7;
+            let mut e = Engine::restore(&state.encode_to_vec(), "b.example").unwrap();
+            e.take();
+            e.receive(&offered, T0).unwrap();
+            e.take()
+                .0
+                .iter()
+                .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+                .find_map(|f| match f.request {
+                    Some(Request::SubmitEntry(s)) => decode_entry(&s.entry.unwrap())?.change,
+                    _ => None,
+                })
+        };
+        // Nothing carried yet: all of it, at once.
+        assert_eq!(
+            submitted(vec![found.clone(), moved.clone()]),
+            Some(Change::LostBranch(pb::LostBranch {
+                entries: vec![first, second.clone()]
+            }))
+        );
+        // Another device carried the first entry: the rest.
+        assert_eq!(
+            submitted(vec![found, moved, carried]),
+            Some(Change::LostBranch(pb::LostBranch {
+                entries: vec![second]
+            }))
+        );
+    }
+
+    #[test]
+    fn a_failover_goes_to_the_replica_read_once_the_hub_was_out_of_reach_for_15_minutes() {
+        let mut e = engine();
+        let found = sign_entry(
+            &e.keys.identity,
+            0,
+            None,
+            T0 / 1000,
+            Change::Found(pb::Found {
+                name: "Chat".into(),
+                owner_document: Some(e.keys.document.clone()),
+                kind: pb::SpaceKind::Group.into(),
+            }),
+        );
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        state.log = vec![found];
+        state.space = 3;
+        e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        e.member = true;
+        let now = T0 + 1000;
+        let since = now - comvoip_core::community::FAILOVER_AFTER_SECONDS * 1000;
+        // Not while reaching the hub.
+        assert!(!e.fail_over(since, now));
+        e.read_at("home.example", 9).unwrap();
+        e.take();
+        assert!(!e.fail_over(since + 1000, now));
+        assert!(e.fail_over(since, now));
+        let (frames, _) = e.take();
+        let submitted = frames
+            .iter()
+            .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+            .find_map(|f| match f.request {
+                Some(Request::SubmitEntry(s)) => Some((f.space, s.entry.unwrap())),
+                _ => None,
+            })
+            .expect("the failover is sent to the replica");
+        assert_eq!(submitted.0, 9);
+        let mut c = e.community.clone().unwrap();
+        c.apply(&submitted.1).unwrap();
+        assert_eq!(
+            c.hub,
+            Some(comvoip_core::community::Hub {
+                domain: comvoip_core::address::Host::parse("home.example").unwrap(),
+                space: 9,
+            })
+        );
     }
 
     fn head_requests(engine: &mut Engine, n: usize) {

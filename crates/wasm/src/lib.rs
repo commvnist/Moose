@@ -908,6 +908,15 @@ impl Session {
         Ok(self.engine.hub_choice(&candidates, &loads, now_ms as u64))
     }
 
+    /// While reading this conversation's replica at this device's home
+    /// because its hub can't be reached (since `since_ms`, Unix ms, 15
+    /// minutes or more ago): signs and submits the failover to the
+    /// replica, after which a `moved` event follows to it. False when not
+    /// reading a replica as a member, or too soon.
+    pub fn fail_over(&mut self, since_ms: f64, now_ms: f64) -> bool {
+        self.engine.fail_over(since_ms as u64, now_ms as u64)
+    }
+
     /// Follows this conversation to the hub its log names (a `moved`
     /// event's `domain` and `space`); open it on that server's connection
     /// next.
@@ -1505,6 +1514,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Moved { domain, space } => {
             json!({"type": "moved", "domain": domain, "space": space.to_string()})
+        }
+        Event::Superseded { domain, space } => {
+            json!({"type": "superseded", "domain": domain, "space": space.to_string()})
         }
         Event::MoveProgress {
             from,

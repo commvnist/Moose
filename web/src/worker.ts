@@ -460,6 +460,7 @@ type EngineEvent =
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
   | { type: "moved"; domain: string; space: string }
+  | { type: "superseded"; domain: string; space: string }
   | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
   | { type: "moveRefused"; message: string; again: boolean }
   | { type: "replicaProgress"; from: string; space: string; stage: "copying" | "ready" | "hub"; to: string }
@@ -1528,6 +1529,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "moved":
         followMove(c, s, event.domain, event.space);
         return;
+      case "superseded":
+        giveWay(c, s, event.domain, event.space);
+        return;
       case "relayEnded":
         unrelay(c, s, true);
         return;
@@ -2213,6 +2217,38 @@ function followMove(from: Conn, s: Space, domain: string, space: string) {
   push();
 }
 
+/// Follows conversation `s` to the side of a split that won against the
+/// server it was followed at (the session, rebuilt on that side's log,
+/// follows `domain`'s space `space` already), dropping what the losing
+/// side showed: its history is read again from the winner.
+function giveWay(from: Conn, s: Space, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.spaces[s.key];
+  if (!host || !s.session || !kept) return;
+  kept.at = { host, space };
+  kept.snapshot = b64(s.session.snapshot());
+  void persist();
+  from.spaces.delete(s.key);
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  s.wakeTimer = null;
+  s.host = host;
+  s.space = space;
+  s.reading = null;
+  s.relayed = false;
+  s.screen.messages = {};
+  s.screen.ready = [];
+  s.screen.earlier = [];
+  s.moving?.(null);
+  s.moving = null;
+  const to = connFor(host);
+  to.spaces.set(s.key, s);
+  if (to.signedIn) {
+    s.session.open_space(Date.now());
+    afterSpace(to, s);
+  }
+  push();
+}
+
 /// Moves conversation `key` to `to`: asks that server for a copy until it
 /// is complete, then signs the move at the conversation's server, and
 /// settles once the move lands there, so this device follows it. A move
@@ -2507,6 +2543,40 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
     relay(s);
   }
 }
+
+/// Whether the app fails a conversation over to this account's home when
+/// its server has been out of reach for 15 minutes (on unless the app is
+/// built with `VITE_COMVOIP_FAILOVER=0`).
+const FAILOVER = import.meta.env.VITE_COMVOIP_FAILOVER !== "0";
+/// How long a conversation's server stays out of reach before the app
+/// fails it over to the home's replica, as the home itself waits.
+const FAILOVER_AFTER_MS = 15 * 60 * 1000;
+/// How long after a failover was signed it is signed again, if it didn't
+/// land (the home may not yet have waited as long).
+const FAILOVER_AGAIN_MS = 5 * 60 * 1000;
+/// When each conversation's failover was last signed, by key.
+const failedOver = new Map<string, number>();
+
+/// Fails each conversation read from this account's home's replica over
+/// to it once its server has been out of reach for 15 minutes, so its
+/// members can send again.
+function failOver() {
+  if (!FAILOVER || !saved) return;
+  const now = Date.now();
+  for (const c of [...conns.values()]) {
+    if (!c.signedIn || c.host !== saved.home) continue;
+    for (const s of [...c.spaces.values()]) {
+      const since = s.reading && saved.unreachable?.[s.reading.host];
+      if (!s.session || !readOnly(s) || s.moving || since === undefined || since === null) continue;
+      if (now - since < FAILOVER_AFTER_MS || now - (failedOver.get(s.key) ?? 0) < FAILOVER_AGAIN_MS) continue;
+      if (!s.session.fail_over(since, now)) continue;
+      failedOver.set(s.key, now);
+      afterSpace(c, s);
+    }
+  }
+}
+
+setInterval(failOver, PLACEMENT_TICK_MS);
 
 /// Once `c` has stayed unreachable a while, reads each conversation it
 /// hosts from this account's home's replica of it, read-only.
