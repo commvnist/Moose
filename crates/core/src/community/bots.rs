@@ -540,6 +540,13 @@ impl Community {
     }
 }
 
+/// The hash of a webhook's URL token, as `CreateWebhook` and
+/// `RotateWebhook` carry it.
+pub fn hash_token(token: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(token).into()
+}
+
 fn token_hash(bytes: &[u8]) -> Result<[u8; 32], EntryError> {
     bytes
         .try_into()

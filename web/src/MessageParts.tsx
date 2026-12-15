@@ -269,9 +269,12 @@ export function Reactions({
 export function RepliedTo({
   replied,
   names,
+  as,
 }: {
-  replied: { message: { id: number; sender: string }; text: string } | null;
+  replied: { message: { id: number; sender: string; commandFor?: string | null }; text: string } | null;
   names: (identity: string) => string;
+  /// The name it shows under, where not its sender's (a webhook's post).
+  as?: string;
 }) {
   const text = replied?.text ?? "";
   const snippet = useMemo(() => plain(text.slice(0, 1000)).slice(0, 120), [text]);
@@ -284,7 +287,8 @@ export function RepliedTo({
         document.getElementById(`message-${replied.message.id}`)?.scrollIntoView({ block: "center", behavior: "smooth" })
       }
     >
-      <strong>{names(replied.message.sender)}</strong> <span className="muted">{snippet || "a file"}</span>
+      <strong>{as ?? names(replied.message.sender)}</strong>{" "}
+      <span className="muted">{snippet || (replied.message.commandFor ? "a command" : "a file")}</span>
     </button>
   );
 }

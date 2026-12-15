@@ -131,6 +131,7 @@ import type {
   ThreadRef,
   Verification,
   View,
+  Webhook,
 } from "./protocol";
 
 const client = new Client();
@@ -1906,6 +1907,7 @@ function Chat({ screen }: { screen: Screen }) {
             reportAs={screen.view?.me}
             verification={screen.view?.community?.verification}
             verifyWait={screen.view?.community?.verifyWait}
+            webhooks={screen.view?.community?.webhooks ?? NO_WEBHOOKS}
             onMembers={() => setOpen({ dialog: "members" })}
             onBack={() => setPane("list")}
             backLabel="Channels"
@@ -1958,6 +1960,7 @@ function Chat({ screen }: { screen: Screen }) {
           scope={community.name}
           channels={community.channels}
           members={members}
+          webhooks={screen.view?.community?.webhooks}
           onPick={(hit) => {
             setSelected(hit.channel);
             setFocus({ channel: hit.channel, id: hit.id });
@@ -3416,6 +3419,16 @@ function time(seconds: number): string {
   return date.toDateString() === new Date().toDateString() ? CLOCK.format(date) : DATED.format(date);
 }
 
+/// Shared so a conversation with no webhooks passes the same list each
+/// render, and the memoized message list keeps its rows.
+const NO_WEBHOOKS: Webhook[] = [];
+
+/// The name a message shows under when it is a post relayed for one of
+/// `webhooks`.
+function webhookName(message: { webhook?: number | null } | undefined, webhooks: Webhook[]): string | undefined {
+  return message?.webhook != null ? webhooks.find((w) => w.id === message.webhook)?.name : undefined;
+}
+
 function Conversation({
   channel,
   screen,
@@ -3423,6 +3436,7 @@ function Conversation({
   members,
   roles = [],
   me,
+  webhooks = NO_WEBHOOKS,
   onMembers,
   conversation,
   title,
@@ -3439,6 +3453,8 @@ function Conversation({
   verifyWait: verifyWaitLeft = 0,
 }: {
   channel: Channel;
+  /// The community's webhooks, whose posts show under their names.
+  webhooks?: Webhook[];
   screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "earlier" | "banner" | "notice">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
@@ -3569,6 +3585,11 @@ function Conversation({
   const held = peer?.keyChange?.hold === true;
   const maySend = channel.canSend && !readOnly && !held;
   const previewsFor = useLinkPreviews(maySend ? draft : "");
+  // The bots that read this channel, and the commands they list.
+  const bots = [...members.values()].filter((m) => m.bot?.reads.includes(channel.id));
+  const commands = bots.flatMap((b) => b.bot!.commands.map((c) => ({ ...c, bot: b })));
+  const typed = draft.startsWith("/") ? draft.slice(1).split(/\s/, 1)[0].toLowerCase() : null;
+  const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
   const mayAttach = maySend && channel.canAttach;
   const options = useMemo(
     () => mentionOptions([...members.values()], roles, me, conversation !== undefined || channel.canMentionEveryone),
@@ -3663,6 +3684,19 @@ function Conversation({
     mentions.reset();
     setFileProblem(null);
     play("messageOut");
+    // "/name args" for a bot here goes to that bot alone, sealed.
+    const slash = files.length === 0 && !forum && !root && !replying && /^\/([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(text);
+    const command = slash && commands.find((c) => c.name === slash[1].toLowerCase());
+    if (slash && command) {
+      void client.request({
+        op: "command",
+        channel: channel.id,
+        bot: command.bot.id,
+        name: command.name,
+        args: (slash[2] ?? "").trim(),
+      });
+      return;
+    }
     const thread = root ? refOf(root) : null;
     const to = replying?.message.ref ? { id: replying.message.id, ref: replying.message.ref } : undefined;
     setReplying(null);
@@ -3786,7 +3820,7 @@ function Conversation({
       cancel();
     } else if (event.key === "ArrowUp" && !draft && !editing && maySend) {
       // As in most chat apps: the up arrow edits the newest of one's own.
-      const mine = messages.findLast((m) => m.message.sender === me && m.text && m.message.ref);
+      const mine = messages.findLast((m) => m.message.sender === me && m.message.webhook == null && m.text && m.message.ref);
       if (mine) {
         event.preventDefault();
         startEdit(mine);
@@ -3829,6 +3863,12 @@ function Conversation({
               {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
             </h2>
             {channel.topic && <p className="muted">{channel.topic}</p>}
+            {bots.length > 0 && (
+              <span className="channel-bots" title="Bots that can read this channel">
+                <span className="badge">Bot</span>
+                {bots.map((b) => label(b)).join(", ")}
+              </span>
+            )}
           </>
         )}
         {community && !root && (
@@ -3915,7 +3955,7 @@ function Conversation({
                         </>
                       )}
                       <small className="muted">
-                        {label(members.get(m.sender))} · {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
+                        {webhookName(m, webhooks) ? `${webhookName(m, webhooks)}, relayed by ${label(members.get(m.sender))}` : label(members.get(m.sender))} · {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
                       </small>
                     </button>
                   </li>
@@ -3927,6 +3967,7 @@ function Conversation({
           <MessageList
             messages={rootOnly ?? messages}
             members={members}
+            webhooks={webhooks}
             roles={roleById}
             where={where}
             canDelete={channel.canManageMessages}
@@ -3949,6 +3990,7 @@ function Conversation({
             <MessageList
               messages={replies}
               members={members}
+              webhooks={webhooks}
               roles={roleById}
               where={where}
               canDelete={channel.canManageMessages}
@@ -4043,13 +4085,28 @@ function Conversation({
             <span>Editing your message</span>
           ) : (
             <span>
-              Replying to <strong>{label(members.get(replying!.message.sender))}</strong>
+              Replying to <strong>{webhookName(replying!.message, webhooks) ?? label(members.get(replying!.message.sender))}</strong>
             </span>
           )}
           <button type="button" className="icon-button small" aria-label={editing ? "Stop editing" : "Stop replying"} title="Cancel (Esc)" onClick={cancel}>
             <CloseIcon size={14} />
           </button>
         </div>
+      )}
+      {hints.length > 0 && (
+        <ul className="command-hints" aria-label="Bot commands">
+          {hints.map((c) => (
+            <li key={`${c.bot.id}/${c.name}`}>
+              <button type="button" onClick={() => setDraft(`/${c.name} `)}>
+                <strong>/{c.name}</strong>
+                <span className="muted">
+                  {c.description ? `${c.description} · ` : ""}
+                  {label(c.bot)}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
       )}
       <form
         className={forum && maySend ? "composer forum" : "composer"}
@@ -4196,6 +4253,7 @@ function Conversation({
               {pins.map((p) => {
                 const found = pinned(p, all);
                 const m = found === null || found === "changed" ? found : (shownAll.find((x) => x.message === found) ?? null);
+                const hook = m === null || m === "changed" ? undefined : webhookName(m.message, webhooks);
                 return (
                   <li key={p.id}>
                     {m === null || m === "changed" ? (
@@ -4214,8 +4272,10 @@ function Conversation({
                     ) : (
                       <MessageRow
                         shown={m}
-                        name={label(members.get(m.message.sender))}
-                        address={members.get(m.message.sender)?.address}
+                        name={hook ?? label(members.get(m.message.sender))}
+                        address={hook ? undefined : members.get(m.message.sender)?.address}
+                        mark={hook ? "webhook" : members.get(m.message.sender)?.bot ? "bot" : undefined}
+                        relayedBy={hook ? label(members.get(m.message.sender)) : undefined}
                         grouped={false}
                         today={new Date().toDateString()}
                         where={where}
@@ -4481,6 +4541,7 @@ const MessageList = memo(function MessageList({
   messages,
   members,
   roles,
+  webhooks = NO_WEBHOOKS,
   where,
   canDelete,
   focused,
@@ -4496,6 +4557,7 @@ const MessageList = memo(function MessageList({
   messages: Shown[];
   members: Map<string, Member>;
   roles: Map<number, Role>;
+  webhooks?: Webhook[];
   where: string;
   canDelete: boolean;
   /// The id of a search's match, scrolled to.
@@ -4523,11 +4585,15 @@ const MessageList = memo(function MessageList({
     const message = m.message;
     const previous = messages[i - 1]?.message;
     const newDay = !previous || !sameDay(previous.serverTime, message.serverTime);
+    const sender = members.get(message.sender);
+    const webhook = message.webhook != null ? webhooks.find((w) => w.id === message.webhook) : undefined;
+    const commandBot = message.commandFor ? members.get(message.commandFor) : undefined;
     // A reply shows what it answers, so it starts a group of its own.
     const grouped =
       !newDay &&
       m.replied === undefined &&
       previous.sender === message.sender &&
+      (previous.webhook ?? null) === (message.webhook ?? null) &&
       message.serverTime - previous.serverTime < 300;
     const canAct = maySend && !!message.ref;
     return (
@@ -4539,8 +4605,12 @@ const MessageList = memo(function MessageList({
         )}
         <MessageRow
           shown={m}
-          name={label(members.get(message.sender))}
-          address={members.get(message.sender)?.address}
+          name={webhook ? webhook.name : label(sender)}
+          address={webhook ? undefined : sender?.address}
+          mark={webhook ? "webhook" : sender?.bot ? "bot" : undefined}
+          relayedBy={webhook ? label(sender) : undefined}
+          commandFor={message.commandFor ? (commandBot ? label(commandBot) : "a bot") : undefined}
+          repliedAs={webhookName(m.replied?.message, webhooks)}
           grouped={grouped}
           today={today}
           mentioned={mentionNames(m.text, members, roles)}
@@ -4553,7 +4623,7 @@ const MessageList = memo(function MessageList({
           onPin={message.hash ? onPin : undefined}
           canReport={reportAs !== undefined && message.sender !== reportAs}
           canAct={canAct}
-          canEdit={canAct && message.sender === me && !!m.text}
+          canEdit={canAct && message.sender === me && message.webhook == null && !!m.text}
           names={names}
           actions={actions}
         />
@@ -4572,6 +4642,10 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
   return (
     a.name === b.name &&
     a.address === b.address &&
+    a.mark === b.mark &&
+    a.relayedBy === b.relayedBy &&
+    a.commandFor === b.commandFor &&
+    a.repliedAs === b.repliedAs &&
     a.grouped === b.grouped &&
     a.today === b.today &&
     a.mentioned.length === b.mentioned.length &&
@@ -4650,6 +4724,15 @@ interface MessageRowProps {
   name: string;
   /// The sender's address, whose profile picture shows.
   address?: string;
+  /// Marks a message a webhook posted, or one a bot sent.
+  mark?: "webhook" | "bot";
+  /// The member who relayed a webhook's post.
+  relayedBy?: string;
+  /// The bot a slash command went to, by name.
+  commandFor?: string;
+  /// The webhook's name, when the message this one replies to is a post
+  /// relayed for it.
+  repliedAs?: string;
   /// Follows a message from the same sender within five minutes, so shows
   /// no name or avatar of its own.
   grouped: boolean;
@@ -4681,6 +4764,10 @@ const MessageRow = memo(function MessageRow({
   shown,
   name,
   address,
+  mark,
+  relayedBy,
+  commandFor,
+  repliedAs,
   grouped,
   where,
   canDelete,
@@ -4724,10 +4811,17 @@ const MessageRow = memo(function MessageRow({
         <Avatar name={name} address={address} />
       )}
       <div className="body">
-        {shown.replied !== undefined && <RepliedTo replied={shown.replied} names={names} />}
+        {shown.replied !== undefined && <RepliedTo replied={shown.replied} names={names} as={repliedAs} />}
         {!grouped && (
           <div className="meta">
             <strong>{name}</strong>
+            {mark === "webhook" && (
+              <>
+                <span className="badge">Webhook</span>
+                <small className="muted">relayed by {relayedBy}</small>
+              </>
+            )}
+            {mark === "bot" && <span className="badge">Bot</span>}
             <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
               {time(message.serverTime)}
             </time>
@@ -4752,6 +4846,7 @@ const MessageRow = memo(function MessageRow({
             {shown.edited && <small className="muted edited"> (edited)</small>}
           </div>
         )}
+        {commandFor && <p className="muted command-used">Used a command for {commandFor}</p>}
         {!hidden && message.attachments.map((a, index) => {
           const ref = { where, channel: message.channel, message: message.id, index };
           return shownInline(a.type, a.size) ? (
@@ -5252,6 +5347,7 @@ function SearchDialog({
   channels,
   conversation,
   members,
+  webhooks = NO_WEBHOOKS,
   onPick,
   onClose,
 }: {
@@ -5260,6 +5356,8 @@ function SearchDialog({
   channels?: Channel[];
   conversation?: string;
   members: Map<string, Member>;
+  /// The community's webhooks, whose posts show under their names.
+  webhooks?: Webhook[];
   onPick: (hit: SearchHit) => void;
   onClose: () => void;
 }) {
@@ -5343,13 +5441,15 @@ function SearchDialog({
       {!busy && result && result.hits.length > 0 && (
         <ul className="search-results" aria-label="Matches">
           {result.hits.map((hit) => {
-            const sender = label(members.get(hit.sender));
+            const webhook = webhookName(hit, webhooks);
+            const sender = webhook ?? label(members.get(hit.sender));
             const where = channels?.find((c) => c.id === hit.channel)?.name;
             return (
               <li key={`${hit.channel}:${hit.id}`}>
                 <button type="button" className="search-hit" onClick={() => onPick(hit)}>
                   <span className="meta">
                     <strong>{sender}</strong>
+                    {webhook && <small className="muted">relayed by {label(members.get(hit.sender))}</small>}
                     {where && <span className="muted">#{where}</span>}
                     <time className="muted" dateTime={new Date(hit.serverTime * 1000).toISOString()}>
                       {time(hit.serverTime)}

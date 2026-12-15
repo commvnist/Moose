@@ -2522,7 +2522,7 @@ pub struct ReplayBenchmark {
 mod bots;
 pub use bots::{
     Bot, Card, MAX_BOT_NAME, MAX_BOTS, MAX_COMMANDS, MAX_WEBHOOKS, MAX_WEBHOOKS_PER_CHANNEL,
-    Webhook, open_card, sign_card, valid_bot_name, valid_command_name,
+    Webhook, hash_token, open_card, sign_card, valid_bot_name, valid_command_name,
 };
 
 #[cfg(test)]

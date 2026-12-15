@@ -1691,6 +1691,7 @@ impl Session {
                         "online": self.engine.online().contains(id),
                         "joinedAt": m.joined_at,
                         "unverified": c.is_unverified(id, now),
+                        "bot": manage::bot_of(c, id),
                     })
                 })
                 .collect();
@@ -1739,6 +1740,7 @@ impl Session {
                 "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
+                "webhooks": manage::webhooks(c),
             })
         });
         json!({
@@ -2233,4 +2235,11 @@ fn thread_ref(v: &Value) -> Result<comvoip_client::ThreadRef, JsError> {
         .try_into()
         .map_err(|_| JsError::new("a message reference's hash is 32 bytes"))?;
     Ok(comvoip_client::ThreadRef { id, hash })
+}
+
+/// A bot card's name, identity and commands, from the code an admin
+/// pastes: `{id, name, commands: [{name, description}]}`.
+#[wasm_bindgen]
+pub fn bot_card(code: &str) -> Result<String, JsError> {
+    Ok(manage::card_preview(code)?.to_string())
 }

@@ -1583,6 +1583,8 @@ export interface SearchHit {
   title: string;
   /// The names of the files it carries.
   files: string[];
+  /// The webhook it is a relayed post of, shown under that name.
+  webhook?: number | null;
 }
 
 export interface SearchResult {
@@ -1791,6 +1793,7 @@ class SearchIndex {
           text: shownText(m),
           title: m.title ?? "",
           files: m.attachments.map((a) => a.name),
+          ...(m.webhook != null ? { webhook: m.webhook } : {}),
         });
       }
       hits.sort((a, b) => b.serverTime - a.serverTime || b.id - a.id);
