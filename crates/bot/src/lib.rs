@@ -22,6 +22,7 @@ use comvoip_core::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
 };
 use comvoip_core::keys::{PublicKey, SigningKey, random_bytes};
+use comvoip_core::names;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::Signed;
 use futures_util::{SinkExt, StreamExt};
@@ -625,14 +626,27 @@ impl Session<'_> {
                 let entry = handed.entry(m.channel).or_default();
                 *entry = (*entry).max(m.id);
                 let community = self.engine.community();
+                // Names as members see them: sealed ones opened, and a
+                // member key's holder by the identity its profile names.
+                let names_key = self.engine.names_key();
                 let channel_name = community
                     .and_then(|c| c.channels.get(&m.channel))
-                    .map(|c| c.name.clone())
+                    .map(|c| {
+                        names::show(
+                            names_key.as_ref(),
+                            names::Field::ChannelName,
+                            &c.name,
+                            &c.sealed_name,
+                        )
+                    })
                     .unwrap_or_default();
-                let sender_name = community
-                    .and_then(|c| c.members.get(&m.sender))
-                    .map(|s| s.identity.document().display_name.clone())
-                    .unwrap_or_default();
+                let sender_name = match self.engine.member_profile(&m.sender) {
+                    Some(document) => document.display_name.clone(),
+                    None => community
+                        .and_then(|c| c.members.get(&m.sender))
+                        .map(|s| s.identity.document().display_name.clone())
+                        .unwrap_or_default(),
+                };
                 let bot = community.is_some_and(|c| c.is_bot(&m.sender));
                 match &m.command {
                     Some(command) if command.bot == self.me.as_bytes().as_slice() => {
