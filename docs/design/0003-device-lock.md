@@ -4,7 +4,7 @@
 - Owner: Nick
 - Approvers: Nick
 - Decision record: docs/adr/0007-locking-keys-stored-on-devices.md (accepted)
-- Changes: 2026-12-15 first draft. Same day, after the first review: ways to unlock stack (a passkey and a PIN together), as the chosen recommendation says; the home's failure count no longer resets on a right unlock, only when the lock is set again; S1 split in three; idle lock on by default (1 hour); tests for R6, R8 and moving home. After the second review: a lock change with remote wipe on keeps the old share until the new one is stored at the home and written on the device (a `pending` lock beside the current one, two rows at the home), so a crash between the two never strands the device; R8's erase moves into S1a. After the third review: the home keeps only the rows a device's `PUT` names (`keep`), and the device keeps the ids it still has to delete (`stale`), so no share outlives the device's record of it; the first lock and moving home also go through `pending`.
+- Changes: 2026-12-15 first draft. Same day, after the first review: ways to unlock stack (a passkey and a PIN together), as the chosen recommendation says; the home's failure count no longer resets on a right unlock, only when the lock is set again; S1 split in three; idle lock on by default (1 hour); tests for R6, R8 and moving home. After the second review: a lock change with remote wipe on keeps the old share until the new one is stored at the home and written on the device (a `pending` lock beside the current one, two rows at the home), so a crash between the two never strands the device; R8's erase moves into S1a. After the third review: the home keeps only the rows a device's `PUT` names (`keep`), and the device keeps the ids it still has to delete (`stale`), so no share outlives the device's record of it; the first lock and moving home also go through `pending`. While building S4: `pending` dropped, since `PUT` with `keep` already holds the current share at the home until the device writes the new lock, and a crash before that write leaves the device on the current lock (the new row goes at the next change); remote wipe only with a PIN or passkey (turning the lock off turns it off); offered only on the home's own site, signed in, as the home serves no other origin; an unlock tells only the wrong tries since this device last opened, and offers to set the lock again while the home counts 5 or more; a proof kept for the home is used only for the way it was noted for (by its salt); the moving-home rewrap is not built (see Moving home).
 
 ## Problem
 
@@ -27,7 +27,7 @@ R3. **A passkey lock** where the browser gives a passkey's PRF output, alone or 
 
 R4. **Remote wipe** (optional): with it on, unlocking needs the home's share, which the home gives only for a device the account still lists, and after at most 10 wrong PINs never again (owner: option 3, "remote wipe").
 - A device removed from the account, or every other device after a key change, shows on its next start "This device's data can't be opened" and offers to erase it and sign in again; a copy of its profile taken before the removal opens nothing either.
-- The 10th wrong PIN with remote wipe on makes the data unopenable, counted since the lock was last set (a right PIN doesn't reset the count, or a copy's holder would get 9 guesses between each of the owner's unlocks); the 5th and later say how many tries are left, and an unlock after wrong tries says "N wrong PINs were tried on this device's lock since it was set" with the advice to set the lock again (which resets the count) or remove the device if those weren't the owner's.
+- The 10th wrong PIN with remote wipe on makes the data unopenable, counted since the lock was last set (a right PIN doesn't reset the count, or a copy's holder would get 9 guesses between each of the owner's unlocks); the 5th and later say how many tries are left, and an unlock after wrong tries says "N wrong tries were made on this device's lock since it was last opened" with the advice to remove the device if those weren't the owner's. While the home's count is 5 or more, every unlock also offers "Set the lock again", which stores a new share whose count starts at 0.
 
 R5. **Nothing is lost by changing the lock.** Turning it on, off, or from one way to another keeps the account and every kept message; a tab closed or a crash part way leaves the device opening as before or as after, never neither (engineering: a device's kept messages may be the only copy, record 0005 item 9).
 - 10,000 kept messages, the lock turned on, the page closed mid-way: on reopening, the unlock opens the account and all 10,000.
@@ -73,7 +73,7 @@ One lock per device, with one or two ways to unlock it: a passkey, a PIN, or bot
 - From `w`, by HKDF-SHA256 with no salt: `kek = HKDF(w, "comvoip.v1 device-lock kek")` (AES-GCM 256, non-extractable) and `auth = HKDF(w, "comvoip.v1 device-lock auth")` (32 bytes, sent to the home with remote wipe on).
 - `share`: 32 random bytes the home keeps; imported as an AES-GCM 256 key.
 - The wrap: `inner = AES-GCM(kek, K raw)`; without remote wipe the wrap is `inner`, with it `AES-GCM(share, inner)`. The PIN way's wrap failing to open is the wrong-PIN signal when remote wipe is off.
-- The `device` way, for a lock turned off after it was on, and for remote wipe with no PIN or passkey: a stored non-extractable AES-GCM key is `kek`, and `auth` is 32 random bytes kept beside it, so a copy still needs the home's share, which a removal deletes.
+- The `device` way, for a lock turned off after it was on: a stored non-extractable AES-GCM key is `kek`, and `auth` is 32 random bytes kept beside it, so a copy still needs the home's share, which a removal deletes.
 
 ### Stored data (device)
 
@@ -83,20 +83,20 @@ In the `comvoip` database's `kv` store:
 |---|---|---|
 | `key` | the non-extractable storage key | deleted once re-keying ends |
 | `account`, `signing-in` | sealed under `key` | deleted once re-keying ends |
-| `lock` | absent | `{v: 1, generation, ways, idle, server?, pending?, stale?, rekeying?}`, in the clear |
+| `lock` | absent | `{v: 1, generation, ways, idle, server?, stale?, rekeying?}`, in the clear |
 | `account@2`, `signing-in@2` | absent | sealed under `K` |
-| `lock-auths@2` | absent | each way's `auth` and the last failure count seen, sealed under `K` |
+| `lock-auths@2` | absent | each way's `auth` with that way's salt (a proof is used only for the way whose salt it carries), and the last failure count seen, sealed under `K` |
 
 - `ways`: a list of one or two of `{kind: "pin", salt, m, t, p, digits, wrap}` (`digits` true for a PIN, so the screen shows a number pad), `{kind: "passkey", credentialId, salt, wrap}`; or the single `{kind: "device", key, auth, wrap}`.
-- `server` (remote wipe on): `{host, id}` where `id` is 16 random bytes naming the share at the home (each way's `auth` is sent to open it).
-- `stale`: `[{host, id}]`, shares the home may still hold that this device no longer uses.
-- `pending` (a lock change with remote wipe on, under way): `{ways, server}` as above, for the new share. Written before the home stores the new share; made the current lock once it has, in the same IndexedDB transaction that adds the old id to `stale`. Each id in `stale` is deleted at the home (`DELETE`) after the change and at every unlock until the home answers 204, then dropped. The first lock and moving home write `pending` the same way, so a retry reuses the same id and share. A start that finds `pending` tries it first and, on `GONE` from its id, the current lock; whichever opens becomes current, and the other's id goes to `stale`. So a crash at any point leaves the device opening under the lock before the change or after it (R5).
+- `server` (remote wipe on): `{id}` where `id` is 16 random bytes naming the share at the home, the site the app runs on (each way's `auth` is sent to open it). Each PIN or passkey way then also carries `shared`, the IV its wrap was sealed under the share with.
+- `stale`: ids of shares the home may still hold that this device no longer uses.
+- A change with remote wipe on stores the new share first (`PUT` with `keep` naming the current one, so the home holds both), then writes the lock naming it, adding the current id to `stale` in the same transaction. Each id in `stale` is deleted at the home (`DELETE`) after the change and at every opening until the home answers 204, then dropped. A crash before the lock is written leaves the device on the current lock, its share kept; the new row is deleted by the device's next `PUT`. A crash after leaves the device on the new lock, with the old id in `stale` (R5).
 - `generation`: 16 random bytes, new each time `K` changes (only at the first lock); `rekeying`: the old storage key while re-keying is under way.
 - `idle`: minutes, or null for "when the app closes".
 - The history database's `meta` store keeps the same `generation`.
 
 Re-keying, at the first lock only (the old key is non-extractable and can't be wrapped):
-1. Make `K` and the wrap; with remote wipe on, write them as `pending` and store the share at the home (`PUT`).
+1. Make `K` and the wrap; with remote wipe on, store the share at the home (`PUT`) and seal the wrap again under it.
 2. In one transaction: write `lock` with `rekeying` holding the old key and a new `generation`. Then write the history database's `generation`. From here every read tries `K`, then the old key.
 3. Seal `account` and `signing-in` again under `K` as `account@2`, `signing-in@2`.
 4. Seal every kept message again, 500 at a time: a batch is read, opened with the old key (rows that open under `K` are already done), sealed under `K`, and put back in a transaction that writes only rows still holding what was read.
@@ -107,17 +107,17 @@ A start that finds `rekeying` unlocks, writes the history database's `generation
 ### Contracts
 
 **Worker requests** (page to worker; `web/src/protocol.ts`):
-- `init` answers `{account: false}`, `{account: true}`, or `{locked: {pin?: {digits}, passkey?: {credentialId, salt}}, remote: boolean, home}`. A device whose lock is `device` without remote wipe opens without asking, as today.
-- `unlock {pin} | {prf}` answers `{account: true, wrongTries}` (`wrongTries` from the home with remote wipe on, else 0), or fails with code `WRONG` ("That PIN isn't right." and, with remote wipe, "N tries left" once 5 or fewer remain), `GONE` ("This device's data can't be opened. It was removed from your account, or too many wrong PINs were tried."), or `UNREACHABLE` ("Your home server, {home}, can't be reached, and this device needs it to unlock. Try again once you're online.").
-- `lockState` answers `{pin: boolean, passkey: {credentialId, salt} | null, remote, idle}`.
-- `lockSet {current: {pin} | {prf} | null, pin: {pin} | "keep" | null, passkey: {credentialId, salt, prf} | "keep" | null, remote}`: `current` is the R6 proof (null only when the lock is off); `"keep"` keeps that way's wrap; both null turns the lock off. Each `lockSet` with remote wipe on stores a new share and id at the home, so wraps a copy holds under the old share no longer open, and the failure count starts again. Fails with `WRONG`, `UNREACHABLE` as above.
+- `init` answers `{account: false}`, `{account: true}`, or `{locked: {pin?: {digits}, passkey?: {credentialId, salt}, remote?: home}}`. A device whose lock is `device` without remote wipe opens without asking, as today.
+- `unlock {pin} | {prf}` answers `{account: true, wrongTries, totalTries}` (`wrongTries`: those the home counted since this device last opened, and `totalTries`: the home's whole count, both 0 without remote wipe), or fails with code `WRONG` ("That PIN isn't right." and, with remote wipe, "N tries left" once 5 or fewer remain), `GONE` ("This device's data can't be opened. It was removed from your account, or too many wrong PINs were tried."), or `UNREACHABLE` ("Your home server, {home}, can't be reached, and this device needs it to unlock. Try again once you're online.").
+- `lockState` answers `{pin: boolean, passkey: {credentialId, salt} | null, remote, remoteOffered, idle}`; `remoteOffered` is false off the home's own site or signed out.
+- `lockSet {current: {pin} | {prf} | null, pin: {pin} | "keep" | null, passkey: {credentialId, salt, prf} | "keep" | null, remote}`: `current` is the R6 proof (null only when the lock is off); `"keep"` keeps that way's wrap; both null turns the lock off. Each `lockSet` with remote wipe on stores a new share and id at the home, so wraps a copy holds under the old share no longer open, and the failure count starts again. Fails with `WRONG`, `UNREACHABLE` as above, or `AUTH_MISSING` when a kept way's proof isn't known on this device (a lock set before S4 and never opened with that way since).
 - `lockIdle {idle}` changes the idle time alone; it needs no proof, since it only shortens or lengthens when the app locks next.
 - `eraseDevice` deletes both databases and answers once done; the page reloads into sign-in.
 
 **Home server** (`crates/server`; JSON, base64url binary fields):
-- `PUT /v1/account/device-lock` (signed in) `{id, share, auths: [1 or 2 × 32 bytes], keep?: id}` → 204. Stores a row for the session's device key (the same `id` again is the same row) and, in the same transaction, under a lock on the device's rows, deletes every other row of that device except `keep` (the device's current share, while a change is pending). So a device holds at most two rows, and any orphan goes at the next change. 400 `NO_DEVICE` when the session names no device (sessions made before devices were named; signing in again names one). 400 for fields of the wrong length.
+- `PUT /v1/account/device-lock` (signed in) `{id, share, auths: [1 or 2 × 32 bytes], keep?: id}` → 204. Stores a row for the session's device key (the same `id` again is the same row) and, in the same transaction, under a lock on the device's rows, deletes every other row of that device except `keep` (the device's current share, while a change is pending). So a device holds at most two rows, and any orphan goes at the next change. 400 `NOT_PERMITTED` when the session names no device (sessions made before devices were named; signing in again names one). 400 for fields of the wrong length.
 - `DELETE /v1/account/device-lock/{id}` (signed in) → 204, deleting that row if it is the account's; 204 too when there is none, so a repeat is harmless.
-- `POST /v1/device-lock/open` (no session) `{id, auth}` → 200 `{share, failures}` when `auth` matches any of the row's; 403 `WRONG {tries_left}` after counting a failure; the 10th failure deletes the row; 404 `GONE` when no row has that id. Limited to 60 tries an hour per network, past which 429; the per-row count is what bounds guessing. The row's `auth` is stored as SHA-256 and compared in constant time.
+- `POST /v1/device-lock/open` (no session) `{id, auth}` → 200 `{share, failures}` when `auth` matches any of the row's; 403 `WRONG {tries_left}` after counting a failure; the 10th failure deletes the row; 404 `NOT_FOUND` when no row has that id. Limited to 60 tries an hour per network, past which 429; the per-row count is what bounds guessing. The row's `auth` is stored as SHA-256 and compared in constant time.
 - Rows are deleted by: a stored identity document that revokes the row's device (the same transaction that ends that device's sessions); a key change, which deletes every row of the account except the asking session's device's, and moves those (its current and any pending) to the new device key (same transaction as the session update); account deletion (cascade).
 
 Repeats: `PUT` of the same body is the same row, with its count at 0; `open` with the right `auth` changes nothing, so the count holds every wrong try since the lock was last set.
@@ -128,7 +128,7 @@ Repeats: `PUT` of the same body is the same row, with its count at 0; `open` wit
 
 ### Moving home
 
-A device with remote wipe on whose account moved home keeps unlocking at the home named in `lock.server.host`, which keeps its row while it keeps the old account. On the first unlock after `saved.home` differs from that host, the device writes a `pending` lock for a new share at its new home, stores it there, makes it current, and puts the old id (at the old host) in `stale`; a failure leaves the old lock current and the same `pending` to try again on the next unlock.
+Not built. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays while that site keeps the old account. A removal or key change made at a new home reaches only shares the new home keeps: such a device's share stays at the old home until the account there ends (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off, then on at the new home's site, moves it.
 
 ### Dependencies
 
@@ -146,7 +146,7 @@ A device with remote wipe on whose account moved home keeps unlocking at the hom
 | a tab of an older release open | its writes after the lock are ignored | `account@2` key |
 | home down, remote wipe on | "can't be reached" and no access, including kept messages | the setting's text; turning it off needs the home once, or erase |
 | forgotten PIN, lost passkey, 10 wrong tries since the lock was set, the owner's own typos included | "Forgot your PIN?" erases and signs in again; kept messages and an unsaved recovery key lost | R8's warning |
-| session with no device (before S11a) | remote wipe can't be turned on: "Sign in again on this device to use remote wipe." | 400 `NO_DEVICE` |
+| session with no device (before S11a) | remote wipe can't be turned on: "Sign in again on this device to use remote wipe." | 400 `NOT_PERMITTED` |
 
 ### Threats (STRIDE)
 
@@ -175,13 +175,12 @@ The other threads changing `store.ts`, `worker.ts` and `App.tsx` (profiles, meta
 | stale tab writes (R10) | browser test: two pages, lock on in one, the other reloads to the unlock screen |
 | passkey lock (R3) | browser test with the virtual authenticator, which gives PRF output, as the sign-up tests use |
 | share released to a removed device, past 10 tries, after a key change (R4) | server integration tests in `crates/server/tests/accounts.rs` |
-| remote wipe end to end (R4) | browser test: lock with remote wipe, remove the device from a second device, reload: "can't be opened" |
+| remote wipe end to end (R4) | browser test: lock with remote wipe; wrong tries counted at the home, "N tries left" from the 5th, told once at the next unlock; the home's row deleted (as a removal does, which the server tests cover), reload: "can't be opened", then erase |
 | changes need the current unlock (R6) | browser test: `lockSet` with a wrong current PIN is refused and the old PIN still unlocks |
 | "Forgot your PIN?" erases (R8) | browser test: it erases both databases and lands on sign-in |
 | a right unlock doesn't reset the count (R4) | server integration test: 9 wrong, 1 right, 1 wrong → gone |
-| a lock change stranded by a crash (R5) | browser test: with remote wipe on, change the PIN and stop the page right after the home stores the new share (test hook); reload: the new PIN opens and the old row is gone |
-| a lost `DELETE` after a change leaves the old share releasable | browser test: with remote wipe on, change the PIN while the old row's `DELETE` fails; reload: the old row is deleted, and the old id answers `GONE` |
-| moving home rewrap | browser test: a device with remote wipe on whose `saved.home` changes; the new home's `PUT` fails, reload, the old unlock still opens; then it succeeds, the device opens with the new home and the old row is gone |
+| a lost `DELETE` after a change leaves the old share releasable | browser test: turn remote wipe off while the home's `DELETE` fails; the next opening deletes the row |
+| a lock change stranded by a crash (R5) | left to review: the lock is written only after the home answers the `PUT`, which keeps the current share |
 | idle lock (R7) | browser test with the page clock: idle 5 minutes reloads to the unlock screen; not during a call is a read of one condition, left to review |
 | Argon2 cost | a timed run in Chromium, reported under the step |
 
@@ -203,7 +202,7 @@ S2. feat(web): lock this device with a passkey, a PIN beside it optional — del
 
 S3. feat(server): keep device lock shares for remote wipe — delivers R4's server half — proven by integration tests — after none — ~350 lines — way back: unused rows; drop the table
 
-S4. feat(web): remote wipe — delivers R4, the moving-home rule — proven by the remote wipe browser test — after S2, S3 — ~300 lines — way back: turning it off in Settings
+S4. feat(web): remote wipe for a locked device — delivers R4 — proven by the remote wipe browser test — after S2, S3 — ~300 lines — way back: turning it off in Settings
 
 ## Open questions
 

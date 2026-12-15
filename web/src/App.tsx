@@ -647,6 +647,11 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
 
 type LockedInfo = Extract<InitReply, { locked: unknown }>["locked"];
 
+/// From this many wrong tries counted at the home, an unlock offers to
+/// set the lock again; at `MAX_TRIES` the home deletes the share.
+const WARN_TRIES = 5;
+const MAX_TRIES = 10;
+
 /// The screen a locked device opens on: its PIN or passphrase opens it;
 /// "Forgot your PIN?" erases it, after saying what is lost.
 function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
@@ -654,6 +659,16 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [forgot, setForgot] = useState(false);
+  // The home deleted this device's share: nothing here opens again.
+  const [gone, setGone] = useState<string | null>(null);
+  // Opened after wrong tries the home counted: said before going on,
+  // with the proof that opened it to set the lock again.
+  const [warned, setWarned] = useState<{
+    account: boolean;
+    tries: number;
+    total: number;
+    proof: { pin: string } | { prf: string };
+  } | null>(null);
   const passkey = locked.passkey;
   // With a passkey, the PIN is the fallback, shown on request.
   const [withPin, setWithPin] = useState(!passkey);
@@ -661,10 +676,20 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   const noun = locked.pin ? (digits ? "PIN" : "passphrase") : "passkey";
   const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
     client
-      .request<{ account: boolean }>(request)
-      .then((r) => onOpen(r.account))
+      .request<{ account: boolean; wrongTries: number; totalTries: number }>(request)
+      .then((r) => {
+        if (r.wrongTries === 0 && r.totalTries < WARN_TRIES) return onOpen(r.account);
+        setBusy(false);
+        setWarned({
+          account: r.account,
+          tries: r.wrongTries,
+          total: r.totalTries,
+          proof: "pin" in request ? { pin: request.pin } : { prf: request.prf },
+        });
+      })
       .catch((err: Error) => {
-        setError(err.message);
+        if (err instanceof WorkerError && err.code === "GONE") setGone(err.message);
+        else setError(err.message);
         setPin("");
         setBusy(false);
       });
@@ -692,15 +717,33 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
       },
     );
   };
-  if (forgot) {
+  if (warned) {
+    const near = warned.total >= WARN_TRIES;
+    const reset = () => {
+      setBusy(true);
+      setError(null);
+      client
+        .request({
+          op: "lockSet",
+          current: warned.proof,
+          pin: locked.pin ? "keep" : null,
+          passkey: locked.passkey ? "keep" : null,
+        })
+        .then(() => onOpen(warned.account))
+        .catch((err: Error) => {
+          setError(err.message);
+          setBusy(false);
+        });
+    };
     return (
       <Centered>
         <Logo />
-        <h1>Erase this device?</h1>
-        <p className="muted">
-          Without your {noun}, nothing kept on this device can be opened. Erasing it lets you sign in again: your
-          account, friends and servers come back, but messages kept only on this device, and a recovery key you
-          haven't saved, are gone.
+        <h1>Wrong tries on this device</h1>
+        <p role="alert">
+          {warned.tries > 0 &&
+            `${warned.tries} wrong ${warned.tries === 1 ? "try was" : "tries were"} made on this device's lock since it was last opened. If they weren't yours, someone may have a copy of this device: remove it from your account on another device. `}
+          {near &&
+            `Your home server has counted ${warned.total} wrong tries in all; at ${MAX_TRIES}, this device's data can't be opened. If they were yours, set the lock again to start the count again.`}
         </p>
         {error && (
           <p role="alert" className="error">
@@ -708,9 +751,39 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
           </p>
         )}
         <div className="row">
-          <button type="button" onClick={() => setForgot(false)} disabled={busy}>
-            Back
+          <button type="button" className={near ? undefined : "primary"} onClick={() => onOpen(warned.account)} disabled={busy}>
+            Continue
           </button>
+          {near && (
+            <button type="button" className="primary" onClick={reset} disabled={busy}>
+              {busy ? "Setting…" : "Set the lock again"}
+            </button>
+          )}
+        </div>
+      </Centered>
+    );
+  }
+  if (forgot || gone) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>{gone ? "This device's data can't be opened" : "Erase this device?"}</h1>
+        <p className="muted">
+          {gone ?? `Without your ${noun}, nothing kept on this device can be opened.`} Erasing it lets you sign in
+          again: your account, friends and servers come back, but messages kept only on this device, and a recovery key
+          you haven't saved, are gone.
+        </p>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <div className="row">
+          {!gone && (
+            <button type="button" onClick={() => setForgot(false)} disabled={busy}>
+              Back
+            </button>
+          )}
           <button
             type="button"
             className="danger"
@@ -736,6 +809,9 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
     <Centered>
       <Logo />
       <h1>This device is locked</h1>
+      {locked.remote && (
+        <p className="muted">Remote wipe is on: unlocking asks your home server, {locked.remote}.</p>
+      )}
       <div className="stack sign-in">
         {passkey && (
           <button type="button" className="primary" onClick={unlockWithPasskey} disabled={busy}>
@@ -2638,7 +2714,7 @@ function VoiceSettingsSection() {
 function DeviceLock() {
   const [state, setState] = useState<LockState | null>(null);
   const [offered, setOffered] = useState(false);
-  const [mode, setMode] = useState<"pin" | "passkey" | "removePasskey" | "off" | null>(null);
+  const [mode, setMode] = useState<"pin" | "passkey" | "removePasskey" | "remote" | "off" | null>(null);
   const [current, setCurrent] = useState("");
   const [pin, setPin] = useState("");
   const [again, setAgain] = useState("");
@@ -2696,7 +2772,13 @@ function DeviceLock() {
         passkey = null;
       }
       const next = mode === "pin" ? { pin } : mode === "off" ? null : state.pin ? ("keep" as const) : null;
-      await client.request({ op: "lockSet", current: proof, pin: next, passkey });
+      await client.request({
+        op: "lockSet",
+        current: proof,
+        pin: next,
+        passkey,
+        ...(mode === "remote" ? { remote: !state.remote } : {}),
+      });
       await read();
       dispatchEvent(new Event(LOCK_CHANGED));
       close();
@@ -2715,6 +2797,13 @@ function DeviceLock() {
           Use a PIN of at least 6 digits, or a passphrase of at least 8 characters. A passphrase is much harder to
           guess for someone who copies this device's files. If you forget it, this device has to be erased and signed in
           again.
+        </p>
+      )}
+      {mode === "remote" && (
+        <p className="muted">
+          {state.remote
+            ? "This device then unlocks without asking your home server. A copy of its files can be guessed at without limit, at the cost of the PIN's slow check."
+            : "Your home server then keeps a share this device needs to unlock, so a copy of its files opens nothing once this device is removed from your account, and after 10 wrong tries since the lock was set. This device can't unlock while your home server can't be reached."}
         </p>
       )}
       {mode === "passkey" && (
@@ -2776,7 +2865,7 @@ function DeviceLock() {
           Cancel
         </button>
         <button
-          className={mode === "off" || mode === "removePasskey" ? "danger" : "primary"}
+          className={mode === "off" || mode === "removePasskey" || (mode === "remote" && state.remote) ? "danger" : "primary"}
           type="submit"
           disabled={busy || (state.pin && !byPasskey && !current) || (mode === "pin" && (!pin || !again))}
         >
@@ -2784,7 +2873,11 @@ function DeviceLock() {
             ? "Saving…"
             : mode === "off"
               ? "Turn off"
-              : mode === "removePasskey"
+              : mode === "remote"
+                ? state.remote
+                  ? "Turn off remote wipe"
+                  : "Turn on remote wipe"
+                : mode === "removePasskey"
                 ? "Remove"
                 : mode === "passkey"
                   ? locked
@@ -2815,6 +2908,12 @@ function DeviceLock() {
               This device is locked with {ways}. It's asked for each time the app opens, before anything kept here can
               be read.
             </p>
+            {state.remote && (
+              <p className="muted">
+                Remote wipe is on: your home server keeps a share this device needs to unlock, which goes when this device
+                is removed from your account.
+              </p>
+            )}
             <label>
               <span>Lock again after</span>
               <select
@@ -2848,6 +2947,11 @@ function DeviceLock() {
               {!state.passkey && offered && (
                 <button type="button" onClick={() => setMode("passkey")}>
                   Add a passkey…
+                </button>
+              )}
+              {(state.remote || state.remoteOffered) && (
+                <button type="button" onClick={() => setMode("remote")}>
+                  {state.remote ? "Turn off remote wipe…" : "Turn on remote wipe…"}
                 </button>
               )}
               <button type="button" onClick={() => setMode("off")}>

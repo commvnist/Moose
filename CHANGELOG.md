@@ -71,6 +71,16 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   instead of a PIN, or with a PIN beside it as the other way in. One
   passkey prompt unlocks; the passkey is made for this device's lock
   alone, and its secret never leaves the browser.
+- **Remote wipe.** A device locked with a PIN or passkey can also need
+  its home server to unlock (Settings › Lock this device › Turn on
+  remote wipe). Removing the device from your account, or changing your
+  account's keys on another device, then leaves its data unopenable,
+  copies of its files included, and so do 10 wrong tries. From the 5th
+  wrong try the unlock screen says how many are left, and the next
+  unlock says how many wrong tries were made; while the home has counted
+  5 or more, each unlock offers to set the lock again, which starts the
+  count again. Offered on your home server's own site; while the home
+  can't be reached, the device stays locked.
 - **Moderation tools that keep messages end-to-end encrypted.**
   - **Automod:** up to 10 rules in a community's settings, each matching
     words and phrases (with `*` for more letters at either end, and words

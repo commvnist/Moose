@@ -3047,3 +3047,208 @@ async fn an_invite_named_by_its_code_hash_shows_its_community_but_makes_no_accou
     let made = password_register(&http, "bob", "pw", &Person::new(), by_code).await;
     assert_eq!(made.status, 200, "{:?}", made.body);
 }
+
+// -- Remote wipe -------------------------------------------------------------
+
+fn lock_put(id: u8, auths: &[u8], keep: Option<u8>) -> Value {
+    json!({
+        "id": B64.encode([id; 16]),
+        "share": B64.encode([id ^ 0xff; 32]),
+        "auths": auths.iter().map(|a| B64.encode([*a; 32])).collect::<Vec<_>>(),
+        "keep": keep.map(|k| B64.encode([k; 16])),
+    })
+}
+
+async fn lock_open(http: &Http, id: u8, auth: u8) -> HttpReply {
+    http.post(
+        "/v1/device-lock/open",
+        json!({ "id": B64.encode([id; 16]), "auth": B64.encode([auth; 32]) }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_device_s_share_opens_only_for_its_proofs_and_goes_after_ten_wrong_ones() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let laptop = token_of(&password_register(&http, "owner", "pw", &owner, claim(&server)).await);
+    // A session naming no device can't hold a share.
+    let unnamed = token_of(&password_login(&http, "owner", "pw").await);
+    let refused = http
+        .put_as(
+            "/v1/account/device-lock",
+            &unnamed,
+            lock_put(1, &[7, 8], None),
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{:?}", refused.body);
+    let put = http
+        .put_as(
+            "/v1/account/device-lock",
+            &laptop,
+            lock_put(1, &[7, 8], None),
+        )
+        .await;
+    assert_eq!(put.status, 204, "{:?}", put.body);
+
+    // Either proof opens it; a wrong one is counted, and a right one
+    // after doesn't reset the count.
+    let opened = lock_open(&http, 1, 8).await;
+    assert_eq!(opened.status, 200);
+    assert_eq!(opened.body["share"], B64.encode([1 ^ 0xff; 32]));
+    assert_eq!(opened.body["failures"], 0);
+    for left in [9, 8, 7] {
+        let wrong = lock_open(&http, 1, 9).await;
+        assert_eq!(wrong.status, 403);
+        assert_eq!(wrong.body["tries_left"], left);
+    }
+    assert_eq!(lock_open(&http, 1, 7).await.body["failures"], 3);
+    assert_eq!(
+        lock_open(&http, 1, 9).await.body["tries_left"],
+        6,
+        "a right proof doesn't reset the count"
+    );
+    // Stored again (a new lock set), it counts from 0.
+    let again = http
+        .put_as("/v1/account/device-lock", &laptop, lock_put(1, &[7], None))
+        .await;
+    assert_eq!(again.status, 204);
+    assert_eq!(lock_open(&http, 1, 7).await.body["failures"], 0);
+    assert_eq!(
+        lock_open(&http, 1, 8).await.status,
+        403,
+        "the dropped proof no longer opens it"
+    );
+
+    // The tenth wrong proof deletes it.
+    for left in (0..9).rev() {
+        assert_eq!(lock_open(&http, 1, 9).await.body["tries_left"], left);
+    }
+    assert_eq!(lock_open(&http, 1, 7).await.status, 404);
+}
+
+#[tokio::test]
+async fn a_device_s_shares_go_with_the_device_and_with_a_key_change_except_the_asker_s() {
+    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let laptop =
+        token_of(&password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await);
+    let other = token_of(
+        &password_register(&http, "other", "pw", &Person::new(), invite_admission(b"x")).await,
+    );
+    let address = format!("owner@{DOMAIN}");
+    let phone = SigningKey::generate().public();
+    let tablet = SigningKey::generate().public();
+    let named = |device: &PublicKey| {
+        let device = Some(B64.encode(device.as_bytes()));
+        let http = &http;
+        async move { token_of(&password_login_naming(http, "owner", "pw", device).await) }
+    };
+    let phone_token = named(&phone).await;
+    let tablet_token = named(&tablet).await;
+    let put = |token: &str, body: Value| {
+        let (http, token) = (&http, token.to_string());
+        async move {
+            http.put_as("/v1/account/device-lock", &token, body)
+                .await
+                .status
+        }
+    };
+    assert_eq!(put(&phone_token, lock_put(1, &[1], None)).await, 204);
+    assert_eq!(put(&tablet_token, lock_put(2, &[2], None)).await, 204);
+    assert_eq!(put(&laptop, lock_put(3, &[3], None)).await, 204);
+
+    // A change keeps the current share beside the new one, and drops any
+    // other of the device's.
+    assert_eq!(put(&tablet_token, lock_put(4, &[4], Some(2))).await, 204);
+    assert_eq!(lock_open(&http, 2, 2).await.status, 200);
+    assert_eq!(lock_open(&http, 4, 4).await.status, 200);
+    assert_eq!(put(&tablet_token, lock_put(5, &[5], Some(4))).await, 204);
+    assert_eq!(lock_open(&http, 2, 2).await.status, 404);
+    assert_eq!(lock_open(&http, 4, 4).await.status, 200);
+
+    // Another account can't take, change or delete a share it doesn't hold.
+    assert_eq!(put(&other, lock_put(4, &[9], None)).await, 400);
+    let deleted = http
+        .send(
+            http.client
+                .delete(format!(
+                    "{}/v1/account/device-lock/{}",
+                    http.base,
+                    B64.encode([4u8; 16])
+                ))
+                .bearer_auth(&other),
+        )
+        .await;
+    assert_eq!(deleted.status, 204);
+    assert_eq!(lock_open(&http, 4, 4).await.status, 200);
+    // Its own device deletes it.
+    let deleted = http
+        .send(
+            http.client
+                .delete(format!(
+                    "{}/v1/account/device-lock/{}",
+                    http.base,
+                    B64.encode([4u8; 16])
+                ))
+                .bearer_auth(&tablet_token),
+        )
+        .await;
+    assert_eq!(deleted.status, 204);
+    assert_eq!(lock_open(&http, 4, 4).await.status, 404);
+
+    // Removing the phone deletes its share; the others' stay.
+    let listing = document_listing(&owner, &address, 2, &[phone, tablet], &owner.recovery);
+    assert_eq!(put_identity(&http, &laptop, &listing).await.status, 204);
+    let without_phone = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
+        comvoip_core::identity::revoke_device(c, &phone)
+    })
+    .unwrap();
+    assert_eq!(
+        put_identity(&http, &tablet_token, &without_phone)
+            .await
+            .status,
+        204
+    );
+    assert_eq!(lock_open(&http, 1, 1).await.status, 404);
+    assert_eq!(lock_open(&http, 5, 5).await.status, 200);
+    assert_eq!(lock_open(&http, 3, 3).await.status, 200);
+
+    // A key change asked by the laptop deletes every other device's share
+    // and moves the laptop's to its new device key.
+    let new = Person::new();
+    let change = key_change(&owner, &new, &address, &owner.recovery, Some("new pw"));
+    let (finished, _) = rotate(&http, &laptop, &change).await;
+    assert_eq!(finished.status, 204, "{:?}", finished.body);
+    assert_eq!(lock_open(&http, 5, 5).await.status, 404);
+    assert_eq!(lock_open(&http, 3, 3).await.status, 200);
+    let moved: Vec<u8> = sqlx::query_scalar("SELECT device_key FROM device_locks WHERE id = $1")
+        .bind([3u8; 16].as_slice())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(moved, new.device.public().to_vec());
+    // The laptop's next change replaces it under the new device key.
+    assert_eq!(put(&laptop, lock_put(6, &[6], Some(3))).await, 204);
+    assert_eq!(lock_open(&http, 3, 3).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_device_s_share_counts_every_wrong_proof_sent_at_once() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let laptop =
+        token_of(&password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await);
+    let put = http
+        .put_as("/v1/account/device-lock", &laptop, lock_put(1, &[7], None))
+        .await;
+    assert_eq!(put.status, 204, "{:?}", put.body);
+    // 50 wrong proofs at once, within the per-network limit of 60: each is
+    // counted, so only ten are answered before the share goes.
+    let replies = futures_util::future::join_all((0..50).map(|_| lock_open(&http, 1, 9))).await;
+    let wrong = replies.iter().filter(|r| r.status == 403).count();
+    let gone = replies.iter().filter(|r| r.status == 404).count();
+    assert_eq!((wrong, gone), (10, 40));
+}

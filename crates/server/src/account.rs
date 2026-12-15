@@ -865,8 +865,8 @@ async fn create_account(
     if let Some(old) = &replacing {
         // A move back after a key change: the retired key's account takes
         // the current key, the new name and way in, and loses its other
-        // ways in, its vault (sealed under a vault key the change replaced)
-        // and its sessions. Its inbox and contacts follow the rename.
+        // ways in, its vault (sealed under a vault key the change replaced),
+        // its sessions and its devices' remote-wipe shares. Its inbox and contacts follow the rename.
         sqlx::query(
             "UPDATE home_accounts SET name = $2, user_handle = $3, opaque_record = $4, identity_key = $5
              WHERE name = $1",
@@ -882,6 +882,8 @@ async fn create_account(
             "DELETE FROM passkeys WHERE name = $1",
             "DELETE FROM vault_items WHERE name = $1",
             "DELETE FROM account_sessions WHERE name = $1",
+            // Remote-wipe shares of devices the key change retired.
+            "DELETE FROM device_locks WHERE name = $1",
         ] {
             sqlx::query(delete).bind(name).execute(&mut *tx).await?;
         }
@@ -1836,6 +1838,13 @@ pub async fn identity_put(
         .bind(&listed)
         .execute(&mut *tx)
         .await?;
+        // A removed device's shares go, so neither it nor a copy of what
+        // it stores opens again where remote wipe was on.
+        sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key = ANY($2)")
+            .bind(&name)
+            .bind(&revoked)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -2098,6 +2107,23 @@ pub async fn rotate_finish(
     // Sign-ins and key changes under way began with the old credentials.
     sqlx::query("DELETE FROM ceremonies WHERE name = $1")
         .bind(&name)
+        .execute(&mut *tx)
+        .await?;
+    // Every other device's remote-wipe shares go with its sessions; the
+    // asking device's follow it to its new device key.
+    let old_device: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
+            .bind(&asking)
+            .fetch_one(&mut *tx)
+            .await?;
+    sqlx::query("DELETE FROM device_locks WHERE name = $1 AND device_key IS DISTINCT FROM $2")
+        .bind(&name)
+        .bind(&old_device)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE device_locks SET device_key = $2 WHERE name = $1")
+        .bind(&name)
+        .bind(device.to_vec())
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM account_sessions WHERE name = $1 AND token_hash <> $2")

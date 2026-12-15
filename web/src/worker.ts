@@ -102,7 +102,10 @@ import {
 import { takesNaming } from "./threads";
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
+  AuthMissing,
   History,
+  LockGone,
+  RemoteWrong,
   StaleKey,
   Store,
   WrongUnlock,
@@ -117,6 +120,7 @@ import {
   type NewWay,
   type Place,
   type Proof,
+  type Remote,
   type SearchResult,
   type ReadMarks,
   type Saved,
@@ -294,9 +298,87 @@ function newPasskeyWay(given: LockPasskey): NewWay {
   return { secret: lockBytes(given.prf, "answer"), way };
 }
 
+/// Waits this long for the home when unlocking with remote wipe on.
+const LOCK_OPEN_MS = 15_000;
+
+/// The home's side of remote wipe: this site's own server, which keeps
+/// the shares. Opening needs no session; storing and deleting need the
+/// account's.
+function homeLock(): Remote {
+  const signedIn = () => {
+    if (!saved?.token || saved.home !== location.host) {
+      throw new Problem("Remote wipe works only on your home server's own site, signed in.");
+    }
+    return saved.token;
+  };
+  return {
+    async open(id, auth) {
+      let response: Response;
+      try {
+        response = await fetch("/v1/device-lock/open", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id, auth: b64(auth) }),
+          signal: AbortSignal.timeout(LOCK_OPEN_MS),
+        });
+      } catch {
+        throw new Problem(
+          `Your home server, ${location.host}, can't be reached, and this device needs it to unlock. Try again once you're online.`,
+          "UNREACHABLE",
+        );
+      }
+      if (response.status === 403) {
+        const body = (await response.json().catch(() => ({}))) as { tries_left?: number };
+        throw new RemoteWrong(body.tries_left ?? 0);
+      }
+      if (response.status === 404) {
+        // Only the home's own answer means the share is gone; any other
+        // 404 (a proxy, a route) mustn't offer only to erase.
+        const body = (await response.json().catch(() => ({}))) as { code?: string };
+        if (body.code === "NOT_FOUND") throw new LockGone();
+        throw new Problem(`Your home server, ${location.host}, couldn't open the lock. Try again.`);
+      }
+      if (response.status === 429) throw new Problem("Too many tries from your network. Try again later.", "LIMITED");
+      if (!response.ok) throw new Problem(`Your home server, ${location.host}, couldn't open the lock. Try again.`);
+      const body = (await response.json()) as { share: string; failures: number };
+      return { share: new Uint8Array(unb64(body.share)), failures: body.failures };
+    },
+    async put(id, share, auths, keep) {
+      const response = await authed(signedIn(), "PUT", "/v1/account/device-lock", {
+        id,
+        share: b64(share),
+        auths: auths.map(b64),
+        keep,
+      });
+      if (!response.ok) {
+        const body = (await response.json().catch(() => ({}))) as { message?: string };
+        throw new Problem(body.message ?? "Your home server didn't store the lock. Try again.");
+      }
+    },
+    async remove(id) {
+      const response = await authed(signedIn(), "DELETE", `/v1/account/device-lock/${id}`);
+      if (!response.ok) throw new Problem("Your home server didn't delete an old share.");
+    },
+  };
+}
+
+/// What a lock change or check that failed tells the page.
+function lockFailure(error: unknown, proof: Proof | null): never {
+  if (error instanceof WrongUnlock) {
+    throw new Problem(
+      proof?.kind === "pin" && !/tries? left/.test(error.message) ? "That isn't your current PIN or passphrase." : error.message,
+      "WRONG",
+    );
+  }
+  if (error instanceof LockGone) throw new Problem(error.message, "GONE");
+  if (error instanceof AuthMissing) throw new Problem(error.message, "AUTH_MISSING");
+  return staleThrows(error);
+}
+
 /// How a locked device opens, as the page is told.
 function lockedWays(info: LockInfo): LockedWays {
   return {
+    ...(info.remote ? { remote: location.host } : {}),
     ...(info.pin ? { pin: info.pin } : {}),
     ...(info.passkey ? { passkey: { credentialId: info.passkey.credentialId, salt: b64(info.passkey.salt) } } : {}),
   };
@@ -5566,6 +5648,12 @@ async function openAccount(): Promise<{ account: boolean }> {
   }
   saved = upgrade(raw, location.host);
   if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
+  // Shares a lock change left at the home go once it is reached.
+  if (store.isRemote() || store.hasStale()) {
+    void store
+      .dropStale(homeLock())
+      .catch((error: unknown) => console.error("comvoip: old device-lock shares not dropped:", error));
+  }
   await persist();
   active = saved.home;
   whoAmI(saved);
@@ -5629,13 +5717,18 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "unlock": {
       if (!store || !store.locked()) throw new Problem("This device isn't locked.");
+      let failures = 0;
+      let total = 0;
       try {
-        if (await store.unlock(lockProof(store, request), KEEP_HISTORY)) lockChannel.postMessage("locked");
+        const opened = await store.unlock(lockProof(store, request), KEEP_HISTORY, homeLock());
+        if (opened.rekeyed) lockChannel.postMessage("locked");
+        ({ failures, total } = opened);
       } catch (error) {
         if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
+        if (error instanceof LockGone) throw new Problem(error.message, "GONE");
         throw error;
       }
-      return openAccount();
+      return { ...(await openAccount()), wrongTries: failures, totalTries: total };
     }
     case "lockState": {
       const passkey = store?.passkeyWay();
@@ -5643,6 +5736,8 @@ async function serve(request: Request): Promise<unknown> {
         pin: !!store?.hasPin(),
         passkey: passkey ? { credentialId: passkey.credentialId, salt: b64(passkey.salt) } : null,
         idle: store?.idle() ?? null,
+        remote: !!store?.isRemote(),
+        remoteOffered: !!saved?.token && saved.home === location.host,
       } satisfies LockState;
     }
     case "lockIdle":
@@ -5660,13 +5755,12 @@ async function serve(request: Request): Promise<unknown> {
       const pin = request.pin && request.pin !== "keep" ? newPinWay(request.pin.pin) : request.pin;
       const passkey = request.passkey && request.passkey !== "keep" ? newPasskeyWay(request.passkey) : request.passkey;
       const firstLock = !store.isLockSet();
+      // Remote wipe stays as it is unless asked, and goes with the lock.
+      const remote = (request.remote ?? store.isRemote()) && !!(pin || passkey);
       try {
-        await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY);
+        await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
       } catch (error) {
-        if (error instanceof WrongUnlock) {
-          throw new Problem(proof?.kind === "pin" ? "That isn't your current PIN or passphrase." : error.message, "WRONG");
-        }
-        staleThrows(error);
+        lockFailure(error, proof);
       }
       // Other tabs reload, so none keeps offering what this one changed.
       lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
@@ -5674,13 +5768,11 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "lockCheck": {
       if (!store) throw new Problem("Make an account first.");
+      const proof = lockProof(store, request.current);
       try {
-        await store.check(lockProof(store, request.current));
+        await store.check(proof, homeLock());
       } catch (error) {
-        if (error instanceof WrongUnlock) {
-          throw new Problem("prf" in request.current ? error.message : "That isn't your current PIN or passphrase.", "WRONG");
-        }
-        throw error;
+        lockFailure(error, proof);
       }
       return null;
     }
