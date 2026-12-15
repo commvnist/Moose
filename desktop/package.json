@@ -12,6 +12,7 @@
     "web": "cd ../web && npm run wasm && VITE_COMVOIP_PACKAGED=1 npx --no-install vite build --outDir ../desktop/web --emptyOutDir",
     "start": "electron .",
     "check": "tsc -p .",
+    "icons": "node scripts/icons.mjs",
     "test": "node --test tests/*.test.js && playwright test --trace off",
     "dist": "npm run web && electron-builder"
   },

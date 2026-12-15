@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One-colour form of ic_launcher_foreground for themed icons: the launcher
+     uses only its alpha, so the voice bars are cut out of the bubble (the
+     bars' round-capped strokes drawn as holes) rather than painted on it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <group
+        android:pivotX="24"
+        android:pivotY="25.25"
+        android:scaleX="0.8"
+        android:scaleY="0.8"
+        android:translateY="-1.25">
+        <path
+            android:fillColor="#FFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M15,13h18a5,5 0,0 1,5 5v9a5,5 0,0 1,-5 5H23l-7,5.5V32h-1a5,5 0,0 1,-5 -5v-9a5,5 0,0 1,5 -5z M16.9,22.5a1.1,1.1 0,0 1,2.2 0v2a1.1,1.1 0,0 1,-2.2 0z M20.9,19.5a1.1,1.1 0,0 1,2.2 0v8a1.1,1.1 0,0 1,-2.2 0z M24.9,18a1.1,1.1 0,0 1,2.2 0v11a1.1,1.1 0,0 1,-2.2 0z M28.9,21a1.1,1.1 0,0 1,2.2 0v5a1.1,1.1 0,0 1,-2.2 0z" />
+    </group>
+</vector>

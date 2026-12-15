@@ -1,14 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The ComVOIP logo's speech bubble (web/src/App.tsx `Logo`), centred in
-     the adaptive icon's safe zone. -->
+<!-- The ComVOIP logo's speech bubble and voice bars (web/public/favicon.svg),
+     scaled to 0.8 and centred so the whole bubble sits inside the adaptive
+     icon's 66dp safe zone under any launcher mask. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="48"
     android:viewportHeight="48">
-    <group android:translateY="-4.5">
+    <group
+        android:pivotX="24"
+        android:pivotY="25.25"
+        android:scaleX="0.8"
+        android:scaleY="0.8"
+        android:translateY="-1.25">
         <path
             android:fillColor="#FFFFFF"
-            android:pathData="M14,18h20a4,4 0,0 1,4 4v8a4,4 0,0 1,-4 4H22l-6,5v-5h-2a4,4 0,0 1,-4 -4v-8a4,4 0,0 1,4 -4z" />
+            android:pathData="M15,13h18a5,5 0,0 1,5 5v9a5,5 0,0 1,-5 5H23l-7,5.5V32h-1a5,5 0,0 1,-5 -5v-9a5,5 0,0 1,5 -5z" />
+        <path
+            android:pathData="M18,22.5v2M22,19.5v8M26,18v11M30,21v5"
+            android:strokeColor="#4F4FCF"
+            android:strokeWidth="2.2"
+            android:strokeLineCap="round" />
     </group>
 </vector>
