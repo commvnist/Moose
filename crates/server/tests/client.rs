@@ -7628,6 +7628,13 @@ async fn sealed_texts(server: &TestServer) -> i64 {
         .unwrap()
 }
 
+async fn signed_texts(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device <> '' AND NOT control")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn texts_go_sealed_paid_with_tokens_and_readers_still_see_who_sent_them() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
@@ -7681,7 +7688,9 @@ async fn a_text_whose_tokens_went_stale_is_paid_again_and_sent_once() {
 
     // An entry that may narrow rights lands on the server before her
     // device hears of it: the tokens it holds are stale there. Refused
-    // STALE_TOKEN, the text is paid with new tokens and stored once.
+    // STALE_TOKEN, new tokens are fetched, but they carry rights her
+    // replay hasn't reached, so the text goes signed in, stored once.
+    let signed_before = signed_texts(&server).await;
     let next = alice_peer.engine.community().unwrap().head_sequence + 1;
     alice_peer.double.hide_from = Some(next);
     owner_peer.engine.change(
@@ -7703,16 +7712,17 @@ async fn a_text_whose_tokens_went_stale_is_paid_again_and_sent_once() {
     .await;
     owner_peer.text(general, "after the change").await;
     assert_eq!(alice_peer.double.token_fetches, fetches + 1);
-    assert_eq!(sealed_texts(&server).await, 2);
-    // Her device hears of the entry: the tokens it was given since stay
-    // good, and no fetch follows.
+    assert_eq!(sealed_texts(&server).await, 1);
+    assert_eq!(signed_texts(&server).await, signed_before + 1);
+    // Her device hears of the entry: the tokens it was given since are
+    // spent now, and no fetch follows.
     alice_peer.double.hide_from = None;
     owner_peer.send(general, "the head moved").await;
     alongside(&mut owner_peer, alice_peer.text(general, "the head moved")).await;
     alice_peer.at_head(next).await;
     alice_peer.send(general, "caught up").await;
     assert_eq!(alice_peer.double.token_fetches, fetches + 1);
-    assert_eq!(sealed_texts(&server).await, 3);
+    assert_eq!(sealed_texts(&server).await, 2);
 }
 
 #[tokio::test]
