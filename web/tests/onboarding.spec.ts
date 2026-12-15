@@ -1721,7 +1721,19 @@ test.describe.serial("a community from its setup link", () => {
     await second.getByLabel("Group name").fill("Second group");
     await second.getByLabel("Bea").check();
     await second.getByRole("button", { name: "Start group" }).click();
-    await expect(beaChats.getByRole("button", { name: /^Second group/ })).toBeVisible({ timeout: 60_000 });
+    // The invite carries no name (Bea's home would read it): Bea learns it
+    // from the first message she can open, sent once she has joined.
+    const secondBox = erin.getByRole("textbox", { name: "Message Second group" });
+    await expect
+      .poll(
+        async () => {
+          await secondBox.fill("hello, group");
+          await secondBox.press("Enter");
+          return beaChats.getByRole("button", { name: /^Second group/ }).isVisible();
+        },
+        { timeout: 90_000, intervals: [5_000] },
+      )
+      .toBe(true);
     await bea.reload();
     await beaRail.getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
     await beaChats.getByRole("button", { name: "Friends" }).click();
@@ -2996,11 +3008,20 @@ test.describe.serial("a community from its setup link", () => {
       await expect(mossTalk).toHaveCount(0, { timeout: 30_000 });
       const chatsOf = (page: Page) => page.getByRole("navigation", { name: "Conversations" });
       await toHome(fay);
-      await expect(chatsOf(fay).getByRole("button", { name: /^Moss talk/ })).toBeVisible({ timeout: 60_000 });
-      await uma.getByRole("textbox", { name: "Message Moss talk" }).fill("moss before the move");
-      await uma.getByRole("textbox", { name: "Message Moss talk" }).press("Enter");
+      // The invite carries no name: Fay learns it from the first message
+      // she can open, sent once she has joined.
+      await expect
+        .poll(
+          async () => {
+            await uma.getByRole("textbox", { name: "Message Moss talk" }).fill("moss before the move");
+            await uma.getByRole("textbox", { name: "Message Moss talk" }).press("Enter");
+            return chatsOf(fay).getByRole("button", { name: /^Moss talk/ }).isVisible();
+          },
+          { timeout: 90_000, intervals: [5_000] },
+        )
+        .toBe(true);
       await chatsOf(fay).getByRole("button", { name: /^Moss talk/ }).click();
-      await expect(fay.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move")).toBeVisible({
+      await expect(fay.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move").first()).toBeVisible({
         timeout: 30_000,
       });
       // Gus writes in their direct conversation, on her home.
@@ -3074,7 +3095,7 @@ test.describe.serial("a community from its setup link", () => {
       // It reads Moss talk there, so keeps what it read.
       await toHome(laptop);
       await chatsOf(laptop).getByRole("button", { name: /^Moss talk/ }).click({ timeout: 60_000 });
-      await expect(laptop.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move")).toBeVisible({
+      await expect(laptop.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move").first()).toBeVisible({
         timeout: 60_000,
       });
 
@@ -3097,7 +3118,7 @@ test.describe.serial("a community from its setup link", () => {
       // home with the same friends.
       await toHome(moving);
       await chatsOf(moving).getByRole("button", { name: /^Moss talk/ }).click({ timeout: 60_000 });
-      await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move")).toBeVisible({
+      await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move").first()).toBeVisible({
         timeout: 30_000,
       });
       const reconnecting = moving.getByText(/^(Offline\. Reconnecting…|Connecting…)$/);
@@ -3122,7 +3143,17 @@ test.describe.serial("a community from its setup link", () => {
         timeout: 60_000,
       });
       await expect(gone).toHaveCount(0);
-      await expect(chatsOf(fay).getByRole("button", { name: /^Moss talk/ })).toHaveCount(2, { timeout: 60_000 });
+      // Fay learns the new group's name from its first message she opens.
+      await expect
+        .poll(
+          async () => {
+            await moving.getByRole("textbox", { name: "Message Moss talk" }).fill("moss, started again");
+            await moving.getByRole("textbox", { name: "Message Moss talk" }).press("Enter");
+            return chatsOf(fay).getByRole("button", { name: /^Moss talk/ }).count();
+          },
+          { timeout: 90_000, intervals: [5_000] },
+        )
+        .toBe(2);
       // The old group stays listed, read-only, with what this device kept
       // of it, across a reload too.
       const oldMoss = `${domainM}:${portM}/${execFileSync("psql", [databaseUrl(dbM), "-tAc", "SELECT id FROM spaces WHERE kind = 2"]).toString().trim()}`;
@@ -3133,7 +3164,7 @@ test.describe.serial("a community from its setup link", () => {
           await toHome(moving);
         }
         await chatsOf(moving).getByRole("button", { name: /^Moss talk, replaced/ }).click({ timeout: 60_000 });
-        await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move")).toBeVisible({
+        await expect(moving.getByRole("log", { name: "Messages in Moss talk" }).getByText("moss before the move").first()).toBeVisible({
           timeout: 30_000,
         });
         await expect(replaced).toBeVisible();
@@ -3198,9 +3229,17 @@ test.describe.serial("a community from its setup link", () => {
       await group.getByLabel("Uma").check();
       await group.getByRole("button", { name: "Start group" }).click();
       await expect(group).toHaveCount(0, { timeout: 30_000 });
-      await expect(moving.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Moving day/ })).toBeVisible({
-        timeout: 60_000,
-      });
+      // Uma learns its name from its first message she opens.
+      await expect
+        .poll(
+          async () => {
+            await fay.getByRole("textbox", { name: "Message Moving day" }).fill("welcome to your new home");
+            await fay.getByRole("textbox", { name: "Message Moving day" }).press("Enter");
+            return moving.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Moving day/ }).isVisible();
+          },
+          { timeout: 90_000, intervals: [5_000] },
+        )
+        .toBe(true);
       await context.close();
       await fay.context().close();
       await gus.context().close();
@@ -5198,8 +5237,11 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ben.goto(invite);
     await ben.getByLabel("What should people call you?").fill("Ben");
     await ben.getByRole("button", { name: "Use a passkey instead" }).click();
+    // A first message brings the channels' sealed names to whoever joins.
+    await send(ada, "welcome to the garden");
+    await expect(log(ada).getByText("welcome to the garden")).toBeVisible({ timeout: 30_000 });
     await ben.getByRole("button", { name: "Join Garden club" }).click();
-    await expect(log(ben).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    await expect(log(ben).getByText("welcome to the garden")).toBeVisible({ timeout: 60_000 });
 
     // Ada adds a rule and turns slow mode on in #general.
     await ada.getByRole("button", { name: "Community settings" }).click();

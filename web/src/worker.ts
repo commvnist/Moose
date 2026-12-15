@@ -2364,9 +2364,11 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         root,
         inviteCode: invite.code,
         kind: entry?.kind ?? "direct",
-        // The name stays out: the invitee's home server would read it. The
-        // invitee learns it from the log once a message brings its key.
-        name: "",
+        // A group's name stays out (the invitee's home server would read
+        // it), as the placeholder every app takes: the invitee learns it
+        // from the log once a message brings its key. A direct
+        // conversation's is the same word for everyone.
+        name: entry?.kind === "group" ? SEALED_PLACEHOLDERS[0] : (entry?.name ?? ""),
       });
     }
     kept.invites = kept.invites.filter((i) => !ready.includes(i));
@@ -2451,7 +2453,7 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
   if (!saved.spaces[key]) {
     const intent = { join: { inviteCode: invite.inviteCode }, root: invite.root };
     saved.spaces[key] = { snapshot: null, intent: JSON.stringify(intent), invites: [] };
-    listConversation({ conversation: key, host, space, kind, name: String(invite.name ?? ""), root: String(invite.root) });
+    listConversation({ conversation: key, host, space, kind, name: listedName(invite.name), root: String(invite.root) });
   }
   if (kind === "direct") setFriend(from.identity, { dm: key });
   void persist();
@@ -2461,6 +2463,13 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
 /// What a log shows for a name sealed under a key this device lacks
 /// (comvoip-core `names`).
 const SEALED_PLACEHOLDERS = ["…", "⋯"];
+
+/// The name an invite gives a conversation: none for a sealed placeholder,
+/// so its title comes from its members until the log's name opens.
+function listedName(name: unknown): string {
+  const text = String(name ?? "");
+  return SEALED_PLACEHOLDERS.includes(text) ? "" : text;
+}
 
 /// The title a conversation is shown by: the friend's name for a direct
 /// one, else its name or its members'.
