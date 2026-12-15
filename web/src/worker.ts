@@ -798,10 +798,12 @@ async function callServerRoundTrip(origin: string, domain: string): Promise<numb
 }
 
 /// The server whose LiveKit `channel`'s call at `where` should use, by
-/// this device's round trips: the conversation's host, or the home of its
-/// members that serves every one of them and answers sooner by more than
-/// the margin. A call under way, or a community's, stays with its host,
-/// which names the server it already uses.
+/// this device's round trips: the conversation's host, or the one
+/// answering sooner by more than the margin of the homes of its members
+/// that serve every one of them and the host's network peers (as it last
+/// listed them) that its log names to keep copies. A call under way, or a
+/// community's, stays with its host, which names the server it already
+/// uses.
 async function chooseCallServer(where: string, channel: number): Promise<string> {
   const space = where.includes("/") ? findSpace(where) : null;
   const host = space ? hubOf(space).host : where;
@@ -819,6 +821,11 @@ async function chooseCallServer(where: string, channel: number): Promise<string>
   };
   const homes = new Set(members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== hub));
   const candidates = [...homes].filter((home) => members.every((m) => serves(home, m)));
+  // A peer redeems the host's tickets for anyone, so it needn't serve them.
+  const keepers = view.community.replicaServers;
+  for (const peer of networkOf(host)) {
+    if (peer !== hub && keepers.includes(peer) && !candidates.includes(peer)) candidates.push(peer);
+  }
   if (candidates.length === 0) return hub;
   const [atHub, ...elsewhere] = await Promise.all([
     callServerRoundTrip(originOf(host), hub),

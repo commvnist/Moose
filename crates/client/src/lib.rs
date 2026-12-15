@@ -7894,8 +7894,23 @@ mod tests {
                 kind: pb::SpaceKind::Group.into(),
             }),
         );
+        let (mut conversation, founded) = Community::found(&found).unwrap();
+        // Ann names keep.example to keep copies of it.
+        conversation
+            .apply(&sign_entry(
+                &ann,
+                1,
+                Some(founded.hash),
+                2,
+                Change::ReplicaSet(pb::ReplicaSet {
+                    add: vec!["keep.example".into()],
+                    remove: vec![],
+                    homes: pb::ReplicaHomes::On.into(),
+                }),
+            ))
+            .unwrap();
         let mut e = engine();
-        e.community = Some(Community::found(&found).unwrap().0);
+        e.community = Some(conversation);
         let mut issue = |via: &str| {
             e.calls.entry(2).or_default();
             e.call_answered(
@@ -7916,6 +7931,11 @@ mod tests {
         let sent = issue("near.example");
         assert!(
             matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "near.example"),
+            "{sent:?}"
+        );
+        let sent = issue("keep.example");
+        assert!(
+            matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "keep.example"),
             "{sent:?}"
         );
     }

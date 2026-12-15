@@ -30,7 +30,13 @@ fn host(domain: &str) -> Host {
 /// so `b` is in it, `c` (not listed) and `d` (its card doesn't name it)
 /// aren't.
 async fn network() -> Vec<TestServer> {
+    network_with(|_| {}).await
+}
+
+/// As [`network`], each server further set by `more`.
+async fn network_with(more: impl Fn(&mut Config)) -> Vec<TestServer> {
     servers_each(&[A, B, C, D], |i, started, config| {
+        more(config);
         config.network_every = Duration::from_millis(500);
         config.network = match i {
             0 => Some(NetworkConfig::Keep([host(B), host(D)].into())),
@@ -365,4 +371,159 @@ async fn a_server_named_outside_the_network_reads_nothing_once_removed() {
     read("while named").await;
     name_servers(&mut client, &alice, &[], &[E]).await;
     read("once removed").await;
+}
+
+/// Asks `server`'s hub-side connection `client` for `channel`'s call,
+/// naming `via` as the server it would rather use.
+async fn join_call(client: &mut Client, channel: u64, via: &str) -> Reply {
+    client
+        .request(Request::JoinVoice(pb::JoinVoice {
+            channel,
+            via: via.into(),
+        }))
+        .await
+        .unwrap()
+}
+
+/// Presents `ticket` at `via` as `person`'s device would: the status and
+/// the JSON answer.
+async fn redeem(
+    via: &TestServer,
+    person: &Person,
+    document: Signed,
+    ticket: Signed,
+) -> (u16, serde_json::Value) {
+    let presentation = person.device.sign(
+        Purpose::TicketPresentation,
+        pb::TicketPresentation {
+            ticket: Some(ticket),
+            via: via.app.config.domain.to_string(),
+            time: now(),
+            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+        }
+        .encode_to_vec(),
+    );
+    let body = pb::RedeemTicket {
+        presentation: Some(presentation),
+        identity_document: Some(document),
+    }
+    .encode_to_vec();
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/calls/ticket", via.addr))
+        .header("content-type", "application/x-protobuf")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+/// Federated calls on, with a LiveKit whose tokens are only signed: no
+/// LiveKit need run.
+fn holds_calls(c: &mut Config) {
+    c.federated_calls = true;
+    c.livekit = Some(comvoip_server::config::LiveKitConfig {
+        public_url: format!("ws://{}.livekit.invalid", c.domain),
+        api_url: "http://127.0.0.1:9".into(),
+        api_key: "comvoip".into(),
+        api_secret: "a-test-secret-of-at-least-32-chars".into(),
+    });
+}
+
+/// R5's network branch: a conversation's call runs on a network peer its
+/// members named to keep copies, which redeems the hub's ticket for a
+/// caller it has no account or membership for; a server outside the
+/// hub's network is never named, and refuses a ticket the hub signed for
+/// it.
+#[tokio::test]
+async fn a_call_runs_on_a_network_peer_named_to_keep_copies_and_nowhere_outside_the_network() {
+    let all = network_with(holds_calls).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let (space, alice, mut client) = conversation(a).await;
+    let document = alice.document_at("alice@a.example", 1);
+    let call = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "call".into(),
+        ..Default::default()
+    });
+    let entry = client.entry(&alice.identity, call).await;
+    let channel = client.submit(entry).await.unwrap().sequence;
+
+    // Named by no one, b isn't taken, whatever network it shares.
+    let Reply::VoiceToken(_) = join_call(&mut client, channel, B).await else {
+        panic!("a server no member named held the call");
+    };
+    name_servers(&mut client, &alice, &[B, C], &[]).await;
+
+    // c, named but outside a's network, isn't taken either.
+    let Reply::VoiceToken(_) = join_call(&mut client, channel, C).await else {
+        panic!("a server outside the hub's network held the call");
+    };
+    // A ticket the hub signs for c anyway is refused there.
+    let for_c = a.app.server.sign(
+        Purpose::CallTicket,
+        pb::CallTicket {
+            issuer: A.into(),
+            via: C.into(),
+            space,
+            channel,
+            identity: alice.id().to_vec(),
+            device: alice.device.public().to_vec(),
+            publish: vec!["microphone".into()],
+            expires: now() + 60,
+        }
+        .encode_to_vec(),
+    );
+    let (status, answer) = redeem(c, &alice, document.clone(), for_c).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_NOT_SERVED")),
+        "{answer}"
+    );
+
+    // b, a network peer named to keep copies, holds it.
+    let Reply::CallTicket(issued) = join_call(&mut client, channel, B).await else {
+        panic!("the network peer wasn't named to hold the call");
+    };
+    assert_eq!(issued.via, B);
+    let (status, token) = redeem(b, &alice, document, issued.ticket.unwrap()).await;
+    assert_eq!(status, 200, "{token}");
+    assert_eq!(token["room"], format!("{A}/{space}/{channel}").as_str());
+}
+
+/// A ticket naming a network peer as its issuer but signed by someone
+/// else is refused before anything it carries is kept: the identity
+/// document of a stranger it presents is never stored.
+#[tokio::test]
+async fn a_ticket_its_issuer_did_not_sign_stores_nothing() {
+    let all = network_with(holds_calls).await;
+    let b = &all[1];
+    let stranger = Person::new();
+    let forged = stranger.identity.sign(
+        Purpose::CallTicket,
+        pb::CallTicket {
+            issuer: A.into(),
+            via: B.into(),
+            space: 1,
+            channel: 1,
+            identity: stranger.id().to_vec(),
+            device: stranger.device.public().to_vec(),
+            publish: vec!["microphone".into()],
+            expires: now() + 60,
+        }
+        .encode_to_vec(),
+    );
+    let document = stranger.document_at("stranger@e.example", 1);
+    let (status, answer) = redeem(b, &stranger, document, forged).await;
+    let stored: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identities WHERE identity_key = $1)")
+            .bind(stranger.id().as_bytes().as_slice())
+            .fetch_one(&b.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (status, answer["code"].as_str(), stored),
+        (403, Some("TICKET_FORGED"), false),
+        "{answer}"
+    );
 }

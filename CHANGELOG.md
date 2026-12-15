@@ -160,6 +160,14 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   verified person's keys change, their conversation says so; for someone
   verified, the mark goes and sending there waits until the notice is
   read.
+- **Calls on a network's servers.** A conversation that keeps copies on
+  its server's network (the "Keep copies on …'s network" switch) can run
+  its call on one of those servers when it answers its callers sooner
+  than the server hosting the conversation, as it can on a member's home
+  server. A server runs such calls for a server in its network that
+  vouches for the caller, whether or not the caller has an account there.
+  Operators can turn calls for other servers off with
+  `COMVOIP_FEDERATED_CALLS=false`.
 
 ### Security
 
