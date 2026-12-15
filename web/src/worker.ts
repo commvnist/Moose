@@ -11,6 +11,7 @@ import init, {
   lock_pin_secret,
   attachment_keys,
   attachment_fetch_len,
+  open_community_name,
   attachment_sealed_len,
   bot_card,
   PasswordLogin,
@@ -5089,23 +5090,32 @@ async function vaultItems(token: string): Promise<{ item: string; ciphertext: st
 
 // -- Making an account ------------------------------------------------------
 
+/// 32 bytes in unpadded base64url: 43 characters, the last of which
+/// leaves its two spare bits zero.
+const KEY32 = /^[\w-]{42}[AEIMQUYcgkosw048]$/;
+
 /// An invite link's secret: its code, then after a dot the community's
 /// root (its founding entry's hash), which links made before roots were
-/// pinned don't carry. A root is 32 bytes in unpadded base64url: 43
-/// characters, the last of which leaves its two spare bits zero.
-function splitInvite(secret: string): { code: string; root: string | null } {
-  const [code, root, ...rest] = secret.split(".");
-  if (!code || rest.length > 0 || (root !== undefined && !/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(root))) {
+/// pinned don't carry, then after another dot the key its names are
+/// sealed with, which links carry from the next release on.
+function splitInvite(secret: string): { code: string; root: string | null; names: string | null } {
+  const [code, root, names, ...rest] = secret.split(".");
+  if (
+    !code ||
+    rest.length > 0 ||
+    (root !== undefined && !KEY32.test(root)) ||
+    (names !== undefined && !KEY32.test(names))
+  ) {
     throw new Problem("That invite link is incomplete. Copy the whole link and try again.");
   }
-  return { code, root: root ?? null };
+  return { code, root: root ?? null, names: names ?? null };
 }
 
 /// The intent that joins with `secret`, pinned to its root when it names
-/// one.
+/// one, offering its names key when it carries one.
 function joinIntent(secret: string) {
-  const { code, root } = splitInvite(secret);
-  return { join: { inviteCode: code }, ...(root ? { root } : {}) };
+  const { code, root, names } = splitInvite(secret);
+  return { join: { inviteCode: code }, ...(root ? { root } : {}), ...(names ? { names } : {}) };
 }
 
 /// What admits an account named `name` here: a move's proof is signed
@@ -5868,13 +5878,18 @@ async function serve(request: Request): Promise<unknown> {
     case "preview": {
       const host = request.host ? parseHost(request.host) : location.host;
       if (!host) throw new Problem("That isn't an invite link.");
-      return api(
+      const { code, names } = splitInvite(request.inviteCode);
+      const preview = (await api(
         `${originOf(host)}/v1/invite`,
         // The code, not its hash: servers before this release know an
         // invite only by its code, and its own server holds it anyway.
-        { invite_code: splitInvite(request.inviteCode).code },
+        { invite_code: code },
         `${serverName(host)} can't be reached right now. Check the link, or try again later.`,
-      );
+      )) as { name: string; member_count: number; sealed_name?: string };
+      // A sealed name shows only when the link carries the key it opens
+      // with; otherwise the server's placeholder stays.
+      const opened = names && preview.sealed_name ? open_community_name(names, preview.sealed_name) : undefined;
+      return { name: opened ?? preview.name, member_count: preview.member_count };
     }
     case "join": {
       if (!saved) throw new Problem("Make an account first.");

@@ -699,6 +699,8 @@ impl Client {
 /// The founding entry of a conversation of `kind`.
 pub fn found_conversation(owner: &Person, kind: pb::SpaceKind) -> Signed {
     let change = Change::Found(pb::Found {
+        names_key_id: Default::default(),
+        sealed_name: Default::default(),
         name: "Chat".into(),
         owner_document: Some(owner.document(1, vec![])),
         kind: kind.into(),

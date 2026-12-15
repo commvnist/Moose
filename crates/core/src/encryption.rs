@@ -615,6 +615,8 @@ pub struct Device {
     certificate: Signed,
     identity: PublicKey,
     verified: Verified,
+    /// The names key every sealed body carries, once set.
+    names_key: Option<crate::names::NamesKey>,
 }
 
 impl Device {
@@ -630,7 +632,13 @@ impl Device {
             certificate,
             identity,
             verified: Verified::default(),
+            names_key: None,
         })
+    }
+
+    /// Carries `key`, the log's names key, in every body sealed from now on.
+    pub fn carry_names_key(&mut self, key: crate::names::NamesKey) {
+        self.names_key = Some(key);
     }
 
     pub fn identity(&self) -> PublicKey {
@@ -1084,6 +1092,7 @@ impl Device {
             content: Some(content),
             gossip,
             nonce: nonce.to_vec(),
+            names_key: self.names_key.map(|k| k.to_vec()).unwrap_or_default(),
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
@@ -1492,6 +1501,8 @@ pub struct Opened {
     pub body_id: [u8; 32],
     /// The body's nonce, which every try of one send shares.
     pub nonce: Vec<u8>,
+    /// The names key the sender's body carried, if 32 bytes.
+    pub names_key: Option<crate::names::NamesKey>,
 }
 
 /// How a later message names message `nonce` of `identity`, so that a
@@ -1870,6 +1881,7 @@ impl Group {
             id,
             body_id: checked.body_id,
             nonce: checked.nonce,
+            names_key: checked.names_key,
         })
     }
 
@@ -1924,6 +1936,8 @@ pub struct VerifiedSealed {
     pub body_id: [u8; 32],
     /// The body's nonce, which every try of one send shares.
     pub nonce: Vec<u8>,
+    /// The log's names key, where the sender's device carried it.
+    pub names_key: Option<crate::names::NamesKey>,
 }
 
 /// Checks a message's `Sealed` (its plaintext) on its own: the device
@@ -1955,6 +1969,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         gossip: body.gossip,
         body_id,
         nonce: body.nonce,
+        names_key: body.names_key.as_slice().try_into().ok(),
     })
 }
 

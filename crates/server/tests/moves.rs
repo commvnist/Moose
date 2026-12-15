@@ -48,6 +48,8 @@ async fn conversation_with(a: &TestServer, bob: Person) -> Conversation {
         None,
         now(),
         Change::Found(pb::Found {
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
             name: "Chat".into(),
             owner_document: Some(alice.document_at("alice@a.example", 1)),
             kind: pb::SpaceKind::Direct.into(),

@@ -40,6 +40,10 @@ message SealedBody {
   // accepted, so readers learn of changes the server might hide.
   Signed gossip = 5;
   bytes nonce = 6; // 16 random bytes: tells two identical sends apart
+  // The log's names key (comvoip-core `names`), so another device of a
+  // reader, or a member who joined without it, learns it. Taken only when
+  // the log names its id.
+  bytes names_key = 30;
 }
 
 message Content {

@@ -33,6 +33,7 @@ use comvoip_core::encryption::{
     Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
 };
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
+use comvoip_core::names::{self, NamesKey};
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::COMMIT_PART_BYTES;
 use comvoip_proto::Message as _;
@@ -995,6 +996,11 @@ pub struct Engine {
     /// starts anywhere else is serving another community, and nothing of
     /// it is taken.
     pinned_root: Option<comvoip_core::community::Hash>,
+    /// Names keys offered (made here, carried by a message, an invite or a
+    /// link); the one whose id the log names opens its names.
+    names_keys: Vec<NamesKey>,
+    /// A key was made for a log that names none, on this connection.
+    naming_sent: bool,
     /// The server's log started elsewhere: nothing more is fetched.
     wrong_community: bool,
     /// Members with a device connected, as the server last said.
@@ -1120,6 +1126,8 @@ impl Engine {
             member: false,
             removed: false,
             pinned_root: None,
+            names_keys: Vec::new(),
+            naming_sent: false,
             wrong_community: false,
             online: BTreeSet::new(),
             voice: BTreeMap::new(),
@@ -1796,6 +1804,7 @@ impl Engine {
                 .collect(),
             groups,
             pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
+            names_keys: self.names_keys.iter().map(|k| k.to_vec()).collect(),
             // Never a replica's: a reload follows the hub again.
             space: self
                 .reading
@@ -1897,6 +1906,11 @@ impl Engine {
                 .map_err(|_| ClientError::Malformed)?;
             engine.pin_root(root);
         }
+        engine.names_keys = state
+            .names_keys
+            .iter()
+            .filter_map(|k| k.as_slice().try_into().ok())
+            .collect();
         engine
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
@@ -1924,6 +1938,7 @@ impl Engine {
         engine.queue.clear();
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
+        engine.carry_names_key();
         let epoch_keys = |keys: Vec<pb::EpochKey>| {
             keys.into_iter()
                 .map(|k| {
@@ -2081,6 +2096,60 @@ impl Engine {
         self.community.as_ref()
     }
 
+    /// The community with its names as members see them: sealed names
+    /// opened with the names key, placeholders where they don't open.
+    pub fn shown_community(&self) -> Option<Community> {
+        let key = self.names_key();
+        self.community
+            .as_ref()
+            .map(|c| names::shown(c, key.as_ref()))
+    }
+
+    /// The names key the log names, if this device was given it.
+    pub fn names_key(&self) -> Option<NamesKey> {
+        let id = self.community.as_ref()?.names_key_id?;
+        self.names_keys
+            .iter()
+            .find(|k| names::key_id(k) == id)
+            .copied()
+    }
+
+    /// Offers a names key (from an invite or a link): kept, and used once
+    /// the log names its id.
+    pub fn offer_names_key(&mut self, key: NamesKey) {
+        if !self.names_keys.contains(&key) {
+            // A handful at most: one real key, and whatever a link or a
+            // message carried before the log was known.
+            if self.names_keys.len() >= 8 {
+                self.names_keys.remove(0);
+            }
+            self.names_keys.push(key);
+        }
+        self.carry_names_key();
+    }
+
+    /// A names key a member's message carried: taken only when the log
+    /// names its id and this device holds no key it names, so a member
+    /// can't swap in another key.
+    fn offer_carried_names_key(&mut self, key: NamesKey) {
+        let named = self
+            .community
+            .as_ref()
+            .and_then(|c| c.names_key_id)
+            .is_some_and(|id| id == names::key_id(&key));
+        if named && self.names_key().is_none() {
+            self.offer_names_key(key);
+        }
+    }
+
+    /// Every body sealed from now on carries the log's names key, once
+    /// known.
+    fn carry_names_key(&mut self) {
+        if let Some(key) = self.names_key() {
+            self.device.carry_names_key(key);
+        }
+    }
+
     /// The community's log as replayed so far, oldest first.
     pub fn log(&self) -> &[Signed] {
         &self.log
@@ -2157,6 +2226,7 @@ impl Engine {
         let Some(c) = &self.community else {
             return Vec::new();
         };
+        let key = self.names_key();
         let me = self.identity();
         let mut list: Vec<_> = c
             .channels
@@ -2166,7 +2236,15 @@ impl Engine {
                     && c.channel_permissions(&me, **id, self.now)
                         .contains(Permissions::VIEW_CHANNEL)
             })
-            .map(|(id, ch)| (ch.position, *id, ch.name.clone()))
+            .map(|(id, ch)| {
+                let name = names::show(
+                    key.as_ref(),
+                    names::Field::ChannelName,
+                    &ch.name,
+                    &ch.sealed_name,
+                );
+                (ch.position, *id, name)
+            })
             .collect();
         list.sort();
         list.into_iter().map(|(_, id, name)| (id, name)).collect()
@@ -3670,33 +3748,24 @@ impl Engine {
             Intent::Found {
                 claim_token, name, ..
             } if ready.needs_founding => {
-                let found = sign_entry(
-                    &self.keys.identity,
-                    0,
-                    None,
-                    self.now,
-                    Change::Found(pb::Found {
-                        name,
-                        owner_document: Some(self.keys.document.clone()),
-                        ..Default::default()
-                    }),
-                );
+                let found = self.found_change(pb::Found {
+                    name,
+                    owner_document: Some(self.keys.document.clone()),
+                    ..Default::default()
+                });
+                let found = sign_entry(&self.keys.identity, 0, None, self.now, found);
                 self.submit(found, claim_token);
             }
             // Its channel and invites follow once the founding lands
             // (caught_up).
             Intent::Start { kind, name, .. } if ready.needs_founding => {
-                let found = sign_entry(
-                    &self.keys.identity,
-                    0,
-                    None,
-                    self.now,
-                    Change::Found(pb::Found {
-                        name,
-                        owner_document: Some(self.keys.document.clone()),
-                        kind: kind.into(),
-                    }),
-                );
+                let found = self.found_change(pb::Found {
+                    name,
+                    owner_document: Some(self.keys.document.clone()),
+                    kind: kind.into(),
+                    ..Default::default()
+                });
+                let found = sign_entry(&self.keys.identity, 0, None, self.now, found);
                 self.submit(found, String::new());
             }
             Intent::Found { .. } => self.events.push(Event::AdmissionRefused {
@@ -3802,6 +3871,22 @@ impl Engine {
     }
 
     /// Signs and submits the next queued change on top of the log.
+    /// A founding change naming a new names key, which seals a
+    /// conversation's name (a community's stays plain for its invite
+    /// page); the key is kept, so the setup after it is sealed too.
+    fn found_change(&mut self, found: pb::Found) -> Change {
+        let key = self
+            .names_keys
+            .first()
+            .copied()
+            .unwrap_or_else(names::new_key);
+        self.offer_names_key(key);
+        let community = found.kind == pb::SpaceKind::Community as i32;
+        let mut change = Change::Found(found);
+        names::seal_change(&mut change, &key, community);
+        change
+    }
+
     fn submit_next(&mut self) {
         if self.submitting || self.fetching_entries {
             return;
@@ -3832,6 +3917,10 @@ impl Engine {
             }),
             other => other,
         };
+        let mut change = change;
+        if let Some(key) = self.names_key() {
+            names::seal_change(&mut change, &key, c.kind == pb::SpaceKind::Community);
+        }
         let carrying = matches!(change, Change::LostBranch(_));
         let entry = sign_entry(
             &self.keys.identity,
@@ -4132,6 +4221,7 @@ impl Engine {
     fn caught_up(&mut self) {
         let me = self.identity();
         let Some(c) = &self.community else { return };
+        let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
         self.member = c.is_member(&me);
         if !self.member {
             return;
@@ -4151,6 +4241,14 @@ impl Engine {
             self.publish_report_key();
         }
         self.fetch_reports(false);
+        // A log founded before names were sealed gets a key from its
+        // owner's device, once a session.
+        if unnamed && !self.naming_sent {
+            self.naming_sent = true;
+            let key = names::new_key();
+            self.offer_names_key(key);
+            self.changes.push_back(names::naming(&key));
+        }
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
@@ -4375,6 +4473,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        self.carry_names_key();
         self.offer_logged_document(&decoded);
         if let Effect::IdentityRotated { old, new } = &effect
             && *old != self.identity()
@@ -5877,6 +5976,9 @@ impl Engine {
                 if !ch.opened.insert(opened.body_id) {
                     return;
                 }
+                if let Some(key) = opened.names_key {
+                    self.offer_carried_names_key(key);
+                }
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
@@ -6023,6 +6125,7 @@ impl Engine {
         let mut answered = BTreeSet::new();
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
+        let mut carried_keys = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
                 continue;
@@ -6078,6 +6181,9 @@ impl Engine {
             if !ch.opened.insert(o.body_id) {
                 continue;
             }
+            if let Some(key) = o.names_key {
+                carried_keys.push(key);
+            }
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
@@ -6097,6 +6203,9 @@ impl Engine {
                     self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
                 self.events.push(Event::Message(Box::new(message)));
             }
+        }
+        for key in carried_keys {
+            self.offer_carried_names_key(key);
         }
         self.events.push(Event::HistoryRead {
             channel,
@@ -7229,6 +7338,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7303,6 +7414,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7397,6 +7510,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(base.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7527,6 +7642,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7628,6 +7745,8 @@ mod tests {
             None,
             T0 / 1000,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7890,6 +8009,8 @@ mod tests {
             None,
             1,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(document),
                 kind: pb::SpaceKind::Group.into(),

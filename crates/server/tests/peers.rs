@@ -28,6 +28,8 @@ async fn conversation_with_bob(server: &TestServer) -> (u64, Vec<Signed>) {
     let space = a.create_space(pb::SpaceKind::Direct).await.unwrap();
     a.open_space(space).await.unwrap();
     let found = Change::Found(pb::Found {
+        names_key_id: Default::default(),
+        sealed_name: Default::default(),
         name: "Chat".into(),
         owner_document: Some(alice.document_at("alice@a.example", 1)),
         kind: pb::SpaceKind::Direct.into(),

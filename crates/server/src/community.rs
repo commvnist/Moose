@@ -1553,6 +1553,7 @@ impl CommunityService {
             icon: c.icon.clone(),
             member_count: c.members.len() as u32,
             root_hash: c.root_hash.to_vec(),
+            sealed_name: c.sealed_name.clone(),
         })
     }
 

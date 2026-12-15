@@ -168,12 +168,15 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
     let kind = text(action, "kind")?;
     Ok(match kind.as_str() {
         "createCategory" => Change::CreateCategory(pb::CreateCategory {
+            sealed_name: Default::default(),
             name: text(action, "name")?,
             position: 0,
         }),
         "createChannel" => Change::CreateChannel(pb::CreateChannel {
             forum: action["forum"].as_bool() == Some(true)
                 && action["voice"].as_bool() != Some(true),
+            sealed_name: Default::default(),
+            sealed_topic: Default::default(),
             kind: if action["voice"].as_bool() == Some(true) {
                 pb::ChannelKind::Voice.into()
             } else {
@@ -186,6 +189,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             slowmode_seconds: slowmode(action)?.unwrap_or(0),
         }),
         "editChannel" => Change::EditChannel(pb::EditChannel {
+            sealed_name: Default::default(),
+            sealed_topic: Default::default(),
             channel: number(action, "channel")?,
             name: optional_text(action, "name"),
             topic: optional_text(action, "topic"),
@@ -198,6 +203,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             channel: number(action, "channel")?,
         }),
         "editCategory" => Change::EditCategory(pb::EditCategory {
+            sealed_name: Default::default(),
             category: number(action, "category")?,
             name: optional_text(action, "name"),
             position: action["position"].as_i64(),
@@ -210,6 +216,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             category: number(action, "category")?,
         }),
         "createRole" => Change::CreateRole(pb::CreateRole {
+            sealed_name: Default::default(),
             name: text(action, "name")?,
             color: action["color"].as_u64().unwrap_or(0) as u32,
             permissions: action["permissions"].as_u64().unwrap_or(0),
@@ -217,6 +224,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             mentionable: action["mentionable"].as_bool().unwrap_or(false),
         }),
         "editRole" => Change::EditRole(pb::EditRole {
+            sealed_name: Default::default(),
             role: number(action, "role")?,
             name: optional_text(action, "name"),
             color: action["color"].as_u64().map(|c| c as u32),
@@ -251,6 +259,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             member: member(action)?,
         }),
         "ban" => Change::Ban(pb::Ban {
+            sealed_reason: Default::default(),
             member: member(action)?,
             reason: optional_text(action, "reason").unwrap_or_default(),
         }),
@@ -263,6 +272,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             ..Default::default()
         }),
         "setNickname" => Change::SetNickname(pb::SetNickname {
+            sealed_nickname: Default::default(),
             member: member(action)?,
             nickname: text(action, "nickname")?,
         }),

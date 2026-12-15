@@ -205,6 +205,17 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   (turning it off deletes the addresses kept before, at the next start).
   No log line names a client's address, and a deleted inbox item no
   longer records who sent it.
+- **Servers no longer see what things are called.** Conversation,
+  category, channel and role names, channel topics, nicknames and ban
+  reasons are sealed under a names key that only members hold; the
+  server's log keeps "…" in their place, which apps from before this
+  change show. Every message carries the key, so a member's other
+  devices and new members get it from the first message they open. A
+  community's own name stays visible to its server for now, since its
+  invite page shows it to people who hold no key yet; invite links carry
+  the key from the next release. Communities founded before this change
+  get a key the next time their owner opens them; names written before
+  stay readable to the server.
 - **Message sizes give less away.** Every message is padded to a power
   of two of at least 512 bytes before it is encrypted, so the server
   sees only a size bucket (each message now stores at least 512 bytes,

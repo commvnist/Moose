@@ -77,6 +77,12 @@ message Found {
   string name = 1;
   Signed owner_document = 2; // the owner's identity document
   SpaceKind kind = 3;
+  // The first 16 bytes of SHA-256("comvoip.v1 names-key" || names key):
+  // names the key that seals this log's names, which the server never sees.
+  bytes names_key_id = 30;
+  // Sealed under the names key (comvoip-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  bytes sealed_name = 31;
 }
 
 message SetCommunity {
@@ -89,6 +95,12 @@ message SetCommunity {
   // breaks them, as releases that predate the field skip it.
   optional VerificationLevel verification_level = 20; // communities only
   optional AutomodRules automod = 21; // replaces the whole rule set
+  // Names the log's names key where Found named none; ignored once one is
+  // named (the key never changes) or when not 16 bytes.
+  optional bytes names_key_id = 30;
+  // Sealed under the names key (comvoip-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  optional bytes sealed_name = 31;
 }
 
 // What a member must do before they may send, speak or share video.
@@ -134,12 +146,17 @@ message Links {
 message CreateCategory {
   string name = 1;
   int64 position = 2;
+  // Sealed under the names key (comvoip-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  bytes sealed_name = 30;
 }
 
 message EditCategory {
   uint64 category = 1;
   optional string name = 2;
   optional int64 position = 3;
+  // Replaces the sealed name whenever `name` is set; empty: none.
+  optional bytes sealed_name = 30;
 }
 
 message DeleteCategory {
@@ -157,6 +174,10 @@ message CreateChannel {
   // titles, each with its replies as its thread. Fixed at creation;
   // ignored on voice channels. Apps that predate it show a text channel.
   bool forum = 50;
+  // Sealed under the names key (comvoip-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  bytes sealed_name = 30;
+  bytes sealed_topic = 31;
 }
 
 message EditChannel {
@@ -167,6 +188,9 @@ message EditChannel {
   optional int64 position = 5;
   optional bool synced_with_category = 6;
   optional uint32 slowmode_seconds = 20;
+  // Replace the sealed name or topic whenever `name` or `topic` is set.
+  optional bytes sealed_name = 30;
+  optional bytes sealed_topic = 31;
 }
 
 message DeleteChannel {
@@ -179,6 +203,9 @@ message CreateRole {
   uint64 permissions = 3;
   bool hoist = 4;
   bool mentionable = 5;
+  // Sealed under the names key (comvoip-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  bytes sealed_name = 30;
 }
 
 message EditRole {
@@ -188,6 +215,8 @@ message EditRole {
   optional uint64 permissions = 4;
   optional bool hoist = 5;
   optional bool mentionable = 6;
+  // Replaces the sealed name whenever `name` is set.
+  optional bytes sealed_name = 30;
 }
 
 message DeleteRole {
@@ -255,6 +284,9 @@ message Kick {
 message Ban {
   bytes member = 1;
   string reason = 2;
+  // Sealed under the names key (comvoip-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  bytes sealed_reason = 30;
 }
 
 message Unban {
@@ -273,6 +305,9 @@ message Timeout {
 message SetNickname {
   bytes member = 1;
   string nickname = 2; // empty clears it
+  // Sealed under the names key (comvoip-core `names`); the plain field
+  // then holds a placeholder. Apps show the sealed value when it opens.
+  bytes sealed_nickname = 30;
 }
 
 message DeleteMessage {

@@ -652,7 +652,17 @@ fn joining() -> Intent {
 #[tokio::test]
 async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     let (server, owner, mut owner_peer, general) = set_up().await;
-    let c = owner_peer.engine.community().unwrap();
+    // The log holds placeholders for channel names, which members see
+    // sealed beside them; the community's own name stays plain for its
+    // invite page.
+    let held = owner_peer.engine.community().unwrap();
+    assert_eq!(held.name, "Friends");
+    assert!(
+        held.channels
+            .values()
+            .all(|ch| ch.name == comvoip_core::names::PLACEHOLDER)
+    );
+    let c = &owner_peer.engine.shown_community().unwrap();
     assert_eq!(c.name, "Friends");
     assert!(c.acts_as_owner(&owner.id()));
     let kinds: Vec<_> = c
@@ -747,6 +757,11 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     let first = alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
     assert!(first.history);
     assert_eq!(first.sender, owner.id());
+    // She joined by an invite carrying no names key, and took it from the
+    // owner's messages, which carry it.
+    assert!(alice_peer.engine.names_key().is_some());
+    assert_eq!(alice_peer.engine.shown_community().unwrap().name, "Friends");
+    assert_eq!(alice_peer.channel("general"), general);
 }
 
 /// The owner's page closes once the community's founding lands, before
@@ -793,7 +808,7 @@ async fn a_community_reopened_right_after_its_founding_still_gets_its_channels_a
 
     let mut owner_peer = reopen(owner_peer).await;
     owner_peer.run_for(Duration::from_millis(500)).await;
-    let c = owner_peer.engine.community().unwrap();
+    let c = &owner_peer.engine.shown_community().unwrap();
     let kinds: Vec<_> = c
         .channels
         .values()
@@ -1358,6 +1373,7 @@ async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried
     let now = owner_peer.clock();
     assert!(owner_peer.engine.change(
         Change::SetNickname(pb::SetNickname {
+            sealed_nickname: Default::default(),
             member: me,
             nickname: "host".into(),
         }),
@@ -1372,6 +1388,7 @@ async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried
     let now = laptop.clock();
     assert!(laptop.engine.change(
         Change::SetNickname(pb::SetNickname {
+            sealed_nickname: Default::default(),
             member: mine,
             nickname: "al".into(),
         }),
@@ -3273,7 +3290,10 @@ async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
 
 #[tokio::test]
 async fn a_member_manages_the_community_as_far_as_their_permissions_reach() {
-    let (_server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    let (_server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    // Names are sealed: Bob reads them once a message carries the key.
+    owner_peer.send(general, "welcome").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
     let now = owner_peer.clock();
     owner_peer.engine.change(
         Change::CreateChannel(pb::CreateChannel {
@@ -3322,6 +3342,7 @@ async fn a_joiner_catching_up_on_a_long_log_is_never_taken_for_removed() {
         let now = owner_peer.clock();
         assert!(owner_peer.engine.change(
             Change::SetNickname(pb::SetNickname {
+                sealed_nickname: Default::default(),
                 member: me.clone(),
                 nickname: format!("n{i}"),
             }),
@@ -7244,4 +7265,29 @@ async fn a_bot_stopped_before_it_handed_on_anything_hands_on_what_was_said_meanw
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(texts, ["d"], "history granted: {history}");
     }
+}
+
+#[tokio::test]
+async fn a_log_founded_before_sealed_names_gets_a_key_from_its_owner_and_seals_after() {
+    // Founded by hand, as an app from before sealed names did: no key.
+    let (server, owner, _client) = founded().await;
+    let mut owner_peer = Peer::of(&server, &owner, Intent::SignIn).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while owner_peer.engine.names_key().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "no names key named");
+        owner_peer.run_for(Duration::from_millis(100)).await;
+    }
+    let now = owner_peer.clock();
+    owner_peer.engine.change(create_channel("plans"), now);
+    owner_peer.until(|e| *e == Event::CommunityChanged).await;
+    while owner_peer.engine.community().unwrap().channels.is_empty() {
+        owner_peer.until(|e| *e == Event::CommunityChanged).await;
+    }
+    let held = owner_peer.engine.community().unwrap();
+    let (id, channel) = held.channels.iter().next().unwrap();
+    assert_eq!(channel.name, comvoip_core::names::PLACEHOLDER);
+    assert_eq!(
+        owner_peer.engine.shown_community().unwrap().channels[id].name,
+        "plans"
+    );
 }

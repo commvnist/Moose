@@ -29,6 +29,8 @@ pub async fn conversation(a: &TestServer, kind: pb::SpaceKind) -> Conversation {
         None,
         now(),
         Change::Found(pb::Found {
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
             name: "Chat".into(),
             owner_document: Some(alice.document_at("alice@a.example", 1)),
             kind: kind.into(),

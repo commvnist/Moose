@@ -454,6 +454,10 @@ fn named_invite(code: Option<&str>, hash: Option<&str>) -> Result<Option<Hash>, 
 pub struct InvitePreview {
     pub name: String,
     pub member_count: u32,
+    /// The name sealed under the community's names key, base64url; empty
+    /// when not sealed (`name` is then a placeholder).
+    #[serde(default)]
+    pub sealed_name: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -1465,6 +1469,7 @@ pub async fn invite_preview(
         Ok(p) => Ok(Json(InvitePreview {
             name: p.name,
             member_count: p.member_count,
+            sealed_name: B64.encode(&p.sealed_name),
         })),
         Err(error) => Err(Failure {
             status: StatusCode::FORBIDDEN,

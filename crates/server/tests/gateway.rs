@@ -253,6 +253,7 @@ async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
     alice_client.submit(entry).await.unwrap();
 
     let ban = Change::Ban(pb::Ban {
+        sealed_reason: Default::default(),
         member: alice.id().to_vec(),
         reason: "spam".into(),
     });
@@ -694,6 +695,7 @@ async fn a_removed_members_attestation_is_not_kept() {
         .entry(
             &owner.identity,
             Change::Ban(pb::Ban {
+                sealed_reason: Default::default(),
                 member: alice.id().to_vec(),
                 reason: String::new(),
             }),
@@ -776,6 +778,7 @@ async fn without_network_bans_no_address_is_kept_and_a_ban_stays_with_the_member
         .await;
     alice_client.submit(entry).await.unwrap();
     let ban = Change::Ban(pb::Ban {
+        sealed_reason: Default::default(),
         member: alice.id().to_vec(),
         reason: String::new(),
     });

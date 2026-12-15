@@ -298,6 +298,7 @@ async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
     let (_server, alice, mut a, bob, mut b, space) = group_with_bob().await;
     a.space = 0;
     let ban = Change::Ban(pb::Ban {
+        sealed_reason: Default::default(),
         member: bob.id().to_vec(),
         reason: "spam".into(),
     });

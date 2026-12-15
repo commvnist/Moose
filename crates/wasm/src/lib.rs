@@ -53,13 +53,17 @@ fn key32(text: &str) -> Result<[u8; 32], JsError> {
 }
 
 /// An intent as the app keeps it, as JSON (see [`Session::in_space`]),
-/// with the root it pins, if any.
-fn intent_of(intent: &str) -> Result<(Intent, Option<[u8; 32]>), JsError> {
+/// with the root it pins and the names key it offers, if any.
+type ParsedIntent = (Intent, Option<[u8; 32]>, Option<[u8; 32]>);
+
+fn intent_of(intent: &str) -> Result<ParsedIntent, JsError> {
     let intent: Value = serde_json::from_str(intent).map_err(err)?;
-    let root = match intent.get("root").and_then(Value::as_str) {
-        Some(root) => Some(key32(root)?),
-        None => None,
+    let optional = |name: &str| match intent.get(name).and_then(Value::as_str) {
+        Some(text) => key32(text).map(Some),
+        None => Ok(None),
     };
+    let root = optional("root")?;
+    let names = optional("names")?;
     let code = |v: &Value| -> Result<Vec<u8>, JsError> {
         unb64(v["inviteCode"].as_str().unwrap_or_default())
     };
@@ -97,7 +101,7 @@ fn intent_of(intent: &str) -> Result<(Intent, Option<[u8; 32]>), JsError> {
     } else {
         Intent::SignIn
     };
-    Ok((intent, root))
+    Ok((intent, root, names))
 }
 
 fn err(e: impl std::fmt::Display) -> JsError {
@@ -240,6 +244,18 @@ pub fn attachment_keys() -> String {
 #[wasm_bindgen]
 pub fn attachment_chunk() -> Vec<f64> {
     vec![attachment::CHUNK as f64, attachment::SEALED_CHUNK as f64]
+}
+
+/// A community's name sealed under `key` (both base64url), as an invite
+/// preview carries it: the name, or undefined when it doesn't open.
+#[wasm_bindgen]
+pub fn open_community_name(key: &str, sealed: &str) -> Option<String> {
+    let key = key32(key).ok()?;
+    comvoip_core::names::open_text(
+        &key,
+        comvoip_core::names::Field::CommunityName,
+        &unb64(sealed).ok()?,
+    )
 }
 
 /// The sealed size of a file of `size` bytes: what an upload declares.
@@ -898,7 +914,9 @@ impl Session {
     /// the membership of the identity a key change replaced; the statement
     /// encoded, signed) or `{}` (sign in only), each with an
     /// optional `"root"`: the founding entry's hash the community must
-    /// have. Codes and the root are base64url.
+    /// have, and optional `"names"`: the names key an invite carried,
+    /// used once the log names its id. Codes, the root and the key are
+    /// base64url.
     #[wasm_bindgen(constructor)]
     pub fn new(identity: &str, server: &str, intent: &str) -> Result<Session, JsError> {
         Self::make(identity, server, "0", intent)
@@ -1139,7 +1157,7 @@ impl Session {
             document: Signed::decode(field("document")?.as_slice()).map_err(err)?,
             certificate: Signed::decode(field("certificate")?.as_slice()).map_err(err)?,
         };
-        let (intent, root) = intent_of(intent)?;
+        let (intent, root, names) = intent_of(intent)?;
         let mut engine = if space == 0 {
             Engine::new(keys, server, intent)
         } else {
@@ -1148,6 +1166,9 @@ impl Session {
         .map_err(err)?;
         if let Some(root) = root {
             engine.pin_root(root);
+        }
+        if let Some(key) = names {
+            engine.offer_names_key(key);
         }
         Ok(Self {
             engine,
@@ -1635,7 +1656,7 @@ impl Session {
     }
 
     /// What the screen shows, as JSON: `{me, member, removed, community:
-    /// {name, kind ("community", "direct" or "group"), root, channels: [{id, name, topic, kind, category, position,
+    /// {name, kind ("community", "direct" or "group"), root, namesKey, channels: [{id, name, topic, kind, category, position,
     /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
@@ -1647,7 +1668,10 @@ impl Session {
     /// for roles, overwrites and permission names.
     pub fn view(&self, now_ms: f64) -> String {
         let me = self.engine.identity();
-        let community = self.engine.community().map(|c| {
+        // Names as members see them: sealed names opened with the names
+        // key, placeholders where they don't open.
+        let shown = self.engine.shown_community();
+        let community = shown.as_ref().map(|c| {
             let now = (now_ms / 1000.0) as u64;
             let channels: Vec<Value> = c
                 .channels
@@ -1732,6 +1756,9 @@ impl Session {
                     comvoip_proto::v1::SpaceKind::Community => "community",
                 },
                 "root": b64(&c.root_hash),
+                // The names key, base64url, for invites to carry; null
+                // while this device holds none the log names.
+                "namesKey": self.engine.names_key().map(|k| b64(&k)),
                 "channels": channels,
                 "categories": categories,
                 "members": members,

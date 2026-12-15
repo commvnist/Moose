@@ -135,6 +135,8 @@ pub enum Subject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Role {
     pub name: String,
+    /// The name sealed under the log's names key (crate::names), or empty.
+    pub sealed_name: Vec<u8>,
     pub color: u32,
     pub permissions: Permissions,
     pub hoist: bool,
@@ -144,6 +146,7 @@ pub struct Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Category {
     pub name: String,
+    pub sealed_name: Vec<u8>,
     pub position: i64,
     pub overwrites: BTreeMap<Subject, Overwrite>,
 }
@@ -153,6 +156,8 @@ pub struct Channel {
     pub kind: ChannelKind,
     pub name: String,
     pub topic: String,
+    pub sealed_name: Vec<u8>,
+    pub sealed_topic: Vec<u8>,
     pub category: Option<Id>,
     pub position: i64,
     /// A text channel shown as a forum: its top-level messages are posts
@@ -169,6 +174,7 @@ pub struct Channel {
 pub struct Member {
     pub roles: BTreeSet<Id>,
     pub nickname: String,
+    pub sealed_nickname: Vec<u8>,
     pub joined_at: u64,
     /// The log sequence of the entry that made this member: its Found or
     /// Join. Unlike `joined_at`, which a joiner may set equal to the entry
@@ -260,6 +266,10 @@ pub struct Community {
     pub head_hash: Hash,
     pub head_time: u64,
     pub name: String,
+    pub sealed_name: Vec<u8>,
+    /// The id of the key that seals this log's names (crate::names), once
+    /// an entry names one; it never changes after.
+    pub names_key_id: Option<[u8; 16]>,
     pub icon: Vec<u8>,
     pub join_policy: JoinPolicy,
     pub retention_days: u32,
@@ -274,6 +284,8 @@ pub struct Community {
     pub channels: BTreeMap<Id, Channel>,
     pub members: BTreeMap<PublicKey, Member>,
     pub bans: BTreeMap<PublicKey, String>,
+    /// Ban reasons sealed under the names key, beside `bans`.
+    pub sealed_ban_reasons: BTreeMap<PublicKey, Vec<u8>>,
     pub invites: BTreeMap<Hash, Invite>,
     /// Every key of every identity found disputed here, with the sequence
     /// of the entry that disputed it. Such a key may join again only by an
@@ -462,6 +474,7 @@ impl Community {
             EVERYONE,
             Role {
                 name: "@everyone".into(),
+                sealed_name: Vec::new(),
                 color: 0,
                 permissions: Permissions::EVERYONE_DEFAULT,
                 hoist: false,
@@ -474,6 +487,7 @@ impl Community {
             Member {
                 roles: BTreeSet::new(),
                 nickname: String::new(),
+                sealed_nickname: Vec::new(),
                 joined_at: entry.created_at,
                 joined_sequence: 0,
                 timeout_until: 0,
@@ -489,6 +503,8 @@ impl Community {
             head_hash: hash,
             head_time: entry.created_at,
             name: found.name,
+            sealed_name: found.sealed_name,
+            names_key_id: found.names_key_id.as_slice().try_into().ok(),
             icon: Vec::new(),
             join_policy: JoinPolicy::InviteOnly,
             retention_days: 0,
@@ -501,6 +517,7 @@ impl Community {
             channels: BTreeMap::new(),
             members,
             bans: BTreeMap::new(),
+            sealed_ban_reasons: BTreeMap::new(),
             invites: BTreeMap::new(),
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
@@ -936,6 +953,10 @@ impl Community {
                 };
                 if let Some(name) = c.name {
                     self.name = name;
+                    self.sealed_name = c.sealed_name.unwrap_or_default();
+                }
+                if self.names_key_id.is_none() {
+                    self.names_key_id = c.names_key_id.and_then(|id| id.as_slice().try_into().ok());
                 }
                 if let Some(icon) = c.icon {
                     self.icon = icon;
@@ -970,6 +991,7 @@ impl Community {
                     cx.sequence,
                     Category {
                         name: c.name,
+                        sealed_name: c.sealed_name,
                         position: c.position,
                         overwrites: BTreeMap::new(),
                     },
@@ -987,6 +1009,7 @@ impl Community {
                     .ok_or(EntryError::NotFound("category"))?;
                 if let Some(name) = c.name {
                     category.name = name;
+                    category.sealed_name = c.sealed_name.unwrap_or_default();
                 }
                 if let Some(position) = c.position {
                     category.position = position;
@@ -1035,6 +1058,8 @@ impl Community {
                         kind,
                         name: c.name,
                         topic: c.topic,
+                        sealed_name: c.sealed_name,
+                        sealed_topic: c.sealed_topic,
                         category,
                         position: c.position,
                         synced: category.is_some(),
@@ -1069,9 +1094,11 @@ impl Community {
                 let access_before = (channel.category, channel.synced);
                 if let Some(name) = c.name {
                     channel.name = name;
+                    channel.sealed_name = c.sealed_name.unwrap_or_default();
                 }
                 if let Some(topic) = c.topic {
                     channel.topic = topic;
+                    channel.sealed_topic = c.sealed_topic.unwrap_or_default();
                 }
                 if let Some(position) = c.position {
                     channel.position = position;
@@ -1117,6 +1144,7 @@ impl Community {
                     cx.sequence,
                     Role {
                         name: c.name,
+                        sealed_name: c.sealed_name,
                         color: c.color,
                         permissions,
                         hoist: c.hoist,
@@ -1147,6 +1175,7 @@ impl Community {
                     .ok_or(EntryError::NotFound("role"))?;
                 if let Some(name) = c.name {
                     role.name = name;
+                    role.sealed_name = c.sealed_name.unwrap_or_default();
                 }
                 if let Some(color) = c.color {
                     role.color = color;
@@ -1455,6 +1484,7 @@ impl Community {
                     Member {
                         roles: BTreeSet::new(),
                         nickname: String::new(),
+                        sealed_nickname: Vec::new(),
                         joined_at: cx.time,
                         joined_sequence: cx.sequence,
                         timeout_until: 0,
@@ -1500,6 +1530,11 @@ impl Community {
                 }
                 let effect = self.drop_member(member, true);
                 self.bans.insert(member, c.reason);
+                if c.sealed_reason.is_empty() {
+                    self.sealed_ban_reasons.remove(&member);
+                } else {
+                    self.sealed_ban_reasons.insert(member, c.sealed_reason);
+                }
                 Ok(effect)
             }
             PbChange::Unban(c) => {
@@ -1508,6 +1543,7 @@ impl Community {
                 self.bans
                     .remove(&member)
                     .ok_or(EntryError::NotFound("ban"))?;
+                self.sealed_ban_reasons.remove(&member);
                 Ok(Effect::None)
             }
             PbChange::Timeout(c) => {
@@ -1539,10 +1575,11 @@ impl Community {
                     self.require_above(&author, &member)?;
                 }
                 let target = self.members.get_mut(&member).expect("checked");
-                if target.nickname == c.nickname {
+                if target.nickname == c.nickname && target.sealed_nickname == c.sealed_nickname {
                     return Err(EntryError::Invalid("the nickname changes nothing"));
                 }
                 target.nickname = c.nickname;
+                target.sealed_nickname = c.sealed_nickname;
                 Ok(Effect::None)
             }
             PbChange::DeleteMessage(c) => {
@@ -1866,8 +1903,13 @@ impl Community {
                     // under the old one until their devices rotate again.
                     continue;
                 }
-                if let Some(reason) = after.bans.get(key) {
-                    self.bans.entry(*key).or_insert_with(|| reason.clone());
+                if let Some(reason) = after.bans.get(key)
+                    && !self.bans.contains_key(key)
+                {
+                    self.bans.insert(*key, reason.clone());
+                    if let Some(sealed) = after.sealed_ban_reasons.get(key) {
+                        self.sealed_ban_reasons.insert(*key, sealed.clone());
+                    }
                 }
                 if self.members.remove(key).is_some() && *key == self.owner {
                     self.pass_ownership();
@@ -2384,6 +2426,8 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
         None,
         1_000,
         PbChange::Found(pb::Found {
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
             name: "Friends".into(),
             owner_document: Some(document(&owner)),
             kind: pb::SpaceKind::Community as i32,

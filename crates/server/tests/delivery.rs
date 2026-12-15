@@ -1140,6 +1140,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
         .entry(
             &alice.identity,
             Change::SetNickname(pb::SetNickname {
+                sealed_nickname: Default::default(),
                 member: alice.id().to_vec(),
                 nickname: "Al".into(),
             }),

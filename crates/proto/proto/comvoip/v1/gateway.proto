@@ -256,6 +256,9 @@ message InvitePreview {
   bytes icon = 2;
   uint32 member_count = 3;
   bytes root_hash = 4;
+  // The community's name sealed under its names key, which an invite link
+  // may carry; empty when not sealed. `name` is then a placeholder.
+  bytes sealed_name = 30;
 }
 
 // -- Delivery ---------------------------------------------------------------
