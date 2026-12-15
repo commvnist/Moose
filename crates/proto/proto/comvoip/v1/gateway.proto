@@ -61,6 +61,7 @@ message ClientFrame {
     SubmitReport submit_report = 62;
     GetReports get_reports = 63;
     CloseReport close_report = 64;
+    GetWebhookPosts get_webhook_posts = 80;
   }
 }
 
@@ -443,6 +444,12 @@ message SendMessage {
   // with `control`, both together, or `pins` with attachments.
   uint64 thread = 50;
   bool pins = 51;
+  // The webhook post (GetWebhookPosts) this message relays, or 0. The
+  // server deletes the post with the message's storing; a post already
+  // gone (relayed by another device, expired, its webhook deleted) answers
+  // ALREADY_DONE and stores nothing. NOT_PERMITTED unless the sender may
+  // relay that webhook and the channel is its channel.
+  uint64 webhook_post = 40;
 }
 
 // The mentions a message's text names (design 0011). Identities and roles
@@ -619,6 +626,7 @@ message Response {
     ReplicaState replica_state = 33;
     ReportKeys report_keys = 60;
     Reports reports = 61;
+    WebhookPosts webhook_posts = 80;
   }
 }
 
@@ -706,8 +714,41 @@ message Event {
     Superseded superseded = 10; // a conversation's: see Ready.superseded
     LostBranch lost_branch = 11; // a conversation's: see Ready.lost_branch
     ReportsChanged reports_changed = 60; // to moderators: fetch GetReports again
+    WebhookPostsWaiting webhook_posts_waiting = 80;
   }
 }
+
+// -- Webhooks -------------------------------------------------------------------
+//
+// POST https://{server}/v1/hooks/{webhook}/{token as base64url} with a JSON
+// body {"content": text} or {"text": text} (1 to 4,000 characters, at most
+// 16 KiB) queues the text for the webhook's channel. Answers 204, 400
+// (malformed, empty or too long), 404 (no such webhook, a wrong token, or
+// the server takes no webhooks), 413 or 429 (with Retry-After: past 30 posts
+// a minute, burst 10, or 100 waiting). A post waits up to 24 hours for a
+// relayer, who encrypts it into the channel as a message marked with the
+// webhook (encryption.proto WebhookMark).
+
+// Community only: up to 20 waiting posts the signed-in member may relay,
+// oldest first, each held for this device for 60 seconds so no other
+// device relays it meanwhile.
+message GetWebhookPosts {}
+
+message WebhookPosts {
+  repeated WebhookPost posts = 1;
+}
+
+message WebhookPost {
+  uint64 id = 1;
+  uint64 webhook = 2;
+  uint64 channel = 3;
+  string content = 4;
+  uint64 received_at = 5; // Unix seconds
+}
+
+// Space 0, to the members who may relay a webhook that just got a post:
+// ask for posts (GetWebhookPosts).
+message WebhookPostsWaiting {}
 
 // Space 0, to the recipient's signed-in devices: their home inbox
 // changed; fetch it (GET /v1/inbox).

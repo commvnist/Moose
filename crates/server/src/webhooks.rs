@@ -1,0 +1,324 @@
+//! Incoming webhooks: `POST /v1/hooks/{webhook}/{token}` queues a text for
+//! the webhook's channel, in plaintext, until a relayer (the webhook's bot,
+//! or an app of a member who may send there) encrypts it into the channel.
+//! A post is deleted in the transaction that stores its message, or after
+//! 24 hours, or once its webhook is gone (hourly). The log names each
+//! webhook and the SHA-256 of its token (comvoip-core `community`), so the
+//! server checks a token against its own replay of the log.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use comvoip_proto::v1 as pb;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Row};
+
+use crate::error::ServerError;
+use crate::gateway::now_seconds;
+use crate::limits::Limiter;
+use crate::{App, Outgoing};
+
+/// The longest text a post may carry, in characters.
+pub const MAX_CONTENT_CHARS: usize = 4000;
+/// The largest body taken, in bytes.
+pub const MAX_BODY_BYTES: usize = 16 * 1024;
+/// Posts that may wait per webhook.
+const MAX_WAITING: i64 = 100;
+/// How long a post waits for a relayer.
+const KEEP_SECONDS: u64 = 24 * 3600;
+/// How long a device holds the posts it was given.
+const CLAIM_SECONDS: u64 = 60;
+/// Posts given at once.
+const CLAIM_LIMIT: i64 = 20;
+
+/// Posts per webhook: 30 a minute, 10 at once.
+pub fn post_limits() -> Limiter<u64> {
+    Limiter::new(0.5, 10.0)
+}
+
+/// A bot's sends: 1 a second, 10 at once.
+pub fn bot_send_limits() -> Limiter<comvoip_core::keys::PublicKey> {
+    Limiter::new(1.0, 10.0)
+}
+
+/// A post's body: `content` (Discord's form) or `text` (Slack's).
+#[derive(Deserialize)]
+pub struct Posted {
+    content: Option<String>,
+    text: Option<String>,
+}
+
+fn status(code: StatusCode, message: &str) -> Response {
+    (code, Json(serde_json::json!({ "message": message }))).into_response()
+}
+
+/// Every refusal of a webhook or token that isn't right, alike, so a
+/// caller learns nothing about which webhooks exist.
+fn not_found() -> Response {
+    status(StatusCode::NOT_FOUND, "No such webhook.")
+}
+
+fn limited(wait: u64) -> Response {
+    let mut response = status(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!("Slow down. Try again in {wait} seconds."),
+    );
+    if let Ok(value) = HeaderValue::from_str(&wait.max(1).to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// Whether two hashes are equal, in time that doesn't depend on where they
+/// differ.
+fn same_hash(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// `POST /v1/hooks/{webhook}/{token}`.
+pub async fn post(
+    State(app): State<Arc<App>>,
+    Path((webhook, token)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !app.config.bots {
+        return not_found();
+    }
+    let Ok(webhook) = webhook.parse::<u64>() else {
+        return not_found();
+    };
+    let Ok(token) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token.as_bytes())
+    else {
+        return not_found();
+    };
+    let hash: [u8; 32] = Sha256::digest(&token).into();
+    let now = now_seconds();
+    let found = app
+        .community
+        .inspect(|c| {
+            let w = c.webhooks.get(&webhook)?;
+            same_hash(&w.token_hash, &hash).then(|| (w.channel, c.relayers(webhook, now)))
+        })
+        .await
+        .flatten();
+    let Some((channel, relayers)) = found else {
+        return not_found();
+    };
+    if body.len() > MAX_BODY_BYTES {
+        return status(StatusCode::PAYLOAD_TOO_LARGE, "Posts are at most 16 KiB.");
+    }
+    let Ok(posted) = serde_json::from_slice::<Posted>(&body) else {
+        return status(
+            StatusCode::BAD_REQUEST,
+            "Send JSON with the text as \"content\" (or \"text\").",
+        );
+    };
+    let content = posted.content.or(posted.text).unwrap_or_default();
+    let content = content.trim();
+    if content.is_empty() || content.chars().count() > MAX_CONTENT_CHARS {
+        return status(
+            StatusCode::BAD_REQUEST,
+            "A post's text is 1 to 4,000 characters.",
+        );
+    }
+    if let Err(wait) = app.webhook_posts.take(&webhook, Instant::now()) {
+        return limited(wait);
+    }
+    match queue(&app.pool, webhook, channel, content, now).await {
+        Ok(true) => {}
+        Ok(false) => return limited(60),
+        Err(e) => {
+            tracing::error!(error = %e, webhook, "queueing a webhook post failed");
+            return status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The server couldn't take that post. Try again later.",
+            );
+        }
+    }
+    app.events.send(Outgoing::to_these(
+        0,
+        relayers,
+        pb::event::Event::WebhookPostsWaiting(pb::WebhookPostsWaiting {}),
+    ));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Stores a post unless its webhook already has [`MAX_WAITING`] waiting;
+/// returns whether it was stored.
+async fn queue(
+    pool: &PgPool,
+    webhook: u64,
+    channel: u64,
+    content: &str,
+    now: u64,
+) -> Result<bool, ServerError> {
+    let stored = sqlx::query(
+        "INSERT INTO webhook_posts (webhook, channel, content, received_at)
+         SELECT $1, $2, $3, $4
+         WHERE (SELECT count(*) FROM webhook_posts WHERE space = 0 AND webhook = $1) < $5",
+    )
+    .bind(webhook as i64)
+    .bind(channel as i64)
+    .bind(content)
+    .bind(now as i64)
+    .bind(MAX_WAITING)
+    .execute(pool)
+    .await?;
+    Ok(stored.rows_affected() == 1)
+}
+
+/// The posts `member`'s device `device` may relay now, oldest first, each
+/// then held for it for a minute.
+pub async fn claim(
+    app: &App,
+    member: &comvoip_core::keys::PublicKey,
+    device: &comvoip_core::keys::PublicKey,
+) -> Result<pb::WebhookPosts, ServerError> {
+    let now = now_seconds();
+    let webhooks: Vec<i64> = app
+        .community
+        .inspect(|c| {
+            c.webhooks
+                .keys()
+                .filter(|w| c.may_relay(member, **w, now))
+                .map(|w| *w as i64)
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+    if webhooks.is_empty() {
+        return Ok(pb::WebhookPosts::default());
+    }
+    let rows = sqlx::query(
+        "UPDATE webhook_posts SET claimed_by = $1, claimed_until = $2
+         WHERE id IN (
+             SELECT id FROM webhook_posts
+             WHERE space = 0 AND webhook = ANY($3) AND received_at > $4
+               AND (claimed_until < $5 OR claimed_by = $1)
+             ORDER BY id LIMIT $6 FOR UPDATE SKIP LOCKED)
+         RETURNING id, webhook, channel, content, received_at",
+    )
+    .bind(device.as_bytes().as_slice())
+    .bind((now + CLAIM_SECONDS) as i64)
+    .bind(&webhooks)
+    .bind(now.saturating_sub(KEEP_SECONDS) as i64)
+    .bind(now as i64)
+    .bind(CLAIM_LIMIT)
+    .fetch_all(&app.pool)
+    .await?;
+    let mut posts: Vec<pb::WebhookPost> = rows
+        .iter()
+        .map(|r| pb::WebhookPost {
+            id: r.get::<i64, _>(0) as u64,
+            webhook: r.get::<i64, _>(1) as u64,
+            channel: r.get::<i64, _>(2) as u64,
+            content: r.get(3),
+            received_at: r.get::<i64, _>(4) as u64,
+        })
+        .collect();
+    posts.sort_by_key(|p| p.id);
+    Ok(pb::WebhookPosts { posts })
+}
+
+/// What a message relaying a post may do with it.
+pub enum Relay {
+    /// The post is gone: relayed already, expired or its webhook deleted.
+    Gone,
+    /// The sender may not relay it, or names another channel.
+    Refused,
+    Ok,
+}
+
+/// Locks post `id` in `tx` and checks that `member` may relay it into
+/// `channel`; the caller deletes it with [`take`] once the message is
+/// stored in the same transaction.
+pub async fn check(
+    tx: &mut sqlx::PgConnection,
+    community: &crate::community::CommunityService,
+    member: &comvoip_core::keys::PublicKey,
+    id: u64,
+    channel: u64,
+    now: u64,
+) -> Result<Relay, ServerError> {
+    let row = sqlx::query(
+        "SELECT webhook, channel, received_at FROM webhook_posts WHERE space = 0 AND id = $1 FOR UPDATE",
+    )
+    .bind(id as i64)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Relay::Gone);
+    };
+    let (webhook, posted_in, received_at) = (
+        row.get::<i64, _>(0) as u64,
+        row.get::<i64, _>(1) as u64,
+        row.get::<i64, _>(2) as u64,
+    );
+    if received_at + KEEP_SECONDS < now {
+        return Ok(Relay::Gone);
+    }
+    let live = community
+        .inspect(|c| {
+            c.webhooks
+                .get(&webhook)
+                .map(|w| (w.channel, c.may_relay(member, webhook, now)))
+        })
+        .await
+        .flatten();
+    Ok(match live {
+        None => Relay::Gone,
+        Some((w_channel, allowed)) if allowed && w_channel == channel && posted_in == channel => {
+            Relay::Ok
+        }
+        Some(_) => Relay::Refused,
+    })
+}
+
+/// Deletes post `id` in `tx`.
+pub async fn take(tx: &mut sqlx::PgConnection, id: u64) -> Result<(), ServerError> {
+    sqlx::query("DELETE FROM webhook_posts WHERE space = 0 AND id = $1")
+        .bind(id as i64)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// Deletes posts older than a day and those of webhooks no longer in the
+/// log.
+pub async fn expire(app: &App) -> Result<(), ServerError> {
+    let cutoff = now_seconds().saturating_sub(KEEP_SECONDS) as i64;
+    let old = sqlx::query("DELETE FROM webhook_posts WHERE received_at < $1")
+        .bind(cutoff)
+        .execute(&app.pool)
+        .await?;
+    if old.rows_affected() > 0 {
+        tracing::info!(
+            count = old.rows_affected(),
+            "webhook posts expired unrelayed"
+        );
+    }
+    // Webhooks are numbered by the entry that created them, so one created
+    // while this runs has an id above `head`, and its posts stay.
+    let (live, head): (Vec<i64>, i64) = app
+        .community
+        .inspect(|c| {
+            let live = c.webhooks.keys().map(|w| *w as i64).collect();
+            (live, c.head_sequence as i64)
+        })
+        .await
+        .unwrap_or_default();
+    sqlx::query(
+        "DELETE FROM webhook_posts WHERE space = 0 AND NOT (webhook = ANY($1)) AND webhook <= $2",
+    )
+    .bind(&live)
+    .bind(head)
+    .execute(&app.pool)
+    .await?;
+    Ok(())
+}

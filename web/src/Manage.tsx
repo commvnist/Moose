@@ -8,10 +8,12 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent,
 import { Client } from "./client";
 import { CloseIcon, ShieldCheckIcon } from "./icons";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
+import { originOf } from "./links";
 import type {
   Action,
   AuditEntry,
   AutomodRule,
+  BotCard,
   Category,
   Channel,
   Member,
@@ -20,6 +22,7 @@ import type {
   Screen,
   Verification,
   View,
+  Webhook,
 } from "./protocol";
 
 export type Community = NonNullable<View["community"]>;
@@ -38,7 +41,13 @@ export const P = {
   banMembers: 1n << 9n,
   timeoutMembers: 1n << 10n,
   viewChannel: 1n << 16n,
+  sendMessages: 1n << 17n,
+  readMessageHistory: 1n << 18n,
 } as const;
+
+/// What a bot is granted in each channel picked for it: to read, answer
+/// and read back.
+const BOT_GRANT = Number(P.viewChannel | P.sendMessages | P.readMessageHistory);
 
 /// Whether a permission set holds a permission; administrators hold all.
 export function can(permissions: number, bit: bigint): boolean {
@@ -52,6 +61,7 @@ export function mayManage(permissions: number): boolean {
     can(permissions, P.manageServer) ||
     can(permissions, P.manageRoles) ||
     can(permissions, P.banMembers) ||
+    can(permissions, P.manageChannels) ||
     can(permissions, P.viewAuditLog)
   );
 }
@@ -684,7 +694,7 @@ function roleName(r: Role | undefined): string {
 
 // -- Community settings -------------------------------------------------------
 
-type SettingsTab = "overview" | "moderation" | "roles" | "bans" | "audit";
+type SettingsTab = "overview" | "moderation" | "roles" | "bans" | "bots" | "webhooks" | "audit";
 
 export function CommunitySettings({
   client,
@@ -703,6 +713,8 @@ export function CommunitySettings({
   if (can(p, P.manageServer)) tabs.push(["moderation", "Moderation"]);
   if (can(p, P.manageRoles)) tabs.push(["roles", "Roles"]);
   if (can(p, P.banMembers)) tabs.push(["bans", "Bans"]);
+  if (can(p, P.manageServer)) tabs.push(["bots", "Bots"]);
+  if (can(p, P.manageChannels)) tabs.push(["webhooks", "Webhooks"]);
   if (can(p, P.viewAuditLog)) tabs.push(["audit", "Audit log"]);
   const [tab, setTab] = useState<SettingsTab>(tabs[0]?.[0] ?? "overview");
   return (
@@ -712,6 +724,8 @@ export function CommunitySettings({
         {tab === "moderation" && <Moderation client={client} screen={screen} community={community} />}
         {tab === "roles" && <Roles client={client} screen={screen} community={community} />}
         {tab === "bans" && <Bans client={client} screen={screen} community={community} />}
+        {tab === "bots" && <Bots client={client} screen={screen} community={community} />}
+        {tab === "webhooks" && <Webhooks client={client} screen={screen} community={community} />}
         {tab === "audit" && <Audit client={client} community={community} />}
       </Tabs>
     </Dialog>
@@ -1084,6 +1098,314 @@ function Bans({ client, screen, community }: { client: Client; screen: Screen; c
           ))}
         </ul>
       )}
+    </div>
+  );
+}
+
+// -- Bots and webhooks --------------------------------------------------------
+
+function textChannels(community: Community): Channel[] {
+  return byPosition(community.channels.filter((c) => c.kind === "text"));
+}
+
+/// Channels to grant a bot, as checkboxes.
+function ChannelPicks({
+  community,
+  picked,
+  onChange,
+  label,
+}: {
+  community: Community;
+  picked: number[];
+  onChange: (next: number[]) => void;
+  label: string;
+}) {
+  return (
+    <fieldset className="permissions">
+      <legend>{label}</legend>
+      {textChannels(community).map((c) => (
+        <label key={c.id} className="toggle">
+          <input
+            type="checkbox"
+            checked={picked.includes(c.id)}
+            onChange={(e) => onChange(e.target.checked ? [...picked, c.id] : picked.filter((x) => x !== c.id))}
+          />
+          <span>#{c.name}</span>
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
+function grantsOf(channels: number[]) {
+  return channels.map((channel) => ({ channel, permissions: BOT_GRANT }));
+}
+
+function Bots({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
+  const bots = community.members.filter((m) => m.bot);
+  const [code, setCode] = useState("");
+  const [card, setCard] = useState<BotCard | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [channels, setChannels] = useState<number[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editChannels, setEditChannels] = useState<number[]>([]);
+  const name = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
+  return (
+    <div className="stack">
+      <p className="muted">
+        A bot is a member with keys of its own, run by whoever set it up with <code>comvoip-bot</code>. It reads and
+        sends only in the channels picked here, and members see it marked as a bot.
+      </p>
+      <Notice screen={screen} />
+      {bots.length === 0 ? (
+        <p className="muted">No bots yet.</p>
+      ) : (
+        <ul className="plain" aria-label="Bots">
+          {bots.map((b) => (
+            <li key={b.id} className="stack">
+              <div className="row spread">
+                <span>
+                  <strong>{b.nickname || b.name}</strong> <span className="badge">Bot</span>{" "}
+                  <span className="muted">
+                    {b.bot!.reads.length ? b.bot!.reads.map((c) => `#${name(c)}`).join(", ") : "no channels"}
+                    {b.bot!.commands.length > 0 && ` · ${b.bot!.commands.map((c) => `/${c.name}`).join(" ")}`}
+                  </span>
+                </span>
+                <span className="row">
+                  <button
+                    onClick={() => {
+                      setEditing(b.id);
+                      setEditChannels(b.bot!.reads);
+                    }}
+                  >
+                    Channels
+                  </button>
+                  <button
+                    className="danger"
+                    onClick={() => {
+                      if (confirm(`Remove the bot ${b.name}? It stops reading at once.`)) {
+                        void act(client, { kind: "removeBot", member: b.id });
+                      }
+                    }}
+                  >
+                    Remove
+                  </button>
+                </span>
+              </div>
+              {editing === b.id && (
+                <form
+                  className="stack"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void act(client, { kind: "editBot", member: b.id, channels: grantsOf(editChannels) });
+                    setEditing(null);
+                  }}
+                >
+                  <ChannelPicks community={community} picked={editChannels} onChange={setEditChannels} label={`Channels ${b.name} can read and send in`} />
+                  <span className="row">
+                    <button className="primary" type="submit">
+                      Save
+                    </button>
+                    <button type="button" onClick={() => setEditing(null)}>
+                      Cancel
+                    </button>
+                  </span>
+                </form>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!card) {
+            client
+              .request<BotCard>({ op: "botCard", code: code.trim() })
+              .then((c) => {
+                setCard(c);
+                setProblem(null);
+              })
+              .catch((err: Error) => setProblem(err.message));
+            return;
+          }
+          void act(client, { kind: "addBot", card: code.trim(), channels: grantsOf(channels) });
+          setCode("");
+          setCard(null);
+          setChannels([]);
+        }}
+      >
+        <label>
+          <span>Add a bot: paste its card</span>
+          <textarea
+            value={code}
+            onChange={(e) => {
+              setCode(e.target.value);
+              setCard(null);
+            }}
+            rows={3}
+            placeholder="The code `comvoip-bot card` printed"
+          />
+        </label>
+        {problem && (
+          <p className="error" role="alert">
+            {problem}
+          </p>
+        )}
+        {card && (
+          <>
+            <p>
+              <strong>{card.name}</strong> <span className="badge">Bot</span>{" "}
+              {card.commands.length > 0 && <span className="muted">{card.commands.map((c) => `/${c.name}`).join(" ")}</span>}
+            </p>
+            <ChannelPicks community={community} picked={channels} onChange={setChannels} label={`Channels ${card.name} can read and send in`} />
+          </>
+        )}
+        <button className="primary" type="submit" disabled={!code.trim() || (card !== null && channels.length === 0)}>
+          {card ? `Add ${card.name}` : "Read card"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+/// 32 random bytes, base64url: the secret in a webhook's URL.
+function newToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function tokenHash(token: string): Promise<string> {
+  const bytes = Uint8Array.from(atob(token.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return btoa(String.fromCharCode(...hash)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function Webhooks({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
+  const channels = textChannels(community);
+  const [channel, setChannel] = useState<number>(channels[0]?.id ?? 0);
+  const [name, setName] = useState("");
+  const [relayBot, setRelayBot] = useState("");
+  // Only a bot that may send in the channel can encrypt its posts.
+  const bots = community.members.filter((m) =>
+    m.bot?.grants.some((g) => g.channel === channel && (BigInt(g.permissions) & P.sendMessages) !== 0n),
+  );
+  const relay = bots.some((b) => b.id === relayBot) ? relayBot : "";
+  // URLs made here, shown until the dialog closes: the server keeps only
+  // their tokens' hashes, so this is the one time they can be copied.
+  const [tokens, setTokens] = useState<{ hash: string; token: string }[]>([]);
+  const urlOf = (w: Webhook) => {
+    const made = tokens.find((t) => t.hash === w.tokenHash);
+    return made ? `${originOf(screen.host)}/v1/hooks/${w.id}/${made.token}` : null;
+  };
+  const issue = async (action: (token: string) => Action) => {
+    const token = newToken();
+    const hash = await tokenHash(token);
+    setTokens((t) => [...t, { hash, token }]);
+    void act(client, action(token));
+  };
+  const channelName = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
+  return (
+    <div className="stack">
+      <p className="muted">
+        A webhook lets another service post into a channel by sending JSON such as{" "}
+        <code>{'{"content": "Deploy finished"}'}</code> to its URL. Posts reach this server unencrypted and wait there, for
+        up to a day, until a member's app or the webhook's bot encrypts them into the channel.
+      </p>
+      <Notice screen={screen} />
+      {community.webhooks.length === 0 ? (
+        <p className="muted">No webhooks yet.</p>
+      ) : (
+        <ul className="plain" aria-label="Webhooks">
+          {community.webhooks.map((w) => {
+            const url = urlOf(w);
+            const bot = w.relayBot ? community.members.find((m) => m.id === w.relayBot) : undefined;
+            return (
+              <li key={w.id} className="stack">
+                <div className="row spread">
+                  <span>
+                    <strong>{w.name}</strong> <span className="muted">in #{channelName(w.channel)}</span>
+                    {bot && <span className="muted"> · encrypted by {bot.name}</span>}
+                  </span>
+                  <span className="row">
+                    <button
+                      onClick={() => {
+                        if (confirm(`Make a new URL for ${w.name}? The old one stops working.`)) {
+                          void issue((token) => ({ kind: "rotateWebhook", webhook: w.id, token }));
+                        }
+                      }}
+                    >
+                      New URL
+                    </button>
+                    <button
+                      className="danger"
+                      onClick={() => {
+                        if (confirm(`Delete the webhook ${w.name}?`)) void act(client, { kind: "deleteWebhook", webhook: w.id });
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </span>
+                </div>
+                {url && (
+                  <>
+                    <CopyLink link={url} label={`URL of ${w.name}`} />
+                    <small className="muted">Copy it now: it isn't shown again. Anyone with it can post here.</small>
+                  </>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <form
+        className="stack fields"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const trimmed = name.trim();
+          if (!trimmed || !channel) return;
+          void issue((token) => ({
+            kind: "createWebhook",
+            channel,
+            name: trimmed,
+            token,
+            ...(relay ? { relayBot: relay } : {}),
+          }));
+          setName("");
+        }}
+      >
+        <label>
+          <span>Webhook name</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={32} placeholder="Deploys" />
+        </label>
+        <label>
+          <span>Channel</span>
+          <select value={channel} onChange={(e) => setChannel(Number(e.target.value))}>
+            {channels.map((c) => (
+              <option key={c.id} value={c.id}>
+                #{c.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {bots.length > 0 && (
+          <label>
+            <span>Encrypted by</span>
+            <select value={relay} onChange={(e) => setRelayBot(e.target.value)}>
+              <option value="">Members' apps</option>
+              {bots.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button className="primary" type="submit" disabled={!name.trim() || !channel}>
+          Create webhook
+        </button>
+      </form>
     </div>
   );
 }

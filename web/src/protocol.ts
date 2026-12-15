@@ -116,6 +116,10 @@ export type Request =
       previews?: LinkPreview[];
       thread?: ThreadRef;
     }
+  /// Sends `/name args` sealed to the bot `bot` (hex identity).
+  | { op: "command"; channel: number; bot: string; name: string; args: string }
+  /// A bot card's name and commands, from its code: BotCard.
+  | { op: "botCard"; code: string }
   /// Seals and uploads `file` for the channel; answers the upload's id at
   /// once, its progress showing in `uploads`.
   | { op: "attach"; channel: number; conversation?: string; file: File }
@@ -309,7 +313,14 @@ export type Action =
   | { kind: "setVerification"; level: Verification }
   | { kind: "setAutomod"; rules: AutomodRule[] }
   /// Lets a member held back by the approval level take part.
-  | { kind: "approve"; member: string };
+  | { kind: "approve"; member: string }
+  | { kind: "addBot"; card: string; channels: ChannelGrant[] }
+  | { kind: "editBot"; member: string; channels: ChannelGrant[] }
+  | { kind: "removeBot"; member: string }
+  /// `token`: 32 random bytes, base64url, the secret in the webhook's URL.
+  | { kind: "createWebhook"; channel: number; name: string; token: string; relayBot?: string }
+  | { kind: "rotateWebhook"; webhook: number; token: string }
+  | { kind: "deleteWebhook"; webhook: number };
 
 /// What new members must pass before they may send or speak: nothing, a
 /// 10-minute wait from joining, or a moderator's approval.
@@ -352,6 +363,34 @@ export interface Report {
   /// `ref`.
   edits: { id: number; ref: string } | null;
   problem: string | null;
+}
+
+export interface ChannelGrant {
+  channel: number;
+  permissions: number;
+}
+
+export interface BotCommand {
+  name: string;
+  description: string;
+}
+
+/// A bot card read from its code, before the bot is added.
+export interface BotCard {
+  id: string;
+  name: string;
+  commands: BotCommand[];
+}
+
+export interface Webhook {
+  /// Its entry's sequence, in its URL.
+  id: number;
+  channel: number;
+  name: string;
+  /// The bot that encrypts its posts (hex), or null: members' apps do.
+  relayBot: string | null;
+  /// SHA-256 of its URL's token, base64url.
+  tokenHash: string;
 }
 
 export type Reply =
@@ -442,6 +481,9 @@ export interface Member {
   joinedAt: number;
   /// Held back by the verification level: they may read but not send.
   unverified: boolean;
+  /// Set for a bot: its commands, and what it may do in each channel.
+  /// `reads`: the channels it may view.
+  bot: { commands: BotCommand[]; grants: ChannelGrant[]; reads: number[] } | null;
 }
 
 export interface View {
@@ -477,6 +519,7 @@ export interface View {
     permissions: number;
     /// `channel`: one overwrites can change.
     permissionNames: { value: number; name: string; channel: boolean }[];
+    webhooks: Webhook[];
   } | null;
 }
 
@@ -529,6 +572,10 @@ export interface ChatMessage {
   /// only from that message's own sender. `text`, `emoji` and `previews`
   /// are the new ones.
   edit?: { target: number };
+  /// A webhook's post its sender relayed: shown under the webhook's name.
+  webhook?: number | null;
+  /// A command for this bot (hex), which only the bot can read.
+  commandFor?: string | null;
 }
 
 /// Unread messages in a channel, and how many of them mention this member.

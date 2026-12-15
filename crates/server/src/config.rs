@@ -55,6 +55,11 @@ pub struct Config {
     /// is answered, no conversation moves here, and none hosted here
     /// moves away.
     pub hub_moves: bool,
+    /// Whether bots may be added or widened (`AddBot`, `EditBot`) and
+    /// webhooks made, renewed (`CreateWebhook`, `RotateWebhook`) and posted
+    /// to. Off until apps in use replay these entries; removing a bot or
+    /// webhook is always taken.
+    pub bots: bool,
     /// Whether this server keeps copies of conversations hosted elsewhere
     /// for its home accounts among their members, and serves its own
     /// conversations' copies to their members' homes (`COMVOIP_REPLICAS`,
@@ -236,6 +241,7 @@ impl Config {
         let open_signup = switch(&lookup, "COMVOIP_OPEN_SIGNUP", false)?;
         let relay = switch(&lookup, "COMVOIP_RELAY", true)?;
         let failover = switch(&lookup, "COMVOIP_FAILOVER", true)?;
+        let bots = switch(&lookup, "COMVOIP_BOTS", false)?;
         let peer_origins = peer_origins(&lookup)?;
         let network = network(&lookup, &domain)?;
         let media_dir = lookup("COMVOIP_MEDIA_DIR")
@@ -269,6 +275,7 @@ impl Config {
             open_signup,
             relay,
             failover,
+            bots,
             failover_after: std::time::Duration::from_secs(
                 comvoip_core::community::FAILOVER_AFTER_SECONDS,
             ),

@@ -582,6 +582,31 @@ pub(crate) async fn opened_ready(
     }
 }
 
+/// Whether an entry adds or widens a bot or makes or renews a webhook,
+/// which a server takes only with `COMVOIP_BOTS` on; removing either is
+/// always taken.
+fn adds_bots(entry: &pb::Signed) -> bool {
+    use comvoip_proto::v1::community_entry::Change;
+    comvoip_proto::v1::CommunityEntry::decode(entry.body.as_slice()).is_ok_and(|e| {
+        matches!(
+            e.change,
+            Some(
+                Change::AddBot(_)
+                    | Change::EditBot(_)
+                    | Change::CreateWebhook(_)
+                    | Change::RotateWebhook(_)
+            )
+        )
+    })
+}
+
+fn bots_off() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotPermitted,
+        "This server doesn't take bots or webhooks yet. Its operator can turn them on with COMVOIP_BOTS=true.",
+    )
+}
+
 fn not_open() -> ApiError {
     ApiError::new(
         ErrorCode::NotFound,
@@ -1148,6 +1173,9 @@ async fn handle(
                     Err(f) => to.failure(id, f),
                 };
             }
+            if !app.config.bots && adds_bots(&entry) {
+                return to.error(id, &bots_off(), "bots off");
+            }
             if community.space() != 0
                 && let Err(f) = crate::moves::check_ready(app, community, &entry).await
             {
@@ -1233,6 +1261,15 @@ async fn handle(
             Ok(commits) => to.reply(id, Reply::Commits(commits)),
             Err(f) => to.failure(id, f),
         },
+        Request::GetWebhookPosts(_) => {
+            if to.0 != 0 || !app.config.bots {
+                return to.reply(id, Reply::WebhookPosts(pb::WebhookPosts::default()));
+            }
+            match crate::webhooks::claim(app, &session.identity, &session.device).await {
+                Ok(posts) => to.reply(id, Reply::WebhookPosts(posts)),
+                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+            }
+        }
         Request::SendMessage(m) => {
             match app
                 .delivery

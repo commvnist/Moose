@@ -61,6 +61,9 @@ services:
       # Whether conversations may move between this server and members'
       # home servers.
       COMVOIP_HUB_MOVES: ${COMVOIP_HUB_MOVES:-true}
+      # Whether admins may add bots and webhooks. Turn on once members'
+      # desktop and Android apps are on a release that shows bots.
+      COMVOIP_BOTS: ${COMVOIP_BOTS:-false}
       # Whether this server keeps copies of conversations hosted elsewhere
       # for its accounts, and serves its own to members' home servers.
       COMVOIP_REPLICAS: ${COMVOIP_REPLICAS:-true}

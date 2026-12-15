@@ -604,6 +604,21 @@ impl CommunityService {
         c.hub_moved_at
     }
 
+    /// Whether `member` is a bot here.
+    pub async fn is_bot(&self, member: &PublicKey) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| c.is_bot(member))
+    }
+
+    /// What `f` reads from the state the log replays to, if founded,
+    /// without copying it.
+    pub async fn inspect<R>(&self, f: impl FnOnce(&Community) -> R) -> Option<R> {
+        self.state.read().await.as_ref().map(f)
+    }
+
     /// A copy of the state the log replays to, if founded.
     pub async fn state(&self) -> Option<Community> {
         self.state.read().await.clone()

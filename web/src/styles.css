@@ -2631,6 +2631,61 @@ label.inline {
   font-size: 0.75rem;
 }
 
+/* Bots and webhooks */
+.meta .badge,
+.channel-bots .badge {
+  margin-left: 0;
+}
+
+.channel-bots {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.command-used {
+  font-style: italic;
+}
+
+.command-hints {
+  list-style: none;
+  margin: 0 1.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.command-hints button {
+  display: flex;
+  gap: 0.6rem;
+  width: 100%;
+  text-align: left;
+  padding: 0.35rem 0.5rem;
+  background: none;
+  border: none;
+  border-radius: 6px;
+}
+
+.command-hints button:hover,
+.command-hints button:focus-visible {
+  background: var(--accent-soft);
+}
+
+.webhook-url {
+  font-family: var(--mono, monospace);
+  word-break: break-all;
+  user-select: all;
+}
+
+.fields > label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
 /* Room for one pane (a phone, upright or on its side): the list of
    channels or conversations fills the screen, or what is open does, and a
    back button leads from one to the other (data-pane, set by the app).

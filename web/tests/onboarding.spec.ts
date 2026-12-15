@@ -3,9 +3,10 @@
 // virtual authenticator.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, copyFileSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
 import { test, expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
@@ -5557,5 +5558,123 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
     await context.close();
   } finally {
     await stop(server);
+  }
+});
+
+test("an admin adds a bot by its card and a webhook; the bot answers a command and the webhook's post shows under its name", async ({ browser }) => {
+  // A server of its own that takes bots.
+  const port = PORT + 16;
+  const domain = "w.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_w`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port, { COMVOIP_BOTS: "true" });
+  const state = mkdtempSync(`${tmpdir()}/comvoip-bot-`);
+  const program = "../target/debug/comvoip-bot";
+  let bot: ChildProcess | null = null;
+  try {
+    const { context, page } = await person(browser);
+    await page.goto(setupLink(db, domain, origin));
+    await page.getByLabel("Community name").fill("Garden club");
+    await page.getByLabel("What should people call you?").fill("Gil");
+    const instead = page.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("button", { name: "general", exact: true })).toBeVisible({ timeout: 30_000 });
+
+    // The bot's owner sets it up and runs it on their own machine.
+    execFileSync(program, ["init", "--name", "Weather", "--state", state]);
+    const card = execFileSync(program, ["card", "--command", "weather: Today's forecast", "--state", state]).toString().trim();
+    bot = spawn(
+      program,
+      ["run", "--json", "--server", domain, "--gateway", `ws://127.0.0.1:${port}/v1/gateway`, "--state", state],
+      { stdio: ["pipe", "pipe", "inherit"] },
+    );
+    const heard: { type: string; [key: string]: unknown }[] = [];
+    createInterface({ input: bot.stdout! }).on("line", (line) => heard.push(JSON.parse(line)));
+
+    // The admin adds it by its card to #general.
+    await page.getByRole("button", { name: "Community settings" }).click();
+    await page.getByRole("tab", { name: "Bots" }).click();
+    await page.getByLabel("Add a bot: paste its card").fill(card);
+    await page.getByRole("button", { name: "Read card" }).click();
+    await page.getByRole("checkbox", { name: "#general" }).check();
+    await screen(page, "bots-add");
+    await page.getByRole("button", { name: "Add Weather" }).click();
+    await expect(page.getByRole("list", { name: "Bots" })).toContainText("#general", { timeout: 30_000 });
+
+    // And a webhook for #general, whose URL is shown once.
+    await page.getByRole("tab", { name: "Webhooks" }).click();
+    await page.getByLabel("Webhook name").fill("Deploys");
+    await page.getByRole("button", { name: "Create webhook" }).click();
+    const url = page.getByLabel("URL of Deploys");
+    await expect(url).toBeVisible({ timeout: 30_000 });
+    const hook = (await url.inputValue()).replace(origin, `http://127.0.0.1:${port}`);
+    await screen(page, "webhooks");
+    await page.getByRole("button", { name: "Close" }).click();
+
+    // The channel shows which bots read it.
+    await expect(page.locator(".channel-header .channel-bots")).toContainText("Weather");
+
+    // A command goes to the bot alone; its answer shows as a bot's.
+    const box = page.getByRole("textbox", { name: "Message #general" });
+    await box.fill("/wea");
+    await expect(page.getByRole("list", { name: "Bot commands" })).toContainText("/weather");
+    await send(page, "/weather paris");
+    await expect.poll(() => heard.find((e) => e.type === "command")?.args, { timeout: 30_000 }).toBe("paris");
+    const command = heard.find((e) => e.type === "command")!;
+    expect(command).toMatchObject({ name: "weather", channelName: "general", senderName: "Gil" });
+    await expect(log(page)).toContainText("Used a command for Weather");
+    bot.stdin!.write(JSON.stringify({ op: "send", channel: command.channel, text: "Sunny in paris" }) + "\n");
+    const answer = log(page).locator(".message", { hasText: "Sunny in paris" });
+    await expect(answer).toBeVisible({ timeout: 30_000 });
+    await expect(answer.locator(".badge")).toHaveText("Bot");
+
+    // A post to the webhook is encrypted by the owner's app and shown
+    // under the webhook's name.
+    const posted = await fetch(hook, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: "Deploy finished" }),
+    });
+    expect(posted.status).toBe(204);
+    const post = log(page).locator(".message", { hasText: "Deploy finished" });
+    await expect(post).toBeVisible({ timeout: 30_000 });
+    await expect(post).toContainText("Deploys");
+    await expect(post).toContainText("relayed by Gil");
+    await screen(page, "bot-and-webhook-messages");
+    // The member whose app relayed it can't edit it: the words aren't theirs.
+    await expect(post.getByRole("button", { name: "Edit message" })).toHaveCount(0);
+    await box.press("ArrowUp");
+    await expect(page.getByText("Editing your message")).toHaveCount(0);
+    // A reply to it, and a search that finds it, name the webhook, not
+    // the member whose app relayed it.
+    await post.hover();
+    await post.getByRole("button", { name: "Reply", exact: true }).click();
+    await expect(page.getByRole("status").filter({ hasText: "Replying to" })).toContainText("Replying to Deploys");
+    await send(page, "Thanks");
+    const thanks = log(page).locator(".message", { hasText: "Thanks" });
+    await expect(thanks.locator(".replied strong")).toHaveText("Deploys", { timeout: 30_000 });
+    await page.getByRole("button", { name: "Search messages" }).click();
+    const search = page.getByRole("dialog", { name: "Search Garden club" });
+    await search.getByRole("searchbox", { name: "Search messages" }).fill("deploy");
+    const match = search.getByRole("list", { name: "Matches" }).getByRole("listitem");
+    await expect(match.locator(".meta strong")).toHaveText("Deploys", { timeout: 30_000 });
+    await expect(match.locator(".meta")).toContainText("relayed by Gil");
+    await search.getByRole("button", { name: "Close" }).click();
+    await expect.poll(() => heard.some((e) => e.type === "message" && e.text === "Deploy finished"), { timeout: 30_000 }).toBe(true);
+
+    // The audit log records both.
+    await page.getByRole("button", { name: "Community settings" }).click();
+    await page.getByRole("tab", { name: "Audit log" }).click();
+    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("added the bot");
+    await expect(page.getByRole("list", { name: "Audit log" })).toContainText("created a webhook");
+    await context.close();
+  } finally {
+    bot?.stdin?.end();
+    if (bot) await stop(bot);
+    await stop(server);
+    rmSync(state, { recursive: true, force: true });
   }
 });

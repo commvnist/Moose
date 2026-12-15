@@ -110,6 +110,7 @@ impl Client {
             send_id: vec![],
             attachments: vec![],
             wake: None,
+            ..Default::default()
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m.id,
@@ -135,6 +136,7 @@ impl Client {
             send_id,
             attachments: vec![],
             wake: None,
+            ..Default::default()
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m,
@@ -1710,6 +1712,7 @@ impl Client {
             send_id: comvoip_server::random_bytes::<16>().to_vec(),
             attachments: files,
             wake: None,
+            ..Default::default()
         }))
         .await
         .map(|r| match r {
@@ -3290,6 +3293,7 @@ impl Client {
             thread,
             pins,
             wake: None,
+            webhook_post: 0,
         }))
         .await
         .map(|r| match r {

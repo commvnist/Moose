@@ -11,6 +11,7 @@ import init, {
   lock_pin_secret,
   attachment_keys,
   attachment_sealed_len,
+  bot_card,
   PasswordLogin,
   PasswordRegistration,
   Session,
@@ -704,6 +705,7 @@ type EngineEvent =
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
+  | { type: "historyRead"; channel: number; newest: number | null }
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }
@@ -1152,6 +1154,8 @@ function addMessage(
     ...rich(m),
     // Kept with it, so keeping it again (marked, say) keeps it too.
     ...(m.shown ? { shown: m.shown } : {}),
+    ...(m.webhook != null ? { webhook: m.webhook } : {}),
+    ...(m.commandFor ? { commandFor: m.commandFor } : {}),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
@@ -1289,6 +1293,8 @@ function received(
     serverTime: event.serverTime,
     text: event.text,
     held: event.held ?? null,
+    ...(event.webhook != null ? { webhook: event.webhook } : {}),
+    ...(event.commandFor ? { commandFor: event.commandFor } : {}),
     attachments: event.attachments.map((a) => ({
       blob: a.blob,
       name: a.name,
@@ -6082,6 +6088,24 @@ async function serve(request: Request): Promise<unknown> {
       after(c);
       return null;
     }
+    case "command": {
+      const c = shown();
+      c.screen.notice = null;
+      c.session!.send_command(request.channel, request.bot, request.name, request.args, Date.now());
+      after(c);
+      push();
+      return null;
+    }
+    case "botCard":
+      try {
+        return JSON.parse(bot_card(request.code)) as unknown;
+      } catch (e) {
+        // A card that opens but breaks a limit says which, so its owner
+        // knows what to change.
+        const over = e instanceof Error && /^over the limit: (.*)$/.exec(e.message);
+        if (over) throw new Problem(`That bot card is over a limit (${over[1]}). Its owner can make the bot again within it.`);
+        throw new Problem("That isn't a bot card. Copy the whole code `comvoip-bot card` printed.");
+      }
     case "attach":
       return attach(request.conversation ?? active, request.channel, request.file);
     case "contactCheck": {

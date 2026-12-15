@@ -1236,6 +1236,30 @@ impl Session {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
 
+    /// Sends the command `name` with `args` in `channel` for the bot
+    /// `bot` (hex identity), sealed so only the bot reads it.
+    pub fn send_command(
+        &mut self,
+        channel: f64,
+        bot: &str,
+        name: &str,
+        args: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let bot = manage::key_hex(bot)
+            .ok()
+            .and_then(|b| PublicKey::from_bytes(&b).ok())
+            .ok_or_else(|| JsError::new("bot is a hex identity"))?;
+        self.engine
+            .send_command(channel as Id, &bot, name, args, now_ms as u64);
+        Ok(())
+    }
+
+    /// Whether this app relays webhook posts it may relay (on by default).
+    pub fn set_relaying(&mut self, on: bool, now_ms: f64) {
+        self.engine.set_relaying(on, now_ms as u64);
+    }
+
     /// As send_text, with uploaded files: `attachments` is a JSON array
     /// of `{blob, readSecret, key, name, type, size}`, bytes base64url.
     pub fn send_message(
@@ -1667,6 +1691,7 @@ impl Session {
                         "online": self.engine.online().contains(id),
                         "joinedAt": m.joined_at,
                         "unverified": c.is_unverified(id, now),
+                        "bot": manage::bot_of(c, id),
                     })
                 })
                 .collect();
@@ -1715,6 +1740,7 @@ impl Session {
                 "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
+                "webhooks": manage::webhooks(c),
             })
         });
         json!({
@@ -1729,10 +1755,12 @@ impl Session {
 }
 
 /// The members who may view a channel, as hex keys; null when @everyone
-/// may view it and no overwrite denies View Channel to anyone, which spares
-/// checking each member in most channels.
+/// may view it, every bot is granted View there and no overwrite denies
+/// View Channel to anyone, which spares checking each member in most
+/// channels.
 fn viewers(c: &comvoip_core::community::Community, channel: u64, now: u64) -> Value {
     let restricted = !c.everyone_may_view(channel)
+        || c.hides_from_a_bot(channel)
         || c.channels.get(&channel).is_some_and(|ch| {
             c.overwrites_of(ch)
                 .values()
@@ -1818,7 +1846,8 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
 }
 
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
-/// "changed"}`, `{type: "ready", channel}`, `{type: "message", channel, id,
+/// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
+/// newest}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
 /// channel, message}` or `{type: "notice", notice: "hidingChanges" |
 /// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
@@ -1828,6 +1857,9 @@ fn event_json(event: &Event) -> Value {
         Event::SignedIn { member } => json!({"type": "signedIn", "member": member}),
         Event::CommunityChanged => json!({"type": "changed"}),
         Event::ChannelReady { channel } => json!({"type": "ready", "channel": channel}),
+        Event::HistoryRead { channel, newest } => {
+            json!({"type": "historyRead", "channel": channel, "newest": newest})
+        }
         Event::Message(m) => json!({
             "type": "message",
             "channel": m.channel,
@@ -1877,6 +1909,10 @@ fn event_json(event: &Event) -> Value {
             "hash": b64(&m.hash),
             "replies": m.replies,
             "lastReplyAt": m.last_reply_at,
+            // A relayed webhook post's webhook (shown under its name), or
+            // null; a command's bot (hex identity), or null.
+            "webhook": m.webhook,
+            "commandFor": m.command.as_ref().and_then(|c| PublicKey::from_bytes(&c.bot).ok()).map(|b| hex(&b)),
         }),
         Event::Pins {
             channel,
@@ -2199,4 +2235,11 @@ fn thread_ref(v: &Value) -> Result<comvoip_client::ThreadRef, JsError> {
         .try_into()
         .map_err(|_| JsError::new("a message reference's hash is 32 bytes"))?;
     Ok(comvoip_client::ThreadRef { id, hash })
+}
+
+/// A bot card's name, identity and commands, from the code an admin
+/// pastes: `{id, name, commands: [{name, description}]}`.
+#[wasm_bindgen]
+pub fn bot_card(code: &str) -> Result<String, JsError> {
+    Ok(manage::card_preview(code)?.to_string())
 }

@@ -2464,3 +2464,456 @@ fn a_conversation_takes_no_verification_level() {
     log.state.apply(&signed).unwrap();
     assert_eq!(log.state.verification, Verification::None);
 }
+
+// -- Bots -------------------------------------------------------------------
+
+const SEND: Permissions = Permissions::SEND_MESSAGES;
+
+/// A bot's keys and the card it signs for them.
+struct BotKeys {
+    person: Person,
+    command: [u8; 32],
+}
+
+impl BotKeys {
+    fn new() -> Self {
+        Self {
+            person: Person::new(),
+            command: [7; 32],
+        }
+    }
+
+    fn card(&self) -> Signed {
+        sign_card(
+            &self.person.key,
+            self.person.document(),
+            "Weather",
+            self.command,
+            &[("weather".into(), "Today's forecast".into())],
+        )
+    }
+}
+
+fn grant(channel: Id, permissions: Permissions) -> pb::ChannelGrant {
+    pb::ChannelGrant {
+        channel,
+        permissions: permissions.0,
+    }
+}
+
+fn add_bot(bot: &BotKeys, grants: Vec<pb::ChannelGrant>) -> PbChange {
+    PbChange::AddBot(pb::AddBot {
+        card: Some(bot.card()),
+        grants,
+    })
+}
+
+fn remove_bot(bot: &BotKeys) -> PbChange {
+    PbChange::RemoveBot(pb::RemoveBot {
+        bot: bot.person.id().to_vec(),
+    })
+}
+
+/// A community with two channels no overwrite touches, which @everyone
+/// may view, and a bot granted only the first.
+fn with_bot() -> (Person, BotKeys, Log, Id, Id) {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let ops = log.by(&owner, channel("ops", 0)).sequence;
+    let general = log.by(&owner, channel("general", 0)).sequence;
+    let bot = BotKeys::new();
+    log.by(&owner, add_bot(&bot, vec![grant(ops, VIEW.union(SEND))]));
+    (owner, bot, log, ops, general)
+}
+
+fn devices(key: &PublicKey) -> Option<Vec<PublicKey>> {
+    Some(vec![*key])
+}
+
+#[test]
+fn a_bot_reads_only_the_channels_granted_by_replay_and_by_each_entry() {
+    let (_owner, bot, log, ops, general) = with_bot();
+    let bot = bot.person.id();
+    // Whole recompute: the state the log replays to.
+    let replayed = Community::replay(&log.entries).unwrap();
+    for (channel, reads) in [(ops, true), (general, false)] {
+        let readers = crate::encryption::Readers::of_channel(&replayed, channel, &devices);
+        assert_eq!(
+            readers.devices.contains_key(&bot),
+            reads,
+            "channel {channel}"
+        );
+    }
+    // Entry by entry, as servers and apps follow a log: the AddBot is one
+    // member's change.
+    let mut tracker = crate::encryption::ReaderTracker::with_history();
+    let (mut state, applied) = Community::found(&log.entries[0]).unwrap();
+    tracker.observe(&state, &applied.effect, &devices);
+    for entry in &log.entries[1..] {
+        let applied = state.apply(entry).unwrap();
+        tracker.observe(&state, &applied.effect, &devices);
+    }
+    for (channel, reads) in [(ops, true), (general, false)] {
+        let readers = tracker.readers_at(channel, state.head_sequence).unwrap();
+        assert_eq!(
+            readers.devices.contains_key(&bot),
+            reads,
+            "channel {channel}"
+        );
+    }
+}
+
+#[test]
+fn an_edited_grant_moves_the_bot_between_channels_entry_by_entry() {
+    let (owner, bot, mut log, ops, general) = with_bot();
+    let mut tracker = crate::encryption::ReaderTracker::with_history();
+    let mut state = Community::replay(&log.entries).unwrap();
+    tracker.observe(&state, &Effect::AccessChanged, &devices);
+    let id = bot.person.id();
+    // A whole recompute, as when a device starts following a log.
+    let reads_now = |tracker: &crate::encryption::ReaderTracker, state: &Community, c| {
+        tracker
+            .readers_at(c, state.head_sequence)
+            .unwrap()
+            .devices
+            .contains_key(&id)
+    };
+    assert!(reads_now(&tracker, &state, ops));
+    assert!(!reads_now(&tracker, &state, general));
+    let entry = log.next(
+        &owner.key,
+        PbChange::EditBot(pb::EditBot {
+            bot: bot.person.id().to_vec(),
+            grants: vec![grant(general, VIEW)],
+            card: None,
+        }),
+    );
+    let applied = state.apply(&entry).unwrap();
+    tracker.observe(&state, &applied.effect, &devices);
+    assert!(!reads_now(&tracker, &state, ops));
+    assert!(reads_now(&tracker, &state, general));
+}
+
+#[test]
+fn a_bot_holds_its_grant_whatever_roles_and_overwrites_say() {
+    let (owner, bot, mut log, ops, general) = with_bot();
+    let id = bot.person.id();
+    let later = log.by(&owner, channel("later", 0)).sequence;
+    assert_eq!(log.state.channel_permissions(&id, ops, 0), VIEW.union(SEND));
+    assert_eq!(
+        log.state.channel_permissions(&id, general, 0),
+        Permissions::NONE
+    );
+    assert_eq!(
+        log.state.channel_permissions(&id, later, 0),
+        Permissions::NONE
+    );
+    assert_eq!(log.state.base_permissions(&id), Permissions::NONE);
+    // An @everyone deny on ops narrows people, not the bot.
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Channel(ops),
+            Subject::Role(EVERYONE),
+            Permissions::NONE,
+            SEND,
+        ),
+    );
+    assert_eq!(log.state.channel_permissions(&id, ops, 0), VIEW.union(SEND));
+    // A channel every person views hides from the bot all the same, and
+    // still hides nothing from people.
+    assert!(log.state.hides_from_a_bot(general));
+    assert!(!log.state.hides_from_a_bot(ops));
+    assert!(log.state.everyone_may_view(general));
+    // A removal hidden there leaks nothing to the bot, so people's
+    // sending doesn't pause for it.
+    assert!(!crate::gossip::sending_paused(
+        &log.state,
+        general,
+        crate::gossip::Trust::Paused
+    ));
+    // Roles and member overwrites can't be set on a bot.
+    assert!(log.try_by(&owner, set_roles(&bot.person, &[])).is_err());
+    assert_eq!(
+        log.try_by(
+            &owner,
+            overwrite(
+                pb::set_overwrite::Target::Channel(general),
+                Subject::Member(id),
+                VIEW,
+                Permissions::NONE,
+            ),
+        )
+        .unwrap_err(),
+        EntryError::Invalid("a bot's grants are set with EditBot")
+    );
+}
+
+#[test]
+fn adding_a_bot_needs_manage_server_and_each_right_granted() {
+    let owner = Person::new();
+    let admin = Person::new();
+    let mut log = Log::found(&owner);
+    let ops = log.by(&owner, channel("ops", 0)).sequence;
+    let managers = log
+        .by(
+            &owner,
+            role(
+                "managers",
+                Permissions::MANAGE_SERVER.union(Permissions::MANAGE_ROLES),
+            ),
+        )
+        .sequence;
+    log.admit(&owner, &admin);
+    let bot = BotKeys::new();
+    // Without Manage Server.
+    assert_eq!(
+        log.try_by(&admin, add_bot(&bot, vec![grant(ops, VIEW)]))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    log.by(&owner, set_roles(&admin, &[managers]));
+    // Denied Send in ops, so cannot grant it there.
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Channel(ops),
+            Subject::Member(admin.id()),
+            Permissions::NONE,
+            SEND,
+        ),
+    );
+    assert_eq!(
+        log.try_by(&admin, add_bot(&bot, vec![grant(ops, VIEW.union(SEND))]))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    // Rights outside what bots hold, even ones the owner has.
+    assert!(matches!(
+        log.try_by(
+            &owner,
+            add_bot(
+                &bot,
+                vec![grant(ops, VIEW.union(Permissions::MANAGE_MESSAGES))]
+            )
+        ),
+        Err(EntryError::Invalid(_))
+    ));
+    log.by(&admin, add_bot(&bot, vec![grant(ops, VIEW)]));
+    assert!(log.state.is_bot(&bot.person.id()));
+}
+
+#[test]
+fn a_card_not_signed_by_its_bot_is_refused() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let ops = log.by(&owner, channel("ops", 0)).sequence;
+    let bot = BotKeys::new();
+    let forger = Person::new();
+    let forged = sign_card(&forger.key, bot.person.document(), "Weather", [7; 32], &[]);
+    assert_eq!(
+        log.try_by(
+            &owner,
+            PbChange::AddBot(pb::AddBot {
+                card: Some(forged),
+                grants: vec![grant(ops, VIEW)],
+            }),
+        )
+        .unwrap_err(),
+        EntryError::BadSignature
+    );
+}
+
+#[test]
+fn a_bot_signs_only_its_own_leaving_and_document() {
+    let (owner, bot, mut log, ops, _) = with_bot();
+    assert_eq!(
+        log.try_by(&bot.person, invite(b"code", 0, 0)).unwrap_err(),
+        EntryError::NotPermitted
+    );
+    assert_eq!(
+        log.try_by(&bot.person, channel("mine", 0)).unwrap_err(),
+        EntryError::NotPermitted
+    );
+    // Any person may carry another member's newer document; a bot may not.
+    let owner_newer = owner.document_by(&owner.key, 2);
+    assert_eq!(
+        log.try_by(
+            &bot.person,
+            PbChange::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(owner_newer),
+            }),
+        )
+        .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let newer = bot.person.document_by(&bot.person.key, 2);
+    log.by(
+        &bot.person,
+        PbChange::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(newer),
+        }),
+    );
+    assert!(
+        log.state
+            .bot(&bot.person.id())
+            .unwrap()
+            .grants
+            .contains_key(&ops)
+    );
+    log.by(&bot.person, PbChange::Leave(pb::Leave {}));
+    assert!(!log.state.is_member(&bot.person.id()));
+}
+
+#[test]
+fn a_removed_bot_cannot_join_as_a_person_until_added_again() {
+    for removal in ["remove", "kick"] {
+        let (owner, bot, mut log, ops, _) = with_bot();
+        let change = if removal == "remove" {
+            remove_bot(&bot)
+        } else {
+            kick(&bot.person)
+        };
+        let applied = log.by(&owner, change);
+        assert!(
+            matches!(applied.effect, Effect::MemberRemoved { .. }),
+            "{removal}"
+        );
+        assert!(!log.state.is_member(&bot.person.id()));
+        let code = b"open door".to_vec();
+        log.by(&owner, invite(&code, 0, 0));
+        assert!(
+            log.try_by(&bot.person, join(&bot.person, &code)).is_err(),
+            "{removal}"
+        );
+        log.by(&owner, add_bot(&bot, vec![grant(ops, VIEW)]));
+        assert!(log.state.is_bot(&bot.person.id()), "{removal}");
+    }
+}
+
+#[test]
+fn conversations_take_no_bots() {
+    let owner = Person::new();
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    let ops = log.by(&owner, channel("ops", 0)).sequence;
+    assert!(matches!(
+        log.try_by(&owner, add_bot(&BotKeys::new(), vec![grant(ops, VIEW)])),
+        Err(EntryError::Invalid(_))
+    ));
+}
+
+#[test]
+fn no_verification_level_holds_back_a_bot_an_admin_added() {
+    for level in [pb::VerificationLevel::Wait, pb::VerificationLevel::Approval] {
+        let owner = Person::new();
+        let mut log = Log::found(&owner);
+        log.by(&owner, set_level(level));
+        let ops = log.by(&owner, channel("ops", 0)).sequence;
+        let bot = BotKeys::new();
+        log.by(&owner, add_bot(&bot, vec![grant(ops, VIEW.union(SEND))]));
+        let id = bot.person.id();
+        let joined_at = log.state.members[&id].joined_at;
+        assert!(!log.state.is_unverified(&id, joined_at), "{level:?}");
+        assert!(
+            log.state
+                .channel_permissions(&id, ops, joined_at)
+                .contains(SEND),
+            "{level:?}"
+        );
+        assert_eq!(log.state.wait_counts_from(&id), None, "{level:?}");
+    }
+}
+
+// -- Webhooks ---------------------------------------------------------------
+
+fn create_webhook(channel: Id, relay_bot: Option<&BotKeys>) -> PbChange {
+    PbChange::CreateWebhook(pb::CreateWebhook {
+        channel,
+        name: "CI".into(),
+        token_hash: [1; 32].to_vec(),
+        relay_bot: relay_bot
+            .map(|b| b.person.id().to_vec())
+            .unwrap_or_default(),
+    })
+}
+
+#[test]
+fn a_webhooks_named_bot_relays_it_while_it_may_send_and_people_otherwise() {
+    let (owner, bot, mut log, ops, general) = with_bot();
+    let alice = Person::new();
+    log.admit(&owner, &alice);
+    // A bot that may not send in #general can't be its relayer.
+    assert!(matches!(
+        log.try_by(&owner, create_webhook(general, Some(&bot))),
+        Err(EntryError::Invalid(_))
+    ));
+    let by_bot = log.by(&owner, create_webhook(ops, Some(&bot))).sequence;
+    let by_people = log.by(&owner, create_webhook(ops, None)).sequence;
+    let bot_id = bot.person.id();
+    assert_eq!(log.state.relayers(by_bot, 0), [bot_id].into());
+    // Only its relayer's text, in its own channel, shows as the webhook's.
+    assert!(log.state.relayed(ops, &bot_id, by_bot, 0));
+    assert!(!log.state.relayed(ops, &alice.id(), by_bot, 0));
+    assert!(!log.state.relayed(general, &bot_id, by_bot, 0));
+    // People relay a webhook naming no bot, and a bot never does.
+    assert_eq!(
+        log.state.relayers(by_people, 0),
+        [owner.id(), alice.id()].into()
+    );
+    // Once the bot may not send there, people relay its webhook.
+    log.by(
+        &owner,
+        PbChange::EditBot(pb::EditBot {
+            bot: bot_id.to_vec(),
+            grants: vec![grant(ops, VIEW)],
+            card: None,
+        }),
+    );
+    assert_eq!(
+        log.state.relayers(by_bot, 0),
+        [owner.id(), alice.id()].into()
+    );
+    // Deleting the channel ends its webhooks.
+    log.by(
+        &owner,
+        PbChange::DeleteChannel(pb::DeleteChannel { channel: ops }),
+    );
+    assert!(log.state.webhooks.is_empty());
+}
+
+#[test]
+fn a_webhook_needs_manage_channels_and_send_in_its_channel() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    let ops = log.by(&owner, channel("ops", 0)).sequence;
+    let managers = log
+        .by(&owner, role("managers", Permissions::MANAGE_CHANNELS))
+        .sequence;
+    log.admit(&owner, &alice);
+    assert_eq!(
+        log.try_by(&alice, create_webhook(ops, None)).unwrap_err(),
+        EntryError::NotPermitted
+    );
+    log.by(&owner, set_roles(&alice, &[managers]));
+    log.by(
+        &owner,
+        overwrite(
+            pb::set_overwrite::Target::Channel(ops),
+            Subject::Member(alice.id()),
+            Permissions::NONE,
+            SEND,
+        ),
+    );
+    assert_eq!(
+        log.try_by(&alice, create_webhook(ops, None)).unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let hook = log.by(&owner, create_webhook(ops, None)).sequence;
+    // Alice may still delete it: deleting needs Manage Channels alone.
+    log.by(
+        &alice,
+        PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
+    );
+    assert!(log.state.webhooks.is_empty());
+}

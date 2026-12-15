@@ -156,9 +156,14 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// member}`, `{kind: "ban", member, reason?}`, `{kind: "timeout", member,
 /// until}`, `{kind: "setNickname", member, nickname}`, `{kind: "rename",
 /// name}`, `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
-/// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]).
+/// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
+/// `{kind: "addBot", card, channels: [{channel, permissions}]}`, `{kind:
+/// "editBot", member, channels}`, `{kind: "removeBot", member}`, `{kind:
+/// "createWebhook", channel, name, token, relayBot?}`, `{kind:
+/// "rotateWebhook", webhook, token}`, `{kind: "deleteWebhook", webhook}`.
 /// `createChannel` and `editChannel` take `slowmode`, seconds. Members are
-/// hex identity keys; permissions are numbers.
+/// hex identity keys; permissions are numbers; a card is its code and a
+/// token base64url.
 pub fn change_of(action: &Value) -> Result<Change, JsError> {
     let kind = text(action, "kind")?;
     Ok(match kind.as_str() {
@@ -286,8 +291,111 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             ..Default::default()
         }),
         "leave" => Change::Leave(pb::Leave {}),
+        "addBot" => Change::AddBot(pb::AddBot {
+            card: Some(card(action)?),
+            grants: grants(action)?,
+        }),
+        "editBot" => Change::EditBot(pb::EditBot {
+            bot: member(action)?,
+            grants: grants(action)?,
+            card: None,
+        }),
+        "removeBot" => Change::RemoveBot(pb::RemoveBot {
+            bot: member(action)?,
+        }),
+        "createWebhook" => Change::CreateWebhook(pb::CreateWebhook {
+            channel: number(action, "channel")?,
+            name: text(action, "name")?,
+            token_hash: token(action)?,
+            relay_bot: match optional_text(action, "relayBot") {
+                Some(bot) => key_hex(&bot).map_err(|()| bad("relayBot"))?,
+                None => vec![],
+            },
+        }),
+        "rotateWebhook" => Change::RotateWebhook(pb::RotateWebhook {
+            webhook: number(action, "webhook")?,
+            token_hash: token(action)?,
+        }),
+        "deleteWebhook" => Change::DeleteWebhook(pb::DeleteWebhook {
+            webhook: number(action, "webhook")?,
+        }),
         _ => return Err(bad("kind")),
     })
+}
+
+/// A bot card given as its code (base64url), as `comvoip-bot card` prints.
+fn card(action: &Value) -> Result<Signed, JsError> {
+    let bytes = crate::unb64(text(action, "card")?.trim()).map_err(|_| bad("card"))?;
+    Signed::decode(bytes.as_slice()).map_err(|_| bad("card"))
+}
+
+/// `channels: [{channel, permissions}]` as grants.
+fn grants(action: &Value) -> Result<Vec<pb::ChannelGrant>, JsError> {
+    action["channels"]
+        .as_array()
+        .ok_or_else(|| bad("channels"))?
+        .iter()
+        .map(|g| {
+            Ok(pb::ChannelGrant {
+                channel: number(g, "channel")?,
+                permissions: number(g, "permissions")?,
+            })
+        })
+        .collect()
+}
+
+/// The hash of `token` (base64url, the secret in the webhook's URL).
+fn token(action: &Value) -> Result<Vec<u8>, JsError> {
+    let token = crate::unb64(&text(action, "token")?).map_err(|_| bad("token"))?;
+    if token.len() < 16 {
+        return Err(bad("token"));
+    }
+    Ok(comvoip_core::community::hash_token(&token).to_vec())
+}
+
+/// A bot card's name and commands, from its code, before it is added:
+/// `{id, name, commands: [{name, description}]}`.
+pub fn card_preview(code: &str) -> Result<Value, JsError> {
+    let card = card(&json!({ "card": code }))?;
+    let opened = comvoip_core::community::open_card(&card).map_err(|e| match e {
+        comvoip_core::community::EntryError::Limit(what) => {
+            JsError::new(&format!("over the limit: {what}"))
+        }
+        _ => bad("card"),
+    })?;
+    Ok(json!({
+        "id": hex(&opened.identity.current_key()),
+        "name": opened.name,
+        "commands": opened.commands.iter().map(|(name, description)| json!({"name": name, "description": description})).collect::<Vec<_>>(),
+    }))
+}
+
+/// The bots and webhooks: bots by member id, `{commands, grants: [{channel,
+/// permissions}], reads: [channel]}`; webhooks `[{id, channel, name, relayBot, tokenHash}]`.
+pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
+    match c.bot(member) {
+        Some(bot) => json!({
+            "commands": bot.commands.iter().map(|(name, description)| json!({"name": name, "description": description})).collect::<Vec<_>>(),
+            "grants": bot.grants.iter().map(|(channel, p)| json!({"channel": channel, "permissions": p.0})).collect::<Vec<_>>(),
+            "reads": bot.grants.iter().filter(|(_, p)| p.contains(Permissions::VIEW_CHANNEL)).map(|(channel, _)| channel).collect::<Vec<_>>(),
+        }),
+        None => Value::Null,
+    }
+}
+
+pub fn webhooks(c: &Community) -> Vec<Value> {
+    c.webhooks
+        .iter()
+        .map(|(id, w)| {
+            json!({
+                "id": id,
+                "channel": w.channel,
+                "name": w.name,
+                "relayBot": w.relay_bot.as_ref().map(hex),
+                "tokenHash": crate::b64(&w.token_hash),
+            })
+        })
+        .collect()
 }
 
 /// The roles, highest first: `[{id, name, color, permissions, everyone}]`.
@@ -340,6 +448,13 @@ pub fn permission_names() -> Vec<Value> {
         .collect()
 }
 
+/// The identity key a bot card's document names.
+fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
+    let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
+    let document = pb::IdentityDocument::decode(card.identity_document?.body.as_slice()).ok()?;
+    Some(document.identity_key)
+}
+
 /// Adds to `names` the display name each identity has in `entries`,
 /// later entries winning, so members who left are still named. The log
 /// was verified as it was applied, so entries are only decoded here.
@@ -348,6 +463,17 @@ pub fn add_names(names: &mut HashMap<Vec<u8>, String>, entries: &[Signed]) {
         let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
             continue;
         };
+        if let Some(Change::AddBot(pb::AddBot {
+            card: Some(card), ..
+        })) = &entry.change
+            && let Ok(card) = pb::BotCard::decode(card.body.as_slice())
+            && let Some(d) = card
+                .identity_document
+                .and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
+        {
+            names.insert(d.identity_key, card.name);
+            continue;
+        }
         let document = match entry.change {
             Some(Change::Found(f)) => f.owner_document,
             Some(Change::Join(j)) => j.identity_document,
@@ -373,7 +499,13 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
         .filter_map(|signed| {
             let entry = CommunityEntry::decode(signed.body.as_slice()).ok()?;
             let author = PublicKey::from_bytes(&entry.author).ok()?;
-            let (kind, target): (&str, Option<&[u8]>) = match entry.change.as_ref()? {
+            let (kind, target): (&str, Option<Vec<u8>>) = match entry.change.as_ref()? {
+                Change::AddBot(c) => ("added the bot", bot_of_card(c.card.as_ref())),
+                Change::EditBot(c) => ("changed what this bot may do:", Some(c.bot.clone())),
+                Change::RemoveBot(c) => ("removed the bot", Some(c.bot.clone())),
+                Change::CreateWebhook(_) => ("created a webhook", None),
+                Change::RotateWebhook(_) => ("changed a webhook's secret URL", None),
+                Change::DeleteWebhook(_) => ("deleted a webhook", None),
                 Change::Found(_) => ("founded the community", None),
                 Change::SetCommunity(_) => ("changed the community", None),
                 Change::CreateCategory(_) => ("created a category", None),
@@ -386,17 +518,17 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
                 Change::EditRole(_) => ("edited a role", None),
                 Change::DeleteRole(_) => ("deleted a role", None),
                 Change::MoveRole(_) => ("moved a role", None),
-                Change::SetMemberRoles(c) => ("changed the roles of", Some(&c.member)),
+                Change::SetMemberRoles(c) => ("changed the roles of", Some(c.member.clone())),
                 Change::SetOverwrite(_) => ("changed a channel's permissions", None),
                 Change::CreateInvite(_) => ("created an invite", None),
                 Change::RevokeInvite(_) => ("revoked an invite", None),
                 Change::Join(_) => ("joined", None),
                 Change::Leave(_) => ("left", None),
-                Change::Kick(c) => ("kicked", Some(&c.member)),
-                Change::Ban(c) => ("banned", Some(&c.member)),
-                Change::Unban(c) => ("unbanned", Some(&c.member)),
-                Change::Timeout(c) => ("timed out", Some(&c.member)),
-                Change::SetNickname(c) => ("changed the nickname of", Some(&c.member)),
+                Change::Kick(c) => ("kicked", Some(c.member.clone())),
+                Change::Ban(c) => ("banned", Some(c.member.clone())),
+                Change::Unban(c) => ("unbanned", Some(c.member.clone())),
+                Change::Timeout(c) => ("timed out", Some(c.member.clone())),
+                Change::SetNickname(c) => ("changed the nickname of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::RotateIdentity(_) => ("moved to a new identity key", None),
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
@@ -415,7 +547,7 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
                 "time": entry.created_at,
                 "kind": kind,
             });
-            if let Some(target) = target.and_then(|t| PublicKey::from_bytes(t).ok()) {
+            if let Some(target) = target.and_then(|t| PublicKey::from_bytes(&t).ok()) {
                 v["target"] = json!(hex(&target));
                 v["targetName"] = json!(names.get(target.as_bytes().as_slice()));
             }

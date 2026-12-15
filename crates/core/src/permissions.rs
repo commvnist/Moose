@@ -92,6 +92,16 @@ impl Permissions {
     pub const UNVERIFIED_REVOKES: Permissions =
         Permissions(Self::SEND_MESSAGES.0 | Self::SPEAK.0 | Self::VIDEO.0 | Self::SHARE_SCREEN.0);
 
+    /// What a bot may be granted in a channel: reading and posting, never
+    /// moderating, voice or community-wide rights.
+    pub const BOT: Permissions = Permissions(
+        Self::VIEW_CHANNEL.0
+            | Self::SEND_MESSAGES.0
+            | Self::READ_MESSAGE_HISTORY.0
+            | Self::ATTACH_FILES.0
+            | Self::EMBED_LINKS.0,
+    );
+
     /// What a timed-out member loses.
     pub const TIMEOUT_REVOKES: Permissions =
         Permissions(Self::SEND_MESSAGES.0 | Self::CONNECT.0 | Self::SPEAK.0);

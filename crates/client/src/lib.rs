@@ -304,6 +304,10 @@ pub enum Event {
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.
     ChannelReady { channel: Id },
+    /// A page of a channel's history was read, its messages (those that
+    /// opened) shown before this. `newest` is the newest message id the
+    /// page held, opened or not; `None` for an empty page.
+    HistoryRead { channel: Id, newest: Option<u64> },
     /// Boxed, as a message is several times larger than any other event.
     Message(Box<Message>),
     /// A moderator deleted a message: it is no longer shown or kept.
@@ -458,6 +462,12 @@ pub struct Message {
     /// The automod rule the text matches, which hides it until someone
     /// chooses to show it.
     pub held: Option<String>,
+    /// The webhook whose post this relays, shown under the webhook's name
+    /// with "relayed by" its sender: only when the sender may relay that
+    /// webhook, and this is its channel.
+    pub webhook: Option<Id>,
+    /// A command for a bot, which only that bot opens; `text` is empty.
+    pub command: Option<pb::Command>,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -515,6 +525,8 @@ impl Message {
             replies: 0,
             last_reply_at: 0,
             held: None,
+            webhook: None,
+            command: None,
         }
     }
 }
@@ -658,6 +670,8 @@ enum Pending {
         reached: usize,
         moderators: usize,
     },
+    /// Webhook posts this device may relay.
+    WebhookPosts,
 }
 
 impl Pending {
@@ -706,6 +720,9 @@ struct Queued {
     /// The thread it goes in: a text's own, sealed in it too, or for a
     /// reaction or edit its message's, so the thread's pages carry it.
     thread: Option<ThreadRef>,
+    /// The webhook post it relays: the webhook, and the post's id. Its
+    /// content carries the webhook's mark.
+    relay: Option<(Id, u64)>,
 }
 
 impl Queued {
@@ -718,6 +735,30 @@ impl Queued {
             content,
             send_id: comvoip_core::keys::random_bytes(),
             thread,
+            relay: None,
+        }
+    }
+
+    /// A webhook post to relay. Its send id comes from the post, so every
+    /// try of it is one message; another device relaying the same post is
+    /// answered ALREADY_DONE, since the server deletes the post with the
+    /// first message.
+    fn relaying(post: &pb::WebhookPost) -> Self {
+        let mut send_id = *b"webhook\0\0\0\0\0\0\0\0\0";
+        send_id[8..].copy_from_slice(&post.id.to_be_bytes());
+        Self {
+            content: pb::Content {
+                kind: Some(pb::content::Kind::Text(pb::Text {
+                    body: post.content.clone(),
+                    webhook: Some(pb::WebhookMark {
+                        webhook: post.webhook,
+                    }),
+                    ..Default::default()
+                })),
+            },
+            send_id,
+            thread: None,
+            relay: Some((post.webhook, post.id)),
         }
     }
 
@@ -774,6 +815,8 @@ impl Queued {
             thread_hash: self.thread().map_or_else(Vec::new, |t| t.hash.to_vec()),
             title: self.title().to_owned(),
             content: Some(self.content.clone()),
+            webhook: self.relay.map_or(0, |(w, _)| w),
+            webhook_post: self.relay.map_or(0, |(_, p)| p),
         }
     }
 
@@ -798,6 +841,7 @@ impl Queued {
             content,
             send_id,
             thread,
+            relay: (q.webhook_post != 0).then_some((q.webhook, q.webhook_post)),
         }
     }
 }
@@ -815,6 +859,9 @@ struct SentText {
 
 /// Files a message may carry, as the server allows.
 pub const MAX_ATTACHMENTS: usize = 10;
+
+/// Webhook posts the server gives at once (GetWebhookPosts).
+const WEBHOOK_POSTS_PAGE: usize = 20;
 
 /// A group and the work on it: the group carries the channels
 /// [`Engine::slot_channels`] names.
@@ -982,6 +1029,14 @@ pub struct Engine {
     /// ask again.
     names_refused: u32,
     names_retry_at: Option<u64>,
+    /// Whether this device relays webhook posts it may relay.
+    relays: bool,
+    /// Webhook posts are being asked for; another ask waits for the answer.
+    asking_posts: bool,
+    posts_again: bool,
+    /// The last answer was a full page: more are asked for once its posts
+    /// are sent.
+    posts_more: bool,
     /// Groups, by the name of the group in each.
     slots: BTreeMap<Id, Slot>,
     channels: BTreeMap<Id, Channel>,
@@ -1082,6 +1137,10 @@ impl Engine {
             saved_names: None,
             names_refused: 0,
             names_retry_at: None,
+            relays: true,
+            asking_posts: false,
+            posts_again: false,
+            posts_more: false,
             slots: BTreeMap::new(),
             channels: BTreeMap::new(),
             requests: HashMap::new(),
@@ -2237,12 +2296,10 @@ impl Engine {
         now_ms: u64,
     ) {
         self.set_time(now_ms);
-        let mut title = String::new();
         if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
             t.thread = thread.map_or(0, |t| t.id);
             t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
             t.title = t.title.trim().to_owned();
-            title.clone_from(&t.title);
             let forum_post = thread.is_none() && self.is_forum(channel);
             if forum_post && (t.title.is_empty() || t.title.chars().count() > MAX_TITLE) {
                 return self.fail(
@@ -2260,6 +2317,52 @@ impl Engine {
         if let Err(problem) = rich::check(&content) {
             return self.fail(Some(channel), problem);
         }
+        self.queue_text(channel, Queued::placed(content, thread));
+    }
+
+    /// Sends the command `name` with `args` in `channel`, sealed so that
+    /// only `bot` reads which command it is and its arguments; other
+    /// members see that a command was used for the bot. Fails at once
+    /// ([`Event::Failed`]) when the bot can't read the channel or lists no
+    /// such command.
+    pub fn send_command(
+        &mut self,
+        channel: Id,
+        bot: &PublicKey,
+        name: &str,
+        args: &str,
+        now_ms: u64,
+    ) {
+        self.set_time(now_ms);
+        let me = self.identity();
+        let sealed = self.community.as_ref().and_then(|c| {
+            let card = c.bot(bot)?;
+            let reads = c
+                .channel_permissions(bot, channel, self.now)
+                .contains(Permissions::VIEW_CHANNEL);
+            (reads && card.commands.contains_key(name)).then(|| {
+                comvoip_core::bot_commands::seal(bot, &card.command_key, name, args, channel, &me)
+            })
+        });
+        let Some(command) = sealed else {
+            return self.fail(Some(channel), "That bot has no such command here.");
+        };
+        if args.len() > comvoip_core::bot_commands::MAX_ARGS {
+            return self.fail(Some(channel), "That command is too long to send.");
+        }
+        self.queue_text(
+            channel,
+            Queued::new(pb::Content {
+                kind: Some(pb::content::Kind::Text(pb::Text {
+                    command: Some(command),
+                    ..Default::default()
+                })),
+            }),
+        );
+    }
+
+    /// Queues a text for `channel`, or fails at once where none may be sent.
+    fn queue_text(&mut self, channel: Id, text: Queued) {
         if !self.text_channels().iter().any(|(id, _)| *id == channel) {
             return self.fail(Some(channel), "Messages can't be sent here.");
         }
@@ -2273,8 +2376,8 @@ impl Engine {
             return self.fail(Some(channel), PAUSED);
         }
         if let Some(why) = self
-            .automod_refusal(channel, &title)
-            .or_else(|| self.refuse_text(channel, said(&content)))
+            .automod_refusal(channel, text.title())
+            .or_else(|| self.refuse_text(channel, text.said()))
         {
             return self.fail(Some(channel), why);
         }
@@ -2282,7 +2385,7 @@ impl Engine {
             .entry(channel)
             .or_default()
             .outbox
-            .push_back(Outgoing::Text(Queued::placed(content, thread)));
+            .push_back(Outgoing::Text(text));
         self.sync_channel(channel);
         self.pump();
     }
@@ -2382,6 +2485,117 @@ impl Engine {
                 ..Default::default()
             }),
         );
+    }
+
+    /// Whether this device relays webhook posts (on by default); a device
+    /// that stops relaying leaves them to other members' apps or the
+    /// webhook's bot.
+    pub fn set_relaying(&mut self, on: bool, now_ms: u64) {
+        self.set_time(now_ms);
+        self.relays = on;
+        if on {
+            self.ask_posts();
+            self.pump();
+        }
+    }
+
+    /// The webhook a text's mark names, when `sender` may relay it and
+    /// `channel` is its channel at `at` (Unix seconds); any other mark is
+    /// ignored and the text shown as the sender's own.
+    fn webhook_shown(
+        &self,
+        channel: Id,
+        sender: &PublicKey,
+        text: &pb::Text,
+        at: u64,
+    ) -> Option<Id> {
+        self.webhook_allowed(channel, sender, text.webhook.as_ref()?.webhook, at)
+    }
+
+    fn webhook_allowed(&self, channel: Id, sender: &PublicKey, webhook: Id, at: u64) -> Option<Id> {
+        self.community
+            .as_ref()?
+            .relayed(channel, sender, webhook, at)
+            .then_some(webhook)
+    }
+
+    /// Asks for webhook posts this device may relay.
+    fn ask_posts(&mut self) {
+        if !self.relays
+            || !self.member
+            || !self.signed_in
+            || self.hub_space() != 0
+            || self.is_reading()
+        {
+            return;
+        }
+        if self.asking_posts {
+            self.posts_again = true;
+            return;
+        }
+        self.asking_posts = true;
+        self.request(
+            Pending::WebhookPosts,
+            Request::GetWebhookPosts(pb::GetWebhookPosts {}),
+        );
+    }
+
+    /// Queues the posts given to relay (each is this device's to send for
+    /// a minute): those of webhooks this member may relay, in their own
+    /// channel, and not queued already.
+    fn take_posts(&mut self, posts: Vec<pb::WebhookPost>) {
+        self.asking_posts = false;
+        self.posts_more = posts.len() >= WEBHOOK_POSTS_PAGE;
+        let me = self.identity();
+        let mut touched = BTreeSet::new();
+        for post in posts {
+            let Some(community) = &self.community else {
+                break;
+            };
+            let ours = community
+                .webhooks
+                .get(&post.webhook)
+                .is_some_and(|w| w.channel == post.channel)
+                && community.may_relay(&me, post.webhook, self.now);
+            let ch = self.channels.entry(post.channel).or_default();
+            let queued = ch.outbox.iter().any(
+                |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
+            );
+            if ours && !queued {
+                ch.outbox.push_back(Outgoing::Text(Queued::relaying(&post)));
+                touched.insert(post.channel);
+            }
+        }
+        for channel in touched {
+            self.sync_channel(channel);
+        }
+        if std::mem::take(&mut self.posts_again) {
+            self.ask_posts();
+        }
+    }
+
+    /// A relayed post was sent or given up: once none is left queued after
+    /// a full page, the next page is asked for.
+    fn relayed_one(&mut self) {
+        let left = self.channels.values().any(|ch| {
+            ch.outbox
+                .iter()
+                .any(|o| matches!(o, Outgoing::Text(t) if t.relay.is_some()))
+        });
+        if self.posts_more && !left {
+            self.posts_more = false;
+            self.ask_posts();
+        }
+    }
+
+    /// Drops a queued text that won't be sent: its uploads are given up,
+    /// and the person told why, unless it relays a webhook post (which
+    /// the person didn't write; another relayer may send it).
+    fn give_up_text(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
+        self.give_up_files(text);
+        if text.relay.is_none() {
+            self.fail(Some(channel), why);
+        }
     }
 
     /// Asks the server to take an upload of `size` sealed bytes for
@@ -3028,12 +3242,20 @@ impl Engine {
                             message.profile_key = self.profile_key.clone();
                             message.thread = queued.thread();
                             message.title = queued.title().to_owned();
+                            message.webhook = queued.relay.map(|(w, _)| w);
+                            if let Some(pb::content::Kind::Text(t)) = &queued.content.kind {
+                                message.command.clone_from(&t.command);
+                            }
                         }
                         self.events.push(Event::Message(Box::new(message)));
+                    }
+                    if queued.relay.is_some() {
+                        self.relayed_one();
                     }
                 }
                 self.sync_slot(slot);
             }
+            (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
             (Pending::Segments { slot }, Reply::Segments(list)) => {
                 self.segments(slot, list.segments)?;
             }
@@ -3173,6 +3395,8 @@ impl Engine {
             Pending::ReportMessage(moderation::Filing { channel, .. })
             | Pending::ReportKeys(moderation::Filing { channel, .. }, _)
             | Pending::Report { channel, .. } => self.fail(Some(channel), e.message),
+            // Asked again at the next post's notice or sign-in.
+            Pending::WebhookPosts => self.asking_posts = false,
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.fetching_entries = false;
                 self.events.push(Event::DeviceRevoked);
@@ -3326,9 +3550,11 @@ impl Engine {
                         match ch.outbox.front() {
                             Some(Outgoing::Text(_)) => {
                                 if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                                    self.give_up_files(&text);
+                                    self.give_up_text(channel, &text, e.message);
+                                    if text.relay.is_some() {
+                                        self.relayed_one();
+                                    }
                                 }
-                                self.fail(Some(channel), e.message);
                             }
                             Some(Outgoing::Pins(_)) => {
                                 ch.outbox.pop_front();
@@ -3434,6 +3660,8 @@ impl Engine {
             // second time.
             self.names_retry_at = None;
             self.ask_names();
+            self.asking_posts = false;
+            self.ask_posts();
             return;
         }
         match self.intent.clone() {
@@ -4377,6 +4605,7 @@ impl Engine {
             Some(E::Message(m)) => self.arrived(m, true),
             Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
+            Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
             Some(E::IdentityUpdated(document)) => {
                 let own = comvoip_core::identity::verify_document(&document)
                     .is_ok_and(|d| d.identity_key == self.keys.identity.public());
@@ -5377,16 +5606,14 @@ impl Engine {
         let next = ch.outbox.front().expect("checked above");
         if self.gossip.hiding {
             if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                self.give_up_files(&text);
-                self.fail(Some(channel), HIDING);
+                self.give_up_text(channel, &text, HIDING);
             }
             return self.send_next(slot);
         }
         if paused && matches!(next, Outgoing::Text(_)) {
             if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                self.give_up_files(&text);
+                self.give_up_text(channel, &text, PAUSED);
             }
-            self.fail(Some(channel), PAUSED);
             return self.send_next(slot);
         }
         if held || awaiting {
@@ -5400,7 +5627,7 @@ impl Engine {
             Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
         };
-        let (content, send_id) = match next {
+        let (content, send_id, webhook_post) = match next {
             Outgoing::Text(text) => {
                 let mut content = text.content.clone();
                 // The profile key goes on as each try is sealed, so a text
@@ -5408,9 +5635,13 @@ impl Engine {
                 if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
                     t.profile_key = self.profile_key.clone();
                 }
-                (content, text.send_id.to_vec())
+                (
+                    content,
+                    text.send_id.to_vec(),
+                    text.relay.map_or(0, |(_, post)| post),
+                )
             }
-            Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![]),
+            Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![], 0),
         };
         let attachments = match next {
             Outgoing::Text(text) => text.files().iter().map(|a| a.blob.clone()).collect(),
@@ -5434,10 +5665,12 @@ impl Engine {
         let envelope = match sealed {
             Ok(envelope) => envelope,
             Err(EncryptionError::TooLarge) => {
-                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                    self.give_up_files(&text);
+                match ch.outbox.pop_front() {
+                    Some(Outgoing::Text(text)) => {
+                        self.give_up_text(channel, &text, "That message is too long to send.")
+                    }
+                    _ => self.fail(Some(channel), "That message is too long to send."),
                 }
-                self.fail(Some(channel), "That message is too long to send.");
                 return self.send_next(slot);
             }
             Err(e) => return Err(e.into()),
@@ -5460,6 +5693,7 @@ impl Engine {
                 send_id,
                 attachments,
                 wake: wake_hints,
+                webhook_post,
             }),
         );
         Ok(())
@@ -5775,6 +6009,7 @@ impl Engine {
             return (false, !messages.is_empty());
         };
         let community = self.community.as_ref();
+        let newest_stored = messages.iter().map(|m| m.id).max();
         let ch = self.channels.entry(channel).or_default();
         let mut unopened = false;
         // Opened texts and pin lists, shown once the page is read.
@@ -5863,6 +6098,10 @@ impl Engine {
                 self.events.push(Event::Message(Box::new(message)));
             }
         }
+        self.events.push(Event::HistoryRead {
+            channel,
+            newest: newest_stored,
+        });
         for (id, device, gossip, server_time) in heads {
             self.heard(channel, id, device, gossip, server_time);
         }
@@ -5933,6 +6172,8 @@ impl Engine {
             if message.thread.is_none() && self.is_forum(m.channel) {
                 message.title = t.title.chars().take(MAX_TITLE).collect();
             }
+            message.webhook = self.webhook_shown(m.channel, &o.identity, t, m.server_time);
+            message.command.clone_from(&t.command);
         }
         Some(message)
     }
@@ -6955,6 +7196,7 @@ mod tests {
                 thread_hash: vec![7; 32],
                 title: String::new(),
                 content: None,
+                ..Default::default()
             }],
             ..Default::default()
         });
