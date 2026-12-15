@@ -1,0 +1,162 @@
+//! Connections that can be held to a few more bytes read: a WebSocket
+//! keeps its connection, so the gateway holds one to what a sign-in needs
+//! until its client signs in, whatever frame size the socket allows after.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+
+/// No limit: what every connection starts with.
+const UNLIMITED: usize = usize::MAX;
+
+/// The bytes one connection may still read.
+pub struct Allowance(AtomicUsize);
+
+impl Allowance {
+    /// From now, at most `bytes` more; past them every read fails.
+    pub fn limit(&self, bytes: usize) {
+        self.0.store(bytes, Ordering::Relaxed);
+    }
+
+    /// No limit from now.
+    pub fn lift(&self) {
+        self.0.store(UNLIMITED, Ordering::Relaxed);
+    }
+}
+
+/// The allowance of each open connection, by its peer's address.
+#[derive(Default)]
+pub struct Allowances(Mutex<HashMap<SocketAddr, Arc<Allowance>>>);
+
+impl Allowances {
+    /// The allowance of the open connection from `peer`, if it came
+    /// through a [`Listener`] sharing these.
+    pub fn of(&self, peer: &SocketAddr) -> Option<Arc<Allowance>> {
+        self.0.lock().expect("allowances lock").get(peer).cloned()
+    }
+}
+
+/// Accepts TCP connections, each with an allowance in `allowances`.
+pub struct Listener {
+    inner: TcpListener,
+    allowances: Arc<Allowances>,
+}
+
+impl Listener {
+    pub fn new(inner: TcpListener, allowances: Arc<Allowances>) -> Self {
+        Self { inner, allowances }
+    }
+}
+
+impl axum::serve::Listener for Listener {
+    type Io = Metered;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Metered, SocketAddr) {
+        let (io, peer) = axum::serve::Listener::accept(&mut self.inner).await;
+        let allowance = Arc::new(Allowance(AtomicUsize::new(UNLIMITED)));
+        self.allowances
+            .0
+            .lock()
+            .expect("allowances lock")
+            .insert(peer, allowance.clone());
+        let metered = Metered {
+            io,
+            allowance,
+            peer,
+            allowances: self.allowances.clone(),
+        };
+        (metered, peer)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+/// A TCP connection that reads no more than its allowance.
+pub struct Metered {
+    io: TcpStream,
+    allowance: Arc<Allowance>,
+    peer: SocketAddr,
+    allowances: Arc<Allowances>,
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        let mut all = self.allowances.0.lock().expect("allowances lock");
+        if all
+            .get(&self.peer)
+            .is_some_and(|a| Arc::ptr_eq(a, &self.allowance))
+        {
+            all.remove(&self.peer);
+        }
+    }
+}
+
+impl AsyncRead for Metered {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let left = this.allowance.0.load(Ordering::Relaxed);
+        if left == UNLIMITED {
+            return Pin::new(&mut this.io).poll_read(cx, buf);
+        }
+        if left == 0 {
+            return Poll::Ready(Err(io::Error::other("read allowance spent")));
+        }
+        let room = left.min(buf.remaining());
+        let mut limited = ReadBuf::new(buf.initialize_unfilled_to(room));
+        ready!(Pin::new(&mut this.io).poll_read(cx, &mut limited))?;
+        let n = limited.filled().len();
+        buf.advance(n);
+        // Spent from what is left, unless lifted meanwhile.
+        let _ = this
+            .allowance
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| {
+                (l != UNLIMITED).then(|| l.saturating_sub(n))
+            });
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Metered {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}

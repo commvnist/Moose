@@ -859,3 +859,81 @@ async fn an_entry_signed_by_another_or_long_ago_is_added_only_with_a_members_vou
         ErrorCode::NotPermitted
     );
 }
+
+#[tokio::test]
+async fn a_socket_reads_no_more_than_a_sign_in_before_it_signs_in() {
+    let server = TestServer::start().await;
+    let (mut client, _) = Client::open(&server).await;
+    // A well-formed Auth frame four times the allowance, far under the
+    // frame limit: never read whole, so never answered.
+    let auth = pb::ClientFrame {
+        request_id: 1,
+        space: 0,
+        request: Some(Request::Auth(pb::Auth {
+            identity_document: None,
+            device_key: vec![7; 4 * comvoip_server::gateway::SIGNING_IN_BYTES],
+            challenge_signature: None,
+        })),
+    };
+    let _ = client
+        .socket
+        .send(WsMessage::Binary(auth.encode_to_vec().into()))
+        .await;
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), client.socket.next())
+        .await
+        .expect("the server closes the socket in time");
+    assert!(
+        !matches!(next, Some(Ok(WsMessage::Binary(_)))),
+        "the server read an oversized frame before sign-in and answered it: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn sockets_not_signed_in_are_limited_per_network() {
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    let mut held = Vec::new();
+    for _ in 0..comvoip_server::gateway::SIGNING_IN_PER_NETWORK {
+        held.push(Client::open_from(&server, Some("192.0.2.1")).await);
+    }
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{}/v1/gateway", server.addr)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+    match tokio_tungstenite::connect_async(request).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 429)
+        }
+        other => panic!("expected 429, got {:?}", other.map(|_| ())),
+    }
+    // Another network is not held back.
+    let alice = Person::new();
+    let (_, ready) = Client::login_from(
+        &server,
+        &alice,
+        alice.document(1, vec![]),
+        Some("192.0.2.2"),
+    )
+    .await;
+    ready.unwrap();
+    // A closed socket gives its place back.
+    drop(held.pop());
+    let mut reopened = false;
+    for _ in 0..50 {
+        let mut request = format!("ws://{}/v1/gateway", server.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        if tokio_tungstenite::connect_async(request).await.is_ok() {
+            reopened = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(reopened, "a closed socket gives its place back");
+}

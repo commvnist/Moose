@@ -25,7 +25,19 @@ use comvoip_core::keys::PublicKey;
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
 /// clients accept by default, which holds a commit with its welcome.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a socket may take to send its sign-in, after the challenge.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// What a socket may read before it signs in: an `Auth` frame holds an
+/// identity document (at most 8 KiB) and two signatures, well under this.
+pub const SIGNING_IN_BYTES: usize = 64 * 1024;
+/// Sockets not yet signed in, per client network and in all: each holds
+/// at most `SIGNING_IN_BYTES` and a socket's buffers for `AUTH_TIMEOUT`.
+/// Clients sign in at once and retry a refusal later.
+pub const SIGNING_IN_PER_NETWORK: usize = 16;
+pub const SIGNING_IN: usize = 512;
+/// Signed-in sockets per identity: each of its devices, in a few tabs or
+/// apps, with room to spare. Each may send frames of `MAX_FRAME_BYTES`.
+pub const SOCKETS_PER_IDENTITY: usize = 32;
 /// Spaces one connection may have open.
 const MAX_OPEN_SPACES: usize = 1_000;
 /// A place for assembling a commit from parts, held by one identity
@@ -249,10 +261,25 @@ pub async fn upgrade(
         )
             .into_response();
     }
+    let Some(signing_in) = app.signing_in.take(prefix(ip)) else {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "Too many connections are signing in. Try again in a moment.",
+        )
+            .into_response();
+    };
+    let Some(allowance) = app.allowances.of(&peer) else {
+        tracing::error!(%peer, "gateway connection has no read allowance: serve the router with comvoip_server::serve");
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let unsigned = Unsigned {
+        place: signing_in,
+        allowance,
+    };
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            if let Err(reason) = run(app, socket, ip).await {
+            if let Err(reason) = run(app, socket, ip, unsigned).await {
                 tracing::debug!(%ip, reason, "gateway connection closed");
             }
         })
@@ -486,7 +513,22 @@ fn not_open() -> ApiError {
     )
 }
 
-async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'static str> {
+/// A socket not yet signed in: it holds a place among those of its
+/// network, and reads no more than a sign-in needs.
+struct Unsigned {
+    place: crate::limits::Place<String>,
+    allowance: Arc<crate::metered::Allowance>,
+}
+
+async fn run(
+    app: Arc<App>,
+    socket: WebSocket,
+    ip: IpAddr,
+    unsigned: Unsigned,
+) -> Result<(), &'static str> {
+    // The frame limit is the socket's, set at upgrade: until it signs in,
+    // the connection under it reads only what an `Auth` frame needs.
+    unsigned.allowance.limit(SIGNING_IN_BYTES);
     let (mut tx, mut rx) = socket.split();
     let nonce: [u8; 32] = random_bytes();
     let challenge = pb::Challenge {
@@ -548,6 +590,19 @@ async fn run(app: Arc<App>, socket: WebSocket, ip: IpAddr) -> Result<(), &'stati
             return Err("login failed");
         }
     };
+    let Some(_socket) = app.sockets.take(session.identity) else {
+        let e = ApiError::new(
+            ErrorCode::RateLimited,
+            "This account has too many connections open. Close some tabs or apps and try again.",
+        );
+        let _ = tx
+            .send(COMMUNITY.error(request_id, &e, "sockets per identity"))
+            .await;
+        return Err("too many sockets for the identity");
+    };
+    let Unsigned { place, allowance } = unsigned;
+    drop(place);
+    allowance.lift();
     if let Err(e) = app.community.seen(&session.identity, ip).await {
         tracing::warn!(error = %e, "could not record presence");
     }

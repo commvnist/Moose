@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Allows `burst` requests at once, refilled at `per_second`.
@@ -83,6 +83,64 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
             .entry(key.clone())
             .or_insert_with(|| Bucket::new(self.per_second, self.burst))
             .take_amount(now, amount)
+    }
+}
+
+/// Things held at once (connections, waiters): at most `each` per key and
+/// `total` in all, each given back when its [`Place`] drops.
+pub struct Places<K: Eq + Hash> {
+    held: Mutex<(HashMap<K, usize>, usize)>,
+    each: usize,
+    total: usize,
+}
+
+impl<K: Eq + Hash + Clone> Places<K> {
+    pub fn new(each: usize, total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            held: Mutex::new((HashMap::new(), 0)),
+            each,
+            total,
+        })
+    }
+
+    /// Takes a place for `key`, unless it holds `each` or all `total` are
+    /// held.
+    pub fn take(self: &Arc<Self>, key: K) -> Option<Place<K>> {
+        let mut held = self.held.lock().expect("places lock");
+        let (by_key, all) = &mut *held;
+        if *all >= self.total {
+            return None;
+        }
+        let count = by_key.entry(key.clone()).or_insert(0);
+        if *count >= self.each {
+            return None;
+        }
+        *count += 1;
+        *all += 1;
+        Some(Place {
+            places: self.clone(),
+            key,
+        })
+    }
+}
+
+/// One place taken from [`Places`].
+pub struct Place<K: Eq + Hash> {
+    places: Arc<Places<K>>,
+    key: K,
+}
+
+impl<K: Eq + Hash> Drop for Place<K> {
+    fn drop(&mut self) {
+        let mut held = self.places.held.lock().expect("places lock");
+        let (by_key, all) = &mut *held;
+        *all -= 1;
+        if let Some(count) = by_key.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                by_key.remove(&self.key);
+            }
+        }
     }
 }
 

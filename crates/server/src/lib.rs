@@ -20,6 +20,7 @@ pub mod inbox;
 pub mod limits;
 pub mod link;
 pub mod media;
+pub mod metered;
 pub mod moves;
 pub mod network;
 pub mod peer;
@@ -40,6 +41,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
+use axum::serve::ListenerExt as _;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1 as pb;
 use sqlx::PgPool;
@@ -48,7 +50,7 @@ use crate::account::Accounts;
 use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
-use crate::limits::Limiter;
+use crate::limits::{Limiter, Places};
 
 /// Bytes from the operating system's random source.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -197,6 +199,13 @@ pub struct App {
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
+    /// Each open connection's allowance of bytes to read: a gateway socket
+    /// reads little until its client signs in.
+    pub allowances: Arc<metered::Allowances>,
+    /// Gateway sockets not yet signed in, per client network and in all.
+    pub signing_in: Arc<Places<String>>,
+    /// Signed-in gateway sockets per identity.
+    pub sockets: Arc<Places<comvoip_core::keys::PublicKey>>,
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: Limiter<String>,
@@ -322,6 +331,9 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         events,
         bus,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
+        allowances: Arc::default(),
+        signing_in: Places::new(gateway::SIGNING_IN_PER_NETWORK, gateway::SIGNING_IN),
+        sockets: Places::new(gateway::SOCKETS_PER_IDENTITY, usize::MAX),
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
         probe_limits: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -662,6 +674,11 @@ pub async fn serve(
         shutdown.await;
         stopping.stopping.send_replace(true);
     };
+    // Each connection's reads metered (metered.rs). `tap_io` with nothing
+    // to do keeps `SocketAddr` as the connection's info, which axum gives
+    // only its own and tapped listeners.
+    let listener = metered::Listener::new(listener, app.allowances.clone())
+        .tap_io(|_: &mut metered::Metered| {});
     let result = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
