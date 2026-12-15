@@ -552,7 +552,7 @@ impl Peer {
         else {
             unreachable!()
         };
-        m
+        *m
     }
 
     async fn send(&mut self, channel: u64, body: &str) {
@@ -3430,7 +3430,7 @@ impl Peer {
         else {
             unreachable!()
         };
-        m
+        *m
     }
 }
 

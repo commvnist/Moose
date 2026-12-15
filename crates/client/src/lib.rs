@@ -219,9 +219,7 @@ pub enum Event {
         id: u64,
     },
     /// Signed in; `member` is false until a join or founding lands.
-    SignedIn {
-        member: bool,
-    },
+    SignedIn { member: bool },
     /// This identity's home inbox changed (an item arrived or another
     /// device cleared one): fetch it again.
     InboxChanged,
@@ -229,17 +227,13 @@ pub enum Event {
     /// log holds a newer one than this device's, which another device
     /// changed (a device added, say): the app keeps the highest version
     /// and gives it to every engine with [`Engine::set_document`].
-    OwnDocument {
-        document: Signed,
-    },
+    OwnDocument { document: Signed },
     /// A log moved this identity's key to another, by a statement its
     /// recovery key signed: the account's keys were changed on another
     /// device, and this device holds keys nothing accepts any more.
     /// `statement` is that statement, for the app to check against the
     /// recovery key its own document pins before deleting anything.
-    KeysChanged {
-        statement: Signed,
-    },
+    KeysChanged { statement: Signed },
     /// A log moved another identity key, `old`, to `new`, by a statement
     /// the recovery key the log knows for `old` signed. That recovery key
     /// is whichever one `old` first showed this log, so a holder of a
@@ -247,38 +241,25 @@ pub enum Event {
     /// follows a friend only once the friend's home names `new`. Engines
     /// of a device that changed keys also raise it for the account's own
     /// old key, which is no friend.
-    MemberKeysChanged {
-        old: PublicKey,
-        new: PublicKey,
-    },
+    MemberKeysChanged { old: PublicKey, new: PublicKey },
     /// The server refused this device's sign-in as revoked. Only a
     /// signed document can show that (the app reads its home's), so it is
     /// a reason to look, not proof.
     DeviceRevoked,
     /// The server made an empty space for a conversation; found it with
     /// [`Engine::in_space`] and [`Intent::Start`].
-    SpaceCreated {
-        space: u64,
-    },
+    SpaceCreated { space: u64 },
     /// The server refused [`Engine::create_space`]: the person sees why.
-    SpaceRefused {
-        message: String,
-    },
+    SpaceRefused { message: String },
     /// This conversation's log names another hub: `domain`, where it is
     /// space `space`. Nothing more is taken from this server; follow it
     /// with [`Engine::move_to`] and open it there.
-    Moved {
-        domain: String,
-        space: u64,
-    },
+    Moved { domain: String, space: u64 },
     /// The server this conversation was followed at gave way to the side
     /// of a split a failover settled: the engine now follows `domain`,
     /// where it is space `space`, with that side's log, and sends again
     /// what the split dropped. Open it on that server's connection.
-    Superseded {
-        domain: String,
-        space: u64,
-    },
+    Superseded { domain: String, space: u64 },
     /// How far this server's copy of the conversation `space` at `from`
     /// has got ([`Engine::ask_move`]); `to` is its space here.
     MoveProgress {
@@ -301,9 +282,7 @@ pub enum Event {
     /// why. What was in flight has an unknown outcome, as on a dropped
     /// connection; open it again, or return to the hub with
     /// [`Engine::back_to_hub`].
-    RelayEnded {
-        reason: String,
-    },
+    RelayEnded { reason: String },
     /// This server keeps no replica of the conversation `space` at
     /// `from` ([`Engine::ask_replica`]): `message` says why.
     ReplicaRefused {
@@ -315,29 +294,20 @@ pub enum Event {
     /// ([`Engine::ask_move`]), or by the hub ([`Engine::move_hub`]).
     /// `again` when asking again shortly may succeed (the copy wasn't
     /// complete yet).
-    MoveRefused {
-        message: String,
-        again: bool,
-    },
+    MoveRefused { message: String, again: bool },
     /// The log moved: names, channels, members or permissions may differ.
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.
-    ChannelReady {
-        channel: Id,
-    },
-    Message(Message),
+    ChannelReady { channel: Id },
+    /// Boxed, as a message is several times larger than any other event.
+    Message(Box<Message>),
     /// A moderator deleted a message: it is no longer shown or kept.
-    MessageDeleted {
-        channel: Id,
-        id: u64,
-    },
+    MessageDeleted { channel: Id, id: u64 },
     /// This identity's join or founding won't happen while it is not a
     /// member: the server refused the entry (a join beaten by another
     /// entry is first signed once more on the new head), or a founding
     /// found the server already set up.
-    AdmissionRefused {
-        message: String,
-    },
+    AdmissionRefused { message: String },
     /// Something failed that the person should know of, with what to do.
     Failed {
         channel: Option<Id>,
@@ -379,10 +349,7 @@ pub enum Event {
     },
     /// This device left `channel`'s call on its own account, for the
     /// reason given: leave LiveKit's room too.
-    CallLeft {
-        channel: Id,
-        message: String,
-    },
+    CallLeft { channel: Id, message: String },
     /// The server took upload `handle` ([`Engine::create_upload`]): PUT
     /// the sealed file to `/v1/media/{blob as hex}` with `token`.
     UploadReady {
@@ -391,15 +358,10 @@ pub enum Event {
         token: String,
     },
     /// The server refused upload `handle`, saying why.
-    UploadRefused {
-        handle: u64,
-        message: String,
-    },
+    UploadRefused { handle: u64, message: String },
     /// The server refused this device's `SetWake`, saying why: it gives
     /// this device no wakes until it connects again.
-    WakeRefused {
-        message: String,
-    },
+    WakeRefused { message: String },
 }
 
 /// How far a copy for a move has got.
@@ -2834,7 +2796,7 @@ impl Engine {
                         channel,
                         text: queued.clone(),
                     });
-                    self.events.push(Event::Message(Message {
+                    self.events.push(Event::Message(Box::new(Message {
                         channel,
                         id: a.id,
                         sender: self.keys.identity.public(),
@@ -2850,7 +2812,7 @@ impl Engine {
                         hash,
                         replies: 0,
                         last_reply_at: 0,
-                    }));
+                    })));
                 }
                 self.sync_slot(slot);
             }
@@ -5350,7 +5312,7 @@ impl Engine {
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
                 } else if let Some(message) = self.opened_content(&m, &opened, false) {
-                    self.events.push(Event::Message(message));
+                    self.events.push(Event::Message(Box::new(message)));
                 }
             }
             Err(true) if wait => {
@@ -5527,7 +5489,7 @@ impl Engine {
             if let Some(pb::content::Kind::Pins(list)) = &o.content.kind {
                 pins_counted |= self.pins_seen(channel, m.id, o.identity, list);
             } else if let Some(message) = self.opened_content(&m, &o, true) {
-                self.events.push(Event::Message(message));
+                self.events.push(Event::Message(Box::new(message)));
             }
         }
         for (id, device, gossip, server_time) in heads {
