@@ -5123,7 +5123,7 @@ impl Engine {
         };
         let wake_hints = match next {
             Outgoing::Text(text) => mentions::wake_hints(&text.body),
-            Outgoing::Control(_) => None,
+            Outgoing::Control(_) | Outgoing::Pins(_) => None,
         };
         let envelope = match self
             .device

@@ -3197,6 +3197,7 @@ impl Client {
             attachments: vec![],
             thread,
             pins,
+            wake: None,
         }))
         .await
         .map(|r| match r {
