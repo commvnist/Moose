@@ -2416,7 +2416,9 @@ function holdForKnownChanges() {
     if (!next) continue;
     const notice = saved.keyNotices.find((n) => n.next === next);
     if (!notice) {
-      noteKeyChange(v.identity, next, null);
+      // Only a change this device heard and still follows: a mark alone
+      // may be for a change another device acknowledged long ago.
+      if (saved.follows?.some((f) => f.old === v.identity && f.next === next)) noteKeyChange(v.identity, next, null);
       continue;
     }
     if (!notice.seen) notice.hold = true;
