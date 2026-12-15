@@ -20,7 +20,7 @@ Non-goals:
 - Message text or sender in a push. A push carries no content; the device opens and decrypts what arrived (record 0001 item 13).
 - Read state shared between an account's devices. Read markers stay on each device; syncing them through the vault is a later step.
 - An FCM fallback for Android phones with no UnifiedPush distributor installed. It needs a Firebase project the publisher owns and a gateway he runs (open question 1). Such phones get push through the web app in Chrome, which supports Web Push.
-- Push with the desktop app closed. The desktop and Android apps register no service worker; the desktop app notifies only while it runs (in the tray or minimised), through the system's notifications.
+- Push with the desktop app closed. The desktop and Android apps register no service worker; the desktop app notifies only while it runs (minimised or behind other windows; closing its last window quits it), through the system's notifications.
 - iPhone (the owner, 2026-12-15: "except iPhone").
 - Notification sounds and per-channel overrides beyond one level per server.
 
@@ -59,7 +59,7 @@ Drivers: R4 to R6, ease for self-hosters, and the project's reuse rule (reuse on
 3. **FCM (Firebase) for everything.** Needs the publisher's Firebase project and credentials on every server, or a gateway the publisher runs, through which every self-hosted server's pushes pass; Google sees every device's timing. Kept only as a later fallback for Android phones without a UnifiedPush distributor (S6).
 4. **No push; notifications only while the app runs.** Meets R3 alone, fails R4.
 
-5. **The home wakes its devices from the conversation copy it keeps** (the reviewer's alternative). The home already copies its members' conversations each second (replicas.rs), so it could wake from new messages there with no token. Lost because copies exist only where replicas are on and a member asked for one, and a community needs the token path anyway; one path is simpler to keep right. Relaying `SetWake` like any other request reaches the hub on the same path the device's messages take.
+5. **The home wakes its devices from the conversation copy it keeps** (the reviewer's alternative). The home already copies its members' conversations each second (replicas.rs), so it could wake from new messages there with no token. Lost because a community needs the token path anyway, and one path is simpler to keep right than two; a relayed `SetWake` exists exactly where the copy does, so the token path covers the same conversations. Relaying `SetWake` like any other request reaches the hub on the same path the device's messages take.
 
 Detailed in docs/adr/0007-content-free-push-wakes.md.
 
@@ -147,7 +147,7 @@ Failures:
 - A push service slow or down: wakes queue to 10,000 then drop with a log line; sending is never blocked (wakes are sent after the reply, off the request path).
 - A home down: the community's batch fails after 5 s, logged; no retry.
 - A restart mid-queue: queued wakes are lost; the device catches up when next opened. Accepted: a wake is a hint.
-- A conversation that moves or fails over (record 0005): wake rows stay at the old hub; the device registers at the new hub on its next connection, so until the app is next opened that conversation wakes no one. Accepted: moves are limited to one a week.
+- A conversation that moves or fails over (record 0005): wake rows stay at the old hub; the device registers at the new hub on its next connection, so until the app is next opened that conversation wakes no one. Accepted: moves are limited to one a week, except failovers most members report, after which the device registers on its next connection.
 
 Threats (STRIDE at each new crossing):
 
@@ -157,7 +157,7 @@ Threats (STRIDE at each new crossing):
 - Sender → server (wake hints): a forged mention of a non-reader is ignored; `@everyone` or a role without the permission is ignored; hints are not stored or logged. Spam is bounded by Send Messages' existing rate limits and the per-device coalescing.
 - What each party learns: the community server learns that a message woke a device it already delivers to, and that device's home (already in its address) and level; the home learns when its account's devices are woken and from which network address, not which server by name, channel or sender (the token id maps to a server only on the device); the push service learns timing.
 - Sealed sender and hidden membership (record 0006, in another branch): once senders are hidden, the server can neither leave the sender's own devices out (their own message wakes them; the app shows nothing for it) nor check Mention @everyone and role permissions against the sender (those wakes need the sealed-sender token's rights instead), and `push_wakes` rows are a lasting record of which devices are in which space, which hidden membership aims to remove (they would need to key on the member key and expire with it). The rebase onto that branch settles each.
-- `SetWake`'s home: taken from the log, never from the device, so a member cannot aim wake requests at an arbitrary host.
+- `SetWake`'s home: the host the member's identity document names, as the log holds it, never a field of the request. A member chooses that address, so it can aim its own devices' wakes at any public host; each is a POST of tokens to `/v1/push/wake`, at most once per device and space each 30 s, to public addresses only, which the receiver answers as unknown tokens.
 
 Personal data: the push endpoint (identifies the device to its push service) and the wake rows. Purpose: delivering wakes the person turned on. Kept until notifications are turned off, the session ends, or the push service says the subscription is gone; rows at other servers until the home says the token is gone or 30 days unrenewed. Not in logs (log lines name the session hash prefix only). Backups hold them as long as backups are kept.
 
@@ -169,7 +169,7 @@ Personal data: the push endpoint (identifies the device to its push service) and
 - Browser suite (Playwright): mentions offered, inserted, highlighted; unread and mention badges after an offline period, and cleared on opening; a notification shown for a mention while the page is hidden (the Notification API recorded by the test), none for the channel being looked at.
 - A relayed conversation: an integration test where the device's `SetWake` reaches the hub through its home, and a message there wakes it.
 - Not tested in the suite: a real browser push service (Chromium headless reaches no push service from CI); the service worker's push handler is exercised by dispatching a push event in the browser test, not by a real push. The Android app's receiver is built in CI only.
-- Must pass before shipping: the full Rust and browser suites; and, after deploying, a real push from the deployed server to a real Chrome (FCM's Web Push) and to an ntfy UnifiedPush endpoint, recorded in the release notes; failing that, release notes say push is untried on real services.
+- Must pass before shipping: the full Rust and browser suites; and, after deploying, a real push from the deployed server to a real Chrome (FCM's Web Push) and to an ntfy UnifiedPush endpoint, recorded in the release notes; Where no real browser or distributor can be reached, the notes say push is untried on real services; a push that is tried and fails is a defect fixed before the release is announced.
 
 ## Rollout and way back
 
@@ -180,9 +180,9 @@ Ships in the next release. Nothing is on until a person turns notifications on i
 S1. feat(server): content-free Web Push from the home — delivers R4, R5, R6 (home half) — proven by the RFC 8291 vector unit test and server integration tests with a stand-in push service — after none — ~700 lines — way back: revert; tables unused
 S2. feat: wake devices for messages and mentions — delivers R1 (server half), R4, R5 — proven by server integration tests (DM, burst, mention, @everyone permission, mentionable role, connected device, gone token, relayed conversation) and the engine's hint-parsing unit test — after S1 — ~600 lines — way back: revert; old clients never send SetWake
 S3. feat(web): mentions and unread badges — delivers R1, R2 — proven by the browser suite — after S2 (the engine's hints) — ~600 lines — way back: revert — worth shipping alone
-S4. feat(web): notifications and push — delivers R3, R4, R7 — proven by the browser suite with the Notification API recorded and a dispatched push event — after S3 — ~500 lines — way back: revert; subscriptions lapse when the session ends
+S4. feat(web, desktop): notifications and push — delivers R3, R4, R7 — proven by the browser suite with the Notification API recorded and a dispatched push event, and the desktop suite granting `notifications` to the app's own pages only (desktop/src/permissions.js) — after S3 — ~520 lines — way back: revert; subscriptions lapse when the session ends
 S5. docs: self-hosting and the design's push row — delivers R6 (docs) — proven by reading — after S4 — ~40 lines — way back: revert
-S6. feat(android): notifications and UnifiedPush in the app — delivers R3, R4, R7 on the Android app — proven by the CI build (apps.yml) and a native unit test of the payload's decryption; a device test is left to the owner — after S4 — ~400 lines — way back: revert; the app asks for nothing until notifications are turned on
+S6. feat(android): notifications and UnifiedPush in the app — delivers R3, R4, R7 on the Android app — proven by the CI build and its unit tests (apps.yml runs `testDebugUnitTest`), including RFC 8291's example decrypted by the app's own code; a device test is left to the owner — after S4 — ~500 lines — way back: revert; the app asks for nothing until notifications are turned on. No library: the app speaks UnifiedPush's documented Android intents itself (register, new endpoint, message, unregistered) and decrypts with the platform's own ECDH, HMAC and AES-GCM. The web layer hands the native side, through a bridge like the files bridge, the subscription to make and each token id with its server's name (kept in the app's private preferences), and the app shows notifications natively, both for pushes and, while it runs, for the web layer's own.
 
 ## Open questions
 

@@ -16,6 +16,8 @@ Facts the options meet:
 
 - A browser's push subscription (`PushManager.subscribe`) belongs to one origin's service worker and accepts pushes signed by one VAPID key (RFC 8292); Chrome refuses subscriptions without a key. The app's keys live only at the home's origin (design 0001), so the subscription is the home's.
 - UnifiedPush distributors (ntfy and others) accept the same Web Push requests (RFC 8030 with RFC 8291 encryption) at a URL the distributor gives each app.
+This supersedes record 0001 item 13 in part: the Android app's push is Web Push to a UnifiedPush distributor, and FCM becomes a later fallback for phones without one; the rest of item 13 (content-free wakes) stands.
+
 - Messages for a device are stored at many servers: the community servers it joined and conversation hubs, which it reaches directly or through its home (record 0005).
 
 ## Decision Drivers
@@ -36,7 +38,7 @@ Facts the options meet:
 
 ## Decision Outcome
 
-Chosen option: 1, because it is the only one that reaches browsers at all (driver 1), keeps the endpoint that identifies the device to its push service on one server the person chose (driver 3), and needs no account anywhere (driver 4).
+Chosen option: 1, because it is the only one that reaches browsers at all (driver 1), keeps the endpoint that identifies the device to its push service on one server the person chose (driver 3, for the endpoint; mention hints fall short of it, see Consequences), and needs no account anywhere (driver 4).
 
 The home keeps each device's Web Push subscription, made with the home's VAPID key, tied to the device's account session. For each server the device uses, it asks its home for a random token and gives it to that server with the level it wants (every message, or mentions only). When a stored message should wake the device, that server posts the token to the home, which sends one push encrypted to the device (RFC 8291) and padded to a fixed size, naming only the token's id and the kind of wake. The device maps the token id to a server itself, so the home is never told server names, though it sees each wake's network address. A conversation the device reaches through its home has its wake registration relayed to the hub like its other requests. The sender names the members and roles a message mentions to its server, in the clear, since the server must choose whom to wake; the server neither stores nor logs them, but it learns who every message mentions.
 
@@ -58,6 +60,7 @@ Server integration tests with a stand-in push service that decrypts what it rece
 
 - Good, drivers 1, 2, 4 as above.
 - Good, driver 3: the endpoint stays at the home; servers hold only an unlinkable token per device.
+- Bad, driver 3: the server that stores a message learns which members and roles it mentions, for every message (mention hints).
 - Bad: one more request between servers (`POST /v1/push/wake`), authenticated by the token alone.
 
 ### 2. Each server pushes directly
@@ -74,7 +77,7 @@ Server integration tests with a stand-in push service that decrypts what it rece
 ### 5. Wakes from the home's conversation copies
 
 - Good, driver 3: the hub learns nothing; no token for conversations.
-- Bad: copies exist only where replicas are on and a member asked for one, and communities need tokens anyway, so two paths to keep right instead of one.
+- Bad: communities need tokens anyway, so two paths to keep right instead of one.
 
 ### 4. No push
 
