@@ -2683,6 +2683,9 @@ test.describe.serial("a community from its setup link", () => {
       await expect(log(ana).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
       await send(ana, "ana says hi");
       await expect(log(ana).getByText("ana says hi")).toBeVisible({ timeout: 30_000 });
+      // Stored at Book club's server before the page reloads below: a text
+      // still sending is shown at once, and the reload can cut it short.
+      await expect(log(ana).locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
 
       // Her home goes down; the app still opens there, from what the
       // browser kept, and the move starts from it.
