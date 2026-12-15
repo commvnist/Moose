@@ -20,7 +20,9 @@ and Caddy (for HTTPS).
   roles, per-channel permissions by role and member, and a member list
   grouped by role that shows who is online.
 - **Moderation.** Invite links with an optional expiry and use limit, kick,
-  ban, timeout, deleting others' messages, and an audit log.
+  ban, timeout, deleting others' messages, and an audit log. Automod rules
+  and slow mode, verification levels for new members, and reports to
+  moderators, all without the server reading messages.
 - **Friends.** Add a friend on any server by their address
   (`name@chat.example`), then message them and call them. Group
   conversations hold up to 10 people.

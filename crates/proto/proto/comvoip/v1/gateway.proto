@@ -56,6 +56,11 @@ message ClientFrame {
     KeepReplica keep_replica = 39;
     ToHub to_hub = 40;
     SetWake set_wake = 50;
+    SetReportKey set_report_key = 60;
+    GetReportKeys get_report_keys = 61;
+    SubmitReport submit_report = 62;
+    GetReports get_reports = 63;
+    CloseReport close_report = 64;
   }
 }
 
@@ -612,6 +617,8 @@ message Response {
     CallTicketIssued call_ticket = 31;
     MoveState move_state = 32;
     ReplicaState replica_state = 33;
+    ReportKeys report_keys = 60;
+    Reports reports = 61;
   }
 }
 
@@ -698,6 +705,7 @@ message Event {
     VoiceChanged voice_changed = 9;
     Superseded superseded = 10; // a conversation's: see Ready.superseded
     LostBranch lost_branch = 11; // a conversation's: see Ready.lost_branch
+    ReportsChanged reports_changed = 60; // to moderators: fetch GetReports again
   }
 }
 
@@ -853,3 +861,74 @@ message VoiceChanged {
   uint64 channel = 1;
   repeated VoiceParticipant participants = 2;
 }
+
+// -- Reports ------------------------------------------------------------------
+//
+// A member reports a message to the community's moderators (members holding
+// Manage Messages in its channel) by sealing a copy of it, signed as its
+// author's device sent it, to each moderator device's report key. The
+// server stores the copies and learns nothing of what they say, and keeps
+// no record of who filed a report.
+
+// Publishes this device's report key: a ReportKey signed by the device key
+// (comvoip-core `report`). MALFORMED unless the connection's device signed
+// it and names itself.
+message SetReportKey {
+  Signed key = 1;
+}
+
+// The report keys of the devices of members holding Manage Messages in
+// `channel`, for a device that reads it. The reporter keeps only keys its
+// own replay shows belong to such members.
+message GetReportKeys {
+  uint64 channel = 1;
+}
+
+message ReportKeys {
+  repeated Signed keys = 1;
+}
+
+// Files a report about stored message `message` in `channel`, by a device
+// that reads it: one sealed copy per moderator device (at most 50, each at
+// most 80 KiB). NOT_FOUND when no such message is stored there;
+// NOT_PERMITTED for a copy to a device that isn't a moderator's of the
+// channel; RATE_LIMITED past 10 an hour per member.
+message SubmitReport {
+  uint64 channel = 1;
+  uint64 message = 2;
+  repeated ReportCopy copies = 3;
+}
+
+message ReportCopy {
+  bytes device = 1;
+  bytes sealed = 2;
+}
+
+// Open reports holding a copy for this device, in channels where its
+// member holds Manage Messages now, newest first, at most 200.
+message GetReports {}
+
+message Reports {
+  repeated Report reports = 1;
+}
+
+message Report {
+  uint64 id = 1;
+  uint64 channel = 2;
+  uint64 message = 3;
+  uint64 created_at = 4; // Unix seconds
+  bytes sealed = 5;      // this device's copy
+  // The server's record of the reported message: which device sent it, at
+  // which channel epoch. A report goes when its message is deleted.
+  bytes sender_device = 6;
+  uint64 epoch = 7;
+}
+
+// Closes a report for every moderator, by a member holding Manage
+// Messages in its channel. NOT_FOUND when it is already closed.
+message CloseReport {
+  uint64 id = 1;
+}
+
+// Open reports changed in this community: ask GetReports again.
+message ReportsChanged {}

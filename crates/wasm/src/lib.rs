@@ -1357,9 +1357,48 @@ impl Session {
     /// `failed` event.
     pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
-        let change = manage::change_of(&action)?;
+        let change = match (action["kind"].as_str(), self.engine.community()) {
+            // `{kind: "approve", member}`: lets a member held back by the
+            // approval level take part.
+            (Some("approve"), Some(c)) => manage::approval(c, &action)?,
+            _ => manage::change_of(&action)?,
+        };
         self.engine.change(change, now_ms as u64);
         Ok(())
+    }
+
+    /// Reports message `id` of `channel` to its moderators, for `reason`
+    /// ("spam", "harassment", "harmful" or "other") with an optional
+    /// comment: a `reported` event follows, or a `failed` one.
+    pub fn report(&mut self, channel: f64, id: f64, reason: &str, comment: &str, now_ms: f64) {
+        let reason = match reason {
+            "spam" => pb::ReportReason::Spam,
+            "harassment" => pb::ReportReason::Harassment,
+            "harmful" => pb::ReportReason::Harmful,
+            _ => pb::ReportReason::Other,
+        };
+        self.engine
+            .report(channel as Id, id as u64, reason, comment, now_ms as u64);
+    }
+
+    /// The automod rule a text from `sender` (hex identity) in `channel`
+    /// matches under the rules as they stand, if any: such a text is shown
+    /// hidden. Judges texts shown from what this device kept, and ones
+    /// shown before the rules changed.
+    pub fn held(&self, sender: &str, channel: f64, text: &str) -> Option<String> {
+        let sender = PublicKey::from_bytes(&manage::key_hex(sender).ok()?).ok()?;
+        self.engine.automod_hold(&sender, channel as Id, text)
+    }
+
+    /// Asks again for the open reports this device holds, for a moderator:
+    /// a `reports` event follows.
+    pub fn fetch_reports(&mut self) {
+        self.engine.fetch_reports(true);
+    }
+
+    /// Closes report `id` for every moderator.
+    pub fn close_report(&mut self, id: f64, now_ms: f64) {
+        self.engine.close_report(id as u64, now_ms as u64);
     }
 
     /// Creates an invite that lapses after `hours` (0: never) and allows
@@ -1502,6 +1541,8 @@ impl Session {
                         "canSpeak": p.contains(Permissions::SPEAK),
                         "canVideo": p.contains(Permissions::VIDEO),
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
+                        "slowmode": ch.slowmode_seconds,
+                        "slowWait": self.engine.slowmode_wait(*id),
                         "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
                             "identity": hex(identity),
                             "device": b64(device.as_bytes()),
@@ -1532,6 +1573,8 @@ impl Session {
                         "roles": m.roles,
                         "timeoutUntil": m.timeout_until,
                         "online": self.engine.online().contains(id),
+                        "joinedAt": m.joined_at,
+                        "unverified": c.is_unverified(id, now),
                     })
                 })
                 .collect();
@@ -1568,6 +1611,14 @@ impl Session {
                     .filter(|i| !i.revoked)
                     .filter_map(|i| i.invitee.as_ref().map(hex))
                     .collect::<Vec<_>>(),
+                "verification": match c.verification {
+                    comvoip_core::community::Verification::None => "none",
+                    comvoip_core::community::Verification::Wait => "wait",
+                    comvoip_core::community::Verification::Approval => "approval",
+                },
+                "automod": manage::automod(c),
+                "verifyWait": self.engine.verification_wait(),
+                "moderates": self.engine.moderates(),
                 "replicasOnHomes": c.replicas_on_homes,
                 "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
                 "permissions": c.base_permissions(&me).0,
@@ -1637,6 +1688,7 @@ fn event_json(event: &Event) -> Value {
             })).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "history": m.history,
+            "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),
             "title": m.title,
             "hash": b64(&m.hash),
@@ -1654,6 +1706,38 @@ fn event_json(event: &Event) -> Value {
             "pins": pins.iter().map(thread_json).collect::<Vec<_>>(),
             "by": by.as_ref().map(hex),
             "id": id,
+        }),
+        Event::Reports(reports) => json!({
+            "type": "reports",
+            "reports": reports.iter().map(|r| json!({
+                "id": r.id,
+                "channel": r.channel,
+                "message": r.message,
+                "createdAt": r.created_at,
+                "reason": match r.reason {
+                    pb::ReportReason::Spam => "spam",
+                    pb::ReportReason::Harassment => "harassment",
+                    pb::ReportReason::Harmful => "harmful",
+                    pb::ReportReason::Other => "other",
+                },
+                "comment": r.comment,
+                "sender": r.reported.as_ref().map(|m| hex(&m.sender)),
+                "sentAt": r.reported.as_ref().map(|m| m.sent_at),
+                "text": r.reported.as_ref().map(|m| m.text.clone()),
+                "problem": r.problem,
+            })).collect::<Vec<_>>(),
+        }),
+        Event::Reported {
+            channel,
+            message,
+            reached,
+            moderators,
+        } => json!({
+            "type": "reported",
+            "channel": channel,
+            "id": message,
+            "reached": reached,
+            "moderators": moderators,
         }),
         Event::UploadReady {
             handle,

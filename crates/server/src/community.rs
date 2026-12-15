@@ -237,6 +237,9 @@ pub struct CommunityService {
     /// What that side narrows beyond what members carried here already,
     /// which this server holds members to until they carry the rest.
     held: std::sync::RwLock<Option<Held>>,
+    /// When this server stored each join entry a verification wait has
+    /// asked about, by sequence, in seconds since the epoch.
+    stored_at: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
 }
 
 /// The access a hub holds members to while the losing side of a failover's
@@ -395,6 +398,7 @@ impl CommunityService {
             writes: RwLock::new(()),
             superseded: std::sync::RwLock::new(superseded),
             lost_side: std::sync::RwLock::new(lost_side),
+            stored_at: Default::default(),
             held: std::sync::RwLock::new(held),
         })
     }
@@ -1097,14 +1101,146 @@ impl CommunityService {
         channel: Id,
         now: u64,
     ) -> comvoip_core::permissions::Permissions {
-        let guard = self.state.read().await;
-        if let Some(h) = self.held.read().expect("held lock").as_ref() {
-            return h.access.channel_permissions(member, channel, now);
+        let (permissions, waits_from) = {
+            let guard = self.state.read().await;
+            let held = self.held.read().expect("held lock");
+            match held.as_ref().map(|h| &h.access).or(guard.as_ref()) {
+                Some(c) => (
+                    c.channel_permissions(member, channel, now),
+                    c.wait_counts_from(member),
+                ),
+                None => return comvoip_core::permissions::Permissions::NONE,
+            }
+        };
+        // A joiner sets their join entry's time, so a relayed join dated
+        // early would skip the wait: it also counts from when this server
+        // stored the entry. One that can't be read holds the member back.
+        if let Some(sequence) = waits_from {
+            let stored = self.stored_at(sequence).await.unwrap_or(u64::MAX);
+            if stored.saturating_add(community::VERIFICATION_WAIT_SECONDS) > now {
+                return permissions
+                    .minus(comvoip_core::permissions::Permissions::UNVERIFIED_REVOKES);
+            }
         }
+        permissions
+    }
+
+    /// When this server stored the log entry at `sequence`, in seconds
+    /// since the epoch, or `None` where it can't be read.
+    async fn stored_at(&self, sequence: u64) -> Option<u64> {
+        if let Some(&at) = self
+            .stored_at
+            .lock()
+            .expect("stored_at lock")
+            .get(&sequence)
+        {
+            return Some(at);
+        }
+        let at: Option<i64> = sqlx::query_scalar(
+            "SELECT extract(epoch FROM appended_at)::bigint FROM governance_log
+             WHERE space = $1 AND sequence = $2",
+        )
+        .bind(self.sql_space())
+        .bind(i64::try_from(sequence).unwrap_or(i64::MAX))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| tracing::warn!(error = ?e, "reading when a join was stored failed"))
+        .ok()
+        .flatten();
+        let at = u64::try_from(at?).ok()?;
+        self.stored_at
+            .lock()
+            .expect("stored_at lock")
+            .insert(sequence, at);
+        Some(at)
+    }
+
+    /// Seconds `member` must still wait to send text in `channel` under
+    /// its slow mode, their last text there stored at `last_sent`.
+    pub async fn slowmode_wait(
+        &self,
+        member: &PublicKey,
+        channel: Id,
+        last_sent: u64,
+        now: u64,
+    ) -> u64 {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        held.as_ref()
+            .map(|h| &h.access)
+            .or(guard.as_ref())
+            .map_or(0, |c| c.slowmode_wait(member, channel, last_sent, now))
+    }
+
+    /// The members holding Manage Messages in `channel` now, each with
+    /// their unrevoked devices: who a report about it reaches.
+    pub async fn moderators(
+        &self,
+        channel: Id,
+        now: u64,
+    ) -> std::collections::BTreeMap<PublicKey, Vec<PublicKey>> {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
+            return Default::default();
+        };
+        if !c.channels.contains_key(&channel) {
+            return Default::default();
+        }
+        c.members
+            .iter()
+            .filter(|(id, _)| {
+                c.channel_permissions(id, channel, now)
+                    .contains(comvoip_core::permissions::Permissions::MANAGE_MESSAGES)
+            })
+            .map(|(id, m)| {
+                let d = m.identity.document();
+                let devices = d
+                    .devices
+                    .iter()
+                    .map(|x| x.device_key)
+                    .filter(|k| {
+                        !d.revoked.contains(k)
+                            && !held.as_ref().is_some_and(|h| h.devices.contains(k))
+                    })
+                    .collect();
+                (*id, devices)
+            })
+            .collect()
+    }
+
+    /// The channels where `member` holds Manage Messages now.
+    pub async fn moderated_channels(&self, member: &PublicKey, now: u64) -> Vec<Id> {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
+            return Vec::new();
+        };
+        c.channels
+            .keys()
+            .copied()
+            .filter(|&ch| {
+                c.channel_permissions(member, ch, now)
+                    .contains(comvoip_core::permissions::Permissions::MANAGE_MESSAGES)
+            })
+            .collect()
+    }
+
+    /// Every device `member`'s identity document names, revoked ones too.
+    pub async fn member_devices(&self, member: &PublicKey) -> Vec<PublicKey> {
+        let guard = self.state.read().await;
         guard
             .as_ref()
-            .map(|c| c.channel_permissions(member, channel, now))
-            .unwrap_or(comvoip_core::permissions::Permissions::NONE)
+            .and_then(|c| c.members.get(member))
+            .map(|m| {
+                let d = m.identity.document();
+                d.devices
+                    .iter()
+                    .map(|x| x.device_key)
+                    .chain(d.revoked.iter().copied())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Who a message from `sender` in `channel` mentions, by the wake
@@ -1618,6 +1754,13 @@ impl CommunityService {
         }
         if let (true, Some(Change::Join(join))) = (own, &entry.change) {
             self.check_ban_prefix(c, join, ip).await?;
+        }
+        // Limits on moderation settings bind entries made now; a relayed
+        // entry was taken by its rules when made, and replay skips what
+        // breaks them.
+        if own {
+            c.check_new(signed)
+                .map_err(|e| Failure::from(refused(&e)))?;
         }
         // Apply to a copy; the state moves only once the entry is stored.
         let mut next = c.clone();

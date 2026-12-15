@@ -156,3 +156,30 @@ message EpochKey {
   uint64 epoch = 1;
   bytes key = 2; // 32 bytes
 }
+
+// -- Reports --------------------------------------------------------------
+
+// A device's key for receiving reports, signed by the device key: X25519,
+// derived from the device key's seed (comvoip-core `report`).
+message ReportKey {
+  bytes device_key = 1;
+  bytes seal_key = 2; // 32 bytes
+}
+
+// What a reporter seals to each moderator device. `sealed_message` is the
+// reported message's Sealed exactly as it opened, so its author's device
+// signature and certificate verify for any moderator.
+message ReportBody {
+  uint64 channel = 1;
+  uint64 message = 2;
+  bytes sealed_message = 3;
+  ReportReason reason = 4;
+  string comment = 5; // at most 1,000 characters
+}
+
+enum ReportReason {
+  REPORT_REASON_OTHER = 0;
+  REPORT_REASON_SPAM = 1;
+  REPORT_REASON_HARASSMENT = 2;
+  REPORT_REASON_HARMFUL = 3; // harmful or illegal content
+}

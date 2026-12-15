@@ -78,6 +78,49 @@ message SetCommunity {
   optional bytes icon = 2; // SHA-256 of an icon blob, or empty for none
   optional JoinPolicy join_policy = 3;
   optional uint32 retention_days = 4; // 0 keeps messages forever
+  // Moderation settings. Each is checked against its limits when an entry
+  // is made (comvoip-core `Community::check_new`); replay skips one that
+  // breaks them, as releases that predate the field skip it.
+  optional VerificationLevel verification_level = 20; // communities only
+  optional AutomodRules automod = 21; // replaces the whole rule set
+}
+
+// What a member must do before they may send, speak or share video.
+// Members holding any role, and the owner, are exempt.
+enum VerificationLevel {
+  VERIFICATION_LEVEL_NONE = 0;
+  VERIFICATION_LEVEL_WAIT = 1;     // 10 minutes after joining
+  VERIFICATION_LEVEL_APPROVAL = 2; // until a moderator approves them (Timeout.approve)
+}
+
+// Filters every member's app applies to texts: a sender's app refuses to
+// send a text a rule matches, and every receiving app hides one.
+message AutomodRules {
+  repeated AutomodRule rules = 1; // at most 10
+}
+
+message AutomodRule {
+  string name = 1; // 1 to 100 characters
+  oneof trigger {
+    Keywords keywords = 2;
+    Links links = 3;
+  }
+  repeated uint64 exempt_roles = 4;
+  repeated uint64 exempt_channels = 5;
+}
+
+// Words or runs of words, matched whole and without regard to case; `*`
+// at a term's start or end matches any letters on that side. A word or
+// run an `allow` term matches doesn't count.
+message Keywords {
+  repeated string terms = 1; // at least one; each 1 to 60 characters
+  repeated string allow = 2;
+}
+
+// Any link (http://, https:// or www.) whose host isn't one of these
+// domains or a subdomain of one.
+message Links {
+  repeated string allowed_domains = 1;
 }
 
 // Categories, channels and roles are identified by the sequence number of
@@ -103,6 +146,7 @@ message CreateChannel {
   uint64 category = 3; // 0: no category
   string topic = 4;
   int64 position = 5;
+  uint32 slowmode_seconds = 20; // 0 to 21600: one text per member per interval
   // A text channel shown as a forum: its top-level messages are posts with
   // titles, each with its replies as its thread. Fixed at creation;
   // ignored on voice channels. Apps that predate it show a text channel.
@@ -116,6 +160,7 @@ message EditChannel {
   optional uint64 category = 4;
   optional int64 position = 5;
   optional bool synced_with_category = 6;
+  optional uint32 slowmode_seconds = 20;
 }
 
 message DeleteChannel {
@@ -205,6 +250,10 @@ message Unban {
 message Timeout {
   bytes member = 1;
   uint64 until = 2; // Unix seconds; 0 lifts it
+  // Approves a member under VERIFICATION_LEVEL_APPROVAL. `until` is then
+  // in the past (1, or 2 where the member's is 1), so releases that read
+  // this as a plain timeout see one that ended long ago.
+  bool approve = 20;
 }
 
 message SetNickname {

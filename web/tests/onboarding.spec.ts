@@ -4768,7 +4768,7 @@ test("a device's lock changes or turns off only with its current PIN, and what i
     await page.reload();
     await page.getByLabel("Your passphrase").fill("246810");
     await page.getByRole("button", { name: "Unlock" }).click();
-    await expect(page.getByRole("alert")).toHaveText("That PIN isn't right.");
+    await expect(page.getByRole("alert")).toHaveText("That passphrase isn't right.");
     await page.getByLabel("Your passphrase").fill("a longer passphrase");
     await page.getByRole("button", { name: "Unlock" }).click();
     await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
@@ -4891,6 +4891,211 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
     await other.getByLabel("Your PIN").fill("998877");
     await other.getByRole("button", { name: "Unlock" }).click();
     await expect(other.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await stop(server);
+  }
+});
+
+test("a device locked with a passkey opens with it, takes a PIN beside it, and drops the passkey only with the PIN", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const port = PORT + 13;
+  const domain = "n.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_n`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port);
+  try {
+    const { context, page } = await person(browser);
+    await context.route(
+      (url) => url.host === domain,
+      (route) => route.continue({ url: route.request().url().replace(`http://${domain}/`, `${origin}/`) }),
+    );
+    await page.goto(setupLink(db, domain, origin));
+    await page.getByLabel("Community name").fill("Gatehouse");
+    await page.getByLabel("What should people call you?").fill("Gus");
+    const instead = page.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Gatehouse" })).toBeVisible({ timeout: 30_000 });
+    await send(page, "behind the gate");
+    await expect(log(page).getByText("behind the gate")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => keptMessages(page), { timeout: 30_000 }).toBeGreaterThan(0);
+
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
+    const reopened = async () => {
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    };
+    const opened = async () => {
+      await expect(page.getByRole("heading", { name: "Gatehouse" })).toBeVisible({ timeout: 30_000 });
+      await expect(log(page).getByText("behind the gate")).toBeVisible({ timeout: 30_000 });
+    };
+
+    // A passkey alone locks the device; no PIN is asked for or offered.
+    await openSettings();
+    await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
+    await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
+    await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
+    const shape = await storeShape(page);
+    expect(shape.cryptoKeys).toEqual([]);
+    expect(shape.keys.sort()).toEqual(["account@2", "lock"]);
+    await reopened();
+    await expect(page.getByLabel(/^Your (PIN|passphrase)$/)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Lost your passkey?" })).toBeVisible();
+    await screen(page, "lock-4-passkey");
+    await page.getByRole("button", { name: "Unlock with your passkey" }).click();
+    await opened();
+
+    // A PIN beside it, proven by the passkey; the passkey stays first.
+    await openSettings();
+    await settings.getByRole("button", { name: "Add a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByLabel("Again").fill("246810");
+    await settings.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(settings.getByText(/locked with a passkey, with your PIN or passphrase as the other way in/)).toBeVisible({
+      timeout: 30_000,
+    });
+    await reopened();
+    await page.getByRole("button", { name: "Unlock with your passkey" }).click();
+    await opened();
+    await reopened();
+    await page.getByRole("button", { name: "Use your PIN instead" }).click();
+    await page.getByLabel("Your PIN").fill("000000");
+    await page.getByRole("button", { name: "Unlock", exact: true }).click();
+    await expect(page.getByRole("alert")).toHaveText("That PIN isn't right.");
+    await page.getByLabel("Your PIN").fill("246810");
+    await page.getByRole("button", { name: "Unlock", exact: true }).click();
+    await opened();
+
+    // With both set, the passkey can prove a change of the PIN.
+    await openSettings();
+    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
+    await settings.getByRole("button", { name: "Use your passkey instead" }).click();
+    await settings.getByLabel("New PIN or passphrase").fill("112358");
+    await settings.getByLabel("Again").fill("112358");
+    await settings.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Remove the passkey…" })).toBeVisible({ timeout: 30_000 });
+    await settings.getByRole("button", { name: "Close" }).click();
+
+    // Dropping the passkey takes the PIN; a wrong one changes nothing.
+    await openSettings();
+    await settings.getByRole("button", { name: "Remove the passkey…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("135791");
+    await settings.getByRole("button", { name: "Remove", exact: true }).click();
+    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or passphrase.");
+    await settings.getByLabel("Current PIN or passphrase").fill("112358");
+    await settings.getByRole("button", { name: "Remove", exact: true }).click();
+    await expect(settings.getByText("This device is locked with a PIN or passphrase.")).toBeVisible({ timeout: 30_000 });
+    await reopened();
+    await expect(page.getByRole("button", { name: "Unlock with your passkey" })).toHaveCount(0);
+    await page.getByLabel("Your PIN").fill("112358");
+    await page.getByRole("button", { name: "Unlock", exact: true }).click();
+    await opened();
+    expect((await storeShape(page)).cryptoKeys).toEqual([]);
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});
+
+test("moderators set automod and slow mode, members report a message, and moderators act on the report", async ({ browser }) => {
+  // A server of its own, so its rules hold back no other test's messages.
+  const portG = PORT + 8;
+  const domainG = "g.localhost";
+  const originG = `http://${domainG}:${portG}`;
+  const dbG = `${DB}_g`;
+  freshDatabase(dbG);
+  const server = await startServer(dbG, domainG, portG);
+  try {
+    const ada = (await person(browser)).page;
+    await ada.goto(setupLink(dbG, domainG, originG));
+    await ada.getByLabel("Community name").fill("Garden club");
+    await ada.getByLabel("What should people call you?").fill("Ada");
+    await ada.getByRole("button", { name: "Use a passkey instead" }).click();
+    await ada.getByRole("button", { name: "Create community" }).click();
+    await expect(ada.getByRole("heading", { name: "Garden club" })).toBeVisible({ timeout: 30_000 });
+    await ada.getByRole("button", { name: "Invite people" }).click();
+    const invite = await ada.getByLabel("Community invite link").inputValue();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(log(ada).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+
+    const ben = (await person(browser)).page;
+    await ben.goto(invite);
+    await ben.getByLabel("What should people call you?").fill("Ben");
+    await ben.getByRole("button", { name: "Use a passkey instead" }).click();
+    await ben.getByRole("button", { name: "Join Garden club" }).click();
+    await expect(log(ben).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+
+    // Ada adds a rule and turns slow mode on in #general.
+    await ada.getByRole("button", { name: "Community settings" }).click();
+    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByLabel("Rule name").fill("No swearing");
+    await ada.getByLabel("Words and phrases, one per line").fill("darn");
+    await ada.getByRole("button", { name: "Add rule" }).click();
+    await expect(ada.getByText("No swearing")).toBeVisible();
+    await screen(ada, "moderation-settings");
+    await ada.getByRole("button", { name: "Close" }).click();
+    await ada.getByRole("button", { name: "Edit #general" }).click();
+    await ada.getByLabel("Slow mode").selectOption({ label: "1 minute" });
+    await ada.getByRole("button", { name: "Close" }).click();
+
+    // Ben's app refuses the text the rule matches, then holds him to slow mode.
+    await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toBeVisible({ timeout: 30_000 });
+    await send(ben, "oh darn");
+    await expect(ben.getByText('it matches this server\'s rule "No swearing"')).toBeVisible();
+    await send(ben, "the tomatoes are in");
+    await expect(log(ada).getByText("the tomatoes are in")).toBeVisible({ timeout: 30_000 });
+    await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
+    await expect(ben.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // Ben reports a message of Ada's; she sees it as she wrote it, and closes it.
+    await send(ada, "buy my seeds at seeds.example");
+    const said = log(ben).locator(".message", { hasText: "buy my seeds" });
+    await said.hover();
+    await said.getByRole("button", { name: "Report message" }).click();
+    const dialog = ben.getByRole("dialog", { name: "Report message" });
+    await expect(dialog.getByText("Moderators will see this message and your reason, but not who reported it.")).toBeVisible();
+    await dialog.getByLabel("Anything moderators should know (optional)").fill("posted in every channel");
+    await screen(ben, "report-dialog");
+    await dialog.getByRole("button", { name: "Send report" }).click();
+    await expect(ben.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
+
+    await expect(ada.getByRole("button", { name: "Reports (1)" })).toBeVisible({ timeout: 30_000 });
+    await ada.getByRole("button", { name: "Reports (1)" }).click();
+    const reports = ada.getByRole("dialog", { name: "Reports" });
+    await expect(reports.getByText("buy my seeds at seeds.example")).toBeVisible();
+    await expect(reports.getByText("posted in every channel")).toBeVisible();
+    await screen(ada, "reports");
+    await reports.getByRole("button", { name: "Close report" }).click();
+    await expect(reports.getByText("No open reports.")).toBeVisible({ timeout: 30_000 });
+    await reports.getByRole("button", { name: "Close", exact: true }).click();
+
+    // A rule added later hides Ben's earlier message once opened again, and
+    // only a moderator may show it. A 10-minute wait holds Ben back, who
+    // joined minutes ago, and says until when.
+    await ada.getByRole("button", { name: "Community settings" }).click();
+    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByLabel("Rule name").fill("No tomatoes");
+    await ada.getByLabel("Words and phrases, one per line").fill("tomatoes");
+    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByLabel("Wait 10 minutes").check();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(ben.getByPlaceholder(/^You can send here in \d+ minutes?\.$/)).toBeVisible({ timeout: 30_000 });
+    const hidden = 'Hidden by this server\'s rule "No tomatoes".';
+    await ben.reload();
+    await expect(log(ben).getByText(hidden)).toBeVisible({ timeout: 60_000 });
+    await expect(log(ben).getByRole("button", { name: "Show" })).toHaveCount(0);
+    // Nor does search show him what the rule hides.
+    await ben.getByRole("button", { name: "Search messages" }).click();
+    const benSearch = ben.getByRole("dialog", { name: "Search Garden club" });
+    await benSearch.getByRole("searchbox", { name: "Search messages" }).fill("tomatoes");
+    await expect(benSearch.getByRole("status")).toHaveText("No messages found.", { timeout: 30_000 });
+    await benSearch.getByRole("button", { name: "Close" }).click();
+    await ada.reload();
+    await log(ada).locator(".message", { hasText: hidden }).getByRole("button", { name: "Show" }).click({ timeout: 60_000 });
+    await expect(log(ada).getByText("the tomatoes are in")).toBeVisible();
   } finally {
     await stop(server);
   }

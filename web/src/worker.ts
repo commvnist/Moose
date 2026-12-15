@@ -67,6 +67,7 @@ import type {
   Push,
   Badge,
   ChatMessage,
+  Report,
   Connection,
   ConversationScreen,
   Envelope,
@@ -74,6 +75,9 @@ import type {
   FriendRequest,
   Handover,
   HomeScreen,
+  LockPasskey,
+  LockState,
+  LockedWays,
   PendingMessage,
   Profile,
   ThreadRef,
@@ -105,7 +109,10 @@ import {
   type KeptKeyChange,
   type KeptMessage,
   type ListEntry,
+  type LockInfo,
+  type NewWay,
   type Place,
+  type Proof,
   type SearchResult,
   type ReadMarks,
   type Saved,
@@ -239,6 +246,57 @@ function pinSecret(pin: string, way: { salt: Uint8Array; m: number; t: number; p
   return new Uint8Array(lock_pin_secret(normalPin(pin), way.salt, way.m, way.t, way.p));
 }
 
+/// A PRF output or a lock's salt as sent by the page: 32 bytes.
+function lockBytes(text: string, what: string): Uint8Array<ArrayBuffer> {
+  let bytes: Uint8Array;
+  try {
+    bytes = unb64(text);
+  } catch {
+    bytes = new Uint8Array(0);
+  }
+  if (bytes.length !== 32) throw new Problem(`That passkey's ${what} isn't usable.`);
+  return new Uint8Array(bytes);
+}
+
+/// The secret `given` proves, for the lock of `store`.
+function lockProof(store: Store, given: { pin: string } | { prf: string }): Proof {
+  if ("prf" in given) return { kind: "passkey", secret: lockBytes(given.prf, "answer") };
+  const way = store.pinWay();
+  if (!way) throw new Problem("This device has no PIN or passphrase. Use your passkey.");
+  return { kind: "pin", secret: pinSecret(given.pin, way) };
+}
+
+/// A new PIN or passphrase way, refusing one too short.
+function newPinWay(given: string): NewWay {
+  const pin = normalPin(given);
+  const digits = /^[0-9]+$/.test(pin);
+  if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
+    throw new Problem(
+      digits
+        ? `Use at least ${PIN_DIGITS} digits.`
+        : `Use at least ${PASSPHRASE_CHARS} characters, or a PIN of at least ${PIN_DIGITS} digits.`,
+    );
+  }
+  const [m, t, p] = lock_pin_cost();
+  const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
+  return { secret: pinSecret(pin, way), way };
+}
+
+/// A new passkey way, from the passkey the page made and its PRF output.
+function newPasskeyWay(given: LockPasskey): NewWay {
+  if (!given.credentialId || given.credentialId.length > 1024) throw new Problem("That passkey isn't usable.");
+  const way = { kind: "passkey" as const, credentialId: given.credentialId, salt: lockBytes(given.salt, "salt") };
+  return { secret: lockBytes(given.prf, "answer"), way };
+}
+
+/// How a locked device opens, as the page is told.
+function lockedWays(info: LockInfo): LockedWays {
+  return {
+    ...(info.pin ? { pin: info.pin } : {}),
+    ...(info.passkey ? { passkey: { credentialId: info.passkey.credentialId, salt: b64(info.passkey.salt) } } : {}),
+  };
+}
+
 function emptyScreen(host: string): Screen {
   return {
     host,
@@ -261,6 +319,7 @@ function emptyScreen(host: string): Screen {
     halted: null,
     banner: null,
     failures: 0,
+    reports: null,
     atHome: false,
     home: null,
     notify: null,
@@ -563,6 +622,8 @@ type EngineEvent =
   /// gives them.
   /// `by` null, `id` 0 and no pins: the channel pins nothing yet.
   | { type: "pins"; channel: number; pins: ThreadRef[]; by: string | null; id: number }
+  | { type: "reports"; reports: Report[] }
+  | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
@@ -820,6 +881,17 @@ function handle(c: Conn, events: EngineEvent[]) {
         fetchPinned(c, event.channel);
         changed = true;
         break;
+      case "reports":
+        screen.reports = event.reports;
+        changed = true;
+        break;
+      case "reported":
+        screen.notice =
+          event.reached < event.moderators
+            ? `Reported to ${event.reached} of ${event.moderators} moderators.`
+            : "Reported to the moderators.";
+        changed = true;
+        break;
       case "admissionRefused":
         if (kept?.intent?.includes('"rotate"')) {
           // The key change's entry was refused here: say why, and try
@@ -871,6 +943,7 @@ function handle(c: Conn, events: EngineEvent[]) {
   if (!changed || !c.session) return;
   screen.view = JSON.parse(c.session.view(Date.now())) as View;
   showKept(c.host, c);
+  judgeHeld(c);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
@@ -1051,6 +1124,32 @@ interface Keeper {
   /// Messages deleted for everyone while kept ones were being read, as
   /// `channel:id`, which the reading mustn't show again.
   dropped: Set<string>;
+  /// The automod rules the shown messages were last judged by, as JSON.
+  heldBy?: string;
+}
+
+/// Shown messages already judged by their keeper's current automod rules.
+let judged = new WeakSet<ChatMessage>();
+
+/// Judges shown messages by the automod rules as they stand: those kept
+/// on this device and shown again, and all of them once the rules change,
+/// since the engine judges only what arrives.
+function judgeHeld(k: Keeper) {
+  const session = k.session;
+  if (!session) return;
+  const rules = JSON.stringify(k.screen.view?.community?.automod ?? []);
+  const again = k.heldBy !== rules;
+  k.heldBy = rules;
+  if (again) judged = new WeakSet();
+  for (const list of Object.values(k.screen.messages)) {
+    list.forEach((m, i) => {
+      if (judged.has(m)) return;
+      const held = session.held(m.sender, m.channel, m.text) ?? null;
+      const next = held === m.held ? m : { ...m, held };
+      judged.add(next);
+      list[i] = next;
+    });
+  }
 }
 
 /// Where `k`'s messages are kept: under its log's root, read from the
@@ -1079,6 +1178,7 @@ function received(
     sentAt: event.sentAt,
     serverTime: event.serverTime,
     text: event.text,
+    held: event.held ?? null,
     attachments: event.attachments.map((a) => ({
       blob: a.blob,
       name: a.name,
@@ -1163,6 +1263,7 @@ function showKept(where: string, k: Keeper) {
       if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
     }
     k.screen.earlier = earlier;
+    judgeHeld(k);
     push();
   });
 }
@@ -1181,6 +1282,7 @@ async function showEarlier(where: string, k: Keeper, channel: number) {
     if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
   }
   k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
+  judgeHeld(k);
   push();
 }
 
@@ -1193,9 +1295,17 @@ const JUMP_MAX = 5_000;
 async function search(where: string, k: Keeper | null | undefined, query: string): Promise<SearchResult | null> {
   const place = k ? placeOf(where, k) : null;
   if (!history) return null;
-  const channels = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView).map((c) => c.id);
+  const shown = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
+  const channels = shown.map((c) => c.id);
   if (!place || channels.length === 0) return { hits: [], capped: false, partial: false };
-  return history.search([{ ...place, channels }], query, SEARCH_LIMIT);
+  const found = await history.search([{ ...place, channels }], query, SEARCH_LIMIT);
+  // What automod hides is found only by those who may show it.
+  const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
+  const session = k?.session;
+  return {
+    ...found,
+    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.text)),
+  };
 }
 
 /// Shows the kept messages of `channel` from message `id` to those shown,
@@ -1217,6 +1327,7 @@ async function showFrom(where: string, k: Keeper, channel: number, id: number): 
     if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
   }
   k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
+  judgeHeld(k);
   push();
   return messages.some((m) => m.id === id);
 }
@@ -2043,6 +2154,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if (!changed || !s.session || !saved || !kept) return;
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
   showKept(s.key, s);
+  judgeHeld(s);
   askReplica(s);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept.intent) {
@@ -5333,22 +5445,27 @@ async function serve(request: Request): Promise<unknown> {
     case "init": {
       store = await Store.open();
       const locked = store.locked();
-      if (locked) return { locked };
+      if (locked) return { locked: lockedWays(locked) };
       return openAccount();
     }
     case "unlock": {
-      const way = store?.pinWay();
-      if (!store || !way || !store.locked()) throw new Problem("This device isn't locked.");
+      if (!store || !store.locked()) throw new Problem("This device isn't locked.");
       try {
-        if (await store.unlock(pinSecret(request.pin, way), KEEP_HISTORY)) lockChannel.postMessage("locked");
+        if (await store.unlock(lockProof(store, request), KEEP_HISTORY)) lockChannel.postMessage("locked");
       } catch (error) {
         if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
         throw error;
       }
       return openAccount();
     }
-    case "lockState":
-      return { pin: !!store?.isLocked(), idle: store?.idle() ?? null };
+    case "lockState": {
+      const passkey = store?.passkeyWay();
+      return {
+        pin: !!store?.hasPin(),
+        passkey: passkey ? { credentialId: passkey.credentialId, salt: b64(passkey.salt) } : null,
+        idle: store?.idle() ?? null,
+      } satisfies LockState;
+    }
     case "lockIdle":
       if (request.idle !== null && !IDLE_CHOICES.includes(request.idle)) throw new Problem("That isn't one of the choices.");
       await store?.setIdle(request.idle).catch(staleThrows);
@@ -5356,39 +5473,36 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "lockSet": {
       if (!store || !saved) throw new Problem("Make an account first.");
-      const current = store.pinWay();
-      if (current && !request.current) throw new Problem("Enter your current PIN or passphrase.");
-      const proof = current && request.current ? pinSecret(request.current, current) : null;
-      if (request.pin === null) {
-        try {
-          await store.relock(proof, null, history ?? KEEP_HISTORY);
-        } catch (error) {
-          if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
-          staleThrows(error);
-        }
-        lockChannel.postMessage("changed");
-        return null;
+      if (store.asksProof() && !request.current) throw new Problem("Enter your current PIN or use your passkey.");
+      const proof = request.current ? lockProof(store, request.current) : null;
+      if ((request.pin === "keep" && !store.hasPin()) || (request.passkey === "keep" && !store.passkeyWay())) {
+        throw new Problem("This device's lock changed. Try again.");
       }
-      const pin = normalPin(request.pin);
-      const digits = /^[0-9]+$/.test(pin);
-      if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
-        throw new Problem(
-          digits
-            ? `Use at least ${PIN_DIGITS} digits.`
-            : `Use at least ${PASSPHRASE_CHARS} characters, or a PIN of at least ${PIN_DIGITS} digits.`,
-        );
-      }
-      const [m, t, p] = lock_pin_cost();
-      const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
+      const pin = request.pin && request.pin !== "keep" ? newPinWay(request.pin.pin) : request.pin;
+      const passkey = request.passkey && request.passkey !== "keep" ? newPasskeyWay(request.passkey) : request.passkey;
       const firstLock = !store.isLockSet();
       try {
-        await store.relock(proof, { secret: pinSecret(pin, way), way }, history ?? KEEP_HISTORY);
+        await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY);
       } catch (error) {
-        if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
+        if (error instanceof WrongUnlock) {
+          throw new Problem(proof?.kind === "pin" ? "That isn't your current PIN or passphrase." : error.message, "WRONG");
+        }
         staleThrows(error);
       }
       // Other tabs reload, so none keeps offering what this one changed.
-      lockChannel.postMessage(firstLock ? "locked" : "changed");
+      lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
+      return null;
+    }
+    case "lockCheck": {
+      if (!store) throw new Problem("Make an account first.");
+      try {
+        await store.check(lockProof(store, request.current));
+      } catch (error) {
+        if (error instanceof WrongUnlock) {
+          throw new Problem("prf" in request.current ? error.message : "That isn't your current PIN or passphrase.", "WRONG");
+        }
+        throw error;
+      }
       return null;
     }
     case "eraseDevice": {
@@ -5809,6 +5923,28 @@ async function serve(request: Request): Promise<unknown> {
       const c = shown();
       c.screen.notice = null;
       c.session!.act(JSON.stringify(request.action), Date.now());
+      after(c);
+      push();
+      return null;
+    }
+    case "report": {
+      const c = shown();
+      c.screen.notice = null;
+      c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
+      after(c);
+      push();
+      return null;
+    }
+    case "fetchReports": {
+      const c = shown();
+      c.session!.fetch_reports();
+      after(c);
+      return null;
+    }
+    case "closeReport": {
+      const c = shown();
+      c.screen.notice = null;
+      c.session!.close_report(request.id, Date.now());
       after(c);
       push();
       return null;

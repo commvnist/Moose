@@ -16,6 +16,8 @@
 //! a message sealed past its epoch, and opens one sealed before a commit
 //! it has already taken in.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::v1::{self as pb, ErrorCode};
@@ -1132,6 +1134,9 @@ impl Delivery {
         if let Some(accepted) = self.sent_before(community, session, m).await? {
             return Ok(accepted);
         }
+        if !m.control && !m.pins {
+            slow_mode(&mut tx, community, session, m.channel, now).await?;
+        }
         if m.thread != 0 {
             // A root: a top-level text of this channel, held while this
             // message is stored; a deletion locks it first (delete_message),
@@ -1498,6 +1503,63 @@ impl Delivery {
             .await?;
         Ok(())
     }
+}
+
+/// Refuses a text message while the channel's slow mode holds its member
+/// back: until the channel's interval has passed since the last text any
+/// of their devices stored there. Serialised per member and channel until
+/// `tx` ends, so two sends at once can't both pass.
+async fn slow_mode(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    community: &CommunityService,
+    session: &Session,
+    channel: u64,
+    now: u64,
+) -> Result<(), Failure> {
+    let member = &session.identity;
+    // Asked as if they had just sent: zero only where slow mode is off for
+    // them, which spares the query.
+    if community.slowmode_wait(member, channel, now, now).await == 0 {
+        return Ok(());
+    }
+    let key = format!(
+        "slowmode {} {channel} {}",
+        community.space(),
+        URL_SAFE_NO_PAD.encode(member.as_bytes())
+    );
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(key)
+        .execute(&mut **tx)
+        .await
+        .map_err(ServerError::from)?;
+    let devices: Vec<Vec<u8>> = community
+        .member_devices(member)
+        .await
+        .iter()
+        .map(|d| d.as_bytes().to_vec())
+        .collect();
+    let last: Option<i64> = sqlx::query_scalar(
+        "SELECT max(server_time) FROM messages
+         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3) AND NOT control AND NOT pins",
+    )
+    .bind(sp(community))
+    .bind(i(channel))
+    .bind(&devices)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ServerError::from)?;
+    let Some(last) = last else {
+        return Ok(());
+    };
+    let wait = community.slowmode_wait(member, channel, u(last), now).await;
+    if wait > 0 {
+        return Err(ApiError::new(
+            ErrorCode::RateLimited,
+            format!("Slow mode is on here. You can send again in {wait} seconds."),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Refuses more packages than a device keeps, or any empty or oversized.

@@ -30,15 +30,27 @@ export interface Handover {
 
 export type Request =
   | { op: "init" }
-  /// Opens a locked device with its PIN or passphrase.
+  /// Opens a locked device with its PIN or passphrase, or its passkey's
+  /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
+  | { op: "unlock"; prf: string }
   | { op: "lockState" }
   /// Minutes without input after which a locked device locks again, or
   /// null for only when the app closes.
   | { op: "lockIdle"; idle: number | null }
-  /// Locks this device with the PIN or passphrase `pin`, or turns its
-  /// lock off (null); `current` is the one set now, when one is.
-  | { op: "lockSet"; current?: string; pin: string | null }
+  /// Sets how this device unlocks: each of the PIN or passphrase and the
+  /// passkey (its credential, the lock's salt and the PRF output for it,
+  /// base64url) set anew, kept, or dropped (null); neither turns the lock
+  /// off. `current` proves a way set now, when one is.
+  | {
+      op: "lockSet";
+      current?: { pin: string } | { prf: string };
+      pin: { pin: string } | "keep" | null;
+      passkey: LockPasskey | "keep" | null;
+    }
+  /// Checks the proof a lock change will carry, before a passkey is made
+  /// for it, so a wrong one leaves no passkey behind.
+  | { op: "lockCheck"; current: { pin: string } | { prf: string } }
   /// Deletes everything this device keeps: its unlock was lost.
   | { op: "eraseDevice" }
   /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
@@ -81,6 +93,11 @@ export type Request =
   /// or the conversation's key.
   | { op: "openFile"; where: string; channel: number; message: number; index: number }
   | { op: "act"; action: Action }
+  /// Reports a message of the shown community to its moderators: answers
+  /// how many moderators it reached.
+  | { op: "report"; channel: number; id: number; reason: ReportReason; comment: string }
+  | { op: "fetchReports" }
+  | { op: "closeReport"; id: number }
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
   | { op: "recoverySaved" }
@@ -212,8 +229,17 @@ export type Request =
 /// identity keys and permissions bit sets.
 export type Action =
   | { kind: "createCategory"; name: string }
-  | { kind: "createChannel"; name: string; voice?: boolean; forum?: boolean; category?: number }
-  | { kind: "editChannel"; channel: number; name?: string; topic?: string; category?: number; position?: number; synced?: boolean }
+  | { kind: "createChannel"; name: string; voice?: boolean; forum?: boolean; category?: number; slowmode?: number }
+  | {
+      kind: "editChannel";
+      channel: number;
+      name?: string;
+      topic?: string;
+      category?: number;
+      position?: number;
+      synced?: boolean;
+      slowmode?: number;
+    }
   | { kind: "editCategory"; category: number; name?: string; position?: number }
   | { kind: "deleteMessage"; channel: number; id: number }
   | { kind: "deleteChannel"; channel: number }
@@ -236,7 +262,49 @@ export type Action =
   | { kind: "unban"; member: string }
   | { kind: "timeout"; member: string; until: number }
   | { kind: "setNickname"; member: string; nickname: string }
-  | { kind: "rename"; name: string };
+  | { kind: "rename"; name: string }
+  | { kind: "setVerification"; level: Verification }
+  | { kind: "setAutomod"; rules: AutomodRule[] }
+  /// Lets a member held back by the approval level take part.
+  | { kind: "approve"; member: string };
+
+/// What new members must pass before they may send or speak: nothing, a
+/// 10-minute wait from joining, or a moderator's approval.
+export type Verification = "none" | "wait" | "approval";
+
+/// An automod rule: texts it matches are refused on members' devices and
+/// hidden where they arrive anyway. Members holding Manage Messages in a
+/// channel, and the exempt roles and channels, are not held to it.
+export interface AutomodRule {
+  name: string;
+  /// Words and phrases; `*` at a term's start or end matches any letters
+  /// there. `allow` lists words that never match.
+  keywords?: { terms: string[]; allow: string[] };
+  /// Any link, except to these domains and their subdomains.
+  links?: { allowedDomains: string[] };
+  exemptRoles: number[];
+  exemptChannels: number[];
+}
+
+/// Why a message is reported.
+export type ReportReason = "spam" | "harassment" | "harmful" | "other";
+
+/// A report as a moderator sees it, opened and checked on this device.
+export interface Report {
+  id: number;
+  channel: number;
+  message: number;
+  /// When it was filed, Unix seconds.
+  createdAt: number;
+  reason: ReportReason;
+  comment: string;
+  /// The reported message as its author signed it; null where it didn't
+  /// check out (`problem` says why).
+  sender: string | null;
+  sentAt: number | null;
+  text: string | null;
+  problem: string | null;
+}
 
 export type Reply =
   | { ok: true; value?: unknown }
@@ -262,6 +330,10 @@ export interface Channel {
   canSpeak: boolean;
   canVideo: boolean;
   canShareScreen: boolean;
+  /// Seconds each member must wait between texts here (0: off).
+  slowmode: number;
+  /// Seconds this member must still wait to send here.
+  slowWait: number;
   /// Who the server says is in the channel's call.
   voice: { identity: string; device: string }[];
   /// When (Unix ms) its call was seen to begin, for a call that began
@@ -318,6 +390,10 @@ export interface Member {
   roles: number[];
   timeoutUntil: number;
   online: boolean;
+  /// When they joined, Unix seconds, by their join.
+  joinedAt: number;
+  /// Held back by the verification level: they may read but not send.
+  unverified: boolean;
 }
 
 export interface View {
@@ -343,6 +419,12 @@ export interface View {
     replicasOnHomes: boolean;
     /// The servers its log names to keep copies of it besides members' homes.
     replicaServers: string[];
+    verification: Verification;
+    automod: AutomodRule[];
+    /// Seconds until the wait level stops holding this member back (0: it doesn't).
+    verifyWait: number;
+    /// This member holds Manage Messages in some channel: reports reach them.
+    moderates: boolean;
     /// This member's permissions across the community.
     permissions: number;
     /// `channel`: one overwrites can change.
@@ -372,9 +454,11 @@ export interface ChatMessage {
   /// Its envelope's hash, base64url: what a reply or pin names it by.
   hash?: string;
   /// Replies to it as the server counted them, and the newest one's
-  /// server time (Unix ms), when it came in a page of history.
+  /// server time (Unix seconds), when it came in a page of history.
   replies?: number;
   lastReplyAt?: number;
+  /// The automod rule it matches: shown hidden until asked for.
+  held?: string | null;
 }
 
 /// Unread messages in a channel, and how many of them mention this member.
@@ -496,6 +580,8 @@ export interface Screen {
   /// How many failures were reported, so screens showing a change before
   /// it lands can drop it when one is refused.
   failures: number;
+  /// Open reports for this moderator, newest first; null until fetched.
+  reports: Report[] | null;
   /// Home is shown in place of a server.
   atHome: boolean;
   home: HomeScreen | null;
@@ -675,7 +761,28 @@ export type Push =
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
-export type InitReply = { account: boolean } | { locked: { pin?: { digits: boolean } } };
+export type InitReply = { account: boolean } | { locked: LockedWays };
+
+/// The ways a locked device opens: its PIN's kind, and its passkey's
+/// credential and the lock's salt (base64url).
+export interface LockedWays {
+  pin?: { digits: boolean };
+  passkey?: { credentialId: string; salt: string };
+}
+
+/// A passkey made to lock this device, with its PRF output.
+export interface LockPasskey {
+  credentialId: string;
+  salt: string;
+  prf: string;
+}
+
+/// What `lockState` answers.
+export interface LockState {
+  pin: boolean;
+  passkey: { credentialId: string; salt: string } | null;
+  idle: number | null;
+}
 
 export interface Envelope {
   id: number;
