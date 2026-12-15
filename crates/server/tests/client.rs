@@ -6822,6 +6822,9 @@ async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
 async fn a_bot_sending_fast_is_slowed_and_loses_nothing() {
     let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
     let (_bot, mut bot_peer, _) = bot_in(&server, &mut owner_peer, general).await;
+    // As a bot that tries to send sealed would: the server issues it no
+    // tokens, so its texts go signed in under its own allowance.
+    bot_peer.engine.set_sealed_sending(true);
     let before = stored_messages(&server, general).await;
     for n in 0..15 {
         bot_peer
@@ -6833,6 +6836,7 @@ async fn a_bot_sending_fast_is_slowed_and_loses_nothing() {
     let sent = stored_messages(&server, general).await - before;
     assert!(sent <= 12, "{sent} stored in the first second");
     alongside(&mut bot_peer, owner_peer.text(general, "t14")).await;
+    assert_eq!(sealed_texts(&server).await, 0);
 }
 
 // -- The bot runner ------------------------------------------------------------
