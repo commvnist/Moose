@@ -66,6 +66,14 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   again. The lock changes or turns off only with the current PIN, and
   locks again after an hour without use (5 or 15 minutes, or only when
   the app closes, by choice), never during a call.
+- **Verify a contact.** "Verify" on a direct conversation, beside each
+  friend and on any community member's card shows a safety number that
+  both people see the same, and a QR code the other can scan (where the
+  browser can read QR codes). "Mark as verified" puts a shield beside
+  their name on every device of the account. When a friend's or a
+  verified person's keys change, their conversation says so; for someone
+  verified, the mark goes and sending there waits until the notice is
+  read.
 
 ## [0.3.0] - 2026-12-15
 

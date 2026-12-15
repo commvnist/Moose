@@ -297,6 +297,15 @@ export function ScreenShareIcon(props: IconProps) {
   );
 }
 
+export function ShieldCheckIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+      <path d="m9 12 2 2 4-4" />
+    </Svg>
+  );
+}
+
 export function ScreenShareOffIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -316,6 +325,21 @@ export function MaximizeIcon(props: IconProps) {
       <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
       <path d="M3 16v3a2 2 0 0 0 2 2h3" />
       <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+    </Svg>
+  );
+}
+
+export function ScanQrCodeIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M17 12v4a1 1 0 0 1-1 1h-4" />
+      <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+      <path d="M17 8V7" />
+      <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+      <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+      <path d="M7 17h.01" />
+      <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+      <rect x="7" y="7" width="5" height="5" rx="1" />
     </Svg>
   );
 }

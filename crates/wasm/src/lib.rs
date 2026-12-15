@@ -22,7 +22,7 @@ use comvoip_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
     revoke_device, sign_document, verify_document,
 };
-use comvoip_core::keys::{PublicKey, SigningKey};
+use comvoip_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, Signed};
@@ -292,6 +292,39 @@ pub fn qr_svg(text: &str) -> Result<String, JsError> {
     Ok(comvoip_core::qr::encode(text.as_bytes())
         .map_err(err)?
         .svg())
+}
+
+// -- Contact verification ---------------------------------------------------
+
+fn public_key(text: &str) -> Result<PublicKey, JsError> {
+    PublicKey::from_bytes(&unb64(text)?).map_err(err)
+}
+
+/// What two people compare to check each other's identity keys `mine`
+/// and `theirs` (unpadded base64url): JSON `number`, the 60-digit safety
+/// number, and `qr`, the SVG of the QR code of their verification code.
+/// Both are the same on either person's device.
+#[wasm_bindgen]
+pub fn contact_check(mine: &str, theirs: &str) -> Result<String, JsError> {
+    let (mine, theirs) = (public_key(mine)?, public_key(theirs)?);
+    let qr = comvoip_core::qr::encode(keys::verification_code(&mine, &theirs).as_bytes())
+        .map_err(err)?
+        .svg();
+    Ok(json!({ "number": keys::safety_number(&mine, &theirs), "qr": qr }).to_string())
+}
+
+/// Checks text scanned from the other person's QR code against the pair
+/// (`mine`, `theirs`): `"matches"`, `"differs"` (a code for other keys)
+/// or `"unreadable"` (no verification code).
+#[wasm_bindgen]
+pub fn check_contact_code(code: &str, mine: &str, theirs: &str) -> Result<String, JsError> {
+    let (mine, theirs) = (public_key(mine)?, public_key(theirs)?);
+    Ok(match keys::check_verification_code(code, &mine, &theirs) {
+        CodeCheck::Matches => "matches",
+        CodeCheck::Differs => "differs",
+        CodeCheck::Unreadable => "unreadable",
+    }
+    .to_owned())
 }
 
 /// A new device key for this browser, made before signing in so the

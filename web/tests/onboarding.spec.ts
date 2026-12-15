@@ -1408,6 +1408,23 @@ test.describe.serial("a community from its setup link", () => {
       timeout: 30_000,
     });
     await screen(erin, "11-direct");
+    // Each opens the other's safety number, Erin from the conversation and
+    // Bea from her friends: both see the same one, and Erin marks Bea
+    // verified.
+    await erin.getByRole("button", { name: "Verify" }).click();
+    const erinCheck = erin.getByRole("dialog", { name: "Verify Bea" });
+    const safetyNumber = erinCheck.locator(".safety-number");
+    await expect(safetyNumber).toHaveText(/^Safety number: \d{5}( \d{5}){11}\s*$/, { timeout: 30_000 });
+    await screen(erin, "11b-verify");
+    await beaChats.getByRole("button", { name: "Friends" }).click();
+    await bea.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Verify Erin" }).click();
+    const beaCheck = bea.getByRole("dialog", { name: "Verify Erin" });
+    await expect(beaCheck.locator(".safety-number")).toHaveText((await safetyNumber.textContent())!, { timeout: 30_000 });
+    await beaCheck.getByRole("button", { name: "Close" }).click();
+    await erinCheck.getByRole("button", { name: "Mark as verified" }).click();
+    await expect(erinCheck.getByRole("button", { name: "Clear verification" })).toBeVisible();
+    await erinCheck.getByRole("button", { name: "Close" }).click();
+    await expect(erin.getByRole("heading", { name: /^Bea\W+verified$/ })).toBeVisible();
     // Neither asked to keep direct messages at home, so the conversation
     // is on the server of Bea, who accepted.
     const directOn = (db: string) =>
@@ -2248,6 +2265,22 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("new keys, same Bea")).toBeVisible({
       timeout: 60_000,
     });
+    // Erin had verified Bea: their conversation says Bea's safety number
+    // changed, drops the mark, and holds what Erin would send until she
+    // has read it.
+    const changed = erin.getByRole("status").filter({ hasText: "Bea's safety number changed" });
+    await expect(changed).toBeVisible({ timeout: 30_000 });
+    await expect(erin.getByRole("textbox", { name: "Message Bea" })).toBeDisabled();
+    await screen(erin, "18a-safety-number-changed");
+    await changed.getByRole("button", { name: "Continue" }).click();
+    await expect(changed).toHaveCount(0);
+    await expect(erin.getByRole("textbox", { name: "Message Bea" })).toBeEnabled();
+    // The mark was for her old key, so her friend entry shows none either.
+    await home(erin);
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    const erinBea = erin.getByRole("region", { name: "Your friends" }).getByRole("listitem").filter({ hasText: "bea@b.localhost" });
+    await expect(erinBea).toHaveCount(1);
+    await expect(erinBea).not.toContainText("verified");
     await open(bea, /^Weekend plans/);
     await say(bea, "Weekend plans", "Sunday instead?");
     await open(erin, /^Weekend plans/);

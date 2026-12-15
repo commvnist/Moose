@@ -74,6 +74,32 @@ export interface FriendEntry {
   addressVersion?: number;
 }
 
+/// A person whose safety number this account checked, as the vault item
+/// `verified` every device of the account shares holds it: verified while
+/// `addedAt` (when they were marked) is later than `removedAt`. An entry
+/// removed or not, once there, shows the person was verified at some time.
+export interface VerifiedEntry {
+  /// Their identity key, base64url.
+  identity: string;
+  addedAt: number;
+  removedAt?: number;
+}
+
+/// A friend's or a verified person's identity key that a log moved to
+/// another key, shown until the person acknowledges it. Keys base64url.
+export interface KeyNotice {
+  old: string;
+  next: string;
+  name: string;
+  at: number;
+  /// They had been verified: sending in their direct conversation waits
+  /// until the notice is acknowledged.
+  hold: boolean;
+  /// Acknowledged: kept a while, hidden, so the same change reported by
+  /// another log isn't shown again.
+  seen?: boolean;
+}
+
 /// A conversation this account belongs to, as the vault item
 /// `conversations` holds it, keyed `{host}/{space}`.
 export interface ConversationEntry {
@@ -141,6 +167,10 @@ export interface Saved {
   recovery: string | null;
   recoveryMadeAt: number;
   friends: FriendEntry[];
+  verified: VerifiedEntry[];
+  /// Key changes of friends and verified people, shown until
+  /// acknowledged and kept a while after, so each is noted once.
+  keyNotices: KeyNotice[];
   conversations: ConversationEntry[];
   spaces: Record<string, SavedSpace>;
   /// People this account sent a friend request to, by identity key.
@@ -219,6 +249,8 @@ export interface KeptKeyChange {
 export function socialDefaults() {
   return {
     friends: [] as FriendEntry[],
+    verified: [] as VerifiedEntry[],
+    keyNotices: [] as KeyNotice[],
     conversations: [] as ConversationEntry[],
     spaces: {} as Record<string, SavedSpace>,
     asked: {} as Saved["asked"],

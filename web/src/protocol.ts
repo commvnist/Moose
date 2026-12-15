@@ -2,7 +2,7 @@
 // never sees a secret other than a passkey's PRF output, which only the
 // page can obtain and which it hands straight to the worker.
 
-import type { ConversationEntry, FriendEntry, ListEntry } from "./store";
+import type { ConversationEntry, FriendEntry, ListEntry, VerifiedEntry } from "./store";
 
 /// What lets this browser make an account here: the setup link's token, an
 /// invite, or, for a move, the identity another page of this account
@@ -21,6 +21,8 @@ export interface Handover {
   changedAt?: number;
   list: ListEntry[];
   friends: FriendEntry[];
+  /// Absent from a page of a release before contact verification.
+  verified?: VerifiedEntry[];
   conversations: ConversationEntry[];
   /// The key the account's profile is sealed with, and the profile itself
   /// as last read, to seal again for the new address.
@@ -180,6 +182,16 @@ export type Request =
   /// whether it is now shown.
   | { op: "showFrom"; channel: number; id: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
+  /** Contact verification; `identity` is the other person's hex identity
+   * key. `contactCheck` answers `{ number, qr }`: the safety number both
+   * see and the SVG of this side's QR code. `checkContactCode` checks text
+   * scanned from their QR code and answers "matches" (and marks them
+   * verified), "differs" or "unreadable". `keyChangeSeen` acknowledges
+   * the notice that their key changed. */
+  | { op: "contactCheck"; identity: string }
+  | { op: "checkContactCode"; identity: string; code: string }
+  | { op: "setVerified"; identity: string; verified: boolean }
+  | { op: "keyChangeSeen"; identity: string }
   | { op: "removeDevice"; device: string }
   /// What a key change must make: a new password when the account has one.
   | { op: "keyChangeNeeds" }
@@ -449,6 +461,9 @@ export interface Screen {
   failures: number;
   /// Home is shown in place of a server.
   atHome: boolean;
+  /// People this account verified, and the key changes of friends and
+  /// verified people not yet acknowledged.
+  contacts: Contacts;
   home: HomeScreen | null;
   notify: NotifyState | null;
 }
@@ -471,8 +486,27 @@ export interface NotifyState {
   refused: string[];
 }
 
+export interface Contacts {
+  /// Hex identity keys.
+  verified: string[];
+  changed: KeyChange[];
+}
+
+/// A person's identity key changed: shown until acknowledged.
+export interface KeyChange {
+  /// Their new hex identity key, and the one before.
+  identity: string;
+  old: string;
+  name: string;
+  /// They had been verified: nothing is sent in their direct
+  /// conversation until this is acknowledged.
+  hold: boolean;
+}
+
 export interface Friend {
   identity: string;
+  /// `identity` in hex, as members are named.
+  hex: string;
   address: string;
   name: string;
   /// The direct conversation, once there is one.
@@ -557,6 +591,9 @@ export interface ConversationScreen {
   /// While its server (this name) can't be reached: its history is read
   /// from the copy this account's home keeps, and nothing can be sent.
   reading: string | null;
+  /// In a direct conversation: the other person's key change, until
+  /// acknowledged.
+  keyChange: KeyChange | null;
 }
 
 /// A person's profile, as their app sealed it and their messages' key
