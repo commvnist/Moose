@@ -647,9 +647,9 @@ function connect(c: Conn) {
 function after(c: Conn) {
   const session = c.session;
   if (!session) return;
-  const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
+  const { frames, events, save } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string; save: boolean };
   const ws = c.socket;
-  if (frames.length > 0) {
+  if (frames.length > 0 || save) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
@@ -2203,9 +2203,9 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
 function afterSpace(c: Conn, s: Space) {
   const session = s.session;
   if (!session) return;
-  const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
+  const { frames, events, save } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string; save: boolean };
   const ws = c.socket;
-  if (frames.length > 0) {
+  if (frames.length > 0 || save) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {

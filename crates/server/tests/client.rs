@@ -761,6 +761,9 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     // owner's messages, which carry it.
     assert!(alice_peer.engine.names_key().is_some());
     assert_eq!(alice_peer.engine.shown_community().unwrap().name, "Friends");
+    // Taking it sent nothing, so the app is told to save it.
+    assert!(alice_peer.engine.take_unsaved());
+    assert!(!alice_peer.engine.take_unsaved());
     assert_eq!(alice_peer.channel("general"), general);
 }
 

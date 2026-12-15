@@ -1002,6 +1002,9 @@ pub struct Engine {
     names_keys: Vec<NamesKey>,
     /// A key was made for a log that names none, on this connection.
     naming_sent: bool,
+    /// A names key was taken since the state was last saved: a key a
+    /// received message carried sends nothing, so nothing else would save it.
+    names_unsaved: bool,
     /// The server's log started elsewhere: nothing more is fetched.
     wrong_community: bool,
     /// Members with a device connected, as the server last said.
@@ -1129,6 +1132,7 @@ impl Engine {
             pinned_root: None,
             names_keys: Vec::new(),
             naming_sent: false,
+            names_unsaved: false,
             wrong_community: false,
             online: BTreeSet::new(),
             voice: BTreeMap::new(),
@@ -2130,7 +2134,14 @@ impl Engine {
                 self.names_keys.remove(0);
             }
             self.names_keys.push(key);
+            self.names_unsaved = true;
         }
+    }
+
+    /// Whether the state holds a names key not yet saved, as of the last
+    /// call: the app saves the state then even with nothing to send.
+    pub fn take_unsaved(&mut self) -> bool {
+        std::mem::take(&mut self.names_unsaved)
     }
 
     /// A names key a member's message carried: taken only when the log

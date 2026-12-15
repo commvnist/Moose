@@ -1595,8 +1595,9 @@ impl Session {
     }
 
     /// What the engine has for the app since the last call: an object
-    /// `{frames, events}`, `frames` an array of `Uint8Array` to send in
-    /// order and `events` a JSON string (see [`event_json`]).
+    /// `{frames, events, save}`, `frames` an array of `Uint8Array` to send in
+    /// order, `events` a JSON string (see [`event_json`]), and `save` whether
+    /// the state holds something to keep even with nothing to send.
     pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
         let (frames, events) = self.engine.take();
         let frames: js_sys::Array = frames
@@ -1609,6 +1610,10 @@ impl Session {
             .map_err(|_| JsError::new("frames"))?;
         js_sys::Reflect::set(&out, &"events".into(), &events.into())
             .map_err(|_| JsError::new("events"))?;
+        // Something to keep with nothing to send (a names key a received
+        // message carried): the app saves the state anyway.
+        let save = JsValue::from_bool(self.engine.take_unsaved());
+        js_sys::Reflect::set(&out, &"save".into(), &save).map_err(|_| JsError::new("save"))?;
         Ok(out)
     }
 
