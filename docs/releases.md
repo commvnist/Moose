@@ -1,9 +1,9 @@
 # Releases: checking and rebuilding them
 
 Each ComVOIP release from v0.4.0 on is signed, and anyone can rebuild it
-from its source to the same bytes. That lets you check that the server you
-run, and the web app it sends to browsers, is the published source code
-and nothing else.
+from its source to the same bytes. That lets you check that a release's
+files are the published source code and nothing else, and that the server
+and web app in your image are the release's.
 
 ## What a release holds
 
@@ -65,7 +65,17 @@ docker cp "$id:/usr/local/bin/comvoipd" - | tar -xO | sha256sum
 docker rm "$id"
 ```
 
-The hash must equal `comvoipd-linux-amd64`'s in `SHA256SUMS`.
+The hash must equal `comvoipd-linux-amd64`'s in `SHA256SUMS`. To check
+the web app the image serves against the release's:
+
+```sh
+mkdir web-release web-image
+tar -xzf comvoip-web.tar.gz -C web-release
+id=$(docker create "$COMVOIP_IMAGE")
+docker cp "$id:/usr/share/comvoip/web/." web-image
+docker rm "$id"
+diff -r web-release web-image && echo "The same web app."
+```
 
 ## Making a release (maintainers)
 
