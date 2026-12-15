@@ -310,6 +310,22 @@ pub fn prefix(ip: IpAddr) -> String {
     }
 }
 
+/// The network one site is usually given: the /56 of an IPv6 address
+/// (spanning 256 /64s), or the IPv4 address itself. For limits a site
+/// could otherwise multiply across its /64s.
+pub fn site(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}/32"),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => format!("{v4}/32"),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/56", s[0], s[1], s[2], s[3] & 0xff00)
+            }
+        },
+    }
+}
+
 fn refused(e: &EntryError) -> ApiError {
     match e {
         EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(
