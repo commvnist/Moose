@@ -714,34 +714,6 @@ impl Community {
         }
     }
 
-    /// Refuses a document for `holder` that lists, unrevoked, a device
-    /// key another member's document lists: a device belongs to one
-    /// identity, and a second claiming it would take it from the first in
-    /// every channel's readers.
-    fn require_own_devices(
-        &self,
-        holder: &PublicKey,
-        document: &identity::Document,
-    ) -> Result<(), EntryError> {
-        if self.lists_anothers_device(holder, document) {
-            Err(EntryError::Invalid("a device listed is another member's"))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn lists_anothers_device(&self, holder: &PublicKey, document: &identity::Document) -> bool {
-        document
-            .devices
-            .iter()
-            .filter(|d| !document.revoked.contains(&d.device_key))
-            .any(|d| {
-                self.members.iter().any(|(id, m)| {
-                    id != holder && m.identity.document().device(&d.device_key).is_ok()
-                })
-            })
-    }
-
     fn check_capacity(&self) -> Result<(), EntryError> {
         if self.channels.len() + self.categories.len() >= MAX_CHANNELS_AND_CATEGORIES {
             return Err(EntryError::Limit("channels and categories"));
@@ -1205,7 +1177,6 @@ impl Community {
                 if identity.current_key() != author {
                     return Err(EntryError::Invalid("the document is for another identity"));
                 }
-                self.require_own_devices(&author, identity.document())?;
                 let disputed_at = self.disputed.get(&author).copied();
                 let named = match (c.invite_code.is_empty(), c.code_proof.is_empty()) {
                     (true, true) => None,
@@ -1410,7 +1381,6 @@ impl Community {
                             return Err(EntryError::Invalid("the new key is already in use here"));
                         }
                         known.offer_document(document)?;
-                        self.require_own_devices(&subject, known.document())?;
                         self.rekey(old, new, known);
                         Ok(Effect::IdentityRotated { old, new })
                     }
@@ -1447,9 +1417,7 @@ impl Community {
             PbChange::UpdateIdentity(c) => {
                 self.require_member(&author)?;
                 let document = c.document.as_ref().ok_or(EntryError::Malformed)?;
-                let verified = identity::verify_document(document)?;
-                let subject = verified.identity_key;
-                self.require_own_devices(&subject, &verified)?;
+                let subject = identity::verify_document(document)?.identity_key;
                 let member = self
                     .members
                     .get_mut(&subject)
@@ -1704,8 +1672,6 @@ impl Community {
             };
             // A role that denies is kept, since losing it would widen.
             let denying: BTreeSet<Id> = self.denying_roles();
-            // A document listing another member's device here isn't taken.
-            let anothers = self.lists_anothers_device(key, now.identity.document());
             if let Some(here) = self.members.get_mut(key) {
                 here.timeout_until = here.timeout_until.max(now.timeout_until);
                 for role in was.roles.difference(&now.roles) {
@@ -1715,7 +1681,6 @@ impl Community {
                 }
                 if now.identity.current_key() == here.identity.current_key()
                     && now.identity.document().version > here.identity.document().version
-                    && !anothers
                 {
                     here.identity = now.identity.clone();
                 }
