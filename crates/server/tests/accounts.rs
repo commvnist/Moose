@@ -917,6 +917,31 @@ async fn each_use_renews_a_session_for_30_days() {
     assert!(renewed, "a used session expires 30 days after its use");
 }
 
+#[tokio::test]
+async fn a_session_ends_90_days_after_it_was_made_however_often_used() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE account_sessions SET created_at = now() - interval '89 days'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
+    let ends_at_90: bool = sqlx::query_scalar(
+        "SELECT expires_at <= created_at + interval '90 days' FROM account_sessions",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(ends_at_90, "renewal stops at 90 days from the making");
+    sqlx::query("UPDATE account_sessions SET created_at = now() - interval '90 days 1 second'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
+}
+
 /// Starts a password registration under the setup link and returns the
 /// finishing request for `account`.
 async fn started_registration(http: &Http, server: &TestServer, name: &str) -> Value {

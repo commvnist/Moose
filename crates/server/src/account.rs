@@ -45,7 +45,11 @@ use crate::identity::{LoginError, accept_document};
 use crate::limits::Limiter;
 use crate::{App, community, db, random_bytes};
 
+/// A session lasts this long from its last use...
 const SESSION_DAYS: i32 = 30;
+/// ...and never past this long from its making, so a token that leaked
+/// ends however often it is used. The device then signs in again.
+const SESSION_MAX_DAYS: i32 = 90;
 const CEREMONY_MINUTES: i32 = 5;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 1000;
@@ -989,14 +993,20 @@ async fn new_session(
     Ok(B64.encode(token))
 }
 
-/// The account a bearer token signs in, renewing it for another 30 days.
+/// The account a bearer token signs in, renewing it for another 30 days,
+/// up to 90 days from its making.
 pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
     let name: Option<String> = sqlx::query_scalar(
-        "UPDATE account_sessions SET expires_at = now() + make_interval(days => $2)
-         WHERE token_hash = $1 AND expires_at > now() RETURNING name",
+        "UPDATE account_sessions
+         SET expires_at = LEAST(now() + make_interval(days => $2),
+                                created_at + make_interval(days => $3))
+         WHERE token_hash = $1 AND expires_at > now()
+           AND created_at > now() - make_interval(days => $3)
+         RETURNING name",
     )
     .bind(bearer_hash(headers)?)
     .bind(SESSION_DAYS)
+    .bind(SESSION_MAX_DAYS)
     .fetch_optional(pool)
     .await?;
     name.ok_or_else(Failure::not_signed_in)
