@@ -4934,3 +4934,104 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await stop(server);
   }
 });
+
+test("moderators set automod and slow mode, members report a message, and moderators act on the report", async ({ browser }) => {
+  // A server of its own, so its rules hold back no other test's messages.
+  const portG = PORT + 8;
+  const domainG = "g.localhost";
+  const originG = `http://${domainG}:${portG}`;
+  const dbG = `${DB}_g`;
+  freshDatabase(dbG);
+  const server = await startServer(dbG, domainG, portG);
+  try {
+    const ada = (await person(browser)).page;
+    await ada.goto(setupLink(dbG, domainG, originG));
+    await ada.getByLabel("Community name").fill("Garden club");
+    await ada.getByLabel("What should people call you?").fill("Ada");
+    await ada.getByRole("button", { name: "Use a passkey instead" }).click();
+    await ada.getByRole("button", { name: "Create community" }).click();
+    await expect(ada.getByRole("heading", { name: "Garden club" })).toBeVisible({ timeout: 30_000 });
+    await ada.getByRole("button", { name: "Invite people" }).click();
+    const invite = await ada.getByLabel("Community invite link").inputValue();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(log(ada).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+
+    const ben = (await person(browser)).page;
+    await ben.goto(invite);
+    await ben.getByLabel("What should people call you?").fill("Ben");
+    await ben.getByRole("button", { name: "Use a passkey instead" }).click();
+    await ben.getByRole("button", { name: "Join Garden club" }).click();
+    await expect(log(ben).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+
+    // Ada adds a rule and turns slow mode on in #general.
+    await ada.getByRole("button", { name: "Community settings" }).click();
+    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByLabel("Rule name").fill("No swearing");
+    await ada.getByLabel("Words and phrases, one per line").fill("darn");
+    await ada.getByRole("button", { name: "Add rule" }).click();
+    await expect(ada.getByText("No swearing")).toBeVisible();
+    await screen(ada, "moderation-settings");
+    await ada.getByRole("button", { name: "Close" }).click();
+    await ada.getByRole("button", { name: "Edit #general" }).click();
+    await ada.getByLabel("Slow mode").selectOption({ label: "1 minute" });
+    await ada.getByRole("button", { name: "Close" }).click();
+
+    // Ben's app refuses the text the rule matches, then holds him to slow mode.
+    await expect(ben.getByText("Slow mode is on: one message every 1 minute.")).toBeVisible({ timeout: 30_000 });
+    await send(ben, "oh darn");
+    await expect(ben.getByText('it matches this server\'s rule "No swearing"')).toBeVisible();
+    await send(ben, "the tomatoes are in");
+    await expect(log(ada).getByText("the tomatoes are in")).toBeVisible({ timeout: 30_000 });
+    await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
+    await expect(ben.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // Ben reports a message of Ada's; she sees it as she wrote it, and closes it.
+    await send(ada, "buy my seeds at seeds.example");
+    const said = log(ben).locator(".message", { hasText: "buy my seeds" });
+    await said.hover();
+    await said.getByRole("button", { name: "Report message" }).click();
+    const dialog = ben.getByRole("dialog", { name: "Report message" });
+    await expect(dialog.getByText("Moderators will see this message and your reason, but not who reported it.")).toBeVisible();
+    await dialog.getByLabel("Anything moderators should know (optional)").fill("posted in every channel");
+    await screen(ben, "report-dialog");
+    await dialog.getByRole("button", { name: "Send report" }).click();
+    await expect(ben.getByText("Reported to the moderators.")).toBeVisible({ timeout: 30_000 });
+
+    await expect(ada.getByRole("button", { name: "Reports (1)" })).toBeVisible({ timeout: 30_000 });
+    await ada.getByRole("button", { name: "Reports (1)" }).click();
+    const reports = ada.getByRole("dialog", { name: "Reports" });
+    await expect(reports.getByText("buy my seeds at seeds.example")).toBeVisible();
+    await expect(reports.getByText("posted in every channel")).toBeVisible();
+    await screen(ada, "reports");
+    await reports.getByRole("button", { name: "Close report" }).click();
+    await expect(reports.getByText("No open reports.")).toBeVisible({ timeout: 30_000 });
+    await reports.getByRole("button", { name: "Close", exact: true }).click();
+
+    // A rule added later hides Ben's earlier message once opened again, and
+    // only a moderator may show it. A 10-minute wait holds Ben back, who
+    // joined minutes ago, and says until when.
+    await ada.getByRole("button", { name: "Community settings" }).click();
+    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByLabel("Rule name").fill("No tomatoes");
+    await ada.getByLabel("Words and phrases, one per line").fill("tomatoes");
+    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByLabel("Wait 10 minutes").check();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(ben.getByPlaceholder(/^You can send here in \d+ minutes?\.$/)).toBeVisible({ timeout: 30_000 });
+    const hidden = 'Hidden by this server\'s rule "No tomatoes".';
+    await ben.reload();
+    await expect(log(ben).getByText(hidden)).toBeVisible({ timeout: 60_000 });
+    await expect(log(ben).getByRole("button", { name: "Show" })).toHaveCount(0);
+    // Nor does search show him what the rule hides.
+    await ben.getByRole("button", { name: "Search messages" }).click();
+    const benSearch = ben.getByRole("dialog", { name: "Search Garden club" });
+    await benSearch.getByRole("searchbox", { name: "Search messages" }).fill("tomatoes");
+    await expect(benSearch.getByRole("status")).toHaveText("No messages found.", { timeout: 30_000 });
+    await benSearch.getByRole("button", { name: "Close" }).click();
+    await ada.reload();
+    await log(ada).locator(".message", { hasText: hidden }).getByRole("button", { name: "Show" }).click({ timeout: 60_000 });
+    await expect(log(ada).getByText("the tomatoes are in")).toBeVisible();
+  } finally {
+    await stop(server);
+  }
+});

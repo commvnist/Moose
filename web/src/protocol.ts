@@ -77,6 +77,11 @@ export type Request =
   /// or the conversation's key.
   | { op: "openFile"; where: string; channel: number; message: number; index: number }
   | { op: "act"; action: Action }
+  /// Reports a message of the shown community to its moderators: answers
+  /// how many moderators it reached.
+  | { op: "report"; channel: number; id: number; reason: ReportReason; comment: string }
+  | { op: "fetchReports" }
+  | { op: "closeReport"; id: number }
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
   | { op: "recoverySaved" }
@@ -208,8 +213,17 @@ export type Request =
 /// identity keys and permissions bit sets.
 export type Action =
   | { kind: "createCategory"; name: string }
-  | { kind: "createChannel"; name: string; voice?: boolean; category?: number }
-  | { kind: "editChannel"; channel: number; name?: string; topic?: string; category?: number; position?: number; synced?: boolean }
+  | { kind: "createChannel"; name: string; voice?: boolean; category?: number; slowmode?: number }
+  | {
+      kind: "editChannel";
+      channel: number;
+      name?: string;
+      topic?: string;
+      category?: number;
+      position?: number;
+      synced?: boolean;
+      slowmode?: number;
+    }
   | { kind: "editCategory"; category: number; name?: string; position?: number }
   | { kind: "deleteMessage"; channel: number; id: number }
   | { kind: "deleteChannel"; channel: number }
@@ -232,7 +246,49 @@ export type Action =
   | { kind: "unban"; member: string }
   | { kind: "timeout"; member: string; until: number }
   | { kind: "setNickname"; member: string; nickname: string }
-  | { kind: "rename"; name: string };
+  | { kind: "rename"; name: string }
+  | { kind: "setVerification"; level: Verification }
+  | { kind: "setAutomod"; rules: AutomodRule[] }
+  /// Lets a member held back by the approval level take part.
+  | { kind: "approve"; member: string };
+
+/// What new members must pass before they may send or speak: nothing, a
+/// 10-minute wait from joining, or a moderator's approval.
+export type Verification = "none" | "wait" | "approval";
+
+/// An automod rule: texts it matches are refused on members' devices and
+/// hidden where they arrive anyway. Members holding Manage Messages in a
+/// channel, and the exempt roles and channels, are not held to it.
+export interface AutomodRule {
+  name: string;
+  /// Words and phrases; `*` at a term's start or end matches any letters
+  /// there. `allow` lists words that never match.
+  keywords?: { terms: string[]; allow: string[] };
+  /// Any link, except to these domains and their subdomains.
+  links?: { allowedDomains: string[] };
+  exemptRoles: number[];
+  exemptChannels: number[];
+}
+
+/// Why a message is reported.
+export type ReportReason = "spam" | "harassment" | "harmful" | "other";
+
+/// A report as a moderator sees it, opened and checked on this device.
+export interface Report {
+  id: number;
+  channel: number;
+  message: number;
+  /// When it was filed, Unix seconds.
+  createdAt: number;
+  reason: ReportReason;
+  comment: string;
+  /// The reported message as its author signed it; null where it didn't
+  /// check out (`problem` says why).
+  sender: string | null;
+  sentAt: number | null;
+  text: string | null;
+  problem: string | null;
+}
 
 export type Reply =
   | { ok: true; value?: unknown }
@@ -255,6 +311,10 @@ export interface Channel {
   canSpeak: boolean;
   canVideo: boolean;
   canShareScreen: boolean;
+  /// Seconds each member must wait between texts here (0: off).
+  slowmode: number;
+  /// Seconds this member must still wait to send here.
+  slowWait: number;
   /// Who the server says is in the channel's call.
   voice: { identity: string; device: string }[];
   /// When (Unix ms) its call was seen to begin, for a call that began
@@ -311,6 +371,10 @@ export interface Member {
   roles: number[];
   timeoutUntil: number;
   online: boolean;
+  /// When they joined, Unix seconds, by their join.
+  joinedAt: number;
+  /// Held back by the verification level: they may read but not send.
+  unverified: boolean;
 }
 
 export interface View {
@@ -336,6 +400,12 @@ export interface View {
     replicasOnHomes: boolean;
     /// The servers its log names to keep copies of it besides members' homes.
     replicaServers: string[];
+    verification: Verification;
+    automod: AutomodRule[];
+    /// Seconds until the wait level stops holding this member back (0: it doesn't).
+    verifyWait: number;
+    /// This member holds Manage Messages in some channel: reports reach them.
+    moderates: boolean;
     /// This member's permissions across the community.
     permissions: number;
     /// `channel`: one overwrites can change.
@@ -357,6 +427,8 @@ export interface ChatMessage {
   invalidState?: boolean;
   /// It mentions this member, once the community is known to tell.
   mention?: boolean;
+  /// The automod rule it matches: shown hidden until asked for.
+  held?: string | null;
 }
 
 /// Unread messages in a channel, and how many of them mention this member.
@@ -459,6 +531,8 @@ export interface Screen {
   /// How many failures were reported, so screens showing a change before
   /// it lands can drop it when one is refused.
   failures: number;
+  /// Open reports for this moderator, newest first; null until fetched.
+  reports: Report[] | null;
   /// Home is shown in place of a server.
   atHome: boolean;
   home: HomeScreen | null;

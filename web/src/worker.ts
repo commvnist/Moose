@@ -67,6 +67,7 @@ import type {
   Push,
   Badge,
   ChatMessage,
+  Report,
   Connection,
   ConversationScreen,
   Envelope,
@@ -314,6 +315,7 @@ function emptyScreen(host: string): Screen {
     halted: null,
     banner: null,
     failures: 0,
+    reports: null,
     atHome: false,
     home: null,
     notify: null,
@@ -612,6 +614,8 @@ type EngineEvent =
   | { type: "failed"; channel: number | null; message: string }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
+  | { type: "reports"; reports: Report[] }
+  | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
@@ -863,6 +867,17 @@ function handle(c: Conn, events: EngineEvent[]) {
         deleted(c.host, c, event.channel, event.id);
         changed = true;
         break;
+      case "reports":
+        screen.reports = event.reports;
+        changed = true;
+        break;
+      case "reported":
+        screen.notice =
+          event.reached < event.moderators
+            ? `Reported to ${event.reached} of ${event.moderators} moderators.`
+            : "Reported to the moderators.";
+        changed = true;
+        break;
       case "admissionRefused":
         if (kept?.intent?.includes('"rotate"')) {
           // The key change's entry was refused here: say why, and try
@@ -914,6 +929,7 @@ function handle(c: Conn, events: EngineEvent[]) {
   if (!changed || !c.session) return;
   screen.view = JSON.parse(c.session.view(Date.now())) as View;
   showKept(c.host, c);
+  judgeHeld(c);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
@@ -1047,6 +1063,32 @@ interface Keeper {
   /// Messages deleted for everyone while kept ones were being read, as
   /// `channel:id`, which the reading mustn't show again.
   dropped: Set<string>;
+  /// The automod rules the shown messages were last judged by, as JSON.
+  heldBy?: string;
+}
+
+/// Shown messages already judged by their keeper's current automod rules.
+let judged = new WeakSet<ChatMessage>();
+
+/// Judges shown messages by the automod rules as they stand: those kept
+/// on this device and shown again, and all of them once the rules change,
+/// since the engine judges only what arrives.
+function judgeHeld(k: Keeper) {
+  const session = k.session;
+  if (!session) return;
+  const rules = JSON.stringify(k.screen.view?.community?.automod ?? []);
+  const again = k.heldBy !== rules;
+  k.heldBy = rules;
+  if (again) judged = new WeakSet();
+  for (const list of Object.values(k.screen.messages)) {
+    list.forEach((m, i) => {
+      if (judged.has(m)) return;
+      const held = session.held(m.sender, m.channel, m.text) ?? null;
+      const next = held === m.held ? m : { ...m, held };
+      judged.add(next);
+      list[i] = next;
+    });
+  }
 }
 
 /// Where `k`'s messages are kept: under its log's root, read from the
@@ -1070,6 +1112,7 @@ function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: 
     sentAt: event.sentAt,
     serverTime: event.serverTime,
     text: event.text,
+    held: event.held ?? null,
     attachments: event.attachments.map((a) => ({
       blob: a.blob,
       name: a.name,
@@ -1122,6 +1165,7 @@ function showKept(where: string, k: Keeper) {
       if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
     }
     k.screen.earlier = earlier;
+    judgeHeld(k);
     push();
   });
 }
@@ -1138,6 +1182,7 @@ async function showEarlier(where: string, k: Keeper, channel: number) {
     if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
   }
   k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
+  judgeHeld(k);
   push();
 }
 
@@ -1150,9 +1195,17 @@ const JUMP_MAX = 5_000;
 async function search(where: string, k: Keeper | null | undefined, query: string): Promise<SearchResult | null> {
   const place = k ? placeOf(where, k) : null;
   if (!history) return null;
-  const channels = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView).map((c) => c.id);
+  const shown = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
+  const channels = shown.map((c) => c.id);
   if (!place || channels.length === 0) return { hits: [], capped: false, partial: false };
-  return history.search([{ ...place, channels }], query, SEARCH_LIMIT);
+  const found = await history.search([{ ...place, channels }], query, SEARCH_LIMIT);
+  // What automod hides is found only by those who may show it.
+  const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
+  const session = k?.session;
+  return {
+    ...found,
+    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.text)),
+  };
 }
 
 /// Shows the kept messages of `channel` from message `id` to those shown,
@@ -1174,6 +1227,7 @@ async function showFrom(where: string, k: Keeper, channel: number, id: number): 
     if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
   }
   k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
+  judgeHeld(k);
   push();
   return messages.some((m) => m.id === id);
 }
@@ -1997,6 +2051,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   if (!changed || !s.session || !saved || !kept) return;
   screen.view = JSON.parse(s.session.view(Date.now())) as View;
   showKept(s.key, s);
+  judgeHeld(s);
   askReplica(s);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept.intent) {
@@ -5739,6 +5794,28 @@ async function serve(request: Request): Promise<unknown> {
       const c = shown();
       c.screen.notice = null;
       c.session!.act(JSON.stringify(request.action), Date.now());
+      after(c);
+      push();
+      return null;
+    }
+    case "report": {
+      const c = shown();
+      c.screen.notice = null;
+      c.session!.report(request.channel, request.id, request.reason, request.comment, Date.now());
+      after(c);
+      push();
+      return null;
+    }
+    case "fetchReports": {
+      const c = shown();
+      c.session!.fetch_reports();
+      after(c);
+      return null;
+    }
+    case "closeReport": {
+      const c = shown();
+      c.screen.notice = null;
+      c.session!.close_report(request.id, Date.now());
       after(c);
       push();
       return null;

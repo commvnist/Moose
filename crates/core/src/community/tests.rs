@@ -142,6 +142,7 @@ fn channel(name: &str, category: Id) -> PbChange {
         category,
         topic: String::new(),
         position: 0,
+        ..Default::default()
     })
 }
 
@@ -745,6 +746,7 @@ fn a_timeout_stops_sending_but_not_reading() {
         PbChange::Timeout(pb::Timeout {
             member: alice.id().to_vec(),
             until,
+            ..Default::default()
         }),
     );
     let during = log.state.channel_permissions(&alice.id(), room, until - 1);
@@ -1164,6 +1166,7 @@ fn entries_that_change_nothing_are_refused() {
         PbChange::Timeout(pb::Timeout {
             member: alice.id().to_vec(),
             until: 5000,
+            ..Default::default()
         })
     };
     log.by(&owner, timeout());
@@ -2171,4 +2174,178 @@ fn a_member_s_new_recovery_key_and_a_rotation_it_signs_are_followed_from_their_d
             }
         );
     }
+}
+
+fn set_level(level: pb::VerificationLevel) -> PbChange {
+    PbChange::SetCommunity(pb::SetCommunity {
+        verification_level: Some(level as i32),
+        ..Default::default()
+    })
+}
+
+fn approve(member: &Person, until: u64) -> PbChange {
+    PbChange::Timeout(pb::Timeout {
+        member: member.id().to_vec(),
+        until,
+        approve: true,
+    })
+}
+
+#[test]
+fn approval_level_holds_back_only_members_who_join_after_it_until_approved() {
+    let (owner, alice, bea) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    log.admit(&owner, &alice);
+    log.by(&owner, set_level(pb::VerificationLevel::Approval));
+    log.admit(&owner, &bea);
+    let now = log.time;
+    let send = |log: &Log, who: &Person| {
+        log.state
+            .channel_permissions(&who.id(), room, now)
+            .contains(Permissions::SEND_MESSAGES)
+    };
+    assert!(
+        send(&log, &alice),
+        "a member before the level stays able to send"
+    );
+    assert!(!send(&log, &bea));
+    assert!(
+        log.state
+            .channel_permissions(&bea.id(), room, now)
+            .contains(VIEW | Permissions::CONNECT),
+        "a member held back still reads and listens"
+    );
+    log.by(&owner, approve(&bea, 1));
+    assert!(send(&log, &bea));
+    // Lowering and raising the level again approves whoever is a member.
+    let cy = Person::new();
+    log.admit(&owner, &cy);
+    log.by(&owner, set_level(pb::VerificationLevel::None));
+    log.by(&owner, set_level(pb::VerificationLevel::Approval));
+    assert!(send(&log, &cy));
+}
+
+#[test]
+fn wait_level_counts_ten_minutes_from_the_join_and_roles_exempt() {
+    let (owner, alice) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    log.by(&owner, set_level(pb::VerificationLevel::Wait));
+    log.admit(&owner, &alice);
+    let joined = log.state.members[&alice.id()].joined_at;
+    let send = |log: &Log, at: u64| {
+        log.state
+            .channel_permissions(&alice.id(), room, at)
+            .contains(Permissions::SEND_MESSAGES)
+    };
+    assert!(!send(&log, joined + VERIFICATION_WAIT_SECONDS - 1));
+    assert!(send(&log, joined + VERIFICATION_WAIT_SECONDS));
+    let helper = log.by(&owner, role("helper", Permissions::NONE)).sequence;
+    log.by(&owner, set_roles(&alice, &[helper]));
+    assert!(send(&log, joined));
+}
+
+#[test]
+fn moderation_fields_past_their_limits_are_refused_when_made_and_skipped_on_replay() {
+    // A server that predates these fields stores entries breaking their
+    // limits; replay must take each such entry and skip the field.
+    let (owner, alice) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    log.by(&owner, set_level(pb::VerificationLevel::Approval));
+    log.admit(&owner, &alice);
+    let rule = pb::AutomodRule {
+        name: "r".into(),
+        trigger: Some(pb::automod_rule::Trigger::Keywords(pb::Keywords {
+            terms: vec!["spam".into()],
+            allow: vec![],
+        })),
+        ..Default::default()
+    };
+    let good = PbChange::SetCommunity(pb::SetCommunity {
+        automod: Some(pb::AutomodRules {
+            rules: vec![rule.clone()],
+        }),
+        ..Default::default()
+    });
+    log.by(&owner, good);
+    // Each change, and whether it is refused when made.
+    let breaking = [
+        (
+            true,
+            PbChange::SetCommunity(pb::SetCommunity {
+                automod: Some(pb::AutomodRules {
+                    rules: vec![rule.clone(); 11],
+                }),
+                ..Default::default()
+            }),
+        ),
+        (
+            true,
+            PbChange::SetCommunity(pb::SetCommunity {
+                verification_level: Some(7),
+                ..Default::default()
+            }),
+        ),
+        (
+            true,
+            PbChange::EditChannel(pb::EditChannel {
+                channel: room,
+                slowmode_seconds: Some(MAX_SLOWMODE_SECONDS + 1),
+                ..Default::default()
+            }),
+        ),
+        // Alice is timed out: an approval doesn't hold, so this reads as
+        // a timeout that ended at 1.
+        (
+            false,
+            PbChange::Timeout(pb::Timeout {
+                member: alice.id().to_vec(),
+                until: log.time + 1000,
+                ..Default::default()
+            }),
+        ),
+        (true, approve(&alice, 1)),
+    ];
+    for (refused, change) in breaking {
+        let signed = log.next(&owner.key, change);
+        let checked = log.state.check_new(&signed);
+        assert_eq!(checked.is_err(), refused, "{checked:?}");
+        log.state.apply(&signed).unwrap();
+        log.entries.push(signed);
+    }
+    let replayed = Community::replay(&log.entries).unwrap();
+    assert_eq!(replayed.head_hash, log.state.head_hash);
+    assert_eq!(replayed.automod, vec![rule]);
+    assert_eq!(replayed.verification, Verification::Approval);
+    assert_eq!(replayed.channels[&room].slowmode_seconds, 0);
+    let alice_now = &replayed.members[&alice.id()];
+    assert!(!alice_now.approved);
+    assert_eq!(alice_now.timeout_until, 1);
+}
+
+#[test]
+fn an_approval_must_carry_the_past_time_it_is_read_by() {
+    let (owner, alice) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.by(&owner, set_level(pb::VerificationLevel::Approval));
+    log.admit(&owner, &alice);
+    let signed = log.next(&owner.key, approve(&alice, 2));
+    assert!(log.state.check_new(&signed).is_err());
+    let signed = log.next(&owner.key, approve(&alice, 1));
+    assert_eq!(log.state.check_new(&signed), Ok(()));
+    log.state.apply(&signed).unwrap();
+    let again = log.next(&owner.key, approve(&alice, 2));
+    assert!(log.state.check_new(&again).is_err(), "already approved");
+}
+
+#[test]
+fn a_conversation_takes_no_verification_level() {
+    let owner = Person::new();
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    let signed = log.next(&owner.key, set_level(pb::VerificationLevel::Wait));
+    assert!(log.state.check_new(&signed).is_err());
+    log.state.apply(&signed).unwrap();
+    assert_eq!(log.state.verification, Verification::None);
 }

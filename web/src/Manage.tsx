@@ -7,7 +7,19 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Client } from "./client";
 import { CloseIcon } from "./icons";
-import type { Action, AuditEntry, Category, Channel, Member, Overwrite, Role, Screen, View } from "./protocol";
+import type {
+  Action,
+  AuditEntry,
+  AutomodRule,
+  Category,
+  Channel,
+  Member,
+  Overwrite,
+  Role,
+  Screen,
+  Verification,
+  View,
+} from "./protocol";
 
 export type Community = NonNullable<View["community"]>;
 
@@ -369,6 +381,26 @@ export function CategorySettings({
   );
 }
 
+/// Slow mode's choices; the log takes up to 6 hours.
+const SLOWMODES: [string, number][] = [
+  ["Off", 0],
+  ["5 seconds", 5],
+  ["10 seconds", 10],
+  ["30 seconds", 30],
+  ["1 minute", 60],
+  ["5 minutes", 300],
+  ["15 minutes", 900],
+  ["1 hour", 3600],
+  ["6 hours", 21600],
+];
+
+/// A slow mode's interval in words.
+export function slowmodeText(seconds: number): string {
+  const listed = SLOWMODES.find(([, s]) => s === seconds);
+  if (listed) return listed[0];
+  return seconds < 60 ? `${seconds} seconds` : `${Math.round(seconds / 60)} minutes`;
+}
+
 export function ChannelSettings({
   client,
   screen,
@@ -391,6 +423,7 @@ export function ChannelSettings({
   const [name, setName] = useState(channel.name);
   const [topic, setTopic] = useState(channel.topic);
   const [category, setCategory] = useLocal(channel.category, screen.failures);
+  const [slowmode, setSlowmode] = useLocal(channel.slowmode, screen.failures);
   const everyone = community.roles.find((r) => r.everyone);
   const everyoneOverwrite = channel.overwrites.find((o) => o.role === everyone?.id);
   const [isPrivate, setShownPrivate] = useLocal(
@@ -455,6 +488,26 @@ export function ChannelSettings({
                 Save changes
               </button>
             </form>
+            {!voice && (
+              <label>
+                <span>Slow mode</span>
+                <select
+                  value={slowmode}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setSlowmode(next);
+                    void act(client, { kind: "editChannel", channel: channel.id, slowmode: next });
+                  }}
+                >
+                  {SLOWMODES.map(([text, seconds]) => (
+                    <option key={seconds} value={seconds}>
+                      {text}
+                    </option>
+                  ))}
+                </select>
+                <small className="muted">How long each member waits between messages here. Moderators are exempt.</small>
+              </label>
+            )}
             {community.categories.length > 0 && (
               <CategorySelect
                 categories={community.categories}
@@ -626,7 +679,7 @@ function roleName(r: Role | undefined): string {
 
 // -- Community settings -------------------------------------------------------
 
-type SettingsTab = "overview" | "roles" | "bans" | "audit";
+type SettingsTab = "overview" | "moderation" | "roles" | "bans" | "audit";
 
 export function CommunitySettings({
   client,
@@ -642,6 +695,7 @@ export function CommunitySettings({
   const p = community.permissions;
   const tabs: [SettingsTab, string][] = [];
   if (can(p, P.manageServer)) tabs.push(["overview", "Overview"]);
+  if (can(p, P.manageServer)) tabs.push(["moderation", "Moderation"]);
   if (can(p, P.manageRoles)) tabs.push(["roles", "Roles"]);
   if (can(p, P.banMembers)) tabs.push(["bans", "Bans"]);
   if (can(p, P.viewAuditLog)) tabs.push(["audit", "Audit log"]);
@@ -650,6 +704,7 @@ export function CommunitySettings({
     <Dialog title="Community settings" onClose={onClose} wide>
       <Tabs tabs={tabs} value={tab} onChange={setTab}>
         {tab === "overview" && <Overview client={client} screen={screen} community={community} />}
+        {tab === "moderation" && <Moderation client={client} screen={screen} community={community} />}
         {tab === "roles" && <Roles client={client} screen={screen} community={community} />}
         {tab === "bans" && <Bans client={client} screen={screen} community={community} />}
         {tab === "audit" && <Audit client={client} community={community} />}
@@ -677,6 +732,196 @@ function Overview({ client, screen, community }: { client: Client; screen: Scree
         Save
       </button>
     </form>
+  );
+}
+
+const LEVELS: [Verification, string, string][] = [
+  ["none", "None", "New members can send and speak at once."],
+  ["wait", "Wait 10 minutes", "New members can read at once, and send or speak 10 minutes after joining."],
+  ["approval", "Approval", "New members can read, and send or speak once a moderator approves them. Everyone here now is approved."],
+];
+
+/// Verification for new members and the automod rules.
+function Moderation({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
+  const [level, setLevel] = useLocal(community.verification, screen.failures);
+  return (
+    <div className="stack">
+      <fieldset className="choice stack">
+        <legend>Verification for new members</legend>
+        <p className="muted">Members holding any role are never held back.</p>
+        {LEVELS.map(([value, title, detail]) => (
+          <label key={value} className="toggle">
+            <input
+              type="radio"
+              name="verification"
+              checked={level === value}
+              onChange={() => {
+                setLevel(value);
+                void act(client, { kind: "setVerification", level: value });
+              }}
+            />
+            <span>
+              <strong>{title}</strong>
+              <small className="muted">{detail}</small>
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      <Automod client={client} screen={screen} community={community} />
+    </div>
+  );
+}
+
+/// Splits a list typed one per line or comma-separated.
+function listOf(text: string): string[] {
+  return text
+    .split(/[\n,]/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+/// The automod rules: each refuses matching texts on members' devices,
+/// and hides any that arrive anyway.
+function Automod({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
+  const [rules, setRules] = useLocal(community.automod, screen.failures);
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<"keywords" | "links">("keywords");
+  const [terms, setTerms] = useState("");
+  const [allow, setAllow] = useState("");
+  const [exemptRoles, setExemptRoles] = useState<number[]>([]);
+  const [exemptChannels, setExemptChannels] = useState<number[]>([]);
+  const roles = community.roles.filter((r) => !r.everyone);
+  const channels = community.channels.filter((c) => c.kind === "text");
+  const roleNamed = new Map(community.roles.map((r) => [r.id, roleName(r)]));
+  const channelNamed = new Map(community.channels.map((c) => [c.id, `#${c.name}`]));
+  const save = (next: AutomodRule[]) => {
+    // A rule may only name roles and channels that exist, so ones deleted
+    // since a rule was made are dropped from it when the rules are saved.
+    const kept = next.map((r) => ({
+      ...r,
+      exemptRoles: r.exemptRoles.filter((id) => roleNamed.has(id)),
+      exemptChannels: r.exemptChannels.filter((id) => channelNamed.has(id)),
+    }));
+    setRules(kept);
+    void act(client, { kind: "setAutomod", rules: kept });
+  };
+  const toggle = (list: number[], id: number, on: boolean) => (on ? [...list, id] : list.filter((x) => x !== id));
+  function add(e: FormEvent) {
+    e.preventDefault();
+    const rule: AutomodRule =
+      kind === "links"
+        ? { name: name.trim(), links: { allowedDomains: listOf(allow) }, exemptRoles, exemptChannels }
+        : { name: name.trim(), keywords: { terms: listOf(terms), allow: listOf(allow) }, exemptRoles, exemptChannels };
+    save([...rules, rule]);
+    setName("");
+    setTerms("");
+    setAllow("");
+    setExemptRoles([]);
+    setExemptChannels([]);
+  }
+  const ready = name.trim() && (kind === "links" || listOf(terms).length > 0);
+  return (
+    <section className="stack" aria-labelledby="automod-title">
+      <h3 id="automod-title">Automod</h3>
+      <p className="muted">
+        Every member's app refuses to send a message a rule matches, and hides one that arrives anyway. Members who can manage
+        messages are exempt. Terms match whole words; put * at a term's start or end to match more letters there. In languages
+        written without spaces, such as Chinese or Japanese, write terms as *term* to match them inside longer text.
+      </p>
+      {rules.length === 0 ? (
+        <p className="muted">No rules yet.</p>
+      ) : (
+        <ul className="list">
+          {rules.map((r, i) => (
+            <li key={i} className="row">
+              <span>
+                <strong>{r.name}</strong>
+                <small className="muted">
+                  {r.links
+                    ? `Links${r.links.allowedDomains.length ? `, except ${r.links.allowedDomains.join(", ")}` : ""}`
+                    : (r.keywords?.terms ?? []).join(", ")}
+                </small>
+                {(r.exemptRoles.length > 0 || r.exemptChannels.length > 0) && (
+                  <small className="muted">
+                    Not applied to{" "}
+                    {[
+                      ...r.exemptRoles.map((id) => roleNamed.get(id)),
+                      ...r.exemptChannels.map((id) => channelNamed.get(id)),
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </small>
+                )}
+              </span>
+              <button className="danger" onClick={() => save(rules.filter((_, j) => j !== i))} aria-label={`Delete rule ${r.name}`}>
+                Delete
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {rules.length < 10 && (
+        <form className="stack" onSubmit={add}>
+          <label>
+            <span>Rule name</span>
+            <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="No spam links" />
+          </label>
+          <fieldset className="choice">
+            <legend>Matches</legend>
+            <label>
+              <input type="radio" name="automod-kind" checked={kind === "keywords"} onChange={() => setKind("keywords")} /> Words
+            </label>
+            <label>
+              <input type="radio" name="automod-kind" checked={kind === "links"} onChange={() => setKind("links")} /> Links
+            </label>
+          </fieldset>
+          {kind === "keywords" && (
+            <label>
+              <span>Words and phrases, one per line</span>
+              <textarea value={terms} onChange={(e) => setTerms(e.target.value)} rows={3} />
+            </label>
+          )}
+          <label>
+            <span>{kind === "links" ? "Allowed domains, one per line" : "Words never matched, one per line"}</span>
+            <textarea value={allow} onChange={(e) => setAllow(e.target.value)} rows={2} placeholder={kind === "links" ? "example.com" : ""} />
+          </label>
+          {roles.length > 0 && (
+            <fieldset className="permissions">
+              <legend>Roles the rule doesn't apply to</legend>
+              {roles.map((r) => (
+                <label key={r.id}>
+                  <input
+                    type="checkbox"
+                    checked={exemptRoles.includes(r.id)}
+                    onChange={(e) => setExemptRoles(toggle(exemptRoles, r.id, e.target.checked))}
+                  />{" "}
+                  {roleName(r)}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          {channels.length > 0 && (
+            <fieldset className="permissions">
+              <legend>Channels the rule doesn't apply to</legend>
+              {channels.map((c) => (
+                <label key={c.id}>
+                  <input
+                    type="checkbox"
+                    checked={exemptChannels.includes(c.id)}
+                    onChange={(e) => setExemptChannels(toggle(exemptChannels, c.id, e.target.checked))}
+                  />{" "}
+                  #{c.name}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          <Notice screen={screen} />
+          <button className="primary" type="submit" disabled={!ready}>
+            Add rule
+          </button>
+        </form>
+      )}
+    </section>
   );
 }
 
@@ -921,6 +1166,18 @@ export function MemberCard({
           {member.owner && <span className="badge">owner</span>}
         </p>
         {timedOut && <p className="warning">Timed out until {new Date(member.timeoutUntil * 1000).toLocaleString()}</p>}
+        {member.unverified && (
+          <p className="warning">
+            {community.verification === "approval"
+              ? "New member: can read, and can send or speak once approved."
+              : `New member: can send or speak from ${new Date((member.joinedAt + 600) * 1000).toLocaleTimeString()}.`}
+          </p>
+        )}
+        {member.unverified && community.verification === "approval" && can(p, P.timeoutMembers) && (
+          <button className="primary" onClick={() => void act(client, { kind: "approve", member: member.id })}>
+            Approve
+          </button>
+        )}
         {mayNick && (
           <form
             className="row"

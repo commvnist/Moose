@@ -1549,10 +1549,47 @@ label.toggle span {
   position: relative;
 }
 
-.message .message-action {
+.message .message-actions {
   position: absolute;
   top: 0.25rem;
   right: 0.5rem;
+  display: inline-flex;
+  gap: 0.1rem;
+}
+
+/* A text automod hides until shown. */
+.message .held button.link {
+  padding: 0;
+}
+
+.slowmode {
+  margin: 0 1rem 0.5rem;
+  font-size: 0.85rem;
+}
+
+blockquote.reported {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border-left: 3px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+blockquote.reported p {
+  margin: 0.25rem 0 0;
+  white-space: pre-wrap;
+}
+
+ul.reports {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+ul.reports .row {
+  flex-wrap: wrap;
 }
 
 label.inline {
