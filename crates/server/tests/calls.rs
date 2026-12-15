@@ -835,6 +835,7 @@ async fn federation_with(hub_livekit: bool) -> Federation {
     let joined = Change::Join(pb::Join {
         invite_code: b"bob-code".to_vec(),
         identity_document: Some(bob_document(&bob)),
+        ..Default::default()
     });
     let entry = bob_client.entry(&bob.identity, joined).await;
     bob_client.submit(entry).await.unwrap();
@@ -855,6 +856,7 @@ async fn federation_with(hub_livekit: bool) -> Federation {
     let joined = Change::Join(pb::Join {
         invite_code: b"bob-chat".to_vec(),
         identity_document: Some(bob_document(&bob)),
+        ..Default::default()
     });
     let entry = bob_client.entry(&bob.identity, joined).await;
     bob_client.submit(entry).await.unwrap();

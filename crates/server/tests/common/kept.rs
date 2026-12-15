@@ -74,6 +74,7 @@ pub async fn join_by_invite(
     let joined = Change::Join(pb::Join {
         invite_code: code,
         identity_document: Some(person.document_at(address, 1)),
+        ..Default::default()
     });
     let entry = client.entry(&person.identity, joined).await;
     client.submit(entry).await.unwrap();

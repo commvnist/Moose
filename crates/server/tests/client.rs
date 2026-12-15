@@ -5704,3 +5704,56 @@ async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
             .any(|e| matches!(e, Event::Message(m) if m.text == "from the lost phone"))
     );
 }
+
+#[tokio::test]
+async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in_the_log() {
+    let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
+    let owner = Person::new();
+    let code = comvoip_core::community::new_invite_code();
+    let intent = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: code.clone(),
+    };
+    let mut owner_peer = Peer::of(&server, &owner, intent).await;
+    owner_peer
+        .until(|e| matches!(e, Event::ChannelReady { .. }))
+        .await;
+    let general = owner_peer.channel("general");
+
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(
+        &server,
+        &bob,
+        Intent::Join {
+            invite_code: code.clone(),
+        },
+    )
+    .await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.engine.send_text(general, "welcome", now_ms());
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
+
+    let entries = Client::login(&server, &owner)
+        .await
+        .0
+        .entries()
+        .await
+        .unwrap();
+    let joins: Vec<pb::Join> = entries
+        .iter()
+        .filter_map(
+            |e| match comvoip_core::community::open_entry(e).unwrap().0.change {
+                Some(Change::Join(j)) => Some(j),
+                _ => None,
+            },
+        )
+        .collect();
+    assert_eq!(joins.len(), 1);
+    assert!(joins[0].invite_code.is_empty() && !joins[0].code_proof.is_empty());
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.body.windows(code.len()).any(|w| w == code.as_slice()))
+    );
+}

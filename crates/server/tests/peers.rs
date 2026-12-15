@@ -43,6 +43,7 @@ async fn conversation_with_bob(server: &TestServer) -> (u64, Vec<Signed>) {
     let joined = Change::Join(pb::Join {
         invite_code: b"for-bob".to_vec(),
         identity_document: Some(bob.document_at("bob@b.example", 1)),
+        ..Default::default()
     });
     let entry = b.entry(&bob.identity, joined).await;
     b.submit(entry).await.unwrap();

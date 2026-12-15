@@ -64,6 +64,7 @@ async fn conversation_with(a: &TestServer, bob: Person) -> Conversation {
     let joined = Change::Join(pb::Join {
         invite_code: b"for-bob".to_vec(),
         identity_document: Some(bob.document_at("bob@b.example", 1)),
+        ..Default::default()
     });
     let entry = at_a_bob.entry(&bob.identity, joined).await;
     at_a_bob.submit(entry).await.unwrap();
@@ -802,6 +803,7 @@ async fn join_community(server: &TestServer, person: &Person, address: &str, cod
     let joined = Change::Join(pb::Join {
         invite_code: code.to_vec(),
         identity_document: Some(person.document_at(address, 1)),
+        ..Default::default()
     });
     let entry = client.entry(&person.identity, joined).await;
     client.submit(entry).await.unwrap();

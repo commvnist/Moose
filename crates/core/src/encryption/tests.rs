@@ -113,6 +113,7 @@ impl Log {
             Change::Join(pb::Join {
                 invite_code: code,
                 identity_document: Some(person.document()),
+                ..Default::default()
             }),
         );
     }
@@ -2104,6 +2105,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             Change::Join(pb::Join {
                 invite_code: code(p),
                 identity_document: Some(p.document()),
+                ..Default::default()
             }),
         );
     }

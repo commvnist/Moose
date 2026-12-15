@@ -31,6 +31,7 @@ pub enum Purpose {
     HubRequest,
     NetworkList,
     Reachability,
+    InviteProof,
 }
 
 impl Purpose {
@@ -56,6 +57,7 @@ impl Purpose {
             Purpose::HubRequest => b"comvoip.v1 hub-request",
             Purpose::NetworkList => b"comvoip.v1 network-list",
             Purpose::Reachability => b"comvoip.v1 reachability",
+            Purpose::InviteProof => b"comvoip.v1 invite-proof",
         }
     }
 

@@ -507,6 +507,7 @@ pub fn join(person: &Person, code: &[u8]) -> Change {
     Change::Join(pb::Join {
         invite_code: code.to_vec(),
         identity_document: Some(person.document(1, vec![])),
+        ..Default::default()
     })
 }
 

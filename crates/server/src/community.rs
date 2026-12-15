@@ -2111,13 +2111,16 @@ impl CommunityService {
         .await
         .map_err(ServerError::from)?;
         let Some(ban) = newest_ban else { return Ok(()) };
-        let invite_created = (!join.invite_code.is_empty())
-            .then(|| {
-                c.invites
-                    .get(&community::invite_code_hash(&join.invite_code))
-                    .map(|i| i.created)
-            })
-            .flatten();
+        // A Join proving an invite's code names the invite by the code's
+        // hash; an older Join shows the code itself.
+        let invite = if join.code_proof.is_empty() {
+            (!join.invite_code.is_empty()).then(|| community::invite_code_hash(&join.invite_code))
+        } else {
+            join.code_hash.as_slice().try_into().ok()
+        };
+        let invite_created = invite
+            .and_then(|hash| c.invites.get(&hash))
+            .map(|i| i.created);
         match invite_created {
             Some(created) if created as i64 > ban => Ok(()),
             _ => Err(ApiError::new(

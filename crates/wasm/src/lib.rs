@@ -1326,8 +1326,7 @@ impl Session {
         max_uses: f64,
         now_ms: f64,
     ) -> Result<String, JsError> {
-        let mut code = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
+        let code = comvoip_core::community::new_invite_code();
         let expires_at = if hours > 0.0 {
             (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
         } else {
@@ -1336,6 +1335,9 @@ impl Session {
         let change = comvoip_proto::v1::community_entry::Change::CreateInvite(
             comvoip_proto::v1::CreateInvite {
                 code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
+                code_key: comvoip_core::community::invite_code_key(&code)
+                    .public()
+                    .to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
                 ..Default::default()

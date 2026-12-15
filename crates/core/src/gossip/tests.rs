@@ -102,6 +102,7 @@ impl Log {
             Change::Join(pb::Join {
                 invite_code: code,
                 identity_document: Some(person.document()),
+                ..Default::default()
             }),
         );
     }

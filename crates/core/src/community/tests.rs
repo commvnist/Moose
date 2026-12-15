@@ -115,6 +115,7 @@ fn join(person: &Person, code: &[u8]) -> PbChange {
     PbChange::Join(pb::Join {
         invite_code: code.to_vec(),
         identity_document: Some(person.document()),
+        ..Default::default()
     })
 }
 
@@ -575,6 +576,7 @@ fn a_join_must_carry_the_joiners_own_document() {
     let wrong = PbChange::Join(pb::Join {
         invite_code: b"code".to_vec(),
         identity_document: Some(bob.document()),
+        ..Default::default()
     });
     assert!(matches!(
         log.try_by(&alice, wrong).unwrap_err(),
@@ -898,6 +900,7 @@ fn two_rotations_from_one_key_dispute_the_identity_until_someone_invites_it_agai
         PbChange::Join(pb::Join {
             invite_code: code.to_vec(),
             identity_document: Some(alice.document_by(&theirs, 2)),
+            ..Default::default()
         })
     };
     // An invite made before the dispute vouches for nobody involved in it.
@@ -1435,6 +1438,7 @@ fn a_join_carrying_the_largest_identity_document_fits_an_entry_and_a_larger_one_
         PbChange::Join(pb::Join {
             invite_code: code.to_vec(),
             identity_document: Some(doc),
+            ..Default::default()
         })
     };
     let over = document(largest_revoked(&largest) + 1);
@@ -2283,6 +2287,7 @@ fn a_device_another_member_lists_cannot_be_listed_again() {
         PbChange::Join(pb::Join {
             invite_code: b"a".to_vec(),
             identity_document: Some(document_listing(&alice, device, 1)),
+            ..Default::default()
         }),
     );
     log.by(&owner, invite(b"m", 0, 0));
@@ -2290,6 +2295,7 @@ fn a_device_another_member_lists_cannot_be_listed_again() {
         PbChange::Join(pb::Join {
             invite_code: code.to_vec(),
             identity_document: Some(document_listing(person, device, 1)),
+            ..Default::default()
         })
     };
     let refused = EntryError::Invalid("a device listed is another member's");
@@ -2320,4 +2326,76 @@ fn a_device_another_member_lists_cannot_be_listed_again() {
     let general = log.by(&owner, channel("general", 0)).sequence;
     let readers = crate::encryption::Readers::of_channel(&log.state, general, &|_| None);
     assert_eq!(readers.devices.get(&device), Some(&alice.id()));
+}
+
+fn proven_invite(code: &[u8]) -> PbChange {
+    PbChange::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        code_key: invite_code_key(code).public().to_vec(),
+        ..Default::default()
+    })
+}
+
+fn proven_join(log: &Log, person: &Person, code: &[u8]) -> PbChange {
+    PbChange::Join(pb::Join {
+        code_proof: invite_proof(
+            code,
+            &log.state.root_hash,
+            &person.id(),
+            &log.state.head_hash,
+        ),
+        code_hash: invite_code_hash(code).to_vec(),
+        identity_document: Some(person.document()),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn a_join_proves_an_invites_code_and_no_reader_of_the_log_can_join_with_it() {
+    let owner = Person::new();
+    let (alice, mallory) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let code = new_invite_code();
+    assert!(is_proven_code(&code));
+    log.by(&owner, proven_invite(&code));
+    let alices = proven_join(&log, &alice, &code);
+    log.by(&alice, alices.clone());
+    assert!(log.state.is_member(&alice.id()));
+
+    // Alice's proof, read from the log, is hers, at her place.
+    let PbChange::Join(mut copied) = alices else {
+        unreachable!()
+    };
+    copied.identity_document = Some(mallory.document());
+    assert_eq!(
+        log.clone()
+            .try_by(&mallory, PbChange::Join(copied))
+            .unwrap_err(),
+        EntryError::Invalid("the invite proof doesn't verify")
+    );
+    // A proof made with another code.
+    let mut guessed = proven_join(&log, &mallory, &new_invite_code());
+    if let PbChange::Join(j) = &mut guessed {
+        j.code_hash = invite_code_hash(&code).to_vec();
+    }
+    assert_eq!(
+        log.clone().try_by(&mallory, guessed).unwrap_err(),
+        EntryError::Invalid("the invite proof doesn't verify")
+    );
+    // Shown rather than proven, the code is refused.
+    assert_eq!(
+        log.clone()
+            .try_by(&mallory, join(&mallory, &code))
+            .unwrap_err(),
+        EntryError::Invalid("this invite's code is proven, never shown")
+    );
+    // An invite without a code key is still joined by showing its code.
+    log.by(&owner, invite(b"older", 0, 0));
+    assert_eq!(
+        log.clone()
+            .try_by(&mallory, proven_join(&log, &mallory, b"older"))
+            .unwrap_err(),
+        EntryError::Invalid("this invite has no code key to prove")
+    );
+    log.by(&mallory, join(&mallory, b"older"));
 }
