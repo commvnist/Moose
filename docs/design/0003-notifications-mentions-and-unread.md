@@ -113,6 +113,7 @@ enum WakeLevel {
   WAKE_LEVEL_UNSPECIFIED = 0; // as MENTIONS
   WAKE_LEVEL_MENTIONS = 1;    // mentions and @everyone (a conversation: every message)
   WAKE_LEVEL_ALL = 2;         // every message
+  WAKE_LEVEL_NONE = 3;        // none: as an empty token
 }
 ```
 
@@ -144,7 +145,7 @@ Removing a device or ending its session (sign-out, key change, removal) deletes 
 
 Failures:
 
-- A push service slow or down: wakes queue to 10,000 then drop with a log line; sending is never blocked (wakes are sent after the reply, off the request path).
+- A push service slow or down: wakes queue to 10,000 then drop with a log line; sending is never blocked: before replying the server only reads the space's wake rows and queues the wakes, and they are sent from the queue, off the request path.
 - A home down: the community's batch fails after 5 s, logged; no retry.
 - A restart mid-queue: queued wakes are lost; the device catches up when next opened. Accepted: a wake is a hint.
 - A conversation that moves or fails over (record 0005): wake rows stay at the old hub; the device registers at the new hub on its next connection, so until the app is next opened that conversation wakes no one. Accepted: moves are limited to one a week, except failovers that most members report or that follow every other member's home being out of reach.

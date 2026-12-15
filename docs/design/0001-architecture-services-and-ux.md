@@ -120,7 +120,7 @@ One Rust binary (tokio, axum, sqlx). Each module owns its tables; others call it
 | `conversations` | Spaces: the signed logs of DMs and group DMs hosted here, beside the community (space 0); the `community` and `delivery` modules serve every space. | `spaces` |
 | `calls` | LiveKit tokens, the webhook, who is in each call (from LiveKit), removing devices that lose the right. | `call_rooms` |
 | `media` | Encrypted attachment blobs. | `blobs` |
-| `push` | Content-free wake-ups (FCM, UnifiedPush), used from the Android release. | `push_targets` |
+| `push` | Content-free wake-ups by standard Web Push (any browser's push service, UnifiedPush), from the home to its accounts' devices; other servers wake members through their home (design 0003, record 0007). | `push_vapid`, `push_subscriptions`, `push_tokens`, `push_wakes` |
 
 Alongside: LiveKit, PostgreSQL 18, Valkey 9, Caddy.
 

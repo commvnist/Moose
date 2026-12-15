@@ -85,6 +85,27 @@ server is out of space for files, and text keeps working. To allow more
 (after adding disk space, say), raise it in `.env` and run the update
 command; the installer keeps the value you set.
 
+## Notifications
+
+Members turn notifications on in the app's Settings. With the app closed,
+your server wakes their devices with standard Web Push (RFC 8030, 8291 and
+8292): a browser's own push service (Google's for Chrome and Android's
+Chrome, Mozilla's for Firefox, Apple's for Safari) or a UnifiedPush
+distributor such as ntfy delivers it. Nothing to set up, and no account with
+anyone: the server makes its own push key (VAPID) on first start and keeps
+it in the database.
+
+A push carries no message: only which of the device's wake tokens woke it
+and whether it was a message or a mention, encrypted to the device and
+padded to one size. The push service sees when a device is woken and which home server sent the push, nothing else. Servers send these wakes to their members'
+homes over HTTPS (`POST /v1/push/wake`); the home pushes to its own
+accounts' devices only. The server holding a community learns which
+members each message mentions, so it can wake them; it stores none of it.
+
+Pushes need outbound HTTPS from the server to the push services, which a
+default install has. The desktop app shows notifications only while it
+runs.
+
 ## Calls for other servers
 
 A conversation's call can run on the call service of one of its members'

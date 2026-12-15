@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-15
 decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 ---

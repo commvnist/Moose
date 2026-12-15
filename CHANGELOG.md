@@ -8,6 +8,29 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
+- **Notifications and push.** Settings turns notifications on (they are
+  off until you do): direct messages and groups always notify, and each
+  server notifies for mentions only (the default), every message, or
+  nothing. While the app runs but isn't looked at, a notification names
+  who wrote and where, with the text unless "Show message text" is off.
+  With the app closed, the web app is woken by a push that carries no
+  message, only "New message" or "You were mentioned" and the server's
+  name; the message is fetched and decrypted on the device when opened.
+  Pushes use standard Web Push through the browser's own push service or
+  a UnifiedPush distributor, with nothing to set up on a server. The
+  desktop app shows notifications while it runs.
+
+- **@mentions.** Typing @ offers members, roles and @everyone and @here;
+  the person named sees the mention highlighted. A role can let anyone
+  mention it ("Let anyone @mention this role"); otherwise only members who
+  may mention @everyone can.
+
+- **Unread and mention badges.** Channels with unread messages stand out,
+  with a count of mentions; servers in the rail show their mentions,
+  conversations their unread messages, and the app's icon the total where
+  the system shows badges. Messages that arrived while the device was
+  offline count too, and are now fetched as soon as it reconnects.
+
 - **Message search, on your device.** The search button above a channel
   or conversation finds the messages your device has kept, by the words
   they start with (letter case and accents don't matter), and the names
