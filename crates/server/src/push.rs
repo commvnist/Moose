@@ -692,14 +692,15 @@ pub async fn set_wake(
     Ok(())
 }
 
-/// After a message `session` sent in `community` was stored: queues a
-/// wake for each reader device with a wake here that isn't the sender's
-/// own nor connected to this process, as design 0011 says. Never fails:
+/// After a message `sender` sent in `community` was stored (`None` when
+/// sent sealed): queues a wake for each reader device with a wake here
+/// that isn't the sender's own nor connected to this process, as design
+/// 0011 says. Never fails:
 /// a wake is a hint, so a failure is logged.
 pub async fn after_message(
     app: &App,
     community: &CommunityService,
-    session: &Session,
+    sender: Option<&PublicKey>,
     m: &pb::SendMessage,
     now: u64,
 ) {
@@ -727,9 +728,7 @@ pub async fn after_message(
         return;
     };
     let hints = m.wake.clone().unwrap_or_default();
-    let mentioned = community
-        .mentioned(&session.identity, m.channel, &hints, now)
-        .await;
+    let mentioned = community.mentioned(sender, m.channel, &hints, now).await;
     for (device, home, token, level) in rows {
         let Ok(device) = PublicKey::from_bytes(&device) else {
             continue;
@@ -737,7 +736,7 @@ pub async fn after_message(
         let Some(identity) = readers.devices.get(&device) else {
             continue;
         };
-        if *identity == session.identity || app.events.is_connected(space, &device) {
+        if Some(identity) == sender || app.events.is_connected(space, &device) {
             continue;
         }
         let kind = match &mentioned {

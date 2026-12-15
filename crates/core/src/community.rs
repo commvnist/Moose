@@ -321,6 +321,37 @@ pub struct Community {
     /// The servers that keep copies of this conversation besides its
     /// members' homes, as `ReplicaSet` entries added and removed them.
     pub replica_servers: BTreeSet<Host>,
+    /// The sequence of the newest entry that may narrow what someone may
+    /// send or read (a kick, ban, timeout, role or overwrite change, a
+    /// channel's edit or deletion, a community setting, a key change or a
+    /// device's removal), 0
+    /// before any: send tokens name it and go stale once a newer one lands
+    /// ([`crate::tokens`]).
+    pub rights: u64,
+}
+
+/// Whether an entry of this kind may narrow what someone may send or read
+/// (see [`Community::rights`]); an `UpdateIdentity` does only when it
+/// removes a device, which `apply` checks.
+fn narrows_rights(change: &PbChange) -> bool {
+    matches!(
+        change,
+        PbChange::Kick(_)
+            | PbChange::Ban(_)
+            | PbChange::Leave(_)
+            | PbChange::Timeout(_)
+            | PbChange::SetMemberRoles(_)
+            | PbChange::EditRole(_)
+            | PbChange::DeleteRole(_)
+            | PbChange::MoveRole(_)
+            | PbChange::SetOverwrite(_)
+            | PbChange::EditChannel(_)
+            | PbChange::DeleteChannel(_)
+            | PbChange::EditCategory(_)
+            | PbChange::DeleteCategory(_)
+            | PbChange::RotateIdentity(_)
+            | PbChange::SetCommunity(_)
+    )
 }
 
 pub fn entry_hash(signed: &Signed) -> Hash {
@@ -530,6 +561,7 @@ impl Community {
             lost: None,
             replicas_on_homes: true,
             replica_servers: BTreeSet::new(),
+            rights: 0,
         };
         let applied = Applied {
             sequence: 0,
@@ -576,7 +608,13 @@ impl Community {
             sequence: entry.sequence,
             time: entry.created_at,
         };
+        let revoked_before = self.revoked_by(&change);
+        let narrows = narrows_rights(&change);
         let effect = self.change(&context, change)?;
+        if narrows || revoked_before.is_some_and(|(who, before)| self.revoked_count(&who) > before)
+        {
+            self.rights = entry.sequence;
+        }
         let hash = entry_hash(signed);
         self.head_sequence = entry.sequence;
         self.head_hash = hash;
@@ -588,6 +626,24 @@ impl Community {
             created_at: entry.created_at,
             effect,
         })
+    }
+
+    /// For an `UpdateIdentity`, its subject and how many devices the log
+    /// holds revoked for it before the change.
+    fn revoked_by(&self, change: &PbChange) -> Option<(PublicKey, usize)> {
+        let PbChange::UpdateIdentity(c) = change else {
+            return None;
+        };
+        let subject = identity::verify_document(c.document.as_ref()?)
+            .ok()?
+            .identity_key;
+        Some((subject, self.revoked_count(&subject)))
+    }
+
+    fn revoked_count(&self, member: &PublicKey) -> usize {
+        self.members
+            .get(member)
+            .map_or(0, |m| m.identity.document().revoked.len())
     }
 
     // -- Queries -----------------------------------------------------------

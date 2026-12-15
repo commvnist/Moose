@@ -16,6 +16,7 @@ pub mod mentions;
 mod moderation;
 mod placement;
 pub mod rich;
+mod sealed;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
@@ -405,6 +406,11 @@ pub enum Notice {
     /// its place: "This server may be hiding changes." Nothing more is sent
     /// on this connection.
     HidingChanges,
+    /// Another member's message named a different token key than the
+    /// server gave this device, so the server may tell sealed senders
+    /// apart by their keys (decision record 0006): "This server may be
+    /// tracking who sends."
+    TrackingSenders,
     /// The message was sent with a community state neither the server nor
     /// its sender could show: "Sent with an invalid community state."
     InvalidState { channel: Id, id: u64 },
@@ -605,6 +611,8 @@ enum Pending {
         slot: Id,
         /// The SHA-256 of the envelope sent.
         hash: [u8; 32],
+        /// Sent sealed, paid with tokens.
+        sealed: bool,
     },
     Segments {
         slot: Id,
@@ -676,6 +684,9 @@ enum Pending {
     },
     /// Webhook posts this device may relay.
     WebhookPosts,
+    /// Send tokens (decision record 0006); the blinded inputs wait in
+    /// [`sealed::Sealing`].
+    Tokens,
 }
 
 impl Pending {
@@ -1034,6 +1045,8 @@ pub struct Engine {
     /// Who is online was asked on this connection.
     presence_asked: bool,
     moderation: moderation::Moderation,
+    /// Sealed sending: tokens and requests posted with no session.
+    sealing: sealed::Sealing,
     /// The log, entry `i` at sequence `i`, and its replay.
     log: Vec<Signed>,
     community: Option<Community>,
@@ -1156,6 +1169,7 @@ impl Engine {
             voice_known: false,
             presence_asked: false,
             moderation: Default::default(),
+            sealing: Default::default(),
             log: Vec::new(),
             community: None,
             // Readers matter only once this device is one: a device
@@ -2381,6 +2395,7 @@ impl Engine {
         self.voice_known = false;
         self.presence_asked = false;
         self.moderation.disconnected();
+        self.sealing_disconnected();
         self.submitting = false;
         self.retried = false;
         self.fetching_entries = false;
@@ -2797,6 +2812,7 @@ impl Engine {
                 channel,
                 size,
                 read_hash,
+                payment: None,
             }),
         );
         self.pump();
@@ -2811,6 +2827,7 @@ impl Engine {
                 Pending::RemoveUpload,
                 Request::RemoveUpload(pb::RemoveUpload {
                     blob: a.blob.clone(),
+                    attach_secret: Vec::new(),
                 }),
             );
         }
@@ -2837,7 +2854,10 @@ impl Engine {
         self.set_time(now_ms);
         self.request(
             Pending::RemoveUpload,
-            Request::RemoveUpload(pb::RemoveUpload { blob }),
+            Request::RemoveUpload(pb::RemoveUpload {
+                blob,
+                attach_secret: Vec::new(),
+            }),
         );
         self.pump();
     }
@@ -2906,6 +2926,7 @@ impl Engine {
             .chain(self.names_retry_at)
             .chain(self.slots.values().filter_map(|s| s.turn_at))
             .chain(self.verification_wakeup())
+            .chain(self.sealing_wakeup())
             .min()
     }
 
@@ -3097,6 +3118,7 @@ impl Engine {
 
     /// Sends queued requests, oldest first, as the rate allows.
     fn pump(&mut self) {
+        self.sealing_tick();
         let elapsed = self.now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
         self.refilled_ms = self.now_ms;
@@ -3125,14 +3147,16 @@ impl Engine {
             }
             let id = self.next_id;
             self.next_id += 1;
-            self.out.push(
-                pb::ClientFrame {
-                    request_id: id,
-                    space: self.space,
-                    request: Some(request.clone()),
-                }
-                .encode_to_vec(),
-            );
+            if !self.route_sealed(id, &request) {
+                self.out.push(
+                    pb::ClientFrame {
+                        request_id: id,
+                        space: self.space,
+                        request: Some(request.clone()),
+                    }
+                    .encode_to_vec(),
+                );
+            }
             self.requests.insert(id, (pending, request));
         }
     }
@@ -3380,10 +3404,18 @@ impl Engine {
                     channel,
                     slot,
                     hash,
+                    sealed,
                 },
                 Reply::MessageAccepted(a),
             ) => {
                 self.slots.entry(slot).or_default().busy = false;
+                if sealed
+                    && let Some(Outgoing::Text(text)) =
+                        self.channels.get(&channel).and_then(|ch| ch.outbox.front())
+                {
+                    let send_id = text.send_id;
+                    self.sealed_accepted(&send_id);
+                }
                 if self
                     .channels
                     .get(&channel)
@@ -3445,6 +3477,7 @@ impl Engine {
                 self.sync_slot(slot);
             }
             (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
+            (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
             (Pending::Segments { slot }, Reply::Segments(list)) => {
                 self.segments(slot, list.segments)?;
             }
@@ -3724,10 +3757,23 @@ impl Engine {
                     }
                 }
             }
-            Pending::Send { channel, slot, .. } => {
+            Pending::Tokens => self.tokens_refused(code),
+            Pending::Send {
+                channel,
+                slot,
+                sealed,
+                ..
+            } => {
+                // Tokens that went stale, or a message the server takes
+                // only signed in: the text stays queued and goes again.
+                let again = sealed && self.sealed_refused(channel, code);
                 let s = self.slots.entry(slot).or_default();
                 s.busy = false;
                 match code {
+                    _ if again => {
+                        s.again = true;
+                        self.sync_slot(slot);
+                    }
                     // The group moved or must follow the log first; the
                     // text stays queued and is sealed again.
                     ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
@@ -5824,6 +5870,22 @@ impl Engine {
             self.fail(Some(channel), why);
             return self.send_next(slot);
         }
+        // A text with no files goes sealed where the wallet pays for it;
+        // one waiting for tokens goes once they come. A relayed webhook
+        // post goes signed in: the server checks who may relay it.
+        let plain = matches!(self.channels[&channel].outbox.front(),
+            Some(Outgoing::Text(t)) if t.files().is_empty() && t.relay.is_none());
+        let seal = if plain && !self.gossip.hiding {
+            match self.sealed_plan(channel) {
+                Some(seal) => seal,
+                None => {
+                    self.idle(slot);
+                    return Ok(());
+                }
+            }
+        } else {
+            false
+        };
         let gossip = self.log.last().cloned();
         let held = self.sending_held();
         let paused = self.paused_for_moderator(channel);
@@ -5921,13 +5983,19 @@ impl Engine {
             }
             Err(e) => return Err(e.into()),
         };
-        let epoch = group.channel_epoch(channel).expect("checked above");
         let hash = comvoip_core::encryption::envelope_hash(&envelope);
+        // One too long for the tokens held goes signed in.
+        let payment = if seal {
+            self.pay(channel, envelope.len())
+        } else {
+            None
+        };
         self.request(
             Pending::Send {
                 channel,
                 slot,
                 hash,
+                sealed: payment.is_some(),
             },
             Request::SendMessage(pb::SendMessage {
                 pins,
@@ -5940,6 +6008,8 @@ impl Engine {
                 attachments,
                 wake: wake_hints,
                 webhook_post,
+                payment,
+                attach_secrets: Vec::new(),
             }),
         );
         Ok(())
@@ -6127,6 +6197,9 @@ impl Engine {
                     self.offer_carried_names_key(key);
                 }
                 self.offer_profile(&opened.identity, &opened.profile);
+                if opened.identity != self.identity() {
+                    self.token_key_heard(opened.token_key);
+                }
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
@@ -6789,6 +6862,7 @@ mod tests {
                 ),
                 sender_device: device.public().to_vec(),
                 epoch: 3,
+                envelope: Vec::new(),
             }
         };
         engine.events.clear();
@@ -7965,6 +8039,7 @@ mod tests {
                 channel: 1,
                 slot: 1,
                 hash: [0; 32],
+                sealed: false,
             },
             Request::GetHead(pb::GetHead {}),
         );
@@ -7998,6 +8073,7 @@ mod tests {
                 channel: 1,
                 slot: 1,
                 hash: [0; 32],
+                sealed: false,
             },
             Request::GetHead(pb::GetHead {}),
         );

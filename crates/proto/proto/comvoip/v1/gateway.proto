@@ -61,6 +61,7 @@ message ClientFrame {
     SubmitReport submit_report = 62;
     GetReports get_reports = 63;
     CloseReport close_report = 64;
+    GetSendTokens get_send_tokens = 70;
     GetWebhookPosts get_webhook_posts = 80;
   }
 }
@@ -447,6 +448,13 @@ message SendMessage {
   // with `control`, both together, or `pins` with attachments.
   uint64 thread = 50;
   bool pins = 51;
+  // Sealed (POST /v1/sealed) only: the tokens it spends, one SEND (or
+  // SEND_FILES with attachments, CONTROL with `control`) token per 4 KiB of
+  // envelope begun; and for each attachment, in order, the attach secret
+  // its sealed CreateUpload returned. A sealed message is stored with an
+  // empty sender device; SEND_SIGNED_IN for pins, or a channel with slow mode.
+  TokenPayment payment = 30;
+  repeated bytes attach_secrets = 31;
   // The webhook post (GetWebhookPosts) this message relays, or 0. The
   // server deletes the post with the message's storing; a post already
   // gone (relayed by another device, expired, its webhook deleted) answers
@@ -629,8 +637,67 @@ message Response {
     ReplicaState replica_state = 33;
     ReportKeys report_keys = 60;
     Reports reports = 61;
+    SendTokens send_tokens = 70;
     WebhookPosts webhook_posts = 80;
   }
+}
+
+// -- Sealed sending (decision record 0006) -----------------------------------
+//
+// A member fetches anonymous tokens while signed in and spends them on
+// requests that carry no session: POST https://{server}/v1/sealed with an
+// encoded ClientFrame (space 0: SendMessage, CreateUpload or RemoveUpload)
+// as the body, answered with an encoded ServerFrame holding its Response.
+// The core's tokens module says what a token pays for.
+
+// Space 0, a member's: tokens for each batch the member is entitled to now,
+// exactly as a signed-in request is judged (SEND: may send in `channel`;
+// SEND_FILES: and attach files; CONTROL: this device reads `channel`;
+// UPLOAD, channel 0: may attach files in some channel). At most 8 batches
+// of at most 64 inputs. The first 4 tokens a member gets for each channel
+// and class in an hour are free; the rest are charged to the hourly
+// allowances signed-in requests spend (4 KiB each to the store allowance;
+// UPLOAD 1 MiB each to the media allowance).
+message GetSendTokens {
+  repeated TokenBatch batches = 1;
+}
+
+message TokenBatch {
+  uint32 class = 1;            // 1 SEND, 2 SEND_FILES, 3 CONTROL, 4 UPLOAD
+  uint64 channel = 2;          // 0 for UPLOAD
+  repeated bytes blinded = 3;  // POPRF blinded elements, 32 bytes each
+}
+
+// The tokens, evaluated for the server's current `rights` (the log's
+// sequence of its newest entry that narrows what members may do) and
+// `period` (Unix hours), under `key`, the token key, which every sealed
+// message's body names so its readers can compare.
+message SendTokens {
+  bytes key = 1;
+  uint64 rights = 2;
+  uint64 period = 3;
+  repeated IssuedTokens batches = 4; // in the order asked
+}
+
+// Empty where the member isn't entitled to the batch.
+message IssuedTokens {
+  repeated bytes evaluated = 1;
+  bytes proof = 2;
+}
+
+message SendToken {
+  bytes input = 1;  // 32 bytes
+  bytes output = 2; // 64 bytes
+}
+
+// Tokens a sealed request spends: issued for `rights` and `period`. STALE_TOKEN
+// when a newer entry narrows rights or the period has passed (a token is
+// taken in its period and the next); NOT_PERMITTED when a token isn't valid
+// for what the request is, or was spent.
+message TokenPayment {
+  uint64 rights = 1;
+  uint64 period = 2;
+  repeated SendToken tokens = 3;
 }
 
 // -- Attachments --------------------------------------------------------------
@@ -650,11 +717,16 @@ message CreateUpload {
   uint64 channel = 1;
   uint64 size = 2;
   bytes read_hash = 3; // SHA-256 of the 32-byte read secret
+  // Sealed only: UPLOAD tokens, one per MiB of `size` begun.
+  TokenPayment payment = 30;
 }
 
 message UploadReady {
   bytes blob = 1;   // 16 bytes
   string token = 2; // for the PUT; works once, for an hour
+  // Sealed only: 32 bytes a sealed SendMessage or RemoveUpload shows to
+  // attach or remove the blob.
+  bytes attach_secret = 30;
 }
 
 // Gives up an upload of one's own not yet attached. NOT_FOUND when the
@@ -662,6 +734,7 @@ message UploadReady {
 // already removed succeeds again.
 message RemoveUpload {
   bytes blob = 1;
+  bytes attach_secret = 30; // sealed only
 }
 
 message Empty {}
@@ -701,6 +774,8 @@ enum ErrorCode {
   ERROR_CODE_SPACE_MOVED = 25;       // a write to a space that moved to another server: its log names where
   ERROR_CODE_SPACE_MOVING = 26;      // a space being moved here, not served until its move lands; or a move whose new server isn't ready
   ERROR_CODE_RELAY_UNSIGNED = 27;    // a relayed request its device didn't sign for this hub and space, or one relayed before
+  ERROR_CODE_STALE_TOKEN = 28;       // a sealed request's tokens were issued before rights narrowed, or their period passed: fetch new ones
+  ERROR_CODE_SEND_SIGNED_IN = 29;    // a sealed request this server takes only signed in (pins, slow mode): send it on the connection
 }
 
 message Event {
@@ -966,6 +1041,10 @@ message Report {
   // which channel epoch. A report goes when its message is deleted.
   bytes sender_device = 6;
   uint64 epoch = 7;
+  // For a message stored sealed (no sender device, decision record 0006):
+  // the stored envelope, which the moderator's device opens itself to
+  // check the report's copy. The listing stops before these pass 4 MiB.
+  bytes envelope = 30;
 }
 
 // Closes a report for every moderator, by a member holding Manage

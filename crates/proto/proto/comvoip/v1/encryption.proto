@@ -45,9 +45,13 @@ message SealedBody {
   // the log names its id.
   bytes names_key = 30;
   // The sender's member profile (comvoip-core `member`), sealed under the
-  // names key, in its first message to a channel in a session; empty
+  // names key, in its first text to a channel at each epoch; empty
   // otherwise and for senders who are their identity.
   bytes profile = 31;
+  // The token key (gateway SendTokens.key) the sender's server gave it, for
+  // a sealed message: readers given another key are told the server may be
+  // telling members apart. Empty when sent signed in.
+  bytes token_key = 32;
 }
 
 message Content {

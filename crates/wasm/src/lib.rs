@@ -1710,19 +1710,49 @@ impl Session {
     }
 
     /// What the engine has for the app since the last call: an object
-    /// `{frames, events, save}`, `frames` an array of `Uint8Array` to send in
-    /// order, `events` a JSON string (see [`event_json`]), and `save` whether
-    /// the state holds something to keep even with nothing to send.
+    /// Sends texts sealed where the server allows (decision record 0006).
+    pub fn set_sealed_sending(&mut self, on: bool) {
+        self.engine.set_sealed_sending(on);
+    }
+
+    /// The sealed request `id` couldn't be posted: it goes again later.
+    pub fn sealed_unposted(&mut self, id: f64, now_ms: f64) {
+        self.engine.sealed_unposted(id as u64, now_ms as u64);
+    }
+
+    /// `{frames, sealed, events, save}`, `frames` an array of `Uint8Array`
+    /// to send in order, `sealed` an array of `{id, frame}` to POST to the
+    /// server's `/v1/sealed` (the answer's body goes to
+    /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
+    /// `events` a JSON string (see [`event_json`]), and `save` whether the
+    /// state holds something to keep even with nothing to send.
     pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
         let (frames, events) = self.engine.take();
         let frames: js_sys::Array = frames
             .into_iter()
             .map(|f| JsValue::from(js_sys::Uint8Array::from(f.as_slice())))
             .collect();
+        let sealed: js_sys::Array = self
+            .engine
+            .take_sealed()
+            .into_iter()
+            .map(|(id, frame)| {
+                let item = js_sys::Object::new();
+                let _ = js_sys::Reflect::set(&item, &"id".into(), &JsValue::from_f64(id as f64));
+                let _ = js_sys::Reflect::set(
+                    &item,
+                    &"frame".into(),
+                    &js_sys::Uint8Array::from(frame.as_slice()).into(),
+                );
+                JsValue::from(item)
+            })
+            .collect();
         let events = Value::Array(events.iter().map(event_json).collect()).to_string();
         let out = js_sys::Object::new();
         js_sys::Reflect::set(&out, &"frames".into(), &frames)
             .map_err(|_| JsError::new("frames"))?;
+        js_sys::Reflect::set(&out, &"sealed".into(), &sealed)
+            .map_err(|_| JsError::new("sealed"))?;
         js_sys::Reflect::set(&out, &"events".into(), &events.into())
             .map_err(|_| JsError::new("events"))?;
         // Something to keep with nothing to send (a names key a received
@@ -2234,6 +2264,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::HidingChanges) => {
             json!({"type": "notice", "notice": "hidingChanges"})
+        }
+        Event::Notice(Notice::TrackingSenders) => {
+            json!({"type": "notice", "notice": "trackingSenders"})
         }
         Event::Notice(Notice::InvalidState { channel, id }) => {
             json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})

@@ -700,13 +700,18 @@ function connect(c: Conn) {
 function after(c: Conn) {
   const session = c.session;
   if (!session) return;
-  const { frames, events, save } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string; save: boolean };
+  const { frames, sealed, events, save } = session.take() as {
+    frames: Uint8Array<ArrayBuffer>[];
+    sealed: Sealed[];
+    events: string;
+    save: boolean;
+  };
   const ws = c.socket;
-  if (frames.length > 0 || save) {
+  if (frames.length > 0 || sealed.length > 0 || save) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
-        const kept = saved?.servers[c.host];
+        const kept = keptOf(c);
         if (!saved || !store || !kept) return;
         kept.snapshot = snapshot;
         await store.save(saved);
@@ -715,6 +720,7 @@ function after(c: Conn) {
         () => {
           if (ws && ws === c.socket && ws.readyState === WebSocket.OPEN) {
             for (const frame of frames) ws.send(frame);
+            for (const request of sealed) void postSealed(c, session, request);
           }
         },
         (error) => {
@@ -729,6 +735,38 @@ function after(c: Conn) {
   handle(c, JSON.parse(events) as EngineEvent[]);
   schedule(c);
   for (const s of [...c.spaces.values()]) afterSpace(c, s);
+}
+
+/// A request the engine sends with no session (decision record 0006).
+type Sealed = { id: number; frame: Uint8Array<ArrayBuffer> };
+
+/// Posts a sealed request to the connection's server with nothing that
+/// names this device or account (no cookie, no referrer), and gives the
+/// answer to the engine as any frame; one that couldn't be posted goes
+/// again later.
+async function postSealed(c: Conn, session: Session, request: Sealed) {
+  let answer: Uint8Array | null = null;
+  try {
+    const response = await fetch(`${originOf(c.host)}/v1/sealed`, {
+      method: "POST",
+      body: request.frame,
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      cache: "no-store",
+    });
+    if (response.ok) answer = new Uint8Array(await response.arrayBuffer());
+  } catch {
+    answer = null;
+  }
+  if (c.session !== session) return;
+  try {
+    if (answer) session.receive(answer, Date.now());
+    else session.sealed_unposted(request.id, Date.now());
+  } catch (error) {
+    console.error("comvoip: a sealed answer didn't read:", error);
+    session.sealed_unposted(request.id, Date.now());
+  }
+  after(c);
 }
 
 function schedule(c: Conn) {
@@ -774,6 +812,7 @@ type EngineEvent =
   | { type: "reports"; reports: Report[] }
   | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
   | { type: "notice"; notice: "hidingChanges" }
+  | { type: "notice"; notice: "trackingSenders" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
@@ -1137,6 +1176,10 @@ function notice(
       screen.notice =
         "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
       for (const p of screen.pending) p.failed = true;
+      break;
+    case "trackingSenders":
+      screen.notice =
+        "This server may be tracking who sends: it gave another member different keys for sending without signing in.";
       break;
     case "invalidState": {
       const m = screen.messages[event.channel]?.find((x) => x.id === event.id);

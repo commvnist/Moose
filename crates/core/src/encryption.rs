@@ -619,6 +619,10 @@ pub struct Device {
     names_key: Option<crate::names::NamesKey>,
     /// A sealed member profile the next sealed body carries, once set.
     profile: Vec<u8>,
+    /// The token key the server gave for sealed sending, carried in every
+    /// body once set, so readers can see a server giving out different
+    /// keys (decision record 0006).
+    token_key: Option<[u8; 32]>,
 }
 
 impl Device {
@@ -636,6 +640,7 @@ impl Device {
             verified: Verified::default(),
             names_key: None,
             profile: Vec::new(),
+            token_key: None,
         })
     }
 
@@ -648,6 +653,12 @@ impl Device {
     /// bodies sealed from now on; empty carries none.
     pub fn carry_profile(&mut self, profile: Vec<u8>) {
         self.profile = profile;
+    }
+
+    /// Carries `key`, the server's token key, in every body sealed from
+    /// now on.
+    pub fn carry_token_key(&mut self, key: [u8; 32]) {
+        self.token_key = Some(key);
     }
 
     pub fn identity(&self) -> PublicKey {
@@ -1103,6 +1114,7 @@ impl Device {
             nonce: nonce.to_vec(),
             names_key: self.names_key.map(|k| k.to_vec()).unwrap_or_default(),
             profile: self.profile.clone(),
+            token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
@@ -1515,6 +1527,8 @@ pub struct Opened {
     pub names_key: Option<crate::names::NamesKey>,
     /// The sender's member profile, sealed under the names key; empty for none.
     pub profile: Vec<u8>,
+    /// The token key the sender's server gave it, if 32 bytes.
+    pub token_key: Option<[u8; 32]>,
 }
 
 /// How a later message names message `nonce` of `identity`, so that a
@@ -1895,6 +1909,7 @@ impl Group {
             nonce: checked.nonce,
             names_key: checked.names_key,
             profile: checked.profile,
+            token_key: checked.token_key,
         })
     }
 
@@ -1953,6 +1968,8 @@ pub struct VerifiedSealed {
     pub names_key: Option<crate::names::NamesKey>,
     /// The sender's member profile, sealed under the names key; empty for none.
     pub profile: Vec<u8>,
+    /// The token key the sender's server gave it, if 32 bytes.
+    pub token_key: Option<[u8; 32]>,
 }
 
 /// Checks a message's `Sealed` (its plaintext) on its own: the device
@@ -1986,6 +2003,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         nonce: body.nonce,
         names_key: body.names_key.as_slice().try_into().ok(),
         profile: body.profile,
+        token_key: body.token_key.as_slice().try_into().ok(),
     })
 }
 

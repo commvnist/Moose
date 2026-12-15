@@ -3023,3 +3023,46 @@ fn a_names_key_named_once_is_never_replaced() {
     log.by(&owner, names::naming(&second));
     assert_eq!(log.state.names_key_id, Some(first));
 }
+
+#[test]
+fn the_rights_sequence_moves_only_with_entries_that_may_narrow_sending() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let bob = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    log.admit(&owner, &bob);
+    log.by(&owner, category("Talk"));
+    assert_eq!(log.state.rights, 0);
+    let kicked = log.by(&owner, kick(&bob)).sequence;
+    assert_eq!(log.state.rights, kicked);
+    // A document that only adds to what it lists widens nothing...
+    let update = |document: Signed| {
+        PbChange::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document),
+        })
+    };
+    let document = |revoked: Vec<PublicKey>, version: u64| {
+        sign_document(
+            &alice.key,
+            &DocumentContent {
+                recovery: alice.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Alice".into(),
+                devices: vec![],
+                revoked,
+                version,
+            },
+        )
+    };
+    log.by(&alice, update(document(vec![], 2)));
+    assert_eq!(log.state.rights, kicked);
+    // ...and one that removes a device moves it.
+    let removed = log
+        .by(
+            &alice,
+            update(document(vec![SigningKey::generate().public()], 3)),
+        )
+        .sequence;
+    assert_eq!(log.state.rights, removed);
+}

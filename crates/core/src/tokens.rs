@@ -1,0 +1,274 @@
+//! Anonymous send tokens (decision record 0006, sealed sender): a member
+//! fetches tokens while signed in and spends them on requests that carry
+//! no session, so the server learns that some entitled member sent, not
+//! which one.
+//!
+//! Tokens are outputs of a partially-oblivious PRF (RFC 9497, POPRF mode,
+//! ristretto255 with SHA-512). The member blinds random inputs; the server
+//! evaluates them under its token key with a public input naming what the
+//! token pays for ([`info`]: space, class, channel, rights and period),
+//! with a proof that it used its published key; the member unblinds them.
+//! A token is its input and output. The server recomputes the output from
+//! the input and the public input a request implies, so it can check a
+//! token without having seen it unblinded, and two tokens it issued look
+//! alike.
+
+use rand_core::OsRng;
+use voprf::{BlindedElement, EvaluationElement, Group, PoprfClient, PoprfServer, Proof};
+use zeroize::Zeroizing;
+
+use crate::keys::random_bytes;
+
+type Suite = voprf::Ristretto255;
+
+/// The bytes of message a SEND, SEND_FILES or CONTROL token pays for.
+pub const TOKEN_BYTES: usize = 4096;
+/// The bytes of upload an UPLOAD token pays for.
+pub const UPLOAD_TOKEN_BYTES: u64 = 1 << 20;
+/// How long a token's period lasts (seconds); a token is accepted in its
+/// period and the next.
+pub const PERIOD_SECONDS: u64 = 3600;
+/// The most inputs one batch may hold.
+pub const MAX_BATCH: usize = 64;
+
+const INFO_LABEL: &[u8] = b"comvoip.v1 send-token";
+
+/// What a token pays for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    /// A message in one channel.
+    Send,
+    /// A message carrying attachments in one channel.
+    SendFiles,
+    /// A control message (keys, entries) in one channel.
+    Control,
+    /// An upload in the space (channel 0).
+    Upload,
+}
+
+impl Class {
+    pub fn to_u32(self) -> u32 {
+        match self {
+            Class::Send => 1,
+            Class::SendFiles => 2,
+            Class::Control => 3,
+            Class::Upload => 4,
+        }
+    }
+
+    pub fn from_u32(value: u32) -> Option<Self> {
+        Some(match value {
+            1 => Class::Send,
+            2 => Class::SendFiles,
+            3 => Class::Control,
+            4 => Class::Upload,
+            _ => return None,
+        })
+    }
+}
+
+/// What a token pays for, as the POPRF's public input: `space`, `class`,
+/// `channel` (0 for uploads), the log's `rights` sequence and the `period`
+/// it was issued in.
+pub fn info(space: u64, class: Class, channel: u64, rights: u64, period: u64) -> Vec<u8> {
+    let mut info = INFO_LABEL.to_vec();
+    info.extend_from_slice(&space.to_be_bytes());
+    info.extend_from_slice(&class.to_u32().to_be_bytes());
+    info.extend_from_slice(&channel.to_be_bytes());
+    info.extend_from_slice(&rights.to_be_bytes());
+    info.extend_from_slice(&period.to_be_bytes());
+    info
+}
+
+/// The period a Unix time (seconds) falls in.
+pub fn period(now: u64) -> u64 {
+    now / PERIOD_SECONDS
+}
+
+/// Whether a token issued in `issued` is still accepted at `now` (seconds):
+/// in its own period and the next.
+pub fn period_open(issued: u64, now: u64) -> bool {
+    let current = period(now);
+    issued == current || issued + 1 == current
+}
+
+/// How many SEND, SEND_FILES or CONTROL tokens a message of `bytes` takes:
+/// one for each 4 KiB begun, at least one.
+pub fn tokens_for_message(bytes: usize) -> usize {
+    bytes.div_ceil(TOKEN_BYTES).max(1)
+}
+
+/// How many UPLOAD tokens an upload of `bytes` takes: one for each MiB
+/// begun, at least one.
+pub fn tokens_for_upload(bytes: u64) -> usize {
+    usize::try_from(bytes.div_ceil(UPLOAD_TOKEN_BYTES).max(1)).unwrap_or(usize::MAX)
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TokenError {
+    #[error("malformed token data")]
+    Malformed,
+    #[error("the server's proof doesn't hold for its token key")]
+    BadProof,
+}
+
+/// A spendable token: its input and the PRF's output for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub input: [u8; 32],
+    pub output: Vec<u8>,
+}
+
+/// The server's token key.
+pub struct TokenKey {
+    server: PoprfServer<Suite>,
+}
+
+/// One batch the server evaluated: an evaluated element for each blinded
+/// one, in order, and one proof for all of them.
+pub struct Issued {
+    pub evaluated: Vec<Vec<u8>>,
+    pub proof: Vec<u8>,
+}
+
+impl TokenKey {
+    /// A new random token key.
+    pub fn generate() -> Self {
+        let seed = Zeroizing::new(random_bytes::<32>());
+        Self {
+            server: PoprfServer::new_from_seed(seed.as_ref(), b"comvoip.v1 token-key")
+                .expect("a 32-byte seed derives a key"),
+        }
+    }
+
+    /// A token key from [`TokenKey::secret`]'s bytes.
+    pub fn from_secret(secret: &[u8]) -> Result<Self, TokenError> {
+        Ok(Self {
+            server: PoprfServer::deserialize(secret).map_err(|_| TokenError::Malformed)?,
+        })
+    }
+
+    /// The key for storing: its private scalar and public key (64 bytes).
+    pub fn secret(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.server.serialize().to_vec())
+    }
+
+    /// The public key members check proofs against, 32 bytes.
+    pub fn public(&self) -> [u8; 32] {
+        let encoded =
+            <Suite as voprf::CipherSuite>::Group::serialize_elem(self.server.get_public_key());
+        encoded
+            .as_slice()
+            .try_into()
+            .expect("a ristretto255 point is 32 bytes")
+    }
+
+    /// Evaluates the blinded elements of one batch for `info`.
+    pub fn issue(&self, info: &[u8], blinded: &[Vec<u8>]) -> Result<Issued, TokenError> {
+        if blinded.is_empty() || blinded.len() > MAX_BATCH {
+            return Err(TokenError::Malformed);
+        }
+        let elements = blinded
+            .iter()
+            .map(|b| BlindedElement::<Suite>::deserialize(b).map_err(|_| TokenError::Malformed))
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = self
+            .server
+            .batch_blind_evaluate(&mut OsRng, &elements, Some(info))
+            .map_err(|_| TokenError::Malformed)?;
+        Ok(Issued {
+            evaluated: result
+                .messages
+                .iter()
+                .map(|m| m.serialize().to_vec())
+                .collect(),
+            proof: result.proof.serialize().to_vec(),
+        })
+    }
+
+    /// Whether `token` is one this key issued for `info`, compared in
+    /// constant time.
+    pub fn check(&self, info: &[u8], token: &Token) -> bool {
+        let Ok(output) = self.server.evaluate(&token.input, Some(info)) else {
+            return false;
+        };
+        constant_time_eq(output.as_slice(), &token.output)
+    }
+}
+
+/// Inputs blinded for one batch, kept until the server's answer.
+pub struct Blinded {
+    inputs: Vec<[u8; 32]>,
+    clients: Vec<PoprfClient<Suite>>,
+    /// The blinded elements to send, in order.
+    pub blinded: Vec<Vec<u8>>,
+}
+
+impl Blinded {
+    /// `count` random inputs, blinded.
+    pub fn new(count: usize) -> Self {
+        let mut inputs = Vec::with_capacity(count);
+        let mut clients = Vec::with_capacity(count);
+        let mut blinded = Vec::with_capacity(count);
+        for _ in 0..count {
+            let input = random_bytes::<32>();
+            let result = PoprfClient::<Suite>::blind(&input, &mut OsRng)
+                .expect("a 32-byte input is never empty or too long");
+            inputs.push(input);
+            blinded.push(result.message.serialize().to_vec());
+            clients.push(result.state);
+        }
+        Self {
+            inputs,
+            clients,
+            blinded,
+        }
+    }
+
+    /// The tokens, from the server's answer for `info`, once its proof
+    /// holds for `public` (the token key the server published).
+    pub fn finish(
+        self,
+        public: &[u8; 32],
+        info: &[u8],
+        evaluated: &[Vec<u8>],
+        proof: &[u8],
+    ) -> Result<Vec<Token>, TokenError> {
+        if evaluated.len() != self.inputs.len() {
+            return Err(TokenError::Malformed);
+        }
+        let key = <Suite as voprf::CipherSuite>::Group::deserialize_elem(public)
+            .map_err(|_| TokenError::Malformed)?;
+        let messages = evaluated
+            .iter()
+            .map(|e| EvaluationElement::<Suite>::deserialize(e).map_err(|_| TokenError::Malformed))
+            .collect::<Result<Vec<_>, _>>()?;
+        let proof = Proof::<Suite>::deserialize(proof).map_err(|_| TokenError::Malformed)?;
+        let outputs = PoprfClient::batch_finalize(
+            self.inputs.iter().map(|i| i.as_slice()),
+            &self.clients,
+            &messages,
+            &proof,
+            key,
+            Some(info),
+        )
+        .map_err(|_| TokenError::BadProof)?;
+        self.inputs
+            .iter()
+            .zip(outputs)
+            .map(|(input, output)| {
+                Ok(Token {
+                    input: *input,
+                    output: output.map_err(|_| TokenError::BadProof)?.to_vec(),
+                })
+            })
+            .collect()
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests;

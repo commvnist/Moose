@@ -1275,11 +1275,23 @@ async fn handle(
         Request::SendMessage(m) => {
             match app
                 .delivery
-                .send(community, session, &m, now_seconds())
+                .send(
+                    community,
+                    crate::delivery::Sender::Signed(session),
+                    &m,
+                    now_seconds(),
+                )
                 .await
             {
                 Ok(accepted) => {
-                    crate::push::after_message(app, community, session, &m, now_seconds()).await;
+                    crate::push::after_message(
+                        app,
+                        community,
+                        Some(&session.identity),
+                        &m,
+                        now_seconds(),
+                    )
+                    .await;
                     to.reply(id, Reply::MessageAccepted(accepted))
                 }
                 Err(f) => to.failure(id, f),
@@ -1292,14 +1304,20 @@ async fn handle(
         Request::CreateUpload(c) => {
             match app
                 .media
-                .create(&app.delivery, community, session, &c, now_seconds())
+                .create(
+                    &app.delivery,
+                    community,
+                    crate::media::Uploader::Signed(session),
+                    &c,
+                    now_seconds(),
+                )
                 .await
             {
                 Ok(ready) => to.reply(id, Reply::UploadReady(ready)),
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::RemoveUpload(r) => match app.media.remove(session, &r).await {
+        Request::RemoveUpload(r) => match app.media.remove(session.identity.as_bytes(), &r).await {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
@@ -1352,6 +1370,12 @@ async fn handle(
                 .await
             {
                 Ok(keys) => to.reply(id, Reply::ReportKeys(keys)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GetSendTokens(g) => {
+            match crate::sealed::issue(app, community, session, &g, now_seconds()).await {
+                Ok(tokens) => to.reply(id, Reply::SendTokens(tokens)),
                 Err(f) => to.failure(id, f),
             }
         }

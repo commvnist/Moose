@@ -218,6 +218,28 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   the key from the next release. Communities founded before this change
   get a key the next time their owner opens them; names written before
   stay readable to the server.
+- **Communities away from home don't learn who you are.** Joining a
+  community on a server other than your home makes a member key for it
+  alone, kept with your account so all your devices use it: that server
+  sees the member key and its devices, never your account, name or
+  address. Other members see who you are from a profile your messages
+  carry, sealed under the names key; until your first message they see
+  "Member" and the start of the key. Conversations on that server keep a
+  separate connection under your account. Moving home to such a server
+  works by showing the link there, and changing your keys with your
+  recovery key replaces your member keys too. Communities joined before
+  this change, and your own home's, keep using your account.
+- **Servers don't learn who sent a community message.** Texts in
+  community channels go without signing in, paid for with anonymous
+  tokens the app fetches each hour for every channel it may send in, so
+  the server stores them knowing only that some member who may send there
+  did. Every limit still holds: a kick, ban, timeout or role change makes
+  earlier tokens worthless at once, tokens beyond a few free ones each
+  hour come out of the same hourly allowance as signed-in messages, and
+  pins, texts in slow-mode channels and texts with files still go signed
+  in. Moderators check reports of such messages by opening the message
+  themselves. Anyone watching the network can still match sends to a
+  device's address; a VPN or Tor hides that.
 - **Message sizes give less away.** Every message is padded to a power
   of two of at least 512 bytes before it is encrypted, so the server
   sees only a size bucket (each message now stores at least 512 bytes,

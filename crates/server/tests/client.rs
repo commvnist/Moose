@@ -35,6 +35,8 @@ struct Peer {
     clock_ahead_ms: u64,
     /// Engines for conversations opened on the same connection.
     spaces: Vec<Engine>,
+    /// The server's address, for sealed requests posted over HTTP.
+    addr: SocketAddr,
     /// Their events not yet looked for, oldest first, by space.
     space_events: Vec<(u64, Event)>,
 }
@@ -109,6 +111,15 @@ struct Double {
     /// Claims are answered ALREADY_DONE, as when another device holds
     /// the change, without reaching the server.
     refuse_leases: bool,
+    /// Token fetches are refused MALFORMED without reaching the server,
+    /// as a server from before sealed sending refuses them.
+    refuse_tokens: bool,
+    /// Token fetches the device made.
+    token_fetches: usize,
+    /// Sealed requests the device posted, and the tries of them that
+    /// fail to post (no answer) before any reaches the server.
+    sealed_posts: usize,
+    unposted: usize,
     /// Requests for entries are held back rather than sent, until the
     /// test sends them, as a slow server's answers would come late.
     hold_entries: bool,
@@ -288,6 +299,7 @@ impl Peer {
             clock_ahead_ms: 0,
             spaces: Vec::new(),
             space_events: Vec::new(),
+            addr: server.addr,
         };
         peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
         peer
@@ -311,10 +323,36 @@ impl Peer {
                 self.space_events
                     .extend(events.into_iter().map(|e| (space, e)));
             }
-            if frames.is_empty() {
+            let sealed = self.engine.take_sealed();
+            if frames.is_empty() && sealed.is_empty() {
                 return;
             }
             self.send_frames(frames).await;
+            self.post_sealed(sealed).await;
+        }
+    }
+
+    /// Posts sealed requests to the server's `/v1/sealed`, with no session,
+    /// and gives the engine each answer.
+    async fn post_sealed(&mut self, sealed: Vec<(u64, Vec<u8>)>) {
+        for (id, frame) in sealed {
+            if self.double.unposted > 0 {
+                self.double.unposted -= 1;
+                self.engine.sealed_unposted(id, self.clock());
+                continue;
+            }
+            self.double.sealed_posts += 1;
+            let answer = reqwest::Client::new()
+                .post(format!("http://{}/v1/sealed", self.addr))
+                .body(frame)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let now = self.clock();
+            self.engine.receive(&answer, now).unwrap();
         }
     }
 
@@ -395,6 +433,15 @@ impl Peer {
                 Some(Request::SendMessage(m)) if self.double.swallow_sends => {
                     self.double.swallowed.push(m.clone());
                     continue;
+                }
+                Some(Request::GetSendTokens(_)) => {
+                    self.double.token_fetches += 1;
+                    if self.double.refuse_tokens {
+                        self.engine
+                            .receive(&refuse(ErrorCode::Malformed).encode_to_vec(), self.clock())
+                            .unwrap();
+                        continue;
+                    }
                 }
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
@@ -1962,6 +2009,7 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     assert!(alice_peer.engine.is_member());
     let missed = alongside(&mut owner_peer, alice_peer.text(general, "while away")).await;
@@ -2018,6 +2066,7 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     alongside(&mut owner_peer, alice_peer.ready(second)).await;
     owner_peer.send(second, "in second").await;
@@ -2087,6 +2136,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     owner_peer.send(general, "in general").await;
     alongside(&mut owner_peer, alice_peer.text(general, "in general")).await;
@@ -2154,6 +2204,7 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
     assert!(got.history);
@@ -2187,6 +2238,8 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
     };
     let text = &page.messages[0];
     raw.request(Request::SendMessage(pb::SendMessage {
+        payment: None,
+        attach_secrets: vec![],
         pins: false,
         thread: 0,
         channel: general,
@@ -2640,6 +2693,7 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     owner_peer.send(general, "second").await;
     alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
@@ -2679,6 +2733,7 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         clock_ahead_ms: 25 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     alongside(
         &mut owner_peer,
@@ -2706,6 +2761,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         clock_ahead_ms: 25 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     // Bob hears it before his own clock moves on.
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -2733,6 +2789,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         clock_ahead_ms: 26 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
     assert!(
@@ -2848,6 +2905,7 @@ async fn reconnect(server: &TestServer, peer: Peer, ahead_ms: u64, double: Doubl
         clock_ahead_ms: ahead_ms,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     }
 }
 
@@ -3217,6 +3275,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
 }
@@ -3412,6 +3471,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        addr: server.addr,
     };
     bob_peer
         .until(|e| matches!(e, Event::SignedIn { member: false }))
@@ -4578,6 +4638,7 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
                 clock_ahead_ms: 0,
                 spaces: Vec::new(),
                 space_events: Vec::new(),
+                addr,
             }
         }
     };
@@ -7479,5 +7540,248 @@ async fn a_member_key_shows_members_who_is_behind_it_and_the_server_only_the_key
     assert_eq!(
         restored.member_profile(&member_key).unwrap().identity_key,
         alice.id()
+    );
+}
+
+/// Alice, a member under a member key, changes her identity's keys with her
+/// recovery key: her new member key takes the membership over by the
+/// statement her member recovery key signs, which only her recovery key
+/// opened, so the old member key, which her old devices held, is out.
+#[tokio::test]
+async fn a_key_change_moves_a_member_key_membership_to_a_new_member_key() {
+    use comvoip_core::identity::{rotate_identity, sign_rotation};
+    use comvoip_core::member::{self, MemberKeys};
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let identity_document = alice.document(1, vec![]);
+    let old = MemberKeys::generate();
+    let sealed = old.seal_recovery(&alice.recovery.public().seal_key.try_into().unwrap());
+    let keys = member_keys_for(
+        &old.key,
+        old.recovery.public(),
+        &identity_document,
+        &alice.device,
+    );
+    let mut laptop = Peer::connect(&server, keys, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    drop(laptop);
+
+    // The key change: a new identity key and device, and a new member key
+    // whose statement the member recovery key signs.
+    let identity = SigningKey::generate();
+    let device = SigningKey::generate();
+    let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 2);
+    let (_, next) = rotate_identity(
+        &alice.recovery,
+        &identity_document,
+        &identity,
+        &certificate,
+        2,
+    )
+    .unwrap();
+    let member_recovery = member::open_recovery(&alice.recovery, &sealed).unwrap();
+    let new = SigningKey::generate();
+    let statement = sign_rotation(&member_recovery, old.key.public(), new.public(), 2);
+    let keys = member_keys_for(&new, member_recovery.public(), &next, &device);
+    let mut moved = Peer::connect(&server, keys, Intent::Rotate { statement }).await;
+    alongside(&mut owner_peer, moved.ready(general)).await;
+    assert!(moved.engine.is_member());
+    owner_peer.run_for(Duration::from_millis(300)).await;
+    let members = &owner_peer.engine.community().unwrap().members;
+    assert!(members.contains_key(&new.public()));
+    assert!(!members.contains_key(&old.key.public()));
+
+    // A statement the identity key alone could sign moves nothing.
+    let thief = SigningKey::generate();
+    let forged = sign_rotation(
+        &comvoip_core::identity::RecoveryKey::generate(),
+        new.public(),
+        thief.public(),
+        3,
+    );
+    let keys = member_keys_for(&thief, member_recovery.public(), &next, &device);
+    let mut stolen = Peer::connect(&server, keys, Intent::Rotate { statement: forged }).await;
+    stolen
+        .until(|e| matches!(e, Event::AdmissionRefused { .. }))
+        .await;
+    assert!(!stolen.engine.is_member());
+}
+
+// -- Sealed sending (decision record 0006) -----------------------------------
+
+/// Texts stored with no sender device: those sent sealed.
+async fn sealed_texts(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE sender_device = '' AND NOT control")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn texts_go_sealed_paid_with_tokens_and_readers_still_see_who_sent_them() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alice_peer.engine.set_sealed_sending(true);
+
+    // Her first text waits for tokens, then goes sealed; the owner's
+    // device shows it as hers.
+    alice_peer
+        .engine
+        .send_text(general, "sealed hello", now_ms());
+    let got = tokio::join!(
+        alice_peer.text(general, "sealed hello"),
+        owner_peer.text(general, "sealed hello")
+    );
+    assert_eq!(got.1.sender, alice.id());
+    assert_eq!(got.1.device, alice.device.public());
+    assert_eq!(sealed_texts(&server).await, 1);
+    assert_eq!(alice_peer.double.sealed_posts, 1);
+    // A second text spends a token held, with no fetch.
+    let fetches = alice_peer.double.token_fetches;
+    alice_peer.send(general, "and again").await;
+    owner_peer.text(general, "and again").await;
+    assert_eq!(alice_peer.double.token_fetches, fetches);
+    assert_eq!(sealed_texts(&server).await, 2);
+
+    // A post that fails goes again with the same send id: stored once.
+    alice_peer.double.unposted = 2;
+    alice_peer.send(general, "through a flaky network").await;
+    owner_peer.text(general, "through a flaky network").await;
+    assert_eq!(sealed_texts(&server).await, 3);
+
+    // The owner's texts go signed in: the owner's engine didn't turn
+    // sealed sending on.
+    owner_peer.send(general, "signed").await;
+    alice_peer.text(general, "signed").await;
+    assert_eq!(sealed_texts(&server).await, 3);
+}
+
+#[tokio::test]
+async fn a_text_whose_tokens_went_stale_is_paid_again_and_sent_once() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alice_peer.engine.set_sealed_sending(true);
+    alice_peer.send(general, "first").await;
+    let fetches = alice_peer.double.token_fetches;
+
+    // An entry that may narrow rights lands on the server before her
+    // device hears of it: the tokens it holds are stale there. Refused
+    // STALE_TOKEN, the text is paid with new tokens and stored once.
+    let next = alice_peer.engine.community().unwrap().head_sequence + 1;
+    alice_peer.double.hide_from = Some(next);
+    owner_peer.engine.change(
+        Change::EditChannel(pb::EditChannel {
+            channel: general,
+            slowmode_seconds: Some(0),
+            ..Default::default()
+        }),
+        now_ms(),
+    );
+    owner_peer.at_head(next).await;
+    alice_peer
+        .engine
+        .send_text(general, "after the change", now_ms());
+    alongside(
+        &mut owner_peer,
+        alice_peer.text(general, "after the change"),
+    )
+    .await;
+    owner_peer.text(general, "after the change").await;
+    assert_eq!(alice_peer.double.token_fetches, fetches + 1);
+    assert_eq!(sealed_texts(&server).await, 2);
+    // Her device hears of the entry: the tokens it was given since stay
+    // good, and no fetch follows.
+    alice_peer.double.hide_from = None;
+    owner_peer.send(general, "the head moved").await;
+    alongside(&mut owner_peer, alice_peer.text(general, "the head moved")).await;
+    alice_peer.at_head(next).await;
+    alice_peer.send(general, "caught up").await;
+    assert_eq!(alice_peer.double.token_fetches, fetches + 1);
+    assert_eq!(sealed_texts(&server).await, 3);
+}
+
+#[tokio::test]
+async fn a_server_that_refuses_token_fetches_gets_texts_signed_in() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let double = Double {
+        refuse_tokens: true,
+        ..Default::default()
+    };
+    let mut alice_peer = Peer::connect_with(
+        &server,
+        keys_for(&alice, &alice.device, alice.document(1, vec![])),
+        joining(),
+        double,
+    )
+    .await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    alice_peer.engine.set_sealed_sending(true);
+    alice_peer.send(general, "older server").await;
+    owner_peer.text(general, "older server").await;
+    alice_peer.send(general, "still signed in").await;
+    assert_eq!(alice_peer.double.token_fetches, 1);
+    assert_eq!(alice_peer.double.sealed_posts, 0);
+    assert_eq!(sealed_texts(&server).await, 0);
+}
+
+#[tokio::test]
+async fn texts_in_a_slow_mode_channel_go_signed_in() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.change(
+        Change::EditChannel(pb::EditChannel {
+            channel: general,
+            slowmode_seconds: Some(5),
+            ..Default::default()
+        }),
+        now_ms(),
+    );
+    owner_peer
+        .until(|e| matches!(e, Event::CommunityChanged))
+        .await;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.send(general, "slow").await;
+    assert_eq!(sealed_texts(&server).await, 0);
+    assert_eq!(owner_peer.double.sealed_posts, 0);
+}
+
+#[tokio::test]
+async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelope() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.send(general, "sealed spam").await;
+    assert_eq!(sealed_texts(&server).await, 1);
+    let text = alongside(&mut owner_peer, bob_peer.text(general, "sealed spam")).await;
+
+    bob_peer.engine.report(
+        general,
+        text.id,
+        pb::ReportReason::Spam,
+        "",
+        bob_peer.clock(),
+    );
+    alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| matches!(e, Event::Reported { .. })),
+    )
+    .await;
+    let Event::Reports(reports) = owner_peer
+        .until(|e| matches!(e, Event::Reports(r) if !r.is_empty()))
+        .await
+    else {
+        unreachable!()
+    };
+    let [report] = reports.as_slice() else {
+        panic!("one report expected, got {reports:?}")
+    };
+    assert_eq!(report.problem, None);
+    let shown = report.reported.as_ref().unwrap();
+    assert_eq!(
+        (shown.sender, shown.text.as_str()),
+        (owner.id(), "sealed spam")
     );
 }

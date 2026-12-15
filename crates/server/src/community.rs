@@ -1186,6 +1186,39 @@ impl CommunityService {
         Some(at)
     }
 
+    /// The sequence of the log's newest entry that may narrow what members
+    /// may send or read, which send tokens name ([`comvoip_core::tokens`]);
+    /// 0 before the community is founded.
+    pub async fn rights(&self) -> u64 {
+        self.state.read().await.as_ref().map_or(0, |c| c.rights)
+    }
+
+    /// Whether `channel` has slow mode on, for anyone: a sealed text there
+    /// is refused, since its sender's wait can't be judged.
+    pub async fn slowmode_on(&self, channel: Id) -> bool {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        held.as_ref()
+            .map(|h| &h.access)
+            .or(guard.as_ref())
+            .and_then(|c| c.channels.get(&channel))
+            .is_some_and(|c| c.slowmode_seconds > 0)
+    }
+
+    /// Whether `member` may attach files in some channel now.
+    pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
+        use comvoip_core::permissions::Permissions;
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
+            return false;
+        };
+        c.channels.keys().any(|&ch| {
+            c.channel_permissions(member, ch, now)
+                .contains(Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES)
+        })
+    }
+
     /// Seconds `member` must still wait to send text in `channel` under
     /// its slow mode, their last text there stored at `last_sent`.
     pub async fn slowmode_wait(
@@ -1277,12 +1310,13 @@ impl CommunityService {
     /// Who a message from `sender` in `channel` mentions, by the wake
     /// hints it carries (design 0011): the identities named, members of
     /// the roles named that are mentionable or that `sender` may mention,
-    /// and everyone when `sender` may mention @everyone there. Readers are
+    /// and everyone when `sender` may mention @everyone there; a sealed
+    /// message (no `sender`) mentions only mentionable roles and names. Readers are
     /// not checked here; the caller wakes readers only. `None` for a
     /// conversation, whose every message wakes.
     pub async fn mentioned(
         &self,
-        sender: &PublicKey,
+        sender: Option<&PublicKey>,
         channel: Id,
         wake: &pb::Wake,
         now: u64,
@@ -1293,9 +1327,11 @@ impl CommunityService {
         if c.is_conversation() {
             return None;
         }
-        let may = c
-            .channel_permissions(sender, channel, now)
-            .contains(Permissions::MENTION_EVERYONE);
+        // A sealed sender (none named) may mention only what anyone may.
+        let may = sender.is_some_and(|sender| {
+            c.channel_permissions(sender, channel, now)
+                .contains(Permissions::MENTION_EVERYONE)
+        });
         if wake.everyone && may {
             return Some(Mentioned::Everyone);
         }
