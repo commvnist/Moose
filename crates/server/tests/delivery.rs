@@ -1309,6 +1309,52 @@ async fn a_member_claims_only_its_share_of_a_devices_one_time_packages() {
 }
 
 #[tokio::test]
+async fn claims_at_once_from_one_member_take_only_its_share_of_one_time_packages() {
+    let (server, owner, mut owner_client) = founded().await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"welcome"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    let alice_device = device(&alice);
+    let packages: Vec<Vec<u8>> = (0..10)
+        .map(|_| alice_device.key_package().unwrap())
+        .collect();
+    let last_resort = alice_device.last_resort_key_package().unwrap();
+    alice_client
+        .publish_with_last_resort(packages.clone(), last_resort.clone())
+        .await
+        .unwrap();
+
+    // Twelve claims at once, each on its own connection of the owner's.
+    let mut clients = Vec::new();
+    for _ in 0..12 {
+        clients.push(Client::login(&server, &owner).await.0);
+    }
+    let device_key = alice.device.public();
+    let claimed = futures_util::future::join_all(
+        clients
+            .iter_mut()
+            .map(|client| client.claim_package(&device_key)),
+    )
+    .await;
+    let one_time = claimed
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|package| packages.contains(package))
+        .count();
+    assert_eq!(
+        one_time,
+        comvoip_server::delivery::ONE_TIME_CLAIMS_PER_CLAIMER as usize,
+        "one identity's claims at once take its share of one-time packages, no more"
+    );
+}
+
+#[tokio::test]
 async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_key_packages() {
     let (server, owner, mut owner_client) = founded().await;
     let general = owner_client
