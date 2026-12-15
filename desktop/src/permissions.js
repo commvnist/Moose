@@ -1,9 +1,9 @@
 // @ts-check
 // Which browser permissions the app's pages get: copying to the clipboard
-// (invite links, the recovery key) anywhere, and the microphone and camera
-// for calls only on the app's own pages, the ones it shows from its own
-// files (main.js `appOrigins`). Everything else is refused, the screen
-// included until the app shares screens.
+// (invite links, the recovery key) anywhere, and the microphone, camera
+// and screen for calls only on the app's own pages, the ones it shows from
+// its own files (main.js `appOrigins`). Everything else is refused. Which
+// screen is shared is the person's pick (main.js `pickScreen`).
 
 /** @typedef {"audio" | "video" | "unknown"} MediaType */
 
@@ -30,9 +30,10 @@ export function mayRequest(
   /** @type {ReadonlySet<string>} */ appOrigins,
 ) {
   if (permission === "clipboard-sanitized-write") return true;
-  if (permission !== "media") return false;
+  if (permission !== "media" && permission !== "display-capture") return false;
   const origin = originOf(details.securityOrigin ?? details.requestingUrl);
-  return origin !== null && appOrigins.has(origin) && onlyCallDevices(details.mediaTypes);
+  if (origin === null || !appOrigins.has(origin)) return false;
+  return permission === "display-capture" || onlyCallDevices(details.mediaTypes);
 }
 
 /// A page checks whether it holds `permission` (Electron's
@@ -44,7 +45,34 @@ export function mayCheck(
   /** @type {ReadonlySet<string>} */ appOrigins,
 ) {
   if (permission === "clipboard-sanitized-write") return true;
-  if (permission !== "media") return false;
+  if (permission !== "media" && permission !== "display-capture") return false;
   const origin = originOf(details.securityOrigin ?? requestingOrigin);
-  return origin !== null && appOrigins.has(origin) && onlyCallDevices(details.mediaType ? [details.mediaType] : undefined);
+  if (origin === null || !appOrigins.has(origin)) return false;
+  return permission === "display-capture" || onlyCallDevices(details.mediaType ? [details.mediaType] : undefined);
+}
+
+/// The page at `securityOrigin` asks to capture a screen
+/// (Electron's setDisplayMediaRequestHandler): only the app's own pages may.
+export function mayCaptureScreen(/** @type {string} */ securityOrigin, /** @type {ReadonlySet<string>} */ appOrigins) {
+  const origin = originOf(securityOrigin);
+  return origin !== null && appOrigins.has(origin);
+}
+
+/// The Electron accelerator for a mute key as the page stores it
+/// (web/src/voice.ts `parseHotkey`, the same rule: "Ctrl+Shift+KeyM", "F13"), or null for
+/// anything else: a page is never trusted to name a shortcut that could
+/// take what the person types.
+export function accelerator(/** @type {unknown} */ hotkey) {
+  if (typeof hotkey !== "string") return null;
+  const match = /^((?:Ctrl\+)?(?:Alt\+)?(?:Shift\+)?(?:Meta\+)?)(Key[A-Z]|Digit[0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/.exec(hotkey);
+  if (!match) return null;
+  const modifiers = match[1].split("+").filter(Boolean);
+  const key = match[2].replace(/^Key|^Digit/, "");
+  // A letter or digit types alone, with Shift, with Option on macOS, and
+  // with Ctrl+Alt, which is how Windows reports AltGr.
+  const has = (/** @type {string} */ m) => modifiers.includes(m);
+  const types = !has("Meta") && (!has("Ctrl") || has("Alt"));
+  if (/^(Key|Digit)/.test(match[2]) && types) return null;
+  const names = { Ctrl: "Control", Alt: "Alt", Shift: "Shift", Meta: "Super" };
+  return [...modifiers.map((m) => names[/** @type {keyof typeof names} */ (m)]), key].join("+");
 }

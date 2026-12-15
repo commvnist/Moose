@@ -6,12 +6,24 @@
 // Everything else (the API, other servers, the WebSocket) goes to the
 // network unchanged.
 
-import { app, BrowserWindow, dialog, Menu, protocol, session, shell } from "electron";
+import {
+  app,
+  BrowserWindow,
+  desktopCapturer,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  protocol,
+  session,
+  shell,
+  webContents,
+} from "electron";
 import { readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isAppOrigin, isAppPage, mayNavigate } from "./setup/routes.js";
-import { mayCheck, mayRequest } from "./permissions.js";
+import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SETUP_URL = "comvoip://setup/index.html";
@@ -44,6 +56,14 @@ function appHeaders(/** @type {URL} */ url) {
       "publickey-credentials-create=(self), publickey-credentials-get=(self), microphone=(self), camera=(self), geolocation=()",
   };
 }
+
+/// The screen picker's: its thumbnails are data: images.
+const PICKER_HEADERS = {
+  "content-security-policy":
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
 
 const SETUP_HEADERS = {
   "content-security-policy":
@@ -167,6 +187,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
     throw new Error(`The app's pages are missing from ${webDir} (${error.code ?? error}). Build them with \`npm run web\`.`);
   });
   const setup = await filesOf(path.join(here, "setup"));
+  const picker = await filesOf(path.join(here, "picker"));
 
   /** @param {Request} request */
   const handle = (request) => {
@@ -181,6 +202,10 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
   ses.protocol.handle("http", handle);
   ses.protocol.handle("comvoip", (request) => {
     const url = new URL(request.url);
+    if (url.host === "picker") {
+      const file = picker.get(url.pathname);
+      return file && !file.endsWith(".cjs") ? respond(file, PICKER_HEADERS) : new Response("Not found", { status: 404 });
+    }
     const file = url.host === "setup" ? setup.get(url.pathname) : undefined;
     return file ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
   });
@@ -190,7 +215,109 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
     callback(mayRequest(permission, details, appOrigins)),
   );
   ses.setPermissionCheckHandler((_contents, permission, origin, details) => mayCheck(permission, origin, details, appOrigins));
+  // Sharing a screen in a call: the person picks which, in the app's own
+  // picker, or in the system's where macOS has one (15 and later).
+  ses.setDisplayMediaRequestHandler(
+    (request, callback) => {
+      const contents = request.frame && webContents.fromFrame(request.frame);
+      const owner = contents && BrowserWindow.fromWebContents(contents);
+      if (!owner || !request.videoRequested || !mayCaptureScreen(request.securityOrigin, appOrigins)) {
+        callback(null);
+        return;
+      }
+      pickScreen(owner, request.audioRequested).then(
+        (picked) => callback(picked ?? null),
+        (error) => {
+          console.error(`couldn't offer the screens to share: ${error}`);
+          callback(null);
+        },
+      );
+    },
+    { useSystemPicker: true },
+  );
 }
+
+/// Which screen or window to share, picked by the person in a dialog over
+/// `owner`; null if they cancel. The system's sound goes too where Windows
+/// can capture it and the person ticks the box for it, off by default:
+/// Windows' loopback captures everything played, the call's own voices
+/// included, which the others would then hear back.
+/** @returns {Promise<Electron.Streams | null>} */
+async function pickScreen(/** @type {BrowserWindow} */ owner, /** @type {boolean} */ audioRequested) {
+  const found = await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 320, height: 180 } });
+  const sound = audioRequested && process.platform === "win32";
+  const picker = new BrowserWindow({
+    parent: owner,
+    modal: true,
+    width: 760,
+    height: 560,
+    title: "Share your screen",
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(here, "picker", "preload.cjs"),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webviewTag: false,
+      navigateOnDragDrop: false,
+    },
+  });
+  /** @type {Electron.Streams | null} */
+  let picked = null;
+  picker.webContents.ipc.handle("sources", () => ({
+    sound,
+    sources: found
+      // The app's own windows would show the call inside itself.
+      .filter((s) => !BrowserWindow.getAllWindows().some((w) => w.getMediaSourceId() === s.id))
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.id.startsWith("screen:") ? "screen" : "window",
+        thumbnail: s.thumbnail.toDataURL(),
+      })),
+  }));
+  picker.webContents.ipc.handle("choose", (_event, /** @type {unknown} */ id, /** @type {unknown} */ withSound) => {
+    const source = found.find((s) => s.id === id);
+    if (source) picked = { video: source, ...(sound && withSound === true ? { audio: "loopback" } : {}) };
+    picker.close();
+  });
+  picker.once("ready-to-show", () => picker.show());
+  await picker.loadURL("comvoip://picker/index.html");
+  await new Promise((done) => picker.once("closed", () => done(undefined)));
+  return picked;
+}
+
+/// The mute key a call's page set (preload.cjs), held as a shortcut across
+/// the whole computer while the page is in a call.
+/** @type {{ accelerator: string, contents: Electron.WebContents } | null} */
+let muteKey = null;
+
+/// The pages already watched for leaving, so each is watched once.
+const watched = new WeakSet();
+
+function releaseMuteKey() {
+  if (muteKey) globalShortcut.unregister(muteKey.accelerator);
+  muteKey = null;
+}
+
+ipcMain.handle("mute-key", (event, /** @type {unknown} */ hotkey) => {
+  const origin = event.senderFrame?.origin;
+  if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
+  releaseMuteKey();
+  if (hotkey === null) return true;
+  const key = accelerator(hotkey);
+  if (!key) return false;
+  const contents = event.sender;
+  if (!globalShortcut.register(key, () => contents.isDestroyed() || contents.send("mute-key-pressed"))) return false;
+  muteKey = { accelerator: key, contents };
+  if (!watched.has(contents)) {
+    watched.add(contents);
+    contents.on("destroyed", () => muteKey?.contents === contents && releaseMuteKey());
+    contents.on("did-navigate", () => muteKey?.contents === contents && releaseMuteKey());
+  }
+  return true;
+});
 
 /// Shows `url` in the window, opening one if there is none (macOS keeps
 /// running without windows).
@@ -255,6 +382,7 @@ if (!app.requestSingleInstanceLock()) {
         webviewTag: false,
         navigateOnDragDrop: false,
         safeDialogs: true,
+        preload: path.join(here, "preload.cjs"),
       },
     });
     win.once("ready-to-show", () => win?.show());

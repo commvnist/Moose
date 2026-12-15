@@ -147,6 +147,39 @@ test.describe.serial("the desktop app", () => {
     expect(kinds).toEqual(["audio", "video"]);
   });
 
+  test("sharing a screen in a call asks in the app's picker, and shares nothing when the person cancels", async () => {
+    const { app, page } = owner;
+    const shared = page.evaluate(() =>
+      navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }).then(
+        () => "shared",
+        (e: Error) => e.name,
+      ),
+    );
+    const picker = await app.waitForEvent("window");
+    await expect(picker.getByRole("heading", { name: "Share your screen" })).toBeVisible();
+    // A virtual display offers no screen to capture, so picking one can't
+    // be played here.
+    // The picker closes as the click lands, which can end the click's own
+    // bookkeeping; its closing is what counts.
+    const closed = picker.waitForEvent("close");
+    await picker
+      .getByRole("button", { name: "Cancel" })
+      .click()
+      .catch(() => undefined);
+    await closed;
+    // As the website's picker closed: the app shows no error for it.
+    expect(await shared).toBe("AbortError");
+  });
+
+  test("the app's page sets and clears a mute key, and a key that types is refused", async () => {
+    const { page } = owner;
+    const set = (key: string | null) =>
+      page.evaluate((key) => (globalThis as unknown as { comvoipDesktop: { setMuteKey(k: string | null): Promise<boolean> } }).comvoipDesktop.setMuteKey(key), key);
+    expect(await set("KeyM")).toBe(false);
+    expect(await set("Ctrl+Shift+KeyM")).toBe(true);
+    expect(await set(null)).toBe(true);
+  });
+
   test("web links open in the browser and the app stays put", async () => {
     const { app, page } = owner;
     await page.evaluate(() => window.open("https://news.example/story"));

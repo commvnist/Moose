@@ -8,7 +8,7 @@ import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import AxeBuilder from "@axe-core/playwright";
-import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { test, expect, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { Encryption_Type, SignalResponse, type ParticipantInfo } from "@livekit/protocol";
 import { DOMAIN_B, LIVEKIT_API_PORT, LIVEKIT_PORT, PORT, PORT_B } from "../playwright.config";
 
@@ -1826,16 +1826,33 @@ test.describe.serial("a community from its setup link", () => {
     await expect(owner.getByRole("region", { name: "Video" }).getByText("You")).toBeVisible({ timeout: 30_000 });
     const adaOnCamera = erin.getByRole("region", { name: "Video" }).locator("figure", { hasText: "Ada" }).locator("video");
     await expect(adaOnCamera).toBeVisible({ timeout: 30_000 });
-    const playing = () =>
-      adaOnCamera.evaluate(async (video: HTMLVideoElement) => {
+    const playing = (video: Locator) => () =>
+      video.evaluate(async (video: HTMLVideoElement) => {
         const before = video.currentTime;
         await new Promise((done) => setTimeout(done, 500));
         return video.videoWidth > 0 && video.currentTime > before;
       });
-    await expect.poll(playing, { timeout: 30_000 }).toBe(true);
+    await expect.poll(playing(adaOnCamera), { timeout: 30_000 }).toBe(true);
     await screen(erin, "15-video");
     await owner.getByRole("button", { name: "Camera" }).click();
     await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
+
+    // Ada shares her screen with its sound, on the same terms as her
+    // camera: Erin sees it and hears it, and Ada sees what she shares.
+    const audible = () =>
+      erin.evaluate(() => [...document.querySelectorAll("audio")].filter((audio) => !audio.muted).length);
+    expect(await audible()).toBe(1);
+    const share = owner.getByRole("button", { name: "Share screen" });
+    await share.click();
+    await expect(share).toHaveAttribute("aria-pressed", "true");
+    await expect(owner.getByRole("region", { name: "Video" }).getByText("Your screen")).toBeVisible({ timeout: 30_000 });
+    const adaScreen = erin.getByRole("region", { name: "Video" }).locator("figure", { hasText: "Ada's screen" }).locator("video");
+    await expect.poll(playing(adaScreen), { timeout: 30_000 }).toBe(true);
+    await expect.poll(audible, { timeout: 30_000 }).toBe(2);
+    await screen(erin, "19-screen-share");
+    await share.click();
+    await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0, { timeout: 30_000 });
+    await expect.poll(audible, { timeout: 30_000 }).toBe(1);
 
     // The call server never holds a frame key: none of the keys either
     // browser gave LiveKit is anywhere in the LiveKit server's memory, as
@@ -1854,11 +1871,10 @@ test.describe.serial("a community from its setup link", () => {
     // played nothing of Ada's.
     unmark = true;
     await owner.getByRole("button", { name: "Camera" }).click();
+    await share.click();
     await expect(erin.getByRole("region", { name: "Call" })).toContainText("Someone in this call isn't encrypting what they send.", {
       timeout: 30_000,
     });
-    const audible = () =>
-      erin.evaluate(() => [...document.querySelectorAll("audio")].filter((audio) => !audio.muted).length);
     await expect.poll(audible, { timeout: 5_000 }).toBe(0);
     // Erin's browser still decrypts Ada's camera with the call's keys, so
     // a frame the server makes up, not sealed with them, would be dropped:
@@ -1875,13 +1891,18 @@ test.describe.serial("a community from its setup link", () => {
       });
     const before = await decoded();
     await expect.poll(async () => (await decoded()) - before, { timeout: 15_000 }).toBeGreaterThan(30);
+    // Ada's screen sound reaches Erin's page too, and stays as silent as
+    // her voice.
+    await expect.poll(() => erin.evaluate(() => document.querySelectorAll("audio").length), { timeout: 30_000 }).toBe(2);
     for (let i = 0; i < 10; i++) {
       await expect(erin.getByRole("region", { name: "Video" })).toHaveCount(0);
+      expect(await audible()).toBe(0);
       await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toHaveCount(0);
       await erin.waitForTimeout(500);
     }
     unmark = false;
     await owner.getByRole("button", { name: "Camera" }).click();
+    await share.click();
     await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "false");
 
     // Erin loses Connect, but a hostile server leaves her in the call's

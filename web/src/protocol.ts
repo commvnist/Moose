@@ -210,6 +210,7 @@ export interface Channel {
   canConnect: boolean;
   canSpeak: boolean;
   canVideo: boolean;
+  canShareScreen: boolean;
   /// Who the server says is in the channel's call.
   voice: { identity: string; device: string }[];
   /// When (Unix ms) its call was seen to begin, for a call that began
@@ -447,6 +448,7 @@ export interface ConversationCall {
   canConnect: boolean;
   canSpeak: boolean;
   canVideo: boolean;
+  canShareScreen: boolean;
 }
 
 /// A conversation as shown: one text channel among a few people.

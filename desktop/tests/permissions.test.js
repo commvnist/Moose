@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mayCheck, mayRequest } from "../src/permissions.js";
+import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "../src/permissions.js";
 
 const APP = new Set(["https://chat.example"]);
 const page = "https://chat.example/";
@@ -38,8 +38,34 @@ test("the frame asking decides, not the page around it", () => {
 test("the clipboard is open to every page, and nothing else to any", () => {
   assert.equal(mayRequest("clipboard-sanitized-write", { requestingUrl: "comvoip://setup/index.html" }, APP), true);
   assert.equal(mayCheck("clipboard-sanitized-write", "comvoip://setup", {}, APP), true);
-  for (const permission of ["display-capture", "geolocation", "notifications", "clipboard-read", "midi", "openExternal"]) {
+  for (const permission of ["geolocation", "notifications", "clipboard-read", "midi", "openExternal"]) {
     assert.equal(mayRequest(permission, { requestingUrl: page, securityOrigin: page }, APP), false, permission);
     assert.equal(mayCheck(permission, "https://chat.example", { securityOrigin: page }, APP), false, permission);
+  }
+});
+
+test("only the app's pages may share a screen", () => {
+  assert.equal(mayRequest("display-capture", { requestingUrl: page, securityOrigin: page }, APP), true);
+  assert.equal(mayCheck("display-capture", "https://chat.example", { securityOrigin: page }, APP), true);
+  assert.equal(mayCaptureScreen("https://chat.example", APP), true);
+  for (const url of ["https://other.example/", "comvoip://setup/index.html", "comvoip://picker/index.html", "not a url"]) {
+    assert.equal(mayRequest("display-capture", { requestingUrl: url, securityOrigin: url }, APP), false, url);
+    assert.equal(mayCheck("display-capture", url, { securityOrigin: url }, APP), false, url);
+    assert.equal(mayCaptureScreen(url, APP), false, url);
+  }
+});
+
+test("a page's mute key becomes a shortcut only if it can't take what the person types", () => {
+  assert.equal(accelerator("Ctrl+Shift+KeyM"), "Control+Shift+M");
+  assert.equal(accelerator("Ctrl+Digit1"), "Control+1");
+  assert.equal(accelerator("Ctrl+Alt+Meta+KeyS"), "Control+Alt+Super+S");
+  assert.equal(accelerator("Meta+KeyK"), "Super+K");
+  assert.equal(accelerator("F13"), "F13");
+  assert.equal(accelerator("Shift+F2"), "Shift+F2");
+  // A letter or digit types alone, with Shift, with Option (Alt) on macOS
+  // and with AltGr, which Windows reports as Ctrl+Alt; other keys aren't
+  // offered.
+  for (const hotkey of ["KeyM", "Shift+KeyM", "Digit1", "Alt+KeyE", "Alt+Digit2", "Ctrl+Alt+KeyS", "Alt+Shift+KeyE", "Space", "Ctrl+Space", "Shift+Ctrl+KeyM", "Ctrl+KeyM+KeyN", "F25", "ctrl+KeyM", "", null, 5]) {
+    assert.equal(accelerator(hotkey), null, String(hotkey));
   }
 });

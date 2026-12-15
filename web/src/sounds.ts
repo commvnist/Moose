@@ -2,7 +2,7 @@
 // sound files to load or license. Each is short and quiet, and the person
 // can turn them off (and the ring apart from them) in Settings.
 
-import { useSyncExternalStore } from "react";
+import { localSettings } from "./localSettings";
 
 export type Sound =
   | "messageIn"
@@ -23,58 +23,19 @@ export interface SoundSettings {
   ring: boolean;
 }
 
-const KEY = "comvoip.sounds";
 const DEFAULTS: SoundSettings = { effects: true, ring: true };
 
-function read(): SoundSettings {
-  try {
-    const saved = JSON.parse(localStorage.getItem(KEY) ?? "null") as Partial<SoundSettings> | null;
-    return {
-      effects: typeof saved?.effects === "boolean" ? saved.effects : DEFAULTS.effects,
-      ring: typeof saved?.ring === "boolean" ? saved.ring : DEFAULTS.ring,
-    };
-  } catch {
-    // Storage refused (a private window may) or a value not written here:
-    // the defaults stand.
-    return DEFAULTS;
-  }
-}
-
-let settings = read();
-const listeners = new Set<() => void>();
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  // Another tab of the app changed them.
-  const onStorage = (e: StorageEvent) => {
-    if (e.key !== KEY) return;
-    settings = read();
-    listener();
+const store = localSettings<SoundSettings>("comvoip.sounds", (saved) => {
+  const s = (saved ?? {}) as Partial<Record<keyof SoundSettings, unknown>>;
+  return {
+    effects: typeof s.effects === "boolean" ? s.effects : DEFAULTS.effects,
+    ring: typeof s.ring === "boolean" ? s.ring : DEFAULTS.ring,
   };
-  addEventListener("storage", onStorage);
-  return () => {
-    listeners.delete(listener);
-    removeEventListener("storage", onStorage);
-  };
-}
+});
 
-export function soundSettings(): SoundSettings {
-  return settings;
-}
-
-export function setSoundSettings(change: Partial<SoundSettings>) {
-  settings = { ...settings, ...change };
-  try {
-    localStorage.setItem(KEY, JSON.stringify(settings));
-  } catch {
-    // Kept for this page only.
-  }
-  for (const listener of listeners) listener();
-}
-
-export function useSoundSettings(): SoundSettings {
-  return useSyncExternalStore(subscribe, soundSettings);
-}
+export const soundSettings = store.get;
+export const setSoundSettings = store.set;
+export const useSoundSettings = store.use;
 
 let context: AudioContext | null = null;
 
@@ -149,7 +110,7 @@ const last = new Map<Sound, number>();
 /// Plays `sound` unless effects are off. A sound asked for again within
 /// 400 ms is dropped, so a burst of messages chimes once.
 export function play(sound: Sound) {
-  if (!settings.effects) return;
+  if (!soundSettings().effects) return;
   const now = performance.now();
   if (now - (last.get(sound) ?? -Infinity) < 400) return;
   last.set(sound, now);
@@ -169,7 +130,7 @@ export function startRing(): () => void {
   const out = ctx.createGain();
   out.connect(ctx.destination);
   const ring = () => {
-    if (!settings.ring) return;
+    if (!soundSettings().ring) return;
     const t = ctx.currentTime;
     [E5, G5, B5, G5].forEach((f, i) => note(ctx, t, f, i * 0.16, 0.55, 0.06, out));
     [E5, G5, B5, G5].forEach((f, i) => note(ctx, t, f, 0.9 + i * 0.16, 0.55, 0.045, out));
