@@ -261,6 +261,7 @@ async fn members_exchange_sealed_messages_and_a_kick_holds_messages_until_the_gr
             Change::Timeout(pb::Timeout {
                 member: carol.id().to_vec(),
                 until: now() + 600,
+                ..Default::default()
             }),
         )
         .await;

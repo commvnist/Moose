@@ -87,6 +87,11 @@ impl Permissions {
             | Self::SHARE_SCREEN.0,
     );
 
+    /// What a member the verification level holds back loses: anything
+    /// that puts their words or picture in front of others.
+    pub const UNVERIFIED_REVOKES: Permissions =
+        Permissions(Self::SEND_MESSAGES.0 | Self::SPEAK.0 | Self::VIDEO.0 | Self::SHARE_SCREEN.0);
+
     /// What a timed-out member loses.
     pub const TIMEOUT_REVOKES: Permissions =
         Permissions(Self::SEND_MESSAGES.0 | Self::CONNECT.0 | Self::SPEAK.0);
@@ -158,6 +163,8 @@ pub struct Evaluation {
     /// The member's own overwrite.
     pub member_overwrite: Overwrite,
     pub timed_out: bool,
+    /// Held back by the community's verification level.
+    pub unverified: bool,
 }
 
 /// The member's permissions at community level, before any channel.
@@ -192,6 +199,9 @@ pub fn in_channel(e: &Evaluation) -> Permissions {
     if e.timed_out {
         p = p.minus(Permissions::TIMEOUT_REVOKES);
     }
+    if e.unverified {
+        p = p.minus(Permissions::UNVERIFIED_REVOKES);
+    }
     p
 }
 
@@ -215,6 +225,7 @@ mod tests {
             role_overwrites: vec![],
             member_overwrite: Overwrite::default(),
             timed_out: false,
+            unverified: false,
         }
     }
 

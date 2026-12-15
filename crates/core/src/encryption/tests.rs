@@ -127,6 +127,7 @@ impl Log {
                 category: 0,
                 topic: String::new(),
                 position: 0,
+                ..Default::default()
             }),
         );
         *self.state.channels.keys().max().unwrap()
@@ -2117,6 +2118,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             category: 0,
             topic: String::new(),
             position: 0,
+            ..Default::default()
         }),
     );
     let staff = log.state.head_sequence;
@@ -2827,6 +2829,7 @@ fn voice_channel(log: &mut Log, owner: &Person) -> Id {
             category: 0,
             topic: String::new(),
             position: 0,
+            ..Default::default()
         }),
     );
     *log.state.channels.keys().max().unwrap()

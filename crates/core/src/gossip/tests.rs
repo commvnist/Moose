@@ -436,6 +436,7 @@ fn a_pause_applies_only_where_everyone_cannot_view() {
                 category: 0,
                 topic: String::new(),
                 position: 0,
+                ..Default::default()
             }),
         );
     }
@@ -584,6 +585,7 @@ fn a_group_conversation_pauses_even_where_everyone_may_view() {
             category: 0,
             topic: String::new(),
             position: 0,
+            ..Default::default()
         }),
     );
     let chat = *log.state.channels.keys().next().unwrap();

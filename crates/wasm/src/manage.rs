@@ -72,6 +72,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             category: action["category"].as_u64().unwrap_or(0),
             topic: optional_text(action, "topic").unwrap_or_default(),
             position: 0,
+            ..Default::default()
         }),
         "editChannel" => Change::EditChannel(pb::EditChannel {
             channel: number(action, "channel")?,
@@ -80,6 +81,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             category: action["category"].as_u64(),
             position: action["position"].as_i64(),
             synced_with_category: action["synced"].as_bool(),
+            ..Default::default()
         }),
         "deleteChannel" => Change::DeleteChannel(pb::DeleteChannel {
             channel: number(action, "channel")?,
@@ -147,6 +149,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "timeout" => Change::Timeout(pb::Timeout {
             member: member(action)?,
             until: number(action, "until")?,
+            ..Default::default()
         }),
         "setNickname" => Change::SetNickname(pb::SetNickname {
             member: member(action)?,
