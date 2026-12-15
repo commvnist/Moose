@@ -4526,6 +4526,11 @@ async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
     const first = rename(current);
     await adopt(first === null ? current : await storeDocument(saved.token, first, rename));
   }
+  // A newer profile replaces one a move handed over and hasn't stored yet.
+  if (saved.profileToMove) {
+    delete saved.profileToMove;
+    await persist();
+  }
   await storeProfile({ status, about, picture, pictureType: picture ? request.pictureType : null });
   push();
 }
@@ -4533,9 +4538,17 @@ async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
 /// Stores the profile a move handed over at the new home, once.
 async function moveProfile() {
   const kept = saved?.profileToMove;
-  if (!kept) return;
+  if (!kept || !saved) return;
   try {
-    await storeProfile({ ...kept, picture: kept.picture ? unb64(kept.picture) : null });
+    // One the new home already holds (saved on another device since) is
+    // newer: the handed-over one goes.
+    const held = await fetch(`/.well-known/comvoip/profile/${encodeURIComponent(homeName(saved))}`, {
+      cache: "no-store",
+    });
+    if (held.status !== 200 && held.status !== 404) throw new Error(`reading the profile answered ${held.status}`);
+    if (held.status === 404 && saved?.profileToMove === kept) {
+      await storeProfile({ ...kept, picture: kept.picture ? unb64(kept.picture) : null });
+    }
   } catch (error) {
     console.warn("comvoip: the profile didn't move yet:", error);
     return;
