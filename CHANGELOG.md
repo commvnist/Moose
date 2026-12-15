@@ -42,11 +42,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   message or group, or on a server set to "All messages", wakes the
   closed app like a new message. For the same reason a reaction or edit
   counts as a message under slow mode, and one on a thread reply counts
-  in the thread's reply total. Automod judges an edit's new text: an edit
-  a rule matches hides the message until someone shows it, and a forum
+  in the thread's reply total, moves the thread up as recent activity,
+  and keeps its first post under message retention like a reply. A
+  pinned message older than the messages loaded shows as first written
+  until its edits load. Automod judges an edit's new text: an edit a
+  rule matches hides the message until someone shows it, and a forum
   post's title stays judged whatever an edit says. Reporting an edited
-  message reports its new text, and a moderator deleting it deletes the
-  message too.
+  message reports its new text; a moderator deleting it from the report
+  deletes the message too when their device has it loaded, and otherwise
+  says so.
 - **Formatted messages.** Messages show `**bold**`, `*italic*`,
   `__underline__`, `~~strike~~`, `||spoilers||`, `` `code` ``, code
   blocks, quotes, lists and headings, and web addresses become links that

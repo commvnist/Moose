@@ -5222,9 +5222,18 @@ test("moderators set automod and slow mode, members report a message, and modera
     await expect(ben.getByText(/Slow mode: you can send again in \d+ seconds\./)).toBeVisible();
     await expect(ben.getByRole("button", { name: "Send" })).toBeDisabled();
 
-    // Ben reports a message of Ada's; she sees it as she wrote it, and closes it.
-    await send(ada, "buy my seeds at seeds.example");
-    const said = log(ben).locator(".message", { hasText: "buy my seeds" });
+    // Ben reports a message of Ada's that she edited; she sees the edit as
+    // she wrote it, and deleting it from the report deletes the message.
+    await send(ada, "buy my seeds");
+    const adaBox = ada.getByRole("textbox", { name: "Message #general" });
+    await expect(log(ada).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
+    await expect(ada.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await adaBox.press("ArrowUp");
+    await expect(adaBox).toHaveValue("buy my seeds");
+    await adaBox.fill("buy my seeds at seeds.example");
+    await adaBox.press("Enter");
+    const said = log(ben).locator(".message", { hasText: "buy my seeds at seeds.example" });
+    await expect(said.getByText("(edited)")).toBeVisible({ timeout: 30_000 });
     await said.hover();
     await said.getByRole("button", { name: "Report message" }).click();
     const dialog = ben.getByRole("dialog", { name: "Report message" });
@@ -5239,10 +5248,50 @@ test("moderators set automod and slow mode, members report a message, and modera
     const reports = ada.getByRole("dialog", { name: "Reports" });
     await expect(reports.getByText("buy my seeds at seeds.example")).toBeVisible();
     await expect(reports.getByText("posted in every channel")).toBeVisible();
+    await expect(reports.getByText("This is an edit: deleting it deletes the message it changed too.")).toBeVisible();
     await screen(ada, "reports");
-    await reports.getByRole("button", { name: "Close report" }).click();
+    ada.once("dialog", (d) => d.accept());
+    await reports.getByRole("button", { name: "Delete message" }).click();
+    await expect(log(ben).getByText("buy my seeds")).toHaveCount(0, { timeout: 30_000 });
+    // Deleting the message closed its report.
+    await reports.getByRole("button", { name: "Close", exact: true }).click();
+    await ada.getByRole("button", { name: /^Reports/ }).click();
     await expect(reports.getByText("No open reports.")).toBeVisible({ timeout: 30_000 });
     await reports.getByRole("button", { name: "Close", exact: true }).click();
+
+    // A forum post a rule added later holds by its title stays held after
+    // its author edits only the body.
+    await ada.getByRole("button", { name: "Create channel", exact: true }).click();
+    await ada.getByRole("radio", { name: "Forum" }).check();
+    await ada.getByLabel("Channel name").fill("ideas");
+    await ada.getByRole("button", { name: "Create channel" }).last().click();
+    const forum = (page: Page) => page.getByRole("button", { name: /^ideas \(forum\)(\W+unread)?$/ });
+    const posts = (page: Page) => page.getByRole("list", { name: "Posts in ideas" });
+    await forum(ben).click({ timeout: 30_000 });
+    await ben.getByRole("textbox", { name: "Post title" }).fill("Seed swap");
+    await ben.getByRole("textbox", { name: "New post" }).fill("bring yours");
+    await ben.getByRole("textbox", { name: "New post" }).press("Enter");
+    await expect(posts(ben).getByRole("button", { name: /Seed swap/ })).toBeVisible({ timeout: 30_000 });
+    await ada.getByRole("button", { name: "Community settings" }).click();
+    await ada.getByRole("tab", { name: "Moderation" }).click();
+    await ada.getByLabel("Rule name").fill("No swaps");
+    await ada.getByLabel("Words and phrases, one per line").fill("swap");
+    await ada.getByRole("button", { name: "Add rule" }).click();
+    await ada.getByRole("button", { name: "Close" }).click();
+    await expect(posts(ben).getByText("Hidden post")).toBeVisible({ timeout: 30_000 });
+    await posts(ben).getByRole("button", { name: /Hidden post/ }).click();
+    const reply = ben.getByRole("textbox", { name: "Reply in thread" });
+    await reply.press("ArrowUp");
+    await expect(reply).toHaveValue("bring yours");
+    await reply.fill("bring your seeds");
+    await reply.press("Enter");
+    await forum(ada).click();
+    await expect(posts(ada).getByText("bring your seeds")).toBeVisible({ timeout: 30_000 });
+    await ben.reload();
+    await forum(ben).click({ timeout: 60_000 });
+    await expect(posts(ben).getByText("Hidden post")).toBeVisible({ timeout: 30_000 });
+    await expect(posts(ben).getByText("Seed swap")).toHaveCount(0);
+    for (const page of [ada, ben]) await page.getByRole("button", { name: "general", exact: true }).click();
 
     // A rule added later hides Ben's earlier message once opened again, and
     // only a moderator may show it. A 10-minute wait holds Ben back, who

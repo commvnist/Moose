@@ -4428,7 +4428,7 @@ function ReportItem({
         <p className="muted">
           {edited
             ? "This is an edit: deleting it deletes the message it changed too."
-            : "This is an edit of a message not loaded on this device: deleting it leaves that message. Open the channel to delete it too."}
+            : "This is an edit of a message not loaded on this device: deleting it leaves that message. Open the channel or thread it was sent in to delete that too."}
         </p>
       )}
       {report.comment && <p>“{report.comment}”</p>}
