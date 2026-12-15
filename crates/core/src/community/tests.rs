@@ -137,6 +137,7 @@ fn set_roles(member: &Person, roles: &[Id]) -> PbChange {
 
 fn channel(name: &str, category: Id) -> PbChange {
     PbChange::CreateChannel(pb::CreateChannel {
+        forum: false,
         kind: pb::ChannelKind::Text as i32,
         name: name.into(),
         category,

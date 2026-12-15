@@ -1704,7 +1704,7 @@ impl Group {
     /// Opens a stored message sealed at any epoch this device holds the key
     /// of, as history.
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
-        let id: [u8; 32] = Sha256::digest(envelope).into();
+        let id = envelope_hash(envelope);
         let (envelope, channel, plaintext) = self.decrypt(envelope)?;
         let checked = verify_sealed(&plaintext)?;
         // The signature covers the group and epoch, so a member cannot
@@ -2234,6 +2234,13 @@ fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
     key
 }
 
+/// The SHA-256 of an envelope's bytes as stored: what a thread's
+/// replies and a pin list name a message by, beside its server id, so a
+/// server answering the id with another envelope is caught.
+pub fn envelope_hash(envelope: &[u8]) -> [u8; 32] {
+    Sha256::digest(envelope).into()
+}
+
 fn envelope_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
     let mut aad = ENVELOPE_CONTEXT.to_vec();
     aad.extend_from_slice(group_id);
@@ -2389,6 +2396,9 @@ pub fn benchmark(
 fn text_content(body: &str) -> pb::Content {
     pb::Content {
         kind: Some(pb::content::Kind::Text(pb::Text {
+            thread: 0,
+            thread_hash: vec![],
+            title: String::new(),
             body: body.into(),
             reply_to: vec![],
             attachments: vec![],

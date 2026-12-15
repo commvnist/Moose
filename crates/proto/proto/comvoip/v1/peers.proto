@@ -101,6 +101,8 @@ message PeerMessage {
   uint64 server_time = 6;
   bool control = 7;
   bytes send_id = 8;        // empty when the sender chose none
+  uint64 thread = 50;       // the thread's root id, 0 for none (SendMessage.thread)
+  bool pins = 51;           // a pin list (SendMessage.pins)
 }
 
 // GET /v1/peer/spaces/{space}/message-ids?after={id}: the ids of the

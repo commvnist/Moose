@@ -916,6 +916,71 @@ test.describe.serial("a community from its setup link", () => {
     await screen(page, "4b-used-setup-link");
   });
 
+  test("members pin a message, reply in its thread and post in a forum, and a reply stays in its thread after a reload", async () => {
+    // The owner may manage messages and pins one; Erin sees the pin.
+    await send(owner, "the reading list is up");
+    const listed = log(owner).locator(".message", { hasText: "the reading list is up" });
+    await expect(listed).toBeVisible({ timeout: 30_000 });
+    await listed.getByRole("button", { name: "Pin message" }).click();
+    await expect(erin.getByRole("button", { name: "Pinned messages 1" })).toBeVisible({ timeout: 30_000 });
+    await erin.getByRole("button", { name: "Pinned messages 1" }).click();
+    const pins = erin.getByRole("dialog", { name: "Pinned in #general" });
+    await expect(pins.getByText("the reading list is up")).toBeVisible();
+    await screen(erin, "3d-pins");
+    await pins.getByRole("button", { name: "Close" }).click();
+
+    // Erin replies in its thread: the reply shows there, and the channel
+    // shows only how many replies it has.
+    await log(erin).locator(".message", { hasText: "the reading list is up" }).getByRole("button", { name: "Reply in thread" }).click();
+    const reply = erin.getByRole("textbox", { name: "Reply in thread" });
+    await reply.fill("can we add a mystery?");
+    await reply.press("Enter");
+    await expect(log(erin).getByText("can we add a mystery?")).toBeVisible({ timeout: 30_000 });
+    await expect(erin.locator(".message.pending")).toHaveCount(0);
+    await screen(erin, "3e-thread");
+    await erin.getByRole("button", { name: "Back to #general" }).click();
+    await expect(log(erin).getByRole("button", { name: "1 reply" })).toBeVisible();
+    await expect(log(erin).getByText("can we add a mystery?")).toHaveCount(0);
+    await expect(log(owner).getByRole("button", { name: "1 reply" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(owner).getByText("can we add a mystery?")).toHaveCount(0);
+    await log(owner).getByRole("button", { name: "1 reply" }).click();
+    await expect(log(owner).getByText("can we add a mystery?")).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "Back to #general" }).click();
+
+    // After a reload the reply is still in its thread, not the channel,
+    // and the pin is still there.
+    await erin.reload();
+    await expect(log(erin).getByText("the reading list is up")).toBeVisible({ timeout: 30_000 });
+    await expect(log(erin).getByRole("button", { name: "1 reply" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(erin).getByText("can we add a mystery?")).toHaveCount(0);
+    await expect(erin.getByRole("button", { name: "Pinned messages 1" })).toBeVisible({ timeout: 30_000 });
+
+    // A forum: each post has a title and its own thread.
+    await owner.getByRole("button", { name: "Create channel", exact: true }).click();
+    await owner.getByRole("radio", { name: "Forum" }).check();
+    await owner.getByLabel("Channel name").fill("ideas");
+    await owner.getByRole("button", { name: "Create channel" }).last().click();
+    const forum = (page: Page) => page.getByRole("button", { name: /^ideas \(forum\)(\W+unread)?$/ });
+    await expect(forum(erin)).toBeVisible({ timeout: 30_000 });
+    await forum(erin).click();
+    await erin.getByRole("textbox", { name: "Post title" }).fill("Meet in the park");
+    await erin.getByRole("textbox", { name: "New post" }).fill("on sunny days, at least");
+    await erin.getByRole("textbox", { name: "New post" }).press("Enter");
+    const posts = (page: Page) => page.getByRole("list", { name: "Posts in ideas" });
+    await expect(posts(erin).getByRole("button", { name: /Meet in the park/ })).toBeVisible({ timeout: 30_000 });
+    await screen(erin, "3f-forum");
+    await forum(owner).click();
+    await posts(owner).getByRole("button", { name: /Meet in the park/ }).click();
+    await expect(owner.getByRole("heading", { name: "Meet in the park" })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("textbox", { name: "Reply in thread" }).fill("yes please");
+    await owner.getByRole("textbox", { name: "Reply in thread" }).press("Enter");
+    await expect(posts(erin).getByRole("button", { name: /Meet in the park.*1 reply/ })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "Back to #ideas" }).click();
+    for (const page of [owner, erin]) {
+      await page.getByRole("button", { name: "general", exact: true }).click();
+    }
+  });
+
   test("the owner arranges channels and roles, makes a channel private and removes a member, all from the app", async () => {
     // A category with a channel in it.
     await owner.getByRole("button", { name: "Create category" }).click();

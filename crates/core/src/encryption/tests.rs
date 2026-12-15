@@ -122,6 +122,7 @@ impl Log {
         self.by(
             owner,
             Change::CreateChannel(pb::CreateChannel {
+                forum: false,
                 kind: pb::ChannelKind::Text as i32,
                 name: "general".into(),
                 category: 0,
@@ -141,6 +142,9 @@ impl Log {
 fn text(body: &str) -> pb::Content {
     pb::Content {
         kind: Some(pb::content::Kind::Text(pb::Text {
+            thread: 0,
+            thread_hash: vec![],
+            title: String::new(),
             body: body.into(),
             reply_to: vec![],
             attachments: vec![],
@@ -2113,6 +2117,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         &mut tracker,
         &owner,
         Change::CreateChannel(pb::CreateChannel {
+            forum: false,
             kind: pb::ChannelKind::Text as i32,
             name: "staff".into(),
             category: 0,
@@ -2824,6 +2829,7 @@ fn voice_channel(log: &mut Log, owner: &Person) -> Id {
     log.by(
         owner,
         Change::CreateChannel(pb::CreateChannel {
+            forum: false,
             kind: pb::ChannelKind::Voice as i32,
             name: "lounge".into(),
             category: 0,

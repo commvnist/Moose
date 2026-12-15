@@ -259,13 +259,14 @@ export function CreateChannel({
   onClose: () => void;
 }) {
   const [name, setName] = useState("");
-  const [voice, setVoice] = useState(false);
+  const [kind, setKind] = useState<"text" | "forum" | "voice">("text");
+  const voice = kind === "voice";
   const [inside, setInside] = useState<number | null>(category);
   const clean = channelName(name, voice);
   async function submit(e: FormEvent) {
     e.preventDefault();
     if (!clean) return;
-    await act(client, { kind: "createChannel", name: clean, voice, category: inside ?? undefined });
+    await act(client, { kind: "createChannel", name: clean, voice, forum: kind === "forum", category: inside ?? undefined });
     onClose();
   }
   return (
@@ -274,10 +275,13 @@ export function CreateChannel({
         <fieldset className="choice">
           <legend>Type</legend>
           <label>
-            <input type="radio" name="kind" checked={!voice} onChange={() => setVoice(false)} /> Text
+            <input type="radio" name="kind" checked={kind === "text"} onChange={() => setKind("text")} /> Text
           </label>
           <label>
-            <input type="radio" name="kind" checked={voice} onChange={() => setVoice(true)} /> Voice
+            <input type="radio" name="kind" checked={kind === "forum"} onChange={() => setKind("forum")} /> Forum
+          </label>
+          <label>
+            <input type="radio" name="kind" checked={voice} onChange={() => setKind("voice")} /> Voice
           </label>
         </fieldset>
         <label>

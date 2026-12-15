@@ -240,6 +240,9 @@ async fn a_replica_serves_history_after_its_hub_stops() {
     assert_eq!(at_b_bob.entries().await.unwrap(), log);
     let reply = at_b_bob
         .request(Request::GetHistory(pb::GetHistory {
+            ids: vec![],
+            pins: false,
+            thread: 0,
             channel: chat.channel,
             before: 0,
             limit: 0,

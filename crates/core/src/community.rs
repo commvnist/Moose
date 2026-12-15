@@ -155,6 +155,9 @@ pub struct Channel {
     pub topic: String,
     pub category: Option<Id>,
     pub position: i64,
+    /// A text channel shown as a forum: its top-level messages are posts
+    /// with titles, each with its replies as its thread.
+    pub forum: bool,
     /// When true, the channel uses its category's overwrites.
     pub synced: bool,
     pub overwrites: BTreeMap<Subject, Overwrite>,
@@ -945,6 +948,7 @@ impl Community {
                 self.channels.insert(
                     cx.sequence,
                     Channel {
+                        forum: c.forum && kind == ChannelKind::Text,
                         kind,
                         name: c.name,
                         topic: c.topic,

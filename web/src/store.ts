@@ -1250,6 +1250,8 @@ export interface SearchHit {
   sender: string;
   serverTime: number;
   text: string;
+  /// A forum post's title; empty for none. Automod judges it too.
+  title: string;
   /// The names of the files it carries.
   files: string[];
 }
@@ -1451,6 +1453,7 @@ class SearchIndex {
           sender: m.sender,
           serverTime: m.serverTime,
           text: m.text,
+          title: m.title ?? "",
           files: m.attachments.map((a) => a.name),
         });
       }

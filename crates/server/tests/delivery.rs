@@ -12,6 +12,9 @@ use common::*;
 fn text(body: &str) -> pb::Content {
     pb::Content {
         kind: Some(pb::content::Kind::Text(pb::Text {
+            thread: 0,
+            thread_hash: vec![],
+            title: String::new(),
             body: body.into(),
             reply_to: vec![],
             attachments: vec![],
@@ -100,6 +103,8 @@ impl Client {
         control: bool,
     ) -> Result<u64, pb::Error> {
         let request = Request::SendMessage(pb::SendMessage {
+            pins: false,
+            thread: 0,
             channel,
             epoch,
             envelope,
@@ -123,6 +128,8 @@ impl Client {
         send_id: Vec<u8>,
     ) -> Result<pb::MessageAccepted, pb::Error> {
         let request = Request::SendMessage(pb::SendMessage {
+            pins: false,
+            thread: 0,
             channel,
             epoch,
             envelope,
@@ -153,6 +160,9 @@ impl Client {
 
     async fn history(&mut self, channel: u64) -> Result<Vec<pb::StoredMessage>, pb::Error> {
         let request = Request::GetHistory(pb::GetHistory {
+            ids: vec![],
+            pins: false,
+            thread: 0,
             channel,
             before: 0,
             limit: 0,
@@ -1600,6 +1610,8 @@ impl Client {
         files: Vec<Vec<u8>>,
     ) -> Result<u64, pb::Error> {
         self.request(Request::SendMessage(pb::SendMessage {
+            pins: false,
+            thread: 0,
             channel,
             epoch,
             envelope: vec![0xAB; 64],
@@ -3161,4 +3173,491 @@ async fn a_welcome_for_a_channel_shown_now_is_served_while_other_welcomes_wait()
     drop(held);
     let answered = response(&mut first).await;
     assert_eq!(answered.request_id, 9_999);
+}
+
+// -- Threads and pin lists ----------------------------------------------------
+
+impl Client {
+    /// Sends a placeholder text (the server reads none) with `thread`,
+    /// `pins` and `control` as given.
+    async fn send_placed(
+        &mut self,
+        channel: u64,
+        epoch: u64,
+        envelope: Vec<u8>,
+        thread: u64,
+        pins: bool,
+        control: bool,
+    ) -> Result<u64, pb::Error> {
+        self.request(Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope,
+            control,
+            send_id: vec![],
+            attachments: vec![],
+            thread,
+            pins,
+            wake: None,
+        }))
+        .await
+        .map(|r| match r {
+            Reply::MessageAccepted(m) => m.id,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+
+    async fn history_of(&mut self, h: pb::GetHistory) -> Result<Vec<pb::StoredMessage>, pb::Error> {
+        self.request(Request::GetHistory(h)).await.map(|r| match r {
+            Reply::Messages(m) => m.messages,
+            other => panic!("unexpected reply {other:?}"),
+        })
+    }
+}
+
+fn ids(messages: &[pb::StoredMessage]) -> Vec<u64> {
+    messages.iter().map(|m| m.id).collect()
+}
+
+/// Bob joins as a plain member and is added to `channel`'s group.
+async fn bob_in_channel(
+    server: &TestServer,
+    owner: &Person,
+    client: &mut Client,
+    me: &Device,
+    group: &mut Group,
+    channel: u64,
+) -> Client {
+    client.submit_change(&owner.identity, invite(b"bob")).await;
+    let bob = Person::new();
+    let (mut bob_client, _) = Client::login(server, &bob).await;
+    let entry = bob_client.entry(&bob.identity, join(&bob, b"bob")).await;
+    bob_client.submit(entry).await.unwrap();
+    bob_client
+        .publish_packages(vec![device(&bob).key_package().unwrap()])
+        .await
+        .unwrap();
+    let entries = client.entries().await.unwrap();
+    let head = entries.len() as u64 - 1;
+    let package = client.claim_package(&bob.device.public()).await.unwrap();
+    commit_to(
+        client,
+        me,
+        group,
+        channel,
+        &readers_at(&entries, channel, head),
+        &[(bob.device.public(), package)].into(),
+    )
+    .await;
+    bob_client
+}
+
+#[tokio::test]
+async fn a_thread_and_the_pin_lists_list_apart_from_the_channel_with_reply_counts() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let root = client.send(channel, epoch, vec![1; 32]).await.unwrap();
+    let quiet = client.send(channel, epoch, vec![2; 32]).await.unwrap();
+    let first = client
+        .send_placed(channel, epoch, vec![3; 32], root, false, false)
+        .await
+        .unwrap();
+    let second = client
+        .send_placed(channel, epoch, vec![4; 32], root, false, false)
+        .await
+        .unwrap();
+    let pins = client
+        .send_placed(channel, epoch, vec![5; 32], 0, true, false)
+        .await
+        .unwrap();
+    let get = |thread: u64, pins: bool, ids: Vec<u64>| pb::GetHistory {
+        channel,
+        thread,
+        pins,
+        ids,
+        ..Default::default()
+    };
+
+    // The channel itself: neither the replies nor the pin list, and the
+    // root counts its replies.
+    let top = client.history_of(get(0, false, vec![])).await.unwrap();
+    let top: Vec<_> = top.into_iter().filter(|m| !m.control).collect();
+    assert_eq!(ids(&top), [quiet, root]);
+    let listed_root = &top[1];
+    assert_eq!(listed_root.replies, 2);
+    let last: i64 = sqlx::query_scalar("SELECT server_time FROM messages WHERE id = $1")
+        .bind(second as i64)
+        .fetch_one(&_server.pool)
+        .await
+        .unwrap();
+    assert_eq!(listed_root.last_reply_at, last as u64);
+    assert_eq!((top[0].replies, top[0].last_reply_at), (0, 0));
+
+    // The thread: its replies alone, marked with it.
+    let thread = client.history_of(get(root, false, vec![])).await.unwrap();
+    assert_eq!(ids(&thread), [second, first]);
+    assert!(thread.iter().all(|m| m.thread == root && !m.pins));
+
+    // The pin lists alone, whatever thread is named, paged by `before`.
+    let listed = client.history_of(get(root, true, vec![])).await.unwrap();
+    assert_eq!(ids(&listed), [pins]);
+    assert!(listed[0].pins);
+    let older = client
+        .history_of(pb::GetHistory {
+            before: pins,
+            ..get(0, true, vec![])
+        })
+        .await
+        .unwrap();
+    assert!(older.is_empty());
+
+    // By id, whatever the thread, other filters ignored.
+    let fetched = client
+        .history_of(get(0, true, vec![first, root, 999_999]))
+        .await
+        .unwrap();
+    assert_eq!(ids(&fetched), [first, root]);
+    let err = client
+        .history_of(get(0, false, (1..=51).collect()))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+}
+
+#[tokio::test]
+async fn a_thread_roots_only_on_a_top_level_text_of_its_channel_and_pins_need_manage_messages() {
+    let (server, owner, mut client) = founded_per_channel().await;
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut client).await;
+    let mut bob = bob_in_channel(&server, &owner, &mut client, &me, &mut group, channel).await;
+    let (other, _, other_group, _) = {
+        let other = client
+            .submit_change(
+                &owner.identity,
+                Change::CreateChannel(pb::CreateChannel {
+                    name: "other".into(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let entries = client.entries().await.unwrap();
+        let founding = readers_at(&entries, other, 0).head;
+        let mut g = me.create_group(other, 0, founding).unwrap();
+        let readers = readers_at(&entries, other, other);
+        commit_to(
+            &mut client,
+            &me,
+            &mut g,
+            other,
+            &readers,
+            &Default::default(),
+        )
+        .await;
+        (other, (), g, ())
+    };
+    let epoch = group.epoch();
+    let root = client.send(channel, epoch, vec![1; 32]).await.unwrap();
+    let reply = client
+        .send_placed(channel, epoch, vec![2; 32], root, false, false)
+        .await
+        .unwrap();
+    let pins = client
+        .send_placed(channel, epoch, vec![3; 32], 0, true, false)
+        .await
+        .unwrap();
+    let control = client
+        .send_as(channel, epoch, vec![4; 32], true)
+        .await
+        .unwrap();
+    let elsewhere = client
+        .send(other, other_group.epoch(), vec![5; 32])
+        .await
+        .unwrap();
+    let before = client
+        .history_of(pb::GetHistory {
+            channel,
+            thread: root,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .len();
+
+    for (what, thread) in [
+        ("a reply", reply),
+        ("a pin list", pins),
+        ("a control message", control),
+        ("another channel's", elsewhere),
+        ("no message", 999_999),
+    ] {
+        let err = bob
+            .send_placed(channel, epoch, vec![6; 32], thread, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::NotFound, "{what}");
+    }
+    for (what, thread, pins, control) in [
+        ("thread and control", root, false, true),
+        ("pins and control", 0, true, true),
+        ("pins in a thread", root, true, false),
+    ] {
+        let err = client
+            .send_placed(channel, epoch, vec![6; 32], thread, pins, control)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed, "{what}");
+    }
+    let err = client
+        .request(Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![6; 32],
+            attachments: vec![vec![1; 16]],
+            pins: true,
+            ..Default::default()
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed, "pins with files");
+    let thread = client
+        .history_of(pb::GetHistory {
+            channel,
+            thread: root,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(thread.len(), before, "refused replies store nothing");
+
+    // Bob may reply in a thread, but not send a pin list until he may
+    // manage messages.
+    bob.send_placed(channel, epoch, vec![7; 32], root, false, false)
+        .await
+        .unwrap();
+    let err = bob
+        .send_placed(channel, epoch, vec![8; 32], 0, true, false)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    client
+        .submit_change(
+            &owner.identity,
+            Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(channel)),
+                subject: Some(pb::set_overwrite::Subject::Role(
+                    comvoip_core::community::EVERYONE,
+                )),
+                allow: comvoip_core::permissions::Permissions::MANAGE_MESSAGES.0,
+                deny: 0,
+            }),
+        )
+        .await;
+    bob.send_placed(channel, epoch, vec![8; 32], 0, true, false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn threads_and_pin_lists_are_refused_in_a_conversation() {
+    let (server, owner, mut client) = founded().await;
+    make_home_account(&server, &owner, "owner").await;
+    let space = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    client.open_space(space).await.unwrap();
+    client
+        .submit(found_conversation(&owner, pb::SpaceKind::Group))
+        .await
+        .unwrap();
+    for (thread, pins) in [(1, false), (0, true)] {
+        let err = client
+            .send_placed(1, 0, vec![1; 32], thread, pins, false)
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_root_deletes_its_thread_and_retention_keeps_a_root_while_its_thread_is_recent()
+{
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let doomed = client.send(channel, epoch, vec![1; 32]).await.unwrap();
+    let doomed_reply = client
+        .send_placed(channel, epoch, vec![2; 32], doomed, false, false)
+        .await
+        .unwrap();
+    let kept = client.send(channel, epoch, vec![3; 32]).await.unwrap();
+    let kept_reply = client
+        .send_placed(channel, epoch, vec![4; 32], kept, false, false)
+        .await
+        .unwrap();
+    client
+        .submit_change(
+            &owner.identity,
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel,
+                message_id: doomed.to_be_bytes().to_vec(),
+            }),
+        )
+        .await;
+    let left: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM messages WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![
+                doomed as i64,
+                doomed_reply as i64,
+                kept as i64,
+                kept_reply as i64,
+            ])
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, [kept as i64, kept_reply as i64]);
+
+    // A day's retention: the old root stays while its reply is recent; an
+    // old root whose replies are old goes with them.
+    let old_root = client.send(channel, epoch, vec![5; 32]).await.unwrap();
+    let old_reply = client
+        .send_placed(channel, epoch, vec![6; 32], old_root, false, false)
+        .await
+        .unwrap();
+    client
+        .submit_change(
+            &owner.identity,
+            Change::SetCommunity(pb::SetCommunity {
+                retention_days: Some(1),
+                ..Default::default()
+            }),
+        )
+        .await;
+    sqlx::query("UPDATE messages SET server_time = server_time - 2 * 86400 WHERE id = ANY($1)")
+        .bind(vec![kept as i64, old_root as i64, old_reply as i64])
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server
+        .app
+        .delivery
+        .expire(&server.app.community)
+        .await
+        .unwrap();
+    let left: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM messages WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![
+                kept as i64,
+                kept_reply as i64,
+                old_root as i64,
+                old_reply as i64,
+            ])
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, [kept as i64, kept_reply as i64]);
+}
+
+#[tokio::test]
+async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let root = client
+        .send(channel, group.epoch(), vec![1; 32])
+        .await
+        .unwrap();
+    // A reply being stored: it holds its root as the server's send does,
+    // and commits only once the deletion is waiting on that root.
+    let mut reply = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM messages WHERE id = $1 FOR SHARE")
+        .bind(root as i64)
+        .execute(&mut *reply)
+        .await
+        .unwrap();
+    let store_reply = async {
+        let mut waited = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE '%FROM messages%'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            waited += 1;
+            assert!(waited < 500, "the deletion never waited on the root");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query(
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, thread)
+             SELECT space, channel, sender_device, epoch, envelope, server_time, id
+             FROM messages WHERE id = $1",
+        )
+        .bind(root as i64)
+        .execute(&mut *reply)
+        .await
+        .unwrap();
+        reply.commit().await.unwrap();
+    };
+    let delete = client.submit_change(
+        &owner.identity,
+        Change::DeleteMessage(pb::DeleteMessage {
+            channel,
+            message_id: root.to_be_bytes().to_vec(),
+        }),
+    );
+    tokio::join!(delete, store_reply);
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 OR thread = $1")
+            .bind(root as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_reply_sent_while_its_root_is_being_deleted_waits_and_is_refused() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let root = client
+        .send(channel, group.epoch(), vec![1; 32])
+        .await
+        .unwrap();
+    // A deletion under way: the root is locked and deleted, not yet
+    // committed, while the reply is sent.
+    let mut deletion = server.pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM messages WHERE id = $1")
+        .bind(root as i64)
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    let commit_once_waited_on = async {
+        let mut waited = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE '%FROM messages%'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            waited += 1;
+            assert!(waited < 500, "the reply never waited on its root");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        deletion.commit().await.unwrap();
+    };
+    let (sent, ()) = tokio::join!(
+        client.send_placed(channel, group.epoch(), vec![2; 32], root, false, false),
+        commit_once_waited_on,
+    );
+    assert_eq!(code(&sent.unwrap_err()), ErrorCode::NotFound);
+    let replies: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE thread = $1")
+        .bind(root as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(replies, 0);
 }
