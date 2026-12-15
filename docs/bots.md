@@ -1,0 +1,107 @@
+# Bots and webhooks
+
+A community can have **bots**, programs that read and post in the channels
+its admins pick, and **webhooks**, URLs other services post messages to.
+Both keep the community end-to-end encrypted: a bot is a member with keys
+of its own, kept on the machine that runs it, and a webhook's posts are
+encrypted by a member's app or a bot before anyone reads them in the app.
+
+Your server's operator turns both on with `COMVOIP_BOTS=true`
+([self-hosting.md](self-hosting.md#bots-and-webhooks)); until then the
+settings below are refused.
+
+## What a bot can and can't do
+
+- It reads and sends only in the channels an admin grants it, whatever its
+  roles. It can be granted View Channel, Send Messages, Read Message
+  History, Attach Files and Embed Links there, and only what the admin
+  adding it holds in that channel.
+- It holds no other permission: it can't manage the community, invite,
+  kick, delete messages or join calls, direct messages or group
+  conversations.
+- Everyone sees it is a bot: its messages carry a Bot badge, and each
+  channel's header lists the bots that can read it.
+- Commands typed for it (`/weather paris`) are sealed to the bot: other
+  members see that a command was used for it, not which or its arguments.
+- Adding, changing and removing a bot are signed entries in the
+  community's log, listed in the audit log. A removed bot stops reading at
+  once and can't come back as a person.
+
+## Running a bot
+
+Build the `comvoip-bot` program from this repository (`cargo build
+--release -p comvoip-bot`; it is `target/release/comvoip-bot`), then:
+
+```sh
+comvoip-bot init --name Weather          # its keys, in ./comvoip-bot
+comvoip-bot card --command "weather: Today's forecast"
+```
+
+`card` prints a code. In the community, an admin with Manage Server opens
+**Community settings > Bots**, pastes the code, presses **Read card**,
+picks the channels and presses **Add** with the bot's name. Then run it:
+
+```sh
+comvoip-bot run --server chat.example.com
+```
+
+It prints each message and command in its channels. The `./comvoip-bot`
+folder holds the bot's private keys and encryption state, readable only by
+you: back it up, and don't share it. It is saved before the bot sends
+anything that changes it, so the bot can be stopped at any moment.
+
+The bot hands on what is said in a channel from when it first reads
+there. Messages sent while it was stopped are handed on when it starts
+again (the newest 50 in each channel). A message handed on just before
+the bot was killed may come again after the restart: its `id` tells
+repeats apart.
+
+### From code
+
+- **JSON lines:** `comvoip-bot run --json` prints one JSON object per line
+  and reads lines such as `{"op":"send","channel":12,"text":"Hello"}` to
+  send. Each line it prints is `{"type":"ready","member":true}`,
+  `{"type":"message","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"text":…,"bot":false}`
+  (with `"webhook":<id>` for a relayed webhook post),
+  `{"type":"command","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"name":…,"args":…}`,
+  or `{"type":"error","message":…}` for a notice such as a reconnect.
+  Ending its input stops it, once its state is saved.
+- **JavaScript or TypeScript:** the [`@comvoip/bot`](../sdk/bot) package
+  runs the program for you and gives these as events.
+- **Rust:** the `comvoip-bot` crate's `run` function is the same loop.
+- **Any HTTP service:** `--forward https://example.com/hook` POSTs each
+  message and command as JSON, signed with the header
+  `X-ComVOIP-Signature: sha256=<hex>`, the HMAC-SHA256 of the body keyed
+  with the 32 bytes `comvoip-bot forward-secret` prints as hex (decode the
+  hex first). Check it before trusting
+  a body. A POST that fails is tried again after 1, 3 and 9 seconds, then
+  dropped. Answers go back through `--json`'s input.
+
+The bot reconnects by itself after a dropped connection: after 1 second,
+then waiting twice as long each time, up to 30 seconds.
+
+## Webhooks
+
+A member with Manage Channels and Send Messages in a channel opens
+**Community settings > Webhooks**, names the webhook and picks its channel,
+and copies its URL, which is shown only then. Anyone with the URL can
+post:
+
+```sh
+curl -X POST -H 'content-type: application/json' \
+  -d '{"content":"Deploy finished"}' https://chat.example.com/v1/hooks/12/<token>
+```
+
+Slack's `{"text": "..."}` works too. The server answers 204 when it took
+the post, 400 for an empty or malformed body or one over 4,000
+characters, 404 for an unknown webhook or a wrong token, 413 for a body
+over 16 KiB, and 429 (with `Retry-After`) past 10 posts in a burst or 30
+a minute, or while 100 posts wait.
+
+The post waits on the server, unencrypted, until a member's app that may
+send in the channel is online and encrypts it into the channel, shown
+under the webhook's name with "relayed by" that member. Name a bot as the
+webhook's encrypter instead, and only that bot relays it. A post nobody
+relays within a day is deleted. **New URL** replaces the URL (the old one
+stops working at once); **Delete** ends the webhook, and its waiting posts
+are deleted within the hour.

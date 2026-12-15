@@ -70,6 +70,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   GIF search yet (any GIF service would receive what people search for),
   and a link to an image shows as a small preview on desktop rather than
   the full image.
+- **Bots and webhooks.** Admins can add bots: members with keys of their
+  own, run with the new `comvoip-bot` program (or the `@comvoip/bot`
+  package for JavaScript), that read and post only in the channels they
+  are granted, and answer slash commands only they can read. Incoming
+  webhooks let other services post into a channel; members' apps or a bot
+  encrypt each post. Both are marked in the app and listed in the audit
+  log. Servers take them only with `COMVOIP_BOTS=true`: turn it on once
+  members' desktop and Android apps are on this release. See
+  [docs/bots.md](docs/bots.md).
 - **Message search, on your device.** The search button above a channel
   or conversation finds the messages your device has kept, by the words
   they start with (letter case and accents don't matter), and the names

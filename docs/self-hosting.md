@@ -294,3 +294,30 @@ someone joining is added once rather than once per channel. Should that
 ever need turning off, set `COMVOIP_GROUP_MODE=per-channel` in `.env` and
 run the update command; apps then give each channel a group of its own
 again.
+
+## Bots and webhooks
+
+A community's admins can add bots (members with keys of their own, run by
+whoever set them up with `comvoip-bot`) and incoming webhooks; see
+[bots.md](bots.md). Servers take neither until you turn them on: set
+`COMVOIP_BOTS=true` in `/opt/comvoip/.env` and run the update command.
+
+Turn them on only once your members' desktop and Android apps are on a
+release whose changelog lists bots and webhooks (the first release after
+0.3.0). An older app can't read a community's log once it holds a bot or
+a webhook, and stops at that entry until it is updated; the web app
+updates with the server.
+
+While they are off, the server refuses adding a bot or making a webhook,
+and every webhook URL answers 404. Removing a bot and deleting a webhook
+always work, so turning the switch off again stops new ones without
+stranding the ones that exist.
+
+Posts to a webhook reach the server unencrypted and wait in its database
+for a member's app, or the webhook's bot, to encrypt them into the
+channel: at most 100 per webhook, for at most a day. The server never logs
+a webhook URL, whose last part is its secret. A reverse proxy in front of
+the server may log request paths: the bundled Caddy doesn't, but if you
+put another proxy in front, keep it from logging `/v1/hooks/` paths. The
+limits on webhook posts (30 a minute each, bursts of 10) and bot messages
+(1 a second, bursts of 10) are counted per server process.
