@@ -34,9 +34,7 @@ impl Bucket {
     /// takes none and returns how long until that many are available, in
     /// whole seconds rounded up.
     pub fn take_amount(&mut self, now: Instant, amount: f64) -> Result<(), u64> {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
-        self.last = now;
+        self.refill(now);
         let amount = amount.min(self.burst);
         if self.tokens >= amount {
             self.tokens -= amount;
@@ -44,6 +42,23 @@ impl Bucket {
         } else {
             Err(((amount - self.tokens) / self.per_second).ceil() as u64)
         }
+    }
+
+    /// Whether a token is there at `now`, taking none; on refusal, as
+    /// [`Bucket::take`].
+    pub fn ready(&mut self, now: Instant) -> Result<(), u64> {
+        self.refill(now);
+        if self.tokens >= 1.0 {
+            Ok(())
+        } else {
+            Err(((1.0 - self.tokens) / self.per_second).ceil() as u64)
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
+        self.last = now;
     }
 
     fn is_full(&self, now: Instant) -> bool {
@@ -83,6 +98,17 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
             .entry(key.clone())
             .or_insert_with(|| Bucket::new(self.per_second, self.burst))
             .take_amount(now, amount)
+    }
+
+    /// Whether `key`'s bucket has a token, taking none, as
+    /// [`Bucket::ready`]: for limits charged only once a request turns out
+    /// to count.
+    pub fn ready(&self, key: &K, now: Instant) -> Result<(), u64> {
+        let mut buckets = self.buckets.lock().expect("limiter lock");
+        match buckets.get_mut(key) {
+            Some(bucket) => bucket.ready(now),
+            None => Ok(()),
+        }
     }
 }
 

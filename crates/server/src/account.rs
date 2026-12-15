@@ -61,8 +61,10 @@ pub struct Accounts {
     opaque: ServerSetup<Suite>,
     /// Sign-in and registration attempts per client network: 10 a minute.
     by_network: Limiter<String>,
-    /// Password sign-in attempts per account name: 10 a minute.
-    by_name: Limiter<String>,
+    /// Failed password sign-ins per account name and client network: 10
+    /// a minute. Keyed by network too, so failures elsewhere never lock
+    /// the owner out.
+    failed_by_name: Limiter<(String, String)>,
     /// Accounts made by open sign-up per client network: 3 an hour.
     open_by_network: Limiter<String>,
 }
@@ -98,7 +100,7 @@ impl Accounts {
             webauthn,
             opaque,
             by_network: Limiter::new(10.0 / 60.0, 20.0),
-            by_name: Limiter::new(10.0 / 60.0, 10.0),
+            failed_by_name: Limiter::new(10.0 / 60.0, 10.0),
             open_by_network: Limiter::new(3.0 / 3600.0, 3.0),
         })
     }
@@ -1312,10 +1314,6 @@ pub async fn password_login_start(
 ) -> Result<Json<OpaqueStarted>, Failure> {
     limit(&app, peer, &headers)?;
     let name = check_name(&body.name)?;
-    app.accounts
-        .by_name
-        .take(&name, Instant::now())
-        .map_err(Failure::limited)?;
     let request = CredentialRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
         .map_err(|_| Failure::malformed())?;
     let record: Option<Option<Vec<u8>>> =
@@ -1354,20 +1352,46 @@ pub async fn password_login_start(
 
 pub async fn password_login_finish(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PasswordLoginFinish>,
 ) -> Result<Json<SessionBody>, Failure> {
     let device = device_key(body.device_key.as_deref())?;
     let (name, state) = take_ceremony(&app.pool, "password-login", &body.ceremony).await?;
     let name =
         name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
+    // Wrong passwords on one name from one network are limited; starts
+    // aren't, since anyone may start a sign-in for any name.
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    let key = (name.clone(), community::prefix(ip));
+    app.accounts
+        .failed_by_name
+        .ready(&key, Instant::now())
+        .map_err(Failure::limited)?;
+    let finished = password_finish(&app, name, &state, &body.finalization, device).await;
+    if let Err(e) = &finished
+        && matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
+    {
+        let _ = app.accounts.failed_by_name.take(&key, Instant::now());
+    }
+    finished
+}
+
+/// Finishes the OPAQUE exchange begun for `name` and makes a session.
+async fn password_finish(
+    app: &App,
+    name: String,
+    state: &[u8],
+    finalization: &str,
+    device: Option<PublicKey>,
+) -> Result<Json<SessionBody>, Failure> {
     let (record_hash, state) = state
         .split_at_checked(32)
         .ok_or_else(|| ServerError::Corrupt("password ceremony too short".into()))?;
     let state = ServerLogin::<Suite>::deserialize(state)
         .map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let finalization =
-        CredentialFinalization::<Suite>::deserialize(&decode_b64(&body.finalization)?)
-            .map_err(|_| Failure::malformed())?;
+    let finalization = CredentialFinalization::<Suite>::deserialize(&decode_b64(finalization)?)
+        .map_err(|_| Failure::malformed())?;
     state
         .finish(finalization, ServerLoginParameters::default())
         .map_err(|_| Failure::sign_in_failed())?;

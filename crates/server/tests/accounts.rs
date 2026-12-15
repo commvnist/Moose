@@ -54,6 +54,8 @@ async fn founded_with_invite(code: &[u8], max_uses: u32) -> (TestServer, Person,
 struct Http {
     base: String,
     client: reqwest::Client,
+    /// The client address a trusted proxy names for each POST, if any.
+    forwarded_for: Option<String>,
 }
 
 #[derive(Debug)]
@@ -73,6 +75,7 @@ impl Http {
         Self {
             base: format!("http://{}", server.addr),
             client: reqwest::Client::new(),
+            forwarded_for: None,
         }
     }
 
@@ -85,8 +88,11 @@ impl Http {
     }
 
     async fn post(&self, path: &str, body: Value) -> HttpReply {
-        self.send(self.client.post(format!("{}{path}", self.base)).json(&body))
-            .await
+        let mut request = self.client.post(format!("{}{path}", self.base)).json(&body);
+        if let Some(address) = &self.forwarded_for {
+            request = request.header("x-forwarded-for", address);
+        }
+        self.send(request).await
     }
 
     async fn get_as(&self, path: &str, token: &str) -> HttpReply {
@@ -745,30 +751,40 @@ async fn account_requests_from_one_network_are_rate_limited() {
 }
 
 #[tokio::test]
-async fn password_attempts_on_one_name_are_limited_from_any_network() {
+async fn wrong_passwords_are_limited_per_name_and_network_and_starts_lock_no_one_out() {
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.web_origin = Url::parse(ORIGIN).unwrap();
         c.behind_proxy = true;
     })
     .await;
-    let http = Http::new(&server);
-    let mut statuses = Vec::new();
-    for i in 0..11 {
-        // A different network each time, through a trusted proxy.
+    let mut http = Http::new(&server);
+    http.forwarded_for = Some("10.1.0.1".into());
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    // Anyone may start sign-ins for the name, from many networks: that
+    // costs the owner nothing.
+    for i in 0..15 {
+        http.forwarded_for = Some(format!("10.0.{i}.1"));
         let mut rng = rand_core::OsRng;
         let client = ClientLogin::<Suite>::start(&mut rng, b"guess").unwrap();
         let reply = http
-            .send(
-                http.client
-                    .post(format!("{}/v1/account/password/login/start", http.base))
-                    .header("x-forwarded-for", format!("10.0.{i}.1"))
-                    .json(&json!({ "name": "owner", "request": B64.encode(client.message.serialize()) })),
+            .post(
+                "/v1/account/password/login/start",
+                json!({ "name": "owner", "request": B64.encode(client.message.serialize()) }),
             )
             .await;
-        statuses.push(reply.status);
+        assert_eq!(reply.status, 200, "start {i}");
     }
-    assert_eq!(statuses[..10], [200; 10]);
-    assert_eq!(statuses[10], 429);
+    // Wrong passwords from one network: 10, then refused there.
+    http.forwarded_for = Some("10.9.0.1".into());
+    for _ in 0..10 {
+        assert_eq!(password_login(&http, "owner", "guess").await.status, 401);
+    }
+    let limited = password_login(&http, "owner", "guess").await;
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.code(), "RATE_LIMITED");
+    // The owner, on their own network, still signs in.
+    http.forwarded_for = Some("10.1.0.1".into());
+    assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
 }
 
 #[tokio::test]
