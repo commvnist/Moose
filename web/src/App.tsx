@@ -70,6 +70,7 @@ import { MAX_FILES, shownInline } from "./protocol";
 import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames, mentionOptions, useMentions } from "./mentions";
+import { NotificationSettings, useNotifications } from "./notify";
 import type {
   Admission,
   Badge,
@@ -171,6 +172,7 @@ export function App() {
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
+  useNotifications(client, screen?.notify);
 
   useEffect(() => {
     const stop = client.onScreen(setScreen);
@@ -2407,7 +2409,8 @@ function Settings({ onClose }: { onClose: () => void }) {
             Play a sample
           </button>
         </div>
-        <p className="fine">Sounds are kept on this device only.</p>
+        <NotificationSettings client={client} />
+        <p className="fine">These settings are kept on this device only.</p>
         <DeviceLock />
       </div>
     </Dialog>

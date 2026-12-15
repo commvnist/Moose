@@ -1138,6 +1138,59 @@ test.describe.serial("a community from its setup link", () => {
     await ownerNav.getByRole("button", { name: "general", exact: true }).click();
   });
 
+  test("a mention notifies while the page isn't looked at, and nothing else does; push says why it is off", async () => {
+    // The browser's Notification, recorded, with permission given.
+    await erin.evaluate(() => {
+      const shown: { title: string; body?: string; tag?: string }[] = [];
+      (globalThis as { shownNotifications?: typeof shown }).shownNotifications = shown;
+      class Recorded {
+        static permission = "granted";
+        static requestPermission = () => Promise.resolve("granted");
+        onclick: (() => void) | null = null;
+        constructor(title: string, options?: { body?: string; tag?: string }) {
+          shown.push({ title, body: options?.body, tag: options?.tag });
+        }
+        close() {}
+      }
+      (globalThis as { Notification: unknown }).Notification = Recorded;
+    });
+    const shown = () => erin.evaluate(() => (globalThis as { shownNotifications?: unknown[] }).shownNotifications);
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    const settings = erin.getByRole("dialog", { name: "Settings" });
+    await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
+    // The tests run without the app's service worker: no pushes, and the
+    // settings say so.
+    await expect(settings.getByText("can't receive pushes, so notifications show only while it is open")).toBeVisible();
+    await expect(settings.getByRole("combobox")).toHaveValue("mentions");
+    await screen(erin, "9-notifications");
+    await settings.getByRole("button", { name: "Close" }).click();
+
+    const box = owner.getByRole("textbox", { name: "Message #general" });
+    const mention = async (text: string) => {
+      await box.pressSequentially("@er");
+      await box.press("Enter");
+      await box.pressSequentially(text);
+      await box.press("Enter");
+    };
+    // Looked at: a mention in the channel shown notifies nothing.
+    await mention("seen as it arrives");
+    await expect(log(erin).getByText("seen as it arrives")).toBeVisible({ timeout: 30_000 });
+    // Not looked at: a plain message notifies nothing, a mention does.
+    await erin.evaluate(() => {
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+    });
+    await send(owner, "plain while away");
+    await mention("are you there?");
+    await expect.poll(shown, { timeout: 30_000 }).toEqual([
+      { title: "Ada in #general (Book club)", body: "@Erin are you there?", tag: `localhost:${PORT}` },
+    ]);
+    await erin.evaluate(() => {
+      document.hasFocus = () => true;
+      window.dispatchEvent(new Event("focus"));
+    });
+  });
+
   test("someone with an account joins a community on another server from its invite, and leaves it", async ({ browser }) => {
     // Bea sets up a community on a second server.
     bea = (await person(browser)).page;

@@ -1,9 +1,9 @@
 // @ts-check
 // Which browser permissions the app's pages get: copying to the clipboard
 // (invite links, the recovery key) anywhere, and the microphone, camera
-// and screen for calls only on the app's own pages, the ones it shows from
-// its own files (main.js `appOrigins`). Everything else is refused. Which
-// screen is shared is the person's pick (main.js `pickScreen`).
+// and screen for calls, and notifications, only on the app's own pages, the
+// ones it shows from its own files (main.js `appOrigins`). Everything else
+// is refused. Which screen is shared is the person's pick (main.js `pickScreen`).
 
 /** @typedef {"audio" | "video" | "unknown"} MediaType */
 
@@ -30,10 +30,10 @@ export function mayRequest(
   /** @type {ReadonlySet<string>} */ appOrigins,
 ) {
   if (permission === "clipboard-sanitized-write") return true;
-  if (permission !== "media" && permission !== "display-capture") return false;
+  if (permission !== "media" && permission !== "display-capture" && permission !== "notifications") return false;
   const origin = originOf(details.securityOrigin ?? details.requestingUrl);
   if (origin === null || !appOrigins.has(origin)) return false;
-  return permission === "display-capture" || onlyCallDevices(details.mediaTypes);
+  return permission === "display-capture" || permission === "notifications" || onlyCallDevices(details.mediaTypes);
 }
 
 /// A page checks whether it holds `permission` (Electron's
@@ -45,10 +45,10 @@ export function mayCheck(
   /** @type {ReadonlySet<string>} */ appOrigins,
 ) {
   if (permission === "clipboard-sanitized-write") return true;
-  if (permission !== "media" && permission !== "display-capture") return false;
+  if (permission !== "media" && permission !== "display-capture" && permission !== "notifications") return false;
   const origin = originOf(details.securityOrigin ?? requestingOrigin);
   if (origin === null || !appOrigins.has(origin)) return false;
-  return permission === "display-capture" || onlyCallDevices(details.mediaType ? [details.mediaType] : undefined);
+  return permission === "display-capture" || permission === "notifications" || onlyCallDevices(details.mediaType ? [details.mediaType] : undefined);
 }
 
 /// The page at `securityOrigin` asks to capture a screen

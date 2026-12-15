@@ -1,0 +1,189 @@
+// System notifications: shown by the page for what arrives while it isn't
+// looked at, and by the service worker (sw/sw.js) for pushes that wake it
+// with the app closed. Pushes carry no content: they name only a wake
+// token, which the worker maps to a place's name (design 0003).
+
+import { useEffect, useState, useSyncExternalStore } from "react";
+import type { Client, Notice } from "./client";
+import type { NotifyState, ServerTab, WakeLevel } from "./protocol";
+
+function b64(bytes: ArrayBuffer | Uint8Array | null): string {
+  if (!bytes) return "";
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
+function unb64(text: string): Uint8Array<ArrayBuffer> {
+  const plain = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(plain, (c) => c.charCodeAt(0));
+}
+
+const supported = typeof Notification !== "undefined";
+
+/// Opens the place a notification names.
+function open(client: Client, place: string, conversation: boolean) {
+  window.focus();
+  void client.request(conversation ? { op: "home", conversation: place } : { op: "switch", host: place });
+}
+
+/// Shows the worker's notices while the page isn't looked at, opens the
+/// place a clicked push names, and renews this device's push
+/// subscription at its home once a page load, while notifications are on.
+export function useNotifications(client: Client, notify: NotifyState | null | undefined) {
+  useEffect(() => {
+    const stop = client.onNotice((n: Notice) => {
+      if (!supported || Notification.permission !== "granted") return;
+      if (document.visibilityState === "visible" && document.hasFocus()) return;
+      const shown = new Notification(n.title, { body: n.body, tag: n.tag, icon: "/favicon.svg" });
+      shown.onclick = () => {
+        shown.close();
+        open(client, n.place, n.conversation);
+      };
+    });
+    const opened = (event: MessageEvent) => {
+      const data = event.data as { type?: string; place?: string; conversation?: boolean } | null;
+      if (data?.type === "open" && data.place) open(client, data.place, data.conversation === true);
+    };
+    navigator.serviceWorker?.addEventListener("message", opened);
+    return () => {
+      stop();
+      navigator.serviceWorker?.removeEventListener("message", opened);
+    };
+  }, [client]);
+  const on = notify?.on === true;
+  useEffect(() => {
+    if (on && supported && Notification.permission === "granted") void subscribe(client);
+  }, [client, on]);
+}
+
+/// Subscribes this browser to pushes with the home's key and gives the
+/// home the subscription; or tells the worker why it can't.
+async function subscribe(client: Client) {
+  const fail = (problem: string) =>
+    client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
+  if (!("serviceWorker" in navigator) || typeof PushManager === "undefined") {
+    return fail("This browser can't receive pushes, so notifications show only while ComVOIP is open.");
+  }
+  const registration = await navigator.serviceWorker.getRegistration("/");
+  if (!registration) {
+    return fail("This copy of ComVOIP can't receive pushes, so notifications show only while it is open.");
+  }
+  try {
+    const key = await client.request<string>({ op: "pushKey" });
+    let subscription = await registration.pushManager.getSubscription();
+    if (subscription && b64(subscription.options.applicationServerKey) !== key) {
+      await subscription.unsubscribe();
+      subscription = null;
+    }
+    subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(key) });
+    const keys = subscription.toJSON().keys ?? {};
+    if (!keys.p256dh || !keys.auth) throw new Error("the subscription has no keys");
+    await client.request({
+      op: "pushSubscription",
+      subscription: { endpoint: subscription.endpoint, p256dh: keys.p256dh, auth: keys.auth },
+    });
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    return fail(`The browser couldn't set up pushes (${why}), so notifications show only while ComVOIP is open.`);
+  }
+}
+
+async function unsubscribe() {
+  const registration = await navigator.serviceWorker?.getRegistration("/");
+  await (await registration?.pushManager.getSubscription())?.unsubscribe();
+}
+
+/// The Notifications part of Settings.
+export function NotificationSettings({ client }: { client: Client }) {
+  const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
+  const notify = screen?.notify;
+  const servers: ServerTab[] = screen?.servers.filter((s) => s.member) ?? [];
+  const [asked, setAsked] = useState(false);
+  const blocked = supported && Notification.permission === "denied";
+  // Shown as asked at once, while the browser asks and the worker saves.
+  const [wanted, setWanted] = useState<boolean | null>(null);
+  useEffect(() => setWanted(null), [notify?.on]);
+  async function turn(on: boolean) {
+    setWanted(on);
+    if (on) {
+      if (!supported) return;
+      const permission = await Notification.requestPermission();
+      setAsked(true);
+      if (permission !== "granted") {
+        // Shown as blocked, or left off when the question was dismissed.
+        setWanted(null);
+        return;
+      }
+      await client.request({ op: "notify", on: true });
+      await subscribe(client);
+    } else {
+      await unsubscribe().catch(() => {});
+      await client.request({ op: "notify", on: false });
+    }
+  }
+  return (
+    <>
+      <h3 className="dialog-section">Notifications</h3>
+      <label className="toggle">
+        <input
+          type="checkbox"
+          checked={(wanted ?? notify?.on === true) && !blocked}
+          disabled={!supported || blocked}
+          onChange={(e) => void turn(e.target.checked)}
+        />
+        <span>
+          <strong>Show notifications</strong>
+          <small className="muted">
+            For direct messages and groups, and for mentions or every message in your servers, as set below.
+          </small>
+        </span>
+      </label>
+      {!supported && <p className="fine">This browser can't show notifications.</p>}
+      {asked && !blocked && supported && Notification.permission === "default" && (
+        <p className="fine">The browser didn't say yes. Turn this on again to be asked once more.</p>
+      )}
+      {blocked && (
+        <p className="fine">The browser blocks notifications for this site. Allow them in its site settings, then come back here.</p>
+      )}
+      {notify?.on && !blocked && notify.push && !notify.push.on && <p className="fine">{notify.push.problem}</p>}
+      {notify?.on && !blocked && notify.push?.on && (
+        <p className="fine">They reach this device with ComVOIP closed too. Pushes carry no message text: it is read here once opened.</p>
+      )}
+      {notify?.on && notify.push?.on && notify.refused.length > 0 && (
+        <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>
+      )}
+      <label className="toggle">
+        <input
+          type="checkbox"
+          checked={notify?.text !== false}
+          disabled={!notify?.on}
+          onChange={(e) => void client.request({ op: "notify", text: e.target.checked })}
+        />
+        <span>
+          <strong>Show message text</strong>
+          <small className="muted">Off, a notification says only who wrote and where.</small>
+        </span>
+      </label>
+      {servers.length > 0 && (
+        <fieldset className="permissions" disabled={!notify?.on}>
+          <legend>Servers</legend>
+          {servers.map((s) => (
+            <label key={s.host} className="row">
+              <span>{s.name ?? s.host}</span>
+              <select
+                value={notify?.levels[s.host] ?? "mentions"}
+                onChange={(e) => void client.request({ op: "notify", host: s.host, level: e.target.value as WakeLevel })}
+              >
+                <option value="all">All messages</option>
+                <option value="mentions">Only mentions</option>
+                <option value="none">Nothing</option>
+              </select>
+            </label>
+          ))}
+        </fieldset>
+      )}
+    </>
+  );
+}

@@ -139,6 +139,13 @@ export type Request =
   /// host) or the conversation shown (`place` its key), and whether the
   /// page is seen. Messages shown while it is seen are read.
   | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
+  /// Changes this device's notification settings.
+  | { op: "notify"; on?: boolean; text?: boolean; host?: string; level?: WakeLevel }
+  /// The home's key for push subscriptions, base64url.
+  | { op: "pushKey" }
+  /// The browser's push subscription, made with `pushKey`, or why there
+  /// is none.
+  | { op: "pushSubscription"; subscription: { endpoint: string; p256dh: string; auth: string } | null; problem?: string }
   /// Sends a friend request to an address such as `bo@chat.example`.
   | { op: "addFriend"; address: string }
   /// Accepts or declines a friend request waiting in the inbox.
@@ -443,6 +450,25 @@ export interface Screen {
   /// Home is shown in place of a server.
   atHome: boolean;
   home: HomeScreen | null;
+  notify: NotifyState | null;
+}
+
+/// What notifies a device about a server's messages.
+export type WakeLevel = "all" | "mentions" | "none";
+
+/// This device's notification settings.
+export interface NotifyState {
+  on: boolean;
+  /// Notifications show the message's text.
+  text: boolean;
+  /// By server host; a server not listed is "mentions".
+  levels: Record<string, WakeLevel>;
+  /// Pushes reach this device with the app closed, or why they don't
+  /// (null while unasked).
+  push: { on: true } | { on: false; problem: string } | null;
+  /// Servers and conversations whose server refused this device's wake
+  /// (an older server): they send no pushes.
+  refused: string[];
 }
 
 export interface Friend {
@@ -589,6 +615,8 @@ export type Push =
   | { type: "screen"; screen: Screen }
   /// Every profile this device could open, by address, whenever one changes.
   | { type: "profiles"; profiles: Record<string, Profile> }
+  /// A system notification to show, while the page isn't looked at.
+  | { type: "notify"; title: string; body: string; tag: string; place: string; conversation: boolean }
   | { type: "call"; where: string; event: CallEvent }
   /// This device was removed from its account, or the account's keys
   /// were changed on another device, and it kept nothing.

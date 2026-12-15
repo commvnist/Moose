@@ -182,6 +182,18 @@ export interface Saved {
   recoveryChange?: { fresh: string; at: number };
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
+  notify?: SavedNotify;
+}
+
+/// This device's notification settings, and the wake tokens it gave each
+/// server or conversation (base64url), by host or conversation key.
+export interface SavedNotify {
+  on: boolean;
+  text: boolean;
+  levels: Record<string, "all" | "mentions" | "none">;
+  /// The home holds this device's push subscription, or why it doesn't.
+  push: { on: true } | { on: false; problem: string } | null;
+  tokens: Record<string, string>;
 }
 
 /// What this device has read of a community or conversation: in each
@@ -614,6 +626,8 @@ export class Store {
     });
     this.lock = null;
     await History.erase();
+    // The places push notifications name (worker.ts, nameToken).
+    indexedDB.deleteDatabase("comvoip-push");
   }
 
   /// The device a sign-in in progress made, kept until one succeeds so a

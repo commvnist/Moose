@@ -107,3 +107,69 @@ async function asset(request) {
   const kept = await caches.match(request, { cacheName: CACHE });
   return kept ?? fetch(request);
 }
+
+// -- Pushes ----------------------------------------------------------------------
+//
+// A push carries no message: only `{t, k}`, the wake token's id and what
+// kind of thing arrived ("message", "mention" or "all"), padded to one
+// size. The app keeps each token id's place and its name in the
+// `comvoip-push` database (worker.ts, nameToken); the notification names
+// that place, and opening it opens the app, which reads the message.
+
+self.addEventListener("push", (event) => {
+  event.waitUntil(showPush(event));
+});
+
+async function showPush(event) {
+  /** @type {{ t?: string, k?: string }} */
+  let wake = {};
+  try {
+    wake = event.data ? event.data.json() : {};
+  } catch {
+    // An unreadable push still says that something arrived.
+  }
+  const windows = await self.clients.matchAll({ type: "window" });
+  // The app is open and looked at: it shows what arrived itself.
+  if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return;
+  const where = typeof wake.t === "string" ? await placeOf(wake.t) : null;
+  const title = wake.k === "mention" ? "You were mentioned" : "New message";
+  const body = where ? `In ${where.name}` : "Open ComVOIP to read it.";
+  await self.registration.showNotification(title, {
+    body,
+    tag: where ? where.place : "comvoip",
+    icon: "/favicon.svg",
+    data: where ? { place: where.place, conversation: where.conversation } : null,
+  });
+}
+
+/// The place a token id wakes, as the app named it, or null.
+function placeOf(id) {
+  return new Promise((resolve) => {
+    const open = indexedDB.open("comvoip-push", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
+    open.onerror = () => resolve(null);
+    open.onsuccess = () => {
+      const read = open.result.transaction("names").objectStore("names").get(id);
+      read.onsuccess = () => resolve(read.result ?? null);
+      read.onerror = () => resolve(null);
+    };
+  });
+}
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  event.waitUntil(openApp(event.notification.data));
+});
+
+/// Brings the app forward, at the place a notification names.
+async function openApp(data) {
+  const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const message = data ? { type: "open", place: data.place, conversation: data.conversation } : null;
+  const tab = windows[0];
+  if (tab) {
+    await tab.focus();
+    if (message) tab.postMessage(message);
+    return;
+  }
+  await self.clients.openWindow("/");
+}

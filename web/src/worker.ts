@@ -107,6 +107,7 @@ import {
   type SearchResult,
   type ReadMarks,
   type Saved,
+  type SavedNotify,
   type SavedSpace,
 } from "./store";
 
@@ -258,6 +259,7 @@ function emptyScreen(host: string): Screen {
     failures: 0,
     atHome: false,
     home: null,
+    notify: null,
   };
 }
 
@@ -411,6 +413,7 @@ function push() {
       // With no community shown (none at home), Home is.
       atHome: atHome || !saved?.servers[active],
       home,
+      notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     },
   });
 }
@@ -533,6 +536,7 @@ type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
+  | { type: "wakeRefused"; message: string }
   | { type: "moved"; domain: string; space: string }
   | { type: "superseded"; domain: string; space: string }
   | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
@@ -753,6 +757,7 @@ function handle(c: Conn, events: EngineEvent[]) {
           void persist();
         }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
+        if (event.member) void wake(c.host, c, false);
         backToHub(c);
         if (c.host === saved?.home) relayAll();
         if (c.host === saved?.home) {
@@ -772,6 +777,10 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "replicaRefused":
         replicaAnswered(c, event);
         break;
+      case "wakeRefused":
+        wakeRefused.add(c.host);
+        changed = true;
+        break;
       case "spaceRefused":
         c.creating.shift()?.reject(new Problem(event.message));
         break;
@@ -790,7 +799,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         uploadAnswered(c.host, event);
         break;
       case "message":
-        received(c.host, c, event);
+        if (received(c.host, c, event)) notifyOf(c.host, c, event, false);
         changed = true;
         break;
       case "deleted":
@@ -992,7 +1001,7 @@ function placeOf(where: string, k: Keeper): Place | null {
 }
 
 /// A message the engine opened: shown, and kept if it is new here.
-function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: string | null }) {
+function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: string | null }): boolean {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
     if (sender) learnProfileKey(sender.address, event.profileKey);
@@ -1013,9 +1022,10 @@ function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: 
       key: a.key,
     })),
   };
-  if (!addMessage(k.screen, m, where)) return;
+  if (!addMessage(k.screen, m, where)) return false;
   const place = placeOf(where, k);
   if (place) history!.keep(place, m);
+  return true;
 }
 
 /// A message deleted for everyone, as the log says: it goes from the
@@ -1277,6 +1287,7 @@ async function persist() {
 function forgetKept(place: string) {
   history?.forget(place);
   if (saved?.read) delete saved.read[place];
+  if (saved?.notify) delete saved.notify.tokens[place];
 }
 
 // -- Read and unread -------------------------------------------------------------
@@ -1370,6 +1381,143 @@ function conversationBadge(key: string, space: Space | null): { unread: boolean;
   if (!space) return { unread: false, count: 0, mentions: 0 };
   const b = badges(key, space);
   return { unread: b.count > 0 && !(atHome && selected === key), count: b.count, mentions: b.mentions };
+}
+
+// -- Notifications ---------------------------------------------------------------
+
+/// Messages older than this when they arrive (history after a time
+/// offline) notify nothing while the app runs: a push told of them.
+const NOTIFY_FRESH_SECONDS = 120;
+
+function notifySettings(): SavedNotify | null {
+  if (!saved) return null;
+  return (saved.notify ??= { on: false, text: true, levels: {}, push: null, tokens: {} });
+}
+
+/// Asks the page to show a notification for message `m` at `place`, when
+/// notifications are on, the message is new and from someone else, and
+/// the place's level asks for it: every message of a conversation, and in
+/// a community every message or only those that mention this member. The
+/// page shows it only while it isn't looked at.
+function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
+  const notify = saved?.notify;
+  const view = k.screen.view;
+  if (!notify?.on || !view || m.sender === view.me) return;
+  if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
+  const level = conversation ? "all" : (notify.levels[place] ?? "mentions");
+  if (level === "none") return;
+  const mention = k.session?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
+  if (level === "mentions" && !mention) return;
+  const community = view.community;
+  const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
+  const who = members.get(m.sender);
+  const sender = who ? who.nickname || who.name : "Someone";
+  let heading: string;
+  if (conversation) {
+    const entry = saved?.conversations.find((e) => e.conversation === place);
+    const name = entry ? title(entry, findSpace(place)) : sender;
+    heading = name === sender ? sender : `${sender} in ${name}`;
+  } else {
+    const channel = community?.channels.find((c) => c.id === m.channel)?.name ?? "a channel";
+    heading = `${sender} in #${channel} (${community?.name ?? serverName(place)})`;
+  }
+  const roles = new Map((community?.roles ?? []).map((r) => [r.id, r]));
+  const text = m.text
+    .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
+    .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
+      const x = members.get(id);
+      return `@${x ? x.nickname || x.name : "someone"}`;
+    });
+  const files = m.attachments.length;
+  const body = !notify.text
+    ? mention
+      ? "Mentioned you"
+      : "New message"
+    : text.slice(0, 200) || (files ? `Sent ${files === 1 ? "a file" : `${files} files`}` : "New message");
+  postMessage({ type: "notify", title: heading, body, tag: place, place, conversation });
+}
+
+/// Gives the server of `place` (a community's host or a conversation's
+/// key) this device's wake at its level, once push is on; with
+/// notifications off or the level "none", takes it away. A token is made
+/// once per place and kept, so a reconnection renews the same one.
+async function wake(place: string, k: Keeper, conversation: boolean) {
+  const notify = saved?.notify;
+  const session = k.session;
+  if (!notify || !session || !saved?.token) return;
+  const level = !notify.on || !notify.push?.on ? "none" : conversation ? "all" : (notify.levels[place] ?? "mentions");
+  if (level === "none") {
+    wakeRefused.delete(place);
+    if (notify.tokens[place]) session.set_wake("", "none", Date.now());
+    return;
+  }
+  let token = notify.tokens[place];
+  if (!token) {
+    const r = await authed(saved.token, "POST", "/v1/push/tokens").catch(() => null);
+    if (!r?.ok) return;
+    const made = (await r.json()) as { id: string; token: string };
+    token = notify.tokens[place] = made.token;
+    void persist();
+  }
+  await nameToken(token, place, k, conversation);
+  if (k.session !== session) return;
+  // The notice shows only the latest answer.
+  wakeRefused.delete(place);
+  session.set_wake(token, level, Date.now());
+}
+
+/// What a push with `token`'s id shows: the place's name, kept where the
+/// service worker reads it (it has no other way to know).
+async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
+  const entry = conversation ? saved?.conversations.find((e) => e.conversation === place) : undefined;
+  const name = conversation
+    ? entry
+      ? title(entry, findSpace(place))
+      : "a conversation"
+    : (k.screen.view?.community?.name ?? serverName(place));
+  const id = b64(unb64(token).slice(0, 8));
+  await pushNames().then((db) => db.put({ id, name, place, conversation })).catch(() => {});
+}
+
+/// The service worker's table of token ids (the first 8 bytes of a
+/// token, base64url, as a push names them) to the places they wake.
+function pushNames(): Promise<{ put(v: unknown): Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("comvoip-push", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const run = (f: (s: IDBObjectStore) => IDBRequest) =>
+        new Promise<void>((done, fail) => {
+          const tx = db.transaction("names", "readwrite");
+          f(tx.objectStore("names"));
+          tx.oncomplete = () => done();
+          tx.onerror = () => fail(tx.error);
+        });
+      resolve({ put: (v) => run((s) => s.put(v)) });
+    };
+  });
+}
+
+/// Places whose server refused this device's latest wake (an older
+/// server, say): they push nothing, and Settings says so.
+const wakeRefused = new Set<string>();
+
+function refusedNames(): string[] {
+  return [...wakeRefused].map((place) => {
+    const entry = saved?.conversations.find((e) => e.conversation === place);
+    if (entry) return title(entry, findSpace(place));
+    return conns.get(place)?.screen.view?.community?.name ?? serverName(place);
+  });
+}
+
+/// Every place's wake, again: after a change of settings or of push.
+function wakeAll() {
+  for (const c of conns.values()) {
+    if (c.screen.view?.member) void wake(c.host, c, false);
+    for (const s of c.spaces.values()) if (s.screen.view?.member) void wake(s.key, s, true);
+  }
 }
 
 /// The app icon's badge, where the platform has one: unread mentions and
@@ -1734,6 +1882,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
           return;
         }
         if (event.member && s.restored && kept && kept.invites.length > 0) resumeSetup(s, kept.invites);
+        if (event.member) void wake(s.key, s, true);
         changed = true;
         break;
       case "ready":
@@ -1744,8 +1893,12 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "uploadRefused":
         uploadAnswered(s.key, event);
         break;
+      case "wakeRefused":
+        wakeRefused.add(s.key);
+        changed = true;
+        break;
       case "message":
-        received(s.key, s, event);
+        if (received(s.key, s, event)) notifyOf(s.key, s, event, true);
         changed = true;
         break;
       case "deleted":
@@ -5333,6 +5486,43 @@ async function serve(request: Request): Promise<unknown> {
         readTimer = null;
         await persist();
       }
+      return null;
+    }
+    case "notify": {
+      const notify = notifySettings();
+      if (!notify) throw new Problem("Make an account first.");
+      if (request.on !== undefined) notify.on = request.on;
+      if (request.text !== undefined) notify.text = request.text;
+      if (request.host && request.level) notify.levels[request.host] = request.level;
+      if (request.on === false && saved?.token) {
+        // Off: the home forgets this device's subscription, and servers
+        // their wakes.
+        notify.push = null;
+        await authed(saved.token, "DELETE", "/v1/push/subscription").catch(() => null);
+      }
+      await persist();
+      wakeAll();
+      push();
+      return null;
+    }
+    case "pushKey": {
+      if (!saved?.token) throw new Problem("Sign in again on this device to turn on push.");
+      const r = await authed(saved.token, "GET", "/v1/push/key");
+      if (!r.ok) throw new Problem("Your server doesn't send pushes yet.");
+      return ((await r.json()) as { key: string }).key;
+    }
+    case "pushSubscription": {
+      const notify = notifySettings();
+      if (!notify || !saved?.token) throw new Problem("Sign in again on this device to turn on push.");
+      if (!request.subscription) {
+        notify.push = { on: false, problem: request.problem ?? "This browser can't receive pushes." };
+      } else {
+        const r = await authed(saved.token, "PUT", "/v1/push/subscription", request.subscription);
+        notify.push = r.ok ? { on: true } : { on: false, problem: "Your server refused this browser's push address." };
+      }
+      await persist();
+      wakeAll();
+      push();
       return null;
     }
     case "home": {
