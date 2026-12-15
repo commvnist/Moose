@@ -15,6 +15,7 @@ mod catch_up;
 pub mod mentions;
 mod moderation;
 mod placement;
+pub mod rich;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
@@ -421,12 +422,26 @@ pub struct Message {
     pub sent_at: u64,
     /// When the server stored it, Unix seconds.
     pub server_time: u64,
+    /// What it is: a message to show, or a reaction or edit naming one.
+    pub kind: rich::Kind,
+    /// Its text, or an edit's new text.
     pub text: String,
     /// Files sent with it.
     pub attachments: Vec<pb::Attachment>,
     /// The sender's profile key as the message carried it (32 bytes), or
     /// empty.
     pub profile_key: Vec<u8>,
+    /// How a reply, reaction or edit names this message
+    /// (comvoip-core `message_ref`).
+    pub reference: [u8; 16],
+    /// The server id of the message it replies to.
+    pub reply_to: Option<u64>,
+    /// The `reference` of the message it replies to, reacts to or edits:
+    /// it counts only for the message whose reference this is.
+    pub target_ref: Option<[u8; 16]>,
+    /// The custom emoji its text names, or a reaction's custom emoji.
+    pub emoji: Vec<pb::CustomEmoji>,
+    pub previews: Vec<pb::LinkPreview>,
     /// Loaded from history rather than received live.
     pub history: bool,
     /// The thread its sender put it in, as sealed: the app shows it there
@@ -460,6 +475,49 @@ pub const MAX_TITLE: usize = 100;
 /// Pages of pin lists read back for one that counts.
 const PIN_PAGES: u8 = 5;
 const PIN_PAGE: u32 = 20;
+
+/// Where and when a message was sent, and by whom.
+struct Sent {
+    channel: Id,
+    id: u64,
+    sender: PublicKey,
+    device: PublicKey,
+    sent_at: u64,
+    server_time: u64,
+    /// The sealed body's nonce.
+    nonce: Vec<u8>,
+    /// The SHA-256 of its envelope.
+    hash: [u8; 32],
+}
+
+impl Message {
+    fn new(at: Sent, shown: rich::Shown, history: bool) -> Self {
+        Self {
+            channel: at.channel,
+            id: at.id,
+            sender: at.sender,
+            device: at.device,
+            sent_at: at.sent_at,
+            server_time: at.server_time,
+            reference: comvoip_core::encryption::message_ref(&at.sender, &at.nonce),
+            kind: shown.kind,
+            text: shown.text,
+            attachments: shown.attachments,
+            reply_to: shown.reply_to,
+            target_ref: shown.target_ref,
+            emoji: shown.emoji,
+            previews: shown.previews,
+            profile_key: shown.profile_key,
+            history,
+            thread: None,
+            title: String::new(),
+            hash: at.hash,
+            replies: 0,
+            last_reply_at: 0,
+            held: None,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -638,60 +696,108 @@ enum Outgoing {
     Pins(pb::Content),
 }
 
-/// A queued text and the id that makes every try of it one message: a
-/// reload or a lost answer sends it again, and the server stores it once.
+/// A queued message (a text, reaction or edit, as [`rich::check`] allows)
+/// and the id that makes every try of it one message: a reload or a lost
+/// answer sends it again, and the server stores it once.
 #[derive(Clone)]
 struct Queued {
-    body: String,
+    content: pb::Content,
     send_id: [u8; 16],
-    attachments: Vec<pb::Attachment>,
+    /// The thread it goes in: a text's own, sealed in it too, or for a
+    /// reaction or edit its message's, so the thread's pages carry it.
     thread: Option<ThreadRef>,
-    title: String,
 }
 
 impl Queued {
-    fn new(body: String, attachments: Vec<pb::Attachment>) -> Self {
-        Self::placed(body, attachments, None, String::new())
+    fn new(content: pb::Content) -> Self {
+        Self::placed(content, None)
     }
 
-    fn placed(
-        body: String,
-        attachments: Vec<pb::Attachment>,
-        thread: Option<ThreadRef>,
-        title: String,
-    ) -> Self {
+    fn placed(content: pb::Content, thread: Option<ThreadRef>) -> Self {
         Self {
-            body,
+            content,
             send_id: comvoip_core::keys::random_bytes(),
-            attachments,
             thread,
-            title,
         }
     }
 
-    /// A saved text; None if its send id isn't 16 bytes.
-    fn restored(q: pb::QueuedText) -> Option<Self> {
-        let thread = match <[u8; 32]>::try_from(q.thread_hash.as_slice()) {
-            Ok(hash) if q.thread != 0 => Some(ThreadRef { id: q.thread, hash }),
-            _ => None,
-        };
-        Some(Self {
-            send_id: q.send_id.try_into().ok()?,
-            body: q.body,
-            attachments: q.attachments,
-            thread,
-            title: q.title,
+    #[cfg(test)]
+    fn text(body: &str) -> Self {
+        Self::new(pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: body.into(),
+                ..Default::default()
+            })),
         })
+    }
+
+    /// A text's body; empty for a reaction or an edit.
+    fn body(&self) -> &str {
+        match &self.content.kind {
+            Some(pb::content::Kind::Text(t)) => &t.body,
+            _ => "",
+        }
+    }
+
+    /// The words it puts in front of readers: a text's body, or an
+    /// edit's new one. Automod judges these.
+    fn said(&self) -> &str {
+        said(&self.content)
+    }
+
+    fn thread(&self) -> Option<ThreadRef> {
+        self.thread
+    }
+
+    /// A forum post's title; empty for anything else.
+    fn title(&self) -> &str {
+        match &self.content.kind {
+            Some(pb::content::Kind::Text(t)) => &t.title,
+            _ => "",
+        }
+    }
+
+    /// The files a text carries.
+    fn files(&self) -> &[pb::Attachment] {
+        match &self.content.kind {
+            Some(pb::content::Kind::Text(t)) => &t.attachments,
+            _ => &[],
+        }
     }
 
     fn saved(&self) -> pb::QueuedText {
         pb::QueuedText {
-            body: self.body.clone(),
+            body: self.body().to_owned(),
             send_id: self.send_id.to_vec(),
-            attachments: self.attachments.clone(),
-            thread: self.thread.map_or(0, |t| t.id),
-            thread_hash: self.thread.map_or_else(Vec::new, |t| t.hash.to_vec()),
-            title: self.title.clone(),
+            attachments: self.files().to_vec(),
+            thread: self.thread().map_or(0, |t| t.id),
+            thread_hash: self.thread().map_or_else(Vec::new, |t| t.hash.to_vec()),
+            title: self.title().to_owned(),
+            content: Some(self.content.clone()),
+        }
+    }
+
+    /// As [`Queued::saved`] kept it; one saved before `content` was kept
+    /// is a text of its body and files.
+    fn restored(q: pb::QueuedText, send_id: [u8; 16]) -> Self {
+        let thread = match <[u8; 32]>::try_from(q.thread_hash.as_slice()) {
+            Ok(hash) if q.thread != 0 => Some(ThreadRef { id: q.thread, hash }),
+            _ => None,
+        };
+        let content = q.content.unwrap_or_else(|| pb::Content {
+            kind: Some(pb::content::Kind::Text(pb::Text {
+                body: q.body,
+                attachments: q.attachments,
+                thread: q.thread,
+                thread_hash: q.thread_hash,
+                title: q.title,
+                ..Default::default()
+            })),
+        });
+        Self {
+            content,
+            send_id,
+            thread,
         }
     }
 }
@@ -1745,12 +1851,13 @@ impl Engine {
             .into_iter()
             .filter_map(|t| {
                 let text = t.text?;
+                let send_id = text.send_id.clone().try_into().ok()?;
                 Some(SentText {
                     hub: t.hub,
                     space: t.space,
                     id: t.id,
                     channel: t.channel,
-                    text: Queued::restored(text)?,
+                    text: Queued::restored(text, send_id),
                 })
             })
             .collect();
@@ -1855,12 +1962,21 @@ impl Engine {
                     outbox: g
                         .outbox
                         .into_iter()
-                        .map(|body| Queued::new(body, vec![]))
-                        .chain(g.queued.into_iter().map(|mut q| {
-                            if q.send_id.len() != 16 {
-                                q.send_id = comvoip_core::keys::random_bytes::<16>().to_vec();
-                            }
-                            Queued::restored(q).expect("a 16-byte send id")
+                        .map(|body| {
+                            Queued::new(pb::Content {
+                                kind: Some(pb::content::Kind::Text(pb::Text {
+                                    body,
+                                    ..Default::default()
+                                })),
+                            })
+                        })
+                        .chain(g.queued.into_iter().map(|q| {
+                            let send_id = q
+                                .send_id
+                                .clone()
+                                .try_into()
+                                .unwrap_or_else(|_| comvoip_core::keys::random_bytes());
+                            Queued::restored(q, send_id)
                         }))
                         .map(Outgoing::Text)
                         .collect(),
@@ -2091,20 +2207,58 @@ impl Engine {
         attachments: Vec<pb::Attachment>,
         now_ms: u64,
     ) {
+        self.send_content(
+            channel,
+            pb::Content {
+                kind: Some(pb::content::Kind::Text(pb::Text {
+                    body: text.to_owned(),
+                    attachments,
+                    title: title.to_owned(),
+                    ..Default::default()
+                })),
+            },
+            thread,
+            now_ms,
+        );
+    }
+
+    /// As [`Engine::send_placed`], for any person's message: a text with
+    /// a reply, custom emoji or link previews (titled by its `title`), a
+    /// reaction or an edit. `thread` places a text, and is sealed in it;
+    /// for a reaction or edit it is the thread of the message named, so
+    /// that thread's pages carry it (the server, which can't tell, counts
+    /// it as a reply there). One [`rich::check`] refuses gets
+    /// [`Event::Failed`] at once, saying why.
+    pub fn send_content(
+        &mut self,
+        channel: Id,
+        mut content: pb::Content,
+        thread: Option<ThreadRef>,
+        now_ms: u64,
+    ) {
         self.set_time(now_ms);
-        let title = title.trim();
-        let forum_post = thread.is_none() && self.is_forum(channel);
-        if forum_post && (title.is_empty() || title.chars().count() > MAX_TITLE) {
-            return self.fail(
-                Some(channel),
-                format!("Give the post a title of up to {MAX_TITLE} characters."),
-            );
+        let mut title = String::new();
+        if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
+            t.thread = thread.map_or(0, |t| t.id);
+            t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
+            t.title = t.title.trim().to_owned();
+            title.clone_from(&t.title);
+            let forum_post = thread.is_none() && self.is_forum(channel);
+            if forum_post && (t.title.is_empty() || t.title.chars().count() > MAX_TITLE) {
+                return self.fail(
+                    Some(channel),
+                    format!("Give the post a title of up to {MAX_TITLE} characters."),
+                );
+            }
+            if !forum_post && !t.title.is_empty() {
+                return self.fail(Some(channel), "Only forum posts have titles.");
+            }
+            if t.attachments.len() > MAX_ATTACHMENTS {
+                return self.fail(Some(channel), "Send up to 10 files at once.");
+            }
         }
-        if !forum_post && !title.is_empty() {
-            return self.fail(Some(channel), "Only forum posts have titles.");
-        }
-        if attachments.len() > MAX_ATTACHMENTS {
-            return self.fail(Some(channel), "Send up to 10 files at once.");
+        if let Err(problem) = rich::check(&content) {
+            return self.fail(Some(channel), problem);
         }
         if !self.text_channels().iter().any(|(id, _)| *id == channel) {
             return self.fail(Some(channel), "Messages can't be sent here.");
@@ -2119,8 +2273,8 @@ impl Engine {
             return self.fail(Some(channel), PAUSED);
         }
         if let Some(why) = self
-            .automod_refusal(channel, title)
-            .or_else(|| self.refuse_text(channel, text))
+            .automod_refusal(channel, &title)
+            .or_else(|| self.refuse_text(channel, said(&content)))
         {
             return self.fail(Some(channel), why);
         }
@@ -2128,12 +2282,7 @@ impl Engine {
             .entry(channel)
             .or_default()
             .outbox
-            .push_back(Outgoing::Text(Queued::placed(
-                text.to_owned(),
-                attachments,
-                thread,
-                title.to_owned(),
-            )));
+            .push_back(Outgoing::Text(Queued::placed(content, thread)));
         self.sync_channel(channel);
         self.pump();
     }
@@ -2264,7 +2413,7 @@ impl Engine {
     /// Gives up the uploads a text carried that won't be sent, so they stop
     /// counting against this member's waiting files at once.
     fn give_up_files(&mut self, text: &Queued) {
-        for a in &text.attachments {
+        for a in text.files() {
             self.request(
                 Pending::RemoveUpload,
                 Request::RemoveUpload(pb::RemoveUpload {
@@ -2863,24 +3012,25 @@ impl Engine {
                         channel,
                         text: queued.clone(),
                     });
-                    self.events.push(Event::Message(Box::new(Message {
-                        channel,
-                        id: a.id,
-                        sender: self.keys.identity.public(),
-                        device: self.keys.device.public(),
-                        sent_at: self.now,
-                        server_time: a.server_time,
-                        text: queued.body,
-                        attachments: queued.attachments,
-                        profile_key: self.profile_key.clone(),
-                        history: false,
-                        thread: queued.thread,
-                        title: queued.title,
-                        hash,
-                        replies: 0,
-                        last_reply_at: 0,
-                        held: None,
-                    })));
+                    if let Some(shown) = rich::shown(&queued.content) {
+                        let at = Sent {
+                            channel,
+                            id: a.id,
+                            sender: self.keys.identity.public(),
+                            device: self.keys.device.public(),
+                            sent_at: self.now,
+                            server_time: a.server_time,
+                            nonce: queued.send_id.to_vec(),
+                            hash,
+                        };
+                        let mut message = Message::new(at, shown, false);
+                        if matches!(message.kind, rich::Kind::Text) {
+                            message.profile_key = self.profile_key.clone();
+                            message.thread = queued.thread();
+                            message.title = queued.title().to_owned();
+                        }
+                        self.events.push(Event::Message(Box::new(message)));
+                    }
                 }
                 self.sync_slot(slot);
             }
@@ -3629,9 +3779,29 @@ impl Engine {
             .into_iter()
             .partition(|t| t.hub == hub && t.space == space && t.id > side.messages_after);
         next.sent = kept.into();
-        for t in dropped.into_iter().filter(|t| !t.text.body.is_empty()) {
+        // Reactions and edits go with them: the messages they named may be
+        // gone too. A reply keeps naming a message only the losing copy
+        // never held.
+        for t in dropped {
+            let Some(pb::content::Kind::Text(mut body)) = t.text.content.kind else {
+                continue;
+            };
+            if body.body.is_empty() {
+                continue;
+            }
+            body.attachments.clear();
+            if rich::shown(&pb::Content {
+                kind: Some(pb::content::Kind::Text(body.clone())),
+            })
+            .and_then(|s| s.reply_to)
+            .is_some_and(|to| to > side.messages_after)
+            {
+                body.reply_to.clear();
+            }
             let text = Queued {
-                attachments: Vec::new(),
+                content: pb::Content {
+                    kind: Some(pb::content::Kind::Text(body)),
+                },
                 ..t.text
             };
             next.channels
@@ -5182,8 +5352,8 @@ impl Engine {
             Some(Outgoing::Text(text)) => {
                 // A forum post's title is judged on its own, so no term
                 // matches across it and the body.
-                self.automod_refusal(channel, &text.title)
-                    .or_else(|| self.automod_refusal(channel, &text.body))
+                self.automod_refusal(channel, text.title())
+                    .or_else(|| self.automod_refusal(channel, text.said()))
             }
             _ => None,
         };
@@ -5227,38 +5397,41 @@ impl Engine {
         let control = matches!(next, Outgoing::Control(_));
         let pins = matches!(next, Outgoing::Pins(_));
         let thread = match next {
-            Outgoing::Text(text) => text.thread.map_or(0, |t| t.id),
+            Outgoing::Text(text) => text.thread().map_or(0, |t| t.id),
             _ => 0,
         };
         let (content, send_id) = match next {
-            Outgoing::Text(text) => (
-                pb::Content {
-                    kind: Some(pb::content::Kind::Text(pb::Text {
-                        thread,
-                        thread_hash: text.thread.map_or_else(Vec::new, |t| t.hash.to_vec()),
-                        title: text.title.clone(),
-                        body: text.body.clone(),
-                        reply_to: vec![],
-                        attachments: text.attachments.clone(),
-                        profile_key: self.profile_key.clone(),
-                    })),
-                },
-                text.send_id.to_vec(),
-            ),
+            Outgoing::Text(text) => {
+                let mut content = text.content.clone();
+                // The profile key goes on as each try is sealed, so a text
+                // queued before a new key carries the new one.
+                if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
+                    t.profile_key = self.profile_key.clone();
+                }
+                (content, text.send_id.to_vec())
+            }
             Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![]),
         };
         let attachments = match next {
-            Outgoing::Text(text) => text.attachments.iter().map(|a| a.blob.clone()).collect(),
+            Outgoing::Text(text) => text.files().iter().map(|a| a.blob.clone()).collect(),
             Outgoing::Control(_) | Outgoing::Pins(_) => vec![],
         };
         let wake_hints = match next {
-            Outgoing::Text(text) => mentions::wake_hints(&text.body),
+            Outgoing::Text(text) => mentions::wake_hints(text.body()),
             Outgoing::Control(_) | Outgoing::Pins(_) => None,
         };
-        let envelope = match self
-            .device
-            .seal_in(group, channel, content, gossip, self.now)
-        {
+        // Every try of a person's message seals its send id as the body's
+        // nonce, so its reference is the same whichever try is stored.
+        let sealed = match next {
+            Outgoing::Text(text) => {
+                self.device
+                    .seal_once(group, channel, content, gossip, self.now, text.send_id)
+            }
+            Outgoing::Control(_) | Outgoing::Pins(_) => self
+                .device
+                .seal_in(group, channel, content, gossip, self.now),
+        };
+        let envelope = match sealed {
             Ok(envelope) => envelope,
             Err(EncryptionError::TooLarge) => {
                 if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
@@ -5721,64 +5894,47 @@ impl Engine {
     }
 
     /// What an opened, non-control message shows: a text, placed by its
-    /// sealed thread, or nothing. A pin list is taken in as one; any
-    /// other content shows nothing.
+    /// sealed thread, a reaction or an edit ([`rich::shown`]), or
+    /// nothing. A pin list is taken in as one.
     fn opened_content(
         &mut self,
         m: &pb::StoredMessage,
         o: &Opened,
         history: bool,
     ) -> Option<Message> {
-        let t = match &o.content.kind {
-            Some(pb::content::Kind::Text(t)) => t,
-            Some(pb::content::Kind::Pins(list)) => {
-                self.pins_seen(m.channel, m.id, o.identity, list);
-                return None;
-            }
-            _ => return None,
-        };
-        let thread = match t.thread {
-            0 => None,
-            // A reference without its root's hash can be shown under no
-            // root.
-            id => Some(ThreadRef {
-                id,
-                hash: t.thread_hash.as_slice().try_into().ok()?,
-            }),
-        };
-        let forum = self
-            .community
-            .as_ref()
-            .and_then(|c| c.channels.get(&m.channel))
-            .is_some_and(|ch| ch.forum);
-        let title = if forum && thread.is_none() {
-            t.title.chars().take(MAX_TITLE).collect()
-        } else {
-            String::new()
-        };
-        Some(Message {
+        if let Some(pb::content::Kind::Pins(list)) = &o.content.kind {
+            self.pins_seen(m.channel, m.id, o.identity, list);
+            return None;
+        }
+        let shown = rich::shown(&o.content)?;
+        let at = Sent {
             channel: m.channel,
             id: m.id,
             sender: o.identity,
             device: o.device,
             sent_at: o.sent_at,
             server_time: m.server_time,
-            text: t.body.clone(),
-            attachments: t.attachments.clone(),
-            // Anything but a key's length is dropped here, once.
-            profile_key: if t.profile_key.len() == 32 {
-                t.profile_key.clone()
-            } else {
-                Vec::new()
-            },
-            history,
-            thread,
-            title,
+            nonce: o.nonce.clone(),
             hash: o.id,
-            replies: m.replies,
-            last_reply_at: m.last_reply_at,
-            held: None,
-        })
+        };
+        let mut message = Message::new(at, shown, history);
+        message.replies = m.replies;
+        message.last_reply_at = m.last_reply_at;
+        if let Some(pb::content::Kind::Text(t)) = &o.content.kind {
+            message.thread = match t.thread {
+                0 => None,
+                // A reference without its root's hash can be shown under no
+                // root.
+                id => Some(ThreadRef {
+                    id,
+                    hash: t.thread_hash.as_slice().try_into().ok()?,
+                }),
+            };
+            if message.thread.is_none() && self.is_forum(m.channel) {
+                message.title = t.title.chars().take(MAX_TITLE).collect();
+            }
+        }
+        Some(message)
     }
 
     /// Takes in pin list `id` from `sender`: shown when its sender may
@@ -5834,6 +5990,16 @@ fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
         early.remove(0);
     }
     early.push(m);
+}
+
+/// The words a person's message puts in front of readers: a text's body,
+/// or an edit's new one; none for a reaction.
+pub(crate) fn said(content: &pb::Content) -> &str {
+    match &content.kind {
+        Some(pb::content::Kind::Text(t)) => &t.body,
+        Some(pb::content::Kind::Edit(e)) => &e.body,
+        _ => "",
+    }
 }
 
 fn open_change(entry: &Signed) -> Option<Change> {
@@ -6698,10 +6864,7 @@ mod tests {
     #[test]
     fn queued_texts_keep_their_send_ids_across_a_restore_and_older_saves_gain_some() {
         let mut e = engine();
-        let texts = [
-            Queued::new("first".into(), vec![]),
-            Queued::new("second".into(), vec![]),
-        ];
+        let texts = [Queued::text("first"), Queued::text("second")];
         assert_ne!(texts[0].send_id, texts[1].send_id);
         e.channels
             .entry(1)
@@ -6713,11 +6876,14 @@ mod tests {
             .outbox
             .iter()
             .map(|o| match o {
-                Outgoing::Text(t) => (t.body.clone(), t.send_id),
+                Outgoing::Text(t) => (t.body().to_owned(), t.send_id),
                 Outgoing::Control(_) | Outgoing::Pins(_) => panic!("a control message was kept"),
             })
             .collect();
-        assert_eq!(kept, texts.map(|t| (t.body, t.send_id)).to_vec());
+        assert_eq!(
+            kept,
+            texts.map(|t| (t.body().to_owned(), t.send_id)).to_vec()
+        );
 
         // A save from before send ids keeps its texts, each given one.
         let mut state = pb::ClientState::decode(engine().snapshot().as_slice()).unwrap();
@@ -6736,10 +6902,77 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            older.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(),
+            older.iter().map(|t| t.body()).collect::<Vec<_>>(),
             ["older", "oldest"]
         );
         assert_ne!(older[0].send_id, older[1].send_id);
+    }
+
+    #[test]
+    fn a_queued_reaction_stays_one_across_a_restore_and_an_older_saved_text_keeps_its_files() {
+        let reaction = pb::Content {
+            kind: Some(pb::content::Kind::Reaction(pb::Reaction {
+                target: 4,
+                emoji: "👍".into(),
+                ..Default::default()
+            })),
+        };
+        let mut e = engine();
+        let in_thread = ThreadRef {
+            id: 3,
+            hash: [2; 32],
+        };
+        let queued = Queued::placed(reaction.clone(), Some(in_thread));
+        e.channels
+            .entry(1)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Text(queued.clone()));
+        let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
+        match restored.channels[&1].outbox.front() {
+            Some(Outgoing::Text(t)) => {
+                assert_eq!(t.content, reaction);
+                assert_eq!(t.send_id, queued.send_id);
+                assert_eq!(t.thread(), Some(in_thread));
+            }
+            _ => panic!("the reaction wasn't kept"),
+        }
+
+        // Saved by an app from before `content`: a text of body and files.
+        let file = pb::Attachment {
+            blob: vec![1; 16],
+            name: "a.txt".into(),
+            ..Default::default()
+        };
+        let mut state = pb::ClientState::decode(engine().snapshot().as_slice()).unwrap();
+        state.groups.push(pb::ChannelGroup {
+            channel: 2,
+            queued: vec![pb::QueuedText {
+                body: "with a file".into(),
+                send_id: vec![9; 16],
+                attachments: vec![file.clone()],
+                thread: 5,
+                thread_hash: vec![7; 32],
+                title: String::new(),
+                content: None,
+            }],
+            ..Default::default()
+        });
+        let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        match restored.channels[&2].outbox.front() {
+            Some(Outgoing::Text(t)) => {
+                assert_eq!(t.body(), "with a file");
+                assert_eq!(t.files(), [file]);
+                assert_eq!(
+                    t.thread(),
+                    Some(ThreadRef {
+                        id: 5,
+                        hash: [7; 32]
+                    })
+                );
+            }
+            _ => panic!("the older text wasn't kept"),
+        }
     }
 
     #[test]
@@ -6871,7 +7104,7 @@ mod tests {
                 space: 3,
                 id,
                 channel: 1,
-                text: Queued::new(body.into(), vec![]),
+                text: Queued::text(body),
             });
         }
         e.take();
@@ -6902,7 +7135,7 @@ mod tests {
             .outbox
             .iter()
             .filter_map(|o| match o {
-                Outgoing::Text(t) => Some(t.body.as_str()),
+                Outgoing::Text(t) => Some(t.body()),
                 Outgoing::Control(_) | Outgoing::Pins(_) => None,
             })
             .collect();
@@ -6975,7 +7208,7 @@ mod tests {
                 space,
                 id: 8,
                 channel: 1,
-                text: Queued::new("written at b".into(), vec![]),
+                text: Queued::text("written at b"),
             });
             e.take();
             e
@@ -7033,7 +7266,7 @@ mod tests {
             .outbox
             .iter()
             .filter_map(|o| match o {
-                Outgoing::Text(t) => Some(t.body.as_str()),
+                Outgoing::Text(t) => Some(t.body()),
                 Outgoing::Control(_) | Outgoing::Pins(_) => None,
             })
             .collect();
@@ -7204,9 +7437,9 @@ mod tests {
         let mut e = engine();
         for (channel, texts) in [(1, ["sending", "queued"]), (2, ["first", "second"])] {
             e.channels.entry(channel).or_default().outbox.extend([
-                Outgoing::Text(Queued::new(texts[0].into(), vec![])),
+                Outgoing::Text(Queued::text(texts[0])),
                 Outgoing::Control(pb::Content::default()),
-                Outgoing::Text(Queued::new(texts[1].into(), vec![])),
+                Outgoing::Text(Queued::text(texts[1])),
             ]);
         }
         // Channel 1's front text is with the server.
@@ -7231,7 +7464,7 @@ mod tests {
         assert_eq!(failed, BTreeMap::from([(1, 1), (2, 2)]));
         assert!(matches!(
             e.channels[&1].outbox.iter().collect::<Vec<_>>()[..],
-            [Outgoing::Text(t)] if t.body == "sending"
+            [Outgoing::Text(t)] if t.body() == "sending"
         ));
         assert!(e.channels[&2].outbox.is_empty());
     }
@@ -7241,7 +7474,7 @@ mod tests {
         let mut e = engine();
         e.channels.entry(1).or_default().outbox.extend([
             Outgoing::Control(pb::Content::default()),
-            Outgoing::Text(Queued::new("text".into(), vec![])),
+            Outgoing::Text(Queued::text("text")),
         ]);
         e.request(
             Pending::Send {
@@ -7269,7 +7502,7 @@ mod tests {
             .outbox
             .iter()
             .map(|o| match o {
-                Outgoing::Text(t) => t.body.as_str(),
+                Outgoing::Text(t) => t.body(),
                 Outgoing::Control(_) => "control",
                 Outgoing::Pins(_) => "pins",
             })

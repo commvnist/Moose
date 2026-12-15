@@ -64,6 +64,10 @@ pub struct Reported {
     /// A forum post's title; empty for none.
     pub title: String,
     pub text: String,
+    /// For a reported edit: the id and reference of the message it
+    /// claims to change, which a moderator deletes with it only after
+    /// checking it is the same sender's.
+    pub edits: Option<(u64, [u8; 16])>,
 }
 
 impl Moderation {
@@ -419,9 +423,20 @@ impl Engine {
                         );
                     }
                     Ok(checked) => {
-                        let (title, text) = match &checked.content.kind {
-                            Some(pb::content::Kind::Text(t)) => (t.title.clone(), t.body.clone()),
-                            _ => (String::new(), String::new()),
+                        // A reported edit shows its new text.
+                        let title = match &checked.content.kind {
+                            Some(pb::content::Kind::Text(t)) => t.title.clone(),
+                            _ => String::new(),
+                        };
+                        let text = crate::said(&checked.content).to_owned();
+                        let edits = match &checked.content.kind {
+                            Some(pb::content::Kind::Edit(e)) => e
+                                .target_ref
+                                .as_slice()
+                                .try_into()
+                                .ok()
+                                .map(|r| (e.target, r)),
+                            _ => None,
                         };
                         report.reported = Some(Reported {
                             sender: checked.identity,
@@ -429,6 +444,7 @@ impl Engine {
                             sent_at: checked.sent_at,
                             title,
                             text,
+                            edits,
                         });
                     }
                     Err(e) => report.problem = Some(e.to_string()),

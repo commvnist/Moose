@@ -25,6 +25,36 @@ export function mentionNames(text: string, members: Map<string, Member>, roles: 
   });
 }
 
+/// Each mention token of `text` and the name it shows, from
+/// `mentionNames`.
+export function mentionsShown(text: string, names: string[]): Map<string, string> {
+  return new Map([...text.matchAll(TOKEN)].map((m, i) => [m[0], names[i] ?? m[0]]));
+}
+
+/// Shows `text` with each mention token in it as its name (`mentionsShown`).
+export function MentionsIn({ text, mentions }: { text: string; mentions: Map<string, string> }) {
+  if (mentions.size === 0) return <>{text}</>;
+  const parts: ReactNode[] = [];
+  let at = 0;
+  for (const m of text.matchAll(TOKEN)) {
+    parts.push(text.slice(at, m.index));
+    at = m.index + m[0].length;
+    parts.push(
+      <span key={m.index} className="mention">
+        {mentions.get(m[0]) ?? m[0]}
+      </span>,
+    );
+  }
+  parts.push(text.slice(at));
+  return (
+    <>
+      {parts.map((p, k) => (
+        <Fragment key={k}>{p}</Fragment>
+      ))}
+    </>
+  );
+}
+
 /// A message's text with its mentions shown by `names`, from
 /// `mentionNames`: a row compares those rather than the member list,
 /// which is new with each update.
@@ -161,6 +191,15 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
     return out;
   }
 
+  /// A sent text back as a draft, to edit it: each mention token it holds
+  /// shown as its name, and counted as picked, so `sent` gives the tokens
+  /// back.
+  function restore(text: string): string {
+    const found = options.filter((o) => o.shown !== o.token && text.includes(o.token));
+    setPicked(found);
+    return found.reduce((out, o) => out.split(o.token).join(o.shown), text);
+  }
+
   return {
     open,
     offered,
@@ -169,6 +208,7 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
     onKey,
     sent,
     reset: () => setPicked([]),
+    restore,
     track: (input: HTMLTextAreaElement) => setCaret(input.selectionStart ?? input.value.length),
   };
 }

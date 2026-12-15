@@ -1,6 +1,7 @@
 import {
   Fragment,
   memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -60,6 +61,7 @@ import {
   MicIcon,
   MicOffIcon,
   PaperclipIcon,
+  PencilIcon,
   PhoneIcon,
   PhoneOffIcon,
   PinIcon,
@@ -68,9 +70,12 @@ import {
   SearchIcon,
   ScreenShareIcon,
   ScreenShareOffIcon,
+  ReplyIcon,
   SendIcon,
   SettingsIcon,
   ShieldCheckIcon,
+  SmileIcon,
+  SmilePlusIcon,
   SpeakerIcon,
   ThreadIcon,
   TrashIcon,
@@ -82,10 +87,25 @@ import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
 import { hotkeyName, hotkeyOf, setVoiceSettings, useVoiceSettings, type NoiseSuppression } from "./voice";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
+import { onlyEmoji, plain } from "./markdown";
+import { fold, type Reacted, type Shown } from "./rich";
+import { named } from "./emoji";
+import { canPreview, setPreviewSetting, useLinkPreviews, usePreviewSetting } from "./previews";
+import {
+  CustomEmojiSettings,
+  EmojiPicker,
+  Markdown,
+  Previews,
+  Reactions,
+  RepliedTo,
+  emojiMap,
+  useEmojiLibrary,
+} from "./MessageParts";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
-import { MentionText, mentionNames, mentionOptions, useMentions } from "./mentions";
+import { MentionText, mentionNames,
+  mentionsShown, mentionOptions, useMentions } from "./mentions";
 import { NotificationSettings, useNotifications } from "./notify";
 import { MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, topLevel } from "./threads";
@@ -1332,7 +1352,7 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
       if (!m) continue;
       const channel = Number(key);
       now.set(channel, m.id);
-      if (!before || before.get(channel) === m.id || m.sender === me) continue;
+      if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit) continue;
       if (Date.now() / 1000 - m.serverTime > FRESH_SECONDS) continue;
       if (channel !== shown || document.hidden || !document.hasFocus()) chime = true;
     }
@@ -2548,6 +2568,7 @@ function Settings({ onClose }: { onClose: () => void }) {
   const screen = useScreen();
   const home = screen?.home ?? null;
   const [open, setOpen] = useState<"profile" | "recovery" | null>(null);
+  const previews = usePreviewSetting();
   if (open === "profile" && home) {
     return (
       <EditProfile
@@ -2602,7 +2623,23 @@ function Settings({ onClose }: { onClose: () => void }) {
           </button>
         </div>
         <NotificationSettings client={client} />
-        <p className="fine">These settings are kept on this device only.</p>
+        {canPreview && (
+          <>
+            <h3 className="dialog-section">Messages</h3>
+            <label className="toggle">
+              <input type="checkbox" checked={previews} onChange={(e) => setPreviewSetting(e.target.checked)} />
+              <span>
+                <strong>Link previews</strong>
+                <small className="muted">
+                  This device fetches the links you write and sends a preview, encrypted, with your message. The sites
+                  see this device's address; the people reading never fetch anything.
+                </small>
+              </span>
+            </label>
+          </>
+        )}
+        <p className="fine">These settings and your custom emoji are kept on this device only.</p>
+        <CustomEmojiSettings />
         <DeviceLock />
       </div>
     </Dialog>
@@ -3408,7 +3445,8 @@ function Conversation({
   members: Map<string, Member>;
   /// The community's roles, highest first; none in a conversation.
   roles?: Role[];
-  me?: string;
+  /// This member's identity.
+  me: string | undefined;
   onMembers?: () => void;
   /// A conversation's key, when this is one rather than a community's channel.
   conversation?: string;
@@ -3452,15 +3490,23 @@ function Conversation({
   // composer re-renders none of the messages.
   const loaded = community?.loaded;
   const all = useMemo(() => (loaded ? known(pages, loaded) : pages), [pages, loaded]);
+  // Reactions and edits fold into the messages they name, wherever those
+  // show; they are never rows of their own.
+  const shownAll = useMemo(() => fold(all, me), [all, me]);
   const rootId = community?.root ?? null;
-  const root = useMemo(() => (rootId === null ? null : (all.find((m) => m.id === rootId) ?? null)), [all, rootId]);
+  const root = useMemo(
+    () => (rootId === null ? null : (all.find((m) => m.id === rootId && !m.reaction && !m.edit) ?? null)),
+    [all, rootId],
+  );
   const forum = channel.forum && !root;
   const threaded = !!community;
-  const messages = useMemo(
-    () => (root ? [root, ...repliesOf(root, all)] : threaded ? topLevel(pages) : pages),
-    [root, all, pages, threaded],
-  );
-  const rootOnly = useMemo(() => (root ? [root] : null), [root]);
+  const messages = useMemo(() => {
+    const rows = root ? [root, ...repliesOf(root, all)] : threaded ? topLevel(pages) : null;
+    if (!rows) return shownAll;
+    const ids = new Set(rows.map((m) => m.id));
+    return shownAll.filter((s) => ids.has(s.message.id));
+  }, [root, all, pages, threaded, shownAll]);
+  const rootOnly = useMemo(() => (root ? messages.slice(0, 1) : null), [root, messages]);
   const replies = useMemo(() => messages.slice(1), [messages]);
   const pending = screen.pending.filter((p) => p.channel === channel.id && (p.thread ?? null) === (root?.id ?? null));
   const slowWait = useCountdown(channel.slowWait);
@@ -3473,12 +3519,14 @@ function Conversation({
   const pinnedIds = useMemo(() => new Set(pins.map((p) => p.id)), [pins]);
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
   const counts = useMemo(
-    () => (threaded && !root ? new Map(messages.map((m) => [m.id, replyCount(m, all)])) : undefined),
+    () => (threaded && !root ? new Map(messages.map(({ message: m }) => [m.id, replyCount(m, all)])) : undefined),
     [threaded, root, messages, all],
   );
-  // Rows hold functions that call the newest of these.
-  const latest = useRef({ pin, onThread: community?.onThread });
-  latest.current = { pin, onThread: community?.onThread };
+  // Rows hold functions that call the newest of these, through objects
+  // that stay the same, so the list needn't re-render as the draft
+  // changes.
+  const latest = useRef({ pin, onThread: community?.onThread, startReply, startEdit, react });
+  latest.current = { pin, onThread: community?.onThread, startReply, startEdit, react };
   const rowActions = useMemo(
     () => ({
       counts,
@@ -3507,14 +3555,20 @@ function Conversation({
   const files = screen.uploads.filter((u) => u.channel === channel.id);
   const uploading = files.some((u) => !u.ready);
   const [draft, setDraft] = useState("");
+  /// The message a reply answers, or the message being edited.
+  const [replying, setReplying] = useState<Shown | null>(null);
+  const [editing, setEditing] = useState<Shown | null>(null);
+  const [picking, setPicking] = useState(false);
+  const custom = useEmojiLibrary();
+  const composer = useRef<HTMLTextAreaElement>(null);
   const [fileProblem, setFileProblem] = useState<string | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const composer = useRef<HTMLTextAreaElement>(null);
   const ready = screen.ready.includes(channel.id);
   const [verifying, setVerifying] = useState(false);
   const held = peer?.keyChange?.hold === true;
   const maySend = channel.canSend && !readOnly && !held;
+  const previewsFor = useLinkPreviews(maySend ? draft : "");
   const mayAttach = maySend && channel.canAttach;
   const options = useMemo(
     () => mentionOptions([...members.values()], roles, me, conversation !== undefined || channel.canMentionEveryone),
@@ -3522,6 +3576,7 @@ function Conversation({
   );
   const mentions = useMentions(draft, setDraft, options);
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
+  const nameOf = useCallback((identity: string) => label(members.get(identity)), [members]);
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
@@ -3535,7 +3590,7 @@ function Conversation({
   const log = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!focus) return;
-    if (messages.some((m) => m.id === focus.id)) {
+    if (messages.some((m) => m.message.id === focus.id)) {
       if (asked.current === focus && focused === focus.id) return;
       asked.current = focus;
       setFocusProblem(null);
@@ -3571,6 +3626,30 @@ function Conversation({
   function send() {
     const text = draft.trim();
     if (slowWait > 0) return;
+    if (editing) {
+      if (!text) return;
+      const sent = mentions.sent(text);
+      const ref = editing.message.ref;
+      if (ref && sent !== editing.text) {
+        // Emoji the message already carried stay usable in its new text.
+        const known = [...editing.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
+        void client.request({
+          op: "edit",
+          channel: channel.id,
+          conversation,
+          target: editing.message.id,
+          targetRef: ref,
+          text: sent,
+          emoji: named(sent, known),
+          previews: previewsFor(sent),
+          ...(editing.message.thread ? { thread: editing.message.thread } : {}),
+        });
+      }
+      setEditing(null);
+      setDraft("");
+      mentions.reset();
+      return;
+    }
     if ((!text && files.length === 0) || (forum && !postTitle.trim())) {
       setWaiting(false);
       return;
@@ -3585,6 +3664,10 @@ function Conversation({
     setFileProblem(null);
     play("messageOut");
     const thread = root ? refOf(root) : null;
+    const to = replying?.message.ref ? { id: replying.message.id, ref: replying.message.ref } : undefined;
+    setReplying(null);
+    const emoji = named(text, custom);
+    const previews = previewsFor(text);
     void client.request({
       op: "send",
       channel: channel.id,
@@ -3593,9 +3676,70 @@ function Conversation({
       files: files.map((f) => f.id),
       ...(thread ? { thread } : {}),
       ...(forum ? { title: postTitle.trim() } : {}),
+      ...(to ? { replyTo: to } : {}),
+      ...(emoji.length ? { emoji } : {}),
+      ...(previews.length ? { previews } : {}),
     });
     setPostTitle("");
   }
+
+  function react(m: Shown, emoji: string, customEmoji: Reacted["custom"], remove: boolean) {
+    if (!m.message.ref) return;
+    void client.request({
+      op: "react",
+      channel: channel.id,
+      conversation,
+      target: m.message.id,
+      targetRef: m.message.ref,
+      emoji,
+      ...(customEmoji ? { custom: customEmoji } : {}),
+      remove,
+      ...(m.message.thread ? { thread: m.message.thread } : {}),
+    });
+  }
+
+  function startReply(m: Shown) {
+    setEditing(null);
+    setReplying(m);
+    composer.current?.focus();
+  }
+
+  function startEdit(m: Shown) {
+    setReplying(null);
+    setEditing(m);
+    setDraft(mentions.restore(m.text));
+    composer.current?.focus();
+  }
+
+  function cancel() {
+    if (editing) {
+      setDraft("");
+      mentions.reset();
+    }
+    setEditing(null);
+    setReplying(null);
+  }
+
+  function insert(text: string) {
+    const box = composer.current;
+    const at = box?.selectionStart ?? draft.length;
+    const end = box?.selectionEnd ?? draft.length;
+    setDraft(draft.slice(0, at) + text + draft.slice(end));
+    setPicking(false);
+    requestAnimationFrame(() => {
+      box?.focus();
+      box?.setSelectionRange(at + text.length, at + text.length);
+    });
+  }
+
+  const actions = useMemo<RowActions>(
+    () => ({
+      reply: (m) => latest.current.startReply(m),
+      edit: (m) => latest.current.startEdit(m),
+      react: (m, emoji, custom, remove) => latest.current.react(m, emoji, custom, remove),
+    }),
+    [],
+  );
 
   function attach(list: FileList | File[]) {
     const chosen = [...list];
@@ -3637,6 +3781,16 @@ function Conversation({
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       send();
+    } else if (event.key === "Escape" && (editing || replying)) {
+      event.preventDefault();
+      cancel();
+    } else if (event.key === "ArrowUp" && !draft && !editing && maySend) {
+      // As in most chat apps: the up arrow edits the newest of one's own.
+      const mine = messages.findLast((m) => m.message.sender === me && m.text && m.message.ref);
+      if (mine) {
+        event.preventDefault();
+        startEdit(mine);
+      }
     }
   }
 
@@ -3658,7 +3812,7 @@ function Conversation({
               <span className="sigil" aria-hidden="true">
                 <ThreadIcon size={18} />
               </span>
-              {root.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
+              {rootOnly?.[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
             </h2>
             <p className="muted">in #{channel.name}</p>
           </>
@@ -3742,22 +3896,22 @@ function Conversation({
         {forum && community && (
           <ul className="posts" aria-label={`Posts in ${channel.name}`}>
             {[...messages]
-              .sort((a, b) => lastActivity(b, all) - lastActivity(a, all) || b.id - a.id)
-              .map((m) => {
+              .sort((a, b) => lastActivity(b.message, all) - lastActivity(a.message, all) || b.message.id - a.message.id)
+              .map(({ message: m, text, held }) => {
                 const count = replyCount(m, all);
                 return (
                   <li key={m.id}>
                     <button type="button" className="post" onClick={() => community.onThread(m.id)}>
-                      {m.held && !channel.canManageMessages ? (
+                      {held && !channel.canManageMessages ? (
                         <>
                           <strong>Hidden post</strong>
-                          <span className="muted snippet">Hidden by this server's rule "{m.held}".</span>
+                          <span className="muted snippet">Hidden by this server's rule "{held}".</span>
                         </>
                       ) : (
                         <>
-                          <strong>{m.title || m.text.split("\n")[0] || "Untitled post"}</strong>
-                          {m.held && <span className="muted snippet">Hidden from members by this server's rule "{m.held}".</span>}
-                          {m.text && <span className="muted snippet">{m.text}</span>}
+                          <strong>{m.title || plain(text).split("\n")[0] || "Untitled post"}</strong>
+                          {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
+                          {text && <span className="muted snippet">{plain(text, true)}</span>}
                         </>
                       )}
                       <small className="muted">
@@ -3778,6 +3932,9 @@ function Conversation({
             canDelete={channel.canManageMessages}
             focused={focused}
             reportAs={reportAs}
+            me={me}
+            maySend={maySend}
+            actions={actions}
             {...rowActions}
           />
         )}
@@ -3797,6 +3954,9 @@ function Conversation({
               canDelete={channel.canManageMessages}
               focused={focused}
               reportAs={reportAs}
+              me={me}
+              maySend={maySend}
+              actions={actions}
               {...rowActions}
             />
           </>
@@ -3870,6 +4030,27 @@ function Conversation({
           ))}
         </ul>
       )}
+      {previewsFor(draft).length > 0 && (
+        <p className="composing-previews muted" aria-label="Link previews to send">
+          {previewsFor(draft).map((p) => (
+            <span key={p.url}>Preview: {p.title || p.site}</span>
+          ))}
+        </p>
+      )}
+      {(replying || editing) && (
+        <div className="composing" role="status">
+          {editing ? (
+            <span>Editing your message</span>
+          ) : (
+            <span>
+              Replying to <strong>{label(members.get(replying!.message.sender))}</strong>
+            </span>
+          )}
+          <button type="button" className="icon-button small" aria-label={editing ? "Stop editing" : "Stop replying"} title="Cancel (Esc)" onClick={cancel}>
+            <CloseIcon size={14} />
+          </button>
+        </div>
+      )}
       <form
         className={forum && maySend ? "composer forum" : "composer"}
         onSubmit={(e) => {
@@ -3930,6 +4111,21 @@ function Conversation({
             maxLength={MAX_TITLE}
           />
         )}
+        {maySend && (
+          <div className="picker-anchor">
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Add emoji"
+              aria-expanded={picking}
+              title="Emoji"
+              onClick={() => setPicking(!picking)}
+            >
+              <SmileIcon size={18} />
+            </button>
+            {picking && <EmojiPicker label="Emoji" onPick={(e) => insert(e)} onClose={() => setPicking(false)} />}
+          </div>
+        )}
         <textarea
           ref={composer}
           value={draft}
@@ -3972,7 +4168,13 @@ function Conversation({
         <button
           className={waiting ? "primary send" : "primary send icon-only"}
           type="submit"
-          disabled={!maySend || waiting || slowWait > 0 || (!draft.trim() && files.length === 0) || (forum && !postTitle.trim())}
+          disabled={
+            !maySend ||
+            waiting ||
+            slowWait > 0 ||
+            (!draft.trim() && (files.length === 0 || !!editing)) ||
+            (forum && !postTitle.trim())
+          }
           title={waiting ? undefined : "Send (Enter)"}
         >
           {waiting ? (
@@ -3992,7 +4194,8 @@ function Conversation({
           ) : (
             <ul className="pins" aria-label="Pinned messages">
               {pins.map((p) => {
-                const m = pinned(p, all);
+                const found = pinned(p, all);
+                const m = found === null || found === "changed" ? found : (shownAll.find((x) => x.message === found) ?? null);
                 return (
                   <li key={p.id}>
                     {m === null || m === "changed" ? (
@@ -4010,27 +4213,31 @@ function Conversation({
                       </div>
                     ) : (
                       <MessageRow
-                        message={m}
-                        name={label(members.get(m.sender))}
-                        address={members.get(m.sender)?.address}
+                        shown={m}
+                        name={label(members.get(m.message.sender))}
+                        address={members.get(m.message.sender)?.address}
                         grouped={false}
                         today={new Date().toDateString()}
                         where={where}
                         canDelete={false}
-                        names={mentionNames(m.text, members, roleById)}
+                        canAct={false}
+                        canEdit={false}
+                        names={nameOf}
+                        mentioned={mentionNames(m.text, members, roleById)}
+                        actions={actions}
                         focused={false}
-                        canReport={reportAs !== undefined && m.sender !== reportAs}
+                        canReport={reportAs !== undefined && m.message.sender !== reportAs}
                         pinned
                         onPin={rowActions.onPin}
                         onThread={
-                          m.thread
+                          m.message.thread
                             ? undefined
                             : (id) => {
                                 setShowPins(false);
                                 community.onThread(id);
                               }
                         }
-                        replies={m.thread ? 0 : replyCount(m, all)}
+                        replies={m.message.thread ? 0 : replyCount(m.message, all)}
                       />
                     )}
                   </li>
@@ -4158,6 +4365,7 @@ function ReportsDialog({
                 report={r}
                 channel={community.channels.find((c) => c.id === r.channel)?.name ?? "a deleted channel"}
                 sender={r.sender ? members.get(r.sender) : undefined}
+                edited={editedBy(r, screen)}
                 mayTimeout={mayTimeout}
                 onMember={onMember}
               />
@@ -4174,16 +4382,29 @@ function ReportsDialog({
   );
 }
 
+/// The message a reported edit changes, where this device has it and its
+/// sender sent the edit too (as `editsMessage` checks); null when it
+/// doesn't, undefined when the report isn't of an edit.
+function editedBy(r: Report, screen: Screen): ChatMessage | null | undefined {
+  if (!r.edits || r.sender === null) return undefined;
+  const { id, ref } = r.edits;
+  const list = [...(screen.messages[r.channel] ?? []), ...(screen.loaded[r.channel] ?? [])];
+  return list.find((m) => m.id === id && m.ref === ref && m.sender === r.sender && id < r.message) ?? null;
+}
+
 function ReportItem({
   report,
   channel,
   sender,
+  edited,
   mayTimeout,
   onMember,
 }: {
   report: Report;
   channel: string;
   sender: Member | undefined;
+  /// The message a reported edit changes: deleted with it.
+  edited: ChatMessage | null | undefined;
   mayTimeout: boolean;
   onMember: (id: string) => void;
 }) {
@@ -4203,6 +4424,13 @@ function ReportItem({
           <p>{report.text || "(files only)"}</p>
         </blockquote>
       )}
+      {edited !== undefined && (
+        <p className="muted">
+          {edited
+            ? "This is an edit: deleting it deletes the message it changed too."
+            : "This is an edit of a message not loaded on this device: deleting it leaves that message. Open the channel or thread it was sent in to delete that too."}
+        </p>
+      )}
       {report.comment && <p>“{report.comment}”</p>}
       <div className="row">
         {!report.problem && (
@@ -4211,6 +4439,7 @@ function ReportItem({
             onClick={() => {
               if (!confirm(`Delete this message from ${who} for everyone?`)) return;
               void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message });
+              if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id });
             }}
           >
             Delete message
@@ -4238,6 +4467,14 @@ function deleteMessage(m: ChatMessage, sender: string) {
   void act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
 }
 
+/// What a message row's buttons do, kept the same object across renders so
+/// the rows needn't re-render as a draft is typed.
+interface RowActions {
+  reply: (m: Shown) => void;
+  edit: (m: Shown) => void;
+  react: (m: Shown, emoji: string, custom: Reacted["custom"], remove: boolean) => void;
+}
+
 /// A channel's messages. Kept apart from the composer, so typing a
 /// message re-renders none of them.
 const MessageList = memo(function MessageList({
@@ -4252,8 +4489,11 @@ const MessageList = memo(function MessageList({
   onThread,
   onPin,
   reportAs,
+  me,
+  maySend,
+  actions,
 }: {
-  messages: ChatMessage[];
+  messages: Shown[];
   members: Map<string, Member>;
   roles: Map<number, Role>;
   where: string;
@@ -4271,36 +4511,51 @@ const MessageList = memo(function MessageList({
   /// This member, who may report others' messages; unset where nothing is
   /// reported (a conversation).
   reportAs?: string;
+  /// This member's identity: only its own messages can be edited.
+  me: string | undefined;
+  maySend: boolean;
+  actions: RowActions;
 }) {
   // Rows compare it, so a time shown without its date gains one at midnight.
   const today = new Date().toDateString();
+  const names = useCallback((identity: string) => label(members.get(identity)), [members]);
   return messages.map((m, i) => {
-    const previous = messages[i - 1];
-    const newDay = !previous || !sameDay(previous.serverTime, m.serverTime);
+    const message = m.message;
+    const previous = messages[i - 1]?.message;
+    const newDay = !previous || !sameDay(previous.serverTime, message.serverTime);
+    // A reply shows what it answers, so it starts a group of its own.
     const grouped =
-      !newDay && previous.sender === m.sender && m.serverTime - previous.serverTime < 300;
+      !newDay &&
+      m.replied === undefined &&
+      previous.sender === message.sender &&
+      message.serverTime - previous.serverTime < 300;
+    const canAct = maySend && !!message.ref;
     return (
-      <Fragment key={m.id}>
+      <Fragment key={message.id}>
         {newDay && (
-          <div className="day-divider" role="separator" aria-label={day(m.serverTime)}>
-            <span aria-hidden="true">{day(m.serverTime)}</span>
+          <div className="day-divider" role="separator" aria-label={day(message.serverTime)}>
+            <span aria-hidden="true">{day(message.serverTime)}</span>
           </div>
         )}
         <MessageRow
-          message={m}
-          name={label(members.get(m.sender))}
-          address={members.get(m.sender)?.address}
+          shown={m}
+          name={label(members.get(message.sender))}
+          address={members.get(message.sender)?.address}
           grouped={grouped}
           today={today}
-          names={mentionNames(m.text, members, roles)}
+          mentioned={mentionNames(m.text, members, roles)}
           where={where}
           canDelete={canDelete}
-          focused={m.id === focused}
-          replies={counts?.get(m.id) ?? 0}
-          pinned={pinned?.has(m.id) ?? false}
-          onThread={m.hash && !m.thread ? onThread : undefined}
-          onPin={m.hash ? onPin : undefined}
-          canReport={reportAs !== undefined && m.sender !== reportAs}
+          focused={message.id === focused}
+          replies={counts?.get(message.id) ?? 0}
+          pinned={pinned?.has(message.id) ?? false}
+          onThread={message.hash && !message.thread ? onThread : undefined}
+          onPin={message.hash ? onPin : undefined}
+          canReport={reportAs !== undefined && message.sender !== reportAs}
+          canAct={canAct}
+          canEdit={canAct && message.sender === me && !!m.text}
+          names={names}
+          actions={actions}
         />
       </Fragment>
     );
@@ -4308,18 +4563,19 @@ const MessageList = memo(function MessageList({
 });
 
 /// Whether two renderings of a message row would differ. The worker sends
-/// every message afresh with each update, so rows compare what they show
-/// rather than which object they were given.
+/// every message afresh with each update, and the fold makes each row
+/// anew, so rows compare what they show rather than which object they
+/// were given.
 function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
-  const x = a.message;
-  const y = b.message;
+  const x = a.shown;
+  const y = b.shown;
   return (
     a.name === b.name &&
     a.address === b.address &&
     a.grouped === b.grouped &&
     a.today === b.today &&
-    a.names.length === b.names.length &&
-    a.names.every((n, i) => n === b.names[i]) &&
+    a.mentioned.length === b.mentioned.length &&
+    a.mentioned.every((n, i) => n === b.mentioned[i]) &&
     a.where === b.where &&
     a.canDelete === b.canDelete &&
     a.focused === b.focused &&
@@ -4328,24 +4584,68 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     !a.onThread === !b.onThread &&
     !a.onPin === !b.onPin &&
     a.canReport === b.canReport &&
+    a.canAct === b.canAct &&
+    a.canEdit === b.canEdit &&
+    sameNames(a, b) &&
+    a.actions === b.actions &&
+    sameMessage(x.message, y.message) &&
+    x.text === y.text &&
+    x.edited === y.edited &&
+    x.held === y.held &&
+    sameList(x.emoji, y.emoji, (e, f) => e.name === f.name && e.type === f.type && e.image === f.image) &&
+    sameList(
+      x.previews,
+      y.previews,
+      (p, q) =>
+        p.url === q.url &&
+        p.title === q.title &&
+        p.description === q.description &&
+        p.site === q.site &&
+        p.imageType === q.imageType &&
+        p.image === q.image,
+    ) &&
+    sameList(
+      x.reactions,
+      y.reactions,
+      (r, q) => r.key === q.key && r.mine === q.mine && r.who.length === q.who.length && r.who.every((w, i) => w === q.who[i]),
+    ) &&
+    (x.replied === y.replied ||
+      (!!x.replied && !!y.replied && x.replied.text === y.replied.text && sameMessage(x.replied.message, y.replied.message)))
+  );
+}
+
+/// Whether each member the row names (who it replies to, who reacted)
+/// is named the same: `names` is made anew whenever the members are.
+function sameNames(a: MessageRowProps, b: MessageRowProps): boolean {
+  if (a.names === b.names) return true;
+  const shown = [a.shown.replied?.message.sender, ...a.shown.reactions.flatMap((r) => r.who)];
+  return shown.every((id) => id === undefined || a.names(id) === b.names(id));
+}
+
+function sameMessage(x: ChatMessage, y: ChatMessage): boolean {
+  return (
     x.id === y.id &&
     x.channel === y.channel &&
     x.sender === y.sender &&
     x.serverTime === y.serverTime &&
-    x.text === y.text &&
+    x.ref === y.ref &&
     x.invalidState === y.invalidState &&
     x.mention === y.mention &&
     x.held === y.held &&
-    x.attachments.length === y.attachments.length &&
-    x.attachments.every((f, i) => {
-      const g = y.attachments[i];
-      return f.blob === g.blob && f.name === g.name && f.type === g.type && f.size === g.size;
-    })
+    sameList(
+      x.attachments,
+      y.attachments,
+      (f, g) => f.blob === g.blob && f.name === g.name && f.type === g.type && f.size === g.size,
+    )
   );
 }
 
+function sameList<T>(a: T[], b: T[], same: (x: T, y: T) => boolean): boolean {
+  return a.length === b.length && a.every((x, i) => same(x, b[i]));
+}
+
 interface MessageRowProps {
-  message: ChatMessage;
+  shown: Shown;
   /// The sender's name as shown.
   name: string;
   /// The sender's address, whose profile picture shows.
@@ -4356,7 +4656,7 @@ interface MessageRowProps {
   /// The date of the render (`toDateString`); see `time`.
   today: string;
   /// The names its mentions show, from `mentionNames`.
-  names: string[];
+  mentioned: string[];
   where: string;
   canDelete: boolean;
   /// Replies in the thread it roots, shown as a link that opens it.
@@ -4369,16 +4669,26 @@ interface MessageRowProps {
   /// A search's match, scrolled to.
   focused: boolean;
   canReport: boolean;
+  /// May be replied and reacted to.
+  canAct: boolean;
+  canEdit: boolean;
+  /// A member's name as shown, by identity.
+  names: (identity: string) => string;
+  actions: RowActions;
 }
 
 const MessageRow = memo(function MessageRow({
-  message,
+  shown,
   name,
   address,
   grouped,
-  names,
   where,
   canDelete,
+  canAct,
+  canEdit,
+  names,
+  mentioned,
+  actions,
   replies,
   pinned,
   onThread: openThread,
@@ -4386,15 +4696,25 @@ const MessageRow = memo(function MessageRow({
   focused,
   canReport,
 }: MessageRowProps) {
+  const message = shown.message;
   const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
   const onThread = openThread ? () => openThread(message.id) : undefined;
   const onPin = pinIt ? () => pinIt(message) : undefined;
+  const onReply = canAct ? () => actions.reply(shown) : undefined;
+  const onEdit = canEdit ? () => actions.edit(shown) : undefined;
+  const onReact = canAct
+    ? (emoji: string, custom: Reacted["custom"], remove: boolean) => actions.react(shown, emoji, custom, remove)
+    : undefined;
+  const [picking, setPicking] = useState(false);
+  const emoji = useMemo(() => emojiMap(shown.emoji), [shown.emoji]);
+  const mentions = useMemo(() => mentionsShown(shown.text, mentioned), [shown.text, mentioned]);
   const [revealed, setRevealed] = useState(false);
-  const hidden = Boolean(message.held) && !revealed;
+  const hidden = Boolean(shown.held) && !revealed;
   return (
     <div
       className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
       data-message={message.id}
+      id={`message-${message.id}`}
     >
       {grouped ? (
         <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
@@ -4404,6 +4724,7 @@ const MessageRow = memo(function MessageRow({
         <Avatar name={name} address={address} />
       )}
       <div className="body">
+        {shown.replied !== undefined && <RepliedTo replied={shown.replied} names={names} />}
         {!grouped && (
           <div className="meta">
             <strong>{name}</strong>
@@ -4414,7 +4735,7 @@ const MessageRow = memo(function MessageRow({
         )}
         {hidden && (
           <p className="held muted">
-            Hidden by this server's rule "{message.held}".
+            Hidden by this server's rule "{shown.held}".
             {canDelete && (
               <>
                 {" "}
@@ -4425,10 +4746,11 @@ const MessageRow = memo(function MessageRow({
             )}
           </p>
         )}
-        {!hidden && message.text && (
-          <p>
-            <MentionText text={message.text} names={names} />
-          </p>
+        {!hidden && shown.text && (
+          <div className={onlyEmoji(shown.text, emoji) ? "text jumbo" : "text"}>
+            <Markdown text={shown.text} emoji={emoji} mentions={mentions} />
+            {shown.edited && <small className="muted edited"> (edited)</small>}
+          </div>
         )}
         {!hidden && message.attachments.map((a, index) => {
           const ref = { where, channel: message.channel, message: message.id, index };
@@ -4438,6 +4760,12 @@ const MessageRow = memo(function MessageRow({
             <AttachedFile key={index} file={a} at={ref} />
           );
         })}
+        <Previews previews={shown.previews} />
+        <Reactions
+          reactions={shown.reactions}
+          names={names}
+          onToggle={onReact ? (r) => onReact(r.emoji, r.custom, r.mine) : undefined}
+        />
         {message.invalidState && (
           <small className="warning">Sent with an invalid community state</small>
         )}
@@ -4452,40 +4780,72 @@ const MessageRow = memo(function MessageRow({
           </button>
         )}
       </div>
-      {(onThread || onPin || onDelete || canReport) && (
-        <span className="message-actions">
-          {onThread && (
-            <button className="icon-button small message-action" onClick={onThread} aria-label="Reply in thread" title="Reply in thread">
-              <ThreadIcon size={15} />
-            </button>
-          )}
-          {onPin && (
+      <div className="message-actions">
+        {onReact && (
+          <div className="picker-anchor">
             <button
               className="icon-button small message-action"
-              onClick={onPin}
-              aria-label={pinned ? "Unpin message" : "Pin message"}
-              title={pinned ? "Unpin message" : "Pin message"}
+              onClick={() => setPicking(!picking)}
+              aria-label="Add reaction"
+              aria-expanded={picking}
+              title="Add reaction"
             >
-              {pinned ? <PinOffIcon size={15} /> : <PinIcon size={15} />}
+              <SmilePlusIcon size={15} />
             </button>
-          )}
-          {canReport && (
-            <button
-              className="icon-button small message-action"
-              onClick={() => openReport?.(message, name)}
-              aria-label="Report message"
-              title="Report message"
-            >
-              <FlagIcon size={15} />
-            </button>
-          )}
-          {onDelete && (
-            <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
-              <TrashIcon size={15} />
-            </button>
-          )}
-        </span>
-      )}
+            {picking && (
+              <EmojiPicker
+                label="Reaction"
+                onPick={(e, custom) => {
+                  setPicking(false);
+                  const mine = shown.reactions.find((r) => r.emoji === e && r.mine && r.custom?.image === custom?.image);
+                  onReact(e, custom, !!mine);
+                }}
+                onClose={() => setPicking(false)}
+              />
+            )}
+          </div>
+        )}
+        {onReply && (
+          <button className="icon-button small message-action" onClick={onReply} aria-label="Reply" title="Reply">
+            <ReplyIcon size={15} />
+          </button>
+        )}
+        {onThread && (
+          <button className="icon-button small message-action" onClick={onThread} aria-label="Reply in thread" title="Reply in thread">
+            <ThreadIcon size={15} />
+          </button>
+        )}
+        {onEdit && (
+          <button className="icon-button small message-action" onClick={onEdit} aria-label="Edit message" title="Edit">
+            <PencilIcon size={15} />
+          </button>
+        )}
+        {onPin && (
+          <button
+            className="icon-button small message-action"
+            onClick={onPin}
+            aria-label={pinned ? "Unpin message" : "Pin message"}
+            title={pinned ? "Unpin message" : "Pin message"}
+          >
+            {pinned ? <PinOffIcon size={15} /> : <PinIcon size={15} />}
+          </button>
+        )}
+        {canReport && (
+          <button
+            className="icon-button small message-action"
+            onClick={() => openReport?.(shown.current, name)}
+            aria-label="Report message"
+            title="Report message"
+          >
+            <FlagIcon size={15} />
+          </button>
+        )}
+        {onDelete && (
+          <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
+            <TrashIcon size={15} />
+          </button>
+        )}
+      </div>
     </div>
   );
 }, sameRow);

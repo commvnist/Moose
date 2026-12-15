@@ -146,6 +146,10 @@ message QueuedText {
   bytes send_id = 2;
   // Files uploaded for it, sent with it.
   repeated Attachment attachments = 3;
+  // The whole message (a text, reaction or edit), which `body` and
+  // `attachments` repeat for a text so an older app restoring this still
+  // sends it. Unset: a text of `body` and `attachments`.
+  Content content = 4;
   // As Text.thread, .thread_hash and .title.
   uint64 thread = 10;
   bytes thread_hash = 11;

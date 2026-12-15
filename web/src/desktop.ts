@@ -9,6 +9,19 @@ export interface DesktopBridge {
   /// Calls `listener` on each press of the mute key, until the returned
   /// function is called.
   onMuteKey(listener: () => void): () => void;
+  /// What the page at `url` describes itself as, fetched by this device
+  /// (desktop/src/preview.js), or null. Absent from desktop apps from
+  /// before link previews.
+  preview?(url: string): Promise<LinkPage | null>;
+}
+
+/// A page's title, description, site name and image, as a link preview
+/// shows them.
+export interface LinkPage {
+  title: string;
+  description: string;
+  site: string;
+  image: { type: string; bytes: Uint8Array } | null;
 }
 
 export const desktop: DesktopBridge | undefined = (globalThis as { comvoipDesktop?: DesktopBridge }).comvoipDesktop;

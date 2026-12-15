@@ -13,7 +13,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, Intent, Keys, MoveStage, Notice, Trust};
+use comvoip_client::{Engine, Event, Intent, Keys, MoveStage, Notice, Trust, rich};
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::attachment;
@@ -1268,26 +1268,9 @@ impl Session {
                     .map_err(|_| JsError::new("a thread is JSON {id, hash}"))?,
             )?)
         };
-        let list: Vec<Value> = serde_json::from_str(attachments)
+        let list: Value = serde_json::from_str(attachments)
             .map_err(|_| JsError::new("attachments are a JSON array"))?;
-        let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
-            unb64(
-                a[name]
-                    .as_str()
-                    .ok_or_else(|| JsError::new(&format!("an attachment lacks {name}")))?,
-            )
-        };
-        let mut parsed = Vec::with_capacity(list.len());
-        for a in &list {
-            parsed.push(pb::Attachment {
-                blob: field(a, "blob")?,
-                read_secret: field(a, "readSecret")?,
-                key: field(a, "key")?,
-                name: a["name"].as_str().unwrap_or_default().to_owned(),
-                r#type: a["type"].as_str().unwrap_or_default().to_owned(),
-                size: a["size"].as_f64().unwrap_or_default() as u64,
-            });
-        }
+        let parsed = attachments_of(&list)?;
         self.engine
             .send_placed(channel as Id, thread, title, text, parsed, now_ms as u64);
         Ok(())
@@ -1314,6 +1297,80 @@ impl Session {
         let ids: Vec<u64> =
             serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON array"))?;
         self.engine.load_messages(channel as Id, ids);
+        Ok(())
+    }
+
+    /// Sends a person's message given as JSON: `{kind: "text", text,
+    /// attachments, replyTo?, emoji?, previews?, thread?, title?}`,
+    /// `{kind: "reaction", target, emoji, custom?, remove}` or `{kind:
+    /// "edit", target, text, emoji?, previews?}`; `targetRef` (base64url)
+    /// is the `ref` of the message replied to, reacted to or edited.
+    /// Attachments are as send_message takes them, `thread` and `title` as
+    /// send_placed takes them (`thread` as `{id, hash}`; for a reaction or
+    /// edit, the thread of the message it names); an emoji is
+    /// `{name, type, image}` and a preview `{url, title, description, site,
+    /// imageType, image}`, bytes base64url. A message the engine refuses
+    /// gets a failed event.
+    pub fn send_content(
+        &mut self,
+        channel: f64,
+        message: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let m: Value = serde_json::from_str(message)
+            .map_err(|_| JsError::new("a message is a JSON object"))?;
+        let text = || m["text"].as_str().unwrap_or_default().to_owned();
+        let target = || -> Result<u64, JsError> {
+            m["target"]
+                .as_u64()
+                .ok_or_else(|| JsError::new("a reaction or edit names its target"))
+        };
+        let target_ref = || unb64(m["targetRef"].as_str().unwrap_or_default());
+        let thread = match &m["thread"] {
+            Value::Null => None,
+            t => Some(thread_ref(t)?),
+        };
+        let kind = match m["kind"].as_str() {
+            Some("text") => pb::content::Kind::Text(pb::Text {
+                body: text(),
+                reply_to: m["replyTo"]
+                    .as_u64()
+                    .map(|id| id.to_be_bytes().to_vec())
+                    .unwrap_or_default(),
+                attachments: attachments_of(&m["attachments"])?,
+                emoji: emoji_of(&m["emoji"])?,
+                previews: previews_of(&m["previews"])?,
+                reply_ref: target_ref()?,
+                // The engine puts the profile key on as it seals.
+                profile_key: Vec::new(),
+                title: m["title"].as_str().unwrap_or_default().to_owned(),
+                ..Default::default()
+            }),
+            Some("reaction") => pb::content::Kind::Reaction(pb::Reaction {
+                target: target()?,
+                emoji: m["emoji"].as_str().unwrap_or_default().to_owned(),
+                custom: match &m["custom"] {
+                    Value::Null => None,
+                    e => Some(one_emoji(e)?),
+                },
+                remove: m["remove"].as_bool().unwrap_or_default(),
+                target_ref: target_ref()?,
+            }),
+            Some("edit") => pb::content::Kind::Edit(pb::Edit {
+                target: target()?,
+                body: text(),
+                emoji: emoji_of(&m["emoji"])?,
+                previews: previews_of(&m["previews"])?,
+                target_ref: target_ref()?,
+            }),
+            _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
+        };
+        self.engine.send_content(
+            channel as Id,
+            pb::Content { kind: Some(kind) },
+            thread,
+            now_ms as u64,
+        );
         Ok(())
     }
 
@@ -1694,6 +1751,72 @@ fn viewers(c: &comvoip_core::community::Community, channel: u64, now: u64) -> Va
         .collect()
 }
 
+fn emoji_json(e: &pb::CustomEmoji) -> Value {
+    json!({"name": e.name, "type": e.r#type, "image": b64(&e.image)})
+}
+
+/// A JSON array of `{blob, readSecret, key, name, type, size}`, bytes
+/// base64url; null or absent is none.
+fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
+    let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
+        unb64(
+            a[name]
+                .as_str()
+                .ok_or_else(|| JsError::new(&format!("an attachment lacks {name}")))?,
+        )
+    };
+    list_of(list, "attachments")?
+        .iter()
+        .map(|a| {
+            Ok(pb::Attachment {
+                blob: field(a, "blob")?,
+                read_secret: field(a, "readSecret")?,
+                key: field(a, "key")?,
+                name: a["name"].as_str().unwrap_or_default().to_owned(),
+                r#type: a["type"].as_str().unwrap_or_default().to_owned(),
+                size: a["size"].as_f64().unwrap_or_default() as u64,
+            })
+        })
+        .collect()
+}
+
+fn list_of<'a>(list: &'a Value, what: &str) -> Result<&'a [Value], JsError> {
+    match list {
+        Value::Null => Ok(&[]),
+        Value::Array(items) => Ok(items),
+        _ => Err(JsError::new(&format!("{what} are a JSON array"))),
+    }
+}
+
+fn one_emoji(e: &Value) -> Result<pb::CustomEmoji, JsError> {
+    Ok(pb::CustomEmoji {
+        name: e["name"].as_str().unwrap_or_default().to_owned(),
+        r#type: e["type"].as_str().unwrap_or_default().to_owned(),
+        image: unb64(e["image"].as_str().unwrap_or_default())?,
+    })
+}
+
+fn emoji_of(list: &Value) -> Result<Vec<pb::CustomEmoji>, JsError> {
+    list_of(list, "emoji")?.iter().map(one_emoji).collect()
+}
+
+fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
+    let text = |p: &Value, name: &str| p[name].as_str().unwrap_or_default().to_owned();
+    list_of(list, "previews")?
+        .iter()
+        .map(|p| {
+            Ok(pb::LinkPreview {
+                url: text(p, "url"),
+                title: text(p, "title"),
+                description: text(p, "description"),
+                site: text(p, "site"),
+                image_type: text(p, "imageType"),
+                image: unb64(p["image"].as_str().unwrap_or_default())?,
+            })
+        })
+        .collect()
+}
+
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
@@ -1722,6 +1845,31 @@ fn event_json(event: &Event) -> Value {
                 "size": a.size,
             })).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
+            "ref": b64(&m.reference),
+            "replyTo": m.reply_to,
+            "targetRef": m.target_ref.map(|r| b64(&r)),
+            "emoji": m.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
+            "previews": m.previews.iter().map(|p| json!({
+                "url": p.url,
+                "title": p.title,
+                "description": p.description,
+                "site": p.site,
+                "imageType": p.image_type,
+                "image": b64(&p.image),
+            })).collect::<Vec<_>>(),
+            "reaction": match &m.kind {
+                rich::Kind::Reaction { target, emoji, remove } => json!({
+                    "target": target,
+                    "emoji": emoji,
+                    "custom": m.emoji.first().map(emoji_json),
+                    "remove": remove,
+                }),
+                _ => Value::Null,
+            },
+            "edit": match &m.kind {
+                rich::Kind::Edit { target } => json!({"target": target}),
+                _ => Value::Null,
+            },
             "history": m.history,
             "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),
@@ -1760,6 +1908,7 @@ fn event_json(event: &Event) -> Value {
                 "sentAt": r.reported.as_ref().map(|m| m.sent_at),
                 "title": r.reported.as_ref().map(|m| m.title.clone()),
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
+                "edits": r.reported.as_ref().and_then(|m| m.edits).map(|(id, r)| json!({"id": id, "ref": b64(&r)})),
                 "problem": r.problem,
             })).collect::<Vec<_>>(),
         }),

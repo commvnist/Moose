@@ -1,0 +1,399 @@
+//! What a person's message carries beyond its text and files: the message
+//! it replies to, custom emoji, link previews, and the reactions and edits
+//! that name another message. All of it travels sealed in the message, so
+//! the server learns none of it, and readers fetch nothing to show it.
+//!
+//! [`shown`] reads a message as it opens, keeping what is well formed and
+//! dropping the rest; [`check`] refuses a malformed one before it is
+//! queued, so a sender learns at once.
+
+use comvoip_proto::v1 as pb;
+
+/// Custom emoji one message carries at most.
+pub const MAX_EMOJI: usize = 10;
+/// The largest image of a custom emoji, in bytes.
+pub const MAX_EMOJI_BYTES: usize = 8 * 1024;
+/// Link previews one message carries at most.
+pub const MAX_PREVIEWS: usize = 3;
+/// The largest image of a link preview, in bytes.
+pub const MAX_PREVIEW_IMAGE_BYTES: usize = 16 * 1024;
+/// The longest reaction emoji, in bytes (the longest emoji sequences
+/// take about 35).
+pub const MAX_REACTION_BYTES: usize = 64;
+const MAX_URL_BYTES: usize = 2048;
+const MAX_TITLE_CHARS: usize = 300;
+const MAX_DESCRIPTION_CHARS: usize = 1000;
+const MAX_SITE_CHARS: usize = 100;
+/// Image types an emoji or preview may carry: those every app shows
+/// without running anything (no SVG).
+const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// What a person's message is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A message shown in the channel.
+    Text,
+    /// This sender's reaction `emoji` to message `target`, or its removal.
+    Reaction {
+        target: u64,
+        emoji: String,
+        remove: bool,
+    },
+    /// New text for message `target`; it counts only if the same identity
+    /// sent both, which readers check.
+    Edit { target: u64 },
+}
+
+/// A person's message as opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub kind: Kind,
+    /// The text, or an edit's new text; empty for a reaction.
+    pub text: String,
+    pub attachments: Vec<pb::Attachment>,
+    /// The server id of the message replied to.
+    pub reply_to: Option<u64>,
+    /// The ref (comvoip-core `message_ref`) of the message a reply,
+    /// reaction or edit names; readers apply it only to the message with
+    /// that ref.
+    pub target_ref: Option<[u8; 16]>,
+    /// The custom emoji the text names; a reaction's own custom emoji.
+    pub emoji: Vec<pb::CustomEmoji>,
+    pub previews: Vec<pb::LinkPreview>,
+    /// A text's sender profile key (32 bytes), or empty.
+    pub profile_key: Vec<u8>,
+}
+
+/// The message `content` shows, if it is a person's message. Malformed
+/// emoji, previews and reply ids are dropped, keeping the rest; a
+/// malformed reaction shows nothing.
+pub fn shown(content: &pb::Content) -> Option<Shown> {
+    match content.kind.as_ref()? {
+        pb::content::Kind::Text(t) => Some(Shown {
+            kind: Kind::Text,
+            text: t.body.clone(),
+            attachments: t.attachments.clone(),
+            reply_to: message_id(&t.reply_to).filter(|_| t.reply_ref.len() == 16),
+            target_ref: reference(&t.reply_ref).filter(|_| t.reply_to.len() == 8),
+            emoji: kept_emoji(&t.emoji),
+            previews: kept_previews(&t.previews, &t.body),
+            // Anything but a key's length is dropped here, once.
+            profile_key: if t.profile_key.len() == 32 {
+                t.profile_key.clone()
+            } else {
+                Vec::new()
+            },
+        }),
+        pb::content::Kind::Edit(e) => Some(Shown {
+            kind: Kind::Edit { target: e.target },
+            text: e.body.clone(),
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: Some(reference(&e.target_ref)?),
+            emoji: kept_emoji(&e.emoji),
+            previews: kept_previews(&e.previews, &e.body),
+            profile_key: Vec::new(),
+        }),
+        pb::content::Kind::Reaction(r) => reaction_problem(r).is_none().then(|| Shown {
+            kind: Kind::Reaction {
+                target: r.target,
+                emoji: r.emoji.clone(),
+                remove: r.remove,
+            },
+            text: String::new(),
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: reference(&r.target_ref),
+            emoji: r.custom.clone().into_iter().collect(),
+            previews: Vec::new(),
+            profile_key: Vec::new(),
+        }),
+        _ => None,
+    }
+}
+
+/// Why `content` can't be sent as a person's message, in words for them.
+pub fn check(content: &pb::Content) -> Result<(), &'static str> {
+    match &content.kind {
+        Some(pb::content::Kind::Text(t)) => {
+            let none = t.reply_to.is_empty() && t.reply_ref.is_empty();
+            if !(none || (t.reply_to.len() == 8 && t.reply_ref.len() == 16)) {
+                return Err("That reply names no message.");
+            }
+            check_emoji(&t.emoji)?;
+            check_previews(&t.previews, &t.body)
+        }
+        Some(pb::content::Kind::Edit(e)) => {
+            if e.body.trim().is_empty() {
+                return Err("An edited message needs some text.");
+            }
+            if e.target_ref.len() != 16 {
+                return Err("That edit names no message.");
+            }
+            check_emoji(&e.emoji)?;
+            check_previews(&e.previews, &e.body)
+        }
+        Some(pb::content::Kind::Reaction(r)) => reaction_problem(r).map_or(Ok(()), Err),
+        _ => Err("That isn't a message."),
+    }
+}
+
+/// A server message id as a reply or deletion names it: 8 bytes,
+/// big-endian.
+fn message_id(bytes: &[u8]) -> Option<u64> {
+    <[u8; 8]>::try_from(bytes).ok().map(u64::from_be_bytes)
+}
+
+fn reference(bytes: &[u8]) -> Option<[u8; 16]> {
+    bytes.try_into().ok()
+}
+
+fn reaction_problem(r: &pb::Reaction) -> Option<&'static str> {
+    if r.target_ref.len() != 16 {
+        return Some("That reaction names no message.");
+    }
+    if r.emoji.is_empty()
+        || r.emoji.len() > MAX_REACTION_BYTES
+        || r.emoji.chars().any(char::is_control)
+    {
+        return Some("That reaction isn't an emoji.");
+    }
+    match &r.custom {
+        Some(c) if !emoji_ok(c) || r.emoji != format!(":{}:", c.name) => {
+            Some("That custom emoji can't be sent.")
+        }
+        _ => None,
+    }
+}
+
+fn emoji_ok(e: &pb::CustomEmoji) -> bool {
+    (2..=32).contains(&e.name.len())
+        && e.name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && IMAGE_TYPES.contains(&e.r#type.as_str())
+        && !e.image.is_empty()
+        && e.image.len() <= MAX_EMOJI_BYTES
+}
+
+/// The well-formed emoji of `list`, the first of each name, at most
+/// [`MAX_EMOJI`].
+fn kept_emoji(list: &[pb::CustomEmoji]) -> Vec<pb::CustomEmoji> {
+    let mut kept: Vec<pb::CustomEmoji> = Vec::new();
+    for e in list.iter().filter(|e| emoji_ok(e)) {
+        if kept.len() == MAX_EMOJI {
+            break;
+        }
+        if !kept.iter().any(|k| k.name == e.name) {
+            kept.push(e.clone());
+        }
+    }
+    kept
+}
+
+fn check_emoji(list: &[pb::CustomEmoji]) -> Result<(), &'static str> {
+    if list.len() > MAX_EMOJI {
+        return Err("Use up to 10 custom emoji in one message.");
+    }
+    if kept_emoji(list).len() != list.len() {
+        return Err("A custom emoji in that message can't be sent.");
+    }
+    Ok(())
+}
+
+/// Whether `p` previews a link that `body` holds, within the limits.
+fn preview_ok(p: &pb::LinkPreview, body: &str) -> bool {
+    (p.url.starts_with("https://") || p.url.starts_with("http://"))
+        && p.url.len() <= MAX_URL_BYTES
+        && body.contains(p.url.as_str())
+        && p.title.chars().count() <= MAX_TITLE_CHARS
+        && p.description.chars().count() <= MAX_DESCRIPTION_CHARS
+        && p.site.chars().count() <= MAX_SITE_CHARS
+        && (p.image.is_empty()
+            || (IMAGE_TYPES.contains(&p.image_type.as_str())
+                && p.image.len() <= MAX_PREVIEW_IMAGE_BYTES))
+}
+
+fn kept_previews(list: &[pb::LinkPreview], body: &str) -> Vec<pb::LinkPreview> {
+    list.iter()
+        .filter(|p| preview_ok(p, body))
+        .take(MAX_PREVIEWS)
+        .cloned()
+        .collect()
+}
+
+fn check_previews(list: &[pb::LinkPreview], body: &str) -> Result<(), &'static str> {
+    if list.len() > MAX_PREVIEWS || list.iter().any(|p| !preview_ok(p, body)) {
+        return Err("A link preview in that message can't be sent.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn emoji(name: &str, bytes: usize) -> pb::CustomEmoji {
+        pb::CustomEmoji {
+            name: name.into(),
+            r#type: "image/webp".into(),
+            image: vec![1; bytes],
+        }
+    }
+
+    fn text(body: &str) -> pb::Text {
+        pb::Text {
+            body: body.into(),
+            ..Default::default()
+        }
+    }
+
+    fn content(kind: pb::content::Kind) -> pb::Content {
+        pb::Content { kind: Some(kind) }
+    }
+
+    #[test]
+    fn a_reply_names_a_message_by_its_eight_byte_id() {
+        let mut t = text("yes");
+        t.reply_to = 7u64.to_be_bytes().to_vec();
+        t.reply_ref = vec![1; 16];
+        let shown = shown(&content(pb::content::Kind::Text(t.clone()))).unwrap();
+        assert_eq!(shown.reply_to, Some(7));
+        assert_eq!(shown.target_ref, Some([1; 16]));
+        assert!(check(&content(pb::content::Kind::Text(t.clone()))).is_ok());
+        // A reply that doesn't say which message it means names none.
+        let mut unbound = t.clone();
+        unbound.reply_ref.clear();
+        assert_eq!(shown_reply(&unbound), None);
+        assert!(check(&content(pb::content::Kind::Text(unbound))).is_err());
+        t.reply_to = vec![7];
+        assert_eq!(shown_reply(&t), None);
+        assert!(check(&content(pb::content::Kind::Text(t))).is_err());
+    }
+
+    fn shown_reply(t: &pb::Text) -> Option<u64> {
+        shown(&content(pb::content::Kind::Text(t.clone())))
+            .unwrap()
+            .reply_to
+    }
+
+    #[test]
+    fn emoji_over_the_limits_are_dropped_on_opening_and_refused_on_sending() {
+        let mut t = text(":ok: :big:");
+        t.emoji = vec![
+            emoji("ok", MAX_EMOJI_BYTES),
+            emoji("big", MAX_EMOJI_BYTES + 1),
+            emoji("x", 10),
+            emoji("ok", 5),
+        ];
+        let kept = shown(&content(pb::content::Kind::Text(t.clone())))
+            .unwrap()
+            .emoji;
+        assert_eq!(kept, vec![emoji("ok", MAX_EMOJI_BYTES)]);
+        assert!(check(&content(pb::content::Kind::Text(t))).is_err());
+        let mut many = text("");
+        many.emoji = (0..=MAX_EMOJI)
+            .map(|i| emoji(&format!("e{i}"), 4))
+            .collect();
+        assert_eq!(
+            shown(&content(pb::content::Kind::Text(many.clone())))
+                .unwrap()
+                .emoji
+                .len(),
+            MAX_EMOJI
+        );
+        assert!(check(&content(pb::content::Kind::Text(many))).is_err());
+    }
+
+    #[test]
+    fn a_preview_counts_only_for_a_web_link_the_text_holds() {
+        let preview = |url: &str| pb::LinkPreview {
+            url: url.into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        let mut t = text("see https://example.com/a and javascript:alert(1)");
+        t.previews = vec![
+            preview("https://example.com/a"),
+            preview("https://example.com/b"),
+            preview("javascript:alert(1)"),
+        ];
+        let kept = shown(&content(pb::content::Kind::Text(t.clone())))
+            .unwrap()
+            .previews;
+        assert_eq!(kept, vec![preview("https://example.com/a")]);
+        assert!(check(&content(pb::content::Kind::Text(t))).is_err());
+        let mut svg = text("https://example.com/a");
+        svg.previews = vec![pb::LinkPreview {
+            image_type: "image/svg+xml".into(),
+            image: vec![1],
+            ..preview("https://example.com/a")
+        }];
+        assert!(
+            shown(&content(pb::content::Kind::Text(svg)))
+                .unwrap()
+                .previews
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_reaction_is_one_emoji_and_a_custom_one_names_its_image() {
+        let reaction = |e: &str, custom: Option<pb::CustomEmoji>| {
+            content(pb::content::Kind::Reaction(pb::Reaction {
+                target: 3,
+                emoji: e.into(),
+                custom,
+                remove: false,
+                target_ref: vec![2; 16],
+            }))
+        };
+        let thumbs = shown(&reaction("👍", None)).unwrap();
+        assert_eq!(
+            thumbs.kind,
+            Kind::Reaction {
+                target: 3,
+                emoji: "👍".into(),
+                remove: false
+            }
+        );
+        assert!(check(&reaction(":party:", Some(emoji("party", 4)))).is_ok());
+        for bad in [
+            reaction("", None),
+            reaction(&"a".repeat(MAX_REACTION_BYTES + 1), None),
+            reaction("a\u{202e}b\n", None),
+            reaction(":other:", Some(emoji("party", 4))),
+            content(pb::content::Kind::Reaction(pb::Reaction {
+                target: 3,
+                emoji: "👍".into(),
+                ..Default::default()
+            })),
+        ] {
+            assert!(shown(&bad).is_none());
+            assert!(check(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn an_edit_needs_text_and_control_messages_are_not_shown() {
+        let edit = |body: &str| {
+            content(pb::content::Kind::Edit(pb::Edit {
+                target: 9,
+                body: body.into(),
+                target_ref: vec![3; 16],
+                ..Default::default()
+            }))
+        };
+        assert_eq!(
+            shown(&edit("fixed")).unwrap().kind,
+            Kind::Edit { target: 9 }
+        );
+        assert!(check(&edit("fixed")).is_ok());
+        assert!(check(&edit("  ")).is_err());
+        let control = content(pb::content::Kind::EntriesRequest(
+            pb::EntriesRequest::default(),
+        ));
+        assert!(shown(&control).is_none());
+        assert!(check(&control).is_err());
+    }
+}

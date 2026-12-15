@@ -9,7 +9,9 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use comvoip_client::{Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust};
+use comvoip_client::{
+    Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust, rich,
+};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -686,6 +688,53 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
         alice_peer.text(general, "hello alice")
     );
     assert_eq!(got.1.sender, owner.id());
+    // A reply and a reaction travel sealed like a text, naming the message
+    // by its server id.
+    let replying = pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: "replying".into(),
+            reply_to: got.1.id.to_be_bytes().to_vec(),
+            reply_ref: got.1.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    alice_peer
+        .engine
+        .send_content(general, replying, None, now_ms());
+    let reply = tokio::join!(
+        alice_peer.text(general, "replying"),
+        owner_peer.text(general, "replying")
+    );
+    assert_eq!(reply.1.reply_to, Some(got.1.id));
+    // Both name the message by the same reference, the sender's own echo
+    // and the copy the server stored alike.
+    assert_eq!(reply.1.target_ref, Some(got.0.reference));
+    assert_eq!(got.0.reference, got.1.reference);
+    let thumbs = pb::Content {
+        kind: Some(pb::content::Kind::Reaction(pb::Reaction {
+            target: got.1.id,
+            emoji: "👍".into(),
+            target_ref: got.1.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    alice_peer
+        .engine
+        .send_content(general, thumbs, None, now_ms());
+    let reacted = rich::Kind::Reaction {
+        target: got.1.id,
+        emoji: "👍".into(),
+        remove: false,
+    };
+    let seen = alongside(
+        &mut alice_peer,
+        owner_peer.until(|e| matches!(e, Event::Message(m) if m.kind == reacted)),
+    )
+    .await;
+    let Event::Message(seen) = seen else {
+        unreachable!()
+    };
+    assert_eq!(seen.sender, alice.id());
     // Sent before she joined, "first" opens with the owner's keyring,
     // which her device asked for, and shows as history.
     let first = alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
@@ -5863,6 +5912,22 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
     );
     assert_eq!((mine.thread, theirs.thread), (Some(root), Some(root)));
     assert_eq!(mine.hash, theirs.hash);
+    // Her reaction to the reply goes in the thread too, so the thread's
+    // pages carry it; the server, which can't tell, counts it as a reply.
+    let thumbs = pb::Content {
+        kind: Some(pb::content::Kind::Reaction(pb::Reaction {
+            target: theirs.id,
+            emoji: "👍".into(),
+            target_ref: theirs.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    alice_peer
+        .engine
+        .send_content(general, thumbs, Some(root), now_ms());
+    let reaction =
+        |e: &Event| matches!(e, Event::Message(m) if matches!(m.kind, rich::Kind::Reaction { .. }));
+    alongside(&mut alice_peer, owner_peer.until(reaction)).await;
 
     // The owner pins the root; Alice, who may not manage messages, can't.
     owner_peer.engine.set_pins(general, vec![root], now_ms());
@@ -5882,7 +5947,7 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
     let listed = alongside(&mut owner_peer, bob_peer.text(general, "root")).await;
-    assert_eq!((listed.replies, listed.thread), (1, None));
+    assert_eq!((listed.replies, listed.thread), (2, None));
     alongside(&mut owner_peer, bob_peer.pins(general, &[root])).await;
     assert!(
         !bob_peer
@@ -5891,9 +5956,14 @@ async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
             .any(|e| matches!(e, Event::Message(m) if m.text == "in thread")),
         "a reply stays out of the channel's own history"
     );
+    assert!(
+        !bob_peer.events.iter().any(reaction),
+        "a reaction in a thread stays out of the channel's own history"
+    );
     bob_peer.engine.load_thread(general, root.id);
     let reply = alongside(&mut owner_peer, bob_peer.text(general, "in thread")).await;
     assert_eq!(reply.thread, Some(root));
+    alongside(&mut owner_peer, bob_peer.until(reaction)).await;
 
     // A forum: its top-level posts need a title, which nothing else may
     // carry.

@@ -995,6 +995,23 @@ impl Device {
         gossip: Option<Signed>,
         now: u64,
     ) -> Result<Vec<u8>, EncryptionError> {
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        self.seal_once(group, channel, content, gossip, now, nonce)
+    }
+
+    /// As [`Device::seal_in`], with the body's nonce given: every try of
+    /// one message seals the same nonce, so the message's
+    /// [`message_ref`] is the same whichever try the server stored.
+    pub fn seal_once(
+        &self,
+        group: &Group,
+        channel: Id,
+        content: pb::Content,
+        gossip: Option<Signed>,
+        now: u64,
+        nonce: [u8; 16],
+    ) -> Result<Vec<u8>, EncryptionError> {
         let carried = group
             .channels
             .get(&channel)
@@ -1009,8 +1026,6 @@ impl Device {
         // Messages name the channel, not the group, so they open with the
         // keys of whichever group carried the channel when they were sealed.
         let group_id = channel.to_be_bytes().to_vec();
-        let mut nonce = [0u8; 16];
-        OsRng.fill_bytes(&mut nonce);
         let body = pb::SealedBody {
             group_id: group_id.clone(),
             epoch,
@@ -1424,6 +1439,21 @@ pub struct Opened {
     /// envelope, or with the envelope's framing changed, keeps it: what
     /// shows a message once.
     pub body_id: [u8; 32],
+    /// The body's nonce, which every try of one send shares.
+    pub nonce: Vec<u8>,
+}
+
+/// How a later message names message `nonce` of `identity`, so that a
+/// server that answers a message's id with another message can't move a
+/// reply, reaction or edit onto it: it can't seal another message of
+/// that identity with that nonce.
+pub fn message_ref(identity: &PublicKey, nonce: &[u8]) -> [u8; 16] {
+    let digest = Sha256::new()
+        .chain_update(b"comvoip.v1 message ref")
+        .chain_update(identity.as_bytes())
+        .chain_update(nonce)
+        .finalize();
+    digest[..16].try_into().expect("16 of 32 bytes")
 }
 
 impl Group {
@@ -1788,6 +1818,7 @@ impl Group {
             gossip: checked.gossip,
             id,
             body_id: checked.body_id,
+            nonce: checked.nonce,
         })
     }
 
@@ -1840,6 +1871,8 @@ pub struct VerifiedSealed {
     /// The SHA-256 of the signed body, which names the message however it
     /// is enveloped.
     pub body_id: [u8; 32],
+    /// The body's nonce, which every try of one send shares.
+    pub nonce: Vec<u8>,
 }
 
 /// Checks a message's `Sealed` (its plaintext) on its own: the device
@@ -1870,6 +1903,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         content: body.content.ok_or(EncryptionError::Malformed)?,
         gossip: body.gossip,
         body_id,
+        nonce: body.nonce,
     })
 }
 
@@ -2472,9 +2506,7 @@ fn text_content(body: &str) -> pb::Content {
             thread_hash: vec![],
             title: String::new(),
             body: body.into(),
-            reply_to: vec![],
-            attachments: vec![],
-            profile_key: vec![],
+            ..Default::default()
         })),
     }
 }
