@@ -133,6 +133,31 @@ message Text {
   // server's index (SendMessage.thread) only lists it.
   uint64 thread = 11;
   bytes thread_hash = 12;
+  // A webhook's post, relayed by the sender: apps show it under the
+  // webhook's name when the sender may relay that webhook.
+  WebhookMark webhook = 40;
+  // A command for a bot, which only the bot can open; `body` is empty.
+  Command command = 41;
+}
+
+message WebhookMark {
+  uint64 webhook = 1; // the CreateWebhook entry's sequence
+}
+
+// A slash command sealed to a bot's command key (its card), with the
+// label "comvoip.v1 bot command".
+message Command {
+  bytes bot = 1;    // the bot's identity key
+  bytes sealed = 2; // a sealed CommandBody
+}
+
+// The bot takes it only when `channel` and `sender` are the message's own,
+// so a command can't be copied into another channel or under another name.
+message CommandBody {
+  string name = 1;
+  string args = 2;
+  uint64 channel = 3;
+  bytes sender = 4;
 }
 
 // A small image shown in place of `:name:`, carried by each message that

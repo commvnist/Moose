@@ -1236,6 +1236,30 @@ impl Session {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
 
+    /// Sends the command `name` with `args` in `channel` for the bot
+    /// `bot` (hex identity), sealed so only the bot reads it.
+    pub fn send_command(
+        &mut self,
+        channel: f64,
+        bot: &str,
+        name: &str,
+        args: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let bot = manage::key_hex(bot)
+            .ok()
+            .and_then(|b| PublicKey::from_bytes(&b).ok())
+            .ok_or_else(|| JsError::new("bot is a hex identity"))?;
+        self.engine
+            .send_command(channel as Id, &bot, name, args, now_ms as u64);
+        Ok(())
+    }
+
+    /// Whether this app relays webhook posts it may relay (on by default).
+    pub fn set_relaying(&mut self, on: bool, now_ms: f64) {
+        self.engine.set_relaying(on, now_ms as u64);
+    }
+
     /// As send_text, with uploaded files: `attachments` is a JSON array
     /// of `{blob, readSecret, key, name, type, size}`, bytes base64url.
     pub fn send_message(
@@ -1879,6 +1903,10 @@ fn event_json(event: &Event) -> Value {
             "hash": b64(&m.hash),
             "replies": m.replies,
             "lastReplyAt": m.last_reply_at,
+            // A relayed webhook post's webhook (shown under its name), or
+            // null; a command's bot (hex identity), or null.
+            "webhook": m.webhook,
+            "commandFor": m.command.as_ref().and_then(|c| PublicKey::from_bytes(&c.bot).ok()).map(|b| hex(&b)),
         }),
         Event::Pins {
             channel,

@@ -243,6 +243,7 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
                 send_id: vec![],
                 attachments: vec![],
                 wake: None,
+                ..Default::default()
             })),
         };
         sinks[sender]

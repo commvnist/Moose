@@ -286,6 +286,8 @@ pub struct Community {
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
     pub removed_bots: BTreeSet<PublicKey>,
+    /// Incoming webhooks, by the sequence of the entry that created each.
+    pub webhooks: BTreeMap<Id, Webhook>,
     /// The hub the latest `HubMove` named; `None` while the space is on
     /// the server it was founded on, which no entry names.
     pub hub: Option<Hub>,
@@ -503,6 +505,7 @@ impl Community {
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
             removed_bots: BTreeSet::new(),
+            webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
             hub_move_exempt: false,
@@ -910,6 +913,9 @@ impl Community {
             PbChange::AddBot(c) => self.add_bot(cx, c),
             PbChange::EditBot(c) => self.edit_bot(cx, c),
             PbChange::RemoveBot(c) => self.remove_bot(cx, c),
+            PbChange::CreateWebhook(c) => self.create_webhook(cx, c),
+            PbChange::RotateWebhook(c) => self.rotate_webhook(cx, c),
+            PbChange::DeleteWebhook(c) => self.delete_webhook(cx, c),
             PbChange::SetCommunity(c) => {
                 self.require(&author, Permissions::MANAGE_SERVER)?;
                 if let Some(name) = &c.name {
@@ -2514,7 +2520,10 @@ pub struct ReplayBenchmark {
 }
 
 mod bots;
-pub use bots::{Bot, Card, MAX_BOTS, MAX_COMMANDS, open_card, sign_card, valid_command_name};
+pub use bots::{
+    Bot, Card, MAX_BOTS, MAX_COMMANDS, MAX_WEBHOOKS, MAX_WEBHOOKS_PER_CHANNEL, Webhook, open_card,
+    sign_card, valid_command_name,
+};
 
 #[cfg(test)]
 mod tests;

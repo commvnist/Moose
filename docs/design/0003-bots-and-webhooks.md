@@ -4,7 +4,7 @@
 - Owner: Nick
 - Approvers: Nick
 - Decision record: [0007](../adr/0007-bots-and-webhooks.md)
-- Changes: 2026-12-15 first version; 2026-12-15 revision after review: reader cache and `everyone_may_view` handled for bots, an operator switch and staged rollout, field numbers moved to the ranges claimed for this work, `webhook_posts` keyed by space. 2026-12-15, during S1: bots sign no `DeleteMessage` (the log has no own-message deletion); a bot lacking View restricts the viewers list rather than `everyone_may_view`, which would have paused people's sending in channels bots can't see. The owner delegated every open choice ("Go with your recommendation", 2026-12-15) and approved merging, releasing and deploying.
+- Changes: 2026-12-15 first version; 2026-12-15 revision after review: reader cache and `everyone_may_view` handled for bots, an operator switch and staged rollout, field numbers moved to the ranges claimed for this work, `webhook_posts` keyed by space. 2026-12-15, during S1: bots sign no `DeleteMessage` (the log has no own-message deletion); a bot lacking View restricts the viewers list rather than `everyone_may_view`, which would have paused people's sending in channels bots can't see. The owner delegated every open choice ("Go with your recommendation", 2026-12-15) and approved merging, releasing and deploying. 2026-12-15, during S2/S3: the two steps land as one commit (the SendMessage field the server takes is the one the engine fills); `DeleteWebhook` needs Manage Channels only, as `DeleteChannel` does; the webhook post and bot send limits are per server process, as the server's other limiters are; a deleted webhook's waiting posts are erased by the hourly sweep, so within an hour.
 
 ## Problem
 
@@ -131,7 +131,7 @@ Threats (STRIDE):
 - *Denial of service*: per-webhook and per-bot rate limits, queue cap, body cap, the gateway's per-connection limit for `GetWebhookPosts`.
 - *Elevation*: grants checked against the author's own channel permissions; bots hold no community permissions and may author only three entry kinds; `relay_bot` must hold Send.
 
-Personal data: webhook content may carry personal data; purpose is delivery; kept until relayed or 24 h; readable by the server operator and the relayer; erased by delivery, webhook deletion or the sweep. No backup policy changes (posts are in the main database like messages).
+Personal data: webhook content may carry personal data; purpose is delivery; kept until relayed or 24 h; readable by the server operator and the relayer; erased by delivery, or by the hourly sweep within an hour of the webhook's deletion and after 24 h. No backup policy changes (posts are in the main database like messages).
 
 ## Test strategy
 

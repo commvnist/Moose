@@ -34,6 +34,7 @@ pub mod servers;
 pub mod spaces;
 pub mod tickets;
 pub mod web;
+pub mod webhooks;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -231,6 +232,9 @@ pub struct App {
     pub relay_ip_limits: Limiter<String>,
     /// Relayed requests per device, once verified: as one connection's.
     pub relay_limits: Limiter<comvoip_core::keys::PublicKey>,
+    /// Posts to each incoming webhook.
+    pub webhook_posts: Limiter<u64>,
+
     /// Streams of conversations hosted here that members' homes hold open
     /// (relay.rs).
     pub relay_streams: std::sync::Mutex<relay::Streams>,
@@ -354,6 +358,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
         relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
+        webhook_posts: webhooks::post_limits(),
+
         relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
         accounts,
@@ -527,6 +533,13 @@ pub fn router(app: Arc<App>) -> Router {
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
+        // Incoming webhooks, from anywhere: the token in the path admits.
+        .route(
+            "/v1/hooks/{webhook}/{token}",
+            post(webhooks::post).layer(axum::extract::DefaultBodyLimit::max(
+                webhooks::MAX_BODY_BYTES + 1,
+            )),
+        )
         // Any other API path is a JSON 404, never the web app's page.
         .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
         .with_state(app);
@@ -638,6 +651,9 @@ pub async fn serve(
             }
             if let Err(e) = push::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring unrenewed wakes failed; retrying in an hour");
+            }
+            if let Err(e) = webhooks::expire(&expiring).await {
+                tracing::warn!(error = %e, "expiring webhook posts failed; retrying in an hour");
             }
             if let Err(e) = relay::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");

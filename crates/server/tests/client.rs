@@ -2163,6 +2163,7 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
         send_id: vec![],
         attachments: vec![],
         wake: None,
+        ..Default::default()
     }))
     .await
     .unwrap();
@@ -6332,12 +6333,23 @@ fn add_bot(
     channel: u64,
     permissions: comvoip_core::permissions::Permissions,
 ) -> Change {
+    add_bot_with(bot, channel, permissions, [7; 32], &[])
+}
+
+/// As [`add_bot`], with the card's command key and commands.
+fn add_bot_with(
+    bot: &Person,
+    channel: u64,
+    permissions: comvoip_core::permissions::Permissions,
+    command_key: [u8; 32],
+    commands: &[(String, String)],
+) -> Change {
     let card = comvoip_core::community::sign_card(
         &bot.identity,
         bot.document_at("weather@bot.invalid", 1),
         "Weather",
-        [7; 32],
-        &[],
+        command_key,
+        commands,
     );
     Change::AddBot(pb::AddBot {
         card: Some(card),
@@ -6423,4 +6435,302 @@ async fn a_server_with_bots_off_refuses_adding_one() {
             .unwrap()
             .is_member(&bot.identity.public())
     );
+}
+
+// -- Webhooks -----------------------------------------------------------------
+
+fn create_webhook(channel: u64, token: &[u8]) -> Change {
+    use sha2::Digest;
+    Change::CreateWebhook(pb::CreateWebhook {
+        channel,
+        name: "CI".into(),
+        token_hash: sha2::Sha256::digest(token).to_vec(),
+        relay_bot: vec![],
+    })
+}
+
+/// Posts `body` to webhook `id` with `token`; answers the status.
+async fn post_hook(server: &TestServer, id: u64, token: &[u8], body: &str) -> u16 {
+    use base64::Engine as _;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+    reqwest::Client::new()
+        .post(format!("http://{}/v1/hooks/{id}/{token}", server.addr))
+        .header("content-type", "application/json")
+        .body(body.to_owned())
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Makes a webhook in `channel` by the owner's engine; returns its id.
+async fn made_webhook(peer: &mut Peer, channel: u64, token: &[u8]) -> u64 {
+    assert!(
+        peer.engine
+            .change(create_webhook(channel, token), peer.clock())
+    );
+    loop {
+        peer.run_for(Duration::from_millis(50)).await;
+        if let Some(id) = peer
+            .engine
+            .community()
+            .and_then(|c| c.webhooks.keys().next_back().copied())
+        {
+            return id;
+        }
+    }
+}
+
+async fn waiting_posts(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_webhook_takes_posts_only_with_its_current_token() {
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let id = made_webhook(&mut owner_peer, general, b"first token").await;
+    assert_eq!(
+        post_hook(&server, id, b"first token", r#"{"content":"deploy done"}"#).await,
+        204
+    );
+    assert_eq!(
+        post_hook(&server, id, b"first token", r#"{"text":"slack form"}"#).await,
+        204
+    );
+    assert_eq!(waiting_posts(&server).await, 2);
+    assert_eq!(
+        post_hook(&server, id, b"wrong token", r#"{"content":"x"}"#).await,
+        404
+    );
+    assert_eq!(
+        post_hook(&server, id + 1000, b"first token", r#"{"content":"x"}"#).await,
+        404
+    );
+    assert_eq!(
+        post_hook(&server, id, b"first token", r#"{"content":"   "}"#).await,
+        400
+    );
+    let long = format!(r#"{{"content":"{}"}}"#, "x".repeat(4001));
+    assert_eq!(post_hook(&server, id, b"first token", &long).await, 400);
+    let huge = format!(r#"{{"content":"{}"}}"#, "x".repeat(17 * 1024));
+    assert_eq!(post_hook(&server, id, b"first token", &huge).await, 413);
+    // A new token retires the old URL.
+    use sha2::Digest;
+    let rotate = Change::RotateWebhook(pb::RotateWebhook {
+        webhook: id,
+        token_hash: sha2::Sha256::digest(b"second token").to_vec(),
+    });
+    assert!(owner_peer.engine.change(rotate, owner_peer.clock()));
+    let rotated = loop {
+        owner_peer.run_for(Duration::from_millis(50)).await;
+        if post_hook(&server, id, b"second token", r#"{"content":"after"}"#).await == 204 {
+            break true;
+        }
+    };
+    assert!(rotated);
+    assert_eq!(
+        post_hook(&server, id, b"first token", r#"{"content":"x"}"#).await,
+        404
+    );
+    // Past the burst, posts are refused for a while.
+    let mut statuses = Vec::new();
+    for _ in 0..12 {
+        statuses.push(post_hook(&server, id, b"second token", r#"{"content":"spam"}"#).await);
+    }
+    assert!(statuses.contains(&429), "{statuses:?}");
+}
+
+#[tokio::test]
+async fn a_server_with_bots_off_takes_no_webhooks() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    assert!(
+        owner_peer
+            .engine
+            .change(create_webhook(general, b"t"), owner_peer.clock())
+    );
+    let failed = owner_peer
+        .until(|e| matches!(e, Event::Failed { .. }))
+        .await;
+    assert!(format!("{failed:?}").contains("COMVOIP_BOTS"), "{failed:?}");
+    // Every hook path is unknown, whatever it names.
+    assert_eq!(post_hook(&server, 1, b"t", r#"{"content":"x"}"#).await, 404);
+}
+
+/// A bot signed in and added to `channel` with View, Send and Read History,
+/// listing the command `weather`; its peer and command secret.
+async fn bot_in(
+    server: &TestServer,
+    owner_peer: &mut Peer,
+    channel: u64,
+) -> (Person, Peer, comvoip_core::bot_commands::CommandSecret) {
+    use comvoip_core::permissions::Permissions as P;
+    let bot = Person::new();
+    let secret = comvoip_core::bot_commands::CommandSecret::generate();
+    let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
+    let mut bot_peer = Peer::connect(server, keys, Intent::SignIn).await;
+    let grant = P::VIEW_CHANNEL
+        .union(P::SEND_MESSAGES)
+        .union(P::READ_MESSAGE_HISTORY);
+    let commands = [("weather".to_owned(), "Today's forecast".to_owned())];
+    let add = add_bot_with(&bot, channel, grant, secret.public(), &commands);
+    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    alongside(owner_peer, bot_peer.ready(channel)).await;
+    (bot, bot_peer, secret)
+}
+
+async fn stored_messages(server: &TestServer, channel: u64) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM messages WHERE channel = $1")
+        .bind(channel as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_webhook_post_shows_once_when_two_member_apps_may_relay_it() {
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    let id = made_webhook(&mut owner_peer, general, b"token").await;
+    alongside(&mut owner_peer, alice_peer.at_head(id)).await;
+    let before = stored_messages(&server, general).await;
+    for n in 0..3 {
+        let body = format!(r#"{{"content":"post {n}"}}"#);
+        assert_eq!(post_hook(&server, id, b"token", &body).await, 204);
+    }
+    for n in 0..3 {
+        let body = format!("post {n}");
+        let seen = alongside(&mut owner_peer, alice_peer.text(general, &body)).await;
+        assert_eq!(seen.webhook, Some(id));
+        let seen = alongside(&mut alice_peer, owner_peer.text(general, &body)).await;
+        assert_eq!(seen.webhook, Some(id));
+    }
+    // Both apps keep running: neither sends a post the other sent.
+    alongside(&mut owner_peer, alice_peer.run_for(Duration::from_secs(2))).await;
+    assert_eq!(stored_messages(&server, general).await, before + 3);
+    assert_eq!(waiting_posts(&server).await, 0);
+    let again = |p: &Peer| {
+        p.events
+            .iter()
+            .filter(|e| matches!(e, Event::Message(m) if m.text.starts_with("post ")))
+            .count()
+    };
+    assert_eq!((again(&owner_peer), again(&alice_peer)), (0, 0));
+}
+
+#[tokio::test]
+async fn a_webhook_named_for_a_bot_is_relayed_by_the_bot_alone() {
+    use sha2::Digest;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (bot, mut bot_peer, _) = bot_in(&server, &mut owner_peer, general).await;
+    let create = Change::CreateWebhook(pb::CreateWebhook {
+        channel: general,
+        name: "CI".into(),
+        token_hash: sha2::Sha256::digest(b"token").to_vec(),
+        relay_bot: bot.identity.public().to_vec(),
+    });
+    assert!(owner_peer.engine.change(create, owner_peer.clock()));
+    let id = loop {
+        owner_peer.run_for(Duration::from_millis(50)).await;
+        if let Some(id) = owner_peer
+            .engine
+            .community()
+            .and_then(|c| c.webhooks.keys().next_back().copied())
+        {
+            break id;
+        }
+    };
+    assert_eq!(
+        post_hook(&server, id, b"token", r#"{"content":"built"}"#).await,
+        204
+    );
+    let seen = alongside(&mut bot_peer, owner_peer.text(general, "built")).await;
+    assert_eq!(seen.sender, bot.identity.public());
+    assert_eq!(seen.webhook, Some(id));
+}
+
+#[tokio::test]
+async fn a_command_opens_for_its_bot_with_its_channel_and_sender() {
+    let (server, owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (bot, mut bot_peer, secret) = bot_in(&server, &mut owner_peer, general).await;
+    let to = bot.identity.public();
+    owner_peer
+        .engine
+        .send_command(general, &to, "weather", "paris", owner_peer.clock());
+    let got = alongside(
+        &mut owner_peer,
+        bot_peer.until(|e| matches!(e, Event::Message(m) if m.command.is_some())),
+    )
+    .await;
+    let Event::Message(m) = got else {
+        unreachable!()
+    };
+    assert_eq!(m.sender, owner.identity.public());
+    let opened =
+        comvoip_core::bot_commands::open(&secret, m.command.as_ref().unwrap(), general, &m.sender);
+    assert_eq!(opened, Some(("weather".to_owned(), "paris".to_owned())));
+    // A command the bot doesn't list is refused before anything is sent.
+    owner_peer
+        .engine
+        .send_command(general, &to, "news", "", owner_peer.clock());
+    owner_peer
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general))
+        .await;
+}
+
+#[tokio::test]
+async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    // The owner's app would relay the posts this test leaves waiting.
+    owner_peer.engine.set_relaying(false, owner_peer.clock());
+    let id = made_webhook(&mut owner_peer, general, b"token").await;
+    let now = now_ms() as i64 / 1000;
+    for (webhook, received_at, content) in [
+        (id as i64, now, "fresh"),
+        (id as i64, now - 25 * 3600, "a day old"),
+        // An earlier entry, so a webhook since deleted.
+        (id as i64 - 1, now, "of no webhook"),
+        // Past the log the sweep reads: a webhook made while it runs.
+        (id as i64 + 1000, now, "of a newer webhook"),
+    ] {
+        sqlx::query(
+            "INSERT INTO webhook_posts (webhook, channel, content, received_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(webhook)
+        .bind(general as i64)
+        .bind(content)
+        .bind(received_at)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    }
+    comvoip_server::webhooks::expire(&server.app).await.unwrap();
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT content FROM webhook_posts ORDER BY content")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, ["fresh", "of a newer webhook"]);
+}
+
+#[tokio::test]
+async fn a_bot_sending_fast_is_slowed_and_loses_nothing() {
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (_bot, mut bot_peer, _) = bot_in(&server, &mut owner_peer, general).await;
+    let before = stored_messages(&server, general).await;
+    for n in 0..15 {
+        bot_peer
+            .engine
+            .send_text(general, &format!("t{n}"), bot_peer.clock());
+    }
+    alongside(&mut owner_peer, bot_peer.run_for(Duration::from_secs(1))).await;
+    // At most a burst of 10, then 1 a second.
+    let sent = stored_messages(&server, general).await - before;
+    assert!(sent <= 12, "{sent} stored in the first second");
+    alongside(&mut bot_peer, owner_peer.text(general, "t14")).await;
 }

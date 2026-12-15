@@ -55,9 +55,10 @@ pub struct Config {
     /// is answered, no conversation moves here, and none hosted here
     /// moves away.
     pub hub_moves: bool,
-    /// Whether bots may be added or widened (`AddBot`, `EditBot`). Off
-    /// until apps in use replay bot entries; removing a bot is always
-    /// taken.
+    /// Whether bots may be added or widened (`AddBot`, `EditBot`) and
+    /// webhooks made, renewed (`CreateWebhook`, `RotateWebhook`) and posted
+    /// to. Off until apps in use replay these entries; removing a bot or
+    /// webhook is always taken.
     pub bots: bool,
     /// Whether this server keeps copies of conversations hosted elsewhere
     /// for its home accounts among their members, and serves its own

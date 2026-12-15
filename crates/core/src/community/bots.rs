@@ -350,16 +350,189 @@ impl Community {
             && m.bot.is_some()
         {
             self.removed_bots.insert(member);
+            // Its webhooks fall back to members.
+            for w in self.webhooks.values_mut() {
+                if w.relay_bot == Some(member) {
+                    w.relay_bot = None;
+                }
+            }
         }
         Effect::MemberRemoved { member, banned }
     }
 
-    /// Forgets grants on a channel that is gone.
+    /// Forgets grants and webhooks on a channel that is gone.
     pub(super) fn drop_grants(&mut self, channel: Id) {
         for m in self.members.values_mut() {
             if let Some(bot) = m.bot.as_mut() {
                 bot.grants.remove(&channel);
             }
         }
+        self.webhooks.retain(|_, w| w.channel != channel);
     }
+}
+
+/// The most webhooks one channel holds, and one community.
+pub const MAX_WEBHOOKS_PER_CHANNEL: usize = 10;
+pub const MAX_WEBHOOKS: usize = 100;
+const MAX_WEBHOOK_NAME: usize = 32;
+
+/// An incoming webhook, by the id of the entry that created it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Webhook {
+    pub channel: Id,
+    pub name: String,
+    /// SHA-256 of the secret token in its URL.
+    pub token_hash: [u8; 32],
+    /// The bot that encrypts its posts, when one is named.
+    pub relay_bot: Option<PublicKey>,
+}
+
+impl Community {
+    /// Whether `member` may relay `webhook`'s posts at `now`: its named bot
+    /// while that bot may send in the channel; otherwise any person who may
+    /// send there.
+    pub fn may_relay(&self, member: &PublicKey, webhook: Id, now: u64) -> bool {
+        let Some(w) = self.webhooks.get(&webhook) else {
+            return false;
+        };
+        let sends = |m: &PublicKey| {
+            self.channel_permissions(m, w.channel, now)
+                .contains(Permissions::SEND_MESSAGES)
+        };
+        match w.relay_bot.filter(|b| sends(b)) {
+            Some(bot) => *member == bot,
+            None => !self.is_bot(member) && sends(member),
+        }
+    }
+
+    /// Whether a text `sender` sent in `channel` at `now`, marked as a
+    /// post of `webhook`, is shown as the webhook's: only when `channel` is
+    /// the webhook's and `sender` may relay it. Any other mark is the
+    /// sender's own words.
+    pub fn relayed(&self, channel: Id, sender: &PublicKey, webhook: Id, now: u64) -> bool {
+        self.webhooks
+            .get(&webhook)
+            .is_some_and(|w| w.channel == channel)
+            && self.may_relay(sender, webhook, now)
+    }
+
+    /// The members who may relay `webhook`'s posts at `now`.
+    pub fn relayers(&self, webhook: Id, now: u64) -> BTreeSet<PublicKey> {
+        self.members
+            .keys()
+            .filter(|m| self.may_relay(m, webhook, now))
+            .copied()
+            .collect()
+    }
+
+    fn require_webhook_admin(
+        &self,
+        author: &PublicKey,
+        channel: Id,
+        time: u64,
+    ) -> Result<(), EntryError> {
+        if self.is_conversation() {
+            return Err(EntryError::Invalid("webhooks belong in communities only"));
+        }
+        self.require(author, Permissions::MANAGE_CHANNELS)?;
+        if !self
+            .channel_permissions(author, channel, time)
+            .contains(Permissions::SEND_MESSAGES)
+        {
+            return Err(EntryError::NotPermitted);
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_webhook(
+        &mut self,
+        cx: &Context,
+        c: pb::CreateWebhook,
+    ) -> Result<Effect, EntryError> {
+        let channel = self
+            .channels
+            .get(&c.channel)
+            .ok_or(EntryError::NotFound("channel"))?;
+        if channel.kind != ChannelKind::Text {
+            return Err(EntryError::Invalid("webhooks post in text channels only"));
+        }
+        self.require_webhook_admin(&cx.author, c.channel, cx.time)?;
+        check_text(&c.name, 1, MAX_WEBHOOK_NAME, "webhook name")?;
+        let token_hash = token_hash(&c.token_hash)?;
+        let relay_bot = if c.relay_bot.is_empty() {
+            None
+        } else {
+            let bot = key(&c.relay_bot)?;
+            if !self
+                .bot(&bot)
+                .and_then(|b| b.grants.get(&c.channel))
+                .is_some_and(|p| p.contains(Permissions::SEND_MESSAGES))
+            {
+                return Err(EntryError::Invalid(
+                    "a webhook's bot must be one that may send in its channel",
+                ));
+            }
+            Some(bot)
+        };
+        if self.webhooks.len() >= MAX_WEBHOOKS {
+            return Err(EntryError::Limit("webhooks"));
+        }
+        if self
+            .webhooks
+            .values()
+            .filter(|w| w.channel == c.channel)
+            .count()
+            >= MAX_WEBHOOKS_PER_CHANNEL
+        {
+            return Err(EntryError::Limit("webhooks in this channel"));
+        }
+        self.webhooks.insert(
+            cx.sequence,
+            Webhook {
+                channel: c.channel,
+                name: c.name,
+                token_hash,
+                relay_bot,
+            },
+        );
+        Ok(Effect::None)
+    }
+
+    pub(super) fn rotate_webhook(
+        &mut self,
+        cx: &Context,
+        c: pb::RotateWebhook,
+    ) -> Result<Effect, EntryError> {
+        let channel = self
+            .webhooks
+            .get(&c.webhook)
+            .ok_or(EntryError::NotFound("webhook"))?
+            .channel;
+        self.require_webhook_admin(&cx.author, channel, cx.time)?;
+        let hash = token_hash(&c.token_hash)?;
+        let webhook = self.webhooks.get_mut(&c.webhook).expect("found above");
+        if webhook.token_hash == hash {
+            return Err(EntryError::Invalid("the change changes nothing"));
+        }
+        webhook.token_hash = hash;
+        Ok(Effect::None)
+    }
+
+    pub(super) fn delete_webhook(
+        &mut self,
+        cx: &Context,
+        c: pb::DeleteWebhook,
+    ) -> Result<Effect, EntryError> {
+        self.require(&cx.author, Permissions::MANAGE_CHANNELS)?;
+        self.webhooks
+            .remove(&c.webhook)
+            .ok_or(EntryError::NotFound("webhook"))?;
+        Ok(Effect::None)
+    }
+}
+
+fn token_hash(bytes: &[u8]) -> Result<[u8; 32], EntryError> {
+    bytes
+        .try_into()
+        .map_err(|_| EntryError::Invalid("a webhook's token hash is 32 bytes"))
 }

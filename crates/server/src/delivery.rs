@@ -81,6 +81,8 @@ pub struct Delivery {
     /// per device (each also per kind: call packages or not).
     one_time_by_claimer: Limiter<(PublicKey, PublicKey, bool)>,
     one_time_by_device: Limiter<(PublicKey, bool)>,
+    /// Messages each bot may still send.
+    bot_sends: Limiter<PublicKey>,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -238,6 +240,7 @@ impl Delivery {
                 ONE_TIME_CLAIMS_PER_DEVICE / 3600.0,
                 ONE_TIME_CLAIMS_PER_DEVICE,
             ),
+            bot_sends: crate::webhooks::bot_send_limits(),
         }
     }
 
@@ -1136,8 +1139,22 @@ impl Delivery {
                         .await
                         .contains(needs))
         };
-        if !allowed {
+        if !allowed || (m.webhook_post != 0 && m.control) {
             return Err(ApiError::not_permitted().into());
+        }
+        // A bot's texts count against its own allowance; its keyring
+        // traffic doesn't, so it never falls behind for having talked.
+        if !m.control
+            && community.is_bot(&session.identity).await
+            && let Err(wait) = self
+                .bot_sends
+                .take(&session.identity, std::time::Instant::now())
+        {
+            return Err(ApiError::new(
+                ErrorCode::RateLimited,
+                format!("This bot is sending too fast. Try again in {wait} seconds."),
+            )
+            .into());
         }
         let _order = self.order.lock().await;
         // Shared with other senders, exclusive of a commit to the group in
@@ -1178,7 +1195,8 @@ impl Delivery {
         if let Some(accepted) = self.sent_before(community, session, m).await? {
             return Ok(accepted);
         }
-        if !m.control && !m.pins {
+        // A relayed webhook post isn't the relaying member's own words.
+        if !m.control && !m.pins && m.webhook_post == 0 {
             slow_mode(&mut tx, community, session, m.channel, now).await?;
         }
         if m.thread != 0 {
@@ -1199,6 +1217,29 @@ impl Delivery {
             .map_err(ServerError::from)?;
             if root.is_none() {
                 return Err(ApiError::new(ErrorCode::NotFound, "That thread is gone.").into());
+            }
+        }
+        if m.webhook_post != 0 {
+            use crate::webhooks::Relay;
+            match crate::webhooks::check(
+                &mut tx,
+                community,
+                &session.identity,
+                m.webhook_post,
+                m.channel,
+                now,
+            )
+            .await?
+            {
+                Relay::Ok => crate::webhooks::take(&mut tx, m.webhook_post).await?,
+                Relay::Gone => {
+                    return Err(ApiError::new(
+                        ErrorCode::AlreadyDone,
+                        "That webhook post was already posted, or it expired.",
+                    )
+                    .into());
+                }
+                Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
         let id: Option<i64> = sqlx::query_scalar(

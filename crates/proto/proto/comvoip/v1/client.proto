@@ -154,4 +154,7 @@ message QueuedText {
   uint64 thread = 10;
   bytes thread_hash = 11;
   string title = 12;
+  // A webhook post it relays (its webhook, and the post's id), or 0.
+  uint64 webhook = 40;
+  uint64 webhook_post = 41;
 }
