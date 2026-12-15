@@ -69,8 +69,11 @@ import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from
 import { MAX_FILES, shownInline } from "./protocol";
 import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
+import { MentionText, mentionNames, mentionOptions, useMentions } from "./mentions";
+import { NotificationSettings, useNotifications } from "./notify";
 import type {
   Admission,
+  Badge,
   Channel,
   ChatMessage,
   ConversationCall,
@@ -79,6 +82,7 @@ import type {
   HomeScreen,
   InitReply,
   Member,
+  Role,
   Screen,
   ServerTab,
   View,
@@ -168,6 +172,7 @@ export function App() {
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
+  useNotifications(client, screen?.notify);
 
   useEffect(() => {
     const stop = client.onScreen(setScreen);
@@ -1198,6 +1203,30 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
   }, [messages, me, shown]);
 }
 
+/// Tells the worker what is shown, a channel of a server or a
+/// conversation, and whether the page is seen, so what is seen is read.
+function useViewing(place: string, channel: number | null) {
+  useEffect(() => {
+    const say = () =>
+      void client.request({
+        op: "viewing",
+        place,
+        channel,
+        visible: document.visibilityState === "visible" && document.hasFocus(),
+      });
+    say();
+    document.addEventListener("visibilitychange", say);
+    window.addEventListener("focus", say);
+    window.addEventListener("blur", say);
+    return () => {
+      document.removeEventListener("visibilitychange", say);
+      window.removeEventListener("focus", say);
+      window.removeEventListener("blur", say);
+      void client.request({ op: "viewing", place: null, channel: null, visible: false });
+    };
+  }, [place, channel]);
+}
+
 /// Chimes when a server or conversation the person isn't looking at gets
 /// new messages: as its unread mark appears.
 function useUnreadSound(screen: Screen) {
@@ -1316,25 +1345,41 @@ function initials(name: string): string {
   return (words.length > 1 ? words[0][0] + words[1][0] : name.slice(0, 2)).toUpperCase();
 }
 
+/// A number of unread messages or mentions, as a badge; its words are in
+/// the label of what it marks.
+function Count({ n }: { n: number }) {
+  return n > 0 ? <span className="count" aria-hidden="true">{n > 99 ? "99+" : n}</span> : null;
+}
+
+/// A channel's unread state in words, for its label.
+function unreadWords(b: Badge): string {
+  return b.mentions ? `, ${plural(b.mentions, "mention")}, unread` : ", unread";
+}
+
+/// "3 mentions", for labels.
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
 function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
+  const waiting = screen.home?.conversations.reduce((n, c) => n + (c.unread ? c.count : 0), 0) ?? 0;
   return (
     <nav className="rail" aria-label="Servers">
       <button
         className={screen.atHome ? "server home active" : "server home"}
-        aria-label={`Home${screen.home?.conversations.some((c) => c.unread) || screen.home?.requests.length ? ", news" : ""}`}
+        aria-label={`Home${waiting ? `, ${plural(waiting, "unread message")}` : ""}${screen.home?.requests.length ? ", news" : ""}`}
         aria-current={screen.atHome ? "page" : undefined}
         title="Home: friends and conversations"
         onClick={() => void client.request({ op: "home" })}
       >
         <HomeIcon size={20} />
-        {!screen.atHome && (screen.home?.conversations.some((c) => c.unread) || !!screen.home?.requests.length) && (
-          <span className="dot" aria-hidden="true" />
-        )}
+        {!screen.atHome && (waiting > 0 || !!screen.home?.requests.length) && <span className="dot" aria-hidden="true" />}
+        <Count n={waiting} />
       </button>
       <ul>
         {screen.servers.map((s: ServerTab) => {
           const name = s.name ?? serverName(s.host);
-          const label = `${name}${s.unread ? ", new messages" : ""}${s.connection === "offline" ? ", offline" : ""}`;
+          const label = `${name}${s.mentions ? `, ${plural(s.mentions, "mention")}` : ""}${s.unread ? ", new messages" : ""}${s.connection === "offline" ? ", offline" : ""}`;
           return (
             <li key={s.host}>
               <button
@@ -1349,6 +1394,7 @@ function ServerRail({ screen, onAdd }: { screen: Screen; onAdd: () => void }) {
                   {initials(name)}
                 </span>
                 {s.unread && <span className="dot" aria-hidden="true" />}
+                <Count n={s.mentions} />
               </button>
             </li>
           );
@@ -1496,6 +1542,7 @@ function Chat({ screen }: { screen: Screen }) {
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
   useIncomingSound(screen.messages, screen.view?.me, channel?.id ?? null);
+  useViewing(screen.host, channel?.id ?? null);
 
   if (!community && screen.halted) {
     const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
@@ -1617,7 +1664,7 @@ function Chat({ screen }: { screen: Screen }) {
                   <li key={c.id} className="channel-row">
                     {c.kind === "text" ? (
                       <button
-                        className={c.id === channel?.id ? "channel active" : "channel"}
+                        className={`channel${c.id === channel?.id ? " active" : ""}${screen.badges[c.id] && c.id !== channel?.id ? " unread" : ""}`}
                         onClick={() => {
                           setSelected(c.id);
                           setPane("main");
@@ -1629,6 +1676,12 @@ function Chat({ screen }: { screen: Screen }) {
                           <HashIcon size={16} />
                         </span>
                         {c.name}
+                        {c.id !== channel?.id && screen.badges[c.id] && (
+                          <>
+                            <span className="visually-hidden">{unreadWords(screen.badges[c.id])}</span>
+                            <Count n={screen.badges[c.id].mentions} />
+                          </>
+                        )}
                       </button>
                     ) : (
                       <VoiceChannel channel={c} host={screen.host} members={members} />
@@ -1675,6 +1728,8 @@ function Chat({ screen }: { screen: Screen }) {
             screen={screen}
             where={screen.host}
             members={members}
+            roles={community.roles}
+            me={screen.view?.me}
             onMembers={() => setOpen({ dialog: "members" })}
             onBack={() => setPane("list")}
             backLabel="Channels"
@@ -2354,7 +2409,8 @@ function Settings({ onClose }: { onClose: () => void }) {
             Play a sample
           </button>
         </div>
-        <p className="fine">Sounds are kept on this device only.</p>
+        <NotificationSettings client={client} />
+        <p className="fine">These settings are kept on this device only.</p>
         <DeviceLock />
       </div>
     </Dialog>
@@ -3033,6 +3089,8 @@ function Conversation({
   screen,
   where,
   members,
+  roles = [],
+  me,
   onMembers,
   conversation,
   title,
@@ -3048,6 +3106,9 @@ function Conversation({
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
+  /// The community's roles, highest first; none in a conversation.
+  roles?: Role[];
+  me?: string;
   onMembers?: () => void;
   /// A conversation's key, when this is one rather than a community's channel.
   conversation?: string;
@@ -3074,9 +3135,16 @@ function Conversation({
   const [fileProblem, setFileProblem] = useState<string | null>(null);
   const end = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
   const ready = screen.ready.includes(channel.id);
   const maySend = channel.canSend && !readOnly;
   const mayAttach = maySend && channel.canAttach;
+  const options = useMemo(
+    () => mentionOptions([...members.values()], roles, me, conversation !== undefined || channel.canMentionEveryone),
+    [members, roles, me, conversation, channel.canMentionEveryone],
+  );
+  const mentions = useMentions(draft, setDraft, options);
+  const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
@@ -3135,9 +3203,16 @@ function Conversation({
     }
     setWaiting(false);
     setDraft("");
+    mentions.reset();
     setFileProblem(null);
     play("messageOut");
-    void client.request({ op: "send", channel: channel.id, text, conversation, files: files.map((f) => f.id) });
+    void client.request({
+      op: "send",
+      channel: channel.id,
+      text: mentions.sent(text),
+      conversation,
+      files: files.map((f) => f.id),
+    });
   }
 
   function attach(list: FileList | File[]) {
@@ -3176,6 +3251,7 @@ function Conversation({
   }
 
   function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (mentions.onKey(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       send();
@@ -3240,6 +3316,7 @@ function Conversation({
         <MessageList
           messages={messages}
           members={members}
+          roles={roleById}
           where={where}
           canDelete={channel.canManageMessages}
           focused={focused}
@@ -3247,7 +3324,11 @@ function Conversation({
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
             <div className="body">
-              {p.text && <p>{p.text}</p>}
+              {p.text && (
+                <p>
+                  <MentionText text={p.text} names={mentionNames(p.text, members, roleById)} />
+                </p>
+              )}
               {p.files.map((name, i) => (
                 <p key={i} className="file-name muted">
                   {name}
@@ -3331,9 +3412,35 @@ function Conversation({
             />
           </>
         )}
+        {mentions.open && (
+          <ul className="mention-picker" role="listbox" id={`mentions-${where}-${channel.id}`} aria-label="Mention someone">
+            {mentions.offered.map((o, i) => (
+              <li
+                key={o.token}
+                id={`mention-${where}-${channel.id}-${i}`}
+                role="option"
+                aria-selected={i === mentions.index}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  mentions.pick(o, composer.current);
+                }}
+              >
+                <strong>{o.shown}</strong> <span className="muted">{o.detail}</span>
+              </li>
+            ))}
+          </ul>
+        )}
         <textarea
+          ref={composer}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            mentions.track(e.target);
+          }}
+          onSelect={(e) => mentions.track(e.currentTarget)}
+          aria-autocomplete="list"
+          aria-controls={mentions.open ? `mentions-${where}-${channel.id}` : undefined}
+          aria-activedescendant={mentions.open ? `mention-${where}-${channel.id}-${mentions.index}` : undefined}
           onKeyDown={onKey}
           onPaste={onPaste}
           placeholder={
@@ -3382,12 +3489,14 @@ function deleteMessage(m: ChatMessage, sender: string) {
 const MessageList = memo(function MessageList({
   messages,
   members,
+  roles,
   where,
   canDelete,
   focused,
 }: {
   messages: ChatMessage[];
   members: Map<string, Member>;
+  roles: Map<number, Role>;
   where: string;
   canDelete: boolean;
   /// The id of a search's match, scrolled to.
@@ -3413,6 +3522,7 @@ const MessageList = memo(function MessageList({
           address={members.get(m.sender)?.address}
           grouped={grouped}
           today={today}
+          names={mentionNames(m.text, members, roles)}
           where={where}
           canDelete={canDelete}
           focused={m.id === focused}
@@ -3433,6 +3543,8 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     a.address === b.address &&
     a.grouped === b.grouped &&
     a.today === b.today &&
+    a.names.length === b.names.length &&
+    a.names.every((n, i) => n === b.names[i]) &&
     a.where === b.where &&
     a.canDelete === b.canDelete &&
     a.focused === b.focused &&
@@ -3442,6 +3554,7 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     x.serverTime === y.serverTime &&
     x.text === y.text &&
     x.invalidState === y.invalidState &&
+    x.mention === y.mention &&
     x.attachments.length === y.attachments.length &&
     x.attachments.every((f, i) => {
       const g = y.attachments[i];
@@ -3461,17 +3574,19 @@ interface MessageRowProps {
   grouped: boolean;
   /// The date of the render (`toDateString`); see `time`.
   today: string;
+  /// The names its mentions show, from `mentionNames`.
+  names: string[];
   where: string;
   canDelete: boolean;
   /// A search's match, scrolled to.
   focused: boolean;
 }
 
-const MessageRow = memo(function MessageRow({ message, name, address, grouped, where, canDelete, focused }: MessageRowProps) {
+const MessageRow = memo(function MessageRow({ message, name, address, grouped, names, where, canDelete, focused }: MessageRowProps) {
   const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
   return (
     <div
-      className={["message", grouped && "grouped", focused && "focused"].filter(Boolean).join(" ")}
+      className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
       data-message={message.id}
     >
       {grouped ? (
@@ -3490,7 +3605,11 @@ const MessageRow = memo(function MessageRow({ message, name, address, grouped, w
             </time>
           </div>
         )}
-        {message.text && <p>{message.text}</p>}
+        {message.text && (
+          <p>
+            <MentionText text={message.text} names={names} />
+          </p>
+        )}
         {message.attachments.map((a, index) => {
           const ref = { where, channel: message.channel, message: message.id, index };
           return shownInline(a.type, a.size) ? (
@@ -3756,14 +3875,14 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                     </span>
                   )}
                   <span className="visually-hidden">
-                    {`${c.name}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? ", new messages" : ""}`}
+                    {`${c.name}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}`}
                   </span>
                   {c.call && (
                     <span className="in-call" aria-hidden="true" title="Call in progress">
                       <SpeakerIcon size={16} />
                     </span>
                   )}
-                  {c.unread && <span className="dot inline" aria-hidden="true" />}
+                  {c.unread && <Count n={c.count} />}
                 </button>
               </li>
             ))}
@@ -3839,6 +3958,7 @@ function ConversationPane({
   useIncomingSound(conversation.messages, conversation.view?.me, channel?.id ?? null);
   const [searching, setSearching] = useState(false);
   const [focus, setFocus] = useState<Focus | null>(null);
+  useViewing(conversation.key, channel?.id ?? null);
   if (!community || !channel) {
     return (
       <Centered>
@@ -3861,6 +3981,7 @@ function ConversationPane({
       screen={conversation}
       where={conversation.key}
       members={members}
+      me={conversation.view?.me}
       conversation={conversation.key}
       title={conversation.name}
       call={call}

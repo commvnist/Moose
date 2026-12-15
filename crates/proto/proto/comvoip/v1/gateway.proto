@@ -55,6 +55,7 @@ message ClientFrame {
     MoveSpace move_space = 38;
     KeepReplica keep_replica = 39;
     ToHub to_hub = 40;
+    SetWake set_wake = 50;
   }
 }
 
@@ -424,6 +425,36 @@ message SendMessage {
   // attached before, and started less than 23 hours ago, else NOT_FOUND.
   // Needs Attach Files as well as Send Messages.
   repeated bytes attachments = 6;
+  // Whom the text mentions, so the server can wake their devices (SetWake).
+  // Not stored or logged. A non-control message only.
+  Wake wake = 20;
+}
+
+// The mentions a message's text names (design 0011). Identities and roles
+// that can't read the channel are ignored; roles that aren't mentionable,
+// and `everyone`, count only when the sender has Mention @everyone there.
+message Wake {
+  repeated bytes identities = 1; // ≤ 100, 32 bytes each
+  repeated uint64 roles = 2;     // ≤ 100
+  bool everyone = 3;
+}
+
+// Wakes this device, through its home, when a message here should notify
+// it while it isn't connected to this server: a push from the home (see
+// POST /v1/push/wake). The home is the member's home as the log names it.
+// Replaces the device's earlier one in this space; an empty token removes
+// it. NOT_PERMITTED for a device that isn't a member's here; MALFORMED for
+// a token that isn't 40 bytes. A home relays it to a hub.
+message SetWake {
+  bytes token = 1; // from the home's POST /v1/push/tokens
+  WakeLevel level = 2;
+}
+
+enum WakeLevel {
+  WAKE_LEVEL_UNSPECIFIED = 0; // as MENTIONS
+  WAKE_LEVEL_MENTIONS = 1;    // mentions and @everyone; in a conversation, every message
+  WAKE_LEVEL_ALL = 2;         // every message
+  WAKE_LEVEL_NONE = 3;        // none: as an empty token
 }
 
 message MessageAccepted {

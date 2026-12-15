@@ -24,6 +24,7 @@ pub mod moves;
 pub mod network;
 pub mod peer;
 pub mod profile;
+pub mod push;
 pub mod relay;
 pub mod replicas;
 pub mod servers;
@@ -233,6 +234,8 @@ pub struct App {
     pub copies: Arc<tokio::sync::Semaphore>,
     /// The server network this server is in, if any.
     pub network: network::Network,
+    /// Content-free pushes to this server's account's devices.
+    pub push: push::Push,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -296,6 +299,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let server = servers::ServerIdentity::load(&pool, &config).await?;
     let peers = servers::Peers::new(config.peer_origins.clone());
     let network = network::Network::load(&pool, &config, &server).await?;
+    let push = push::Push::load(&pool, &config).await?;
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
@@ -335,6 +339,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         peers,
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
         network,
+        push,
     });
     Ok(Started { app, claim_token })
 }
@@ -480,6 +485,15 @@ pub fn router(app: Arc<App>) -> Router {
         )
         // Other servers, each request signed with its server key.
         .merge(peer_routes(&app.config))
+        // Push: devices' subscriptions and tokens (account session), and
+        // wakes from other servers (the token is the capability).
+        .route("/v1/push/key", get(push::key))
+        .route(
+            "/v1/push/subscription",
+            put(push::subscribe).delete(push::unsubscribe),
+        )
+        .route("/v1/push/tokens", post(push::token))
+        .route("/v1/push/wake", post(push::wake))
         // From LiveKit inside the deployment only; the proxy answers 404
         // for it from outside, and only LiveKit's signature admits it.
         .route("/v1/livekit/webhook", post(calls::webhook))
@@ -586,6 +600,9 @@ pub async fn serve(
             if let Err(e) = failover::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring servers' spans of contact failed; retrying in an hour");
             }
+            if let Err(e) = push::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring unrenewed wakes failed; retrying in an hour");
+            }
             if let Err(e) = relay::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
             }
@@ -625,6 +642,9 @@ pub async fn serve(
     let telling = tokio::spawn(failover::tell(app.clone()));
     // The network's list, and the conversations network peers ask to copy.
     let networking = tokio::spawn(network::follow(app.clone()));
+    // Pushes to this server's accounts' devices.
+    let pushing = tokio::spawn(push::run(app.clone()));
+    let waking = tokio::spawn(push::run_wakes(app.clone()));
     // The load card, measured a second after start, then each minute.
     let measuring = app.clone();
     let load = tokio::spawn(async move {
@@ -655,6 +675,8 @@ pub async fn serve(
     telling.abort();
     networking.abort();
     load.abort();
+    pushing.abort();
+    waking.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();
     }

@@ -1,0 +1,471 @@
+//! Content-free push from the home, end to end: subscriptions, wake
+//! tokens and wakes from servers, against a real PostgreSQL
+//! (COMVOIP_TEST_DATABASE_URL) and a stand-in push service on 127.0.0.1
+//! that decrypts what it receives with the subscription's own keys.
+
+mod common;
+
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes128Gcm, Nonce};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::*;
+use comvoip_core::inbox::{Kind, sign_item};
+use hkdf::Hkdf;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+
+/// A push as the stand-in push service received it.
+#[derive(Debug)]
+struct Received {
+    path: String,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+/// A stand-in push service answering every push with `status`, and what
+/// it receives.
+async fn push_service(status: u16) -> (String, mpsc::UnboundedReceiver<Received>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(
+        move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(Received {
+                    path: uri.path().to_owned(),
+                    headers,
+                    body: body.to_vec(),
+                });
+                axum::http::StatusCode::from_u16(status).unwrap()
+            }
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), rx)
+}
+
+/// A browser's push keys.
+struct Browser {
+    secret: p256::SecretKey,
+    auth: [u8; 16],
+}
+
+impl Browser {
+    fn new() -> Self {
+        Self {
+            secret: p256::SecretKey::random(&mut rand_core::OsRng),
+            auth: rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+                .to_be_bytes()
+                .repeat(2)
+                .try_into()
+                .unwrap(),
+        }
+    }
+
+    fn public(&self) -> Vec<u8> {
+        self.secret
+            .public_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// Decrypts an aes128gcm push body (RFC 8291 section 3.4, as a
+    /// browser does) and strips its padding.
+    fn open(&self, body: &[u8]) -> Vec<u8> {
+        let (salt, rest) = body.split_at(16);
+        let (record_size, rest) = rest.split_at(4);
+        assert_eq!(u32::from_be_bytes(record_size.try_into().unwrap()), 4096);
+        assert_eq!(rest[0], 65, "the key id is the sender's 65-byte key");
+        let (sender, sealed) = rest[1..].split_at(65);
+        let sender = p256::PublicKey::from_sec1_bytes(sender).unwrap();
+        let shared =
+            p256::ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), sender.as_affine());
+        let mut info = b"WebPush: info\0".to_vec();
+        info.extend_from_slice(&self.public());
+        info.extend_from_slice(sender.to_encoded_point(false).as_bytes());
+        let mut ikm = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(&self.auth), shared.raw_secret_bytes())
+            .expand(&info, &mut ikm)
+            .unwrap();
+        let prk = Hkdf::<Sha256>::new(Some(salt), &ikm);
+        let (mut cek, mut nonce) = ([0u8; 16], [0u8; 12]);
+        prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+            .unwrap();
+        prk.expand(b"Content-Encoding: nonce\0", &mut nonce)
+            .unwrap();
+        let mut plain = Aes128Gcm::new(&cek.into())
+            .decrypt(Nonce::from_slice(&nonce), sealed)
+            .expect("the push decrypts with the browser's keys");
+        assert_eq!(plain.pop(), Some(2), "one last record");
+        plain
+    }
+
+    fn subscription(&self, endpoint: &str) -> Value {
+        json!({ "endpoint": endpoint, "p256dh": B64.encode(self.public()), "auth": B64.encode(self.auth) })
+    }
+}
+
+struct Http {
+    base: String,
+    client: reqwest::Client,
+}
+
+impl Http {
+    fn new(server: &TestServer) -> Self {
+        Self {
+            base: format!("http://{}", server.addr),
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut request = self.client.request(method, format!("{}{path}", self.base));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+/// A home account `name` for `person`, with an account session token.
+async fn session(server: &TestServer, person: &Person, name: &str) -> String {
+    // Signing in on the gateway stores the identity the account names.
+    Client::login(server, person).await;
+    make_home_account(server, person, name).await;
+    new_session(server, name).await
+}
+
+async fn new_session(server: &TestServer, name: &str) -> String {
+    let token: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+        .to_be_bytes()
+        .repeat(4)
+        .try_into()
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
+    )
+    .bind(Sha256::digest(token).as_slice())
+    .bind(name)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    B64.encode(token)
+}
+
+async fn push_server() -> TestServer {
+    TestServer::start_configured(fresh_database().await, |c| c.push_any_endpoint = true).await
+}
+
+/// The next push, within 10 seconds.
+async fn next(rx: &mut mpsc::UnboundedReceiver<Received>) -> Received {
+    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("a push within 10 seconds")
+        .unwrap()
+}
+
+/// No push arrives within 2 seconds.
+async fn none(rx: &mut mpsc::UnboundedReceiver<Received>) {
+    if let Ok(Some(r)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+        panic!("an unexpected push: {r:?}");
+    }
+}
+
+fn payload(text: &[u8]) -> Value {
+    assert_eq!(text.len(), 64, "every push's plaintext is 64 bytes");
+    serde_json::from_slice(String::from_utf8_lossy(text).trim_end().as_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn an_inbox_item_pushes_a_signed_content_free_wake() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let (bea, erin) = (Person::new(), Person::new());
+    let token = session(&server, &erin, "erin").await;
+    let (endpoint, mut pushes) = push_service(201).await;
+    let browser = Browser::new();
+    let (status, _) = http
+        .call(
+            reqwest::Method::PUT,
+            "/v1/push/subscription",
+            Some(&token),
+            Some(browser.subscription(&format!("{endpoint}/sub/erin"))),
+        )
+        .await;
+    assert_eq!(status, 204);
+
+    let item = sign_item(
+        &bea.identity,
+        bea.document(1, vec![]),
+        [1; 16],
+        erin.id(),
+        now(),
+        Kind::FriendRequest { dms_at_home: false },
+    );
+    let (status, body) = http
+        .call(
+            reqwest::Method::POST,
+            "/v1/inbox/erin",
+            None,
+            Some(json!({ "item": B64.encode(comvoip_proto::Message::encode_to_vec(&item)) })),
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+
+    let push = next(&mut pushes).await;
+    assert_eq!(push.path, "/sub/erin");
+    assert_eq!(push.headers["content-encoding"], "aes128gcm");
+    assert_eq!(push.headers["urgency"], "high");
+    assert_eq!(push.headers["ttl"], "86400");
+    assert_eq!(
+        payload(&browser.open(&push.body)),
+        json!({ "t": "", "k": "message" })
+    );
+
+    // The VAPID signature verifies with the key the home publishes.
+    let (_, key) = http
+        .call(reqwest::Method::GET, "/v1/push/key", None, None)
+        .await;
+    let key = B64.decode(key["key"].as_str().unwrap()).unwrap();
+    let auth = push.headers["authorization"].to_str().unwrap();
+    let (jwt, k) = auth
+        .strip_prefix("vapid t=")
+        .unwrap()
+        .split_once(", k=")
+        .unwrap();
+    assert_eq!(B64.decode(k).unwrap(), key);
+    let (signed, signature) = jwt.rsplit_once('.').unwrap();
+    let verifying = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key).unwrap();
+    let signature = p256::ecdsa::Signature::from_slice(&B64.decode(signature).unwrap()).unwrap();
+    p256::ecdsa::signature::Verifier::verify(&verifying, signed.as_bytes(), &signature)
+        .expect("the VAPID signature verifies");
+    let claims: Value =
+        serde_json::from_slice(&B64.decode(signed.split_once('.').unwrap().1).unwrap()).unwrap();
+    assert_eq!(claims["aud"], endpoint);
+    assert_eq!(claims["sub"], format!("https://{DOMAIN}"));
+}
+
+#[tokio::test]
+async fn wakes_by_token_push_once_per_30_seconds_and_report_unknown_tokens() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let erin = Person::new();
+    let token = session(&server, &erin, "erin").await;
+    let (endpoint, mut pushes) = push_service(201).await;
+    let browser = Browser::new();
+    http.call(
+        reqwest::Method::PUT,
+        "/v1/push/subscription",
+        Some(&token),
+        Some(browser.subscription(&endpoint)),
+    )
+    .await;
+    let (status, made) = http
+        .call(reqwest::Method::POST, "/v1/push/tokens", Some(&token), None)
+        .await;
+    assert_eq!(status, 200);
+    let wake_token = made["token"].as_str().unwrap().to_owned();
+    let unknown = B64.encode([7u8; 40]);
+    // The token's id with another secret: a guess at a known id.
+    let mut forged = B64.decode(&wake_token).unwrap();
+    forged[39] ^= 1;
+    let forged = B64.encode(forged);
+
+    let (status, answer) = http
+        .call(
+            reqwest::Method::POST,
+            "/v1/push/wake",
+            None,
+            Some(json!({ "wakes": [
+                { "token": unknown, "kind": "mention" },
+                { "token": forged, "kind": "mention" },
+                { "token": wake_token, "kind": "all" },
+            ]})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(answer, json!({ "gone": [0, 1] }));
+    let push = next(&mut pushes).await;
+    assert_eq!(push.headers["urgency"], "normal");
+    assert_eq!(
+        payload(&browser.open(&push.body)),
+        json!({ "t": made["id"], "k": "all" })
+    );
+
+    // Another "all" within 30 seconds is taken and dropped; a mention
+    // still goes, and then nothing more within the 30 seconds.
+    let wake = |kind: &str| json!({ "wakes": [{ "token": wake_token, "kind": kind }] });
+    http.call(
+        reqwest::Method::POST,
+        "/v1/push/wake",
+        None,
+        Some(wake("all")),
+    )
+    .await;
+    none(&mut pushes).await;
+    http.call(
+        reqwest::Method::POST,
+        "/v1/push/wake",
+        None,
+        Some(wake("mention")),
+    )
+    .await;
+    assert_eq!(
+        payload(&browser.open(&next(&mut pushes).await.body))["k"],
+        "mention"
+    );
+    http.call(
+        reqwest::Method::POST,
+        "/v1/push/wake",
+        None,
+        Some(wake("message")),
+    )
+    .await;
+    none(&mut pushes).await;
+
+    // A token whose session ended is gone.
+    sqlx::query("DELETE FROM account_sessions")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (_, answer) = http
+        .call(
+            reqwest::Method::POST,
+            "/v1/push/wake",
+            None,
+            Some(wake("message")),
+        )
+        .await;
+    assert_eq!(answer, json!({ "gone": [0] }));
+}
+
+#[tokio::test]
+async fn a_subscription_its_push_service_calls_gone_is_deleted() {
+    let server = push_server().await;
+    let http = Http::new(&server);
+    let erin = Person::new();
+    let token = session(&server, &erin, "erin").await;
+    let (endpoint, mut pushes) = push_service(410).await;
+    http.call(
+        reqwest::Method::PUT,
+        "/v1/push/subscription",
+        Some(&token),
+        Some(Browser::new().subscription(&endpoint)),
+    )
+    .await;
+    server
+        .app
+        .push
+        .wake_account(&server.pool, "erin", comvoip_server::push::Kind::Message)
+        .await;
+    next(&mut pushes).await;
+    // The push service answered before the row goes; wait for it.
+    for _ in 0..100 {
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM push_subscriptions")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        if left == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the gone subscription was kept");
+}
+
+#[tokio::test]
+async fn subscriptions_must_be_https_and_well_formed() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let http = Http::new(&server);
+    let erin = Person::new();
+    let token = session(&server, &erin, "erin").await;
+    let browser = Browser::new();
+    let put = |body: Value| {
+        http.call(
+            reqwest::Method::PUT,
+            "/v1/push/subscription",
+            Some(&token),
+            Some(body),
+        )
+    };
+    assert_eq!(
+        put(browser.subscription("http://push.example/sub")).await.0,
+        400
+    );
+    assert_eq!(
+        put(browser.subscription("https://user@push.example/sub"))
+            .await
+            .0,
+        400
+    );
+    // Addresses given as IPs would bypass the public-address check.
+    for endpoint in [
+        "https://127.0.0.1:8443/sub",
+        "https://[::1]/sub",
+        "https://10.0.0.1/sub",
+    ] {
+        assert_eq!(
+            put(browser.subscription(endpoint)).await.0,
+            400,
+            "{endpoint}"
+        );
+    }
+    let mut wrong_key = browser.subscription("https://push.example/sub");
+    wrong_key["p256dh"] = json!(B64.encode([4u8; 65]));
+    assert_eq!(put(wrong_key).await.0, 400);
+    assert_eq!(
+        put(browser.subscription("https://push.example/sub"))
+            .await
+            .0,
+        204
+    );
+    let (status, _) = http
+        .call(
+            reqwest::Method::PUT,
+            "/v1/push/subscription",
+            None,
+            Some(browser.subscription("https://push.example/sub")),
+        )
+        .await;
+    assert_eq!(status, 401);
+    // A second session's tokens are its own; signing out drops them.
+    let other = new_session(&server, "erin").await;
+    let (_, made) = http
+        .call(reqwest::Method::POST, "/v1/push/tokens", Some(&other), None)
+        .await;
+    http.call(
+        reqwest::Method::POST,
+        "/v1/account/sign-out",
+        Some(&other),
+        None,
+    )
+    .await;
+    let (_, answer) = http
+        .call(
+            reqwest::Method::POST,
+            "/v1/push/wake",
+            None,
+            Some(json!({ "wakes": [{ "token": made["token"], "kind": "message" }] })),
+        )
+        .await;
+    assert_eq!(answer, json!({ "gone": [0] }));
+}

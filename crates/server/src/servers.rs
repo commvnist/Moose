@@ -288,7 +288,7 @@ pub fn public_address(ip: IpAddr) -> bool {
 /// Resolves names to their public addresses only, so a fetch can't be
 /// aimed at this server's own network, by its name or by a DNS answer
 /// that changes between check and connection.
-struct PublicOnly;
+pub(crate) struct PublicOnly;
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -410,7 +410,7 @@ impl Peers {
     }
 
     /// The client and URL that reach `path` (with its query) at `domain`.
-    fn locate(&self, domain: &Host, path: &str) -> (&reqwest::Client, String) {
+    pub(crate) fn locate(&self, domain: &Host, path: &str) -> (&reqwest::Client, String) {
         match self.origins.get(domain) {
             Some(origin) => (
                 &self.listed,

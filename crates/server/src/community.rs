@@ -179,6 +179,15 @@ impl Views {
     }
 }
 
+/// Whom a community message mentions, for waking devices.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mentioned {
+    /// @everyone, by a sender who may.
+    Everyone,
+    /// These members.
+    These(std::collections::BTreeSet<PublicKey>),
+}
+
 /// A group of text channels as it stands.
 pub struct GroupView {
     pub channels: std::collections::BTreeSet<Id>,
@@ -1096,6 +1105,55 @@ impl CommunityService {
             .as_ref()
             .map(|c| c.channel_permissions(member, channel, now))
             .unwrap_or(comvoip_core::permissions::Permissions::NONE)
+    }
+
+    /// Who a message from `sender` in `channel` mentions, by the wake
+    /// hints it carries (design 0011): the identities named, members of
+    /// the roles named that are mentionable or that `sender` may mention,
+    /// and everyone when `sender` may mention @everyone there. Readers are
+    /// not checked here; the caller wakes readers only. `None` for a
+    /// conversation, whose every message wakes.
+    pub async fn mentioned(
+        &self,
+        sender: &PublicKey,
+        channel: Id,
+        wake: &pb::Wake,
+        now: u64,
+    ) -> Option<Mentioned> {
+        use comvoip_core::permissions::Permissions;
+        let guard = self.state.read().await;
+        let c = guard.as_ref()?;
+        if c.is_conversation() {
+            return None;
+        }
+        let may = c
+            .channel_permissions(sender, channel, now)
+            .contains(Permissions::MENTION_EVERYONE);
+        if wake.everyone && may {
+            return Some(Mentioned::Everyone);
+        }
+        let roles: std::collections::BTreeSet<Id> = wake
+            .roles
+            .iter()
+            .take(100)
+            .copied()
+            .filter(|r| c.roles.get(r).is_some_and(|role| may || role.mentionable))
+            .collect();
+        let mut named: std::collections::BTreeSet<PublicKey> = wake
+            .identities
+            .iter()
+            .take(100)
+            .filter_map(|i| PublicKey::from_bytes(i).ok())
+            .collect();
+        if !roles.is_empty() {
+            named.extend(
+                c.members
+                    .iter()
+                    .filter(|(_, m)| m.roles.iter().any(|r| roles.contains(r)))
+                    .map(|(k, _)| *k),
+            );
+        }
+        Some(Mentioned::These(named))
     }
 
     /// Whether `channel` has a call: a voice channel, or in a

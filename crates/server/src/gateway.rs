@@ -819,6 +819,7 @@ pub(crate) async fn answer_relayed(
                 | Request::GetSegments(_)
                 | Request::GetGroups(_)
                 | Request::CallPresence(_)
+                | Request::SetWake(_)
         )
     );
     let reply = if !relayed {
@@ -1093,10 +1094,17 @@ async fn handle(
                 .send(community, session, &m, now_seconds())
                 .await
             {
-                Ok(accepted) => to.reply(id, Reply::MessageAccepted(accepted)),
+                Ok(accepted) => {
+                    crate::push::after_message(app, community, session, &m, now_seconds()).await;
+                    to.reply(id, Reply::MessageAccepted(accepted))
+                }
                 Err(f) => to.failure(id, f),
             }
         }
+        Request::SetWake(w) => match crate::push::set_wake(app, community, session, &w).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
         Request::CreateUpload(c) => {
             match app
                 .media

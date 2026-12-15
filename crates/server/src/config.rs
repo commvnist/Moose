@@ -109,6 +109,10 @@ pub struct Config {
     /// instead of `https://{domain}` at a public address. Empty in any
     /// deployment.
     pub peer_origins: std::collections::BTreeMap<Host, Url>,
+    /// Whether push subscriptions may name any endpoint, `http` and
+    /// private addresses included. Not read from the environment: only
+    /// tests, whose stand-in push service listens on 127.0.0.1, set it.
+    pub push_any_endpoint: bool,
     /// Where attachments' sealed bytes are kept. Defaults to
     /// `/var/lib/comvoip/media`, where the image makes it.
     pub media_dir: std::path::PathBuf,
@@ -272,6 +276,7 @@ impl Config {
             network_every: std::time::Duration::from_secs(30),
             recount_every: std::time::Duration::from_secs(3600),
             peer_origins,
+            push_any_endpoint: false,
             valkey_url,
             web_origin,
             web_dir,

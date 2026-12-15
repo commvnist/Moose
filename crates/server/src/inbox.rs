@@ -263,6 +263,9 @@ pub async fn post(
         item.recipient,
         pb::event::Event::InboxChanged(pb::InboxChanged {}),
     ));
+    app.push
+        .wake_account(&app.pool, &name, crate::push::Kind::Message)
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

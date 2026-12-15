@@ -12,6 +12,7 @@
 
 mod call;
 mod catch_up;
+pub mod mentions;
 mod placement;
 mod trust;
 
@@ -384,6 +385,11 @@ pub enum Event {
         handle: u64,
         message: String,
     },
+    /// The server refused this device's `SetWake`, saying why: it gives
+    /// this device no wakes until it connects again.
+    WakeRefused {
+        message: String,
+    },
 }
 
 /// How far a copy for a move has got.
@@ -552,6 +558,7 @@ enum Pending {
         handle: u64,
     },
     RemoveUpload,
+    SetWake,
 }
 
 impl Pending {
@@ -1050,9 +1057,6 @@ impl Engine {
     /// hold texts this device missed.
     fn switch_server(&mut self) {
         self.disconnected();
-        for ch in self.channels.values_mut() {
-            ch.ready = false;
-        }
     }
 
     /// Whether this engine reads a replica ([`Engine::read_at`]), and
@@ -1962,7 +1966,9 @@ impl Engine {
         }
         for channel in self.channels.values_mut() {
             // Keyring requests and answers belong to this connection's
-            // view; history is asked for again on the next one.
+            // view; history is asked for again on the next one, which
+            // brings what was sent while this device was away.
+            channel.ready = false;
             channel.outbox.retain(|o| matches!(o, Outgoing::Text(_)));
             channel.keyring = None;
             channel.asked_keyring = false;
@@ -2051,6 +2057,22 @@ impl Engine {
                 }),
             );
         }
+    }
+
+    /// Asks this space's server to wake this device through its home
+    /// (`token` from the home's `POST /v1/push/tokens`) at `level` while
+    /// it isn't connected; an empty token stops it. Answered only on
+    /// refusal, with [`Event::WakeRefused`].
+    pub fn set_wake(&mut self, token: Vec<u8>, level: pb::WakeLevel, now_ms: u64) {
+        self.set_time(now_ms);
+        self.request(
+            Pending::SetWake,
+            Request::SetWake(pb::SetWake {
+                token,
+                level: level as i32,
+            }),
+        );
+        self.pump();
     }
 
     /// Gives up an upload not yet sent with a message.
@@ -2629,6 +2651,7 @@ impl Engine {
                 });
             }
             (Pending::RemoveUpload, Reply::Ok(_)) => {}
+            (Pending::SetWake, Reply::Ok(_)) => {}
             (Pending::History { channel }, Reply::Messages(m)) => {
                 self.history(channel, m.messages);
             }
@@ -2686,6 +2709,9 @@ impl Engine {
             }),
             // The sweep deletes it either way.
             Pending::RemoveUpload => {}
+            // A server that doesn't take it (an older one) gives this
+            // device no wakes until it connects again.
+            Pending::SetWake => self.events.push(Event::WakeRefused { message: e.message }),
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.fetching_entries = false;
                 self.events.push(Event::DeviceRevoked);
@@ -4847,6 +4873,10 @@ impl Engine {
             Outgoing::Text(text) => text.attachments.iter().map(|a| a.blob.clone()).collect(),
             Outgoing::Control(_) => vec![],
         };
+        let wake_hints = match next {
+            Outgoing::Text(text) => mentions::wake_hints(&text.body),
+            Outgoing::Control(_) => None,
+        };
         let envelope = match self
             .device
             .seal_in(group, channel, content, gossip, self.now)
@@ -4871,6 +4901,7 @@ impl Engine {
                 control,
                 send_id,
                 attachments,
+                wake: wake_hints,
             }),
         );
         Ok(())

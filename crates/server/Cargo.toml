@@ -33,6 +33,10 @@ base64.workspace = true
 rand_core.workspace = true
 redis.workspace = true
 hmac = "0.12"
+# Web Push (RFC 8291, 8292): the versions OpenMLS and opaque-ke already bring.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+hkdf.workspace = true
+aes-gcm = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 
 [dev-dependencies]

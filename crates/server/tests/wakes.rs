@@ -1,0 +1,556 @@
+//! Waking devices for messages (design 0011): a device's `SetWake`, the
+//! wakes a stored message makes from its mentions and the device's level,
+//! and their way to the device's home, which pushes; against real servers
+//! on real PostgreSQL (COMVOIP_TEST_DATABASE_URL) and a stand-in push
+//! service that decrypts what it receives.
+
+mod common;
+
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes128Gcm, Nonce};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::kept::*;
+use common::*;
+use comvoip_core::encryption::GroupMode;
+use hkdf::Hkdf;
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+
+// -- A stand-in push service and a browser's keys -------------------------------
+
+async fn push_service() -> (String, mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move |body: axum::body::Bytes| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(body.to_vec());
+            axum::http::StatusCode::CREATED
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/push"), rx)
+}
+
+struct Browser {
+    secret: p256::SecretKey,
+    auth: [u8; 16],
+    pushes: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl Browser {
+    fn public(&self) -> Vec<u8> {
+        self.secret
+            .public_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// The next push's plaintext, as JSON, within 10 seconds.
+    async fn next(&mut self) -> Value {
+        let body = tokio::time::timeout(Duration::from_secs(10), self.pushes.recv())
+            .await
+            .expect("a push within 10 seconds")
+            .unwrap();
+        let (salt, rest) = body.split_at(16);
+        let (sender, sealed) = rest[5..].split_at(65);
+        let sender = p256::PublicKey::from_sec1_bytes(sender).unwrap();
+        let shared =
+            p256::ecdh::diffie_hellman(self.secret.to_nonzero_scalar(), sender.as_affine());
+        let mut info = b"WebPush: info\0".to_vec();
+        info.extend_from_slice(&self.public());
+        info.extend_from_slice(sender.to_encoded_point(false).as_bytes());
+        let mut ikm = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(&self.auth), shared.raw_secret_bytes())
+            .expand(&info, &mut ikm)
+            .unwrap();
+        let prk = Hkdf::<Sha256>::new(Some(salt), &ikm);
+        let (mut cek, mut nonce) = ([0u8; 16], [0u8; 12]);
+        prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+            .unwrap();
+        prk.expand(b"Content-Encoding: nonce\0", &mut nonce)
+            .unwrap();
+        let mut plain = Aes128Gcm::new(&cek.into())
+            .decrypt(Nonce::from_slice(&nonce), sealed)
+            .unwrap();
+        plain.pop();
+        serde_json::from_slice(String::from_utf8(plain).unwrap().trim_end().as_bytes()).unwrap()
+    }
+
+    /// No push within 2 seconds.
+    async fn none(&mut self) {
+        if let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(2), self.pushes.recv()).await
+        {
+            panic!("an unexpected push");
+        }
+    }
+}
+
+/// Gives `name`, a home account at `home`, a session with a push
+/// subscription to a fresh stand-in push service; its browser and a new
+/// wake token.
+async fn subscribed(home: &TestServer, name: &str) -> (Browser, Vec<u8>) {
+    let session: [u8; 32] = comvoip_server::random_bytes();
+    sqlx::query(
+        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
+    )
+    .bind(Sha256::digest(session).as_slice())
+    .bind(name)
+    .execute(&home.pool)
+    .await
+    .unwrap();
+    let (endpoint, pushes) = push_service().await;
+    let browser = Browser {
+        secret: p256::SecretKey::random(&mut rand_core::OsRng),
+        auth: comvoip_server::random_bytes(),
+        pushes,
+    };
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", home.addr);
+    let status = http
+        .put(format!("{base}/v1/push/subscription"))
+        .bearer_auth(B64.encode(session))
+        .json(&json!({ "endpoint": endpoint, "p256dh": B64.encode(browser.public()), "auth": B64.encode(browser.auth) }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, 204);
+    let made: Value = http
+        .post(format!("{base}/v1/push/tokens"))
+        .bearer_auth(B64.encode(session))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (
+        browser,
+        B64.decode(made["token"].as_str().unwrap()).unwrap(),
+    )
+}
+
+// -- Gateway helpers -------------------------------------------------------------
+
+async fn set_wake(
+    client: &mut Client,
+    token: &[u8],
+    level: pb::WakeLevel,
+) -> Result<(), pb::Error> {
+    client
+        .request(Request::SetWake(pb::SetWake {
+            token: token.to_vec(),
+            level: level as i32,
+        }))
+        .await
+        .map(|_| ())
+}
+
+async fn change(client: &mut Client, author: &Person, change: Change) -> u64 {
+    let entry = client.entry(&author.identity, change).await;
+    client.submit(entry).await.unwrap().sequence
+}
+
+/// Starts `channel`'s group as `owner`, committed at the server; the
+/// channel's epoch after.
+async fn group(client: &mut Client, owner: &Person, channel: u64) -> u64 {
+    let me = device(owner);
+    let entries = client.entries().await.unwrap();
+    let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+    let mut group = me
+        .create_group(channel, 0, readers_at(&entries, channel, 0).head)
+        .unwrap();
+    let commit = me
+        .reconcile(&mut group, &readers, &|_| None, false)
+        .unwrap()
+        .expect("the group needs a commit");
+    let submit = pb::SubmitCommit {
+        group: 0,
+        channel,
+        epoch: group.epoch(),
+        commit: commit.commit,
+        welcome: commit.welcome.unwrap_or_default(),
+        head_sequence: readers.head.sequence,
+        call: false,
+        tree: commit.tree.unwrap_or_default(),
+    };
+    let reply = client.request(Request::SubmitCommit(submit)).await.unwrap();
+    let Reply::CommitAccepted(accepted) = reply else {
+        panic!("unexpected reply {reply:?}")
+    };
+    accepted.epoch
+}
+
+async fn send(client: &mut Client, channel: u64, epoch: u64, wake: Option<pb::Wake>) {
+    let reply = client
+        .request(Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![1, 2, 3],
+            wake,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::MessageAccepted(_)), "{reply:?}");
+}
+
+fn mention(who: &Person) -> Option<pb::Wake> {
+    Some(pb::Wake {
+        identities: vec![who.id().to_vec()],
+        ..Default::default()
+    })
+}
+
+/// A community on one server, which is everyone's home: Bea owns it, and
+/// Erin and Carol joined; `general` has a group; Erin's device has a
+/// push subscription and asked for wakes at `level`, then went offline.
+struct Community {
+    server: TestServer,
+    bea: Person,
+    erin: Person,
+    at_bea: Client,
+    at_carol: Client,
+    erin_browser: Browser,
+    erin_token: Vec<u8>,
+    general: u64,
+    epoch: u64,
+}
+
+async fn community(level: pb::WakeLevel) -> Community {
+    let (server, bea, mut at_bea) = founded_with(|c| {
+        c.push_any_endpoint = true;
+        c.group_mode = GroupMode::PerChannel;
+    })
+    .await;
+    change(&mut at_bea, &bea, invite(b"welcome")).await;
+    let (erin, carol) = (Person::new(), Person::new());
+    // Erin's home is this server, as her address says.
+    let erin_document = erin.document_at(&format!("erin@{DOMAIN}"), 1);
+    let (mut at_erin, _) = Client::login_with(&server, &erin, erin_document.clone()).await;
+    let joined = Change::Join(pb::Join {
+        invite_code: b"welcome".to_vec(),
+        identity_document: Some(erin_document),
+    });
+    change(&mut at_erin, &erin, joined).await;
+    let (mut at_carol, _) = Client::login(&server, &carol).await;
+    change(&mut at_carol, &carol, join(&carol, b"welcome")).await;
+    let general = change(
+        &mut at_bea,
+        &bea,
+        Change::CreateChannel(pb::CreateChannel {
+            name: "general".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let epoch = group(&mut at_bea, &bea, general).await;
+    make_home_account(&server, &erin, "erin").await;
+    let (erin_browser, erin_token) = subscribed(&server, "erin").await;
+    set_wake(&mut at_erin, &erin_token, level).await.unwrap();
+    drop(at_erin);
+    // The connection is gone once the server says Erin is offline.
+    until("Erin's connection closing", || {
+        let app = server.app.clone();
+        let device = erin.device.public();
+        async move { !app.events.is_connected(0, &device) }
+    })
+    .await;
+    Community {
+        server,
+        bea,
+        erin,
+        at_bea,
+        at_carol,
+        erin_browser,
+        erin_token,
+        general,
+        epoch,
+    }
+}
+
+// -- Tests -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_mention_wakes_an_offline_device_and_a_plain_message_does_not() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    send(&mut c.at_bea, c.general, c.epoch, None).await;
+    c.erin_browser.none().await;
+    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    let push = c.erin_browser.next().await;
+    assert_eq!(push["k"], "mention");
+    assert_eq!(
+        push["t"],
+        B64.encode(&c.erin_token[..8]),
+        "the token's id names this server"
+    );
+    // A mention of someone else wakes no one.
+    send(&mut c.at_carol, c.general, c.epoch, mention(&c.bea)).await;
+    c.erin_browser.none().await;
+}
+
+#[tokio::test]
+async fn at_level_all_every_message_wakes() {
+    let mut c = community(pb::WakeLevel::All).await;
+    send(&mut c.at_bea, c.general, c.epoch, None).await;
+    assert_eq!(c.erin_browser.next().await["k"], "all");
+}
+
+#[tokio::test]
+async fn everyone_and_roles_wake_only_from_senders_entitled_to_them() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    let everyone = || {
+        Some(pb::Wake {
+            everyone: true,
+            ..Default::default()
+        })
+    };
+    // Carol lacks Mention @everyone.
+    send(&mut c.at_carol, c.general, c.epoch, everyone()).await;
+    c.erin_browser.none().await;
+    // A role that isn't mentionable, held by Erin: not from Carol.
+    let quiet = change(
+        &mut c.at_bea,
+        &c.bea,
+        Change::CreateRole(pb::CreateRole {
+            name: "quiet".into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let loud = change(
+        &mut c.at_bea,
+        &c.bea,
+        Change::CreateRole(pb::CreateRole {
+            name: "loud".into(),
+            mentionable: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    change(
+        &mut c.at_bea,
+        &c.bea,
+        Change::SetMemberRoles(pb::SetMemberRoles {
+            member: c.erin.id().to_vec(),
+            roles: vec![quiet, loud],
+        }),
+    )
+    .await;
+    // The role changes moved the channel's readers' head, not its readers:
+    // the group stays current.
+    let role = |r: u64| {
+        Some(pb::Wake {
+            roles: vec![r],
+            ..Default::default()
+        })
+    };
+    send(&mut c.at_carol, c.general, c.epoch, role(quiet)).await;
+    c.erin_browser.none().await;
+    send(&mut c.at_carol, c.general, c.epoch, role(loud)).await;
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+    // The owner may mention anyone; the next wake waits out the 30
+    // seconds, so a fresh community shows it.
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    send(&mut c.at_bea, c.general, c.epoch, everyone()).await;
+    assert_eq!(c.erin_browser.next().await["k"], "mention");
+}
+
+#[tokio::test]
+async fn a_connected_device_is_not_woken_and_a_gone_token_is_forgotten() {
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    // Erin back online: no wake.
+    let (mut at_erin, _) = Client::login_with(
+        &c.server,
+        &c.erin,
+        c.erin.document_at(&format!("erin@{DOMAIN}"), 1),
+    )
+    .await;
+    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    c.erin_browser.none().await;
+    drop(at_erin.socket.close(None).await);
+    until("Erin's connection closing", || {
+        let app = c.server.app.clone();
+        let device = c.erin.device.public();
+        async move { !app.events.is_connected(0, &device) }
+    })
+    .await;
+    // Her session ends: the home calls the token gone, and the row goes.
+    sqlx::query("DELETE FROM account_sessions WHERE name = 'erin'")
+        .execute(&c.server.pool)
+        .await
+        .unwrap();
+    send(&mut c.at_bea, c.general, c.epoch, mention(&c.erin)).await;
+    let pool = c.server.pool.clone();
+    until("the gone token's row being deleted", || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM push_wakes")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                == 0
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn set_wake_is_for_members_with_whole_tokens_and_none_removes_it() {
+    let (server, _bea, _at_bea) = founded_with(|c| c.push_any_endpoint = true).await;
+    let outsider = Person::new();
+    let (mut at_outsider, _) = Client::login(&server, &outsider).await;
+    let err = set_wake(&mut at_outsider, &[1; 40], pb::WakeLevel::All)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let mut c = community(pb::WakeLevel::Mentions).await;
+    let (mut at_erin, _) = Client::login_with(
+        &c.server,
+        &c.erin,
+        c.erin.document_at(&format!("erin@{DOMAIN}"), 1),
+    )
+    .await;
+    let err = set_wake(&mut at_erin, &[1; 39], pb::WakeLevel::All)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    set_wake(&mut at_erin, &c.erin_token, pb::WakeLevel::None)
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM push_wakes")
+        .fetch_one(&c.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    let _ = &mut c.at_carol;
+}
+
+/// Bob, at home on b.example, reaches the conversation on a.example
+/// through his home; his wake goes there the same way, and a message
+/// while he is away wakes him through b.example.
+#[tokio::test]
+async fn a_relayed_conversation_wakes_its_member_through_the_hub_and_home() {
+    let all = servers_with(&[A, B], |c| {
+        c.push_any_endpoint = true;
+        c.group_mode = GroupMode::PerChannel;
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let replica = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    at_b_bob.space = replica;
+    let (mut browser, token) = subscribed(b, "bob").await;
+    through_home(
+        &mut at_b_bob,
+        &chat.bob,
+        chat.space,
+        Request::OpenSpace(pb::OpenSpace::default()),
+    )
+    .await
+    .unwrap();
+    let set = through_home(
+        &mut at_b_bob,
+        &chat.bob,
+        chat.space,
+        Request::SetWake(pb::SetWake {
+            token,
+            level: pb::WakeLevel::Mentions as i32,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(set, Reply::Ok(_)), "{set:?}");
+    let home: String = sqlx::query_scalar("SELECT home FROM push_wakes")
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert_eq!(home, B, "the home the log names");
+    drop(at_b_bob);
+    until("Bob's relay closing", || {
+        let app = a.app.clone();
+        let (space, device) = (chat.space, chat.bob.device.public());
+        async move { !app.events.is_connected(space, &device) }
+    })
+    .await;
+    let epoch = group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    send(&mut chat.at_a_alice, chat.channel, epoch, None).await;
+    assert_eq!(browser.next().await["k"], "message");
+}
+
+const A: &str = "a.example";
+const B: &str = "b.example";
+
+/// `request`, signed by `person`'s device for conversation `hub_space` on
+/// a.example, sent as a `ToHub` on the replica `client.space`; the hub's
+/// reply.
+async fn through_home(
+    client: &mut Client,
+    person: &Person,
+    hub_space: u64,
+    request: Request,
+) -> Result<Reply, pb::Error> {
+    let id = client.next_id;
+    client.next_id += 1;
+    let inner = pb::ClientFrame {
+        request_id: id,
+        space: hub_space,
+        request: Some(request),
+    };
+    let signed = person.device.sign(
+        Purpose::HubRequest,
+        pb::HubRequest {
+            hub: A.into(),
+            space: hub_space,
+            frame: Some(inner),
+            time: now(),
+            nonce: comvoip_server::random_bytes::<16>().to_vec(),
+            device_key: person.device.public().to_vec(),
+        }
+        .encode_to_vec(),
+    );
+    let frame = pb::ClientFrame {
+        request_id: id,
+        space: client.space,
+        request: Some(Request::ToHub(pb::ToHub {
+            request: Some(signed),
+            ..Default::default()
+        })),
+    };
+    client
+        .socket
+        .send(WsMessage::Binary(frame.encode_to_vec().into()))
+        .await
+        .unwrap();
+    loop {
+        match client.frame().await {
+            Frame::FromHub(bytes) => {
+                let inner = pb::ServerFrame::decode(bytes.as_slice()).unwrap();
+                if let Frame::Response(r) = inner.frame.unwrap()
+                    && r.request_id == id
+                {
+                    return match r.result.unwrap() {
+                        Reply::Error(e) => Err(e),
+                        other => Ok(other),
+                    };
+                }
+            }
+            Frame::Response(r) if r.request_id == id => {
+                return match r.result.unwrap() {
+                    Reply::Error(e) => Err(e),
+                    other => panic!("the home answered for the hub: {other:?}"),
+                };
+            }
+            _ => {}
+        }
+    }
+}

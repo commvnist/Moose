@@ -1082,6 +1082,115 @@ test.describe.serial("a community from its setup link", () => {
     await cy.context().close();
   });
 
+  test("a mention is picked as it is typed and highlighted for its member, and what arrived offline is counted until read", async () => {
+    // Ada names Erin from the list "@" opens.
+    const box = owner.getByRole("textbox", { name: "Message #general" });
+    await box.fill("");
+    await box.pressSequentially("thanks @er");
+    const picker = owner.getByRole("listbox", { name: "Mention someone" });
+    await expect(picker.getByRole("option", { name: /@Erin/ })).toBeVisible();
+    await screen(owner, "8-mention");
+    await box.press("Enter");
+    await expect(box).toHaveValue("thanks @Erin ");
+    await box.pressSequentially("for the notes");
+    await box.press("Enter");
+    const line = log(erin).locator(".message", { hasText: "for the notes" });
+    await expect(line.locator(".mention")).toHaveText("@Erin", { timeout: 30_000 });
+    await expect(line).toHaveClass(/\bmentioned\b/);
+    await expect(log(owner).locator(".message", { hasText: "for the notes" })).not.toHaveClass(/\bmentioned\b/);
+
+    // While Erin's device hears nothing, Ada writes in #road-map, once
+    // naming her: when it hears again, the channel is unread with one
+    // mention, and the server in the rail says so.
+    await gatewayOf(erin).evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
+    });
+    const ownerNav = owner.getByRole("navigation", { name: "Channels" });
+    await ownerNav.getByRole("button", { name: "road-map", exact: true }).click();
+    const roadMap = owner.getByRole("textbox", { name: "Message #road-map" });
+    await roadMap.fill("plan is up");
+    await roadMap.press("Enter");
+    await roadMap.pressSequentially("@er");
+    await roadMap.press("Enter");
+    await roadMap.pressSequentially("please check it");
+    await roadMap.press("Enter");
+    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await gatewayOf(erin).evaluate(() => {
+      (globalThis as unknown as { __gateway: { release(): void } }).__gateway.release();
+    });
+    const nav = erin.getByRole("navigation", { name: "Channels" });
+    const unread = nav.getByRole("button", { name: /^road-map\W+1 mention, unread$/ });
+    await expect(unread).toBeVisible({ timeout: 60_000 });
+    await expect(unread.locator(".count")).toHaveText("1");
+    await expect(erin.getByRole("navigation", { name: "Servers" }).getByRole("img", { name: /^Book club, 1 mention/ })).toBeVisible();
+    await screen(erin, "8a-unread");
+
+    // Opening it reads it, and the count stays gone after a reload.
+    await unread.click();
+    await expect(erin.getByRole("log", { name: "Messages in road-map" }).getByText("please check it")).toBeVisible();
+    await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
+    await nav.getByRole("button", { name: "general", exact: true }).click();
+    await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
+    await erin.reload();
+    await expect(log(erin).getByText("for the notes")).toBeVisible({ timeout: 30_000 });
+    await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
+    await expect(erin.locator(".count")).toHaveCount(0);
+    await ownerNav.getByRole("button", { name: "general", exact: true }).click();
+  });
+
+  test("a mention notifies while the page isn't looked at, and nothing else does; push says why it is off", async () => {
+    // The browser's Notification, recorded, with permission given.
+    await erin.evaluate(() => {
+      const shown: { title: string; body?: string; tag?: string }[] = [];
+      (globalThis as { shownNotifications?: typeof shown }).shownNotifications = shown;
+      class Recorded {
+        static permission = "granted";
+        static requestPermission = () => Promise.resolve("granted");
+        onclick: (() => void) | null = null;
+        constructor(title: string, options?: { body?: string; tag?: string }) {
+          shown.push({ title, body: options?.body, tag: options?.tag });
+        }
+        close() {}
+      }
+      (globalThis as { Notification: unknown }).Notification = Recorded;
+    });
+    const shown = () => erin.evaluate(() => (globalThis as { shownNotifications?: unknown[] }).shownNotifications);
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    const settings = erin.getByRole("dialog", { name: "Settings" });
+    await settings.getByRole("checkbox", { name: /Show notifications/ }).check();
+    // The tests run without the app's service worker: no pushes, and the
+    // settings say so.
+    await expect(settings.getByText("can't receive pushes, so notifications show only while it is open")).toBeVisible();
+    await expect(settings.getByRole("combobox")).toHaveValue("mentions");
+    await screen(erin, "9-notifications");
+    await settings.getByRole("button", { name: "Close" }).click();
+
+    const box = owner.getByRole("textbox", { name: "Message #general" });
+    const mention = async (text: string) => {
+      await box.pressSequentially("@er");
+      await box.press("Enter");
+      await box.pressSequentially(text);
+      await box.press("Enter");
+    };
+    // Looked at: a mention in the channel shown notifies nothing.
+    await mention("seen as it arrives");
+    await expect(log(erin).getByText("seen as it arrives")).toBeVisible({ timeout: 30_000 });
+    // Not looked at: a plain message notifies nothing, a mention does.
+    await erin.evaluate(() => {
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+    });
+    await send(owner, "plain while away");
+    await mention("are you there?");
+    await expect.poll(shown, { timeout: 30_000 }).toEqual([
+      { title: "Ada in #general (Book club)", body: "@Erin are you there?", tag: `localhost:${PORT}` },
+    ]);
+    await erin.evaluate(() => {
+      document.hasFocus = () => true;
+      window.dispatchEvent(new Event("focus"));
+    });
+  });
+
   test("someone with an account joins a community on another server from its invite, and leaves it", async ({ browser }) => {
     // Bea sets up a community on a second server.
     bea = (await person(browser)).page;
@@ -1289,7 +1398,7 @@ test.describe.serial("a community from its setup link", () => {
     await erinBox.fill("hi Bea, it's Erin");
     await erinBox.press("Enter");
     const beaChats = bea.getByRole("navigation", { name: "Conversations" });
-    await beaChats.getByRole("button", { name: "Erin, new messages" }).click({ timeout: 60_000 });
+    await beaChats.getByRole("button", { name: /^Erin, \d+ unread messages?$/ }).click({ timeout: 60_000 });
     const beaLog = bea.getByRole("log", { name: "Messages in Erin" });
     await expect(beaLog.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 30_000 });
     const beaBox = bea.getByRole("textbox", { name: "Message Erin" });
@@ -1361,7 +1470,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(beaLog.getByText("hi Bea, it's Erin")).toBeVisible({ timeout: 30_000 });
     await beaBox.fill("still here after a reload");
     await beaBox.press("Enter");
-    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Bea, new messages" })).toBeVisible({
+    await expect(erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea, \d+ unread messages?$/ })).toBeVisible({
       timeout: 30_000,
     });
     await screen(bea, "12-group");
@@ -1507,7 +1616,7 @@ test.describe.serial("a community from its setup link", () => {
     const box = bea2.getByRole("textbox", { name: "Message Erin" });
     await box.fill("Bea here, on my laptop");
     await box.press("Enter");
-    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Bea, new messages" }).click({
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea, \d+ unread messages?$/ }).click({
       timeout: 60_000,
     });
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("Bea here, on my laptop")).toBeVisible({
@@ -2826,7 +2935,7 @@ test.describe.serial("a community from its setup link", () => {
       await gus.getByRole("textbox", { name: "Message Uma" }).fill("found you");
       await gus.getByRole("textbox", { name: "Message Uma" }).press("Enter");
       await toHome(moving);
-      await chatsOf(moving).getByRole("button", { name: /^Gus(, new messages)?$/ }).click({ timeout: 60_000 });
+      await chatsOf(moving).getByRole("button", { name: /^Gus(, \d+ unread messages?)?$/ }).click({ timeout: 60_000 });
       await expect(moving.getByRole("log", { name: "Messages in Gus" }).getByText("found you")).toBeVisible({ timeout: 30_000 });
       // The new conversation replaced the old one on both sides, which
       // each still reads from what it kept.

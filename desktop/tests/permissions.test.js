@@ -35,10 +35,19 @@ test("the frame asking decides, not the page around it", () => {
   assert.equal(mayRequest("media", { requestingUrl: page, securityOrigin: "https://other.example/", mediaTypes: ["audio"] }, APP), false);
 });
 
+test("the app's pages may show notifications, and no other page may", () => {
+  assert.equal(mayRequest("notifications", { requestingUrl: page, securityOrigin: page }, APP), true);
+  assert.equal(mayCheck("notifications", "https://chat.example", { securityOrigin: page }, APP), true);
+  for (const url of ["https://other.example/", "http://chat.example/", "comvoip://setup/index.html"]) {
+    assert.equal(mayRequest("notifications", { requestingUrl: url, securityOrigin: url }, APP), false, url);
+    assert.equal(mayCheck("notifications", url, { securityOrigin: url }, APP), false, url);
+  }
+});
+
 test("the clipboard is open to every page, and nothing else to any", () => {
   assert.equal(mayRequest("clipboard-sanitized-write", { requestingUrl: "comvoip://setup/index.html" }, APP), true);
   assert.equal(mayCheck("clipboard-sanitized-write", "comvoip://setup", {}, APP), true);
-  for (const permission of ["geolocation", "notifications", "clipboard-read", "midi", "openExternal"]) {
+  for (const permission of ["geolocation", "clipboard-read", "midi", "openExternal"]) {
     assert.equal(mayRequest(permission, { requestingUrl: page, securityOrigin: page }, APP), false, permission);
     assert.equal(mayCheck(permission, "https://chat.example", { securityOrigin: page }, APP), false, permission);
   }

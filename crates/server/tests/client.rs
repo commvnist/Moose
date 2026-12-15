@@ -2060,6 +2060,7 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
         control: true,
         send_id: vec![],
         attachments: vec![],
+        wake: None,
     }))
     .await
     .unwrap();

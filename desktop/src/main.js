@@ -210,7 +210,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
     return file ? respond(file, SETUP_HEADERS) : new Response("Not found", { status: 404 });
   });
 
-  // The clipboard, and the microphone and camera on the app's own pages (permissions.js).
+  // The clipboard on any page; the microphone, camera, screen and notifications only on the app's own pages (permissions.js).
   ses.setPermissionRequestHandler((_contents, permission, callback, details) =>
     callback(mayRequest(permission, details, appOrigins)),
   );

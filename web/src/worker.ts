@@ -65,6 +65,7 @@ import type {
   Admission,
   CallEvent,
   Push,
+  Badge,
   ChatMessage,
   Connection,
   ConversationScreen,
@@ -104,7 +105,9 @@ import {
   type ListEntry,
   type Place,
   type SearchResult,
+  type ReadMarks,
   type Saved,
+  type SavedNotify,
   type SavedSpace,
 } from "./store";
 
@@ -241,6 +244,7 @@ function emptyScreen(host: string): Screen {
     connection: "connecting",
     view: null,
     messages: {},
+    badges: {},
     pending: [],
     uploads: [],
     ready: [],
@@ -255,6 +259,7 @@ function emptyScreen(host: string): Screen {
     failures: 0,
     atHome: false,
     home: null,
+    notify: null,
   };
 }
 
@@ -269,7 +274,6 @@ interface Conn {
   wakeTimer: ReturnType<typeof setTimeout> | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
   screen: Screen;
-  unread: boolean;
   /// Dropped: nothing reconnects it.
   closed: boolean;
   /// Kept in the rail with its reason shown, but not reconnected.
@@ -320,7 +324,6 @@ interface Space {
     | "network"
     | "reading"
   > & { failures: number };
-  unread: boolean;
   keptFor: Session | null;
   dropped: Set<string>;
   /// A move of this conversation signed and not yet landed or refused.
@@ -371,26 +374,37 @@ function tabs(): ServerTab[] {
   return [...conns.values()]
     .filter((c) => !c.closed && saved!.servers[c.host])
     .sort((a, b) => order(a.host) - order(b.host))
-    .map((c) => ({
+    .map((c) => {
+      const b = badges(c.host, c);
+      return {
       host: c.host,
       name: c.screen.view?.community?.name ?? null,
       connection: c.screen.connection,
-      unread: c.unread,
+      unread: b.count > 0 && (atHome || c.host !== active),
+      mentions: b.mentions,
       home: c.host === saved!.home,
       member: !c.halted && !c.joining && c.screen.view?.member === true,
-    }));
+    };
+    });
 }
 
 function push() {
+  markSeen();
   const c = conns.get(active);
   const screen = c?.screen ?? emptyScreen(active);
   wantProfiles(c?.screen.view ?? null);
+  const servers = tabs();
+  const home = homeScreen();
+  setBadge(
+    servers.reduce((n, s) => n + s.mentions, 0) + (home?.conversations.reduce((n, t) => n + t.count, 0) ?? 0),
+  );
   postMessage({
     type: "screen",
     screen: {
       ...screen,
+      badges: c ? badges(c.host, c).channels : {},
       host: active,
-      servers: tabs(),
+      servers,
       uploads: uploadsFor(active),
       inviteLink: saved?.servers[active]?.inviteLink ?? null,
       callCheck: saved?.servers[active]?.callCheck === true,
@@ -398,7 +412,8 @@ function push() {
       warning: listWarning,
       // With no community shown (none at home), Home is.
       atHome: atHome || !saved?.servers[active],
-      home: homeScreen(),
+      home,
+      notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
     },
   });
 }
@@ -521,6 +536,7 @@ type EngineEvent =
   | { type: "signedIn"; member: boolean }
   | { type: "spaceCreated"; space: string }
   | { type: "spaceRefused"; message: string }
+  | { type: "wakeRefused"; message: string }
   | { type: "moved"; domain: string; space: string }
   | { type: "superseded"; domain: string; space: string }
   | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
@@ -741,6 +757,7 @@ function handle(c: Conn, events: EngineEvent[]) {
           void persist();
         }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
+        if (event.member) void wake(c.host, c, false);
         backToHub(c);
         if (c.host === saved?.home) relayAll();
         if (c.host === saved?.home) {
@@ -760,6 +777,10 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "replicaRefused":
         replicaAnswered(c, event);
         break;
+      case "wakeRefused":
+        wakeRefused.add(c.host);
+        changed = true;
+        break;
       case "spaceRefused":
         c.creating.shift()?.reject(new Problem(event.message));
         break;
@@ -778,8 +799,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         uploadAnswered(c.host, event);
         break;
       case "message":
-        received(c.host, c, event);
-        if (!event.history && c.host !== active && event.sender !== screen.view?.me) c.unread = true;
+        if (received(c.host, c, event)) notifyOf(c.host, c, event, false);
         changed = true;
         break;
       case "deleted":
@@ -981,7 +1001,7 @@ function placeOf(where: string, k: Keeper): Place | null {
 }
 
 /// A message the engine opened: shown, and kept if it is new here.
-function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: string | null }) {
+function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: string | null }): boolean {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
     if (sender) learnProfileKey(sender.address, event.profileKey);
@@ -1002,9 +1022,10 @@ function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: 
       key: a.key,
     })),
   };
-  if (!addMessage(k.screen, m, where)) return;
+  if (!addMessage(k.screen, m, where)) return false;
   const place = placeOf(where, k);
   if (place) history!.keep(place, m);
+  return true;
 }
 
 /// A message deleted for everyone, as the log says: it goes from the
@@ -1110,7 +1131,6 @@ function newConn(host: string): Conn {
     wakeTimer: null,
     retryTimer: null,
     screen: emptyScreen(host),
-    unread: false,
     closed: false,
     halted: false,
     leaving: false,
@@ -1217,7 +1237,7 @@ function fail(c: Conn, message: string) {
 /// Stops `c`'s community. Conversations hosted on the same server go on:
 /// its community session gives way to one that only signs in.
 function dropCommunity(c: Conn) {
-  history?.forget(c.host);
+  forgetKept(c.host);
   if (c.spaces.size === 0 || !saved) {
     close(c);
     return;
@@ -1226,7 +1246,6 @@ function dropCommunity(c: Conn) {
   c.session = null;
   c.halted = false;
   c.leaving = false;
-  c.unread = false;
   c.screen = emptyScreen(c.host);
   start(c, new Session(saved.identity, serverName(c.host), "{}"));
   if (active === c.host) active = saved.home;
@@ -1238,7 +1257,7 @@ function forget(host: string) {
   if (!saved || host === saved.home) return;
   const c = conns.get(host);
   if (c) dropCommunity(c);
-  else history?.forget(host);
+  else forgetKept(host);
   delete saved.servers[host];
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
   void persist();
@@ -1261,6 +1280,253 @@ async function persist() {
     if (error instanceof StaleKey) stale();
     throw error;
   });
+}
+
+/// Forgets what this device kept of a community or conversation: its
+/// messages and what of them was read.
+function forgetKept(place: string) {
+  history?.forget(place);
+  if (saved?.read) delete saved.read[place];
+  if (saved?.notify) delete saved.notify.tokens[place];
+}
+
+// -- Read and unread -------------------------------------------------------------
+
+/// What the page shows and whether it is seen, as it last said.
+let viewing: { place: string | null; channel: number | null; visible: boolean } = {
+  place: null,
+  channel: null,
+  visible: false,
+};
+/// Read marks moved since they were last saved: saved a little later, so
+/// a busy channel shown doesn't save the account at every message.
+let readTimer: ReturnType<typeof setTimeout> | null = null;
+let appBadge = -1;
+
+function readSoon() {
+  readTimer ??= setTimeout(() => {
+    readTimer = null;
+    void persist();
+  }, 2000);
+}
+
+function marksOf(place: string): ReadMarks | null {
+  if (!saved) return null;
+  saved.read ??= {};
+  let marks = saved.read[place];
+  if (!marks) {
+    marks = saved.read[place] = { since: Math.floor(Date.now() / 1000), channels: {} };
+    readSoon();
+  }
+  return marks;
+}
+
+/// Marks read what the page shows while it is seen: the channel shown on
+/// the server shown, or every channel of the conversation shown.
+function markSeen() {
+  if (!viewing.visible || !viewing.place) return;
+  const place = atHome ? selected : active;
+  if (place !== viewing.place) return;
+  const k = atHome ? findSpace(place) : conns.get(place);
+  const marks = k && marksOf(place);
+  if (!k || !marks) return;
+  const channels = atHome ? Object.keys(k.screen.messages).map(Number) : viewing.channel === null ? [] : [viewing.channel];
+  for (const channel of channels) {
+    const newest = k.screen.messages[channel]?.at(-1)?.id;
+    if (newest !== undefined && (marks.channels[channel] ?? -1) < newest) {
+      marks.channels[channel] = newest;
+      readSoon();
+    }
+  }
+}
+
+/// The unread messages of a community or conversation by channel, and
+/// in all. A message is unread when another member sent it after the
+/// channel's read mark, or, in a channel never shown, after the place was
+/// first counted: one that arrives with history after a time offline
+/// counts as much as one that arrives live.
+function badges(place: string, k: Keeper): { channels: Record<number, Badge>; count: number; mentions: number } {
+  const out = { channels: {} as Record<number, Badge>, count: 0, mentions: 0 };
+  const me = k.screen.view?.me;
+  const marks = me ? marksOf(place) : null;
+  if (!me || !marks) return out;
+  const known = !!k.screen.view?.community && !!k.session;
+  for (const [key, list] of Object.entries(k.screen.messages)) {
+    const channel = Number(key);
+    const last = marks.channels[channel];
+    let badge: Badge | null = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
+      if (m.sender === me) continue;
+      if (m.mention === undefined && known) m.mention = k.session!.mentions_me(channel, m.sender, m.text, Date.now());
+      badge ??= out.channels[channel] = { count: 0, mentions: 0 };
+      badge.count += 1;
+      if (m.mention) badge.mentions += 1;
+    }
+    if (badge) {
+      out.count += badge.count;
+      out.mentions += badge.mentions;
+    }
+    if (known) {
+      for (const m of list) {
+        if (m.mention === undefined) m.mention = m.sender !== me && k.session!.mentions_me(channel, m.sender, m.text, Date.now());
+      }
+    }
+  }
+  return out;
+}
+
+function conversationBadge(key: string, space: Space | null): { unread: boolean; count: number; mentions: number } {
+  if (!space) return { unread: false, count: 0, mentions: 0 };
+  const b = badges(key, space);
+  return { unread: b.count > 0 && !(atHome && selected === key), count: b.count, mentions: b.mentions };
+}
+
+// -- Notifications ---------------------------------------------------------------
+
+/// Messages older than this when they arrive (history after a time
+/// offline) notify nothing while the app runs: a push told of them.
+const NOTIFY_FRESH_SECONDS = 120;
+
+function notifySettings(): SavedNotify | null {
+  if (!saved) return null;
+  return (saved.notify ??= { on: false, text: true, levels: {}, push: null, tokens: {} });
+}
+
+/// Asks the page to show a notification for message `m` at `place`, when
+/// notifications are on, the message is new and from someone else, and
+/// the place's level asks for it: every message of a conversation, and in
+/// a community every message or only those that mention this member. The
+/// page shows it only while it isn't looked at.
+function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
+  const notify = saved?.notify;
+  const view = k.screen.view;
+  if (!notify?.on || !view || m.sender === view.me) return;
+  if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
+  const level = conversation ? "all" : (notify.levels[place] ?? "mentions");
+  if (level === "none") return;
+  const mention = k.session?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
+  if (level === "mentions" && !mention) return;
+  const community = view.community;
+  const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
+  const who = members.get(m.sender);
+  const sender = who ? who.nickname || who.name : "Someone";
+  let heading: string;
+  if (conversation) {
+    const entry = saved?.conversations.find((e) => e.conversation === place);
+    const name = entry ? title(entry, findSpace(place)) : sender;
+    heading = name === sender ? sender : `${sender} in ${name}`;
+  } else {
+    const channel = community?.channels.find((c) => c.id === m.channel)?.name ?? "a channel";
+    heading = `${sender} in #${channel} (${community?.name ?? serverName(place)})`;
+  }
+  const roles = new Map((community?.roles ?? []).map((r) => [r.id, r]));
+  const text = m.text
+    .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
+    .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
+      const x = members.get(id);
+      return `@${x ? x.nickname || x.name : "someone"}`;
+    });
+  const files = m.attachments.length;
+  const body = !notify.text
+    ? mention
+      ? "Mentioned you"
+      : "New message"
+    : text.slice(0, 200) || (files ? `Sent ${files === 1 ? "a file" : `${files} files`}` : "New message");
+  postMessage({ type: "notify", title: heading, body, tag: place, place, conversation });
+}
+
+/// Gives the server of `place` (a community's host or a conversation's
+/// key) this device's wake at its level, once push is on; with
+/// notifications off or the level "none", takes it away. A token is made
+/// once per place and kept, so a reconnection renews the same one.
+async function wake(place: string, k: Keeper, conversation: boolean) {
+  const notify = saved?.notify;
+  const session = k.session;
+  if (!notify || !session || !saved?.token) return;
+  const level = !notify.on || !notify.push?.on ? "none" : conversation ? "all" : (notify.levels[place] ?? "mentions");
+  if (level === "none") {
+    wakeRefused.delete(place);
+    if (notify.tokens[place]) session.set_wake("", "none", Date.now());
+    return;
+  }
+  let token = notify.tokens[place];
+  if (!token) {
+    const r = await authed(saved.token, "POST", "/v1/push/tokens").catch(() => null);
+    if (!r?.ok) return;
+    const made = (await r.json()) as { id: string; token: string };
+    token = notify.tokens[place] = made.token;
+    void persist();
+  }
+  await nameToken(token, place, k, conversation);
+  if (k.session !== session) return;
+  // The notice shows only the latest answer.
+  wakeRefused.delete(place);
+  session.set_wake(token, level, Date.now());
+}
+
+/// What a push with `token`'s id shows: the place's name, kept where the
+/// service worker reads it (it has no other way to know).
+async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
+  const entry = conversation ? saved?.conversations.find((e) => e.conversation === place) : undefined;
+  const name = conversation
+    ? entry
+      ? title(entry, findSpace(place))
+      : "a conversation"
+    : (k.screen.view?.community?.name ?? serverName(place));
+  const id = b64(unb64(token).slice(0, 8));
+  await pushNames().then((db) => db.put({ id, name, place, conversation })).catch(() => {});
+}
+
+/// The service worker's table of token ids (the first 8 bytes of a
+/// token, base64url, as a push names them) to the places they wake.
+function pushNames(): Promise<{ put(v: unknown): Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("comvoip-push", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const run = (f: (s: IDBObjectStore) => IDBRequest) =>
+        new Promise<void>((done, fail) => {
+          const tx = db.transaction("names", "readwrite");
+          f(tx.objectStore("names"));
+          tx.oncomplete = () => done();
+          tx.onerror = () => fail(tx.error);
+        });
+      resolve({ put: (v) => run((s) => s.put(v)) });
+    };
+  });
+}
+
+/// Places whose server refused this device's latest wake (an older
+/// server, say): they push nothing, and Settings says so.
+const wakeRefused = new Set<string>();
+
+function refusedNames(): string[] {
+  return [...wakeRefused].map((place) => {
+    const entry = saved?.conversations.find((e) => e.conversation === place);
+    if (entry) return title(entry, findSpace(place));
+    return conns.get(place)?.screen.view?.community?.name ?? serverName(place);
+  });
+}
+
+/// Every place's wake, again: after a change of settings or of push.
+function wakeAll() {
+  for (const c of conns.values()) {
+    if (c.screen.view?.member) void wake(c.host, c, false);
+    for (const s of c.spaces.values()) if (s.screen.view?.member) void wake(s.key, s, true);
+  }
+}
+
+/// The app icon's badge, where the platform has one: unread mentions and
+/// unread messages of conversations.
+function setBadge(count: number) {
+  if (count === appBadge || !("setAppBadge" in navigator)) return;
+  appBadge = count;
+  const n = navigator as Navigator & { setAppBadge(n?: number): Promise<void>; clearAppBadge(): Promise<void> };
+  void (count > 0 ? n.setAppBadge(count) : n.clearAppBadge()).catch(() => {});
 }
 
 // -- Files ----------------------------------------------------------------------
@@ -1503,7 +1769,6 @@ function openSpace(key: string) {
       banner: null,
       failures: 0,
     },
-    unread: false,
     keptFor: null,
     dropped: new Set(),
     moving: null,
@@ -1617,6 +1882,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
           return;
         }
         if (event.member && s.restored && kept && kept.invites.length > 0) resumeSetup(s, kept.invites);
+        if (event.member) void wake(s.key, s, true);
         changed = true;
         break;
       case "ready":
@@ -1627,9 +1893,12 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "uploadRefused":
         uploadAnswered(s.key, event);
         break;
+      case "wakeRefused":
+        wakeRefused.add(s.key);
+        changed = true;
+        break;
       case "message":
-        received(s.key, s, event);
-        if (!event.history && event.sender !== screen.view?.me && !(atHome && selected === s.key)) s.unread = true;
+        if (received(s.key, s, event)) notifyOf(s.key, s, event, true);
         changed = true;
         break;
       case "deleted":
@@ -1874,7 +2143,7 @@ function homeScreen(): HomeScreen | null {
         name: title(e, space),
         kind: e.kind,
         replaced: e.replaced === true,
-        unread: space?.unread ?? false,
+        ...conversationBadge(e.conversation, space),
         call: conversationCall(space?.screen.view ?? null),
       };
     }),
@@ -2922,7 +3191,7 @@ function dropConversation(key: string) {
 function stopConversation(key: string) {
   if (!saved) return;
   delete saved.spaces[key];
-  history?.forget(key);
+  forgetKept(key);
   const s = findSpace(key);
   if (s) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
@@ -3351,7 +3620,7 @@ async function vaultOnce(item: "friends" | "conversations"): Promise<boolean> {
       // landed would otherwise keep it.
       const listed = new Set(present(saved.conversations).map((e) => e.conversation));
       for (const key of Object.keys(saved.spaces)) if (!listed.has(key)) stopConversation(key);
-      for (const e of saved.conversations) if (!listed.has(e.conversation)) history?.forget(e.conversation);
+      for (const e of saved.conversations) if (!listed.has(e.conversation)) forgetKept(e.conversation);
       openListed();
     }
     await persist();
@@ -3384,7 +3653,7 @@ function apply(list: ListEntry[]) {
       open(e.server);
     } else if (!present && saved.servers[e.server] && !saved.servers[e.server].intent && !c?.joining) {
       if (c) dropCommunity(c);
-      else history?.forget(e.server);
+      else forgetKept(e.server);
       delete saved.servers[e.server];
     }
   }
@@ -5041,7 +5310,6 @@ async function serve(request: Request): Promise<unknown> {
       active = host;
       if (saved.servers[host]) {
         // Already here, or already joining: show it.
-        conns.get(host)!.unread = false;
         push();
         return null;
       }
@@ -5062,7 +5330,6 @@ async function serve(request: Request): Promise<unknown> {
       if (!c || !saved?.servers[c.host]) throw new Problem("That server isn't in your list.");
       atHome = false;
       active = c.host;
-      c.unread = false;
       push();
       return null;
     }
@@ -5210,13 +5477,59 @@ async function serve(request: Request): Promise<unknown> {
       if (k) await showEarlier(request.conversation ?? active, k, request.channel);
       return null;
     }
+    case "viewing": {
+      viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      push();
+      // What the person just opened is saved read at once.
+      if (readTimer) {
+        clearTimeout(readTimer);
+        readTimer = null;
+        await persist();
+      }
+      return null;
+    }
+    case "notify": {
+      const notify = notifySettings();
+      if (!notify) throw new Problem("Make an account first.");
+      if (request.on !== undefined) notify.on = request.on;
+      if (request.text !== undefined) notify.text = request.text;
+      if (request.host && request.level) notify.levels[request.host] = request.level;
+      if (request.on === false && saved?.token) {
+        // Off: the home forgets this device's subscription, and servers
+        // their wakes.
+        notify.push = null;
+        await authed(saved.token, "DELETE", "/v1/push/subscription").catch(() => null);
+      }
+      await persist();
+      wakeAll();
+      push();
+      return null;
+    }
+    case "pushKey": {
+      if (!saved?.token) throw new Problem("Sign in again on this device to turn on push.");
+      const r = await authed(saved.token, "GET", "/v1/push/key");
+      if (!r.ok) throw new Problem("Your server doesn't send pushes yet.");
+      return ((await r.json()) as { key: string }).key;
+    }
+    case "pushSubscription": {
+      const notify = notifySettings();
+      if (!notify || !saved?.token) throw new Problem("Sign in again on this device to turn on push.");
+      if (!request.subscription) {
+        notify.push = { on: false, problem: request.problem ?? "This browser can't receive pushes." };
+      } else {
+        const r = await authed(saved.token, "PUT", "/v1/push/subscription", request.subscription);
+        notify.push = r.ok ? { on: true } : { on: false, problem: "Your server refused this browser's push address." };
+      }
+      await persist();
+      wakeAll();
+      push();
+      return null;
+    }
     case "home": {
       atHome = true;
       homeNotice = null;
       if (request.conversation !== undefined) {
         selected = request.conversation;
-        const s = findSpace(selected);
-        if (s) s.unread = false;
       }
       push();
       return null;

@@ -1164,6 +1164,41 @@ impl Session {
         self.engine.disconnected();
     }
 
+    /// Asks this space's server to wake this device through its home
+    /// while it isn't connected: `token` base64url from the home's
+    /// `POST /v1/push/tokens` (empty stops it), `level` "all",
+    /// "mentions" or "none".
+    pub fn set_wake(&mut self, token: &str, level: &str, now_ms: f64) -> Result<(), JsError> {
+        let level = match level {
+            "all" => pb::WakeLevel::All,
+            "mentions" => pb::WakeLevel::Mentions,
+            "none" => pb::WakeLevel::None,
+            _ => return Err(JsError::new("level is all, mentions or none")),
+        };
+        self.engine.set_wake(unb64(token)?, level, now_ms as u64);
+        Ok(())
+    }
+
+    /// Whether a message `sender` (hex identity) wrote in `channel`
+    /// mentions this member, by the rules its server wakes by. False
+    /// before the log loads.
+    pub fn mentions_me(&self, channel: f64, sender: &str, text: &str, now_ms: f64) -> bool {
+        let (Some(c), Some(sender)) = (
+            self.engine.community(),
+            comvoip_client::mentions::hex32(sender).and_then(|k| PublicKey::from_bytes(&k).ok()),
+        ) else {
+            return false;
+        };
+        comvoip_client::mentions::mentions_me(
+            c,
+            &self.engine.identity(),
+            &sender,
+            channel as Id,
+            text,
+            (now_ms / 1000.0) as u64,
+        )
+    }
+
     pub fn send_text(&mut self, channel: f64, text: &str, now_ms: f64) {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
@@ -1382,7 +1417,7 @@ impl Session {
 
     /// What the screen shows, as JSON: `{me, member, removed, community:
     /// {name, kind ("community", "direct" or "group"), root, channels: [{id, name, topic, kind, category, position,
-    /// canView, canSend, canManageMessages, canConnect, canSpeak, canVideo,
+    /// canView, canSend, canMentionEveryone, canManageMessages, canConnect, canSpeak, canVideo,
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
@@ -1412,6 +1447,7 @@ impl Session {
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
                         "canSend": p.contains(Permissions::SEND_MESSAGES),
+                        "canMentionEveryone": p.contains(Permissions::MENTION_EVERYONE),
                         "canAttach": p.contains(Permissions::ATTACH_FILES),
                         "canManageMessages": p.contains(Permissions::MANAGE_MESSAGES),
                         "canConnect": p.contains(Permissions::CONNECT),
@@ -1567,6 +1603,7 @@ fn event_json(event: &Event) -> Value {
         Event::UploadRefused { handle, message } => {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
+        Event::WakeRefused { message } => json!({"type": "wakeRefused", "message": message}),
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }

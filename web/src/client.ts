@@ -2,6 +2,8 @@
 
 import type { CallEvent, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 
+export type Notice = Extract<Push, { type: "notify" }>;
+
 export class WorkerError extends Error {
   constructor(
     message: string,
@@ -21,6 +23,7 @@ export class Client {
   /// The newest screen, for components that read it outside the tree.
   private last: Screen | null = null;
   private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
+  private noticeListeners = new Set<(notice: Notice) => void>();
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
@@ -34,6 +37,8 @@ export class Client {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {
           for (const listener of this.profileListeners) listener(data.profiles);
+        } else if (data.type === "notify") {
+          for (const listener of this.noticeListeners) listener(data);
         } else {
           this.last = data.screen;
           for (const listener of this.listeners) listener(data.screen);
@@ -74,6 +79,11 @@ export class Client {
   /// For `useSyncExternalStore`: the newest screen and its changes.
   subscribeScreen = (listener: () => void) => this.onScreen(listener);
   screen = () => this.last;
+
+  onNotice(listener: (notice: Notice) => void): () => void {
+    this.noticeListeners.add(listener);
+    return () => this.noticeListeners.delete(listener);
+  }
 
   onRemoved(listener: (keysChanged: boolean) => void): () => void {
     this.removedListeners.add(listener);
