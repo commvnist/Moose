@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-15
 decision-makers: Nick (project owner; approved the four changes on 2026-12-15, chose on 2026-12-15 to hide member lists in the same change, and delegated open questions to the recommended answer on 2026-12-09)
 ---
@@ -120,9 +120,9 @@ A message's sender is already hidden inside its ciphertext (the sealed body is s
 
 ### Confirmation
 
-- Core tests: member keys (member device keys the same on every device, a member document that verifies and names no address or label of the identity), the profile binding (a binding for another key refused), member rotation statements (one signed with keys derived from the identity key alone refused); sealed names round trip, padding sizes, a value moved to another field failing; token round trip with proof checks (a server key the app was not given fails); Padmé lengths.
+- Core tests: member keys (member device keys the same on every device, a member document that verifies and names no address or label of the identity), the profile binding (a binding for another key refused), member rotation statements (one signed with keys derived from the identity key alone refused); sealed names round trip, a cleared name left unsealed, padding sizes, a value moved to another field failing; token round trip with proof checks (a server key the app was not given fails); Padmé lengths.
 - Server integration tests: a member key signs in and joins with no address the server can resolve; moving home admitted by a member proof with its binding; a sealed message stored with no sender and delivered; a token spent twice, from an older period, from before a kick, for another channel or class, or for another space refused; a refused sealed send spends nothing; a sealed retry stored once; a token fetch refused past the allowance, for a channel the member may not send in, and for a timed-out member; an upload, its removal and its message sent sealed, an attach without the secret refused; no presence row written while network bans are off, and old ones deleted at start.
-- Engine tests: members shown by their sealed profiles; the names key carried by messages adopted only when the log names it; a stale token fetched again and the message sent once; signed-in sending when the server doesn't know `GetSendTokens`.
+- Engine tests: members shown by their sealed profiles; the names key carried by messages adopted only when the log names it; a device without the names key refusing a change that writes a name; a second sealed nickname given the other placeholder, so apps from before sealed names keep replaying; a stale token fetched again and the message sent once; signed-in sending when the server doesn't know `GetSendTokens`.
 - Browser suite: the existing flows pass with member keys, sealed sending, sealed names and padding on.
 
 ## Pros and Cons of the Options
@@ -149,7 +149,7 @@ Assumptions that would reopen this record: most members not using Tor or a VPN (
 
 ## Steps
 
-Built on one branch, each step committed and reviewed before the next builds on it.
+Each step is committed and reviewed before the next builds on it. P1 to P3 ship first, in one change; P4 and P6 follow in a second, and P5 in the release after that.
 
 - P1. Minimal logs: `COMVOIP_NETWORK_BANS`, no presence records while off and old ones deleted at start, inbox deletions forget the sender, no address in logs, the self-hosting guide and the design's personal data table and threat lines — proven by server tests — ~200 lines — way back: revert (deleted prefixes and inbox senders stay gone).
 - P2. Padding: the sealed body's padding (on), padded files read by apps and allowed by the server, Padmé in the core — proven by core tests and the browser suite — ~250 lines — way back: revert.
