@@ -28,6 +28,8 @@ export class Client {
       if ("type" in data) {
         if (data.type === "call") {
           for (const listener of this.callListeners) listener(data.where, data.event);
+        } else if (data.type === "reload") {
+          location.reload();
         } else if (data.type === "removed") {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {

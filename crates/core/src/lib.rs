@@ -9,6 +9,7 @@ pub mod address;
 pub mod attachment;
 pub mod call_keys;
 pub mod community;
+pub mod device_lock;
 pub mod encryption;
 pub mod gossip;
 pub mod identity;

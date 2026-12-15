@@ -1,10 +1,13 @@
 // This browser's saved account, and the messages it received, encrypted
 // at rest.
 //
-// Everything is sealed with AES-GCM under a key the browser generated as
-// non-extractable: page scripts can use it but never export it. The browser
-// keeps that key in the same profile, so this guards against scripts
-// taking the data away, not against a copy of the profile on disk.
+// Everything is sealed with AES-GCM under one storage key. Until the
+// person locks this device, that key is one the browser generated as
+// non-extractable and keeps in the same profile: page scripts can use it
+// but never export it, which guards against scripts taking the data away,
+// not against a copy of the profile on disk. Once locked, the storage key
+// is kept only wrapped, under a key a PIN or passphrase gives (through
+// Argon2id), so a copy opens nothing without it (docs/design/0003).
 
 import type { ChatMessage, FileInfo } from "./protocol";
 import { matches, terms, words } from "./search";
@@ -230,6 +233,88 @@ export function upgrade(raw: Saved | SavedV1, home: string): Saved {
   };
 }
 
+/// How a locked device unlocks, as kept in the clear under `lock`.
+export interface PinWay {
+  kind: "pin";
+  /// Argon2id's salt and cost.
+  salt: Uint8Array<ArrayBuffer>;
+  m: number;
+  t: number;
+  p: number;
+  /// Digits only, so the unlock screen shows a number pad.
+  digits: boolean;
+  wrap: Sealed;
+}
+
+export type Way = PinWay;
+
+/// The lock record, kept in the clear: what unlocking needs.
+interface Lock {
+  v: 1;
+  /// Changes only when the storage key does (at the first lock), so a tab
+  /// opened before then writes nothing the new key can't open.
+  generation: string;
+  ways: Way[];
+  /// The old storage key while the data is sealed again under the new
+  /// one, which reads try first.
+  rekeying?: CryptoKey;
+}
+
+/// What the unlock screen needs to know.
+export interface LockInfo {
+  pin?: { digits: boolean };
+}
+
+/// The storage key was replaced by another tab: this one must reload.
+export class StaleKey extends Error {
+  constructor() {
+    super("This device's lock changed in another tab.");
+  }
+}
+
+/// The PIN or passphrase doesn't open the lock.
+export class WrongUnlock extends Error {}
+
+const KEK_INFO = new TextEncoder().encode("comvoip.v1 device-lock kek");
+const WRAP_PLACE = "comvoip.v1 device-lock wrap";
+/// Kept messages sealed again per transaction while re-keying.
+const REKEY_BATCH = 500;
+
+/// The key that wraps the storage key, from a way's 32-byte secret.
+async function kekOf(secret: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  const base = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: KEK_INFO },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["wrapKey", "unwrapKey"],
+  );
+}
+
+async function wrapUnder(kek: CryptoKey, key: CryptoKey): Promise<Sealed> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.wrapKey("raw", key, kek, { name: "AES-GCM", iv, ...bound(WRAP_PLACE) });
+  return { iv, data };
+}
+
+async function unwrapUnder(kek: CryptoKey, wrap: Sealed, extractable = false): Promise<CryptoKey> {
+  return crypto.subtle.unwrapKey(
+    "raw",
+    wrap.data,
+    kek,
+    { name: "AES-GCM", iv: wrap.iv as BufferSource, ...bound(WRAP_PLACE) },
+    { name: "AES-GCM", length: 256 },
+    extractable,
+    ["encrypt", "decrypt"],
+  );
+}
+
+function randomId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 function open(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB, 1);
@@ -249,69 +334,234 @@ function call<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (s: IDBObjectSt
   });
 }
 
+/// The account's records: under `account` and `signing-in` while sealed
+/// under the browser-made key, and `account@2` and `signing-in@2` once a
+/// lock was first set, so a tab of an older release, which knows only the
+/// first names, can't overwrite what the new key seals.
+const ACCOUNT = ["account", "account@2"] as const;
+const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
+
 export class Store {
+  /// Writes and the switch to a new storage key run one at a time, so no
+  /// write seals under the old key after the switch.
+  private turn: Promise<unknown> = Promise.resolve();
+
   private constructor(
     private db: IDBDatabase,
-    private key: CryptoKey,
+    /// The storage key; null while locked.
+    private key: CryptoKey | null,
+    /// The lock record as last read or written; null before any lock.
+    private lock: Lock | null,
   ) {}
 
+  /// Opens this browser's store, locked when a lock was set.
   static async open(): Promise<Store> {
     const db = await open();
+    db.onversionchange = () => db.close();
+    const lock = (await call<Lock | undefined>(db, "readonly", (s) => s.get("lock"))) ?? null;
+    if (lock) return new Store(db, null, lock);
     let key = await call<CryptoKey | undefined>(db, "readonly", (s) => s.get("key"));
     if (!key) {
       key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
       await call(db, "readwrite", (s) => s.put(key, "key"));
     }
-    return new Store(db, key);
+    return new Store(db, key, null);
+  }
+
+  /// Deletes everything this browser keeps for ComVOIP, whether or not it
+  /// can be opened: the person lost their way to unlock it.
+  static async erase(): Promise<void> {
+    await History.erase();
+    await new Promise<void>((resolve, reject) => {
+      const deleting = indexedDB.deleteDatabase(DB);
+      deleting.onsuccess = () => resolve();
+      deleting.onerror = () => reject(deleting.error);
+    });
+  }
+
+  /// How this device unlocks, while it is locked; null once open.
+  locked(): LockInfo | null {
+    if (this.key || !this.lock) return null;
+    const info: LockInfo = {};
+    for (const way of this.lock.ways) {
+      if (way.kind === "pin") info.pin = { digits: way.digits };
+    }
+    return info;
+  }
+
+  /// Whether a lock is set (open or not).
+  isLockSet(): boolean {
+    return this.lock !== null;
+  }
+
+  /// The PIN way's salt and cost, for deriving its secret.
+  pinWay(): PinWay | null {
+    return this.lock?.ways.find((w): w is PinWay => w.kind === "pin") ?? null;
+  }
+
+  /// Opens the store with a way's 32-byte secret, finishing any re-keying
+  /// a closed tab left (answering whether it did). Throws `WrongUnlock`
+  /// when it doesn't open.
+  async unlock(secret: Uint8Array<ArrayBuffer>, history: boolean): Promise<boolean> {
+    const way = this.pinWay();
+    if (!this.lock || !way) throw new Error("This device has no lock to open.");
+    const kek = await kekOf(secret);
+    let key: CryptoKey;
+    try {
+      key = await unwrapUnder(kek, way.wrap);
+    } catch {
+      throw new WrongUnlock("That PIN isn't right.");
+    }
+    const rekeying = !!this.lock.rekeying;
+    // Open only once re-keying is done, so a failure there can be tried
+    // again with the PIN.
+    if (rekeying) await this.rekey(key, history);
+    this.key = key;
+    return rekeying;
+  }
+
+  /// Locks this device with a PIN or passphrase's secret: the data is
+  /// sealed again under a new storage key kept only wrapped under it.
+  /// Only for a device with no lock set yet.
+  async lockWithPin(secret: Uint8Array<ArrayBuffer>, way: Omit<PinWay, "wrap">, history: History | boolean): Promise<void> {
+    if (this.lock || !this.key) throw new Error("This device is already locked.");
+    const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+    const kek = await kekOf(secret);
+    const wrap = await wrapUnder(kek, fresh);
+    const lock: Lock = { v: 1, generation: randomId(), ways: [{ ...way, wrap }], rekeying: this.key };
+    const key = await unwrapUnder(kek, wrap);
+    await this.exclusive(async () => {
+      // Only if no other tab set a lock meanwhile.
+      await this.guarded(null, (s) => s.put(lock, "lock"));
+      this.lock = lock;
+      this.key = key;
+    });
+    await this.rekey(key, history);
+  }
+
+  /// Seals what the old key sealed again under the current one, then
+  /// forgets the old key. Every step is safe to repeat.
+  private async rekey(key: CryptoKey, history: History | boolean): Promise<void> {
+    const lock = this.lock!;
+    const old = lock.rekeying!;
+    for (const [before, after] of [ACCOUNT, SIGNING_IN]) {
+      const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
+      if (sealed) {
+        const value = await unseal<unknown>(old, sealed).catch((error: unknown) => {
+          // Not readable under either key (not ours): nothing to carry over.
+          console.error(`comvoip: ${before} didn't open while re-keying; dropped:`, error);
+          return undefined;
+        });
+        const again = value === undefined ? null : await seal(key, value);
+        await this.guarded(lock.generation, (s) => {
+          // A newer value written under the new key since stays.
+          const kept = s.get(after);
+          kept.onsuccess = () => {
+            if (kept.result === undefined && again) s.put(again, after);
+            s.delete(before);
+          };
+          return kept;
+        });
+      }
+    }
+    if (history instanceof History) await history.adopt(key, lock.generation, old);
+    else if (history) await History.adoptAll(key, lock.generation, old);
+    const done: Lock = { ...lock };
+    delete done.rekeying;
+    await this.guarded(lock.generation, (s) => {
+      s.delete("key");
+      return s.put(done, "lock");
+    });
+    this.lock = done;
   }
 
   async load(): Promise<Saved | SavedV1 | null> {
-    return this.read<Saved | SavedV1>("account");
+    return this.read<Saved | SavedV1>(this.lock ? ACCOUNT[1] : ACCOUNT[0]);
   }
 
-  async save(saved: Saved): Promise<void> {
-    await this.write("account", saved);
+  /// The name is chosen when the write's turn comes, after any switch.
+  save(saved: Saved): Promise<void> {
+    return this.write(() => (this.lock ? ACCOUNT[1] : ACCOUNT[0]), saved);
   }
 
   /// Deletes everything kept for the account, the messages it received
-  /// included: this device was removed.
+  /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
-    await call(this.db, "readwrite", (s) => s.delete("account"));
-    await call(this.db, "readwrite", (s) => s.delete("signing-in"));
+    await call(this.db, "readwrite", (s) => {
+      for (const name of [...ACCOUNT, ...SIGNING_IN, "lock"]) s.delete(name);
+      return s.count();
+    });
+    this.lock = null;
     await History.erase();
   }
 
   /// The device a sign-in in progress made, kept until one succeeds so a
   /// reload between attempts doesn't make another.
   async loadSigningIn<T>(): Promise<T | null> {
-    return this.read<T>("signing-in");
+    return this.read<T>(this.lock ? SIGNING_IN[1] : SIGNING_IN[0]);
   }
 
   async saveSigningIn(value: unknown | null): Promise<void> {
+    const name = () => (this.lock ? SIGNING_IN[1] : SIGNING_IN[0]);
     if (value === null) {
-      await call(this.db, "readwrite", (s) => s.delete("signing-in"));
+      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name())));
     } else {
-      await this.write("signing-in", value);
+      await this.write(name, value);
     }
   }
 
   /// The messages this browser keeps, sealed under the same key.
-  openHistory(limit = HISTORY_LIMIT): Promise<History> {
-    return History.open(this.key, limit);
+  async openHistory(onStale: () => void, limit = HISTORY_LIMIT): Promise<History> {
+    const history = await History.open(this.key!, this.lock?.generation ?? null, onStale, limit);
+    // A history database made after the lock (kept history was off, or it
+    // was lost) records no generation yet: it takes this one's.
+    if (this.lock) await history.claimGeneration();
+    return history;
   }
 
   private async read<T>(name: string): Promise<T | null> {
     const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(name));
-    return sealed ? unseal<T>(this.key, sealed) : null;
+    return sealed ? unseal<T>(this.key!, sealed) : null;
   }
 
-  private async write(name: string, value: unknown): Promise<void> {
-    const sealed = await seal(this.key, value);
-    await call(this.db, "readwrite", (s) => s.put(sealed, name));
+  private write(name: () => string, value: unknown): Promise<void> {
+    return this.exclusive(async () => {
+      const sealed = await seal(this.key!, value);
+      await this.guarded(this.lock?.generation ?? null, (s) => s.put(sealed, name()));
+    });
+  }
+
+  private exclusive<T>(job: () => Promise<T>): Promise<T> {
+    const done = this.turn.then(job);
+    this.turn = done.catch(() => undefined);
+    return done;
+  }
+
+  /// Runs `run` in a write transaction only while the lock record's
+  /// generation is `generation` (null: no lock set); throws `StaleKey`
+  /// otherwise, since another tab replaced the storage key.
+  private guarded(generation: string | null, run: (s: IDBObjectStore) => IDBRequest): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const tx = this.db.transaction(STORE, "readwrite");
+      const store = tx.objectStore(STORE);
+      let stale = false;
+      const lock = store.get("lock");
+      lock.onsuccess = () => {
+        if (((lock.result as Lock | undefined)?.generation ?? null) !== generation) {
+          stale = true;
+          tx.abort();
+        } else {
+          run(store);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(stale ? new StaleKey() : (tx.error ?? new Error("storage write aborted")));
+    });
   }
 }
 
-interface Sealed {
+export interface Sealed {
   iv: Uint8Array;
   data: ArrayBuffer;
 }
@@ -377,6 +627,12 @@ const MESSAGES = "messages";
 const META = "meta";
 /// The bytes all rows take, in `META`.
 const BYTES = "bytes";
+/// The device lock's generation the rows are sealed for, in `META`.
+const GENERATION = "generation";
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
 
 function request<T>(r: IDBRequest): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -411,14 +667,26 @@ export class History {
   private work: Promise<unknown> = Promise.resolve();
   private waiting: { row: Omit<Row, "iv" | "data" | "n">; message: KeptMessage }[] = [];
 
+  /// Whether the search index is kept up here (not in `adoptAll`'s copy).
+  private live = true;
+
   private constructor(
     private db: IDBDatabase,
     private key: CryptoKey,
+    /// The lock's generation this instance writes under (null: no lock).
+    private generation: string | null,
+    private onStale: () => void,
     private limit: number,
     private index: SearchIndex,
   ) {}
 
-  static async open(key: CryptoKey, limit: number): Promise<History> {
+  static async open(
+    key: CryptoKey,
+    generation: string | null,
+    onStale: () => void,
+    limit = HISTORY_LIMIT,
+    catchUp = true,
+  ): Promise<History> {
     const db = await openDatabase(HISTORY_DB, (db) => {
       db.createObjectStore(MESSAGES, { keyPath: "k" }).createIndex("t", "t");
       db.createObjectStore(META);
@@ -431,8 +699,8 @@ export class History {
       db,
       key,
     );
-    index.catchUp();
-    return new History(db, key, limit, index);
+    if (catchUp) index.catchUp();
+    return new History(db, key, generation, onStale, limit, index);
   }
 
   /// Deletes every kept message, of every account this browser had, and
@@ -451,6 +719,97 @@ export class History {
   /// `SearchIndex.search` says.
   search(places: SearchPlace[], query: string, limit: number): Promise<SearchResult> {
     return this.index.search(places, query, limit);
+  }
+
+  /// Seals every kept message again under `key` (from `previous`), for
+  /// the lock `generation`; reads wait until it is done. Safe to repeat.
+  adopt(key: CryptoKey, generation: string, previous: CryptoKey): Promise<void> {
+    return this.run("seal kept messages again", async () => {
+      this.key = key;
+      this.generation = generation;
+      await transaction(this.db, "readwrite", async (tx) => {
+        tx.objectStore(META).put(generation, GENERATION);
+      });
+      await this.resealAll(previous);
+      // The index was sealed under the key before: it is made again.
+      await this.index.reset(key);
+      if (this.live) this.index.catchUp();
+    });
+  }
+
+  /// `adopt` for a store no tab has open yet (a re-keying a closed tab
+  /// left unfinished).
+  static async adoptAll(key: CryptoKey, generation: string, previous: CryptoKey): Promise<void> {
+    const history = await History.open(key, null, () => undefined, HISTORY_LIMIT, false);
+    history.live = false;
+    try {
+      await history.adopt(key, generation, previous);
+    } finally {
+      history.db.close();
+      history.index.close();
+    }
+  }
+
+  private async resealAll(previous: CryptoKey): Promise<void> {
+    let after: Row["k"] | null = null;
+    for (;;) {
+      const rows: Row[] = [];
+      await transaction(this.db, "readonly", async (tx) => {
+        const range = after ? IDBKeyRange.lowerBound(after, true) : undefined;
+        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
+        while (cursor && rows.length < REKEY_BATCH) {
+          rows.push(cursor.value as Row);
+          cursor.continue();
+          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+        }
+      });
+      if (rows.length === 0) return;
+      const redone: { was: Uint8Array; row: Row }[] = [];
+      for (const row of rows) {
+        if (await unseal(this.key, row, row.k).then(() => true, () => false)) continue;
+        try {
+          const message = await unseal<KeptMessage>(previous, row, row.k);
+          redone.push({ was: row.iv, row: { ...row, ...(await seal(this.key, message, row.k)) } });
+        } catch {
+          // Opens under neither key: left, as reading leaves it out.
+        }
+      }
+      const put = () =>
+        transaction(this.db, "readwrite", async (tx) => {
+          await this.checkGeneration(tx);
+          const store = tx.objectStore(MESSAGES);
+          for (const { was, row } of redone) {
+            // Only where the row still holds what was read: one kept anew
+            // meanwhile is already under the new key.
+            const now = await request<Row | undefined>(store.get(row.k));
+            if (now && sameBytes(now.iv, was)) store.put(row);
+          }
+        });
+      try {
+        await put();
+      } catch (error) {
+        // The browser's quota reached: the oldest tenth goes, as when
+        // keeping messages, and the batch is tried once more.
+        if (!(error instanceof DOMException && error.name === "QuotaExceededError")) throw error;
+        await this.dropOldestTenth();
+        await put();
+      }
+      after = rows[rows.length - 1].k;
+    }
+  }
+
+  /// Records this instance's generation where none is kept.
+  claimGeneration(): Promise<void> {
+    return transaction(this.db, "readwrite", async (tx) => {
+      const meta = tx.objectStore(META);
+      if ((await request<string | undefined>(meta.get(GENERATION))) === undefined) meta.put(this.generation, GENERATION);
+    });
+  }
+
+  /// Throws `StaleKey` when another tab set a lock after this one opened.
+  private async checkGeneration(tx: IDBTransaction): Promise<void> {
+    const kept = (await request<string | undefined>(tx.objectStore(META).get(GENERATION))) ?? null;
+    if (kept !== this.generation) throw new StaleKey();
   }
 
   /// Keeps `message` (replacing any kept under its id), with the others
@@ -556,7 +915,10 @@ export class History {
 
   private run<T>(what: string, job: () => Promise<T>): Promise<T> {
     const done = this.work.then(job);
-    this.work = done.catch((error: unknown) => console.error(`comvoip: couldn't ${what} kept on this device:`, error));
+    this.work = done.catch((error: unknown) => {
+      if (error instanceof StaleKey) this.onStale();
+      else console.error(`comvoip: couldn't ${what} kept on this device:`, error);
+    });
     return done;
   }
 
@@ -575,6 +937,7 @@ export class History {
     const dropped: Key[] = [];
     try {
       await transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
         const store = tx.objectStore(MESSAGES);
         const meta = tx.objectStore(META);
         let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
@@ -590,15 +953,22 @@ export class History {
       return { replaced, dropped };
     } catch (error) {
       if (retried || !(error instanceof DOMException && error.name === "QuotaExceededError")) throw error;
-      const freed: Key[] = [];
-      await transaction(this.db, "readwrite", async (tx) => {
-        const meta = tx.objectStore(META);
-        const bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
-        meta.put(await this.dropOldest(tx.objectStore(MESSAGES), bytes, Math.floor(bytes * 0.9), freed), BYTES);
-      });
+      const freed = await this.dropOldestTenth();
       const again = await this.write(rows, true);
       return { replaced: again.replaced, dropped: [...freed, ...again.dropped] };
     }
+  }
+
+  /// Drops the oldest tenth of what is kept; answers the keys dropped.
+  private async dropOldestTenth(): Promise<Key[]> {
+    const dropped: Key[] = [];
+    await transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const meta = tx.objectStore(META);
+      const bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
+      meta.put(await this.dropOldest(tx.objectStore(MESSAGES), bytes, Math.floor(bytes * 0.9), dropped), BYTES);
+    });
+    return dropped;
   }
 
   /// Deletes the rows with the oldest server times until `bytes` is at
@@ -619,6 +989,7 @@ export class History {
 
   private async remove(range: IDBKeyRange): Promise<void> {
     await transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
       const meta = tx.objectStore(META);
       let bytes = (await request<number | undefined>(meta.get(BYTES))) ?? 0;
       let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
@@ -796,6 +1167,22 @@ class SearchIndex {
     return this.change("forget indexed messages", (_) =>
       this.apply({ put: [], drop: [IDBKeyRange.bound([where], [where, []])] }, null),
     );
+  }
+
+  /// Drops the whole index, to be made again under `key` from the kept
+  /// messages (all sealed under it now) when `catchUp` next runs.
+  reset(key: CryptoKey): Promise<void> {
+    return navigator.locks.request(SEARCH_LOCK, async () => {
+      this.key = key;
+      await transaction(this.db, "readwrite", async (tx) => {
+        tx.objectStore(CHUNKS).clear();
+        tx.objectStore(STATE).clear();
+      });
+    });
+  }
+
+  close() {
+    this.db.close();
   }
 
   /// Adds the messages kept before the index covered them, a batch at a

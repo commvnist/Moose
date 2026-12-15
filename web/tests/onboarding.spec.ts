@@ -4285,3 +4285,198 @@ test("a member searches the messages their device kept, finds files by name, nev
     await stop(server);
   }
 });
+
+/// What `comvoip`'s store holds, by key: whether each value is a
+/// CryptoKey, and the lock record's fields.
+function storeShape(page: Page) {
+  return page.evaluate(
+    () =>
+      new Promise<{ keys: string[]; cryptoKeys: string[]; lock: string[] | null }>((done, fail) => {
+        const request = indexedDB.open("comvoip");
+        request.onerror = () => fail(request.error);
+        request.onsuccess = () => {
+          const db = request.result;
+          const store = db.transaction("kv").objectStore("kv");
+          const keys = store.getAllKeys();
+          const values = store.getAll();
+          values.onsuccess = () => {
+            const names = (keys.result as IDBValidKey[]).map(String);
+            const all = values.result as unknown[];
+            const lock = all[names.indexOf("lock")] as Record<string, unknown> | undefined;
+            const holdsKey = (v: unknown): boolean =>
+              v instanceof CryptoKey || (typeof v === "object" && v !== null && Object.values(v).some(holdsKey));
+            db.close();
+            done({
+              keys: names,
+              cryptoKeys: names.filter((_, i) => holdsKey(all[i])),
+              lock: lock ? Object.keys(lock).sort() : null,
+            });
+          };
+          values.onerror = () => fail(values.error);
+        };
+      }),
+  );
+}
+
+/// Makes the engine worker's first write of the re-sealed account fail,
+/// once `__crashRekey` is set, as a tab closed right after a lock was
+/// recorded would leave it.
+const REKEY_CRASH = `
+(() => {
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (value, key) {
+    if (self.__crashRekey && key === "account@2") throw new Error("crashed while re-keying");
+    return put.call(this, value, key);
+  };
+})();
+`;
+
+test("a device locked with a PIN opens only with it, keeps what it kept through a lock cut short, and holds no key a copy could use", async ({
+  browser,
+}) => {
+  test.setTimeout(240_000);
+  const port = PORT + 11;
+  const domain = "l.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_l`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port);
+  try {
+    const context = await browser.newContext();
+    await context.route(
+      (url) => url.host === domain,
+      (route) => route.continue({ url: route.request().url().replace(`http://${domain}/`, `${origin}/`) }),
+    );
+    // The worker can be made to fail while re-keying, and to find the
+    // server out of reach.
+    let away: string[] = [];
+    await context.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(`//${domain}:`, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({
+        status: response.status(),
+        headers,
+        body: `self.__away = ${JSON.stringify(away)};` + GATEWAY_CUT + REKEY_CRASH + (await response.text()),
+      });
+    });
+    const page = await context.newPage();
+    await page.goto(setupLink(db, domain, origin));
+    await page.getByLabel("Community name").fill("Locksmiths");
+    await page.getByLabel("What should people call you?").fill("Lou");
+    const instead = page.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Locksmiths" })).toBeVisible({ timeout: 30_000 });
+    await send(page, "kept before the lock");
+    await expect(log(page).getByText("kept before the lock")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => keptMessages(page), { timeout: 30_000 }).toBeGreaterThan(0);
+    const keptBefore = await keptMessages(page);
+
+    // A second tab, open from before the lock.
+    const other = await context.newPage();
+    await other.goto(origin);
+    await expect(other.getByRole("heading", { name: "Locksmiths" })).toBeVisible({ timeout: 30_000 });
+    // A third, out of reach of the server so it writes nothing: only the
+    // broadcast tells it of the lock.
+    away = [domain, "127.0.0.1"];
+    const idle = await context.newPage();
+    await idle.goto(origin);
+    await expect(idle.getByRole("heading", { name: "Locksmiths" })).toBeVisible({ timeout: 30_000 });
+    away = [];
+
+    // Locking stops right after the lock is recorded.
+    await gatewayOf(page).evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("12345");
+    await settings.getByLabel("Again").fill("12345");
+    await settings.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(settings.getByRole("alert")).toHaveText("Use at least 6 digits.");
+    await settings.getByLabel("PIN or passphrase").fill("482913");
+    await settings.getByLabel("Again").fill("482913");
+    await settings.getByRole("button", { name: "Lock", exact: true }).click();
+    // The worker failing mid-way shows as the app failing.
+    await expect(settings.getByRole("alert")).toBeVisible({ timeout: 30_000 });
+    const cut = await storeShape(page);
+    expect(cut.lock).toContain("rekeying");
+    expect(cut.keys).toContain("account");
+    // The tab opened before the lock, which no broadcast told, writes
+    // nothing under the old key: its next save finds the lock changed.
+    await send(other, "sent from the tab opened before the lock");
+    await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+
+    // Reopened with the server out of reach: only the PIN opens it, and
+    // what it kept is there, read from the device.
+    away = [domain, "127.0.0.1"];
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await screen(page, "lock-1-unlock");
+    await page.getByLabel("Your PIN").fill("000000");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("alert")).toHaveText("That PIN isn't right.");
+    const started = Date.now();
+    await page.getByLabel("Your PIN").fill("482913");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("heading", { name: "Locksmiths" })).toBeVisible({ timeout: 30_000 });
+    console.log(`unlocked with a PIN, re-keying finished, in ${Date.now() - started} ms`);
+    // Finishing the lock tells the tab that wrote nothing, which reloads.
+    await expect(idle.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("kept before the lock")).toBeVisible({ timeout: 30_000 });
+    expect(await keptMessages(page)).toBe(keptBefore);
+    // The browser keeps no key that opens anything, and nothing sealed
+    // under the one it made.
+    const shape = await storeShape(page);
+    expect(shape.cryptoKeys).toEqual([]);
+    expect(shape.keys.sort()).toEqual(["account@2", "lock"]);
+    expect(shape.lock).not.toContain("rekeying");
+    // Search finds what was kept before the lock: its index, sealed under
+    // the key before, is made again under the new one.
+    await page.getByRole("button", { name: "Search messages" }).click();
+    const search = page.getByRole("dialog", { name: /^Search/ });
+    await search.getByRole("searchbox", { name: "Search messages" }).fill("before lock");
+    await expect(search.getByRole("list", { name: "Matches" }).getByRole("listitem")).toHaveText([/kept before the lock/], {
+      timeout: 30_000,
+    });
+    await search.getByRole("button", { name: "Close" }).click();
+
+    // Kept messages lost on their own (or never kept, by a build with
+    // kept history off): the next unlock starts them again under the lock,
+    // rather than taking them for another tab's and locking again.
+    await page.evaluate(
+      () =>
+        new Promise<void>((done, fail) => {
+          const deleting = indexedDB.deleteDatabase("comvoip-history");
+          deleting.onsuccess = () => done();
+          deleting.onerror = () => fail(deleting.error);
+        }),
+    );
+    away = [];
+    await page.reload();
+    await page.getByLabel("Your PIN").fill("482913");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("heading", { name: "Locksmiths" })).toBeVisible({ timeout: 30_000 });
+    await send(page, "kept after the history went");
+    await expect(log(page).getByText("kept after the history went")).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => keptMessages(page), { timeout: 30_000 }).toBeGreaterThan(0);
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeHidden();
+
+    // The tab opened before the lock reloads to the unlock screen; there,
+    // a forgotten PIN erases the device, which then signs in afresh.
+    await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await page.close();
+    await other.getByRole("button", { name: "Forgot your PIN?" }).click();
+    await expect(other.getByRole("heading", { name: "Erase this device?" })).toBeVisible();
+    await screen(other, "lock-2-erase");
+    await other.getByRole("button", { name: "Erase and sign in again" }).click();
+    await expect(other.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    expect((await storeShape(other)).keys.filter((k) => k !== "key")).toEqual([]);
+    expect(await keptMessages(other)).toBe(0);
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});

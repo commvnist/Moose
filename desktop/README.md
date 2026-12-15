@@ -44,11 +44,12 @@ its dictionaries can download from Google.
 ### Saved data
 
 The app keeps its saved account as the website does: encrypted under a
-key the app generated as non-extractable, kept in the app's own profile
-folder. This stops page scripts from taking the key, not someone who
-copies that folder. Record 0001 plans Electron's `safeStorage` (the
-system keychain) for this, which needs a bridge from the app to the
-page that this build doesn't have.
+key kept in the app's own profile folder. Until the person locks the
+device (Settings › Lock this device), that key is one the app generated
+as non-extractable, which stops page scripts from taking it but not
+someone who copies that folder. Once locked, the key is kept only
+wrapped under a PIN or passphrase (record 0007), the same code as the
+website's, so a copied folder opens nothing without it.
 
 ### Passkeys
 

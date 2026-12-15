@@ -73,10 +73,11 @@ import type {
   Admission,
   Channel,
   ChatMessage,
-  FileInfo,
   ConversationCall,
   ConversationTab,
+  FileInfo,
   HomeScreen,
+  InitReply,
   Member,
   Screen,
   ServerTab,
@@ -127,6 +128,7 @@ export function App() {
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const [moved, setMoved] = useState(false);
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
+  const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
 
   useEffect(() => {
@@ -137,8 +139,12 @@ export function App() {
       setScreen(null);
     });
     client
-      .request<{ account: boolean }>({ op: "init" })
+      .request<InitReply>({ op: "init" })
       .then((r) => {
+        if ("locked" in r) {
+          setLocked(r.locked);
+          return;
+        }
         setAccount(r.account);
         if (!r.account) {
           void client
@@ -175,6 +181,18 @@ export function App() {
           Sign in
         </button>
       </Centered>
+    );
+  }
+
+  if (locked && account === null) {
+    return (
+      <Unlock
+        locked={locked}
+        onOpen={(opened) => {
+          setLocked(null);
+          setAccount(opened);
+        }}
+      />
     );
   }
 
@@ -556,6 +574,103 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
         </button>
       )}
     </div>
+  );
+}
+
+type LockedInfo = Extract<InitReply, { locked: unknown }>["locked"];
+
+/// The screen a locked device opens on: its PIN or passphrase opens it;
+/// "Forgot your PIN?" erases it, after saying what is lost.
+function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [forgot, setForgot] = useState(false);
+  const digits = locked.pin?.digits ?? false;
+  const noun = digits ? "PIN" : "passphrase";
+  const unlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    client
+      .request<{ account: boolean }>({ op: "unlock", pin })
+      .then((r) => onOpen(r.account))
+      .catch((err: Error) => {
+        setError(err.message);
+        setPin("");
+        setBusy(false);
+      });
+  };
+  if (forgot) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Erase this device?</h1>
+        <p className="muted">
+          Without your {noun}, nothing kept on this device can be opened. Erasing it lets you sign in again: your
+          account, friends and servers come back, but messages kept only on this device, and a recovery key you
+          haven't saved, are gone.
+        </p>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <div className="row">
+          <button type="button" onClick={() => setForgot(false)} disabled={busy}>
+            Back
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              client
+                .request({ op: "eraseDevice" })
+                .then(() => location.reload())
+                .catch((err: Error) => {
+                  setError(err.message);
+                  setBusy(false);
+                });
+            }}
+          >
+            {busy ? "Erasing…" : "Erase and sign in again"}
+          </button>
+        </div>
+      </Centered>
+    );
+  }
+  return (
+    <Centered>
+      <Logo />
+      <h1>This device is locked</h1>
+      <form onSubmit={unlock} className="stack sign-in">
+        <label>
+          <span>Your {noun}</span>
+          <input
+            type="password"
+            inputMode={digits ? "numeric" : undefined}
+            value={pin}
+            onChange={(e) => setPin(e.target.value)}
+            autoComplete="off"
+            autoFocus
+            disabled={busy}
+          />
+        </label>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={busy || !pin}>
+          {busy ? "Unlocking…" : "Unlock"}
+        </button>
+        <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
+          Forgot your {noun}?
+        </button>
+      </form>
+    </Centered>
   );
 }
 
@@ -2201,6 +2316,7 @@ function Settings({ onClose }: { onClose: () => void }) {
           </button>
         </div>
         <p className="fine">Sounds are kept on this device only.</p>
+        <DeviceLock />
       </div>
     </Dialog>
   );
@@ -2300,6 +2416,103 @@ function VoiceSettingsSection() {
           )}
         </div>
       </div>
+    </>
+  );
+}
+
+/// Whether this device's stored keys are locked, and turning the lock on.
+function DeviceLock() {
+  const [state, setState] = useState<{ pin: boolean } | null>(null);
+  const [setting, setSetting] = useState(false);
+  const [pin, setPin] = useState("");
+  const [again, setAgain] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    client.request<{ pin: boolean }>({ op: "lockState" }).then(setState, () => setState(null));
+  }, []);
+  if (!state) return null;
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (pin !== again) {
+      setError("The two don't match.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    client
+      .request({ op: "lockSet", pin })
+      .then(() => {
+        setState({ pin: true });
+        setSetting(false);
+        setPin("");
+        setAgain("");
+      })
+      .catch((err: Error) => setError(err.message))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <>
+      <h3 className="dialog-section">Lock this device</h3>
+      {state.pin ? (
+        <p className="muted">
+          This device is locked with a PIN or passphrase. It's asked for each time the app opens, before anything kept
+          here can be read.
+        </p>
+      ) : setting ? (
+        <form onSubmit={submit} className="stack">
+          <p className="muted">
+            Use a PIN of at least 6 digits, or a passphrase of at least 8 characters. A passphrase is much harder to
+            guess for someone who copies this device's files. If you forget it, this device has to be erased and signed
+            in again.
+          </p>
+          <label>
+            <span>PIN or passphrase</span>
+            <input
+              type="password"
+              value={pin}
+              onChange={(e) => setPin(e.target.value)}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+          <label>
+            <span>Again</span>
+            <input
+              type="password"
+              value={again}
+              onChange={(e) => setAgain(e.target.value)}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <div className="row">
+            <button type="button" onClick={() => setSetting(false)} disabled={busy}>
+              Cancel
+            </button>
+            <button className="primary" type="submit" disabled={busy || !pin || !again}>
+              {busy ? "Locking…" : "Lock"}
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <p className="muted">
+            Ask for a PIN or passphrase each time the app opens, so a copy of this device's files opens nothing without
+            it.
+          </p>
+          <div className="row">
+            <button type="button" onClick={() => setSetting(true)}>
+              Lock with a PIN or passphrase…
+            </button>
+          </div>
+        </>
+      )}
     </>
   );
 }

@@ -1790,3 +1790,25 @@ pub fn benchmark(size: usize) -> Result<String, JsError> {
         result.open_ms
     ))
 }
+
+/// The cost a new PIN lock uses: `[memory in KiB, passes, lanes]`.
+#[wasm_bindgen]
+pub fn lock_pin_cost() -> Vec<u32> {
+    use comvoip_core::device_lock::{LANES, MEMORY_KIB, PASSES};
+    vec![MEMORY_KIB, PASSES, LANES]
+}
+
+/// The 32-byte secret a PIN or passphrase gives under `salt` and the
+/// cost its lock record names (Argon2id); fails for costs out of range.
+#[wasm_bindgen]
+pub fn lock_pin_secret(
+    pin: &str,
+    salt: &[u8],
+    memory_kib: u32,
+    passes: u32,
+    lanes: u32,
+) -> Result<Vec<u8>, JsError> {
+    comvoip_core::device_lock::pin_secret(pin.as_bytes(), salt, memory_kib, passes, lanes)
+        .map(|s| s.to_vec())
+        .map_err(|e| JsError::new(&e.to_string()))
+}

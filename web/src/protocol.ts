@@ -30,6 +30,13 @@ export interface Handover {
 
 export type Request =
   | { op: "init" }
+  /// Opens a locked device with its PIN or passphrase.
+  | { op: "unlock"; pin: string }
+  | { op: "lockState" }
+  /// Locks this device with a PIN or passphrase.
+  | { op: "lockSet"; pin: string }
+  /// Deletes everything this device keeps: its unlock was lost.
+  | { op: "eraseDevice" }
   /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
   /// participants (device keys), this device's own included.
   | { op: "joinCall"; where: string; channel: number }
@@ -548,7 +555,13 @@ export type Push =
   | { type: "call"; where: string; event: CallEvent }
   /// This device was removed from its account, or the account's keys
   /// were changed on another device, and it kept nothing.
-  | { type: "removed"; keysChanged: boolean };
+  | { type: "removed"; keysChanged: boolean }
+  /// Another tab locked this device: reload into the unlock screen.
+  | { type: "reload" };
+
+/// What `init` answers: whether an account is kept here, or how to
+/// unlock the device that keeps it.
+export type InitReply = { account: boolean } | { locked: { pin?: { digits: boolean } } };
 
 export interface Envelope {
   id: number;
