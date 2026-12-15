@@ -1065,44 +1065,63 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
     assert_eq!(files, [(other as i64, Some(100))]);
 }
 
-/// A hub serving message ids near the top of the bigint range: the copy
+/// A hub serving message ids past what this server gives out: the copy
 /// is refused, so the new server's shared message id sequence stays
-/// usable for every conversation it serves.
+/// usable for every conversation it serves and exact as a number in
+/// browsers. Past it are ids near the top of the bigint range, ids more
+/// than 2^32 past the server's last, and ids past 2^52 however near the
+/// server's last.
 #[tokio::test]
 async fn a_copy_whose_message_ids_are_past_what_the_server_gives_out_is_refused() {
-    let all = servers(&[A, B]).await;
-    let (a, b) = (&all[0], &all[1]);
-    let chat = conversation(a).await;
-    stored_traffic(a, chat.space, i64::MAX - 2, 7).await;
-    let mut at_b_bob = bob_at_home(b, &chat).await;
-    let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
-        .await
-        .unwrap();
-    assert_ne!(asked.state, pb::move_state::State::Ready as i32);
-    // Given up: the copy is dropped rather than kept complete.
-    let started = Instant::now();
-    loop {
-        let kept: Option<bool> =
-            sqlx::query_scalar("SELECT copied_at IS NOT NULL FROM spaces WHERE id = $1")
-                .bind(asked.space as i64)
-                .fetch_optional(&b.pool)
+    for (sequence_at, first_id) in [
+        (None, i64::MAX - 2),
+        (None, 1 << 35),
+        (Some((1i64 << 52) - 1000), 1 << 52),
+    ] {
+        let all = servers(&[A, B]).await;
+        let (a, b) = (&all[0], &all[1]);
+        if let Some(last) = sequence_at {
+            sqlx::query("SELECT setval('messages_id_seq', $1)")
+                .bind(last)
+                .execute(&b.pool)
                 .await
                 .unwrap();
-        match kept {
-            None => break,
-            Some(complete) => assert!(!complete, "the copy was taken as complete"),
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the copy wasn't dropped within 30 seconds"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let chat = conversation(a).await;
+        stored_traffic(a, chat.space, first_id, 7).await;
+        let mut at_b_bob = bob_at_home(b, &chat).await;
+        let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+            .await
+            .unwrap();
+        assert_ne!(asked.state, pb::move_state::State::Ready as i32);
+        // Given up: the copy is dropped rather than kept complete.
+        let started = Instant::now();
+        loop {
+            let kept: Option<bool> =
+                sqlx::query_scalar("SELECT copied_at IS NOT NULL FROM spaces WHERE id = $1")
+                    .bind(asked.space as i64)
+                    .fetch_optional(&b.pool)
+                    .await
+                    .unwrap();
+            match kept {
+                None => break,
+                Some(complete) => assert!(
+                    !complete,
+                    "a copy with ids from {first_id} was taken as complete"
+                ),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "a copy with ids from {first_id} wasn't dropped within 30 seconds"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let next: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+        assert!(next < first_id, "b's message ids jumped to {next}");
     }
-    let next: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
-        .fetch_one(&b.pool)
-        .await
-        .unwrap();
-    assert!(next < 1 << 53, "b's message ids jumped to {next}");
 }
 
 /// While every copy place is taken, a member asking for a copy is refused

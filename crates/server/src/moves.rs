@@ -1590,14 +1590,15 @@ pub(crate) async fn land(app: &App, source: &Source, state: &Community) -> Resul
     Ok(())
 }
 
-/// No message id above this is taken from another server: ids stay exact
-/// as numbers in browsers, and the shared sequence (a bigint) keeps more
-/// than 2^62 ids of headroom past any copy landed here.
-pub(crate) const MAX_MESSAGE_ID: u64 = 1 << 53;
+/// No message id above this is taken from another server, however many
+/// copies land here: the shared sequence then stays at least 2^52 ids
+/// (half of 2^53) short of where ids stop being exact as numbers in
+/// browsers, room for this server's own messages.
+pub(crate) const MAX_MESSAGE_ID: u64 = 1 << 52;
 /// How far past the ids this server has given out one copy may move its
-/// message id sequence: more than any server's own messages reach, and so
-/// small that no run of copies brings the sequence near `MAX_MESSAGE_ID`.
-const MAX_ID_JUMP: u64 = 1 << 40;
+/// message id sequence: more than any server's own messages reach, so a
+/// copy from a busy server still lands.
+const MAX_ID_JUMP: u64 = 1 << 32;
 
 /// The highest message id a copy may hold here now: `MAX_ID_JUMP` past
 /// the last id this server gave out, and at most `MAX_MESSAGE_ID`.
