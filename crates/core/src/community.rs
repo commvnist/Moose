@@ -583,23 +583,10 @@ impl Community {
 
     /// A member's permissions in one channel, at time `now` (for timeouts).
     pub fn channel_permissions(&self, member: &PublicKey, channel: Id, now: u64) -> Permissions {
-        let Some(c) = self.channels.get(&channel) else {
+        let (Some(m), Some(c)) = (self.members.get(member), self.channels.get(&channel)) else {
             return Permissions::NONE;
         };
-        self.permissions_under(member, self.overwrites_of(c), now)
-    }
-
-    /// A member's permissions under a channel's or category's overwrites,
-    /// at time `now` (for timeouts).
-    fn permissions_under(
-        &self,
-        member: &PublicKey,
-        overwrites: &BTreeMap<Subject, Overwrite>,
-        now: u64,
-    ) -> Permissions {
-        let Some(m) = self.members.get(member) else {
-            return Permissions::NONE;
-        };
+        let overwrites = self.overwrites_of(c);
         let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
         permissions::in_channel(&Evaluation {
             is_owner: self.acts_as_owner(member),
@@ -1028,27 +1015,6 @@ impl Community {
                 }
                 self.require(&author, Permissions::MANAGE_ROLES)?;
                 self.require_grantable(&author, allow.union(deny))?;
-                let target = c.target.ok_or(EntryError::Malformed)?;
-                // Nobody sets in a channel a permission they lack there, so
-                // a channel hidden from them stays hidden. A category's
-                // overwrites are what its synced channels take. Judged past
-                // any timeout, as the community-wide check above is.
-                let there = match target {
-                    pb::set_overwrite::Target::Channel(id) => self
-                        .channels
-                        .get(&id)
-                        .map(|channel| self.overwrites_of(channel)),
-                    pb::set_overwrite::Target::Category(id) => {
-                        self.categories.get(&id).map(|c| &c.overwrites)
-                    }
-                };
-                if let Some(overwrites) = there
-                    && !self
-                        .permissions_under(&author, overwrites, u64::MAX)
-                        .contains(allow.union(deny))
-                {
-                    return Err(EntryError::NotPermitted);
-                }
                 let subject = match c.subject.ok_or(EntryError::Malformed)? {
                     pb::set_overwrite::Subject::Role(role) => {
                         self.require_role_below(&author, role).or_else(|e| {
@@ -1066,6 +1032,7 @@ impl Community {
                         Subject::Member(member)
                     }
                 };
+                let target = c.target.ok_or(EntryError::Malformed)?;
                 let overwrites = match target {
                     pb::set_overwrite::Target::Channel(id) => {
                         let channel = self

@@ -2194,68 +2194,6 @@ fn a_refused_lost_branch_narrows_nothing() {
     assert!(new.state.lost.is_none());
 }
 
-#[test]
-fn a_role_manager_cannot_open_a_channel_hidden_from_them() {
-    let owner = Person::new();
-    let alice = Person::new();
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &alice);
-    let managers = log
-        .by(&owner, role("Managers", Permissions::MANAGE_ROLES))
-        .sequence;
-    log.by(&owner, set_roles(&alice, &[managers]));
-    let staff = log.by(&owner, channel("staff", 0)).sequence;
-    log.by(
-        &owner,
-        overwrite(
-            pb::set_overwrite::Target::Channel(staff),
-            Subject::Role(EVERYONE),
-            Permissions::NONE,
-            VIEW,
-        ),
-    );
-    let open = |subject| {
-        overwrite(
-            pb::set_overwrite::Target::Channel(staff),
-            subject,
-            VIEW,
-            Permissions::NONE,
-        )
-    };
-    assert_eq!(
-        log.try_by(&alice, open(Subject::Member(alice.id())))
-            .unwrap_err(),
-        EntryError::NotPermitted
-    );
-    assert_eq!(
-        log.try_by(&alice, open(Subject::Role(EVERYONE)))
-            .unwrap_err(),
-        EntryError::NotPermitted
-    );
-    assert!(!log.state.channel_viewers(staff).contains(&alice.id()));
-    // Nor a category hidden from them, which its synced channels follow.
-    let hidden = log.by(&owner, category("hidden")).sequence;
-    let inside = log.by(&owner, channel("inside", hidden)).sequence;
-    let on_hidden = |allow, deny| {
-        overwrite(
-            pb::set_overwrite::Target::Category(hidden),
-            Subject::Role(EVERYONE),
-            allow,
-            deny,
-        )
-    };
-    log.by(&owner, on_hidden(Permissions::NONE, VIEW));
-    assert_eq!(
-        log.try_by(&alice, on_hidden(VIEW, Permissions::NONE))
-            .unwrap_err(),
-        EntryError::NotPermitted
-    );
-    assert!(!log.state.channel_viewers(inside).contains(&alice.id()));
-    // The owner still may.
-    log.by(&owner, open(Subject::Member(alice.id())));
-    assert!(log.state.channel_viewers(staff).contains(&alice.id()));
-}
-
 fn proven_invite(code: &[u8]) -> PbChange {
     PbChange::CreateInvite(pb::CreateInvite {
         code_hash: invite_code_hash(code).to_vec(),
