@@ -38,6 +38,7 @@ import {
   DownloadIcon,
   FileIcon,
   FolderPlusIcon,
+  ForumIcon,
   HashIcon,
   HeadphonesIcon,
   HeadphonesOffIcon,
@@ -50,6 +51,8 @@ import {
   PaperclipIcon,
   PhoneIcon,
   PhoneOffIcon,
+  PinIcon,
+  PinOffIcon,
   PlusIcon,
   SearchIcon,
   ScreenShareIcon,
@@ -57,6 +60,7 @@ import {
   SendIcon,
   SettingsIcon,
   SpeakerIcon,
+  ThreadIcon,
   TrashIcon,
   UsersIcon,
   VideoIcon,
@@ -66,11 +70,12 @@ import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
 import { hotkeyName, hotkeyOf, setVoiceSettings, useVoiceSettings, type NoiseSuppression } from "./voice";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
-import { MAX_FILES, shownInline } from "./protocol";
 import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames, mentionOptions, useMentions } from "./mentions";
 import { NotificationSettings, useNotifications } from "./notify";
+import { MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
+import { known, lastActivity, pinned, refOf, repliesOf, replyCount, topLevel } from "./threads";
 import type {
   Admission,
   Badge,
@@ -85,6 +90,7 @@ import type {
   Role,
   Screen,
   ServerTab,
+  ThreadRef,
   View,
 } from "./protocol";
 
@@ -1538,6 +1544,8 @@ function Chat({ screen }: { screen: Screen }) {
   const [pane, setPane] = useState<Pane>("main");
   const paneApp = usePaneFocus(pane);
   const [focus, setFocus] = useState<Focus | null>(null);
+  /// The thread open in place of its channel, by its root's id.
+  const [thread, setThread] = useState<{ channel: number; root: number } | null>(null);
   const channel =
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
@@ -1669,11 +1677,12 @@ function Chat({ screen }: { screen: Screen }) {
                           setSelected(c.id);
                           setPane("main");
                           setFocus(null);
+                          setThread(null);
                         }}
                         aria-current={c.id === channel?.id ? "page" : undefined}
                       >
                         <span className="sigil" aria-hidden="true">
-                          <HashIcon size={16} />
+                          {c.forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
                         </span>
                         {c.name}
                         {c.id !== channel?.id && screen.badges[c.id] && (
@@ -1682,6 +1691,7 @@ function Chat({ screen }: { screen: Screen }) {
                             <Count n={screen.badges[c.id].mentions} />
                           </>
                         )}
+                        {c.forum && <span className="visually-hidden"> (forum)</span>}
                       </button>
                     ) : (
                       <VoiceChannel channel={c} host={screen.host} members={members} />
@@ -1723,7 +1733,7 @@ function Chat({ screen }: { screen: Screen }) {
         )}
         {channel ? (
           <Conversation
-            key={channel.id}
+            key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
             channel={channel}
             screen={screen}
             where={screen.host}
@@ -1735,6 +1745,15 @@ function Chat({ screen }: { screen: Screen }) {
             backLabel="Channels"
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
+            community={{
+              pins: screen.pins[channel.id] ?? [],
+              loaded: screen.loaded[channel.id] ?? [],
+              root: thread?.channel === channel.id ? thread.root : null,
+              onThread: (root) => {
+                setThread(root === null ? null : { channel: channel.id, root });
+                if (root !== null) void client.request({ op: "openThread", channel: channel.id, root });
+              },
+            }}
           />
         ) : (
           <div className="empty">
@@ -3100,6 +3119,7 @@ function Conversation({
   backLabel,
   onSearch,
   focus = null,
+  community,
 }: {
   channel: Channel;
   screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "earlier" | "banner" | "notice">;
@@ -3126,9 +3146,64 @@ function Conversation({
   onSearch?: () => void;
   /// A message of this channel to show and scroll to: a search's match.
   focus?: Focus | null;
+  /// A community channel's threads and pins: `root` is the thread shown in
+  /// place of the channel, `onThread` opens one (null: back to the channel).
+  community?: {
+    pins: ThreadRef[];
+    loaded: ChatMessage[];
+    root: number | null;
+    onThread: (root: number | null) => void;
+  };
 }) {
-  const messages = screen.messages[channel.id] ?? [];
-  const pending = screen.pending.filter((p) => p.channel === channel.id);
+  const pages = screen.messages[channel.id] ?? NO_MESSAGES;
+  // Each list is kept while what it is made of is, so typing in the
+  // composer re-renders none of the messages.
+  const loaded = community?.loaded;
+  const all = useMemo(() => (loaded ? known(pages, loaded) : pages), [pages, loaded]);
+  const rootId = community?.root ?? null;
+  const root = useMemo(() => (rootId === null ? null : (all.find((m) => m.id === rootId) ?? null)), [all, rootId]);
+  const forum = channel.forum && !root;
+  const threaded = !!community;
+  const messages = useMemo(
+    () => (root ? [root, ...repliesOf(root, all)] : threaded ? topLevel(pages) : pages),
+    [root, all, pages, threaded],
+  );
+  const rootOnly = useMemo(() => (root ? [root] : null), [root]);
+  const replies = useMemo(() => messages.slice(1), [messages]);
+  const pending = screen.pending.filter((p) => p.channel === channel.id && (p.thread ?? null) === (root?.id ?? null));
+  const [postTitle, setPostTitle] = useState("");
+  const [showPins, setShowPins] = useState(false);
+  const pins = community?.pins ?? NO_PINS;
+  const pinnedIds = useMemo(() => new Set(pins.map((p) => p.id)), [pins]);
+  const mayPin = threaded && channel.canManageMessages && !readOnly;
+  const counts = useMemo(
+    () => (threaded && !root ? new Map(messages.map((m) => [m.id, replyCount(m, all)])) : undefined),
+    [threaded, root, messages, all],
+  );
+  // Rows hold functions that call the newest of these.
+  const latest = useRef({ pin, onThread: community?.onThread });
+  latest.current = { pin, onThread: community?.onThread };
+  const rowActions = useMemo(
+    () => ({
+      counts,
+      pinned: threaded ? pinnedIds : undefined,
+      onThread: threaded && !root && !readOnly ? (id: number) => latest.current.onThread?.(id) : undefined,
+      onPin: mayPin ? (m: ChatMessage) => latest.current.pin(m) : undefined,
+    }),
+    [counts, threaded, pinnedIds, root, readOnly, mayPin],
+  );
+
+  function setPins(next: ThreadRef[]) {
+    void client.request({ op: "setPins", channel: channel.id, pins: next });
+  }
+
+  function pin(m: ChatMessage) {
+    const ref = refOf(m);
+    if (!ref) return;
+    if (pinnedIds.has(m.id)) setPins(pins.filter((p) => p.id !== m.id));
+    else if (pins.length >= MAX_PINS) alert(`A channel holds up to ${MAX_PINS} pinned messages. Unpin one first.`);
+    else setPins([ref, ...pins]);
+  }
   const files = screen.uploads.filter((u) => u.channel === channel.id);
   const uploading = files.some((u) => !u.ready);
   const [draft, setDraft] = useState("");
@@ -3193,7 +3268,7 @@ function Conversation({
 
   function send() {
     const text = draft.trim();
-    if (!text && files.length === 0) {
+    if ((!text && files.length === 0) || (forum && !postTitle.trim())) {
       setWaiting(false);
       return;
     }
@@ -3206,13 +3281,17 @@ function Conversation({
     mentions.reset();
     setFileProblem(null);
     play("messageOut");
+    const thread = root ? refOf(root) : null;
     void client.request({
       op: "send",
       channel: channel.id,
       text: mentions.sent(text),
       conversation,
       files: files.map((f) => f.id),
+      ...(thread ? { thread } : {}),
+      ...(forum ? { title: postTitle.trim() } : {}),
     });
+    setPostTitle("");
   }
 
   function attach(list: FileList | File[]) {
@@ -3261,16 +3340,51 @@ function Conversation({
   return (
     <>
       <header className="channel-header">
-        <BackButton label={backLabel} onClick={onBack} />
-        <h2>
-          {!title && (
-            <span className="sigil" aria-hidden="true">
-              <HashIcon size={18} />
-            </span>
-          )}
-          {title ?? channel.name}
-        </h2>
-        {channel.topic && <p className="muted">{channel.topic}</p>}
+        {root ? (
+          <>
+            <button
+              type="button"
+              className="icon-button back"
+              onClick={() => community?.onThread(null)}
+              aria-label={`Back to #${channel.name}`}
+              title={`Back to #${channel.name}`}
+            >
+              <ChevronLeftIcon size={20} />
+            </button>
+            <h2>
+              <span className="sigil" aria-hidden="true">
+                <ThreadIcon size={18} />
+              </span>
+              {root.title || "Thread"}
+            </h2>
+            <p className="muted">in #{channel.name}</p>
+          </>
+        ) : (
+          <>
+            <BackButton label={backLabel} onClick={onBack} />
+            <h2>
+              {!title && (
+                <span className="sigil" aria-hidden="true">
+                  {channel.forum ? <ForumIcon size={18} /> : <HashIcon size={18} />}
+                </span>
+              )}
+              {title ?? channel.name}
+            </h2>
+            {channel.topic && <p className="muted">{channel.topic}</p>}
+          </>
+        )}
+        {community && !root && (
+          <button
+            type="button"
+            className="icon-button"
+            onClick={() => setShowPins(true)}
+            title="Pinned messages"
+          >
+            <PinIcon size={16} />
+            <span className="visually-hidden">Pinned messages </span>
+            {pins.length > 0 && <span className="count">{pins.length}</span>}
+          </button>
+        )}
         <span className="lock" title="End-to-end encrypted">
           <LockIcon size={12} />
           <span className="header-word">Encrypted</span>
@@ -3297,7 +3411,7 @@ function Conversation({
         onDragOver={onDragOver}
         onDrop={onDrop}
       >
-        {screen.earlier.includes(channel.id) && (
+        {!root && screen.earlier.includes(channel.id) && (
           <button
             type="button"
             className="earlier"
@@ -3308,19 +3422,63 @@ function Conversation({
         )}
         {messages.length === 0 && pending.length === 0 && (
           <div className="empty">
-            {ready
-              ? `This is the start of ${title ?? `#${channel.name}`}. Say hello!`
-              : "Setting up encryption for this conversation…"}
+            {!ready
+              ? "Setting up encryption for this conversation…"
+              : forum
+                ? `No posts in ${channel.name} yet. Start one below.`
+                : `This is the start of ${title ?? `#${channel.name}`}. Say hello!`}
           </div>
         )}
-        <MessageList
-          messages={messages}
-          members={members}
-          roles={roleById}
-          where={where}
-          canDelete={channel.canManageMessages}
-          focused={focused}
-        />
+        {forum && community && (
+          <ul className="posts" aria-label={`Posts in ${channel.name}`}>
+            {[...messages]
+              .sort((a, b) => lastActivity(b, all) - lastActivity(a, all) || b.id - a.id)
+              .map((m) => {
+                const count = replyCount(m, all);
+                return (
+                  <li key={m.id}>
+                    <button type="button" className="post" onClick={() => community.onThread(m.id)}>
+                      <strong>{m.title || "Untitled post"}</strong>
+                      {m.text && <span className="muted snippet">{m.text}</span>}
+                      <small className="muted">
+                        {label(members.get(m.sender))} · {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
+                      </small>
+                    </button>
+                  </li>
+                );
+              })}
+          </ul>
+        )}
+        {!forum && (
+          <MessageList
+            messages={rootOnly ?? messages}
+            members={members}
+            roles={roleById}
+            where={where}
+            canDelete={channel.canManageMessages}
+            focused={focused}
+            {...rowActions}
+          />
+        )}
+        {root && (
+          <>
+            <div className="thread-divider" role="separator">
+              {(() => {
+                const n = replyCount(root, all);
+                return n === 1 ? "1 reply" : `${n} replies`;
+              })()}
+            </div>
+            <MessageList
+              messages={replies}
+              members={members}
+              roles={roleById}
+              where={where}
+              canDelete={channel.canManageMessages}
+              focused={focused}
+              {...rowActions}
+            />
+          </>
+        )}
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
             <div className="body">
@@ -3381,7 +3539,7 @@ function Conversation({
         </ul>
       )}
       <form
-        className="composer"
+        className={forum && maySend ? "composer forum" : "composer"}
         onSubmit={(e) => {
           e.preventDefault();
           send();
@@ -3430,6 +3588,16 @@ function Conversation({
             ))}
           </ul>
         )}
+        {forum && maySend && (
+          <input
+            className="post-title"
+            value={postTitle}
+            onChange={(e) => setPostTitle(e.target.value)}
+            placeholder="Post title"
+            aria-label="Post title"
+            maxLength={MAX_TITLE}
+          />
+        )}
         <textarea
           ref={composer}
           value={draft}
@@ -3444,7 +3612,11 @@ function Conversation({
           onKeyDown={onKey}
           onPaste={onPaste}
           placeholder={
-            readOnly === "replaced"
+            root && maySend
+              ? "Reply in thread"
+              : forum && maySend
+                ? "Write a new post"
+                : readOnly === "replaced"
               ? "Read-only: a new conversation replaced it"
               : readOnly === "gone"
                 ? "Read-only: its server is gone"
@@ -3456,13 +3628,13 @@ function Conversation({
           }
           disabled={!maySend}
           rows={1}
-          aria-label={`Message ${title ?? `#${channel.name}`}`}
+          aria-label={root ? "Reply in thread" : forum ? "New post" : `Message ${title ?? `#${channel.name}`}`}
           maxLength={4000}
         />
         <button
           className={waiting ? "primary send" : "primary send icon-only"}
           type="submit"
-          disabled={!maySend || waiting || (!draft.trim() && files.length === 0)}
+          disabled={!maySend || waiting || (!draft.trim() && files.length === 0) || (forum && !postTitle.trim())}
           title={waiting ? undefined : "Send (Enter)"}
         >
           {waiting ? (
@@ -3475,9 +3647,55 @@ function Conversation({
           )}
         </button>
       </form>
+      {showPins && community && (
+        <Dialog title={`Pinned in #${channel.name}`} onClose={() => setShowPins(false)}>
+          {pins.length === 0 ? (
+            <p className="muted">Nothing is pinned here yet.</p>
+          ) : (
+            <ul className="pins" aria-label="Pinned messages">
+              {pins.map((p) => {
+                const m = pinned(p, all);
+                return (
+                  <li key={p.id}>
+                    {m === null ? (
+                      <p className="muted">Loading this message…</p>
+                    ) : m === "changed" ? (
+                      <p className="warning">This pinned message doesn't match the message the server now has under its id.</p>
+                    ) : (
+                      <MessageRow
+                        message={m}
+                        name={label(members.get(m.sender))}
+                        address={members.get(m.sender)?.address}
+                        grouped={false}
+                        today={new Date().toDateString()}
+                        where={where}
+                        canDelete={false}
+                        pinned
+                        onPin={rowActions.onPin}
+                        onThread={
+                          m.thread
+                            ? undefined
+                            : (id) => {
+                                setShowPins(false);
+                                community.onThread(id);
+                              }
+                        }
+                        replies={m.thread ? 0 : replyCount(m, all)}
+                      />
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Dialog>
+      )}
     </>
   );
 }
+
+const NO_MESSAGES: ChatMessage[] = [];
+const NO_PINS: ThreadRef[] = [];
 
 function deleteMessage(m: ChatMessage, sender: string) {
   if (!confirm(`Delete this message from ${sender} for everyone?`)) return;
@@ -3493,6 +3711,10 @@ const MessageList = memo(function MessageList({
   where,
   canDelete,
   focused,
+  counts,
+  pinned,
+  onThread,
+  onPin,
 }: {
   messages: ChatMessage[];
   members: Map<string, Member>;
@@ -3501,6 +3723,14 @@ const MessageList = memo(function MessageList({
   canDelete: boolean;
   /// The id of a search's match, scrolled to.
   focused: number | null;
+  /// Replies counted under each root shown, by id; none in a thread.
+  counts?: Map<number, number>;
+  /// The ids of the channel's pinned messages.
+  pinned?: Set<number>;
+  /// Opens a message's thread, and pins or unpins a message; each is
+  /// stable across renders.
+  onThread?: (id: number) => void;
+  onPin?: (m: ChatMessage) => void;
 }) {
   // Rows compare it, so a time shown without its date gains one at midnight.
   const today = new Date().toDateString();
@@ -3526,6 +3756,10 @@ const MessageList = memo(function MessageList({
           where={where}
           canDelete={canDelete}
           focused={m.id === focused}
+          replies={counts?.get(m.id) ?? 0}
+          pinned={pinned?.has(m.id) ?? false}
+          onThread={m.hash && !m.thread ? onThread : undefined}
+          onPin={m.hash ? onPin : undefined}
         />
       </Fragment>
     );
@@ -3548,6 +3782,10 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     a.where === b.where &&
     a.canDelete === b.canDelete &&
     a.focused === b.focused &&
+    a.replies === b.replies &&
+    a.pinned === b.pinned &&
+    !a.onThread === !b.onThread &&
+    !a.onPin === !b.onPin &&
     x.id === y.id &&
     x.channel === y.channel &&
     x.sender === y.sender &&
@@ -3578,12 +3816,34 @@ interface MessageRowProps {
   names: string[];
   where: string;
   canDelete: boolean;
+  /// Replies in the thread it roots, shown as a link that opens it.
+  replies: number;
+  pinned: boolean;
+  /// Open its thread, and pin or unpin it: stable across renders, so rows
+  /// compare only whether they are given.
+  onThread?: (id: number) => void;
+  onPin?: (m: ChatMessage) => void;
   /// A search's match, scrolled to.
   focused: boolean;
 }
 
-const MessageRow = memo(function MessageRow({ message, name, address, grouped, names, where, canDelete, focused }: MessageRowProps) {
+const MessageRow = memo(function MessageRow({
+  message,
+  name,
+  address,
+  grouped,
+  names,
+  where,
+  canDelete,
+  replies,
+  pinned,
+  onThread: openThread,
+  onPin: pinIt,
+  focused,
+}: MessageRowProps) {
   const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
+  const onThread = openThread ? () => openThread(message.id) : undefined;
+  const onPin = pinIt ? () => pinIt(message) : undefined;
   return (
     <div
       className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
@@ -3621,11 +3881,40 @@ const MessageRow = memo(function MessageRow({ message, name, address, grouped, n
         {message.invalidState && (
           <small className="warning">Sent with an invalid community state</small>
         )}
+        {pinned && (
+          <small className="muted pinned-mark">
+            <PinIcon size={12} aria-hidden="true" /> Pinned
+          </small>
+        )}
+        {replies > 0 && onThread && (
+          <button type="button" className="link replies" onClick={onThread}>
+            {replies === 1 ? "1 reply" : `${replies} replies`}
+          </button>
+        )}
       </div>
-      {onDelete && (
-        <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
-          <TrashIcon size={15} />
-        </button>
+      {(onThread || onPin || onDelete) && (
+        <span className="row-actions message-action">
+          {onThread && (
+            <button className="icon-button small" onClick={onThread} aria-label="Reply in thread" title="Reply in thread">
+              <ThreadIcon size={15} />
+            </button>
+          )}
+          {onPin && (
+            <button
+              className="icon-button small"
+              onClick={onPin}
+              aria-label={pinned ? "Unpin message" : "Pin message"}
+              title={pinned ? "Unpin message" : "Pin message"}
+            >
+              {pinned ? <PinOffIcon size={15} /> : <PinIcon size={15} />}
+            </button>
+          )}
+          {onDelete && (
+            <button className="icon-button small" onClick={onDelete} aria-label="Delete message" title="Delete message">
+              <TrashIcon size={15} />
+            </button>
+          )}
+        </span>
       )}
     </div>
   );

@@ -1,0 +1,50 @@
+// Where messages show: in their channel, or in the thread their sealed
+// text names. The server keeps its own thread index to page replies, but
+// what is shown goes by the sealed reference alone: a reply shows under a
+// root only when the root's envelope hash is the one the reply names, so
+// a server that swaps ids shows no thread rather than a wrong one.
+
+import type { ChatMessage, ThreadRef } from "./protocol";
+
+/// The messages shown in the channel itself: every one not in a thread.
+export function topLevel(list: ChatMessage[]): ChatMessage[] {
+  return list.filter((m) => !m.thread);
+}
+
+/// The replies shown under `root`, oldest first.
+export function repliesOf(root: ChatMessage, list: ChatMessage[]): ChatMessage[] {
+  if (!root.hash) return [];
+  return list.filter((m) => m.thread?.id === root.id && m.thread.hash === root.hash);
+}
+
+/// How many replies `root` has: as the server counted them in its page of
+/// history, or as many as arrived since, whichever is more.
+export function replyCount(root: ChatMessage, list: ChatMessage[]): number {
+  return Math.max(root.replies ?? 0, repliesOf(root, list).length);
+}
+
+/// When `root`'s thread last moved (server time, seconds).
+export function lastActivity(root: ChatMessage, list: ChatMessage[]): number {
+  const replies = repliesOf(root, list);
+  return Math.max(root.serverTime, root.lastReplyAt ?? 0, replies.at(-1)?.serverTime ?? 0);
+}
+
+/// What a reply or pin names `m` by.
+export function refOf(m: ChatMessage): ThreadRef | null {
+  return m.hash ? { id: m.id, hash: m.hash } : null;
+}
+
+/// The message a pin names: shown only when its hash matches; `changed`
+/// when the message with that id isn't the one pinned.
+export function pinned(pin: ThreadRef, list: ChatMessage[]): ChatMessage | "changed" | null {
+  const m = list.find((x) => x.id === pin.id);
+  if (!m) return null;
+  return m.hash === pin.hash ? m : "changed";
+}
+
+/// Every message known for a channel, its pages and those fetched by id,
+/// each once, by id.
+export function known(pages: ChatMessage[], loaded: ChatMessage[]): ChatMessage[] {
+  const ids = new Set(pages.map((m) => m.id));
+  return [...pages, ...loaded.filter((m) => !ids.has(m.id))].sort((a, b) => a.id - b.id);
+}

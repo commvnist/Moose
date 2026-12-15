@@ -54,7 +54,23 @@ export type Request =
   /// Sends in the shown community's channel, or in a conversation's.
   /// `files`: uploads (ids `attach` answered) sent with the text, which
   /// may then be empty.
-  | { op: "send"; channel: number; text: string; conversation?: string; files?: string[] }
+  /// `thread`: the root (as its message gave id and hash) of the thread
+  /// the text replies in; `title`: a forum post's title. Neither in a
+  /// conversation.
+  | {
+      op: "send";
+      channel: number;
+      text: string;
+      conversation?: string;
+      files?: string[];
+      thread?: ThreadRef;
+      title?: string;
+    }
+  /// Fetches the newest replies of the thread `root` roots in `channel`.
+  | { op: "openThread"; channel: number; root: number }
+  /// Replaces `channel`'s pinned messages (newest pin first); needs
+  /// Manage Messages.
+  | { op: "setPins"; channel: number; pins: ThreadRef[] }
   /// Seals and uploads `file` for the channel; answers the upload's id at
   /// once, its progress showing in `uploads`.
   | { op: "attach"; channel: number; conversation?: string; file: File }
@@ -196,7 +212,7 @@ export type Request =
 /// identity keys and permissions bit sets.
 export type Action =
   | { kind: "createCategory"; name: string }
-  | { kind: "createChannel"; name: string; voice?: boolean; category?: number }
+  | { kind: "createChannel"; name: string; voice?: boolean; forum?: boolean; category?: number }
   | { kind: "editChannel"; channel: number; name?: string; topic?: string; category?: number; position?: number; synced?: boolean }
   | { kind: "editCategory"; category: number; name?: string; position?: number }
   | { kind: "deleteMessage"; channel: number; id: number }
@@ -231,6 +247,9 @@ export interface Channel {
   name: string;
   topic: string;
   kind: "text" | "voice";
+  /// A text channel whose top-level messages are titled posts, each read
+  /// with its thread.
+  forum: boolean;
   category: number | null;
   position: number;
   canView: boolean;
@@ -345,6 +364,17 @@ export interface ChatMessage {
   invalidState?: boolean;
   /// It mentions this member, once the community is known to tell.
   mention?: boolean;
+  /// The thread it replies in, as its sealed text names it; null for a
+  /// top-level message.
+  thread?: ThreadRef | null;
+  /// A forum post's title.
+  title?: string;
+  /// Its envelope's hash, base64url: what a reply or pin names it by.
+  hash?: string;
+  /// Replies to it as the server counted them, and the newest one's
+  /// server time (Unix ms), when it came in a page of history.
+  replies?: number;
+  lastReplyAt?: number;
 }
 
 /// Unread messages in a channel, and how many of them mention this member.
@@ -352,6 +382,18 @@ export interface Badge {
   count: number;
   mentions: number;
 }
+
+/// A message as replies and pins name it: its server id and its
+/// envelope's hash, so a server can't make them name another.
+export interface ThreadRef {
+  id: number;
+  hash: string;
+}
+
+/// Pinned messages most a channel holds.
+export const MAX_PINS = 50;
+/// A forum post's title, in characters at most.
+export const MAX_TITLE = 100;
 
 /// Image types shown in a message, when no larger than `IMAGE_MAX`. Every
 /// other file is handed out as untyped bytes, so a file its sender labels
@@ -376,6 +418,8 @@ export interface FileInfo {
 export interface PendingMessage {
   key: number;
   channel: number;
+  /// The thread root's id, for a reply.
+  thread?: number;
   text: string;
   /// The names of the files sent with it.
   files: string[];
@@ -425,6 +469,11 @@ export interface Screen {
   messages: Record<number, ChatMessage[]>;
   /// Each channel's unread messages, for channels that have any.
   badges: Record<number, Badge>;
+  /// Messages fetched by id for a channel's pins, beside its pages.
+  loaded: Record<number, ChatMessage[]>;
+  /// Each channel's pinned messages, newest pin first, as the newest pin
+  /// list of a member who may manage messages has them.
+  pins: Record<number, ThreadRef[]>;
   pending: PendingMessage[];
   /// Files in the composer of the server shown.
   uploads: UploadChip[];

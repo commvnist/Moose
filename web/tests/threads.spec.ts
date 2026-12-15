@@ -1,0 +1,35 @@
+// Where a thread's replies and a channel's pins show, by the sealed
+// references alone: a server that hands out another message under a
+// root's or a pinned message's id shows no thread and no pin.
+
+import { test, expect } from "@playwright/test";
+import type { ChatMessage } from "../src/protocol";
+import { pinned, repliesOf, replyCount, topLevel } from "../src/threads";
+
+function message(id: number, fields: Partial<ChatMessage> = {}): ChatMessage {
+  return { id, channel: 1, sender: "aa", sentAt: id, serverTime: id, text: `m${id}`, attachments: [], hash: `h${id}`, ...fields };
+}
+
+test("a reply shows under its root only while the root's hash is the one the reply names", () => {
+  const root = message(1);
+  const reply = message(2, { thread: { id: 1, hash: "h1" } });
+  const list = [root, reply, message(3)];
+  expect(topLevel(list).map((m) => m.id)).toEqual([1, 3]);
+  expect(repliesOf(root, list).map((m) => m.id)).toEqual([2]);
+
+  // The server now hands out another message under the root's id: the
+  // reply names the old one, so the thread shows nothing, and the reply
+  // shows nowhere.
+  const swapped = message(1, { text: "another", hash: "other" });
+  const after = [swapped, reply, message(3)];
+  expect(repliesOf(swapped, after)).toEqual([]);
+  expect(replyCount(swapped, after)).toBe(0);
+  expect(topLevel(after).map((m) => m.id)).toEqual([1, 3]);
+});
+
+test("a pin shows its message only while the hash matches", () => {
+  const list = [message(1), message(2)];
+  expect(pinned({ id: 2, hash: "h2" }, list)).toBe(list[1]);
+  expect(pinned({ id: 2, hash: "h9" }, list)).toBe("changed");
+  expect(pinned({ id: 7, hash: "h7" }, list)).toBeNull();
+});
