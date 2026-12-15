@@ -79,6 +79,23 @@ certificates. Back up `comvoip_postgres` and `comvoip_media` together, so a
 restore brings messages back with their files. Messages and files are
 end-to-end encrypted: the server can't read them.
 
+## What the server keeps about people
+
+By default the server keeps as little as it can about who uses it. It writes
+no client's network address to its logs or its database (Caddy writes no
+access log either), and when someone deletes a friend request or invite
+from their inbox, it forgets who sent it. Its rate limits by network address
+live in memory only and reset when it restarts. Your database backups hold
+what the database held when they were taken, so rotate them.
+
+A ban holds the banned person's identity. To also hold, for 30 days, the
+network they last connected from, so that joining from it needs an invite
+made after the ban, set `COMVOIP_NETWORK_BANS=true` in `/opt/comvoip/.env`
+and run the update command. The server then keeps each member's last
+network address for 30 days. Carrier networks share addresses between many
+people, so this can catch others too. Turning it off again deletes every
+address it kept, the next time the server starts.
+
 ## Files
 
 Members can attach files of up to 100 MB. To change that, set

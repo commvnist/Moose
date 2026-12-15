@@ -197,6 +197,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   these with their next release; until then they show a reply that
   arrives while open as an ordinary message, and no pins.
 
+### Security
+
+- **Servers keep less about people.** By default a server keeps no
+  member's network address: bans hold the banned person and no longer
+  their network, unless the operator sets `COMVOIP_NETWORK_BANS=true`
+  (turning it off deletes the addresses kept before, at the next start).
+  No log line names a client's address, and a deleted inbox item no
+  longer records who sent it.
+
 ## [0.3.0] - 2026-12-15
 
 ### Changed

@@ -309,6 +309,9 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         None => (None, bus::Events::local(EVENTS)),
     };
     events.set_group_mode(config.group_mode);
+    if !config.network_bans {
+        CommunityService::forget_networks(&pool).await?;
+    }
     let community = CommunityService::load(pool.clone(), events.clone()).await?;
     let claim_token = if community.is_founded().await {
         None

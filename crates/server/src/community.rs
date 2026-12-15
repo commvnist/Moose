@@ -1688,7 +1688,10 @@ impl CommunityService {
         claim_token: &str,
         relay: Option<&pb::Relay>,
         packages: Option<&pb::PublishKeyPackages>,
-        ip: IpAddr,
+        // The author's address while bans extend to networks
+        // (`COMVOIP_NETWORK_BANS`), else `None`: nothing is recorded or
+        // checked by network.
+        ip: Option<IpAddr>,
         now: u64,
     ) -> Result<pb::EntryAccepted, Failure> {
         if let Some(p) = packages {
@@ -1783,7 +1786,7 @@ impl CommunityService {
                 .into()),
             };
         }
-        if let (true, Some(Change::Join(join))) = (own, &entry.change) {
+        if let (true, Some(Change::Join(join)), Some(ip)) = (own, &entry.change, ip) {
             self.check_ban_prefix(c, join, ip).await?;
         }
         // Limits on moderation settings bind entries made now; a relayed
@@ -1980,14 +1983,13 @@ impl CommunityService {
         let Ok(applied) = next.apply(signed) else {
             return Ok(false);
         };
-        let unspecified = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
         self.store_entry(
             signed,
             &applied,
             &next.replica_servers,
             &applied.author,
             None,
-            unspecified,
+            None,
         )
         .await?;
         let event = Outgoing::to_members(
@@ -2021,7 +2023,7 @@ impl CommunityService {
         replica_servers: &std::collections::BTreeSet<Host>,
         author: &PublicKey,
         packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
-        ip: IpAddr,
+        ip: Option<IpAddr>,
     ) -> Result<(), Failure> {
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
@@ -2058,7 +2060,9 @@ impl CommunityService {
                     .await?;
             }
             Effect::MemberJoined(member) if member == author => {
-                record_presence(&mut tx, self.space, member, ip).await?;
+                if let Some(ip) = ip {
+                    record_presence(&mut tx, self.space, member, ip).await?;
+                }
             }
             Effect::IdentityRotated { old, new } => {
                 // The member's network and attestations go with the key:
@@ -2084,7 +2088,7 @@ impl CommunityService {
                     .bind(self.sql_space())
                     .execute(&mut *tx)
                     .await?;
-                if new == author.as_bytes().as_slice() {
+                if let (true, Some(ip)) = (new == author.as_bytes().as_slice(), ip) {
                     record_presence(&mut tx, self.space, author, ip).await?;
                 }
             }
@@ -2409,6 +2413,21 @@ impl CommunityService {
             pb::event::Event::Attestation(event),
         ));
         drop(guard);
+        Ok(())
+    }
+
+    /// Deletes every member's network prefix and every ban's extension to
+    /// networks, in every space: what a server keeps while bans don't
+    /// extend to networks (`COMVOIP_NETWORK_BANS` off).
+    pub async fn forget_networks(pool: &PgPool) -> Result<(), ServerError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("DELETE FROM ban_prefixes")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM member_presence")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 

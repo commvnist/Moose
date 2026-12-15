@@ -242,7 +242,7 @@ async fn entries_must_be_the_signers_own_recent_and_on_the_head() {
 
 #[tokio::test]
 async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
-    let (server, owner, mut owner_client) = founded().await;
+    let (server, owner, mut owner_client) = founded_with(|c| c.network_bans = true).await;
     let entry = owner_client.entry(&owner.identity, invite(b"old")).await;
     owner_client.submit(entry).await.unwrap();
     let alice = Person::new();
@@ -745,7 +745,7 @@ async fn sign_ins_are_limited_per_network_behind_a_proxy() {
 
 #[tokio::test]
 async fn presence_is_kept_only_for_members() {
-    let (server, owner, _owner_client) = founded().await;
+    let (server, owner, _owner_client) = founded_with(|c| c.network_bans = true).await;
     let stranger = Person::new();
     Client::login(&server, &stranger).await;
     let rows: Vec<Vec<u8>> = sqlx::query_scalar("SELECT identity_key FROM member_presence")
@@ -760,6 +760,59 @@ async fn presence_is_kept_only_for_members() {
         .await
         .unwrap();
     assert!(rows.contains(&owner.id().to_vec()));
+}
+
+#[tokio::test]
+async fn without_network_bans_no_address_is_kept_and_a_ban_stays_with_the_member() {
+    let (server, owner, mut owner_client) = founded_with(|c| c.network_bans = true).await;
+    let entry = owner_client.entry(&owner.identity, invite(b"old")).await;
+    owner_client.submit(entry).await.unwrap();
+    // Addresses kept while bans extended to networks: Alice's, and the
+    // ban's extension to her network.
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"old"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    let ban = Change::Ban(pb::Ban {
+        member: alice.id().to_vec(),
+        reason: String::new(),
+    });
+    let entry = owner_client.entry(&owner.identity, ban).await;
+    owner_client.submit(entry).await.unwrap();
+    let kept = |pool: sqlx::PgPool| async move {
+        let rows: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM member_presence), (SELECT count(*) FROM ban_prefixes)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        rows
+    };
+    let (presence, prefixes) = kept(server.pool.clone()).await;
+    assert!(presence > 0 && prefixes > 0, "kept while on");
+
+    // Turned off, the server forgets them as it starts, and keeps none.
+    drop(alice_client);
+    drop(owner_client);
+    let server = server.restart_with(|c| c.network_bans = false).await;
+    assert_eq!(kept(server.pool.clone()).await, (0, 0));
+    let (_owner_client, _) = Client::login(&server, &owner).await;
+    let bob = Person::new();
+    let (mut bob_client, _) = Client::login(&server, &bob).await;
+    // Bob shares Alice's network (every test runs on 127.0.0.1), and
+    // joins with the invite made before her ban.
+    let entry = bob_client.entry(&bob.identity, join(&bob, b"old")).await;
+    bob_client.submit(entry).await.unwrap();
+    assert_eq!(kept(server.pool.clone()).await, (0, 0));
+    // The ban still holds for Alice herself.
+    let (mut again, _) = Client::login(&server, &alice).await;
+    let refused = again
+        .request(Request::GetHead(pb::GetHead {}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Banned);
 }
 
 /// `attester`'s vouch for the entry at `sequence` with `hash`.

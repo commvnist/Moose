@@ -79,6 +79,9 @@ services:
       COMVOIP_HOST_FOR_MEMBERS: ${COMVOIP_HOST_FOR_MEMBERS:-false}
       # Whether anyone may make an account here without an invite.
       COMVOIP_OPEN_SIGNUP: ${COMVOIP_OPEN_SIGNUP:-false}
+      # Whether a ban also holds, for 30 days, the network the banned member
+      # last connected from. On, the server keeps members' network addresses.
+      COMVOIP_NETWORK_BANS: ${COMVOIP_NETWORK_BANS:-false}
       # A server network: the other servers this one lists (it keeps the
       # list), or the invite it joined by; at most one of the two.
       COMVOIP_NETWORK_SERVERS: ${COMVOIP_NETWORK_SERVERS:-}

@@ -622,8 +622,14 @@ async fn set_up_per_channel() -> (TestServer, Person, Peer, u64) {
 }
 
 async fn set_up_in(mode: comvoip_core::encryption::GroupMode) -> (TestServer, Person, Peer, u64) {
-    let server =
-        TestServer::start_configured(fresh_database().await, |c| c.group_mode = mode).await;
+    set_up_configured(|c| c.group_mode = mode).await
+}
+
+/// As `set_up`, with the server's configuration changed by `configure`.
+async fn set_up_configured(
+    configure: impl FnOnce(&mut comvoip_server::config::Config),
+) -> (TestServer, Person, Peer, u64) {
+    let server = TestServer::start_configured(fresh_database().await, configure).await;
     let owner = Person::new();
     let intent = Intent::Found {
         claim_token: server.claim_token.clone().unwrap(),
@@ -4149,7 +4155,9 @@ fn changed_keys(alice: &Person) -> (Keys, Signed) {
 
 #[tokio::test]
 async fn a_key_change_moves_a_member_to_new_keys_that_read_what_follows() {
-    let (server, owner, mut owner_peer, general) = set_up().await;
+    // Bans extend to networks, so the server keeps the member's network.
+    let (server, owner, mut owner_peer, general) =
+        set_up_configured(|c| c.network_bans = true).await;
     let alice = Person::new();
     let mut laptop = Peer::of(&server, &alice, joining()).await;
     alongside(&mut owner_peer, laptop.ready(general)).await;

@@ -356,7 +356,7 @@ pub async fn upgrade(
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
             if let Err(reason) = run(app, socket, ip, unsigned).await {
-                tracing::debug!(%ip, reason, "gateway connection closed");
+                tracing::debug!(reason, "gateway connection closed");
             }
         })
 }
@@ -718,7 +718,9 @@ async fn run(
     let Unsigned { place, allowance } = unsigned;
     drop(place);
     allowance.lift();
-    if let Err(e) = app.community.seen(&session.identity, ip).await {
+    if app.config.network_bans
+        && let Err(e) = app.community.seen(&session.identity, ip).await
+    {
         tracing::warn!(error = %e, "could not record presence");
     }
     let session_id: [u8; 16] = random_bytes();
@@ -1190,7 +1192,7 @@ async fn handle(
                     &s.claim_token,
                     s.relay.as_ref(),
                     s.key_packages.as_ref(),
-                    ip,
+                    app.config.network_bans.then_some(ip),
                     now_seconds(),
                 )
                 .await;
