@@ -31,6 +31,12 @@ sudo sh /opt/comvoip/install.sh --update
 
 or run the `curl … | sudo sh -s -- --update` form of the command above.
 
+## Checking what you run
+
+Releases from v0.4.0 on are signed, and rebuild from source to the same
+bytes. [releases.md](releases.md) says how to check a release's signature,
+rebuild it yourself, and compare the server in your image with it.
+
 ## Pinning a release
 
 By default the server runs `ghcr.io/commvnist/comvoip:latest`, the newest
@@ -268,6 +274,14 @@ the server from `COMVOIP_NETWORK_SERVERS`) and run the update command: the
 copies kept for the network are deleted within about 70 minutes. Your server
 can't make other servers delete theirs. A server keeps no copies for its
 network while `COMVOIP_REPLICAS=false`.
+
+## Limits per network
+
+A server holds at most 256 signed-in connections of its community's
+members from one network (an IPv4 address or IPv6 /64) and 512 from one
+IPv6 /56, and 8 and 16 for people who aren't members. A larger crowd
+behind one address, such as a big school on one carrier NAT, sees some
+devices refused with "too many requests" until others close.
 
 ## More capacity
 

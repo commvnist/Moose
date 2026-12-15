@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Allows `burst` requests at once, refilled at `per_second`.
@@ -34,9 +34,7 @@ impl Bucket {
     /// takes none and returns how long until that many are available, in
     /// whole seconds rounded up.
     pub fn take_amount(&mut self, now: Instant, amount: f64) -> Result<(), u64> {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
-        self.last = now;
+        self.refill(now);
         let amount = amount.min(self.burst);
         if self.tokens >= amount {
             self.tokens -= amount;
@@ -44,6 +42,18 @@ impl Bucket {
         } else {
             Err(((amount - self.tokens) / self.per_second).ceil() as u64)
         }
+    }
+
+    /// Puts back one token taken at or before `now`, up to the burst.
+    fn give_back(&mut self, now: Instant) {
+        self.refill(now);
+        self.tokens = (self.tokens + 1.0).min(self.burst);
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
+        self.last = now;
     }
 
     fn is_full(&self, now: Instant) -> bool {
@@ -84,6 +94,108 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
             .or_insert_with(|| Bucket::new(self.per_second, self.burst))
             .take_amount(now, amount)
     }
+
+    /// Takes a token from `key`'s bucket, as [`Limiter::take`], to be
+    /// put back unless the returned charge is kept: for limits that count
+    /// only requests that turn out to count, checked and spent at once so
+    /// requests made together can't all pass one check.
+    pub fn charge(&self, key: &K, now: Instant) -> Result<Charge<'_, K>, u64> {
+        self.take(key, now)?;
+        Ok(Charge {
+            limiter: self,
+            key: Some(key.clone()),
+        })
+    }
+}
+
+/// One token taken from a [`Limiter`] before the work it limits, put
+/// back when dropped unless kept: so checking and spending are one step,
+/// and work that turns out not to count costs nothing.
+pub struct Charge<'a, K: Eq + Hash + Clone> {
+    limiter: &'a Limiter<K>,
+    key: Option<K>,
+}
+
+impl<K: Eq + Hash + Clone> Charge<'_, K> {
+    /// Spends the token for good.
+    pub fn keep(mut self) {
+        self.key = None;
+    }
+}
+
+impl<K: Eq + Hash + Clone> Drop for Charge<'_, K> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let now = Instant::now();
+            let mut buckets = self.limiter.buckets.lock().expect("limiter lock");
+            if let Some(bucket) = buckets.get_mut(&key) {
+                bucket.give_back(now);
+            }
+        }
+    }
+}
+
+/// Things held at once (connections, waiters): at most `each` per key and
+/// `total` in all, each given back when its [`Place`] drops.
+pub struct Places<K: Eq + Hash> {
+    held: Mutex<(HashMap<K, usize>, usize)>,
+    each: usize,
+    total: usize,
+}
+
+impl<K: Eq + Hash + Clone> Places<K> {
+    pub fn new(each: usize, total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            held: Mutex::new((HashMap::new(), 0)),
+            each,
+            total,
+        })
+    }
+
+    /// Places held now, for all keys.
+    pub fn held(&self) -> usize {
+        self.held.lock().expect("places lock").1
+    }
+
+    /// Takes a place for `key`, unless it holds `each` or all `total` are
+    /// held.
+    pub fn take(self: &Arc<Self>, key: K) -> Option<Place<K>> {
+        let mut held = self.held.lock().expect("places lock");
+        let (by_key, all) = &mut *held;
+        if *all >= self.total {
+            return None;
+        }
+        let count = by_key.entry(key.clone()).or_insert(0);
+        if *count >= self.each {
+            return None;
+        }
+        *count += 1;
+        *all += 1;
+        Some(Place {
+            places: self.clone(),
+            key,
+        })
+    }
+}
+
+/// One place taken from [`Places`].
+pub struct Place<K: Eq + Hash> {
+    places: Arc<Places<K>>,
+    key: K,
+}
+
+impl<K: Eq + Hash> Drop for Place<K> {
+    fn drop(&mut self) {
+        let mut held = self.places.held.lock().expect("places lock");
+        let (by_key, all) = &mut *held;
+        *all -= 1;
+        if let Some(count) = by_key.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                by_key.remove(&self.key);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +223,15 @@ mod tests {
         assert_eq!(bucket.take_amount(start, 50.0), Err(1));
         bucket.take_amount(start, 40.0).unwrap();
         assert_eq!(bucket.take_amount(start, 1.0), Err(1));
+    }
+
+    #[test]
+    fn a_charge_is_given_back_unless_kept() {
+        let now = Instant::now();
+        let limiter = Limiter::new(1.0 / 60.0, 1.0);
+        drop(limiter.charge(&"a", now).unwrap());
+        limiter.charge(&"a", now).unwrap().keep();
+        assert!(limiter.charge(&"a", now).is_err());
     }
 
     #[test]

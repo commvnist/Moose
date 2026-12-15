@@ -20,6 +20,7 @@ pub mod inbox;
 pub mod limits;
 pub mod link;
 pub mod media;
+pub mod metered;
 pub mod moves;
 pub mod network;
 pub mod peer;
@@ -41,6 +42,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post, put};
+use axum::serve::ListenerExt as _;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1 as pb;
 use sqlx::PgPool;
@@ -49,7 +51,7 @@ use crate::account::Accounts;
 use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
-use crate::limits::Limiter;
+use crate::limits::{Limiter, Places};
 
 /// Bytes from the operating system's random source.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -185,6 +187,10 @@ pub struct App {
     /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
     /// more than 128 MiB.
     pub assembling: Arc<tokio::sync::Semaphore>,
+    /// Places for reading a large relayed request's body
+    /// (`relay::RELAY_BODIES`), apart from `assembling`, one per network
+    /// (`community::site`).
+    pub relay_bodies: Arc<Places<String>>,
     /// The identities assembling a commit now: one each.
     pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
@@ -198,6 +204,13 @@ pub struct App {
     /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
     /// 10 a minute, 20 at once.
     pub auth_limits: Limiter<String>,
+    /// Each open connection's allowance of bytes to read: a gateway socket
+    /// reads little until its client signs in.
+    pub allowances: Arc<metered::Allowances>,
+    /// Gateway sockets not yet signed in, per client network and in all.
+    pub signing_in: Arc<Places<String>>,
+    /// Signed-in gateway sockets per identity, client network and site.
+    pub sockets: gateway::SocketPlaces,
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: Limiter<String>,
@@ -320,12 +333,16 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
+        relay_bodies: Places::new(relay::RELAY_BODIES_PER_NETWORK, relay::RELAY_BODIES),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         events,
         bus,
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
+        allowances: Arc::default(),
+        signing_in: Places::new(gateway::SIGNING_IN_PER_NETWORK, gateway::SIGNING_IN),
+        sockets: gateway::SocketPlaces::default(),
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
         probe_limits: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -505,11 +522,17 @@ pub fn router(app: Arc<App>) -> Router {
         // Any other API path is a JSON 404, never the web app's page.
         .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
         .with_state(app);
-    match web {
+    let all = match web {
         Some(web) => api.merge(web),
         None => api,
-    }
+    };
+    // A request whose body stops arriving ends, whoever sent it: a
+    // handler reading it holds nothing for longer.
+    all.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(BODY_IDLE))
 }
+
+/// How long a request's body may go without a byte arriving.
+const BODY_IDLE: Duration = Duration::from_secs(30);
 
 /// What other servers may ask of this one: only relayed requests while
 /// both hub moves and replicas are off (`COMVOIP_HUB_MOVES`,
@@ -670,6 +693,11 @@ pub async fn serve(
         shutdown.await;
         stopping.stopping.send_replace(true);
     };
+    // Each connection's reads metered (metered.rs). `tap_io` with nothing
+    // to do keeps `SocketAddr` as the connection's info, which axum gives
+    // only its own and tapped listeners.
+    let listener = metered::Listener::new(listener, app.allowances.clone())
+        .tap_io(|_: &mut metered::Metered| {});
     let result = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),

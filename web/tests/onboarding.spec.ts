@@ -64,21 +64,24 @@ function sql(statement: string): string {
 /// flood of bare sign-in requests would.
 async function exhaustSignIns() {
   const url = `ws://127.0.0.1:${PORT_B}/v1/gateway`;
-  await Promise.all(
-    Array.from(
-      { length: 25 },
-      () =>
-        new Promise<void>((done) => {
-          const ws = new WebSocket(url);
-          ws.binaryType = "arraybuffer";
-          // ClientFrame { request_id: 1, auth: {} }
-          ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
-          ws.onmessage = () => ws.close();
-          ws.onclose = () => done();
-          ws.onerror = () => done();
-        }),
-    ),
-  );
+  // In batches: a network may have only 16 sockets signing in at once.
+  for (let batch = 0; batch < 5; batch++) {
+    await Promise.all(
+      Array.from(
+        { length: 5 },
+        () =>
+          new Promise<void>((done) => {
+            const ws = new WebSocket(url);
+            ws.binaryType = "arraybuffer";
+            // ClientFrame { request_id: 1, auth: {} }
+            ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
+            ws.onmessage = () => ws.close();
+            ws.onclose = () => done();
+            ws.onerror = () => done();
+          }),
+      ),
+    );
+  }
 }
 
 /// The version of an account's sealed server list on the first server:
@@ -541,6 +544,8 @@ test.describe.serial("a community from its setup link", () => {
   let erin: Page;
   let sam: Page;
   let bea: Page;
+  // Erin's second device, linked before she verifies Bea.
+  let erinLaptop: Page;
   let invite: string;
   let goInvite: string;
   /// Erin's call signalling marks other members' tracks unencrypted.
@@ -1473,6 +1478,50 @@ test.describe.serial("a community from its setup link", () => {
       timeout: 30_000,
     });
     await screen(erin, "11-direct");
+    // Erin links a second device first; it stays open, so it learns of the
+    // mark she makes only when it next reads her vault.
+    const laptopContext = await browser.newContext();
+    await laptopContext.route(
+      (url) => url.host === DOMAIN_B,
+      (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
+    );
+    erinLaptop = await laptopContext.newPage();
+    await erinLaptop.goto(ORIGIN);
+    await erinLaptop.getByRole("button", { name: "Use a signed-in device" }).click();
+    const laptopLink = erinLaptop.getByLabel("Link to open on your signed-in device");
+    await expect(laptopLink).toHaveValue(/\/link#/, { timeout: 30_000 });
+    await erin.goto(await laptopLink.inputValue());
+    const linkDialog = erin.getByRole("dialog", { name: "Link a device" });
+    const laptopCode = erinLaptop.locator(".link-code");
+    await expect(laptopCode).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await linkDialog.getByLabel("Code shown on the new device").fill((await laptopCode.textContent())!);
+    await linkDialog.getByRole("button", { name: "Link device" }).click();
+    await expect(linkDialog.getByRole("status")).toContainText("The new device is signed in", { timeout: 30_000 });
+    await linkDialog.getByRole("button", { name: "Done" }).click();
+    await erinLaptop.getByRole("button", { name: "Sign in", exact: true }).click();
+    await erinLaptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    const laptopChats = erinLaptop.getByRole("navigation", { name: "Conversations" });
+    await expect(laptopChats.getByRole("button", { name: /^Bea/ })).toBeVisible({ timeout: 60_000 });
+    await erin.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea/ }).click();
+
+    // Each opens the other's safety number, Erin from the conversation and
+    // Bea from her friends: both see the same one, and Erin marks Bea
+    // verified.
+    await erin.getByRole("button", { name: "Verify" }).click();
+    const erinCheck = erin.getByRole("dialog", { name: "Verify Bea" });
+    const safetyNumber = erinCheck.locator(".safety-number");
+    await expect(safetyNumber).toHaveText(/^Safety number: \d{5}( \d{5}){11}\s*$/, { timeout: 30_000 });
+    await screen(erin, "11b-verify");
+    await beaChats.getByRole("button", { name: "Friends" }).click();
+    await bea.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Verify Erin" }).click();
+    const beaCheck = bea.getByRole("dialog", { name: "Verify Erin" });
+    await expect(beaCheck.locator(".safety-number")).toHaveText((await safetyNumber.textContent())!, { timeout: 30_000 });
+    await beaCheck.getByRole("button", { name: "Close" }).click();
+    await erinCheck.getByRole("button", { name: "Mark as verified" }).click();
+    await expect(erinCheck.getByRole("button", { name: "Clear verification" })).toBeVisible();
+    await erinCheck.getByRole("button", { name: "Close" }).click();
+    await expect(erin.getByRole("heading", { name: /^Bea\W+verified$/ })).toBeVisible();
     // Neither asked to keep direct messages at home, so the conversation
     // is on the server of Bea, who accepted.
     const directOn = (db: string) =>
@@ -2254,6 +2303,7 @@ test.describe.serial("a community from its setup link", () => {
     });
     expect(oldLookup.ok()).toBe(true);
     await erin.context().route(beaLookup, (route) => route.fulfill({ response: oldLookup }));
+    await erinLaptop.context().route(beaLookup, (route) => route.fulfill({ response: oldLookup }));
 
     // Bea reads her recovery key from the banner her first browser shows.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
@@ -2313,6 +2363,39 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("new keys, same Bea")).toBeVisible({
       timeout: 60_000,
     });
+    // Erin had verified Bea: their conversation says Bea's safety number
+    // changed, drops the mark, and holds what Erin would send until she
+    // has read it.
+    const changed = erin.getByRole("status").filter({ hasText: "Bea's safety number changed" });
+    await expect(changed).toBeVisible({ timeout: 30_000 });
+    await expect(erin.getByRole("textbox", { name: "Message Bea" })).toBeDisabled();
+    await screen(erin, "18a-safety-number-changed");
+    // Her laptop heard of the change before its copy of the vault held
+    // the mark; once it reads the vault, it holds the conversation too.
+    await erinLaptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await erinLaptop.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea/ }).click();
+    await expect(erinLaptop.getByRole("log", { name: "Messages in Bea" }).getByText("new keys, same Bea")).toBeVisible({
+      timeout: 60_000,
+    });
+    await erinLaptop.reload();
+    await erinLaptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 60_000 });
+    await erinLaptop.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea/ }).click({
+      timeout: 60_000,
+    });
+    await expect(erinLaptop.getByRole("status").filter({ hasText: "Bea's safety number changed" })).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(erinLaptop.getByRole("textbox", { name: "Message Bea" })).toBeDisabled({ timeout: 30_000 });
+    await erinLaptop.context().close();
+    await changed.getByRole("button", { name: "Continue" }).click();
+    await expect(changed).toHaveCount(0);
+    await expect(erin.getByRole("textbox", { name: "Message Bea" })).toBeEnabled();
+    // The mark was for her old key, so her friend entry shows none either.
+    await home(erin);
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: "Friends" }).click();
+    const erinBea = erin.getByRole("region", { name: "Your friends" }).getByRole("listitem").filter({ hasText: "bea@b.localhost" });
+    await expect(erinBea).toHaveCount(1);
+    await expect(erinBea).not.toContainText("verified");
     await open(bea, /^Weekend plans/);
     await say(bea, "Weekend plans", "Sunday instead?");
     await open(erin, /^Weekend plans/);

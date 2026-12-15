@@ -40,6 +40,8 @@ import init, {
   open_inbox_item,
   public_key_of,
   qr_svg,
+  check_contact_code,
+  contact_check,
   rotated_away,
   load_card,
   server_card,
@@ -69,12 +71,14 @@ import type {
   ChatMessage,
   Report,
   Connection,
+  Contacts,
   ConversationScreen,
   Envelope,
   FileInfo,
   FriendRequest,
   Handover,
   HomeScreen,
+  KeyChange,
   LockPasskey,
   LockState,
   LockedWays,
@@ -118,6 +122,7 @@ import {
   type Saved,
   type SavedNotify,
   type SavedSpace,
+  type VerifiedEntry,
 } from "./store";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
@@ -323,6 +328,7 @@ function emptyScreen(host: string): Screen {
     atHome: false,
     home: null,
     notify: null,
+    contacts: { verified: [], changed: [] },
   };
 }
 
@@ -386,6 +392,7 @@ interface Space {
     | "keptAtHome"
     | "network"
     | "reading"
+    | "keyChange"
   > & { failures: number };
   keptFor: Session | null;
   dropped: Set<string>;
@@ -477,6 +484,7 @@ function push() {
       atHome: atHome || !saved?.servers[active],
       home,
       notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
+      contacts: contacts(),
     },
   });
 }
@@ -804,7 +812,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         void keysChangedElsewhere(event.statement);
         break;
       case "memberKeysChanged":
-        follow(event.old, event.new);
+        follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
         screen.connection = "online";
@@ -2087,7 +2095,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         void keysChangedElsewhere(event.statement);
         break;
       case "memberKeysChanged":
-        follow(event.old, event.new);
+        follow(event.old, event.new, memberName(s.screen.view, event.old, event.new));
         break;
       case "signedIn":
         if (!event.member && s.restored && kept?.intent) {
@@ -2330,11 +2338,13 @@ function homeScreen(): HomeScreen | null {
       keptAtHome: saved.spaces[s.key]?.replica !== undefined,
       network: readOnly(s) ? [] : networkOf(hubOf(s).host),
       reading: readOnly(s) ? serverName(hubOf(s).host) : null,
+      keyChange: keyChangeIn(shown.conversation),
     };
   }
   return {
     friends: present(saved.friends).map((f) => ({
       identity: f.identity,
+      hex: hexOf(f.identity),
       address: f.address,
       name: f.name,
       conversation: f.dm ?? null,
@@ -2527,14 +2537,175 @@ function setFriend(identity: string, fields: Partial<Omit<FriendEntry, "identity
   void syncVault("friends");
 }
 
+// -- Verifying contacts --------------------------------------------------------
+
+/// A hex identity key as base64url, or null if it isn't one.
+function b64OfHex(hex: string): string | null {
+  if (!/^[0-9a-f]{64}$/.test(hex)) return null;
+  return b64(Uint8Array.from(hex.match(/../g)!.map((h) => parseInt(h, 16))));
+}
+
+/// The name a community view shows for whichever of `identities`
+/// (base64url) is a member of it.
+function memberName(view: View | null, ...identities: string[]): string | null {
+  const hexes = identities.map(hexOf);
+  const m = view?.community?.members.find((m) => hexes.includes(m.id));
+  return m ? m.nickname || m.name : null;
+}
+
+function isVerified(identity: string): boolean {
+  return present(saved?.verified ?? []).some((v) => v.identity === identity && !v.changedTo);
+}
+
+/// Whether `old` was verified until a log moved it to `next`, as any
+/// device of the account recorded.
+function verifiedUntil(old: string, next: string): boolean {
+  return present(saved?.verified ?? []).some((v) => v.identity === old && v.changedTo === next);
+}
+
+/// Marks `identity` verified or not, on every device of the account.
+function setVerified(identity: string, verified: boolean) {
+  if (!saved) return;
+  // A new check clears what an earlier key change recorded.
+  const extra = verified ? JSON.stringify({ changedTo: null }) : "{}";
+  saved.verified = JSON.parse(
+    mark_entry(JSON.stringify(saved.verified), "identity", identity, verified, Date.now(), extra),
+  ) as VerifiedEntry[];
+  // Checking the number again settles any notice that it changed.
+  if (verified) for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
+  void persist();
+  void syncVault("verified");
+  push();
+}
+
+/// Records that a log moved `old`'s identity to `next`, for a friend or a
+/// person this account verified: a notice shown until acknowledged, and
+/// the verified mark dropped, since the number checked was the old key's.
+/// For someone verified, sending in their direct conversation waits until
+/// the notice is acknowledged. Each change is noted once: every log the
+/// person shares reports it, and an acknowledged notice is kept, hidden,
+/// a while for that. The mark is not removed but records the key it moved
+/// to, so another device of the account that hears of the change after
+/// the vault told it holds the conversation too.
+function noteKeyChange(old: string, next: string, name: string | null) {
+  if (!saved || old === me?.identity) return;
+  // The account already checked the key it moved to: settled, as when a
+  // device linked later replays the change from the log's start.
+  if (isVerified(next)) return;
+  const now = Date.now();
+  saved.keyNotices = saved.keyNotices.filter((n) => !n.seen || now - n.at < FOLLOW_FOR_MS);
+  if (saved.keyNotices.some((n) => n.next === next)) return;
+  const friend = present(saved.friends).find((f) => f.identity === old);
+  const verified = isVerified(old) || verifiedUntil(old, next);
+  // A change in a row with one not yet acknowledged replaces it.
+  const earlier = saved.keyNotices.find((n) => n.next === old && !n.seen);
+  if (!friend && !verified && !earlier) return;
+  saved.keyNotices = [
+    ...saved.keyNotices.filter((n) => n !== earlier),
+    {
+      old: earlier?.old ?? old,
+      next,
+      name: friend?.name ?? name ?? earlier?.name ?? "Someone",
+      at: now,
+      hold: verified || earlier?.hold === true,
+    },
+  ];
+  if (verified && !verifiedUntil(old, next)) {
+    saved.verified = JSON.parse(
+      mark_entry(JSON.stringify(saved.verified), "identity", old, true, now, JSON.stringify({ changedTo: next })),
+    ) as VerifiedEntry[];
+    void syncVault("verified");
+  }
+  void persist();
+  push();
+}
+
+/// Holds the conversation of each person the vault says is verified
+/// whose key this device already heard move: a log can report the change
+/// before the vault brings the mark, which the notice made then didn't
+/// hold for.
+function holdForKnownChanges() {
+  if (!saved) return;
+  for (const v of present(saved.verified)) {
+    const next =
+      v.changedTo ??
+      saved.follows?.find((f) => f.old === v.identity)?.next ??
+      saved.keyNotices.find((n) => n.old === v.identity)?.next;
+    if (!next) continue;
+    const notice = saved.keyNotices.find((n) => n.next === next);
+    if (!notice) {
+      // Only a change this device heard and still follows: a mark alone
+      // may be for a change another device acknowledged long ago.
+      if (saved.follows?.some((f) => f.old === v.identity && f.next === next)) noteKeyChange(v.identity, next, null);
+      continue;
+    }
+    if (!notice.seen) notice.hold = true;
+    if (v.changedTo !== next) {
+      saved.verified = JSON.parse(
+        mark_entry(JSON.stringify(saved.verified), "identity", v.identity, true, Date.now(), JSON.stringify({ changedTo: next })),
+      ) as VerifiedEntry[];
+      void syncVault("verified");
+    }
+  }
+}
+
+/// Acknowledges the notice that `identity`'s key changed.
+function keyChangeSeen(identity: string) {
+  if (!saved) return;
+  for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
+  void persist();
+  push();
+}
+
+function unseen(): Saved["keyNotices"] {
+  return saved?.keyNotices.filter((n) => !n.seen) ?? [];
+}
+
+function shownChange(n: Saved["keyNotices"][number]): KeyChange {
+  return { identity: hexOf(n.next), old: hexOf(n.old), name: n.name, hold: n.hold };
+}
+
+function contacts(): Contacts {
+  if (!saved) return { verified: [], changed: [] };
+  return {
+    verified: present(saved.verified)
+      .filter((v) => !v.changedTo)
+      .map((v) => hexOf(v.identity)),
+    changed: unseen().map(shownChange),
+  };
+}
+
+/// The key change not yet acknowledged of the other person in direct
+/// conversation `key`: the friend whose conversation it is, or a member
+/// its log lists.
+function keyChangeIn(key: string): KeyChange | null {
+  if (!saved || !present(saved.conversations).some((e) => e.conversation === key && e.kind === "direct")) return null;
+  const people = new Set(saved.friends.filter((f) => f.dm === key).map((f) => f.identity));
+  for (const m of findSpace(key)?.screen.view?.community?.members ?? []) {
+    const id = b64OfHex(m.id);
+    if (id && id !== me?.identity) people.add(id);
+  }
+  const n = unseen().find((n) => people.has(n.old) || people.has(n.next));
+  return n ? shownChange(n) : null;
+}
+
+/// The other person's identity key, base64url, for a contact check.
+function contactKey(hex: string): string {
+  const identity = b64OfHex(hex);
+  if (!identity || !me) throw new Problem("That person can't be checked.");
+  if (identity === me.identity) throw new Problem("That's you.");
+  return identity;
+}
+
 /// A log moved `old`'s identity to the key `next`. A log checks that
 /// against the recovery key it first saw with `old`, which whoever held
 /// `old` then chose: a thief with a friend's stolen key could found a log
 /// of their own. So the friend is followed only once their home, which
 /// takes a new key only by their own recovery key, names `next` for them.
 /// Kept until then, so a home that can't be reached is asked again.
-function follow(old: string, next: string) {
+function follow(old: string, next: string, name: string | null) {
   if (!saved) return;
+  noteKeyChange(old, next, name);
   const follows = (saved.follows ??= []);
   if (!follows.some((f) => f.old === old && f.next === next)) {
     follows.push({ old, next, at: Date.now() });
@@ -3791,10 +3962,10 @@ async function syncOnce() {
 
 let vaulting: Promise<void> = Promise.resolve();
 
-/// Merges this device's friends or conversations with the vault's and
-/// saves the merge to both, as `syncList` does for servers.
-/// Resolves whether this device's list now holds the vault's.
-function syncVault(item: "friends" | "conversations"): Promise<boolean> {
+/// Merges this device's friends, conversations or verified people with
+/// the vault's and saves the merge to both, as `syncList` does for
+/// servers. Resolves whether this device's list now holds the vault's.
+function syncVault(item: "friends" | "conversations" | "verified"): Promise<boolean> {
   const done = vaulting.then(() =>
     vaultOnce(item).catch((error: unknown) => {
       console.warn(`comvoip: ${item} didn't sync:`, error);
@@ -3805,10 +3976,10 @@ function syncVault(item: "friends" | "conversations"): Promise<boolean> {
   return done;
 }
 
-async function vaultOnce(item: "friends" | "conversations"): Promise<boolean> {
+async function vaultOnce(item: "friends" | "conversations" | "verified"): Promise<boolean> {
   if (!saved?.vaultKey || !saved.token || movedTo()) return false;
   const vaultKey = saved.vaultKey;
-  const key = item === "friends" ? "identity" : "conversation";
+  const key = item === "conversations" ? "conversation" : "identity";
   type Item = { item: string; ciphertext: string; version: number };
   const listed = await account("GET", "/v1/account/vault");
   if (!listed.ok) return false;
@@ -3827,6 +3998,9 @@ async function vaultOnce(item: "friends" | "conversations"): Promise<boolean> {
           delete saved.asked[f.identity];
         }
       }
+    } else if (item === "verified") {
+      saved.verified = JSON.parse(merged) as VerifiedEntry[];
+      holdForKnownChanges();
     } else {
       saved.conversations = JSON.parse(merged) as ConversationEntry[];
       // One another device took off the list goes from this one too, with
@@ -4737,6 +4911,7 @@ async function signInWith(
   await store?.saveSigningIn(null);
   void syncList();
   void syncVault("friends");
+  void syncVault("verified");
   void syncVault("conversations");
 }
 
@@ -5243,6 +5418,7 @@ function handOver(port: MessagePort) {
     changedAt: saved.keysChangedAt,
     list: saved.list,
     friends: saved.friends,
+    verified: saved.verified,
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
@@ -5279,7 +5455,7 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// listed in the identity's next document, which names the new address,
 /// and a new vault key sealing what the old page handed over.
 function movedAccount(name: string) {
-  const { identitySeed, document, changedAt, list, friends, conversations, profileKey } = movingHandover();
+  const { identitySeed, document, changedAt, list, friends, verified = [], conversations, profileKey } = movingHandover();
   const host = location.host;
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
   const made = JSON.parse(
@@ -5296,6 +5472,7 @@ function movedAccount(name: string) {
     seal("identity", { identitySeed, document: made.document, ...(changedAt ? { changedAt } : {}) }),
     seal("servers", servers),
     seal("friends", friends),
+    seal("verified", verified),
     seal("conversations", conversations),
     ...(profileKey ? [seal("profile", { key: profileKey })] : []),
   ];
@@ -5348,6 +5525,7 @@ function accountMade(admission: Admission) {
   }
   void syncList();
   void syncVault("friends");
+  void syncVault("verified");
   void syncVault("conversations");
 }
 
@@ -5402,6 +5580,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   }
   void syncList();
   void syncVault("friends");
+  void syncVault("verified");
   void syncVault("conversations");
   void flushOutbox();
   void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
@@ -5516,6 +5695,8 @@ async function serve(request: Request): Promise<unknown> {
       if (!host) throw new Problem("That isn't an invite link.");
       return api(
         `${originOf(host)}/v1/invite`,
+        // The code, not its hash: servers before this release know an
+        // invite only by its code, and its own server holds it anyway.
         { invite_code: splitInvite(request.inviteCode).code },
         `${serverName(host)} can't be reached right now. Check the link, or try again later.`,
       );
@@ -5665,6 +5846,8 @@ async function serve(request: Request): Promise<unknown> {
         files: files.map((u) => u.name),
         failed: false,
       };
+      const held = request.conversation ? keyChangeIn(request.conversation) : null;
+      if (held?.hold) throw new Problem(`${held.name}'s safety number changed. Read the notice above before you send.`);
       const target = sessionOf(where);
       if (!target) throw new Problem("Not connected yet.");
       for (const u of files) uploads.delete(u.id);
@@ -5699,6 +5882,24 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "attach":
       return attach(request.conversation ?? active, request.channel, request.file);
+    case "contactCheck": {
+      const theirs = contactKey(request.identity);
+      return JSON.parse(contact_check(me!.identity, theirs)) as { number: string; qr: string };
+    }
+    case "checkContactCode": {
+      const theirs = contactKey(request.identity);
+      const found = check_contact_code(request.code, me!.identity, theirs);
+      if (found === "matches") setVerified(theirs, true);
+      return found;
+    }
+    case "setVerified":
+      setVerified(contactKey(request.identity), request.verified);
+      return null;
+    case "keyChangeSeen": {
+      const identity = b64OfHex(request.identity);
+      if (identity) keyChangeSeen(identity);
+      return null;
+    }
     case "unattach": {
       const u = uploads.get(request.id);
       if (u) dropUpload(u);

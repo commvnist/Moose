@@ -239,6 +239,7 @@ async fn community(level: pb::WakeLevel) -> Community {
     let joined = Change::Join(pb::Join {
         invite_code: b"welcome".to_vec(),
         identity_document: Some(erin_document),
+        ..Default::default()
     });
     change(&mut at_erin, &erin, joined).await;
     let (mut at_carol, _) = Client::login(&server, &carol).await;

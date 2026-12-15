@@ -20,7 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_core::account::Suite;
 use comvoip_core::address;
-use comvoip_core::community::invite_code_hash;
+use comvoip_core::community::{Hash, invite_code_hash};
 use comvoip_core::identity::{self, IdentityError, KnownIdentity};
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message;
@@ -45,7 +45,11 @@ use crate::identity::{LoginError, accept_document};
 use crate::limits::Limiter;
 use crate::{App, community, db, random_bytes};
 
+/// A session lasts this long from its last use...
 const SESSION_DAYS: i32 = 30;
+/// ...and never past this long from its making, so a token that leaked
+/// ends however often it is used. The device then signs in again.
+const SESSION_MAX_DAYS: i32 = 90;
 const CEREMONY_MINUTES: i32 = 5;
 const MAX_ITEM_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 1000;
@@ -55,14 +59,25 @@ const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
 const OPAQUE_SETUP: &str = "opaque_server_setup";
 /// Advisory lock key serialising account creation.
 const ADMISSION_LOCK: i64 = 0x636f_6d76_6f69_7001;
+/// Wrong passwords one account name takes an hour from all sites
+/// together: far past what its owner mistypes, while bounding guesses
+/// spread over many networks to 100 an hour.
+pub const WRONG_PASSWORDS_PER_NAME: f64 = 100.0;
 
 pub struct Accounts {
     webauthn: Webauthn,
     opaque: ServerSetup<Suite>,
     /// Sign-in and registration attempts per client network: 10 a minute.
     by_network: Limiter<String>,
-    /// Password sign-in attempts per account name: 10 a minute.
-    by_name: Limiter<String>,
+    /// Failed password sign-ins per account name and client site
+    /// (`community::site`: an IPv6 /56, else the IPv4 address): 10 a
+    /// minute. Keyed by site too, so a few failures elsewhere never lock
+    /// the owner out.
+    failed_by_site: Limiter<(String, String)>,
+    /// Failed password sign-ins per account name from anywhere:
+    /// `WRONG_PASSWORDS_PER_NAME` an hour, far past an owner's own
+    /// mistakes, so guesses spread over many sites stay bounded.
+    failed_by_name: Limiter<String>,
     /// Accounts made by open sign-up per client network: 3 an hour.
     open_by_network: Limiter<String>,
 }
@@ -98,7 +113,11 @@ impl Accounts {
             webauthn,
             opaque,
             by_network: Limiter::new(10.0 / 60.0, 20.0),
-            by_name: Limiter::new(10.0 / 60.0, 10.0),
+            failed_by_site: Limiter::new(10.0 / 60.0, 10.0),
+            failed_by_name: Limiter::new(
+                WRONG_PASSWORDS_PER_NAME / 3600.0,
+                WRONG_PASSWORDS_PER_NAME,
+            ),
             open_by_network: Limiter::new(3.0 / 3600.0, 3.0),
         })
     }
@@ -407,9 +426,27 @@ pub struct Conflict {
     pub current: Option<VaultItem>,
 }
 
+/// An invite, named by its code or, so this server never learns the code,
+/// by the code's hash; one of the two.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct InviteCode {
-    pub invite_code: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub invite_code_hash: Option<String>,
+}
+
+/// The code hash an invite is named by: `hash` (unpadded base64url of 32
+/// bytes) when given, else the SHA-256 of `code`; `None` with neither.
+fn named_invite(code: Option<&str>, hash: Option<&str>) -> Result<Option<Hash>, Failure> {
+    match (hash, code) {
+        (Some(hash), _) => decode_b64(hash)?
+            .try_into()
+            .map(Some)
+            .map_err(|_| Failure::malformed()),
+        (None, Some(code)) => Ok(Some(invite_code_hash(&decode_b64(code)?))),
+        (None, None) => Ok(None),
+    }
 }
 
 /// What an invite page shows before anyone signs up.
@@ -631,6 +668,7 @@ async fn admit(
     {
         return Ok(Admitted::Claim);
     }
+    // The code itself, never its hash, which every reader of the log holds.
     if let Some(code) = &admission.invite_code {
         let code_hash = invite_code_hash(&decode_b64(code)?).to_vec();
         return match app
@@ -962,14 +1000,20 @@ async fn new_session(
     Ok(B64.encode(token))
 }
 
-/// The account a bearer token signs in, renewing it for another 30 days.
+/// The account a bearer token signs in, renewing it for another 30 days,
+/// up to 90 days from its making.
 pub(crate) async fn signed_in(pool: &PgPool, headers: &HeaderMap) -> Result<String, Failure> {
     let name: Option<String> = sqlx::query_scalar(
-        "UPDATE account_sessions SET expires_at = now() + make_interval(days => $2)
-         WHERE token_hash = $1 AND expires_at > now() RETURNING name",
+        "UPDATE account_sessions
+         SET expires_at = LEAST(now() + make_interval(days => $2),
+                                created_at + make_interval(days => $3))
+         WHERE token_hash = $1 AND expires_at > now()
+           AND created_at > now() - make_interval(days => $3)
+         RETURNING name",
     )
     .bind(bearer_hash(headers)?)
     .bind(SESSION_DAYS)
+    .bind(SESSION_MAX_DAYS)
     .fetch_optional(pool)
     .await?;
     name.ok_or_else(Failure::not_signed_in)
@@ -1287,10 +1331,6 @@ pub async fn password_login_start(
 ) -> Result<Json<OpaqueStarted>, Failure> {
     limit(&app, peer, &headers)?;
     let name = check_name(&body.name)?;
-    app.accounts
-        .by_name
-        .take(&name, Instant::now())
-        .map_err(Failure::limited)?;
     let request = CredentialRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
         .map_err(|_| Failure::malformed())?;
     let record: Option<Option<Vec<u8>>> =
@@ -1329,20 +1369,55 @@ pub async fn password_login_start(
 
 pub async fn password_login_finish(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<PasswordLoginFinish>,
 ) -> Result<Json<SessionBody>, Failure> {
     let device = device_key(body.device_key.as_deref())?;
     let (name, state) = take_ceremony(&app.pool, "password-login", &body.ceremony).await?;
     let name =
         name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
+    // Wrong passwords on one name are limited per site and in all;
+    // starts aren't, since anyone may start a sign-in for any name. Each
+    // finish is charged before it runs, so finishes sent together can't
+    // all pass, and is given back unless it fails.
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    let now = Instant::now();
+    let by_site = app
+        .accounts
+        .failed_by_site
+        .charge(&(name.clone(), community::site(ip)), now)
+        .map_err(Failure::limited)?;
+    let by_name = app
+        .accounts
+        .failed_by_name
+        .charge(&name, now)
+        .map_err(Failure::limited)?;
+    let finished = password_finish(&app, name, &state, &body.finalization, device).await;
+    if let Err(e) = &finished
+        && matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
+    {
+        by_site.keep();
+        by_name.keep();
+    }
+    finished
+}
+
+/// Finishes the OPAQUE exchange begun for `name` and makes a session.
+async fn password_finish(
+    app: &App,
+    name: String,
+    state: &[u8],
+    finalization: &str,
+    device: Option<PublicKey>,
+) -> Result<Json<SessionBody>, Failure> {
     let (record_hash, state) = state
         .split_at_checked(32)
         .ok_or_else(|| ServerError::Corrupt("password ceremony too short".into()))?;
     let state = ServerLogin::<Suite>::deserialize(state)
         .map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    let finalization =
-        CredentialFinalization::<Suite>::deserialize(&decode_b64(&body.finalization)?)
-            .map_err(|_| Failure::malformed())?;
+    let finalization = CredentialFinalization::<Suite>::deserialize(&decode_b64(finalization)?)
+        .map_err(|_| Failure::malformed())?;
     state
         .finish(finalization, ServerLoginParameters::default())
         .map_err(|_| Failure::sign_in_failed())?;
@@ -1375,7 +1450,11 @@ pub async fn invite_preview(
     Json(body): Json<InviteCode>,
 ) -> Result<Json<InvitePreview>, Failure> {
     limit(&app, peer, &headers)?;
-    let code_hash = invite_code_hash(&decode_b64(&body.invite_code)?);
+    let code_hash = named_invite(
+        body.invite_code.as_deref(),
+        body.invite_code_hash.as_deref(),
+    )?
+    .ok_or_else(Failure::malformed)?;
     match app
         .community
         .preview_invite(&code_hash, now_seconds())
@@ -1615,6 +1694,27 @@ pub async fn session_for_device(
         Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
     let known =
         KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    // Only a device the account lists links another: a session naming no
+    // device, or one since removed, can't mint sessions for keys of its
+    // own choosing.
+    let asking: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
+            .bind(bearer_hash(&headers)?)
+            .fetch_one(&mut *tx)
+            .await?;
+    let listed = asking
+        .and_then(|k| PublicKey::from_bytes(&k).ok())
+        .is_some_and(|d| {
+            !known.document().revoked.contains(&d)
+                && known.document().devices.iter().any(|x| x.device_key == d)
+        });
+    if !listed {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "Only a device on this account can link another. Sign in again on this device first.",
+        ));
+    }
     if device.is_some_and(|d| known.document().revoked.contains(&d)) {
         return Err(Failure::bad_request(
             "That device was removed from this account.",

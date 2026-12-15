@@ -6,7 +6,8 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { Client } from "./client";
-import { CloseIcon } from "./icons";
+import { CloseIcon, ShieldCheckIcon } from "./icons";
+import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import type {
   Action,
   AuditEntry,
@@ -1153,7 +1154,9 @@ export function MemberCard({
   const assignable = community.roles.filter((r) => !r.everyone);
   const mayNick = self ? can(p, P.changeNickname) : can(p, P.manageNicknames);
   const [held, setHeld] = useLocal(member.roles, screen.failures);
+  const [verifying, setVerifying] = useState(false);
   const name = member.nickname || member.name;
+  const keyChange = screen.contacts.changed.find((c) => c.identity === member.id);
 
   function setRole(role: number, on: boolean) {
     const roles = on ? [...held, role] : held.filter((r) => r !== role);
@@ -1167,8 +1170,21 @@ export function MemberCard({
         {profile}
         <p className="muted">
           {member.address} · {member.online ? "Online" : "Offline"}
+          <VerifiedBadge identity={member.id} contacts={screen.contacts} />
           {member.owner && <span className="badge">owner</span>}
         </p>
+        {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
+        {!self && (
+          <div className="row">
+            <button type="button" onClick={() => setVerifying(true)}>
+              <ShieldCheckIcon size={16} />
+              Verify…
+            </button>
+          </div>
+        )}
+        {verifying && (
+          <VerifyDialog client={client} identity={member.id} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
+        )}
         {timedOut && <p className="warning">Timed out until {new Date(member.timeoutUntil * 1000).toLocaleString()}</p>}
         {member.unverified && (
           <p className="warning">

@@ -292,6 +292,7 @@ async fn a_server_named_by_a_member_who_left_reads_nothing_outside_the_hubs_netw
     let joined = Change::Join(pb::Join {
         invite_code: code,
         identity_document: Some(bob.document_at("bob@b.example", 1)),
+        ..Default::default()
     });
     let entry = at_a_bob.entry(&bob.identity, joined).await;
     at_a_bob.submit(entry).await.unwrap();

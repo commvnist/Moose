@@ -70,6 +70,7 @@ import {
   ScreenShareOffIcon,
   SendIcon,
   SettingsIcon,
+  ShieldCheckIcon,
   SpeakerIcon,
   ThreadIcon,
   TrashIcon,
@@ -80,6 +81,7 @@ import {
 import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
 import { hotkeyName, hotkeyOf, setVoiceSettings, useVoiceSettings, type NoiseSuppression } from "./voice";
+import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
@@ -94,11 +96,13 @@ import type {
   Report,
   ReportReason,
   ChatMessage,
+  Contacts,
   ConversationCall,
   ConversationTab,
   FileInfo,
   HomeScreen,
   InitReply,
+  KeyChange,
   LockState,
   Member,
   Role,
@@ -1834,12 +1838,22 @@ function Chat({ screen }: { screen: Screen }) {
         )}
       </main>
       <aside className="members" aria-label="Members">
-        <MemberList community={community} channel={channel} onPick={(id) => setOpen({ dialog: "member", id })} />
+        <MemberList
+          community={community}
+          channel={channel}
+          contacts={screen.contacts}
+          onPick={(id) => setOpen({ dialog: "member", id })}
+        />
       </aside>
       {open?.dialog === "members" && (
         <Dialog title="Members" onClose={close}>
           <div className="members-dialog">
-            <MemberList community={community} channel={channel} onPick={(id) => setOpen({ dialog: "member", id })} />
+            <MemberList
+              community={community}
+              channel={channel}
+              contacts={screen.contacts}
+              onPick={(id) => setOpen({ dialog: "member", id })}
+            />
           </div>
         </Dialog>
       )}
@@ -1929,10 +1943,12 @@ function memberGroups(community: Community, channel: Channel | null) {
 function MemberList({
   community,
   channel,
+  contacts,
   onPick,
 }: {
   community: Community;
   channel: Channel | null;
+  contacts: Contacts;
   onPick: (id: string) => void;
 }) {
   const groups = memberGroups(community, channel);
@@ -1955,6 +1971,7 @@ function MemberList({
                   >
                     <Avatar name={label(m)} address={m.address} />
                     <MemberName member={m} />
+                    <VerifiedBadge identity={m.id} contacts={contacts} />
                     {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
                     {m.owner && (
                       <span className="badge" title="Owner">
@@ -2413,11 +2430,15 @@ function MemberProfile({ member }: { member: Member }) {
 
 /// A friend's name and address, with their status line where their
 /// profile has one.
-function FriendName({ friend }: { friend: { name: string; address: string } }) {
+/// A friend's name and address; `children` (a verified mark, say) follow the name.
+function FriendName({ friend, children }: { friend: { name: string; address: string }; children?: React.ReactNode }) {
   const status = useProfile(profiles, friend.address)?.profile.status;
   return (
     <span className="who">
-      <strong>{friend.name}</strong>
+      <strong>
+        {friend.name}
+        {children}
+      </strong>
       <small className="muted">{friend.address}</small>
       {status && <small className="member-status">{status}</small>}
     </span>
@@ -3270,6 +3291,7 @@ function Conversation({
   backLabel,
   onSearch,
   focus = null,
+  peer = null,
   community,
   reportAs,
   verification,
@@ -3300,6 +3322,10 @@ function Conversation({
   onSearch?: () => void;
   /// A message of this channel to show and scroll to: a search's match.
   focus?: Focus | null;
+  /// In a direct conversation: the other person (hex identity key), whom
+  /// it offers to verify, and the notice that their key changed, until
+  /// acknowledged.
+  peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null } | null;
   /// A community channel's threads and pins: `root` is the thread shown in
   /// place of the channel, `onThread` opens one (null: back to the channel).
   community?: {
@@ -3382,7 +3408,9 @@ function Conversation({
   const picker = useRef<HTMLInputElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const ready = screen.ready.includes(channel.id);
-  const maySend = channel.canSend && !readOnly;
+  const [verifying, setVerifying] = useState(false);
+  const held = peer?.keyChange?.hold === true;
+  const maySend = channel.canSend && !readOnly && !held;
   const mayAttach = maySend && channel.canAttach;
   const options = useMemo(
     () => mentionOptions([...members.values()], roles, me, conversation !== undefined || channel.canMentionEveryone),
@@ -3540,6 +3568,7 @@ function Conversation({
                 </span>
               )}
               {title ?? channel.name}
+              {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
             </h2>
             {channel.topic && <p className="muted">{channel.topic}</p>}
           </>
@@ -3563,6 +3592,12 @@ function Conversation({
         {onSearch && (
           <button className="icon-button" onClick={onSearch} aria-label="Search messages" title="Search messages">
             <SearchIcon size={18} />
+          </button>
+        )}
+        {peer && (
+          <button type="button" onClick={() => setVerifying(true)} title={`Check that this is really ${peer.name}`}>
+            <ShieldCheckIcon size={16} />
+            Verify
           </button>
         )}
         {conversation && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
@@ -3681,6 +3716,16 @@ function Conversation({
         ))}
         <div ref={end} />
       </div>
+      {peer?.keyChange && <KeyChangeNotice client={client} change={peer.keyChange} />}
+      {verifying && peer && (
+        <VerifyDialog
+          client={client}
+          identity={peer.identity}
+          name={peer.name}
+          contacts={peer.contacts}
+          onClose={() => setVerifying(false)}
+        />
+      )}
       {screen.banner && (
         <p className="banner" role="status">
           {screen.banner}
@@ -3805,13 +3850,15 @@ function Conversation({
                 ? "Read-only: its server is gone"
                 : readOnly === "reading"
                   ? "Read-only: its server can't be reached"
-                  : channel.canSend
-                ? `Message ${title ?? `#${channel.name}`}`
-                : heldBack === "approval"
-                  ? "A moderator must approve you before you can send here."
-                  : heldBack === "wait" && verifyWait > 0
-                    ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
-                    : "You can't send messages here"
+                  : held
+                    ? "Paused: read the notice above"
+                    : channel.canSend
+                      ? `Message ${title ?? `#${channel.name}`}`
+                      : heldBack === "approval"
+                        ? "A moderator must approve you before you can send here."
+                        : heldBack === "wait" && verifyWait > 0
+                          ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
+                          : "You can't send messages here"
           }
           disabled={!maySend}
           rows={1}
@@ -4641,9 +4688,10 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             conversation={open}
             call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
             onBack={() => setPane("list")}
+            contacts={screen.contacts}
           />
         ) : (
-          <Friends home={home} servers={screen.servers} onBack={() => setPane("list")} />
+          <Friends home={home} servers={screen.servers} onBack={() => setPane("list")} contacts={screen.contacts} />
         )}
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
@@ -4655,10 +4703,12 @@ function ConversationPane({
   conversation,
   call,
   onBack,
+  contacts,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   call: ConversationCall | null;
   onBack: () => void;
+  contacts: Contacts;
 }) {
   const community = conversation.view?.community ?? null;
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
@@ -4678,6 +4728,8 @@ function ConversationPane({
   }
   // Deleting others' messages is a community moderator's tool.
   const plain = { ...channel, canManageMessages: false };
+  const other =
+    conversation.kind === "direct" ? community.members.find((m) => m.id !== conversation.view?.me) : undefined;
   return (
     <>
     <Conversation
@@ -4697,6 +4749,11 @@ function ConversationPane({
       backLabel="Conversations"
       onSearch={() => setSearching(true)}
       focus={focus}
+      peer={
+        other
+          ? { identity: other.id, name: conversation.name, contacts, keyChange: conversation.keyChange }
+          : null
+      }
     />
     {searching && (
       <SearchDialog
@@ -4861,8 +4918,19 @@ function Marked({ text, terms }: { text: string; terms: string[] }) {
   );
 }
 
-function Friends({ home, servers, onBack }: { home: HomeScreen; servers: ServerTab[]; onBack: () => void }) {
+function Friends({
+  home,
+  servers,
+  onBack,
+  contacts,
+}: {
+  home: HomeScreen;
+  servers: ServerTab[];
+  onBack: () => void;
+  contacts: Contacts;
+}) {
   const [movingHome, setMovingHome] = useState(false);
+  const [verifying, setVerifying] = useState<{ identity: string; name: string } | null>(null);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -4980,7 +5048,9 @@ function Friends({ home, servers, onBack }: { home: HomeScreen; servers: ServerT
               {home.friends.map((f) => (
                 <li key={f.identity}>
                   <Avatar name={f.name} address={f.address} />
-                  <FriendName friend={f} />
+                  <FriendName friend={f}>
+                    <VerifiedBadge identity={f.hex} contacts={contacts} />
+                  </FriendName>
                   {f.conversation ? (
                     <button
                       className="primary"
@@ -4991,6 +5061,14 @@ function Friends({ home, servers, onBack }: { home: HomeScreen; servers: ServerT
                   ) : (
                     <small className="muted">{f.waiting ? "Waiting to deliver" : "Setting up messages…"}</small>
                   )}
+                  <button
+                    className="icon-button small"
+                    aria-label={`Verify ${f.name}`}
+                    title="Verify"
+                    onClick={() => setVerifying({ identity: f.hex, name: f.name })}
+                  >
+                    <ShieldCheckIcon size={15} />
+                  </button>
                   <button
                     className="icon-button small"
                     aria-label={`Remove ${f.name} from friends`}
@@ -5062,6 +5140,15 @@ function Friends({ home, servers, onBack }: { home: HomeScreen; servers: ServerT
             </button>
           </div>
           {linkingDevice && <LinkDevice onClose={() => setLinkingDevice(false)} />}
+          {verifying && (
+            <VerifyDialog
+              client={client}
+              identity={verifying.identity}
+              name={verifying.name}
+              contacts={contacts}
+              onClose={() => setVerifying(null)}
+            />
+          )}
           {changingKeys && <ChangeKeys onClose={() => setChangingKeys(false)} />}
         </section>
         {/* Settings opens from the sidebar's foot too, which narrow screens hide. */}

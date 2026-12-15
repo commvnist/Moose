@@ -94,6 +94,35 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
     keeps no record of who filed it. Moderators open **Reports** to
     delete the message, time its author out, or close the report.
     Reports go after 30 days.
+- **Verify a contact.** "Verify" on a direct conversation, beside each
+  friend and on any community member's card shows a safety number that
+  both people see the same, and a QR code the other can scan (where the
+  browser can read QR codes). "Mark as verified" puts a shield beside
+  their name on every device of the account. When a friend's or a
+  verified person's keys change, their conversation says so; for someone
+  verified, the mark goes and sending there waits until the notice is
+  read.
+
+### Security
+
+- **An internal security audit** (docs/security/2026-12-internal-audit.md)
+  and its fixes: servers now limit what a visitor can send before signing
+  in and how many connections one network or site holds; wrong passwords,
+  key-package claims, strangers' inbox messages and relayed bodies are
+  limited per network; a session ends 90 days after it began; servers
+  check a failover notice's premises, bound copied message ids and logs,
+  and read a large relayed body only once the server its header names is
+  known, one at a time per network (the relaying server's signature is
+  still checked with the body). The app shows a
+  message only in the channel its sealed envelope names, takes no history
+  from a removed device, and refuses malformed key material.
+- **Invites carry a proof** instead of the raw code (readers first): this
+  release reads the new form; apps write it from a later release, so older
+  apps keep joining.
+- **Signed, reproducible releases.** Each release comes with SHA256SUMS
+  signed by the release key in deploy/release-signers and a signed tag.
+  scripts/verify-release.sh checks them, and with --rebuild builds the
+  same commit and compares it byte for byte (docs/releases.md).
 
 - **Pinned messages, threads and forum channels.** Hover a message (or
   tap it on a touch screen) to **Reply in thread** or, with Manage

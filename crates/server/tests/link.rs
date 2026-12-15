@@ -49,12 +49,25 @@ impl Http {
     }
 
     async fn get(&self, id: &str, slot: u8) -> (u16, Option<Vec<u8>>) {
-        let (status, body) = self
-            .send(
-                self.client
-                    .get(format!("{}/v1/link/{id}/{slot}", self.base)),
-            )
-            .await;
+        self.get_as(
+            self.client
+                .get(format!("{}/v1/link/{id}/{slot}", self.base)),
+        )
+        .await
+    }
+
+    /// As [`Http::get`], as a trusted proxy forwards it for `from`.
+    async fn get_from(&self, id: &str, slot: u8, from: &str) -> (u16, Option<Vec<u8>>) {
+        self.get_as(
+            self.client
+                .get(format!("{}/v1/link/{id}/{slot}", self.base))
+                .header("x-forwarded-for", from),
+        )
+        .await
+    }
+
+    async fn get_as(&self, request: reqwest::RequestBuilder) -> (u16, Option<Vec<u8>>) {
+        let (status, body) = self.send(request).await;
         let message = body["data"].as_str().map(|m| B64.decode(m).unwrap());
         (status, message)
     }
@@ -65,16 +78,23 @@ async fn session(server: &TestServer, name: &str) -> String {
     let person = Person::new();
     Client::login(server, &person).await;
     make_home_account(server, &person, name).await;
+    session_naming(server, name, Some(person.device.public())).await
+}
+
+/// Another session of account `name`, naming `device`; its bearer token.
+async fn session_naming(server: &TestServer, name: &str, device: Option<PublicKey>) -> String {
     let token: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
         .to_be_bytes()
         .repeat(4)
         .try_into()
         .unwrap();
     sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+         VALUES ($1, $2, now() + interval '1 day', $3)",
     )
     .bind(Sha256::digest(token).as_slice())
     .bind(name)
+    .bind(device.map(|d| d.to_vec()))
     .execute(&server.pool)
     .await
     .unwrap();
@@ -209,6 +229,80 @@ async fn a_waiting_read_finds_a_message_another_process_stored_and_ends_after_30
 }
 
 #[tokio::test]
+async fn waiting_reads_are_one_per_message_and_few_per_network() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let http = Http::new(&server);
+    let first = http.make().await;
+    let second = http.make().await;
+    let wait = |id: &String, slot: u8| {
+        let http = Http::new(&server);
+        let id = id.clone();
+        tokio::spawn(async move { http.get(&id, slot).await })
+    };
+    let key = wait(&first, 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A second read of a message already waited on.
+    assert_eq!(http.get(&first, 1).await.0, 429);
+    let others = [wait(&first, 2), wait(&first, 3), wait(&second, 1)];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A fifth read from this network.
+    assert_eq!(http.get(&second, 2).await.0, 429);
+    // The read waited on still gets its message.
+    assert_eq!(http.put(&first, 1, b"key").await.0, 204);
+    assert_eq!(key.await.unwrap(), (200, Some(b"key".to_vec())));
+    for other in others {
+        other.abort();
+    }
+}
+
+#[tokio::test]
+async fn waiting_reads_are_few_per_site_across_its_networks() {
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    let http = Http::new(&server);
+    let mut slots = Vec::new();
+    for _ in 0..4 {
+        let id = http.make().await;
+        slots.extend((1..=3).map(|slot| (id.clone(), slot)));
+    }
+    let mut slots = slots.into_iter();
+    let wait = |(id, slot): (String, u8), from: String| {
+        let http = Http::new(&server);
+        tokio::spawn(async move { http.get_from(&id, slot, &from).await })
+    };
+    // Two /64s of one /56 (2001:db8:0:100::/56), each with a network's
+    // share of waits: the site's share.
+    let mut waits = Vec::new();
+    for network in 0..2 {
+        for _ in 0..4 {
+            let from = format!("2001:db8:0:1{network:02x}::1");
+            waits.push(wait(slots.next().unwrap(), from));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A third /64 of the site is refused, at once.
+    let (id, slot) = slots.next().unwrap();
+    let third = tokio::time::timeout(
+        Duration::from_secs(5),
+        http.get_from(&id, slot, "2001:db8:0:1ff::1"),
+    )
+    .await;
+    assert!(
+        matches!(third, Ok((429, _))),
+        "a wait past its site's share: {third:?}"
+    );
+    // Another site still waits, and gets its message.
+    let (id, slot) = slots.next().unwrap();
+    let other = wait((id.clone(), slot), "2001:db8:0:200::1".into());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(http.put(&id, slot, b"key").await.0, 204);
+    assert_eq!(other.await.unwrap(), (200, Some(b"key".to_vec())));
+    for wait in waits {
+        wait.abort();
+    }
+}
+
+#[tokio::test]
 async fn relays_are_limited_per_network() {
     let server = TestServer::start_on(fresh_database().await).await;
     let http = Http::new(&server);
@@ -261,4 +355,18 @@ async fn a_signed_in_device_gets_a_session_naming_the_device_it_links() {
         401
     );
     assert_eq!(http.send(ask(&token, B64.encode([1u8; 31]))).await.0, 400);
+
+    // Only a session of a device the account lists asks: not one naming
+    // no device, nor one naming a device the account doesn't list.
+    let other = Person::new().device.public();
+    for asking in [
+        session_naming(&server, "bea", None).await,
+        session_naming(&server, "bea", Some(other)).await,
+    ] {
+        let (status, body) = http.send(ask(&asking, B64.encode(other.as_bytes()))).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("NOT_PERMITTED"))
+        );
+    }
 }

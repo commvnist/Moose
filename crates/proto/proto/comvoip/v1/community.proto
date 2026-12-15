@@ -219,6 +219,10 @@ message CreateInvite {
   uint64 expires_at = 2; // 0: never
   uint32 max_uses = 3;   // 0: unlimited
   bytes invitee = 4;     // an identity key: only it may join with this invite; empty: anyone
+  // The Ed25519 public key derived from the code: a Join then proves the
+  // code with `Join.code_proof` and never reveals it. Empty: the Join
+  // reveals the code (invites made before code keys).
+  bytes code_key = 10;
 }
 
 message RevokeInvite {
@@ -226,10 +230,14 @@ message RevokeInvite {
 }
 
 // Signed by the joiner. Under an invite-only policy it reveals an invite's
-// secret code.
+// secret code, or, for an invite with a code key, proves it instead.
 message Join {
-  bytes invite_code = 1;
+  bytes invite_code = 1; // empty when `code_proof` is set
   Signed identity_document = 2;
+  // A signature by the invite's code key over the community's root hash,
+  // the joiner's identity key and the hash of the entry before this one.
+  bytes code_proof = 10;
+  bytes code_hash = 11; // the invite `code_proof` is for
 }
 
 message Leave {}

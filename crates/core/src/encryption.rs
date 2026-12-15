@@ -45,7 +45,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, Signed};
-use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::signatures::{Signer, SignerError};
@@ -61,6 +61,42 @@ use crate::permissions::Permissions;
 use crate::sealed_box;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+
+/// The length of an HPKE public key in [`CIPHERSUITE`]: X-Wing's, an
+/// ML-KEM-768 key (1184 bytes) and an X25519 key (32). libcrux-kem 0.0.9
+/// panics encapsulating to a shorter one (RUSTSEC-2026-0331), so every key
+/// this device may encapsulate to (a key package's init and leaf keys,
+/// every node of a tree it takes from a welcome or a commit) must have
+/// exactly this length where it enters.
+pub const HPKE_PUBLIC_KEY_BYTES: usize = 1216;
+
+/// Whether every node of a tree carries an HPKE key of the suite's length.
+/// Leaf and parent nodes alike encode their encryption key first, after
+/// the node type, so it is read from each node's encoding.
+fn tree_keys_fit<N: openmls::prelude::tls_codec::Serialize>(
+    mut nodes: impl Iterator<Item = N>,
+) -> bool {
+    nodes.all(|node| {
+        node.tls_serialize_detached()
+            .ok()
+            .and_then(|bytes| encoded_key_len(bytes.get(1..)?))
+            == Some(HPKE_PUBLIC_KEY_BYTES)
+    })
+}
+
+/// The length an MLS variable-length size prefix (RFC 9420, section
+/// 2.1.2) at the start of `bytes` gives: a leaf node's encoding starts
+/// with its encryption key's.
+fn encoded_key_len(bytes: &[u8]) -> Option<usize> {
+    let first = *bytes.first()?;
+    let len = match first >> 6 {
+        0 => u32::from(first & 0x3f),
+        1 => u32::from(u16::from_be_bytes([first & 0x3f, *bytes.get(1)?])),
+        2 => u32::from_be_bytes([first & 0x3f, *bytes.get(1)?, *bytes.get(2)?, *bytes.get(3)?]),
+        _ => return None,
+    };
+    usize::try_from(len).ok()
+}
 /// The group context extension holding the log head (private-use range).
 const HEAD_EXTENSION: u16 = 0xF0C0;
 const EPOCH_KEY_LABEL: &str = "comvoip.v1 epoch-key";
@@ -712,10 +748,12 @@ impl Device {
         let tree = if tree.is_empty() {
             None
         } else {
-            Some(
-                RatchetTreeIn::tls_deserialize_exact(tree)
-                    .map_err(|_| EncryptionError::Malformed)?,
-            )
+            let tree = RatchetTreeIn::tls_deserialize_exact(tree)
+                .map_err(|_| EncryptionError::Malformed)?;
+            if !tree_keys_fit(tree.nodes()) {
+                return Err(EncryptionError::Malformed);
+            }
+            Some(tree)
         };
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(false)
@@ -739,6 +777,11 @@ impl Device {
         )?;
         let mls = staged.into_group(&self.provider).map_err(mls)?;
         let mut group = Group::new(mls)?;
+        // A tree the welcome carried inside is seen only once joined.
+        if !tree_keys_fit(group.mls.export_ratchet_tree().nodes()) {
+            group.delete(self)?;
+            return Err(EncryptionError::Malformed);
+        }
         group.head = Some(head);
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
@@ -907,6 +950,14 @@ impl Device {
                 staged_members(&group.mls, &staged)?.into_iter(),
                 &readers,
             )?;
+            // None for a commit removing this device, which then never
+            // encapsulates in this group again.
+            let tree = staged
+                .export_ratchet_tree(self.provider.crypto(), group.mls.export_ratchet_tree())
+                .map_err(mls)?;
+            if tree.is_some_and(|tree| !tree_keys_fit(tree.nodes())) {
+                return Err(EncryptionError::Malformed);
+            }
             Ok(head)
         })();
         // A refused commit leaves the group at its current epoch.
@@ -1215,9 +1266,18 @@ fn verify_key_package(provider: &Provider, bytes: &[u8]) -> Result<KeyPackage, E
     let MlsMessageBodyIn::KeyPackage(package) = message.extract() else {
         return Err(EncryptionError::Malformed);
     };
-    package
+    let package = package
         .validate(provider.crypto(), ProtocolVersion::Mls10)
-        .map_err(|_| EncryptionError::Malformed)
+        .map_err(|_| EncryptionError::Malformed)?;
+    if package.hpke_init_key().as_slice().len() != HPKE_PUBLIC_KEY_BYTES
+        || !package
+            .leaf_node()
+            .tls_serialize_detached()
+            .is_ok_and(|leaf| encoded_key_len(&leaf) == Some(HPKE_PUBLIC_KEY_BYTES))
+    {
+        return Err(EncryptionError::Malformed);
+    }
+    Ok(package)
 }
 
 /// A commit to send, and the welcome for the devices it adds with the
@@ -1356,8 +1416,14 @@ pub struct Opened {
     pub sent_at: u64,
     pub content: pb::Content,
     pub gossip: Option<Signed>,
-    /// SHA-256 of the envelope: the message's id.
+    /// SHA-256 of the envelope as stored ([`envelope_hash`]): what a
+    /// thread's replies and a pin list name the message by.
     pub id: [u8; 32],
+    /// SHA-256 of the signed body. Only the sender can make another (the
+    /// body holds a random nonce), so a copy relayed again in a new
+    /// envelope, or with the envelope's framing changed, keeps it: what
+    /// shows a message once.
+    pub body_id: [u8; 32],
 }
 
 impl Group {
@@ -1721,6 +1787,7 @@ impl Group {
             content: checked.content,
             gossip: checked.gossip,
             id,
+            body_id: checked.body_id,
         })
     }
 
@@ -1770,6 +1837,9 @@ pub struct VerifiedSealed {
     pub sent_at: u64,
     pub content: pb::Content,
     pub gossip: Option<Signed>,
+    /// The SHA-256 of the signed body, which names the message however it
+    /// is enveloped.
+    pub body_id: [u8; 32],
 }
 
 /// Checks a message's `Sealed` (its plaintext) on its own: the device
@@ -1783,6 +1853,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         .ok_or(EncryptionError::Malformed)?;
     let (identity, device) = certificate_owner(&certificate)?;
     let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
+    let body_id: [u8; 32] = Sha256::digest(&signed.body).into();
     let body = device
         .verify(Purpose::Message, &signed)
         .map_err(|_| EncryptionError::BadMessage)?;
@@ -1798,6 +1869,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         sent_at: body.sent_at,
         content: body.content.ok_or(EncryptionError::Malformed)?,
         gossip: body.gossip,
+        body_id,
     })
 }
 

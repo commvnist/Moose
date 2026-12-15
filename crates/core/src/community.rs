@@ -192,6 +192,9 @@ pub struct Invite {
     pub created: u64,
     /// The only identity that may join with it, when it names one.
     pub invitee: Option<PublicKey>,
+    /// The key a Join's proof of the code verifies with, when the invite
+    /// has one; without one, the Join reveals the code.
+    pub code_key: Option<PublicKey>,
 }
 
 /// What applying an entry changed that callers act on beyond reading state
@@ -307,6 +310,53 @@ pub fn entry_hash(signed: &Signed) -> Hash {
 
 pub fn invite_code_hash(code: &[u8]) -> Hash {
     Sha256::digest(code).into()
+}
+
+/// The first byte of an invite code made for an invite with a code key:
+/// this byte and 16 random ones. Apps of this release make no such codes
+/// and reveal any code in a Join; a later release proves codes of this
+/// form, once every app in use replays invites with a code key.
+pub const PROVEN_CODE_TAG: u8 = 1;
+
+/// A new invite code for an invite with a code key.
+pub fn new_invite_code() -> Vec<u8> {
+    let mut code = vec![0u8; 17];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code[1..]);
+    code[0] = PROVEN_CODE_TAG;
+    code
+}
+
+/// Whether `code` is one [`new_invite_code`] makes, so its Join proves it.
+pub fn is_proven_code(code: &[u8]) -> bool {
+    code.len() == 17 && code[0] == PROVEN_CODE_TAG
+}
+
+/// The signing key an invite code stands for: HKDF-SHA256 of the code. Its
+/// public half is the invite's `code_key`.
+pub fn invite_code_key(code: &[u8]) -> SigningKey {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<Sha256>::new(None, code)
+        .expand(b"comvoip.v1 invite code key", seed.as_mut())
+        .expect("32 bytes is a valid HKDF length");
+    SigningKey::from_seed(&seed)
+}
+
+/// What a Join's `code_proof` signs: the community, the joiner and the
+/// place in the log, so a proof read from one Join serves no one else, in
+/// no other community and at no other place.
+fn invite_proof_body(root: &Hash, joiner: &PublicKey, previous: &Hash) -> Vec<u8> {
+    [root.as_slice(), joiner.as_bytes(), previous.as_slice()].concat()
+}
+
+/// The `code_proof` of a Join by `joiner` with `code`, in the community
+/// whose root hash is `root`, signed on the entry whose hash is `previous`.
+pub fn invite_proof(code: &[u8], root: &Hash, joiner: &PublicKey, previous: &Hash) -> Vec<u8> {
+    invite_code_key(code)
+        .sign(
+            Purpose::InviteProof,
+            invite_proof_body(root, joiner, previous),
+        )
+        .signature
 }
 
 fn check_text(text: &str, min: usize, max: usize, what: &'static str) -> Result<(), EntryError> {
@@ -1245,6 +1295,9 @@ impl Community {
                         invitee: (!c.invitee.is_empty())
                             .then(|| key(&c.invitee))
                             .transpose()?,
+                        code_key: (!c.code_key.is_empty())
+                            .then(|| key(&c.code_key))
+                            .transpose()?,
                     },
                 );
                 Ok(Effect::None)
@@ -1288,20 +1341,47 @@ impl Community {
                     return Err(EntryError::Invalid("the document is for another identity"));
                 }
                 let disputed_at = self.disputed.get(&author).copied();
-                let invite = if c.invite_code.is_empty() {
-                    if disputed_at.is_some() {
-                        return Err(EntryError::Identity(IdentityError::Disputed));
-                    }
-                    if self.join_policy != JoinPolicy::Open {
-                        return Err(EntryError::Invalid("this community needs an invite"));
-                    }
-                    None
-                } else {
-                    let hash = invite_code_hash(&c.invite_code);
+                let named = match (c.invite_code.is_empty(), c.code_proof.is_empty()) {
+                    (true, true) => None,
+                    (false, true) => Some(invite_code_hash(&c.invite_code)),
+                    (true, false) => Some(
+                        c.code_hash
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| EntryError::Malformed)?,
+                    ),
+                    (false, false) => return Err(EntryError::Malformed),
+                };
+                let invite = if let Some(hash) = named {
                     let invite = self
                         .invites
                         .get(&hash)
                         .ok_or(EntryError::NotFound("invite"))?;
+                    // An invite with a code key is joined only by proving
+                    // the code, so the log never holds a code anyone
+                    // reading it could join with again.
+                    match invite.code_key {
+                        Some(_) if c.code_proof.is_empty() => {
+                            return Err(EntryError::Invalid(
+                                "this invite's code is proven, never shown",
+                            ));
+                        }
+                        Some(code_key) => {
+                            let proof = Signed {
+                                body: invite_proof_body(&self.root_hash, &author, &self.head_hash),
+                                signature: c.code_proof.clone(),
+                            };
+                            code_key.verify(Purpose::InviteProof, &proof).map_err(|_| {
+                                EntryError::Invalid("the invite proof doesn't verify")
+                            })?;
+                        }
+                        None if c.invite_code.is_empty() => {
+                            return Err(EntryError::Invalid(
+                                "this invite has no code key to prove",
+                            ));
+                        }
+                        None => {}
+                    }
                     if invite.revoked
                         || (invite.expires_at != 0 && cx.time > invite.expires_at)
                         || (invite.max_uses != 0 && invite.uses >= invite.max_uses)
@@ -1315,6 +1395,14 @@ impl Community {
                         return Err(EntryError::Invalid("the invite is for someone else"));
                     }
                     Some(hash)
+                } else {
+                    if disputed_at.is_some() {
+                        return Err(EntryError::Identity(IdentityError::Disputed));
+                    }
+                    if self.join_policy != JoinPolicy::Open {
+                        return Err(EntryError::Invalid("this community needs an invite"));
+                    }
+                    None
                 };
                 if let Some(hash) = invite {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
@@ -1677,7 +1765,8 @@ impl Community {
     /// Takes a part of the losing side of the latest failover's split
     /// (`LostBranch`): the entries must replay on from where the last part
     /// left off (the failover's base at first), hold no move, and narrow
-    /// what they narrow here.
+    /// what they narrow here. On error nothing changes: an entry that
+    /// fails after others narrowed leaves none of their narrowing.
     fn carry_lost(&mut self, entries: &[Signed]) -> Result<(), EntryError> {
         let base = self.failover_base.as_ref().ok_or(EntryError::Invalid(
             "only a failed-over conversation carries a lost branch",
@@ -1686,6 +1775,7 @@ impl Community {
             return Err(EntryError::Invalid("a lost branch carries entries"));
         }
         let mut lost = self.lost.as_deref().unwrap_or(base).clone();
+        let mut narrowed = self.clone();
         for entry in entries {
             if let Some(PbChange::HubMove(_) | PbChange::LostBranch(_)) =
                 open_entry(entry)?.0.change
@@ -1696,9 +1786,10 @@ impl Community {
             }
             let before = lost.clone();
             lost.apply(entry)?;
-            self.narrow(&before, &lost);
+            narrowed.narrow(&before, &lost);
         }
-        self.lost = Some(Box::new(lost));
+        narrowed.lost = Some(Box::new(lost));
+        *self = narrowed;
         Ok(())
     }
 
@@ -2313,6 +2404,7 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
         let join = PbChange::Join(pb::Join {
             invite_code: code,
             identity_document: Some(document(&person)),
+            ..Default::default()
         });
         add(&mut state, &person, join)?;
         people.push(person);
@@ -2357,6 +2449,7 @@ pub fn benchmark_log(members: usize, entries: usize) -> Result<BenchmarkLog, Ent
     let join = PbChange::Join(pb::Join {
         invite_code: code,
         identity_document: Some(newcomer_document.clone()),
+        ..Default::default()
     });
     add(&mut state, &newcomer, join)?;
     Ok(BenchmarkLog {

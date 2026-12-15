@@ -54,6 +54,8 @@ async fn founded_with_invite(code: &[u8], max_uses: u32) -> (TestServer, Person,
 struct Http {
     base: String,
     client: reqwest::Client,
+    /// The client address a trusted proxy names for each POST, if any.
+    forwarded_for: Option<String>,
 }
 
 #[derive(Debug)]
@@ -73,6 +75,7 @@ impl Http {
         Self {
             base: format!("http://{}", server.addr),
             client: reqwest::Client::new(),
+            forwarded_for: None,
         }
     }
 
@@ -85,8 +88,11 @@ impl Http {
     }
 
     async fn post(&self, path: &str, body: Value) -> HttpReply {
-        self.send(self.client.post(format!("{}{path}", self.base)).json(&body))
-            .await
+        let mut request = self.client.post(format!("{}{path}", self.base)).json(&body);
+        if let Some(address) = &self.forwarded_for {
+            request = request.header("x-forwarded-for", address);
+        }
+        self.send(request).await
     }
 
     async fn get_as(&self, path: &str, token: &str) -> HttpReply {
@@ -745,30 +751,81 @@ async fn account_requests_from_one_network_are_rate_limited() {
 }
 
 #[tokio::test]
-async fn password_attempts_on_one_name_are_limited_from_any_network() {
+async fn wrong_passwords_are_limited_per_name_and_network_and_starts_lock_no_one_out() {
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.web_origin = Url::parse(ORIGIN).unwrap();
         c.behind_proxy = true;
     })
     .await;
-    let http = Http::new(&server);
-    let mut statuses = Vec::new();
-    for i in 0..11 {
-        // A different network each time, through a trusted proxy.
+    let mut http = Http::new(&server);
+    http.forwarded_for = Some("10.1.0.1".into());
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    // Anyone may start sign-ins for the name, from many networks: that
+    // costs the owner nothing.
+    for i in 0..15 {
+        http.forwarded_for = Some(format!("10.0.{i}.1"));
         let mut rng = rand_core::OsRng;
         let client = ClientLogin::<Suite>::start(&mut rng, b"guess").unwrap();
         let reply = http
-            .send(
-                http.client
-                    .post(format!("{}/v1/account/password/login/start", http.base))
-                    .header("x-forwarded-for", format!("10.0.{i}.1"))
-                    .json(&json!({ "name": "owner", "request": B64.encode(client.message.serialize()) })),
+            .post(
+                "/v1/account/password/login/start",
+                json!({ "name": "owner", "request": B64.encode(client.message.serialize()) }),
             )
             .await;
-        statuses.push(reply.status);
+        assert_eq!(reply.status, 200, "start {i}");
     }
-    assert_eq!(statuses[..10], [200; 10]);
-    assert_eq!(statuses[10], 429);
+    // Wrong passwords from one network: 10, then refused there.
+    http.forwarded_for = Some("10.9.0.1".into());
+    for _ in 0..10 {
+        assert_eq!(password_login(&http, "owner", "guess").await.status, 401);
+    }
+    let limited = password_login(&http, "owner", "guess").await;
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.code(), "RATE_LIMITED");
+    // The owner, on their own network, still signs in.
+    http.forwarded_for = Some("10.1.0.1".into());
+    assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
+}
+
+#[tokio::test]
+async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+        c.behind_proxy = true;
+    })
+    .await;
+    let mut http = Http::new(&server);
+    http.forwarded_for = Some("10.1.0.1".into());
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    // Every /64 of one /56 spends the same 10 a minute.
+    for n in 0..10 {
+        http.forwarded_for = Some(format!("2001:db8:9:1{n:02x}::1"));
+        assert_eq!(password_login(&http, "owner", "guess").await.status, 401);
+    }
+    http.forwarded_for = Some("2001:db8:9:1ff::1".into());
+    let limited = password_login(&http, "owner", "guess").await;
+    assert_eq!(
+        (limited.status, limited.code()),
+        (429, "RATE_LIMITED"),
+        "an 11th wrong password from another /64 of the same /56"
+    );
+    // Across sites, the name takes only so many wrong passwords an hour.
+    let per_name = comvoip_server::account::WRONG_PASSWORDS_PER_NAME as usize;
+    for n in 10..per_name {
+        http.forwarded_for = Some(format!("2001:db8:{:x}::1", 0x100 + n));
+        assert_eq!(
+            password_login(&http, "owner", "guess").await.status,
+            401,
+            "guess {n}"
+        );
+    }
+    http.forwarded_for = Some("2001:db8:ffff::1".into());
+    let limited = password_login(&http, "owner", "guess").await;
+    assert_eq!(
+        (limited.status, limited.code()),
+        (429, "RATE_LIMITED"),
+        "a wrong password past the name's share, from a fresh site"
+    );
 }
 
 #[tokio::test]
@@ -899,6 +956,31 @@ async fn each_use_renews_a_session_for_30_days() {
             .await
             .unwrap();
     assert!(renewed, "a used session expires 30 days after its use");
+}
+
+#[tokio::test]
+async fn a_session_ends_90_days_after_it_was_made_however_often_used() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE account_sessions SET created_at = now() - interval '89 days'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 200);
+    let ends_at_90: bool = sqlx::query_scalar(
+        "SELECT expires_at <= created_at + interval '90 days' FROM account_sessions",
+    )
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(ends_at_90, "renewal stops at 90 days from the making");
+    sqlx::query("UPDATE account_sessions SET created_at = now() - interval '90 days 1 second'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
 }
 
 /// Starts a password registration under the setup link and returns the
@@ -2937,4 +3019,31 @@ async fn open_sign_up_makes_accounts_without_an_invite_only_where_turned_on() {
     let limited =
         password_register(&http, "erin", "pw", &Person::new(), json!({ "open": true })).await;
     assert_eq!((limited.status, limited.code()), (429, "RATE_LIMITED"));
+}
+
+#[tokio::test]
+async fn an_invite_named_by_its_code_hash_shows_its_community_but_makes_no_account() {
+    let (server, _owner, _client) = founded_with_invite(b"hashed code", 1).await;
+    let http = Http::new(&server);
+    let hash = B64.encode(invite_code_hash(b"hashed code"));
+    let preview = http
+        .post("/v1/invite", json!({ "invite_code_hash": hash }))
+        .await;
+    assert_eq!(preview.status, 200, "{:?}", preview.body);
+    assert_eq!(preview.body["name"], "Friends");
+    let short = http
+        .post(
+            "/v1/invite",
+            json!({ "invite_code_hash": B64.encode([1u8; 31]) }),
+        )
+        .await;
+    assert_eq!(short.status, 400, "{:?}", short.body);
+
+    // Every reader of the log holds the hash, so it admits no one.
+    let by_hash = json!({ "invite_code_hash": hash });
+    let refused = password_register(&http, "bob", "pw", &Person::new(), by_hash).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+    let by_code = json!({ "invite_code": B64.encode(b"hashed code") });
+    let made = password_register(&http, "bob", "pw", &Person::new(), by_code).await;
+    assert_eq!(made.status, 200, "{:?}", made.body);
 }

@@ -313,6 +313,22 @@ pub fn prefix(ip: IpAddr) -> String {
     }
 }
 
+/// The network one site is usually given: the /56 of an IPv6 address
+/// (spanning 256 /64s), or the IPv4 address itself. For limits a site
+/// could otherwise multiply across its /64s.
+pub fn site(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}/32"),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => format!("{v4}/32"),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/56", s[0], s[1], s[2], s[3] & 0xff00)
+            }
+        },
+    }
+}
+
 fn refused(e: &EntryError) -> ApiError {
     match e {
         EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(
@@ -1895,15 +1911,18 @@ impl CommunityService {
         .await
         .map_err(ServerError::from)?;
         store_replica_servers(&mut tx, self.space, &next.replica_servers).await?;
-        sqlx::query(
-            "SELECT setval('messages_id_seq', greatest(
-                 (SELECT last_value FROM messages_id_seq),
-                 (SELECT coalesce(max(id), 1) FROM messages WHERE space = $1)))",
-        )
-        .bind(self.sql_space())
-        .execute(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
+        match crate::moves::advance_message_ids(&mut tx, self.space).await {
+            Ok(()) => {}
+            Err(e @ crate::moves::MessageIds::PastCeiling { .. }) => {
+                tracing::error!(error = %e, space = self.space, "a replica's message ids are past what this server gives out; it doesn't take the conversation over");
+                return Err(ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "This server's copy of the conversation can't take it over.",
+                )
+                .into());
+            }
+            Err(crate::moves::MessageIds::Server(e)) => return Err(e.into()),
+        }
         for domain in notify {
             sqlx::query("INSERT INTO failover_notices (space, domain) VALUES ($1, $2)")
                 .bind(self.sql_space())
@@ -2253,13 +2272,16 @@ impl CommunityService {
         .await
         .map_err(ServerError::from)?;
         let Some(ban) = newest_ban else { return Ok(()) };
-        let invite_created = (!join.invite_code.is_empty())
-            .then(|| {
-                c.invites
-                    .get(&community::invite_code_hash(&join.invite_code))
-                    .map(|i| i.created)
-            })
-            .flatten();
+        // A Join proving an invite's code names the invite by the code's
+        // hash; an older Join shows the code itself.
+        let invite = if join.code_proof.is_empty() {
+            (!join.invite_code.is_empty()).then(|| community::invite_code_hash(&join.invite_code))
+        } else {
+            join.code_hash.as_slice().try_into().ok()
+        };
+        let invite_created = invite
+            .and_then(|hash| c.invites.get(&hash))
+            .map(|i| i.created);
         match invite_created {
             Some(created) if created as i64 > ban => Ok(()),
             _ => Err(ApiError::new(

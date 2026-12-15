@@ -61,6 +61,14 @@ pub const COMMIT_LEASE_SECONDS: u64 = 60;
 pub const STORE_BUDGET_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
 /// How long a device's claim to answer a keyring request stands.
 pub const KEYRING_CLAIM_MINUTES: i32 = 5;
+/// One-time key packages of one device that one identity may claim at
+/// once, refilled at this many an hour; and of one device by everyone
+/// (a client publishes 10). Past either, a claim gets the device's
+/// last-resort package, so no one member can empty a device's one-time
+/// packages, and adding it never stops. Three or more members acting
+/// together can still take all 10 an hour. Counted in each process apart.
+pub const ONE_TIME_CLAIMS_PER_CLAIMER: f64 = 4.0;
+pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
 
 pub struct Delivery {
     pool: PgPool,
@@ -69,6 +77,10 @@ pub struct Delivery {
     order: Mutex<()>,
     /// Bytes (commits and messages) each member may still store.
     stored_bytes: Limiter<PublicKey>,
+    /// One-time key packages claimed per claiming identity and device, and
+    /// per device (each also per kind: call packages or not).
+    one_time_by_claimer: Limiter<(PublicKey, PublicKey, bool)>,
+    one_time_by_device: Limiter<(PublicKey, bool)>,
 }
 
 fn stale_epoch(epoch: u64) -> ApiError {
@@ -218,6 +230,14 @@ impl Delivery {
             events,
             order: Mutex::new(()),
             stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
+            one_time_by_claimer: Limiter::new(
+                ONE_TIME_CLAIMS_PER_CLAIMER / 3600.0,
+                ONE_TIME_CLAIMS_PER_CLAIMER,
+            ),
+            one_time_by_device: Limiter::new(
+                ONE_TIME_CLAIMS_PER_DEVICE / 3600.0,
+                ONE_TIME_CLAIMS_PER_DEVICE,
+            ),
         }
     }
 
@@ -279,7 +299,8 @@ impl Delivery {
     /// Takes the oldest key package of a member's device (of its call
     /// packages, with `call`), removing it, or else its last-resort
     /// package, which is kept: claiming every package never stops a
-    /// device from being added.
+    /// device from being added. Past the claimer's or the device's share
+    /// of one-time packages, the last-resort package.
     pub async fn claim_key_package(
         &self,
         community: &CommunityService,
@@ -294,21 +315,40 @@ impl Delivery {
             return Err(not_found("key package for that device").into());
         }
         let key = device.as_bytes().as_slice();
+        let by_claimer = (session.identity, *device, call);
+        let by_device = (*device, call);
+        let now = std::time::Instant::now();
+        // Both shares are spent before looking, so claims made together
+        // can't all pass one check; they come back unless a one-time
+        // package is handed out.
+        let shares = self
+            .one_time_by_claimer
+            .charge(&by_claimer, now)
+            .ok()
+            .and_then(|claimer| {
+                let device = self.one_time_by_device.charge(&by_device, now).ok()?;
+                Some((claimer, device))
+            });
         // Handing a package out and keeping its reference land together,
         // so no package is spent unrecorded.
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let mut package: Option<Vec<u8>> = sqlx::query_scalar(
-            "DELETE FROM key_packages WHERE id =
-               (SELECT id FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort
-                AND call = $3 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
-             RETURNING package",
-        )
-        .bind(key)
-        .bind(sp(community))
-        .bind(call)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
+        let mut package: Option<Vec<u8>> = None;
+        let mut one_time = false;
+        if shares.is_some() {
+            package = sqlx::query_scalar(
+                "DELETE FROM key_packages WHERE id =
+                   (SELECT id FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort
+                    AND call = $3 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+                 RETURNING package",
+            )
+            .bind(key)
+            .bind(sp(community))
+            .bind(call)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+            one_time = package.is_some();
+        }
         if package.is_none() {
             package = sqlx::query_scalar(
                 "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND call = $3",
@@ -338,6 +378,10 @@ impl Delivery {
             .map_err(ServerError::from)?;
         }
         tx.commit().await.map_err(ServerError::from)?;
+        if let (true, Some((claimer, device))) = (one_time, shares) {
+            claimer.keep();
+            device.keep();
+        }
         Ok(pb::KeyPackage { package })
     }
 

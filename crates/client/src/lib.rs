@@ -802,6 +802,9 @@ struct Channel {
     ready: bool,
     /// Message ids already shown.
     seen: BTreeSet<u64>,
+    /// The ids of the texts opened ([`Opened::body_id`]), so one the server
+    /// stores or sends again under another id is shown once.
+    opened: BTreeSet<[u8; 32]>,
     /// The pin list shown: its message id and its pins.
     pins: Option<(u64, Vec<ThreadRef>)>,
 }
@@ -3349,6 +3352,7 @@ impl Engine {
             Intent::Join { invite_code } => Change::Join(pb::Join {
                 invite_code,
                 identity_document: Some(self.keys.document.clone()),
+                ..Default::default()
             }),
             Intent::Rotate { statement } => Change::RotateIdentity(pb::RotateIdentity {
                 statement: Some(statement),
@@ -4877,8 +4881,14 @@ impl Engine {
             return Ok(());
         };
         let newest = self.slot_newest(slot);
-        let s = self.slots.get_mut(&slot).expect("synced slot");
-        let group = s.group.as_ref().expect("a group to follow");
+        // A group that ended while an answer was out follows nothing.
+        let Some((s, group)) = self
+            .slots
+            .get_mut(&slot)
+            .and_then(|s| s.group.as_ref().map(|g| (&*s, g)))
+        else {
+            return Ok(());
+        };
         let members: BTreeSet<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
         let now_ms = self.now_ms;
         let unclaimable = &self.unclaimable;
@@ -5055,7 +5065,11 @@ impl Engine {
             Some(_) => self.unclaimable.remove(&device),
             None => self.unclaimable.insert(device, self.now_ms),
         };
-        let s = self.slots.entry(slot).or_default();
+        // The group ended while the claim was out (its channels went on
+        // in another group): nothing is left to add the device to.
+        let Some(s) = self.slots.get_mut(&slot).filter(|s| s.group.is_some()) else {
+            return Ok(());
+        };
         if let Some(claim) = s.claims.get_mut(&device) {
             // A device with no package left is added later.
             *claim = Some(package.unwrap_or_default());
@@ -5081,9 +5095,12 @@ impl Engine {
             .find(|&c| self.may_send(c))
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
-        let s = self.slots.get_mut(&slot).expect("synced slot");
+        // A group that ended while an answer was out commits nothing.
+        let Some(s) = self.slots.get_mut(&slot).filter(|s| s.group.is_some()) else {
+            return Ok(());
+        };
         let claims = std::mem::take(&mut s.claims);
-        let group = s.group.as_mut().expect("a group to commit");
+        let group = s.group.as_mut().expect("checked above");
         let epoch = group.epoch();
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
         // A group started here is committed even alone, so the server
@@ -5433,12 +5450,26 @@ impl Engine {
             Err(EncryptionError::NoEpochKey(e)) if e > group.epoch() => Err(true),
             // The server accepted it at the group's epoch then; a commit
             // ordered after it has since moved this device on.
-            Err(EncryptionError::StaleEpoch(_)) => group.open(&m.envelope).map_err(|_| false),
+            Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
+                Ok(o) if sent_by_listed_device(self.community.as_ref(), &o) => Ok(o),
+                _ => Err(false),
+            },
             Err(_) => Err(false),
-        };
+        }
+        // Sealed in another channel of the same group: the server moved it.
+        .and_then(|opened| {
+            if opened.channel == channel {
+                Ok(opened)
+            } else {
+                Err(false)
+            }
+        });
         match opened {
             Ok(opened) => {
                 ch.seen.insert(m.id);
+                if !ch.opened.insert(opened.body_id) {
+                    return;
+                }
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
@@ -5570,6 +5601,7 @@ impl Engine {
         else {
             return (false, !messages.is_empty());
         };
+        let community = self.community.as_ref();
         let ch = self.channels.entry(channel).or_default();
         let mut unopened = false;
         // Opened texts and pin lists, shown once the page is read.
@@ -5590,7 +5622,10 @@ impl Engine {
             if m.control {
                 // A request made while no reader was online waits here
                 // for one to come.
-                if let Ok(o) = group.open(&m.envelope) {
+                if let Ok(o) = group.open(&m.envelope)
+                    && o.channel == channel
+                    && sent_by_listed_device(community, &o)
+                {
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(r)) => {
                             if self.now.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH {
@@ -5609,6 +5644,10 @@ impl Engine {
                 continue;
             }
             let o = match group.open(&m.envelope) {
+                // Sealed in another channel of the same group: the server
+                // moved it.
+                Ok(o) if o.channel != channel => continue,
+                Ok(o) if !sent_by_listed_device(community, &o) => continue,
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
@@ -5628,6 +5667,9 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
+            if !ch.opened.insert(o.body_id) {
+                continue;
+            }
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
@@ -5774,6 +5816,17 @@ impl Engine {
         });
         true
     }
+}
+
+/// Whether `opened` came from a device its sender's document, as the log
+/// holds it, lists unrevoked: what a stored message opened without the
+/// group's member list must show, so a device its owner revoked (lost or
+/// stolen) speaks for them no more. A sender no longer a member is taken
+/// as the message says: the log keeps no document of theirs.
+fn sent_by_listed_device(community: Option<&Community>, opened: &Opened) -> bool {
+    community
+        .and_then(|c| c.members.get(&opened.identity))
+        .is_none_or(|m| m.identity.document().device(&opened.device).is_ok())
 }
 
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {

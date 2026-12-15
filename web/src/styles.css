@@ -2223,6 +2223,46 @@ label.inline {
   margin: 0;
 }
 
+/* Verifying contacts */
+.verified {
+  display: inline-flex;
+  vertical-align: -2px;
+  margin-left: 0.3rem;
+  color: var(--accent-strong);
+}
+
+.safety-number {
+  display: grid;
+  gap: 0.2rem;
+  justify-items: center;
+  margin: 0;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 1.05rem;
+  letter-spacing: 0.04em;
+  user-select: all;
+}
+
+.scanner {
+  display: block;
+  width: min(18rem, 100%);
+  margin: 0 auto;
+  border-radius: var(--radius);
+  background: #000;
+}
+
+/* Under a direct conversation's messages, like the server's warnings. */
+.banner.key-change {
+  margin: 0 1.25rem 0.5rem;
+  border: 0;
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  font-size: 0.85rem;
+}
+
+.banner.key-change span {
+  flex: 1 1 260px;
+}
+
 /* Threads, pins and forum channels. */
 .channel-header .count {
   font-size: 0.7rem;

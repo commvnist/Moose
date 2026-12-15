@@ -113,6 +113,7 @@ impl Log {
             Change::Join(pb::Join {
                 invite_code: code,
                 identity_document: Some(person.document()),
+                ..Default::default()
             }),
         );
     }
@@ -2109,6 +2110,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             Change::Join(pb::Join {
                 invite_code: code(p),
                 identity_document: Some(p.document()),
+                ..Default::default()
             }),
         );
     }
@@ -3428,4 +3430,193 @@ fn a_commit_with_a_path_after_an_add_without_one_reaches_the_added_device() {
         assert_eq!(group.head(), Some(readers.head));
         assert_eq!(body(&group.open(&sealed).unwrap()), "after");
     }
+}
+
+/// MLS's variable-length size prefix (RFC 9420, section 2.1.2).
+fn mls_size(n: usize) -> Vec<u8> {
+    match n {
+        0..=0x3f => vec![n as u8],
+        0x40..=0x3fff => (0x4000 | n as u16).to_be_bytes().to_vec(),
+        _ => (0x8000_0000 | n as u32).to_be_bytes().to_vec(),
+    }
+}
+
+/// `person`'s device's key package with its init key replaced by
+/// `init_key`, signed again by the device so it validates.
+fn key_package_with_init_key(person: &Person, init_key: &[u8]) -> Vec<u8> {
+    let package = person.device().key_package().unwrap();
+    // MLSMessage: version and wire format, then KeyPackageTBS, then the
+    // Ed25519 signature (size prefix 0x4040, 64 bytes).
+    let (header, rest) = package.split_at(4);
+    let (tbs, signature) = rest.split_at(rest.len() - 66);
+    assert_eq!(&signature[..2], &[0x40, 0x40]);
+    // KeyPackageTBS: version and ciphersuite, then the init key.
+    let old_len = HPKE_PUBLIC_KEY_BYTES;
+    assert_eq!(&tbs[4..6], mls_size(old_len).as_slice());
+    let mut forged = tbs[..4].to_vec();
+    forged.extend(mls_size(init_key.len()));
+    forged.extend_from_slice(init_key);
+    forged.extend_from_slice(&tbs[6 + old_len..]);
+    let label = b"MLS 1.0 KeyPackageTBS";
+    let mut content = mls_size(label.len());
+    content.extend_from_slice(label);
+    content.extend(mls_size(forged.len()));
+    content.extend_from_slice(&forged);
+    let signature = SigningKey::from_seed(&person.device_seed).sign_raw(&content);
+    let mut out = header.to_vec();
+    out.extend(forged);
+    out.extend(mls_size(signature.len()));
+    out.extend_from_slice(&signature);
+    out
+}
+
+#[test]
+fn a_key_package_whose_init_key_is_not_the_suites_length_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let device = owner.device();
+    // The forged package is well formed: with a full-length key it adds.
+    let good = key_package_with_init_key(&bob, &[7; HPKE_PUBLIC_KEY_BYTES]);
+    assert!(key_package_ref(&good).is_some());
+    for (start, short) in [vec![7; 32], vec![7; HPKE_PUBLIC_KEY_BYTES - 1]]
+        .into_iter()
+        .enumerate()
+    {
+        let package = key_package_with_init_key(&bob, &short);
+        assert_eq!(key_package_ref(&package), None);
+        let mut group = device
+            .create_group(channel, start as u64, readers.head)
+            .unwrap();
+        let added = device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+            .unwrap();
+        assert!(added.is_none(), "no device added");
+    }
+}
+
+/// `content` signed as MLS's SignWithLabel does (RFC 9420, section 5.1.2).
+fn sign_with_label(person: &Person, label: &[u8], content: &[u8]) -> Vec<u8> {
+    let mut signed = mls_size(label.len());
+    signed.extend_from_slice(label);
+    signed.extend(mls_size(content.len()));
+    signed.extend_from_slice(content);
+    let signature = SigningKey::from_seed(&person.device_seed).sign_raw(&signed);
+    let mut out = mls_size(signature.len());
+    out.extend_from_slice(&signature);
+    out
+}
+
+/// `person`'s device's key package with its leaf node's encryption key
+/// replaced by `key`, the leaf and the package signed again by the device
+/// so both validate.
+fn key_package_with_leaf_key(person: &Person, key: &[u8]) -> KeyPackage {
+    let package = person.device().key_package().unwrap();
+    let (header, rest) = package.split_at(4);
+    let tbs = &rest[..rest.len() - 66];
+    // KeyPackageTBS: version, ciphersuite, the init key, the leaf node,
+    // then the package's extensions (none).
+    let leaf_at = 6 + HPKE_PUBLIC_KEY_BYTES;
+    assert_eq!(tbs.last(), Some(&0));
+    let leaf = &tbs[leaf_at..tbs.len() - 1];
+    // LeafNode: its TBS (the encryption key first) and its signature.
+    let leaf_tbs = &leaf[..leaf.len() - 66];
+    assert_eq!(&leaf_tbs[..2], mls_size(HPKE_PUBLIC_KEY_BYTES).as_slice());
+    let mut forged_leaf = mls_size(key.len());
+    forged_leaf.extend_from_slice(key);
+    forged_leaf.extend_from_slice(&leaf_tbs[2 + HPKE_PUBLIC_KEY_BYTES..]);
+    let signature = sign_with_label(person, b"MLS 1.0 LeafNodeTBS", &forged_leaf);
+    forged_leaf.extend(signature);
+    let mut forged = tbs[..leaf_at].to_vec();
+    forged.extend(forged_leaf);
+    forged.push(0);
+    let signature = sign_with_label(person, b"MLS 1.0 KeyPackageTBS", &forged);
+    let mut bytes = header.to_vec();
+    bytes.extend(forged);
+    bytes.extend(signature);
+    let MlsMessageBodyIn::KeyPackage(package) = MlsMessageIn::tls_deserialize_exact(&bytes)
+        .unwrap()
+        .extract()
+    else {
+        unreachable!()
+    };
+    package
+        .validate(Provider::default().crypto(), ProtocolVersion::Mls10)
+        .unwrap()
+}
+
+#[test]
+fn a_tree_holding_a_key_not_of_the_suites_length_is_refused_by_joiners_and_members() {
+    let (owner, carol, bob, mallory) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&carol, &bob, &mallory] {
+        log.admit(&owner, person);
+    }
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut group, mut joined) = group_of(&owner, &[&carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let epoch = carol_group.epoch();
+
+    // A member's device past this check adds Mallory's device with a
+    // short leaf key, beside Bob's honest one, as `reconcile` would.
+    let bob_device = bob.device();
+    let MlsMessageBodyIn::KeyPackage(bobs) =
+        MlsMessageIn::tls_deserialize_exact(bob_device.key_package().unwrap())
+            .unwrap()
+            .extract()
+    else {
+        unreachable!()
+    };
+    let bobs = bobs
+        .validate(owner_device.provider.crypto(), ProtocolVersion::Mls10)
+        .unwrap();
+    let mallorys = key_package_with_leaf_key(&mallory, &[7; 32]);
+    group.mls.set_aad(head_aad(readers.head));
+    let bundle = group
+        .mls
+        .commit_builder()
+        .consume_proposal_store(false)
+        .propose_adds(vec![mallorys, bobs])
+        .load_psks(owner_device.provider.storage())
+        .unwrap()
+        .build(
+            owner_device.provider.rand(),
+            owner_device.provider.crypto(),
+            &DeviceSigner(&owner_device.key),
+            |_| true,
+        )
+        .unwrap()
+        .stage_commit(&owner_device.provider)
+        .unwrap();
+    let (commit, welcome, _) = bundle.into_messages();
+    let tree = group
+        .mls
+        .pending_commit()
+        .unwrap()
+        .export_ratchet_tree(
+            owner_device.provider.crypto(),
+            group.mls.export_ratchet_tree(),
+        )
+        .unwrap()
+        .unwrap();
+    let (commit, welcome) = (
+        commit.to_bytes().unwrap(),
+        welcome.unwrap().to_bytes().unwrap(),
+    );
+    let tree = openmls::prelude::tls_codec::Serialize::tls_serialize_detached(&tree).unwrap();
+
+    // A member refuses the commit...
+    assert_eq!(
+        carol_device.process_commit(&mut carol_group, &commit, |_| Ok(readers.clone())),
+        Err(EncryptionError::Malformed)
+    );
+    assert_eq!(carol_group.epoch(), epoch);
+    // ...and a joiner the welcome with its tree.
+    let refused = bob_device.join_at(&welcome, &tree, commit_head_hint(&commit), |_| {
+        Ok(readers.clone())
+    });
+    assert_eq!(refused.err(), Some(EncryptionError::Malformed));
 }

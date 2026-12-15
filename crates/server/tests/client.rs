@@ -112,6 +112,9 @@ struct Double {
     /// Commits to channel groups are held back rather than sent, until
     /// the test sends them.
     hold_commits: bool,
+    /// Key package claims are held back rather than sent, until the test
+    /// sends them.
+    hold_claims: bool,
     /// The requests held back.
     held: Vec<Vec<u8>>,
     /// New log entries are never announced.
@@ -119,6 +122,15 @@ struct Double {
     /// The texts and log entries the home relays from the hub arrive
     /// altered, as a home that tampers with them would pass them on.
     alter_relayed: bool,
+    /// Live messages in the first channel arrive labelled as the second's.
+    relabel: Option<(u64, u64)>,
+    /// Live texts, as the server sent them.
+    captured: std::cell::RefCell<Vec<pb::StoredMessage>>,
+    /// Stored messages added to every page of history.
+    page_extra: Vec<pb::StoredMessage>,
+    /// Texts the device sends are kept here rather than sent.
+    swallow_sends: bool,
+    swallowed: Vec<pb::SendMessage>,
     /// Sends and history requests lose their thread, pin-list and id
     /// fields on the way, as a server from before them ignores them.
     no_thread_index: bool,
@@ -142,7 +154,17 @@ impl Double {
                 pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
                 pb::event::Event::EntryAppended(_) if self.drop_entry_events => return None,
                 pb::event::Event::Message(m) if self.drop_control && m.control => return None,
-                pb::event::Event::Message(m) => m.server_time -= self.backdate_s,
+                pb::event::Event::Message(m) => {
+                    if !m.control {
+                        self.captured.borrow_mut().push(m.clone());
+                    }
+                    m.server_time -= self.backdate_s;
+                    if let Some((from, to)) = self.relabel
+                        && m.channel == from
+                    {
+                        m.channel = to;
+                    }
+                }
                 _ => {}
             },
             Some(Frame::Response(pb::Response {
@@ -165,6 +187,9 @@ impl Double {
                 }
                 Reply::Messages(page) if self.drop_control => {
                     page.messages.retain(|m| !m.control);
+                }
+                Reply::Messages(page) if !self.page_extra.is_empty() => {
+                    page.messages.extend(self.page_extra.iter().cloned());
                 }
                 _ => {}
             },
@@ -321,6 +346,11 @@ impl Peer {
                 }
             }
             match &decoded.request {
+                Some(Request::ClaimKeyPackage(_)) if self.double.hold_claims => {
+                    self.claims += 1;
+                    self.double.held.push(frame);
+                    continue;
+                }
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
                 Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
@@ -359,6 +389,10 @@ impl Peer {
                     self.double.entries_asked += 1;
                 }
                 Some(Request::SendMessage(m)) if m.control => self.double.sent_control += 1,
+                Some(Request::SendMessage(m)) if self.double.swallow_sends => {
+                    self.double.swallowed.push(m.clone());
+                    continue;
+                }
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
                     self.engine
@@ -463,6 +497,7 @@ impl Peer {
     async fn release_held(&mut self) {
         self.double.hold_entries = false;
         self.double.hold_commits = false;
+        self.double.hold_claims = false;
         for frame in std::mem::take(&mut self.double.held) {
             self.socket
                 .send(WsMessage::Binary(frame.into()))
@@ -5495,6 +5530,296 @@ async fn round_trips_favouring_another_server_for_a_day_move_the_conversation_th
         panic!("the last entry is {entry:?}");
     };
     assert_eq!(m.reason, pb::MoveReason::Placement as i32);
+}
+
+#[tokio::test]
+async fn a_text_the_server_moves_to_another_channel_or_sends_again_is_shown_once_where_sealed() {
+    let (server, _owner, mut owner_peer, general, random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    let shown = |peer: &Peer, body: &str| -> Vec<u64> {
+        peer.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Message(m) if m.text == body => Some(m.channel),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Live, moved from #random to #general, which share a group.
+    bob_peer.double.relabel = Some((random, general));
+    owner_peer.send(random, "moved").await;
+    bob_peer.run_for(Duration::from_secs(2)).await;
+    assert_eq!(shown(&bob_peer, "moved"), Vec::<u64>::new());
+    bob_peer.double.relabel = None;
+
+    // Live, sent again under another id.
+    owner_peer.send(random, "once").await;
+    bob_peer.text(random, "once").await;
+    let stored = bob_peer
+        .double
+        .captured
+        .borrow()
+        .iter()
+        .find(|m| m.channel == random)
+        .cloned()
+        .unwrap();
+    // An unknown field added to the envelope's framing, outside its
+    // encryption, makes it other bytes.
+    let reframed = |envelope: &mut Vec<u8>| envelope.extend_from_slice(&[0x78, 0x01]);
+    let mut again = bob_peer.double.captured.borrow().last().cloned().unwrap();
+    again.id += 1_000_000;
+    reframed(&mut again.envelope);
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event {
+            event: Some(pb::event::Event::Message(again.clone())),
+        })),
+        space: 0,
+    };
+    bob_peer
+        .engine
+        .receive(&frame.encode_to_vec(), now_ms())
+        .unwrap();
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    assert_eq!(shown(&bob_peer, "once"), Vec::<u64>::new());
+
+    // In history, as a restored engine loads it again: every page
+    // carries "moved" under another id, so #general's page holds it as
+    // #general's, and #random's twice.
+    let mut moved = stored;
+    moved.id += 2_000_000;
+    reframed(&mut moved.envelope);
+    let double = Double {
+        page_extra: vec![moved],
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, 0, double).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.text(random, "moved").await;
+        bob_peer.text(random, "once").await;
+    })
+    .await;
+    bob_peer.run_for(Duration::from_secs(2)).await;
+    assert_eq!(shown(&bob_peer, "moved"), Vec::<u64>::new());
+    assert_eq!(shown(&bob_peer, "once"), Vec::<u64>::new());
+}
+
+#[tokio::test]
+async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    // #random is closed to Carol, so it has a group apart from #general's.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    drop(carol_peer);
+    let overwrite_on_carol = |deny: u64| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(random)),
+            subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
+            allow: 0,
+            deny,
+        })
+    };
+    let mut admin = Client::login(&server, &owner).await.0;
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let entry = admin.entry(&owner.identity, overwrite_on_carol(view)).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.send(random, "apart").await;
+
+    // Dave joins: the owner claims his key package for both groups, and
+    // the claims wait while #random opens to Carol again, so its readers
+    // are #general's and its group ends, merged into #general's.
+    owner_peer.double.hold_claims = true;
+    let dave = Person::new();
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    alongside(&mut dave_peer, owner_peer.until_held()).await;
+    let entry = admin.entry(&owner.identity, overwrite_on_carol(0)).await;
+    let sequence = admin.submit(entry).await.unwrap().sequence;
+    owner_peer.at_head(sequence).await;
+    owner_peer.release_held().await;
+    alongside(&mut owner_peer, async {
+        dave_peer.ready(general).await;
+        dave_peer.ready(random).await;
+    })
+    .await;
+    owner_peer.send(random, "together").await;
+    alongside(&mut owner_peer, dave_peer.text(random, "together")).await;
+}
+
+#[tokio::test]
+async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let mut phone = Peer::connect(
+        &server,
+        keys_for(&alice, &phone_key, document),
+        Intent::SignIn,
+    )
+    .await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.ready(general)),
+    )
+    .await;
+    laptop
+        .engine
+        .send_text(general, "from the laptop", now_ms());
+    alongside(&mut laptop, owner_peer.text(general, "from the laptop")).await;
+
+    // The phone is lost: whoever holds it seals a text at the epoch it
+    // still holds, and the server keeps it for history.
+    phone.double.swallow_sends = true;
+    phone
+        .engine
+        .send_text(general, "from the lost phone", now_ms());
+    phone.run_for(Duration::from_secs(1)).await;
+    let sealed = phone.double.swallowed.pop().unwrap();
+    drop(phone);
+
+    // Alice revokes it.
+    let mut admin = Client::login(&server, &alice).await.0;
+    let entry = admin
+        .entry(
+            &alice.identity,
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(alice.document(3, vec![phone_key.public()])),
+            }),
+        )
+        .await;
+    let sequence = admin.submit(entry).await.unwrap().sequence;
+    owner_peer.at_head(sequence).await;
+
+    let stored = pb::StoredMessage {
+        id: 1_000_000,
+        channel: general,
+        sender_device: phone_key.public().to_vec(),
+        epoch: sealed.epoch,
+        envelope: sealed.envelope,
+        server_time: now_ms() / 1000,
+        control: false,
+        ..Default::default()
+    };
+    let double = Double {
+        page_extra: vec![stored],
+        ..Double::default()
+    };
+    let mut owner_peer = reconnect(&server, owner_peer, 0, double).await;
+    owner_peer.text(general, "from the laptop").await;
+    owner_peer.run_for(Duration::from_secs(2)).await;
+    assert!(
+        !owner_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "from the lost phone"))
+    );
+}
+
+/// The Joins and CreateInvites an app writes, from every entry in the log.
+fn invites_and_joins(entries: &[Signed]) -> (Vec<pb::CreateInvite>, Vec<pb::Join>) {
+    let (mut invites, mut joins) = (Vec::new(), Vec::new());
+    for e in entries {
+        match comvoip_core::community::open_entry(e).unwrap().0.change {
+            Some(Change::CreateInvite(i)) => invites.push(i),
+            Some(Change::Join(j)) => joins.push(j),
+            _ => {}
+        }
+    }
+    (invites, joins)
+}
+
+#[tokio::test]
+async fn an_app_writes_invites_and_joins_that_released_apps_replay_whatever_its_codes_form() {
+    // Released apps refuse an invite with a code key and a Join proving
+    // a code, so the app writes neither, even given a code of the form
+    // made for code keys.
+    let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
+    let owner = Person::new();
+    let code = comvoip_core::community::new_invite_code();
+    let intent = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: code.clone(),
+    };
+    let mut owner_peer = Peer::of(&server, &owner, intent).await;
+    owner_peer
+        .until(|e| matches!(e, Event::ChannelReady { .. }))
+        .await;
+    let general = owner_peer.channel("general");
+
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(
+        &server,
+        &bob,
+        Intent::Join {
+            invite_code: code.clone(),
+        },
+    )
+    .await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+
+    let entries = Client::login(&server, &owner)
+        .await
+        .0
+        .entries()
+        .await
+        .unwrap();
+    let (invites, joins) = invites_and_joins(&entries);
+    assert_eq!((invites.len(), joins.len()), (1, 1));
+    assert!(invites[0].code_key.is_empty());
+    assert!(joins[0].code_proof.is_empty() && joins[0].invite_code == code);
+}
+
+#[tokio::test]
+async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in_the_log() {
+    use comvoip_core::community::{invite_code_key, invite_proof, new_invite_code};
+    let (server, owner, mut client) = founded().await;
+    let code = new_invite_code();
+    let keyed = Change::CreateInvite(pb::CreateInvite {
+        code_key: invite_code_key(&code).public().to_vec(),
+        ..match invite(&code) {
+            Change::CreateInvite(i) => i,
+            _ => unreachable!(),
+        }
+    });
+    let entry = client.entry(&owner.identity, keyed).await;
+    client.submit(entry).await.unwrap();
+
+    let bob = Person::new();
+    let (mut bobs, _) = Client::login(&server, &bob).await;
+    let head = bobs.head().await;
+    let proven = Change::Join(pb::Join {
+        code_proof: invite_proof(
+            &code,
+            &head.root_hash.as_slice().try_into().unwrap(),
+            &bob.id(),
+            &head.hash.as_slice().try_into().unwrap(),
+        ),
+        code_hash: invite_code_hash(&code).to_vec(),
+        identity_document: Some(bob.document(1, vec![])),
+        ..Default::default()
+    });
+    let entry = bobs.entry(&bob.identity, proven).await;
+    bobs.submit(entry).await.unwrap();
+
+    let entries = client.entries().await.unwrap();
+    let (_, joins) = invites_and_joins(&entries);
+    assert_eq!(joins.len(), 1);
+    assert!(joins[0].invite_code.is_empty() && !joins[0].code_proof.is_empty());
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.body.windows(code.len()).any(|w| w == code.as_slice()))
+    );
 }
 
 // -- Threads, pins and forums -------------------------------------------------

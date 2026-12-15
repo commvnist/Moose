@@ -148,46 +148,101 @@ pub async fn signed_by(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Host, Failure> {
-    let malformed =
-        || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
-    let value = headers
-        .get(HEADER)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(malformed)?;
-    let mut parts = value.split(' ');
-    let (Some(from), Some(time), Some(signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(malformed());
-    };
-    let from = Host::parse(from).map_err(|_| malformed())?;
-    let time: u64 = time.parse().map_err(|_| malformed())?;
-    let signature = B64.decode(signature).map_err(|_| malformed())?;
-    if time.abs_diff(now_seconds()) > SIGNED_WITHIN {
-        return Err(clock("a peer request more than 5 minutes from now"));
+    let header = PeerHeader::read(headers)?;
+    header.verify(app, method, path, body).await
+}
+
+/// A request's `ComVOIP-Peer` header, read, and signed within
+/// `SIGNED_WITHIN` of now: who says they sent the request, which only
+/// [`PeerHeader::verify`] confirms, over its body.
+pub struct PeerHeader {
+    from: Host,
+    time: u64,
+    signature: Vec<u8>,
+}
+
+impl PeerHeader {
+    pub fn read(headers: &HeaderMap) -> Result<PeerHeader, Failure> {
+        let malformed =
+            || Failure::bad_request("A server's request carried no valid ComVOIP-Peer header.");
+        let value = headers
+            .get(HEADER)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(malformed)?;
+        let mut parts = value.split(' ');
+        let (Some(from), Some(time), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(malformed());
+        };
+        let from = Host::parse(from).map_err(|_| malformed())?;
+        let time: u64 = time.parse().map_err(|_| malformed())?;
+        let signature = B64.decode(signature).map_err(|_| malformed())?;
+        if time.abs_diff(now_seconds()) > SIGNED_WITHIN {
+            return Err(clock("a peer request more than 5 minutes from now"));
+        }
+        Ok(PeerHeader {
+            from,
+            time,
+            signature,
+        })
     }
-    let signed = pb::Signed {
-        body: request_body(&from, &app.config.domain, method, path, body, time),
-        signature,
-    };
-    let verifies = |key: PublicKey| key.verify(Purpose::PeerRequest, &signed).is_ok();
-    let key = app
-        .peers
-        .key(&from, false)
-        .await
-        .map_err(|e| unknown(&e.to_string()))?;
-    if !verifies(key) {
-        // Its key may have changed since its card was read.
-        let again = app
+
+    /// The server the header names, not yet verified.
+    pub fn from(&self) -> &Host {
+        &self.from
+    }
+
+    /// Refuses a header naming a server whose card can't be read, before
+    /// its body is: the card is read, or found cached, for the signature
+    /// anyway.
+    pub async fn sender_known(&self, app: &App) -> Result<(), Failure> {
+        app.peers
+            .key(&self.from, false)
+            .await
+            .map(|_| ())
+            .map_err(|e| unknown(&e.to_string()))
+    }
+
+    /// The server that signed `method`, `path` and `body` with this
+    /// header (check 3).
+    pub async fn verify(
+        &self,
+        app: &App,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Host, Failure> {
+        let signed = pb::Signed {
+            body: request_body(
+                &self.from,
+                &app.config.domain,
+                method,
+                path,
+                body,
+                self.time,
+            ),
+            signature: self.signature.clone(),
+        };
+        let verifies = |key: PublicKey| key.verify(Purpose::PeerRequest, &signed).is_ok();
+        let key = app
             .peers
-            .key(&from, true)
+            .key(&self.from, false)
             .await
             .map_err(|e| unknown(&e.to_string()))?;
-        if !verifies(again) {
-            return Err(unknown("a peer request its sender's key didn't sign"));
+        if !verifies(key) {
+            // Its key may have changed since its card was read.
+            let again = app
+                .peers
+                .key(&self.from, true)
+                .await
+                .map_err(|e| unknown(&e.to_string()))?;
+            if !verifies(again) {
+                return Err(unknown("a peer request its sender's key didn't sign"));
+            }
         }
+        Ok(self.from.clone())
     }
-    Ok(from)
 }
 
 /// The space `space` if it is here and its log names `peer` in a role

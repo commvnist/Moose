@@ -67,6 +67,18 @@ impl Http {
         .await
     }
 
+    /// As [`Http::post_item`], as a trusted proxy forwards it for `from`.
+    async fn post_item_from(&self, name: &str, item: &Signed, from: &str) -> Reply {
+        let body = json!({ "item": B64.encode(item.encode_to_vec()) });
+        self.send(
+            self.client
+                .post(self.url(&format!("/v1/inbox/{name}")))
+                .header("x-forwarded-for", from)
+                .json(&body),
+        )
+        .await
+    }
+
     async fn get(&self, path: &str, token: &str) -> Reply {
         self.send(self.client.get(self.url(path)).bearer_auth(token))
             .await
@@ -628,6 +640,55 @@ async fn a_sender_and_a_network_post_only_so_often() {
     }
     let reply = http.post_item("bob", &request(&carol, &bob, 29)).await;
     assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
+}
+
+#[tokio::test]
+async fn one_ipv6_site_shares_a_limit_and_one_site_cannot_keep_strangers_out() {
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    let bob = Person::new();
+    home(&server, &bob, "bob").await;
+    let http = Http::new(&server);
+    // Every /64 of one /56 spends the same 60 an hour. Items for someone
+    // else are refused, but still count.
+    let stranger = Person::new();
+    for n in 0..60 {
+        let from = format!("2001:db8:1:2{n:02x}::1");
+        let reply = http
+            .post_item_from("bob", &request(&Person::new(), &stranger, 1), &from)
+            .await;
+        assert_eq!(reply.status, 403, "{from}");
+    }
+    let reply = http
+        .post_item_from(
+            "bob",
+            &request(&Person::new(), &bob, 1),
+            "2001:db8:1:2ff::1",
+        )
+        .await;
+    assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
+    // Strangers from one site bring one inbox only that site's share of
+    // new items an hour, so a genuine stranger from elsewhere still gets in.
+    let share = comvoip_server::inbox::STRANGER_ITEMS_PER_SITE_PER_HOUR as usize;
+    let mut landed = 0;
+    for _ in 0..60 {
+        let reply = http
+            .post_item_from("bob", &request(&Person::new(), &bob, 1), "198.51.100.7")
+            .await;
+        match reply.status {
+            204 => landed += 1,
+            _ => assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED")),
+        }
+    }
+    assert_eq!(landed, share, "new items from strangers at one site");
+    let reply = http
+        .post_item_from("bob", &request(&Person::new(), &bob, 1), "203.0.113.9")
+        .await;
+    assert_eq!(
+        reply.status, 204,
+        "a stranger from elsewhere: {:?}",
+        reply.body
+    );
 }
 
 #[tokio::test]

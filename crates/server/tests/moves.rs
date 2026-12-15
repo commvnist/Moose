@@ -64,6 +64,7 @@ async fn conversation_with(a: &TestServer, bob: Person) -> Conversation {
     let joined = Change::Join(pb::Join {
         invite_code: b"for-bob".to_vec(),
         identity_document: Some(bob.document_at("bob@b.example", 1)),
+        ..Default::default()
     });
     let entry = at_a_bob.entry(&bob.identity, joined).await;
     at_a_bob.submit(entry).await.unwrap();
@@ -573,6 +574,84 @@ async fn a_copy_past_the_servers_bounds_is_refused() {
     assert_eq!((copies, kept), (0, 0));
 }
 
+/// A copy whose log, within the entries a copy may have, is larger than
+/// a copier holds in memory: refused, with why, before any of it is kept.
+#[tokio::test]
+async fn a_copy_whose_log_is_too_many_bytes_is_refused() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    // About 70 MB of entries, each near the largest an entry may be:
+    // invites padded with a field no reader knows.
+    let (head, hash): (i64, Vec<u8>) = sqlx::query_as(
+        "SELECT sequence, hash FROM governance_log WHERE space = $1 ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(chat.space as i64)
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    let mut previous: [u8; 32] = hash.try_into().unwrap();
+    let padding = 16_000usize;
+    let mut unknown_field = vec![0xc2, 0x3e]; // field 1000, length-delimited
+    unknown_field.extend([0x80 | (padding & 0x7f) as u8, (padding >> 7) as u8]);
+    unknown_field.resize(unknown_field.len() + padding, 7);
+    let mut sequence = head;
+    for _ in 0..9 {
+        let (mut sequences, mut hashes, mut entries) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..500 {
+            sequence += 1;
+            let entry = pb::CommunityEntry {
+                sequence: sequence as u64,
+                previous_hash: previous.to_vec(),
+                author: chat.alice.identity.public().to_vec(),
+                created_at: now(),
+                change: Some(invite(&sequence.to_be_bytes())),
+            };
+            let mut body = entry.encode_to_vec();
+            body.extend_from_slice(&unknown_field);
+            assert!(body.len() <= comvoip_core::community::MAX_ENTRY_BYTES);
+            let signed = chat.alice.identity.sign(Purpose::CommunityEntry, body);
+            previous = entry_hash(&signed);
+            sequences.push(sequence);
+            hashes.push(previous.to_vec());
+            entries.push(signed.encode_to_vec());
+        }
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry)
+             SELECT $1, * FROM unnest($2::bigint[], $3::bytea[], $4::bytea[])",
+        )
+        .bind(chat.space as i64)
+        .bind(sequences)
+        .bind(hashes)
+        .bind(entries)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let started = Instant::now();
+    let refused = loop {
+        match ask_move(&mut at_b_bob, A, chat.space, &chat.root).await {
+            Ok(state) => assert_ne!(state.state, pb::move_state::State::Ready as i32),
+            Err(e) => break e,
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the copy wasn't refused within 60 seconds"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        refused.message.contains("larger than this server takes"),
+        "{refused:?}"
+    );
+    let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(copies, 0);
+}
+
 /// A copy answered for as complete whose old hub then stops answering is
 /// kept, in case the move it let through names it, and is dropped once
 /// the old hub, which deletes its own copy a week after a move, has had a
@@ -802,6 +881,7 @@ async fn join_community(server: &TestServer, person: &Person, address: &str, cod
     let joined = Change::Join(pb::Join {
         invite_code: code.to_vec(),
         identity_document: Some(person.document_at(address, 1)),
+        ..Default::default()
     });
     let entry = client.entry(&person.identity, joined).await;
     client.submit(entry).await.unwrap();
@@ -1061,4 +1141,84 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
         .await
         .unwrap();
     assert_eq!(files, [(other as i64, Some(100))]);
+}
+
+/// A hub serving message ids past what this server gives out: the copy
+/// is refused, so the new server's shared message id sequence stays
+/// usable for every conversation it serves and exact as a number in
+/// browsers. Past it are ids near the top of the bigint range, ids more
+/// than 2^32 past the server's last, and ids past 2^52 however near the
+/// server's last.
+#[tokio::test]
+async fn a_copy_whose_message_ids_are_past_what_the_server_gives_out_is_refused() {
+    for (sequence_at, first_id) in [
+        (None, i64::MAX - 2),
+        (None, 1 << 35),
+        (Some((1i64 << 52) - 1000), 1 << 52),
+    ] {
+        let all = servers(&[A, B]).await;
+        let (a, b) = (&all[0], &all[1]);
+        if let Some(last) = sequence_at {
+            sqlx::query("SELECT setval('messages_id_seq', $1)")
+                .bind(last)
+                .execute(&b.pool)
+                .await
+                .unwrap();
+        }
+        let chat = conversation(a).await;
+        stored_traffic(a, chat.space, first_id, 7).await;
+        let mut at_b_bob = bob_at_home(b, &chat).await;
+        let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+            .await
+            .unwrap();
+        assert_ne!(asked.state, pb::move_state::State::Ready as i32);
+        // Given up: the copy is dropped rather than kept complete.
+        let started = Instant::now();
+        loop {
+            let kept: Option<bool> =
+                sqlx::query_scalar("SELECT copied_at IS NOT NULL FROM spaces WHERE id = $1")
+                    .bind(asked.space as i64)
+                    .fetch_optional(&b.pool)
+                    .await
+                    .unwrap();
+            match kept {
+                None => break,
+                Some(complete) => assert!(
+                    !complete,
+                    "a copy with ids from {first_id} was taken as complete"
+                ),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "a copy with ids from {first_id} wasn't dropped within 30 seconds"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let next: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap();
+        assert!(next < first_id, "b's message ids jumped to {next}");
+    }
+}
+
+/// While every copy place is taken, a member asking for a copy is refused
+/// before the hub's log is read: here a hub that can't be reached, which
+/// a read would report instead.
+#[tokio::test]
+async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let _places = b
+        .app
+        .copies
+        .clone()
+        .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
+        .unwrap();
+    let refused = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited, "{refused:?}");
 }
