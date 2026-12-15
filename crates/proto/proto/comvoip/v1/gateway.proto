@@ -430,7 +430,7 @@ message SendMessage {
   Wake wake = 20;
 }
 
-// The mentions a message's text names (design 0003). Identities and roles
+// The mentions a message's text names (design 0011). Identities and roles
 // that can't read the channel are ignored; roles that aren't mentionable,
 // and `everyone`, count only when the sender has Mention @everyone there.
 message Wake {

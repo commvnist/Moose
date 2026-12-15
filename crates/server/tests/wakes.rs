@@ -1,4 +1,4 @@
-//! Waking devices for messages (design 0003): a device's `SetWake`, the
+//! Waking devices for messages (design 0011): a device's `SetWake`, the
 //! wakes a stored message makes from its mentions and the device's level,
 //! and their way to the device's home, which pushes; against real servers
 //! on real PostgreSQL (COMVOIP_TEST_DATABASE_URL) and a stand-in push

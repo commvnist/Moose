@@ -1,4 +1,4 @@
--- Content-free push (design 0003). This server's VAPID key, made on the
+-- Content-free push (design 0011). This server's VAPID key, made on the
 -- first start.
 CREATE TABLE push_vapid (
     id SMALLINT PRIMARY KEY CHECK (id = 1),

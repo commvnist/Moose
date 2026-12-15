@@ -1,6 +1,6 @@
 //! Content-free push: the home sends a Web Push (RFC 8030) to its
 //! account's devices when something should notify them while the app is
-//! closed. Record 0007 and design 0003 give the reasons.
+//! closed. Record 0011 and design 0011 give the reasons.
 //!
 //! A device stores its subscription here (`PUT /v1/push/subscription`),
 //! made with this server's VAPID key (`GET /v1/push/key`), and asks for a
@@ -694,7 +694,7 @@ pub async fn set_wake(
 
 /// After a message `session` sent in `community` was stored: queues a
 /// wake for each reader device with a wake here that isn't the sender's
-/// own nor connected to this process, as design 0003 says. Never fails:
+/// own nor connected to this process, as design 0011 says. Never fails:
 /// a wake is a hint, so a failure is logged.
 pub async fn after_message(
     app: &App,

@@ -2,7 +2,7 @@
 //! hex}>` names a member, `<@&{role id}>` a role, and `@everyone` and
 //! `@here` (whole words) their groups. The body is encrypted with the rest
 //! of the message; the server learns only the wake hints made here, so it
-//! can wake the devices of those named (design 0003). `@here` names who is
+//! can wake the devices of those named (design 0011). `@here` names who is
 //! online, whose devices need no waking, so it makes no hint.
 
 use comvoip_core::community::{Community, Id};

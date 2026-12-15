@@ -1108,7 +1108,7 @@ impl CommunityService {
     }
 
     /// Who a message from `sender` in `channel` mentions, by the wake
-    /// hints it carries (design 0003): the identities named, members of
+    /// hints it carries (design 0011): the identities named, members of
     /// the roles named that are mentionable or that `sender` may mention,
     /// and everyone when `sender` may mention @everyone there. Readers are
     /// not checked here; the caller wakes readers only. `None` for a
