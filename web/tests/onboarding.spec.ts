@@ -906,7 +906,7 @@ test.describe.serial("a community from its setup link", () => {
 
     // A reply names the message; the emoji shows for the owner, who never had it.
     await question.hover();
-    await question.getByRole("button", { name: "Reply" }).click();
+    await question.getByRole("button", { name: "Reply", exact: true }).click();
     await expect(erin.getByRole("status").getByText("Replying to")).toBeVisible();
     await send(erin, "me :wave:");
     const reply = log(owner).locator(".message", { has: owner.getByRole("img", { name: ":wave:" }) });
@@ -1291,7 +1291,8 @@ test.describe.serial("a community from its setup link", () => {
     await erin.reload();
     await expect(log(erin).getByText("for all the notes")).toBeVisible({ timeout: 30_000 });
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
-    await expect(erin.locator(".count")).toHaveCount(0);
+    // Unread counts are in the navigation; a pin count shows in the header.
+    await expect(erin.locator("nav .count")).toHaveCount(0);
     await ownerNav.getByRole("button", { name: "general", exact: true }).click();
   });
 

@@ -71,6 +71,12 @@ test("an edit an automod rule holds hides the message, and a reply quoting it, u
   expect(passed[0].held).toBeNull();
 });
 
+test("an edit leaves a forum post's title held by its rule", () => {
+  const post = message(1, ALICE, "body", { title: "rude title", held: "words", titleHeld: "words" });
+  const [shown] = fold([post, message(2, ALICE, "clean body", { edit: { target: 1 }, targetRef: "r1", held: null })], BOB);
+  expect(shown).toMatchObject({ text: "clean body", held: "words" });
+});
+
 test("text is formatted without any of it becoming markup or a hidden link", () => {
   expect(parse("**bold _and italic_** `<b>code</b>`")).toEqual([
     { t: "p", lines: [[{ t: "strong", c: ["bold ", { t: "em", c: ["and italic"] }] }, " ", { t: "code", text: "<b>code</b>" }]] },

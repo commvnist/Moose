@@ -91,7 +91,8 @@ export type Request =
   /// Manage Messages.
   | { op: "setPins"; channel: number; pins: ThreadRef[] }
   /// Adds this member's reaction `emoji` to message `target`, or takes it
-  /// away (`remove`).
+  /// away (`remove`). `thread`, here and in `edit`: the thread `target` is
+  /// in, whose pages then carry the reaction or edit.
   | {
       op: "react";
       channel: number;
@@ -101,6 +102,7 @@ export type Request =
       emoji: string;
       custom?: CustomEmoji;
       remove: boolean;
+      thread?: ThreadRef;
     }
   /// Replaces the text of this member's own message `target`.
   | {
@@ -112,6 +114,7 @@ export type Request =
       text: string;
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
+      thread?: ThreadRef;
     }
   /// Seals and uploads `file` for the channel; answers the upload's id at
   /// once, its progress showing in `uploads`.
@@ -345,6 +348,9 @@ export interface Report {
   /// A forum post's title; empty for none.
   title: string | null;
   text: string | null;
+  /// For a reported edit: the message it claims to change, by id and
+  /// `ref`.
+  edits: { id: number; ref: string } | null;
   problem: string | null;
 }
 
@@ -501,6 +507,9 @@ export interface ChatMessage {
   lastReplyAt?: number;
   /// The automod rule it matches: shown hidden until asked for.
   held?: string | null;
+  /// The automod rule its forum post title alone matches: an edit changes
+  /// only the body, so this holds whatever the edit says.
+  titleHeld?: string | null;
   /// How a reply, reaction or edit names this message (base64url); kept
   /// messages from before it was kept lack it.
   ref?: string;

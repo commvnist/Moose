@@ -1243,7 +1243,8 @@ function judgeHeld(k: Keeper) {
     list.forEach((m, i) => {
       if (judged.has(m)) return;
       const held = session.held(m.sender, m.channel, m.title ?? "", m.text) ?? null;
-      const next = held === m.held ? m : { ...m, held };
+      const titleHeld = m.title ? (session.held(m.sender, m.channel, m.title, "") ?? null) : undefined;
+      const next = held === m.held && titleHeld === m.titleHeld ? m : { ...m, held, ...(titleHeld !== undefined ? { titleHeld } : {}) };
       judged.add(next);
       list[i] = next;
     });
@@ -6059,8 +6060,9 @@ async function serve(request: Request): Promise<unknown> {
               emoji: request.emoji ?? [],
               previews: request.previews ?? [],
             };
+      const thread = request.thread ? { id: request.thread.id, hash: request.thread.hash } : null;
       target.screen.notice = null;
-      target.session.send_content(request.channel, JSON.stringify(message), Date.now());
+      target.session.send_content(request.channel, JSON.stringify({ ...message, thread }), Date.now());
       target.flush();
       push();
       return null;

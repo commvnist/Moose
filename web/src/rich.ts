@@ -25,7 +25,7 @@ export interface Shown {
   previews: LinkPreview[];
   edited: boolean;
   /// The automod rule its shown text matches, from its newest edit where
-  /// it has one: shown hidden until asked for.
+  /// it has one, or its title does: shown hidden until asked for.
   held: string | null;
   reactions: Reacted[];
   /// The message it replies to as now shown; `null` when that message
@@ -92,7 +92,8 @@ export function fold(list: ChatMessage[], me: string | undefined): Shown[] {
       emoji: now.emoji ?? [],
       previews: now.previews ?? [],
       edited: now !== m,
-      held: now.held ?? null,
+      // An edit changes only the body: a forum post's title stays judged.
+      held: now.held ?? (now !== m ? m.titleHeld : null) ?? null,
       reactions: [...(reactions.get(m.id) ?? new Map()).entries()].map(([key, r]) => ({
         key,
         emoji: r.emoji,

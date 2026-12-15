@@ -3642,6 +3642,7 @@ function Conversation({
           text: sent,
           emoji: named(sent, known),
           previews: previewsFor(sent),
+          ...(editing.message.thread ? { thread: editing.message.thread } : {}),
         });
       }
       setEditing(null);
@@ -3693,6 +3694,7 @@ function Conversation({
       emoji,
       ...(customEmoji ? { custom: customEmoji } : {}),
       remove,
+      ...(m.message.thread ? { thread: m.message.thread } : {}),
     });
   }
 
@@ -4363,6 +4365,7 @@ function ReportsDialog({
                 report={r}
                 channel={community.channels.find((c) => c.id === r.channel)?.name ?? "a deleted channel"}
                 sender={r.sender ? members.get(r.sender) : undefined}
+                edited={editedBy(r, screen)}
                 mayTimeout={mayTimeout}
                 onMember={onMember}
               />
@@ -4379,16 +4382,29 @@ function ReportsDialog({
   );
 }
 
+/// The message a reported edit changes, where this device has it and its
+/// sender sent the edit too (as `editsMessage` checks); null when it
+/// doesn't, undefined when the report isn't of an edit.
+function editedBy(r: Report, screen: Screen): ChatMessage | null | undefined {
+  if (!r.edits || r.sender === null) return undefined;
+  const { id, ref } = r.edits;
+  const list = [...(screen.messages[r.channel] ?? []), ...(screen.loaded[r.channel] ?? [])];
+  return list.find((m) => m.id === id && m.ref === ref && m.sender === r.sender && id < r.message) ?? null;
+}
+
 function ReportItem({
   report,
   channel,
   sender,
+  edited,
   mayTimeout,
   onMember,
 }: {
   report: Report;
   channel: string;
   sender: Member | undefined;
+  /// The message a reported edit changes: deleted with it.
+  edited: ChatMessage | null | undefined;
   mayTimeout: boolean;
   onMember: (id: string) => void;
 }) {
@@ -4408,6 +4424,13 @@ function ReportItem({
           <p>{report.text || "(files only)"}</p>
         </blockquote>
       )}
+      {edited !== undefined && (
+        <p className="muted">
+          {edited
+            ? "This is an edit: deleting it deletes the message it changed too."
+            : "This is an edit of a message not loaded on this device: deleting it leaves that message. Open the channel to delete it too."}
+        </p>
+      )}
       {report.comment && <p>“{report.comment}”</p>}
       <div className="row">
         {!report.problem && (
@@ -4416,6 +4439,7 @@ function ReportItem({
             onClick={() => {
               if (!confirm(`Delete this message from ${who} for everyone?`)) return;
               void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message });
+              if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id });
             }}
           >
             Delete message

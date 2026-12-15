@@ -1306,7 +1306,8 @@ impl Session {
     /// "edit", target, text, emoji?, previews?}`; `targetRef` (base64url)
     /// is the `ref` of the message replied to, reacted to or edited.
     /// Attachments are as send_message takes them, `thread` and `title` as
-    /// send_placed takes them (`thread` as `{id, hash}`); an emoji is
+    /// send_placed takes them (`thread` as `{id, hash}`; for a reaction or
+    /// edit, the thread of the message it names); an emoji is
     /// `{name, type, image}` and a preview `{url, title, description, site,
     /// imageType, image}`, bytes base64url. A message the engine refuses
     /// gets a failed event.
@@ -1342,9 +1343,8 @@ impl Session {
                 reply_ref: target_ref()?,
                 // The engine puts the profile key on as it seals.
                 profile_key: Vec::new(),
-                thread: thread.map_or(0, |t| t.id),
-                thread_hash: thread.map_or_else(Vec::new, |t| t.hash.to_vec()),
                 title: m["title"].as_str().unwrap_or_default().to_owned(),
+                ..Default::default()
             }),
             Some("reaction") => pb::content::Kind::Reaction(pb::Reaction {
                 target: target()?,
@@ -1368,6 +1368,7 @@ impl Session {
         self.engine.send_content(
             channel as Id,
             pb::Content { kind: Some(kind) },
+            thread,
             now_ms as u64,
         );
         Ok(())
@@ -1907,6 +1908,7 @@ fn event_json(event: &Event) -> Value {
                 "sentAt": r.reported.as_ref().map(|m| m.sent_at),
                 "title": r.reported.as_ref().map(|m| m.title.clone()),
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
+                "edits": r.reported.as_ref().and_then(|m| m.edits).map(|(id, r)| json!({"id": id, "ref": b64(&r)})),
                 "problem": r.problem,
             })).collect::<Vec<_>>(),
         }),

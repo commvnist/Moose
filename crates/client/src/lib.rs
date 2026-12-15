@@ -703,13 +703,21 @@ enum Outgoing {
 struct Queued {
     content: pb::Content,
     send_id: [u8; 16],
+    /// The thread it goes in: a text's own, sealed in it too, or for a
+    /// reaction or edit its message's, so the thread's pages carry it.
+    thread: Option<ThreadRef>,
 }
 
 impl Queued {
     fn new(content: pb::Content) -> Self {
+        Self::placed(content, None)
+    }
+
+    fn placed(content: pb::Content, thread: Option<ThreadRef>) -> Self {
         Self {
             content,
             send_id: comvoip_core::keys::random_bytes(),
+            thread,
         }
     }
 
@@ -737,15 +745,8 @@ impl Queued {
         said(&self.content)
     }
 
-    /// The thread a text replies in; none for a reaction or an edit.
     fn thread(&self) -> Option<ThreadRef> {
-        match &self.content.kind {
-            Some(pb::content::Kind::Text(t)) if t.thread != 0 => Some(ThreadRef {
-                id: t.thread,
-                hash: t.thread_hash.as_slice().try_into().ok()?,
-            }),
-            _ => None,
-        }
+        self.thread
     }
 
     /// A forum post's title; empty for anything else.
@@ -779,6 +780,10 @@ impl Queued {
     /// As [`Queued::saved`] kept it; one saved before `content` was kept
     /// is a text of its body and files.
     fn restored(q: pb::QueuedText, send_id: [u8; 16]) -> Self {
+        let thread = match <[u8; 32]>::try_from(q.thread_hash.as_slice()) {
+            Ok(hash) if q.thread != 0 => Some(ThreadRef { id: q.thread, hash }),
+            _ => None,
+        };
         let content = q.content.unwrap_or_else(|| pb::Content {
             kind: Some(pb::content::Kind::Text(pb::Text {
                 body: q.body,
@@ -789,7 +794,11 @@ impl Queued {
                 ..Default::default()
             })),
         });
-        Self { content, send_id }
+        Self {
+            content,
+            send_id,
+            thread,
+        }
     }
 }
 
@@ -2204,29 +2213,37 @@ impl Engine {
                 kind: Some(pb::content::Kind::Text(pb::Text {
                     body: text.to_owned(),
                     attachments,
-                    thread: thread.map_or(0, |t| t.id),
-                    thread_hash: thread.map_or_else(Vec::new, |t| t.hash.to_vec()),
                     title: title.to_owned(),
                     ..Default::default()
                 })),
             },
+            thread,
             now_ms,
         );
     }
 
     /// As [`Engine::send_placed`], for any person's message: a text with
-    /// a reply, custom emoji or link previews (placed by its `thread`,
-    /// `thread_hash` and `title`), a reaction or an edit. One
-    /// [`rich::check`] refuses gets [`Event::Failed`] at once, saying why.
-    /// A reaction or edit goes to the channel's top level wherever its
-    /// message is: the server counts whatever is in a thread as a reply.
-    pub fn send_content(&mut self, channel: Id, mut content: pb::Content, now_ms: u64) {
+    /// a reply, custom emoji or link previews (titled by its `title`), a
+    /// reaction or an edit. `thread` places a text, and is sealed in it;
+    /// for a reaction or edit it is the thread of the message named, so
+    /// that thread's pages carry it (the server, which can't tell, counts
+    /// it as a reply there). One [`rich::check`] refuses gets
+    /// [`Event::Failed`] at once, saying why.
+    pub fn send_content(
+        &mut self,
+        channel: Id,
+        mut content: pb::Content,
+        thread: Option<ThreadRef>,
+        now_ms: u64,
+    ) {
         self.set_time(now_ms);
         let mut title = String::new();
         if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
+            t.thread = thread.map_or(0, |t| t.id);
+            t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
             t.title = t.title.trim().to_owned();
             title.clone_from(&t.title);
-            let forum_post = t.thread == 0 && self.is_forum(channel);
+            let forum_post = thread.is_none() && self.is_forum(channel);
             if forum_post && (t.title.is_empty() || t.title.chars().count() > MAX_TITLE) {
                 return self.fail(
                     Some(channel),
@@ -2235,13 +2252,6 @@ impl Engine {
             }
             if !forum_post && !t.title.is_empty() {
                 return self.fail(Some(channel), "Only forum posts have titles.");
-            }
-            if (t.thread == 0) != t.thread_hash.is_empty() || !matches!(t.thread_hash.len(), 0 | 32)
-            {
-                return self.fail(
-                    Some(channel),
-                    "A thread is named by its root's id and hash.",
-                );
             }
             if t.attachments.len() > MAX_ATTACHMENTS {
                 return self.fail(Some(channel), "Send up to 10 files at once.");
@@ -2272,7 +2282,7 @@ impl Engine {
             .entry(channel)
             .or_default()
             .outbox
-            .push_back(Outgoing::Text(Queued::new(content)));
+            .push_back(Outgoing::Text(Queued::placed(content, thread)));
         self.sync_channel(channel);
         self.pump();
     }
@@ -6908,7 +6918,11 @@ mod tests {
             })),
         };
         let mut e = engine();
-        let queued = Queued::new(reaction.clone());
+        let in_thread = ThreadRef {
+            id: 3,
+            hash: [2; 32],
+        };
+        let queued = Queued::placed(reaction.clone(), Some(in_thread));
         e.channels
             .entry(1)
             .or_default()
@@ -6919,6 +6933,7 @@ mod tests {
             Some(Outgoing::Text(t)) => {
                 assert_eq!(t.content, reaction);
                 assert_eq!(t.send_id, queued.send_id);
+                assert_eq!(t.thread(), Some(in_thread));
             }
             _ => panic!("the reaction wasn't kept"),
         }
