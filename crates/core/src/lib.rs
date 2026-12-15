@@ -20,4 +20,5 @@ pub mod link;
 pub mod permissions;
 pub mod placement;
 pub mod qr;
+pub mod report;
 mod sealed_box;

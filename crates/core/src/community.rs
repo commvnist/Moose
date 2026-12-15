@@ -610,6 +610,18 @@ impl Community {
         }
     }
 
+    /// The sequence of the join entry a [`Verification::Wait`] counts
+    /// from for `member`, where the level holds them back at all: a
+    /// server also counts the wait from when it stored that entry, which
+    /// the joiner can't backdate as they can the entry's own time.
+    pub fn wait_counts_from(&self, member: &PublicKey) -> Option<u64> {
+        let m = self.members.get(member)?;
+        (self.verification == Verification::Wait
+            && !self.acts_as_owner(member)
+            && m.roles.is_empty())
+        .then_some(m.joined_sequence)
+    }
+
     /// Checks an entry's moderation fields against their limits. These
     /// are judged only where an entry is made (the server taking a
     /// submission, an app before signing one): replay skips a field that
