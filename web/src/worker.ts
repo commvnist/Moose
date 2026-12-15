@@ -203,10 +203,21 @@ function stale() {
   postMessage({ type: "reload" } satisfies Push);
 }
 
-/// Tells other tabs a lock was set, so they reload at once rather than at
-/// their next write.
+/// Rethrows `error`, reloading this tab first when it is another tab's
+/// change of the lock that refused it.
+function staleThrows(error: unknown): never {
+  if (error instanceof StaleKey) stale();
+  throw error;
+}
+
+/// Tells other tabs the lock was set or changed, so they reload at once
+/// rather than at their next write.
 const lockChannel = new BroadcastChannel("comvoip-lock");
 lockChannel.onmessage = () => stale();
+
+/// The times without input, in minutes, after which a locked device can
+/// lock again.
+const IDLE_CHOICES = [5, 15, 60];
 
 /// The shortest PIN (digits only) and passphrase a lock takes.
 const PIN_DIGITS = 6;
@@ -4965,10 +4976,27 @@ async function serve(request: Request): Promise<unknown> {
       return openAccount();
     }
     case "lockState":
-      return { pin: !!store?.pinWay() };
+      return { pin: !!store?.isLocked(), idle: store?.idle() ?? null };
+    case "lockIdle":
+      if (request.idle !== null && !IDLE_CHOICES.includes(request.idle)) throw new Problem("That isn't one of the choices.");
+      await store?.setIdle(request.idle).catch(staleThrows);
+      lockChannel.postMessage("changed");
+      return null;
     case "lockSet": {
       if (!store || !saved) throw new Problem("Make an account first.");
-      if (store.isLockSet()) throw new Problem("This device is already locked.");
+      const current = store.pinWay();
+      if (current && !request.current) throw new Problem("Enter your current PIN or passphrase.");
+      const proof = current && request.current ? pinSecret(request.current, current) : null;
+      if (request.pin === null) {
+        try {
+          await store.relock(proof, null, history ?? KEEP_HISTORY);
+        } catch (error) {
+          if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
+          staleThrows(error);
+        }
+        lockChannel.postMessage("changed");
+        return null;
+      }
       const pin = normalPin(request.pin);
       const digits = /^[0-9]+$/.test(pin);
       if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
@@ -4980,10 +5008,15 @@ async function serve(request: Request): Promise<unknown> {
       }
       const [m, t, p] = lock_pin_cost();
       const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
-      // Wait for writes under way to land under the key they were sealed with.
-      await saving.catch(() => undefined);
-      await store.lockWithPin(pinSecret(pin, way), way, history ?? KEEP_HISTORY);
-      lockChannel.postMessage("locked");
+      const firstLock = !store.isLockSet();
+      try {
+        await store.relock(proof, { secret: pinSecret(pin, way), way }, history ?? KEEP_HISTORY);
+      } catch (error) {
+        if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
+        staleThrows(error);
+      }
+      // Other tabs reload, so none keeps offering what this one changed.
+      lockChannel.postMessage(firstLock ? "locked" : "changed");
       return null;
     }
     case "eraseDevice": {

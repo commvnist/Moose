@@ -40,7 +40,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   device keeps are then sealed under a key kept only wrapped under it
   (Argon2id), so a copy of the browser's or app's files opens nothing
   without it. "Forgot your PIN?" erases the device so it can sign in
-  again.
+  again. The lock changes or turns off only with the current PIN, and
+  locks again after an hour without use (5 or 15 minutes, or only when
+  the app closes, by choice), never during a call.
 
 ## [0.3.0] - 2026-12-15
 

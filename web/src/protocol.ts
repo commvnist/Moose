@@ -33,8 +33,12 @@ export type Request =
   /// Opens a locked device with its PIN or passphrase.
   | { op: "unlock"; pin: string }
   | { op: "lockState" }
-  /// Locks this device with a PIN or passphrase.
-  | { op: "lockSet"; pin: string }
+  /// Minutes without input after which a locked device locks again, or
+  /// null for only when the app closes.
+  | { op: "lockIdle"; idle: number | null }
+  /// Locks this device with the PIN or passphrase `pin`, or turns its
+  /// lock off (null); `current` is the one set now, when one is.
+  | { op: "lockSet"; current?: string; pin: string | null }
   /// Deletes everything this device keeps: its unlock was lost.
   | { op: "eraseDevice" }
   /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's

@@ -4480,3 +4480,244 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     await stop(server);
   }
 });
+
+test("a device's lock changes or turns off only with its current PIN, and what it keeps stays readable", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const port = PORT + 12;
+  const domain = "m.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_m`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port);
+  try {
+    const context = await browser.newContext();
+    await context.route(
+      (url) => url.host === domain,
+      (route) => route.continue({ url: route.request().url().replace(`http://${domain}/`, `${origin}/`) }),
+    );
+    await context.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(`//${domain}:`, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ status: response.status(), headers, body: REKEY_CRASH + (await response.text()) });
+    });
+    const page = await context.newPage();
+    // The page's clock can be moved on, for the idle lock.
+    await page.clock.install();
+    await page.goto(setupLink(db, domain, origin));
+    await page.getByLabel("Community name").fill("Keyholders");
+    await page.getByLabel("What should people call you?").fill("Kit");
+    const instead = page.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+    await send(page, "still here");
+    await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
+
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
+    const unlock = async (pin: string) => {
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+      await page.getByLabel(/^Your (PIN|passphrase)$/).fill(pin);
+      await page.getByRole("button", { name: "Unlock" }).click();
+      await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+    };
+    // A first lock cut short, then turned off in the same tab: the device
+    // opens with no prompt, with its account and what it kept.
+    const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
+    await engine().evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
+    await openSettings();
+    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("112233");
+    await settings.getByLabel("Again").fill("112233");
+    await settings.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(settings.getByRole("alert")).toBeVisible({ timeout: 30_000 });
+    await engine().evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = false));
+    await settings.getByRole("button", { name: "Close" }).click();
+    await openSettings();
+    await settings.getByRole("button", { name: "Turn off the lock…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("112233");
+    await settings.getByRole("button", { name: "Turn off", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Lock with a PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+    // The tab that finished sealing what it kept under the new key finds
+    // it by search too: its index is made again under that key.
+    await settings.getByRole("button", { name: "Close" }).click();
+    await page.getByRole("button", { name: "Search messages" }).click();
+    const search = page.getByRole("dialog", { name: /^Search/ });
+    await search.getByRole("searchbox", { name: "Search messages" }).fill("still");
+    await expect(search.getByRole("list", { name: "Matches" }).getByRole("listitem")).toHaveText([/still here/], {
+      timeout: 30_000,
+    });
+    await search.getByRole("button", { name: "Close" }).click();
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
+
+    await openSettings();
+    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByLabel("Again").fill("246810");
+    await settings.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Change PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+
+    // A wrong current PIN changes nothing.
+    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("135791");
+    await settings.getByLabel("New PIN or passphrase").fill("a longer passphrase");
+    await settings.getByLabel("Again").fill("a longer passphrase");
+    await settings.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or passphrase.");
+    await screen(page, "lock-3-change");
+    await unlock("246810");
+
+    // Another tab, open while the PIN changes, reloads to the unlock
+    // screen rather than offering the lock it read before.
+    const other = await context.newPage();
+    await other.goto(origin);
+    await other.getByLabel("Your PIN").fill("246810");
+    await other.getByRole("button", { name: "Unlock" }).click();
+    await expect(other.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+
+    // The right one changes it: the old PIN opens nothing.
+    await openSettings();
+    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("246810");
+    await settings.getByLabel("New PIN or passphrase").fill("a longer passphrase");
+    await settings.getByLabel("Again").fill("a longer passphrase");
+    await settings.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Turn off the lock…" })).toBeVisible({ timeout: 30_000 });
+    await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await other.close();
+    await page.reload();
+    await page.getByLabel("Your passphrase").fill("246810");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("alert")).toHaveText("That PIN isn't right.");
+    await page.getByLabel("Your passphrase").fill("a longer passphrase");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+
+    // Turned off, it opens with no prompt, with what it kept; set again,
+    // it asks once more.
+    await openSettings();
+    await settings.getByRole("button", { name: "Turn off the lock…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("a longer passphrase");
+    await settings.getByRole("button", { name: "Turn off", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Lock with a PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
+    await openSettings();
+    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("975310");
+    await settings.getByLabel("Again").fill("975310");
+    await settings.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Change PIN or passphrase…" })).toBeVisible({ timeout: 30_000 });
+    await unlock("975310");
+    await expect(log(page).getByText("still here")).toBeVisible({ timeout: 30_000 });
+
+    // An hour without input locks it again (the default); 15 minutes
+    // once chosen.
+    await page.clock.fastForward("59:00");
+    await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible();
+    await page.clock.fastForward("01:30");
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await page.getByLabel("Your PIN").fill("975310");
+    await page.getByRole("button", { name: "Unlock" }).click();
+    await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+    await openSettings();
+    await settings.getByLabel("Lock again after").selectOption("15");
+    await screen(page, "lock-4-settings");
+    await settings.getByRole("button", { name: "Close" }).click();
+    await page.clock.fastForward("16:00");
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});
+
+const NO_BROADCAST = `self.BroadcastChannel = class { postMessage() {} close() {} };\n`;
+
+for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change after its first lock was cut short can't undo it (${action})`, async ({ browser }) => {
+  test.setTimeout(240_000);
+  const port = PORT + 12;
+  const domain = "m.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_m`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port);
+  try {
+    const context = await browser.newContext();
+    await context.route(
+      (url) => url.host === domain,
+      (route) => route.continue({ url: route.request().url().replace(`http://${domain}/`, `${origin}/`) }),
+    );
+    let fetched = 0;
+    await context.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(`//${domain}:`, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      // The first tab's worker hears no broadcast, as when one hasn't arrived yet.
+      const prefix = (fetched++ === 0 ? NO_BROADCAST : "") + REKEY_CRASH;
+      await route.fulfill({ status: response.status(), headers, body: prefix + (await response.text()) });
+    });
+    const page = await context.newPage();
+    await page.goto(setupLink(db, domain, origin));
+    await page.getByLabel("Community name").fill("Keyholders");
+    await page.getByLabel("What should people call you?").fill("Kit");
+    const instead = page.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
+    await engine().evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = true));
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("112233");
+    await settings.getByLabel("Again").fill("112233");
+    await settings.getByRole("button", { name: "Lock", exact: true }).click();
+    await expect(settings.getByRole("alert")).toBeVisible({ timeout: 30_000 });
+    await engine().evaluate(() => ((globalThis as { __crashRekey?: boolean }).__crashRekey = false));
+    await settings.getByRole("button", { name: "Close" }).click();
+
+    // Another tab, which the first doesn't hear from, changes the PIN.
+    const other = await context.newPage();
+    await other.goto(origin);
+    await other.getByLabel("Your PIN").fill("112233");
+    await other.getByRole("button", { name: "Unlock" }).click();
+    await expect(other.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+    const s2 = other.getByRole("dialog", { name: "Settings" });
+    await other.getByRole("button", { name: "Settings", exact: true }).click();
+    await s2.getByRole("button", { name: "Change PIN or passphrase…" }).click();
+    await s2.getByLabel("Current PIN or passphrase").fill("112233");
+    await s2.getByLabel("New PIN or passphrase").fill("998877");
+    await s2.getByLabel("Again").fill("998877");
+    await s2.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(s2.getByRole("button", { name: "Turn off the lock…" })).toBeVisible({ timeout: 30_000 });
+
+    // The first tab, with the old PIN or none, changes nothing and reloads.
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    if (action === "idle") {
+      await settings.getByLabel("Lock again after").selectOption("15");
+    } else {
+      await settings.getByRole("button", { name: "Turn off the lock…" }).click();
+      await settings.getByLabel("Current PIN or passphrase").fill("112233");
+      await settings.getByRole("button", { name: "Turn off", exact: true }).click();
+    }
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+
+    await other.reload();
+    await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await other.getByLabel("Your PIN").fill("998877");
+    await other.getByRole("button", { name: "Unlock" }).click();
+    await expect(other.getByRole("heading", { name: "Keyholders" })).toBeVisible({ timeout: 30_000 });
+  } finally {
+    await stop(server);
+  }
+});

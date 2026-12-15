@@ -246,7 +246,16 @@ export interface PinWay {
   wrap: Sealed;
 }
 
-export type Way = PinWay;
+/// A lock that was turned off: the storage key is wrapped under a key
+/// the browser keeps beside it, as before any lock, so it opens with no
+/// prompt and is never sealed again when a lock is set once more.
+export interface DeviceWay {
+  kind: "device";
+  key: CryptoKey;
+  wrap: Sealed;
+}
+
+export type Way = PinWay | DeviceWay;
 
 /// The lock record, kept in the clear: what unlocking needs.
 interface Lock {
@@ -255,6 +264,9 @@ interface Lock {
   /// opened before then writes nothing the new key can't open.
   generation: string;
   ways: Way[];
+  /// Minutes without input after which the app locks again; null: only
+  /// when it closes. Absent: `IDLE_MINUTES`.
+  idle?: number | null;
   /// The old storage key while the data is sealed again under the new
   /// one, which reads try first.
   rekeying?: CryptoKey;
@@ -274,6 +286,9 @@ export class StaleKey extends Error {
 
 /// The PIN or passphrase doesn't open the lock.
 export class WrongUnlock extends Error {}
+
+/// How long a locked device stays open without input, unless changed.
+export const IDLE_MINUTES = 60;
 
 const KEK_INFO = new TextEncoder().encode("comvoip.v1 device-lock kek");
 const WRAP_PLACE = "comvoip.v1 device-lock wrap";
@@ -308,6 +323,11 @@ async function unwrapUnder(kek: CryptoKey, wrap: Sealed, extractable = false): P
     extractable,
     ["encrypt", "decrypt"],
   );
+}
+
+/// Whether two lists of ways are the same ways, by their wraps.
+function sameWays(a: Way[], b: Way[]): boolean {
+  return a.length === b.length && a.every((w, i) => sameBytes(w.wrap.iv, b[i].wrap.iv));
 }
 
 function randomId(): string {
@@ -359,7 +379,11 @@ export class Store {
     const db = await open();
     db.onversionchange = () => db.close();
     const lock = (await call<Lock | undefined>(db, "readonly", (s) => s.get("lock"))) ?? null;
-    if (lock) return new Store(db, null, lock);
+    if (lock) {
+      const device = lock.ways.find((w): w is DeviceWay => w.kind === "device");
+      // A lock turned off opens as a device with none.
+      return new Store(db, device ? await unwrapUnder(device.key, device.wrap) : null, lock);
+    }
     let key = await call<CryptoKey | undefined>(db, "readonly", (s) => s.get("key"));
     if (!key) {
       key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
@@ -389,9 +413,26 @@ export class Store {
     return info;
   }
 
-  /// Whether a lock is set (open or not).
+  /// Whether a lock record exists (set now, or set once and turned off).
   isLockSet(): boolean {
     return this.lock !== null;
+  }
+
+  /// Whether a PIN or passphrase is asked for (open or not).
+  isLocked(): boolean {
+    return this.pinWay() !== null;
+  }
+
+  /// Minutes without input after which the app locks again (null: only
+  /// when it closes).
+  idle(): number | null {
+    return this.lock?.idle === undefined ? IDLE_MINUTES : this.lock.idle;
+  }
+
+  async setIdle(minutes: number | null): Promise<void> {
+    const lock = this.lock;
+    if (!lock) return;
+    this.lock = await this.changeLock(lock, (stored) => ({ ...stored, idle: minutes }));
   }
 
   /// The PIN way's salt and cost, for deriving its secret.
@@ -439,6 +480,76 @@ export class Store {
     await this.rekey(key, history);
   }
 
+  /// Changes how this device unlocks: to the PIN `next` (its secret and
+  /// way), or to none. `current` is the secret of the PIN set now (null
+  /// when none is); throws `WrongUnlock` when it doesn't open the lock.
+  async relock(
+    current: Uint8Array<ArrayBuffer> | null,
+    next: { secret: Uint8Array<ArrayBuffer>; way: Omit<PinWay, "wrap"> } | null,
+    history: History | boolean,
+  ): Promise<void> {
+    if (!this.lock) {
+      if (next) await this.lockWithPin(next.secret, next.way, history);
+      return;
+    }
+    // A first lock cut short is finished first: the record written below
+    // would otherwise keep the old key's data unread on a device that
+    // opens with no prompt.
+    if (this.lock.rekeying) await this.rekey(this.key!, history);
+    const lock = this.lock;
+    const pin = this.pinWay();
+    let kek: CryptoKey;
+    let wrap: Sealed;
+    if (pin) {
+      if (!current) throw new WrongUnlock("Enter your current PIN.");
+      kek = await kekOf(current);
+      wrap = pin.wrap;
+    } else {
+      const device = lock.ways.find((w): w is DeviceWay => w.kind === "device")!;
+      kek = device.key;
+      wrap = device.wrap;
+    }
+    // The storage key, this once in a form that can be wrapped again.
+    const key = await unwrapUnder(kek, wrap, true).catch(() => {
+      throw new WrongUnlock("That PIN isn't right.");
+    });
+    let ways: Way[];
+    if (next) {
+      ways = [{ ...next.way, wrap: await wrapUnder(await kekOf(next.secret), key) }];
+    } else {
+      const device = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["wrapKey", "unwrapKey"]);
+      ways = [{ kind: "device", key: device, wrap: await wrapUnder(device, key) }];
+    }
+    this.lock = await this.changeLock(lock, (stored) => ({ ...stored, ways }));
+  }
+
+  /// Writes `change` of the stored lock record, only while its ways are
+  /// still those of `lock` (as this tab read them): another tab's change
+  /// makes this one stale rather than undone.
+  private async changeLock(lock: Lock, change: (stored: Lock) => Lock): Promise<Lock> {
+    let changed: Lock | null = null;
+    let moved = false;
+    await this.exclusive(() =>
+      this.guarded(lock.generation, (s) => {
+        const read = s.get("lock");
+        read.onsuccess = () => {
+          const stored = read.result as Lock;
+          if (!sameWays(stored.ways, lock.ways)) {
+            moved = true;
+            s.transaction.abort();
+            return;
+          }
+          changed = change(stored);
+          s.put(changed, "lock");
+        };
+        return read;
+      }),
+    ).catch((error: unknown) => {
+      throw moved ? new StaleKey() : error;
+    });
+    return changed!;
+  }
+
   /// Seals what the old key sealed again under the current one, then
   /// forgets the old key. Every step is safe to repeat.
   private async rekey(key: CryptoKey, history: History | boolean): Promise<void> {
@@ -466,13 +577,12 @@ export class Store {
     }
     if (history instanceof History) await history.adopt(key, lock.generation, old);
     else if (history) await History.adoptAll(key, lock.generation, old);
-    const done: Lock = { ...lock };
-    delete done.rekeying;
-    await this.guarded(lock.generation, (s) => {
-      s.delete("key");
-      return s.put(done, "lock");
+    this.lock = await this.changeLock(lock, (stored) => {
+      const done: Lock = { ...stored };
+      delete done.rekeying;
+      return done;
     });
-    this.lock = done;
+    await this.exclusive(() => this.guarded(lock.generation, (s) => s.delete("key")));
   }
 
   async load(): Promise<Saved | SavedV1 | null> {
