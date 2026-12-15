@@ -1737,6 +1737,7 @@ async fn files_sent_with_a_message_reach_another_member_sealed() {
         name: "notes.bin".into(),
         r#type: "application/octet-stream".into(),
         size: plain.len() as u64,
+        padded_size: 0,
     };
     owner_peer
         .engine
@@ -1835,6 +1836,7 @@ async fn a_refused_send_gives_up_only_its_own_files() {
         name: "f.txt".into(),
         r#type: "text/plain".into(),
         size: 15,
+        padded_size: 0,
     };
     let now = now_ms();
     owner_peer

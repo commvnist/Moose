@@ -149,6 +149,7 @@ mod tests {
         pb::Sealed {
             body: Some(device.sign(Purpose::Message, body.encode_to_vec())),
             device_certificate: Some(issue_device_certificate(identity, device.public(), "", 1)),
+            padding: Vec::new(),
         }
         .encode_to_vec()
     }

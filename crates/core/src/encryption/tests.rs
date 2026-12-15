@@ -559,6 +559,65 @@ fn a_device_refuses_a_certificate_for_another_key_and_a_ciphertext_over_64_kib()
     assert_eq!(ciphertext_len(largest + 1), Err(EncryptionError::TooLarge));
 }
 
+#[test]
+fn every_message_seals_to_a_power_of_two_of_at_least_512_bytes_and_opens() {
+    let device = Person::new().device();
+    let head = Head {
+        sequence: 0,
+        hash: [0; 32],
+    };
+    let group = device.create_group(1, 0, head).unwrap();
+    let near_buckets = (10..=16).flat_map(|bit| (1usize << bit) - 400..(1 << bit) - 300);
+    let mut sizes = BTreeSet::new();
+    for n in (0..1200).chain(near_buckets) {
+        let Ok(envelope) = device.seal(&group, text(&"x".repeat(n)), None, 1) else {
+            continue;
+        };
+        let len = pb::Envelope::decode(envelope.as_slice())
+            .unwrap()
+            .ciphertext
+            .len();
+        // Only the largest bucket may fall a few bytes short.
+        assert!(
+            len.is_power_of_two() && len >= MIN_CIPHERTEXT_BYTES
+                || (MAX_CIPHERTEXT_BYTES - 3..MAX_CIPHERTEXT_BYTES).contains(&len),
+            "{n} chars seal to {len} bytes"
+        );
+        sizes.insert(len);
+        let opened = group.open(&envelope).unwrap();
+        assert_eq!(body(&opened).len(), n);
+    }
+    assert_eq!(sizes.first(), Some(&MIN_CIPHERTEXT_BYTES));
+    assert!(sizes.contains(&MAX_CIPHERTEXT_BYTES), "{sizes:?}");
+}
+
+#[test]
+fn padding_lands_on_the_bucket_wherever_a_length_prefix_changes_size() {
+    for base in 0..MAX_CIPHERTEXT_BYTES {
+        for target in [base, base + 2, base + 129, base + 130, base + 16_386] {
+            if let Some(p) = padding_for(base, target) {
+                let field = if p == 0 { 0 } else { 1 + prefix_len(p) + p };
+                assert_eq!(base + field, target, "{base} to {target} with {p}");
+            }
+        }
+    }
+    // A gap of 1 or 2 (an empty field is not encoded), or of 130 (127 or
+    // 128 bytes plus a prefix of the other size), has no exact padding.
+    assert_eq!(padding_for(10, 11), None);
+    assert_eq!(padding_for(10, 12), None);
+    assert_eq!(padding_for(10, 140), None);
+}
+
+fn prefix_len(len: usize) -> usize {
+    pb::Sealed {
+        padding: vec![0; len],
+        ..Default::default()
+    }
+    .encoded_len()
+        - len
+        - 1
+}
+
 // -- History ------------------------------------------------------------------
 
 #[test]
@@ -1325,6 +1384,7 @@ fn envelope_by(
     let sealed = pb::Sealed {
         body: Some(signer.sign(Purpose::Message, body.encode_to_vec())),
         device_certificate: Some(certificate.clone()),
+        padding: Vec::new(),
     };
     let nonce = [7u8; 24];
     let ciphertext = XChaCha20Poly1305::new(key.into())

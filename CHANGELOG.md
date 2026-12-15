@@ -205,6 +205,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   (turning it off deletes the addresses kept before, at the next start).
   No log line names a client's address, and a deleted inbox item no
   longer records who sent it.
+- **Message sizes give less away.** Every message is padded to a power
+  of two of at least 512 bytes before it is encrypted, so the server
+  sees only a size bucket. Apps now also open files padded to a few
+  percent above their size, and servers allow them; apps start padding
+  files in the next release, once every app can read them.
 
 ## [0.3.0] - 2026-12-15
 

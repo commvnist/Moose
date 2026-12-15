@@ -8,6 +8,8 @@ export interface FileSecret {
   key: string;
   type: string;
   size: number;
+  /// What the file was padded to before sealing; absent or 0 if it wasn't.
+  paddedSize?: number;
 }
 
 /// The files of messages shown, kept by the message that carries each and

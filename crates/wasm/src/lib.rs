@@ -248,6 +248,16 @@ pub fn attachment_sealed_len(size: f64) -> f64 {
     attachment::sealed_len(size as u64) as f64
 }
 
+/// The sealed size a reader fetches for a file of `size` bytes that a
+/// message says was padded to `padded_size` (0: not padded). Throws when
+/// the padded size is not the one padding gives, so the file doesn't open.
+#[wasm_bindgen]
+pub fn attachment_fetch_len(size: f64, padded_size: f64) -> Result<f64, JsError> {
+    attachment::fetch_len(size as u64, padded_size as u64)
+        .map(|len| len as f64)
+        .ok_or_else(|| JsError::new("the file's padded size is not its size padded"))
+}
+
 fn file_key(key: &str) -> Result<[u8; 32], JsError> {
     unb64(key)?
         .try_into()
@@ -1261,7 +1271,8 @@ impl Session {
     }
 
     /// As send_text, with uploaded files: `attachments` is a JSON array
-    /// of `{blob, readSecret, key, name, type, size}`, bytes base64url.
+    /// of `{blob, readSecret, key, name, type, size, paddedSize?}`, bytes
+    /// base64url; `paddedSize` is 0 or absent for a file sent unpadded.
     pub fn send_message(
         &mut self,
         channel: f64,
@@ -1803,6 +1814,7 @@ fn attachments_of(list: &Value) -> Result<Vec<pb::Attachment>, JsError> {
                 name: a["name"].as_str().unwrap_or_default().to_owned(),
                 r#type: a["type"].as_str().unwrap_or_default().to_owned(),
                 size: a["size"].as_f64().unwrap_or_default() as u64,
+                padded_size: a["paddedSize"].as_f64().unwrap_or_default() as u64,
             })
         })
         .collect()
@@ -1875,6 +1887,7 @@ fn event_json(event: &Event) -> Value {
                 "name": a.name,
                 "type": a.r#type,
                 "size": a.size,
+                "paddedSize": a.padded_size,
             })).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "ref": b64(&m.reference),

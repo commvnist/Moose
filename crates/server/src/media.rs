@@ -16,7 +16,7 @@ use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use comvoip_core::attachment::sealed_len;
+use comvoip_core::attachment::{padme, sealed_len};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::v1::{self as pb, ErrorCode};
@@ -120,7 +120,9 @@ impl Media {
         max_file_mb: u64,
         cap_gb: u64,
     ) -> Result<Self, ServerError> {
-        let max_sealed = sealed_len(max_file_mb.saturating_mul(1_000_000));
+        // Apps pad a file to its Padmé length before sealing, so a file of
+        // exactly the limit is allowed at its padded length.
+        let max_sealed = sealed_len(padme(max_file_mb.saturating_mul(1_000_000)));
         let cap = cap_gb.saturating_mul(1_000_000_000);
         if max_sealed > cap {
             return Err(ServerError::Config(format!(

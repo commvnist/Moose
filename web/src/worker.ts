@@ -10,6 +10,7 @@ import init, {
   lock_pin_cost,
   lock_pin_secret,
   attachment_keys,
+  attachment_fetch_len,
   attachment_sealed_len,
   bot_card,
   PasswordLogin,
@@ -1123,6 +1124,7 @@ function addMessage(
       key: a.key,
       type: a.type,
       size: a.size,
+      paddedSize: a.paddedSize ?? 0,
     }),
   );
   const list = (screen.messages[m.channel] ??= []);
@@ -1302,6 +1304,7 @@ function received(
       size: a.size,
       readSecret: a.readSecret,
       key: a.key,
+      paddedSize: a.paddedSize ?? 0,
     })),
     ...placement(event),
     ...rich(event),
@@ -1401,7 +1404,7 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
   if (!m || !place) return;
   const attachments = m.attachments.flatMap((a, index) => {
     const secret = fileSecrets.get(where, channel, id, index);
-    return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key }] : [];
+    return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
   });
   history!.keep(place, { ...m, attachments });
 }
@@ -2074,12 +2077,19 @@ function removeBlob(u: Upload) {
 
 /// Fetches and opens file `index` of message `message` shown at `where`.
 /// The server's answer must be the sealed size of the size the sender
-/// gave, so a file can't be larger than its message says (an image shown
-/// unasked is at most 20 MB), and no more than that is read.
+/// gave (padded, where the message says so), so a file can't be larger
+/// than its message says (an image shown unasked is at most 20 MB), and
+/// no more than that is read. Padding is cut off after opening.
 async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
   const f = fileSecrets.get(where, channel, message, index);
   const host = where.includes("/") ? hostOf(where) : where;
   if (!f) throw new Problem(UNOPENABLE);
+  let expected: number;
+  try {
+    expected = attachment_fetch_len(f.size, f.paddedSize ?? 0);
+  } catch {
+    throw new Problem(UNOPENABLE);
+  }
   let response: Response;
   try {
     response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}`, {
@@ -2093,12 +2103,14 @@ async function fetchFile(where: string, channel: number, message: number, index:
   if (!response.ok) throw new Problem(`The server answered ${response.status}.`);
   let sealed: Uint8Array;
   try {
-    sealed = await readSealed(response, attachment_sealed_len(f.size));
+    sealed = await readSealed(response, expected);
   } catch (e) {
     throw new Problem(e instanceof WrongLength ? UNOPENABLE : "The download was cut off. Try again.");
   }
   try {
-    return openFile(sealed, f.key, shownInline(f.type, f.size) ? f.type : "application/octet-stream");
+    const type = shownInline(f.type, f.size) ? f.type : "application/octet-stream";
+    const opened = openFile(sealed, f.key, type);
+    return opened.size === f.size ? opened : opened.slice(0, f.size, type);
   } catch {
     throw new Problem(UNOPENABLE);
   }

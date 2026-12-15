@@ -110,6 +110,43 @@ const KEYRING_LABEL: &[u8] = b"comvoip.v1 keyring";
 pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
 /// The AEAD tag added to every ciphertext.
 const TAG_BYTES: usize = 16;
+/// The smallest ciphertext a message seals to: short messages all look alike.
+pub const MIN_CIPHERTEXT_BYTES: usize = 512;
+
+/// The ciphertext length a message of `len` plaintext bytes is padded to:
+/// the next power of two of at least [`MIN_CIPHERTEXT_BYTES`], at most
+/// [`MAX_CIPHERTEXT_BYTES`]. `None` when it does not fit at all.
+pub fn padded_len(len: usize) -> Option<usize> {
+    let sealed = len.checked_add(TAG_BYTES)?;
+    (sealed <= MAX_CIPHERTEXT_BYTES).then(|| {
+        sealed
+            .next_power_of_two()
+            .clamp(MIN_CIPHERTEXT_BYTES, MAX_CIPHERTEXT_BYTES)
+    })
+}
+
+/// The length of the `padding` field's bytes that brings an encoded
+/// `Sealed` of `base` bytes (without padding) to exactly `target` bytes,
+/// counting the field's tag and length prefix. `None` when no length lands
+/// exactly (a gap of one or two bytes, or a length prefix that changes
+/// size at the boundary).
+fn padding_for(base: usize, target: usize) -> Option<usize> {
+    let gap = target.checked_sub(base)?;
+    if gap == 0 {
+        return Some(0);
+    }
+    // One tag byte (field 3, length-delimited), then the varint length.
+    (1..=3).find_map(|prefix| {
+        // An empty field is not encoded at all, so padding is never empty.
+        let len = gap.checked_sub(1 + prefix).filter(|&len| len > 0)?;
+        let varint = match len {
+            0..128 => 1,
+            128..16_384 => 2,
+            _ => 3,
+        };
+        (varint == prefix).then_some(len)
+    })
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EncryptionError {
@@ -1034,13 +1071,19 @@ impl Device {
             gossip,
             nonce: nonce.to_vec(),
         };
-        let sealed = pb::Sealed {
+        let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
             device_certificate: Some(self.certificate.clone()),
+            padding: Vec::new(),
         };
-        if sealed.encoded_len() + TAG_BYTES > MAX_CIPHERTEXT_BYTES {
-            return Err(EncryptionError::TooLarge);
-        }
+        let base = sealed.encoded_len();
+        let target = padded_len(base).ok_or(EncryptionError::TooLarge)?;
+        // Where no padding lands exactly on the bucket, the next one up is
+        // used; at the largest bucket the message stays a few bytes short.
+        let padding = padding_for(base, target - TAG_BYTES)
+            .or_else(|| padding_for(base, (2 * target).min(MAX_CIPHERTEXT_BYTES) - TAG_BYTES))
+            .unwrap_or(0);
+        sealed.padding = vec![0; padding];
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
         let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())

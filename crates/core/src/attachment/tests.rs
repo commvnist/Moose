@@ -79,3 +79,29 @@ fn a_flipped_bit_or_another_key_does_not_open() {
 fn nothing_at_all_does_not_open() {
     assert_eq!(opened_len(&[]), Err(AttachmentError::Unopenable));
 }
+
+#[test]
+fn padme_rounds_up_by_at_most_an_eighth_or_so() {
+    assert_eq!(
+        [0, 1, 2, 9, 100, 1000, 1_000_000].map(padme),
+        [0, 1, 2, 10, 104, 1024, 1_015_808]
+    );
+    for len in (0..100_000u64).chain((1..64).map(|bit| (1u64 << bit) + 1)) {
+        let padded = padme(len);
+        assert!(padded >= len, "{len}");
+        assert!(
+            u128::from(padded - len) * 100 <= u128::from(len) * 12,
+            "{len} pads to {padded}"
+        );
+        assert_eq!(padme(padded), padded, "{len}");
+    }
+}
+
+#[test]
+fn a_reader_fetches_the_padded_length_only_when_it_is_padme_of_the_size() {
+    assert_eq!(fetch_len(1000, 0), Some(sealed_len(1000)));
+    assert_eq!(fetch_len(1000, 1024), Some(sealed_len(1024)));
+    assert_eq!(fetch_len(1000, 1025), None);
+    assert_eq!(fetch_len(1000, 1000), None);
+    assert_eq!(fetch_len(10, 1 << 40), None);
+}

@@ -6505,6 +6505,7 @@ mod tests {
             let sealed = pb::Sealed {
                 body: Some(signed.clone()),
                 device_certificate: Some(issue_device_certificate(by, device.public(), "", 1)),
+                padding: Vec::new(),
             };
             let (_, seal_key) = report::verify_report_key(&report::report_key(device)).unwrap();
             pb::Report {

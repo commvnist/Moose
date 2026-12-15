@@ -1911,7 +1911,7 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
 }
 
 #[tokio::test]
-async fn the_file_limit_admits_a_file_of_exactly_the_limit_and_refuses_a_byte_more() {
+async fn the_file_limit_admits_a_file_of_exactly_the_limit_padded_and_refuses_a_byte_more() {
     let (_server, owner, mut client) = founded_with(|c| c.max_file_mb = 1).await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let read_hash = vec![0; 32];
@@ -1921,11 +1921,11 @@ async fn the_file_limit_admits_a_file_of_exactly_the_limit_and_refuses_a_byte_mo
         read_hash: read_hash.clone(),
     };
     client
-        .create_upload(at(attachment::sealed_len(1_000_000)))
+        .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000))))
         .await
         .unwrap();
     let err = client
-        .create_upload(at(attachment::sealed_len(1_000_001)))
+        .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000)) + 1))
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::TooLarge);

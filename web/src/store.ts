@@ -1064,7 +1064,9 @@ function bound(place: unknown): { additionalData?: BufferSource } {
 /// A message as this device received it: what it showed, and what opens
 /// its files.
 export type KeptMessage = Omit<ChatMessage, "attachments"> & {
-  attachments: (FileInfo & { readSecret: string; key: string })[];
+  /// paddedSize: what the file was padded to before sealing, absent or 0
+  /// for a file sent unpadded.
+  attachments: (FileInfo & { readSecret: string; key: string; paddedSize?: number })[];
   /// The text the message's newest edit gives it (one from its own sender
   /// naming its ref, as web/src/rich.ts applies edits), and that edit's id:
   /// what search finds it by.

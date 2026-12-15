@@ -25,6 +25,10 @@ message Envelope {
 message Sealed {
   Signed body = 1;               // a SealedBody, signed by the device key
   Signed device_certificate = 2; // a DeviceCertificate
+  // Zero bytes that round the sealed size up (see encryption::padded_len),
+  // so a message's length gives less of its content away. Not signed;
+  // readers ignore it.
+  bytes padding = 3;
 }
 
 message SealedBody {
@@ -207,6 +211,10 @@ message Attachment {
   string name = 4;       // the file's name, ≤ 255 characters
   string type = 5;       // its media type as the sender's system gave it
   uint64 size = 6;       // its size before sealing
+  // 0, or padme(size): the length the file was padded to with zero bytes
+  // before sealing. Readers fetch the sealed length of this and keep the
+  // first `size` bytes. Any other value is refused.
+  uint64 padded_size = 7;
 }
 
 // Sent by a device new to a group: asks a member to hand over the epoch
