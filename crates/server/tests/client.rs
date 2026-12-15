@@ -112,6 +112,9 @@ struct Double {
     /// Commits to channel groups are held back rather than sent, until
     /// the test sends them.
     hold_commits: bool,
+    /// Key package claims are held back rather than sent, until the test
+    /// sends them.
+    hold_claims: bool,
     /// The requests held back.
     held: Vec<Vec<u8>>,
     /// New log entries are never announced.
@@ -327,6 +330,11 @@ impl Peer {
                 }
             }
             match &decoded.request {
+                Some(Request::ClaimKeyPackage(_)) if self.double.hold_claims => {
+                    self.claims += 1;
+                    self.double.held.push(frame);
+                    continue;
+                }
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
                 Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
@@ -469,6 +477,7 @@ impl Peer {
     async fn release_held(&mut self) {
         self.double.hold_entries = false;
         self.double.hold_commits = false;
+        self.double.hold_claims = false;
         for frame in std::mem::take(&mut self.double.held) {
             self.socket
                 .send(WsMessage::Binary(frame.into()))
@@ -5574,4 +5583,46 @@ async fn a_text_the_server_moves_to_another_channel_or_sends_again_is_shown_once
     bob_peer.run_for(Duration::from_secs(2)).await;
     assert_eq!(shown(&bob_peer, "moved"), Vec::<u64>::new());
     assert_eq!(shown(&bob_peer, "once"), Vec::<u64>::new());
+}
+
+#[tokio::test]
+async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
+    let (server, owner, mut owner_peer, general, random) = set_up_shared().await;
+    // #random is closed to Carol, so it has a group apart from #general's.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    drop(carol_peer);
+    let overwrite_on_carol = |deny: u64| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(random)),
+            subject: Some(pb::set_overwrite::Subject::Member(carol.id().to_vec())),
+            allow: 0,
+            deny,
+        })
+    };
+    let mut admin = Client::login(&server, &owner).await.0;
+    let view = comvoip_core::permissions::Permissions::VIEW_CHANNEL.0;
+    let entry = admin.entry(&owner.identity, overwrite_on_carol(view)).await;
+    admin.submit(entry).await.unwrap();
+    owner_peer.send(random, "apart").await;
+
+    // Dave joins: the owner claims his key package for both groups, and
+    // the claims wait while #random opens to Carol again, so its readers
+    // are #general's and its group ends, merged into #general's.
+    owner_peer.double.hold_claims = true;
+    let dave = Person::new();
+    let mut dave_peer = Peer::of(&server, &dave, joining()).await;
+    alongside(&mut dave_peer, owner_peer.until_held()).await;
+    let entry = admin.entry(&owner.identity, overwrite_on_carol(0)).await;
+    let sequence = admin.submit(entry).await.unwrap().sequence;
+    owner_peer.at_head(sequence).await;
+    owner_peer.release_held().await;
+    alongside(&mut owner_peer, async {
+        dave_peer.ready(general).await;
+        dave_peer.ready(random).await;
+    })
+    .await;
+    owner_peer.send(random, "together").await;
+    alongside(&mut owner_peer, dave_peer.text(random, "together")).await;
 }

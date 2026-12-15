@@ -4551,8 +4551,14 @@ impl Engine {
             return Ok(());
         };
         let newest = self.slot_newest(slot);
-        let s = self.slots.get_mut(&slot).expect("synced slot");
-        let group = s.group.as_ref().expect("a group to follow");
+        // A group that ended while an answer was out follows nothing.
+        let Some((s, group)) = self
+            .slots
+            .get_mut(&slot)
+            .and_then(|s| s.group.as_ref().map(|g| (&*s, g)))
+        else {
+            return Ok(());
+        };
         let members: BTreeSet<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
         let now_ms = self.now_ms;
         let unclaimable = &self.unclaimable;
@@ -4725,7 +4731,11 @@ impl Engine {
             Some(_) => self.unclaimable.remove(&device),
             None => self.unclaimable.insert(device, self.now_ms),
         };
-        let s = self.slots.entry(slot).or_default();
+        // The group ended while the claim was out (its channels went on
+        // in another group): nothing is left to add the device to.
+        let Some(s) = self.slots.get_mut(&slot).filter(|s| s.group.is_some()) else {
+            return Ok(());
+        };
         if let Some(claim) = s.claims.get_mut(&device) {
             // A device with no package left is added later.
             *claim = Some(package.unwrap_or_default());
@@ -4751,9 +4761,12 @@ impl Engine {
             .find(|&c| self.may_send(c))
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
-        let s = self.slots.get_mut(&slot).expect("synced slot");
+        // A group that ended while an answer was out commits nothing.
+        let Some(s) = self.slots.get_mut(&slot).filter(|s| s.group.is_some()) else {
+            return Ok(());
+        };
         let claims = std::mem::take(&mut s.claims);
-        let group = s.group.as_mut().expect("a group to commit");
+        let group = s.group.as_mut().expect("checked above");
         let epoch = group.epoch();
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
         // A group started here is committed even alone, so the server
