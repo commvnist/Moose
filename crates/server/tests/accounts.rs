@@ -2742,3 +2742,199 @@ async fn move_back_after_a_key_change(name: &str) {
             .unwrap();
     assert_eq!(contacts, [name]);
 }
+
+// -- Recovery key changes, profiles, open sign-up ------------------------------
+
+#[tokio::test]
+async fn the_home_takes_a_new_recovery_key_only_with_the_current_one_s_signature() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    let first = owner.document_at(&format!("owner@{DOMAIN}"), 1);
+
+    // Signed by a key that isn't the account's recovery key: refused.
+    let thief = RecoveryKey::generate();
+    let forged = comvoip_core::identity::change_recovery(
+        &owner.identity,
+        &sign_document(
+            &owner.identity,
+            &DocumentContent {
+                recovery: thief.public(),
+                address: Address::parse(&format!("owner@{DOMAIN}")).unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![],
+                revoked: vec![],
+                version: 1,
+            },
+        ),
+        &thief,
+        &RecoveryKey::generate(),
+        now(),
+    )
+    .unwrap();
+    let refused = put_identity(&http, &token, &forged).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+
+    let new_recovery = RecoveryKey::generate();
+    let changed = comvoip_core::identity::change_recovery(
+        &owner.identity,
+        &first,
+        &owner.recovery,
+        &new_recovery,
+        now(),
+    )
+    .unwrap();
+    let stored = put_identity(&http, &token, &changed).await;
+    assert_eq!(stored.status, 204, "{stored:?}");
+    let served = served_document(&http, "owner").await;
+    assert_eq!(
+        (served.version, served.recovery.sign_key),
+        (2, new_recovery.signing_key().public())
+    );
+    let pinned: Vec<u8> =
+        sqlx::query_scalar("SELECT recovery_key FROM identities WHERE identity_key = $1")
+            .bind(owner.id().to_vec())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(pinned, new_recovery.signing_key().public().to_vec());
+
+    // The replaced key can sign no further change.
+    let again = comvoip_core::identity::change_recovery(
+        &owner.identity,
+        &first,
+        &owner.recovery,
+        &RecoveryKey::generate(),
+        now(),
+    )
+    .unwrap();
+    let next = comvoip_core::identity::next_document(&owner.identity, &again, |_| {}).unwrap();
+    let refused = put_identity(&http, &token, &next).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+}
+
+#[tokio::test]
+async fn a_server_holding_an_older_document_signs_in_a_device_whose_recovery_key_changed() {
+    let (server, owner, _client) = founded().await;
+    let changed = comvoip_core::identity::change_recovery(
+        &owner.identity,
+        &owner.document(1, vec![]),
+        &owner.recovery,
+        &RecoveryKey::generate(),
+        now(),
+    )
+    .unwrap();
+    let (_, ready) = Client::login_with(&server, &owner, changed).await;
+    ready.expect("the carried change is followed");
+    // Without the change it carries, a new recovery key is refused.
+    let stranger = RecoveryKey::generate();
+    let bare = sign_document(
+        &owner.identity,
+        &DocumentContent {
+            recovery: stranger.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![issue_device_certificate(
+                &owner.identity,
+                owner.device.public(),
+                "Laptop",
+                1,
+            )],
+            revoked: vec![],
+            version: 3,
+        },
+    );
+    let (_, refused) = Client::login_with(&server, &owner, bare).await;
+    assert_eq!(code(&refused.unwrap_err()), ErrorCode::BadSignature);
+}
+
+async fn put_profile(http: &Http, token: &str, sealed: Vec<u8>) -> u16 {
+    http.client
+        .put(format!("{}/v1/account/profile", http.base))
+        .bearer_auth(token)
+        .body(sealed)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn a_sealed_profile_is_stored_by_its_account_and_served_to_anyone() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    let get = |name: &str| {
+        http.client
+            .get(format!("{}/.well-known/comvoip/profile/{name}", http.base))
+            .send()
+    };
+    assert_eq!(get("owner").await.unwrap().status(), 404);
+    assert_eq!(put_profile(&http, "AAAA", vec![1; 10]).await, 401);
+    assert_eq!(put_profile(&http, &token, vec![]).await, 400);
+    assert_eq!(
+        put_profile(&http, &token, vec![1; 64 * 1024 + 1]).await,
+        413
+    );
+
+    assert_eq!(put_profile(&http, &token, vec![1; 64 * 1024]).await, 204);
+    assert_eq!(put_profile(&http, &token, vec![2; 100]).await, 204);
+    let served = get("OWNER").await.unwrap();
+    assert_eq!(served.status(), 200);
+    assert_eq!(served.headers()["access-control-allow-origin"], "*");
+    assert_eq!(served.bytes().await.unwrap().as_ref(), &[2; 100]);
+    assert_eq!(get("nobody").await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn open_sign_up_makes_accounts_without_an_invite_only_where_turned_on() {
+    // Off by default: no invite, no account.
+    let (closed, _, _) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&closed);
+    let signup = http.client.get(format!("{}/v1/signup", http.base));
+    let body: Value = signup.send().await.unwrap().json().await.unwrap();
+    assert_eq!(body["open"], false);
+    let refused =
+        password_register(&http, "bob", "pw", &Person::new(), json!({ "open": true })).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+        c.open_signup = true;
+    })
+    .await;
+    let http = Http::new(&server);
+    let open = || async {
+        let reply = http
+            .client
+            .get(format!("{}/v1/signup", http.base))
+            .send()
+            .await
+            .unwrap();
+        reply.json::<Value>().await.unwrap()["open"].clone()
+    };
+    // Until the owner claims the server, nobody else takes it.
+    assert_eq!(open().await, false);
+    let early =
+        password_register(&http, "bob", "pw", &Person::new(), json!({ "open": true })).await;
+    assert_eq!((early.status, early.code()), (403, "NOT_PERMITTED"));
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    assert_eq!(open().await, true);
+
+    for name in ["bob", "carol", "dave"] {
+        let made =
+            password_register(&http, name, "pw", &Person::new(), json!({ "open": true })).await;
+        assert_eq!(made.status, 200, "{:?}", made.body);
+        // A taken name costs no sign-up.
+        let taken =
+            password_register(&http, name, "pw", &Person::new(), json!({ "open": true })).await;
+        assert_eq!(taken.status, 409);
+    }
+    let limited =
+        password_register(&http, "erin", "pw", &Person::new(), json!({ "open": true })).await;
+    assert_eq!((limited.status, limited.code()), (429, "RATE_LIMITED"));
+}

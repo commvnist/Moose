@@ -144,6 +144,9 @@ export interface Saved {
   /// friend may reach this account here and each direct conversation the
   /// old home hosted is started again here.
   movedFrom?: string;
+  /// On a move's new home's device: the profile handed over (its picture
+  /// base64url), kept until it is stored at the new home.
+  profileToMove?: { status: string; about: string; picture: string | null; pictureType: string | null };
   /// Hosts by when a connection there was last lost and none signed in
   /// since: a group whose host stays out of reach a week is shown as gone.
   unreachable?: Record<string, number>;
@@ -161,6 +164,14 @@ export interface Saved {
   follows?: { old: string; next: string; at: number; followed?: boolean }[];
   /// When this device last took new keys of the account's own.
   keysChangedAt?: number;
+  /// This account's profile key (base64url), which its texts carry and
+  /// the vault item `profile` holds, once one was made.
+  profileKey?: string;
+  /// Profile keys others' messages carried, by their address.
+  profileKeys?: Record<string, string>;
+  /// A new recovery key sent to the home and not yet seen there: shown
+  /// once the home's document names it, dropped otherwise.
+  recoveryChange?: { fresh: string; at: number };
 }
 
 /// A key change kept until it is seen to land, with any earlier one still

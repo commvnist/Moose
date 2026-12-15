@@ -29,12 +29,17 @@ and Caddy (for HTTPS).
 - **Files.** Attach files of up to 100 MB (the server's owner can change the
   limit); images show in the message.
 - **Sign-up in one step.** A new user opens an invite link, types a display
-  name and approves a passkey prompt (or chooses a password where the
-  browser has no suitable passkey support).
+  name and chooses a password, or a passkey instead where the browser
+  supports one. A server's owner can also let anyone sign up without an
+  invite.
+- **Profiles.** A picture, a status line and a description, end-to-end
+  encrypted: only people who read your messages can see them. Your display
+  name can change too.
 - **Devices and recovery.** Sign in on another device with your passkey or
   password, or link one by QR code from a signed-in device. Remove a lost
-  device, change your account's keys with your recovery key, and move your
-  account to another server you belong to.
+  device, change your account's keys with your recovery key, replace the
+  recovery key itself, and move your account to another server you belong
+  to.
 - **Offline start.** The web app opens with no network from its saved state.
 
 ## Install a server
@@ -74,7 +79,11 @@ up, file limits, and running several server processes.
   - As the server's owner, open the link the install printed, then name
     your community and yourself. Use **Invite people** to make invite links.
   - As a new user, open an invite link, type what people should call you,
-    and approve the passkey prompt. That server becomes your home.
+    and choose a password (or **Use a passkey instead**). That server
+    becomes your home. On a server whose owner turned on open sign-up,
+    **Create an account** on its front page does the same with no invite.
+  - **Settings** (the gear beside your name) edits your profile and makes a
+    new recovery key.
   - Already have an account on another server? On the invite page, enter
     your address (`you@your.server`); you join from your own server's app.
   - Add a friend by their address under **Home**; join more servers with

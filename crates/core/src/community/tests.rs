@@ -2120,3 +2120,55 @@ fn a_lost_branch_narrows_access_here_and_widens_none() {
             .contains(Permissions::SEND_MESSAGES)
     );
 }
+
+#[test]
+fn a_member_s_new_recovery_key_and_a_rotation_it_signs_are_followed_from_their_documents() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    // The log pins Alice's first recovery key; her next document names a
+    // new one and carries the change her first key signed.
+    let second = RecoveryKey::generate();
+    let changed = crate::identity::change_recovery(
+        &alice.key,
+        &alice.document(),
+        &alice.recovery,
+        &second,
+        log.time,
+    )
+    .unwrap();
+    log.by(
+        &alice,
+        PbChange::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(changed.clone()),
+        }),
+    );
+    // Later she loses her key: the rotation is signed by the new recovery
+    // key, which a log that missed the update learns from the document.
+    let mut missed = Log::found(&owner);
+    missed.admit(&owner, &alice);
+    let new_key = SigningKey::generate();
+    let certificate = crate::identity::issue_device_certificate(
+        &new_key,
+        SigningKey::generate().public(),
+        "Laptop",
+        missed.time,
+    );
+    let (statement, next) =
+        crate::identity::rotate_identity(&second, &changed, &new_key, &certificate, missed.time)
+            .unwrap();
+    for log in [&mut log, &mut missed] {
+        let effect = log
+            .try_key(&new_key, rotate(statement.clone(), next.clone()))
+            .unwrap()
+            .effect;
+        assert_eq!(
+            effect,
+            Effect::IdentityRotated {
+                old: alice.id(),
+                new: new_key.public()
+            }
+        );
+    }
+}

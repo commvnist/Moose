@@ -7,7 +7,8 @@ import type { ConversationEntry, FriendEntry, ListEntry } from "./store";
 /// What lets this browser make an account here: the setup link's token, an
 /// invite, or, for a move, the identity another page of this account
 /// handed over (`moveTake`).
-export type Admission = { claimToken: string } | { inviteCode: string } | { move: true };
+/// `open`: open sign-up, where the server allows it.
+export type Admission = { claimToken: string } | { inviteCode: string } | { move: true } | { open: true };
 
 /// What a moving account's page hands the new home's page: the identity
 /// and what its vault items hold, so the new home's page makes its own
@@ -21,6 +22,10 @@ export interface Handover {
   list: ListEntry[];
   friends: FriendEntry[];
   conversations: ConversationEntry[];
+  /// The key the account's profile is sealed with, and the profile itself
+  /// as last read, to seal again for the new address.
+  profileKey?: string;
+  profile?: Profile | null;
 }
 
 export type Request =
@@ -52,6 +57,22 @@ export type Request =
   | { op: "createInvite"; hours: number; maxUses: number }
   | { op: "audit" }
   | { op: "recoverySaved" }
+  /// Replaces the account's recovery key with a new one, shown for saving
+  /// once its home holds it. `recovery` is the current one; empty uses the
+  /// one this device made and still shows.
+  | { op: "changeRecovery"; recovery: string }
+  /// Whether this server takes accounts without an invite.
+  | { op: "signupOpen" }
+  /// Saves this account's profile (shared, sealed, with whoever reads its
+  /// messages) and its display name (in its public identity document).
+  | {
+      op: "saveProfile";
+      displayName: string;
+      status: string;
+      about: string;
+      picture: Uint8Array | null;
+      pictureType: string | null;
+    }
   /// The test call is done with on the server shown.
   | { op: "callChecked" }
   /** Signs this browser in to an existing account by passkey (the page
@@ -459,6 +480,22 @@ export interface ConversationScreen {
   reading: string | null;
 }
 
+/// A person's profile, as their app sealed it and their messages' key
+/// opened it.
+export interface Profile {
+  status: string;
+  about: string;
+  /// A small picture, of `pictureType` (PNG, JPEG or WebP).
+  picture: Uint8Array | null;
+  pictureType: string | null;
+}
+
+/// Limits on a profile, which its app keeps to.
+export const PROFILE_STATUS_MAX = 100;
+export const PROFILE_ABOUT_MAX = 600;
+export const PROFILE_PICTURE_MAX = 24 * 1024;
+export const PROFILE_PICTURE_TYPES = ["image/webp", "image/png", "image/jpeg"];
+
 export interface HomeScreen {
   friends: Friend[];
   requests: FriendRequest[];
@@ -469,8 +506,9 @@ export interface HomeScreen {
   dmsAtHome: boolean;
   /// The devices this account's identity document lists, oldest first.
   devices: { device: string; label: string; issuedAt: number; current: boolean }[];
-  /// This account's address, which names its home.
+  /// This account's address, which names its home, and its display name.
   address: string;
+  displayName: string;
   /// Where the account moved, when its address names another server than
   /// this device's home: the device stops writing there and shows how to
   /// sign in at the new home.
@@ -496,6 +534,8 @@ export type CallEvent =
 
 export type Push =
   | { type: "screen"; screen: Screen }
+  /// Every profile this device could open, by address, whenever one changes.
+  | { type: "profiles"; profiles: Record<string, Profile> }
   | { type: "call"; where: string; event: CallEvent }
   /// This device was removed from its account, or the account's keys
   /// were changed on another device, and it kept nothing.

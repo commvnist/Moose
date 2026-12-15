@@ -33,6 +33,8 @@ import init, {
   moved_document,
   new_device,
   new_identity,
+  new_recovery_key,
+  recovery_public,
   open_inbox_item,
   public_key_of,
   qr_svg,
@@ -45,6 +47,8 @@ import init, {
   vault_seal,
   with_address,
   with_device,
+  with_display_name,
+  with_recovery,
   without_device,
   unwrap_for_passkey,
   unwrap_for_password,
@@ -68,6 +72,7 @@ import type {
   Handover,
   HomeScreen,
   PendingMessage,
+  Profile,
   ReplyEnvelope,
   Request,
   Screen,
@@ -75,7 +80,13 @@ import type {
   UploadChip,
   View,
 } from "./protocol";
-import { shownInline } from "./protocol";
+import {
+  PROFILE_ABOUT_MAX,
+  PROFILE_PICTURE_MAX,
+  PROFILE_PICTURE_TYPES,
+  PROFILE_STATUS_MAX,
+  shownInline,
+} from "./protocol";
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
   History,
@@ -325,6 +336,7 @@ function tabs(): ServerTab[] {
 function push() {
   const c = conns.get(active);
   const screen = c?.screen ?? emptyScreen(active);
+  wantProfiles(c?.screen.view ?? null);
   postMessage({
     type: "screen",
     screen: {
@@ -336,7 +348,8 @@ function push() {
       callCheck: saved?.servers[active]?.callCheck === true,
       recovery: saved?.recovery ?? null,
       warning: listWarning,
-      atHome,
+      // With no community shown (none at home), Home is.
+      atHome: atHome || !saved?.servers[active],
       home: homeScreen(),
     },
   });
@@ -469,7 +482,9 @@ type EngineEvent =
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
-  | ({ type: "message"; history: boolean } & Omit<ChatMessage, "attachments"> & { attachments: ArrivedFile[] })
+  | ({ type: "message"; history: boolean; profileKey: string | null } & Omit<ChatMessage, "attachments"> & {
+      attachments: ArrivedFile[];
+    })
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }
   | { type: "failed"; channel: number | null; message: string }
@@ -917,7 +932,11 @@ function placeOf(where: string, k: Keeper): Place | null {
 }
 
 /// A message the engine opened: shown, and kept if it is new here.
-function received(where: string, k: Keeper, event: KeptMessage) {
+function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: string | null }) {
+  if (event.profileKey) {
+    const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
+    if (sender) learnProfileKey(sender.address, event.profileKey);
+  }
   const m: KeptMessage = {
     id: event.id,
     channel: event.channel,
@@ -1043,6 +1062,7 @@ function open(host: string): Conn {
 
 function start(c: Conn, session: Session, fromSnapshot = false) {
   c.session = session;
+  if (saved?.profileKey) session.set_profile_key(saved.profileKey);
   c.signedIn = false;
   for (const s of c.spaces.values()) s.session?.disconnected();
   c.restored = fromSnapshot;
@@ -1427,6 +1447,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
     const inherit = saved!.spaces[s.key]?.inherit;
     if (inherit) s.session.inherit_keys(inherit);
   }
+  if (saved?.profileKey) s.session.set_profile_key(saved.profileKey);
   s.restored = restored !== null;
   s.screen.messages = {};
   s.screen.ready = [];
@@ -1771,6 +1792,7 @@ function homeScreen(): HomeScreen | null {
     dmsAtHome: saved.dmsAtHome,
     devices: devices(saved),
     address: info(keysOf(saved).document).address,
+    displayName: info(keysOf(saved).document).displayName,
     moved: movedTo(),
     notice: homeNotice,
   };
@@ -3321,6 +3343,8 @@ interface DocumentInfo {
   displayName: string;
   devices: { device: string; label: string; issuedAt: number }[];
   revoked: string[];
+  /// The recovery key it pins: its public signing key.
+  recovery: string;
 }
 
 function info(document: string): DocumentInfo {
@@ -3373,6 +3397,9 @@ async function adopt(document: string) {
   }
   keys.document = document;
   saved.identity = JSON.stringify(keys);
+  // A recovery key shown here for saving that another device has since
+  // replaced no longer works: it isn't offered any more.
+  if (saved.recovery && recovery_public(saved.recovery) !== next.recovery) saved.recovery = null;
   for (const c of conns.values()) {
     if (c.session) {
       c.session.set_document(document, Date.now());
@@ -3471,9 +3498,13 @@ async function keysChangedElsewhere(statement: string) {
 
 async function keysChangedTo(old: string, statement: string): Promise<boolean> {
   if (!saved || info(keysOf(saved).document).identity !== old) return false;
+  // The home's document carries any recovery-key change this device
+  // missed, which the statement may be signed by.
+  const newer = await homeDocument(homeName(saved));
+  if (!saved || info(keysOf(saved).document).identity !== old) return false;
   let away = false;
   try {
-    away = rotated_away(keysOf(saved).document, statement);
+    away = rotated_away(keysOf(saved).document, statement, newer ?? "");
   } catch {
     away = false;
   }
@@ -3739,10 +3770,15 @@ async function dropPendingUnlessFor(name: string) {
 /// a Problem the person can act on.
 async function authed(token: string, method: string, path: string, body?: unknown): Promise<Response> {
   try {
+    // Bytes go as they are; anything else as JSON.
+    const raw = body instanceof Uint8Array;
     return await fetch(path, {
       method,
-      headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body ? { "content-type": raw ? "application/octet-stream" : "application/json" } : {}),
+      },
+      body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
     });
   } catch {
     throw new Problem("Can't reach your server. Check your connection and try again.");
@@ -4084,7 +4120,13 @@ async function signInWith(
     ? (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "servers", list.ciphertext))) as ListEntry[])
     : [];
   const root = entries.find((e) => e.server === host)?.root;
+  const profileItem = items.find((i) => i.item === "profile");
+  const profileKey = profileItem
+    ? (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "profile", profileItem.ciphertext))) as { key: string })
+        .key
+    : undefined;
   const state: Saved = {
+    ...(profileKey ? { profileKey } : {}),
     home: host,
     identity: JSON.stringify({
       identitySeed: kept.identitySeed,
@@ -4092,15 +4134,20 @@ async function signInWith(
       document,
       certificate,
     }),
-    servers: {
-      [host]: {
-        snapshot: null,
-        // Signed in only, to the community the list names; or, from this
-        // server's invite page, joining with that invite.
-        intent: JSON.stringify(inviteCode ? joinIntent(inviteCode) : root ? { root } : {}),
-        inviteLink: null,
-      },
-    },
+    // An account in no community here (made by open sign-up) has no
+    // home tab: its list doesn't name the home.
+    servers:
+      inviteCode || !list || present(entries).some((e) => e.server === host)
+        ? {
+            [host]: {
+              snapshot: null,
+              // Signed in only, to the community the list names; or, from
+              // this server's invite page, joining with that invite.
+              intent: JSON.stringify(inviteCode ? joinIntent(inviteCode) : root ? { root } : {}),
+              inviteLink: null,
+            },
+          }
+        : {},
     list: [],
     vaultKey,
     token: session.token,
@@ -4161,6 +4208,7 @@ function admissionBody(admission: Admission, name: string) {
       },
     };
   }
+  if ("open" in admission) return { open: true };
   return "claimToken" in admission
     ? { claim_token: admission.claimToken }
     : { invite_code: splitInvite(admission.inviteCode).code };
@@ -4222,10 +4270,11 @@ function newAccount(
     },
     {
       item: "servers",
-      ciphertext: vault_seal(vaultKey, "servers", encode([{ server: host, addedAt }])),
+      // An open sign-up joins no community, so its list starts empty.
+      ciphertext: vault_seal(vaultKey, "servers", encode("open" in admission ? [] : [{ server: host, addedAt }])),
     },
   ];
-  let intent: unknown;
+  let intent: unknown = {};
   let inviteLink: string | null = null;
   let setup: string | undefined;
   if ("claimToken" in admission) {
@@ -4234,7 +4283,7 @@ function newAccount(
     intent = { found: { claimToken: admission.claimToken, ...found } };
     setup = JSON.stringify({ found });
     inviteLink = `${location.origin}/invite#${code}`;
-  } else {
+  } else if (!("open" in admission)) {
     intent = joinIntent(admission.inviteCode);
   }
   const keys = {
@@ -4246,15 +4295,20 @@ function newAccount(
   const state: Saved = {
     home: host,
     identity: JSON.stringify(keys),
-    servers: {
-      [host]: {
-        snapshot: null,
-        intent: JSON.stringify(intent),
-        inviteLink,
-        ...("claimToken" in admission ? { callCheck: true, setup } : {}),
-      },
-    },
-    list: [{ server: host, addedAt }],
+    // Without a community, the home is only signed in to, for the inbox
+    // and the conversations it hosts, and has no tab of its own.
+    servers:
+      "open" in admission
+        ? {}
+        : {
+            [host]: {
+              snapshot: null,
+              intent: JSON.stringify(intent),
+              inviteLink,
+              ...("claimToken" in admission ? { callCheck: true, setup } : {}),
+            },
+          },
+    list: "open" in admission ? [] : [{ server: host, addedAt }],
     vaultKey,
     token: null,
     recovery: identity.recovery,
@@ -4262,6 +4316,333 @@ function newAccount(
     ...socialDefaults(),
   };
   return { identity, vaultKey, items, state };
+}
+
+// -- Profiles ----------------------------------------------------------------
+
+/// Every profile is sealed padded to this size, so its length tells the
+/// server nothing of what it holds.
+const PROFILE_PADDED = 48 * 1024;
+/// A profile is read again after this long, when it is still wanted.
+const PROFILE_FRESH_MS = 10 * 60_000;
+/// People whose profile keys are kept at most; past it, the oldest go.
+const PROFILE_KEYS_KEPT = 5000;
+
+/// Profiles read and opened (null: none, or it didn't open), by address.
+const profiles = new Map<string, { at: number; profile: Profile | null }>();
+const profileReads = new Set<string>();
+
+/// What a profile is sealed for: the address it belongs to, so one
+/// account's sealed profile never opens as another's.
+function profileLabel(address: string): string {
+  return `profile ${address}`;
+}
+
+function sealProfile(key: string, address: string, profile: Profile): Uint8Array {
+  const body = new TextEncoder().encode(
+    JSON.stringify({
+      status: profile.status,
+      about: profile.about,
+      picture: profile.picture ? b64(profile.picture) : null,
+      pictureType: profile.picture ? profile.pictureType : null,
+    }),
+  );
+  if (body.length > PROFILE_PADDED) throw new Problem("This profile is too large. Use a smaller picture.");
+  const padded = new Uint8Array(PROFILE_PADDED);
+  padded.set(body);
+  return unb64(vault_seal(key, profileLabel(address), padded));
+}
+
+/// A sealed profile opened with `key`, keeping only what the app shows:
+/// text within its limits and a picture of an allowed type and size.
+function openProfile(key: string, address: string, sealed: Uint8Array): Profile | null {
+  let opened: Uint8Array;
+  try {
+    opened = vault_open(key, profileLabel(address), b64(sealed));
+  } catch {
+    return null;
+  }
+  let end = opened.length;
+  while (end > 0 && opened[end - 1] === 0) end--;
+  let parsed: { status?: unknown; about?: unknown; picture?: unknown; pictureType?: unknown };
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(opened.subarray(0, end))) as typeof parsed;
+  } catch {
+    return null;
+  }
+  const text = (value: unknown, max: number) => (typeof value === "string" ? value.slice(0, max) : "");
+  let picture: Uint8Array | null = null;
+  let pictureType: string | null = null;
+  if (typeof parsed.picture === "string" && PROFILE_PICTURE_TYPES.includes(parsed.pictureType as string)) {
+    try {
+      const bytes = unb64(parsed.picture);
+      if (bytes.length <= PROFILE_PICTURE_MAX) {
+        picture = bytes;
+        pictureType = parsed.pictureType as string;
+      }
+    } catch {
+      // Not base64: no picture.
+    }
+  }
+  return {
+    status: text(parsed.status, PROFILE_STATUS_MAX),
+    about: text(parsed.about, PROFILE_ABOUT_MAX),
+    picture,
+    pictureType,
+  };
+}
+
+/// The key that opens `address`'s profile: this account's own, or one
+/// their messages carried.
+function profileKeyOf(address: string): string | null {
+  if (!saved) return null;
+  if (address === info(keysOf(saved).document).address) return saved.profileKey ?? null;
+  return saved.profileKeys?.[address] ?? null;
+}
+
+/// Keeps the profile key a message from `address` carried, reading their
+/// profile again when it is new.
+function learnProfileKey(address: string, key: string) {
+  if (!saved || address === info(keysOf(saved).document).address) return;
+  const keys = (saved.profileKeys ??= {});
+  if (keys[address] === key) return;
+  delete keys[address];
+  keys[address] = key;
+  const addresses = Object.keys(keys);
+  for (const old of addresses.slice(0, Math.max(0, addresses.length - PROFILE_KEYS_KEPT))) delete keys[old];
+  profiles.delete(address);
+  void persist();
+  void readProfile(address);
+}
+
+/// Reads the profiles of the people shown (this account, friends, the
+/// members of `view` and of the open conversation) that aren't fresh.
+function wantProfiles(view: View | null) {
+  if (!saved) return;
+  const wanted = new Set<string>([info(keysOf(saved).document).address]);
+  for (const f of present(saved.friends)) wanted.add(f.address);
+  for (const m of view?.community?.members ?? []) wanted.add(m.address);
+  const open = selected ? findSpace(selected) : null;
+  for (const m of open?.screen.view?.community?.members ?? []) wanted.add(m.address);
+  const now = Date.now();
+  for (const address of wanted) {
+    const known = profiles.get(address);
+    if (known && now - known.at < PROFILE_FRESH_MS) continue;
+    if (profileKeyOf(address)) void readProfile(address);
+  }
+}
+
+async function readProfile(address: string) {
+  const key = profileKeyOf(address);
+  if (!key || profileReads.has(address)) return;
+  const at = address.lastIndexOf("@");
+  const domain = domainOf(address);
+  if (at <= 0 || !domain) return;
+  profileReads.add(address);
+  try {
+    const response = await fetch(
+      `${originOf(domain)}/.well-known/comvoip/profile/${encodeURIComponent(address.slice(0, at))}`,
+      { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) },
+    );
+    if (response.status !== 200 && response.status !== 404) return;
+    const profile =
+      response.status === 200 ? openProfile(key, address, new Uint8Array(await response.arrayBuffer())) : null;
+    profiles.set(address, { at: Date.now(), profile });
+    pushProfiles();
+  } catch {
+    // Unreachable for now: asked again when next wanted.
+  } finally {
+    profileReads.delete(address);
+  }
+}
+
+function pushProfiles() {
+  const shown: Record<string, Profile> = {};
+  for (const [address, { profile }] of profiles) if (profile) shown[address] = profile;
+  postMessage({ type: "profiles", profiles: shown } satisfies Push);
+}
+
+/// This account's profile key, from this device or the vault; made and
+/// saved to the vault when `make` and the account has none yet.
+async function ownProfileKey(make: boolean): Promise<string | null> {
+  if (!saved) return null;
+  if (saved.profileKey) return saved.profileKey;
+  if (!saved.vaultKey || !saved.token) return null;
+  const vaultKey = saved.vaultKey;
+  type Item = { item: string; ciphertext: string; version: number };
+  const listed = await account("GET", "/v1/account/vault");
+  if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try again.`);
+  let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === "profile") ?? null;
+  const open = (item: Item) =>
+    (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "profile", item.ciphertext))) as { key: string }).key;
+  if (!current && make) {
+    const key = vault_key();
+    const put = await account("PUT", "/v1/account/vault/profile", {
+      ciphertext: vault_seal(vaultKey, "profile", new TextEncoder().encode(JSON.stringify({ key }))),
+      version: 0,
+    });
+    if (put.ok) {
+      current = null;
+      setProfileKey(key);
+    } else if (put.status === 409) {
+      // Another device made one first: use that.
+      current = ((await put.json()) as { current: Item | null }).current;
+    } else {
+      throw new Problem(`Your server answered ${put.status}. Try again.`);
+    }
+  }
+  if (current) setProfileKey(open(current));
+  await persist();
+  return saved.profileKey ?? null;
+}
+
+function setProfileKey(key: string) {
+  if (!saved) return;
+  saved.profileKey = key;
+  for (const c of conns.values()) {
+    c.session?.set_profile_key(key);
+    for (const s of c.spaces.values()) s.session?.set_profile_key(key);
+  }
+}
+
+/// Saves this account's profile, sealed, at its home, and its display
+/// name in its identity document.
+async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
+  if (!saved?.token) throw new Problem("Sign in again on this device to change your profile.");
+  const status = request.status.trim();
+  const about = request.about.trim();
+  if (status.length > PROFILE_STATUS_MAX) throw new Problem(`A status has at most ${PROFILE_STATUS_MAX} characters.`);
+  if (about.length > PROFILE_ABOUT_MAX) throw new Problem(`A description has at most ${PROFILE_ABOUT_MAX} characters.`);
+  const picture = request.picture;
+  if (picture && (picture.length > PROFILE_PICTURE_MAX || !PROFILE_PICTURE_TYPES.includes(request.pictureType ?? ""))) {
+    throw new Problem("Use a smaller picture.");
+  }
+  const keys = keysOf(saved);
+  const displayName = request.displayName.trim();
+  if (displayName !== info(keys.document).displayName) {
+    const rename = (current: string) =>
+      info(current).displayName === displayName ? null : with_display_name(keys.identitySeed, current, displayName);
+    const current = (await homeDocument(homeName(saved))) ?? keys.document;
+    const first = rename(current);
+    await adopt(first === null ? current : await storeDocument(saved.token, first, rename));
+  }
+  // A newer profile replaces one a move handed over and hasn't stored yet.
+  if (saved.profileToMove) {
+    delete saved.profileToMove;
+    await persist();
+  }
+  await storeProfile({ status, about, picture, pictureType: picture ? request.pictureType : null });
+  push();
+}
+
+/// Stores the profile a move handed over at the new home, once.
+async function moveProfile() {
+  const kept = saved?.profileToMove;
+  if (!kept || !saved) return;
+  try {
+    // One the new home already holds (saved on another device since) is
+    // newer: the handed-over one goes.
+    const held = await fetch(`/.well-known/comvoip/profile/${encodeURIComponent(homeName(saved))}`, {
+      cache: "no-store",
+    });
+    if (held.status !== 200 && held.status !== 404) throw new Error(`reading the profile answered ${held.status}`);
+    if (held.status === 404 && saved?.profileToMove === kept) {
+      await storeProfile({ ...kept, picture: kept.picture ? unb64(kept.picture) : null });
+    }
+  } catch (error) {
+    console.warn("comvoip: the profile didn't move yet:", error);
+    return;
+  }
+  if (saved?.profileToMove === kept) {
+    delete saved.profileToMove;
+    await persist();
+  }
+}
+
+/// Seals `profile` for this account's address and stores it at its home.
+async function storeProfile(profile: Profile) {
+  const key = await ownProfileKey(true);
+  if (!key || !saved?.token) throw new Problem("Sign in again on this device to change your profile.");
+  const address = info(keysOf(saved).document).address;
+  const response = await authed(saved.token, "PUT", "/v1/account/profile", sealProfile(key, address, profile));
+  if (!response.ok) throw new Problem(`Your server answered ${response.status}. Try again.`);
+  profiles.set(address, { at: Date.now(), profile });
+  pushProfiles();
+}
+
+// -- Recovery key --------------------------------------------------------------
+
+/// Settles a recovery-key change sent before this device last stopped, or
+/// whose answer was lost: shown for saving if the home holds it, else
+/// dropped, since it never took effect.
+async function settleRecoveryChange(): Promise<void> {
+  const change = saved?.recoveryChange;
+  if (!saved || !change) return;
+  const current = await homeDocument(homeName(saved));
+  if (current === null) return;
+  if (info(current).recovery === recovery_public(change.fresh)) {
+    saved.recovery = change.fresh;
+    saved.recoveryMadeAt = change.at;
+  }
+  delete saved.recoveryChange;
+  await adopt(current);
+  await persist();
+  push();
+}
+
+/// Replaces the account's recovery key: the current one, `typed` (or the
+/// one this device still shows), signs the change to a new one, which the
+/// home then holds and every device and server follows. The new key is
+/// kept from before the request is sent, so a lost answer can't leave the
+/// account on a key nobody saw.
+async function changeRecovery(typed: string) {
+  if (!saved?.token) throw new Problem("Sign in again on this device to change your recovery key.");
+  await settleRecoveryChange();
+  const current = typed.trim() || saved.recovery;
+  if (!current) throw new Problem("Enter your current recovery key.");
+  const keys = keysOf(saved);
+  const fresh = new_recovery_key();
+  const freshPublic = recovery_public(fresh);
+  const change = (document: string) =>
+    info(document).recovery === freshPublic
+      ? null
+      : with_recovery(keys.identitySeed, document, current, fresh, Date.now());
+  const document = (await homeDocument(homeName(saved))) ?? keys.document;
+  // Checks the current key before anything is kept or sent.
+  let first: string;
+  try {
+    first = change(document)!;
+  } catch (error) {
+    throw new Problem((error as Error).message);
+  }
+  saved.recoveryChange = { fresh, at: Date.now() };
+  await persist();
+  let stored: string;
+  try {
+    stored = await storeDocument(saved.token, first, change);
+  } catch (error) {
+    // Refused, or the answer lost: the home's document says which.
+    await settleRecoveryChange();
+    if (saved.recovery === fresh) return;
+    throw error;
+  }
+  delete saved.recoveryChange;
+  saved.recovery = fresh;
+  saved.recoveryMadeAt = Date.now();
+  await adopt(stored);
+  await persist();
+  push();
+}
+
+// -- Open sign-up --------------------------------------------------------------
+
+async function signupOpen(): Promise<boolean> {
+  try {
+    const response = await fetch("/v1/signup", { cache: "no-store" });
+    return response.ok && ((await response.json()) as { open?: boolean }).open === true;
+  } catch {
+    return false;
+  }
 }
 
 // -- Moving home -------------------------------------------------------------
@@ -4289,6 +4670,8 @@ function handOver(port: MessagePort) {
     list: saved.list,
     friends: saved.friends,
     conversations: saved.conversations,
+    profileKey: saved.profileKey,
+    profile: profiles.get(info(keys.document).address)?.profile ?? null,
   };
   port.postMessage({ handover });
   port.close();
@@ -4322,7 +4705,7 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// listed in the identity's next document, which names the new address,
 /// and a new vault key sealing what the old page handed over.
 function movedAccount(name: string) {
-  const { identitySeed, document, changedAt, list, friends, conversations } = movingHandover();
+  const { identitySeed, document, changedAt, list, friends, conversations, profileKey } = movingHandover();
   const host = location.host;
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
   const made = JSON.parse(
@@ -4340,6 +4723,7 @@ function movedAccount(name: string) {
     seal("servers", servers),
     seal("friends", friends),
     seal("conversations", conversations),
+    ...(profileKey ? [seal("profile", { key: profileKey })] : []),
   ];
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
@@ -4362,6 +4746,7 @@ function movedAccount(name: string) {
     recoveryMadeAt: 0,
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
+    ...(profileKey ? { profileKey } : {}),
   };
   return { document: made.document, vaultKey, items, state };
 }
@@ -4378,8 +4763,15 @@ function accountFor(displayName: string, name: string, admission: Admission, com
 /// lists, as a sign-in does.
 function accountMade(admission: Admission) {
   if (!("move" in admission) || !moving) return;
+  const { profile } = moving.handover;
   moving.port.close();
   moving = null;
+  // The profile, sealed again for the new address, at the new home: kept
+  // until that is done, and tried again at each start.
+  if (profile && saved) {
+    saved.profileToMove = { ...profile, picture: profile.picture ? b64(profile.picture) : null };
+    void persist().then(moveProfile);
+  }
   void syncList();
   void syncVault("friends");
   void syncVault("conversations");
@@ -4397,7 +4789,14 @@ async function finishAccount(state: Saved, session: { token: string }) {
   whoAmI(state);
   await persist();
   active = state.home;
-  open(state.home);
+  openHome();
+}
+
+/// The home's connection: its community, or, for an account in none
+/// there, one that only signs in.
+function openHome() {
+  if (saved?.servers[saved.home]) open(saved.home);
+  else if (saved) connFor(saved.home);
 }
 
 // -- Requests from the page ---------------------------------------------------
@@ -4451,6 +4850,7 @@ async function serve(request: Request): Promise<unknown> {
       if (!saved) return { account: false };
       if (!moved) {
         for (const host of Object.keys(saved.servers)) open(host);
+        if (!saved.servers[saved.home]) openHome();
         for (const key of Object.keys(saved.spaces)) openSpace(key);
       }
       void syncList();
@@ -4458,6 +4858,11 @@ async function serve(request: Request): Promise<unknown> {
       void syncVault("conversations");
       void flushOutbox();
       void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
+      void moveProfile();
+      void settleRecoveryChange().catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e));
+      void ownProfileKey(false)
+        .then(() => push())
+        .catch((e: unknown) => console.warn("comvoip: profile key not read:", e));
       return { account: true };
     }
     case "preview": {
@@ -4990,6 +5395,14 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "changeRecovery":
+      await changeRecovery(request.recovery);
+      return null;
+    case "saveProfile":
+      await saveProfile(request);
+      return null;
+    case "signupOpen":
+      return await signupOpen();
     case "recoverySaved": {
       if (saved) {
         saved.recovery = null;

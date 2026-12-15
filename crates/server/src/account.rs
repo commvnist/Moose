@@ -63,6 +63,8 @@ pub struct Accounts {
     by_network: Limiter<String>,
     /// Password sign-in attempts per account name: 10 a minute.
     by_name: Limiter<String>,
+    /// Accounts made by open sign-up per client network: 3 an hour.
+    open_by_network: Limiter<String>,
 }
 
 impl Accounts {
@@ -97,6 +99,7 @@ impl Accounts {
             opaque,
             by_network: Limiter::new(10.0 / 60.0, 20.0),
             by_name: Limiter::new(10.0 / 60.0, 10.0),
+            open_by_network: Limiter::new(3.0 / 3600.0, 3.0),
         })
     }
 }
@@ -241,6 +244,9 @@ pub struct Admission {
     pub claim_token: Option<String>,
     #[serde(default)]
     pub member_proof: Option<MemberProof>,
+    /// Open sign-up: no invite, where the server allows it.
+    #[serde(default)]
+    pub open: bool,
 }
 
 /// An identity's proof that it may make this server its home: its current
@@ -504,6 +510,24 @@ fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure
         .map_err(Failure::limited)
 }
 
+/// Open sign-ups per client network, counted once a name is found free,
+/// so trying taken names costs nothing.
+fn limit_open(
+    app: &App,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    admitted: &Admitted,
+) -> Result<(), Failure> {
+    if !matches!(admitted, Admitted::Open) {
+        return Ok(());
+    }
+    let ip = client_ip(app.config.behind_proxy, peer, headers);
+    app.accounts
+        .open_by_network
+        .take(&community::prefix(ip), Instant::now())
+        .map_err(Failure::limited)
+}
+
 /// The canonical (lowercase) form of a user name.
 fn check_name(name: &str) -> Result<String, Failure> {
     address::parse_name(name).map_err(|_| {
@@ -519,6 +543,9 @@ enum Admitted {
     Claim,
     /// An invite, which makes at most as many accounts as it has uses.
     Invite { code_hash: Vec<u8>, max_uses: u32 },
+    /// Open sign-up, which the server's settings allow: an account that
+    /// joins no community.
+    Open,
     /// A member of this server's community moving its home here: `known`
     /// is what the community's log knows of the identity, with the
     /// document the proof carried offered to it.
@@ -621,6 +648,18 @@ async fn admit(
                 cause: String::new(),
             }),
         };
+    }
+    if admission.open && app.config.open_signup {
+        // The owner's setup link makes the first account; until it has,
+        // nobody else may take the server.
+        if !claimed(&app.pool).await? {
+            return Err(Failure::new(
+                StatusCode::FORBIDDEN,
+                ErrorCode::NotPermitted,
+                "This server isn't set up yet. Its owner opens it with the setup link first.",
+            ));
+        }
+        return Ok(Admitted::Open);
     }
     Err(Failure::new(
         StatusCode::FORBIDDEN,
@@ -749,6 +788,8 @@ async fn create_account(
             }
             store_moved(&mut tx, known, &signed).await?;
         }
+        // Checked at admission: a claimed server stays claimed.
+        Admitted::Open => {}
         Admitted::Claim => {
             let any: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts)")
                 .fetch_one(&mut *tx)
@@ -1064,6 +1105,7 @@ pub async fn passkey_register_start(
     let name = check_name(&body.name)?;
     let admitted = admit(&app, &body.admission, &name, Stage::Start).await?;
     check_free(&app, &name, &admitted).await?;
+    limit_open(&app, peer, &headers, &admitted)?;
     let user_handle = Uuid::from_bytes(random_bytes());
     let (options, state) =
         start_discoverable_registration(&app, user_handle, &name, &body.display_name)?;
@@ -1191,6 +1233,7 @@ pub async fn password_register_start(
     let name = check_name(&body.name)?;
     let admitted = admit(&app, &body.admission, &name, Stage::Start).await?;
     check_free(&app, &name, &admitted).await?;
+    limit_open(&app, peer, &headers, &admitted)?;
     let request = RegistrationRequest::<Suite>::deserialize(&decode_b64(&body.request)?)
         .map_err(|_| Failure::malformed())?;
     let started =
@@ -1381,6 +1424,26 @@ pub async fn unknown_path() -> Failure {
         ErrorCode::NotFound,
         "This server has no such API. Update the app and try again.",
     )
+}
+
+/// Whether this server takes open sign-ups now.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct SignUp {
+    pub open: bool,
+}
+
+/// `GET /v1/signup`: whether anyone may make an account here without an
+/// invite: the settings allow it and the owner has claimed the server.
+pub async fn signup(State(app): State<Arc<App>>) -> Result<Json<SignUp>, Failure> {
+    let open = app.config.open_signup && claimed(&app.pool).await?;
+    Ok(Json(SignUp { open }))
+}
+
+/// Whether the server's owner has made its first account.
+async fn claimed(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts)")
+        .fetch_one(pool)
+        .await
 }
 
 pub async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Me>, Failure> {
@@ -1606,7 +1669,7 @@ pub async fn identity_put(
             return Err(Failure::new(
                 StatusCode::FORBIDDEN,
                 ErrorCode::NotPermitted,
-                "This document isn't this account's identity, or changes its recovery key.",
+                "This document isn't this account's identity, or changes its recovery key without the current recovery key's signature.",
             ));
         }
         Err(_) => return Err(Failure::malformed()),
@@ -1631,14 +1694,18 @@ pub async fn identity_put(
         };
         return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
     }
+    // A new recovery key is taken only with the change its predecessor
+    // signed, which `offer_document` followed above.
     sqlx::query(
-        "UPDATE identities SET document = $2, version = $3, address = $4, updated_at = now()
+        "UPDATE identities SET document = $2, version = $3, address = $4, recovery_key = $5,
+                updated_at = now()
          WHERE identity_key = $1",
     )
     .bind(document.identity_key.as_bytes().as_slice())
     .bind(presented.encode_to_vec())
     .bind(document.version as i64)
     .bind(document.address.to_string())
+    .bind(document.recovery.sign_key.as_bytes().as_slice())
     .execute(&mut *tx)
     .await?;
     // A removal ends the removed devices' sessions here, and every other

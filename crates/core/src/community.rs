@@ -1245,6 +1245,9 @@ impl Community {
                 }
                 let subject = self.member_with_key(&key(&named.old_identity_key)?)?;
                 let mut known = self.members[&subject].identity.clone();
+                // A recovery-key change made before the rotation is carried
+                // by the new document; the rotation is signed by its key.
+                known.follow_recovery_changes(&identity::verify_document(document)?);
                 match known.offer_rotation(statement)? {
                     identity::Change::Rotated { old, new } => {
                         if self.members.contains_key(&new)

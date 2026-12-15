@@ -431,6 +431,9 @@ pub struct Message {
     pub text: String,
     /// Files sent with it.
     pub attachments: Vec<pb::Attachment>,
+    /// The sender's profile key as the message carried it (32 bytes), or
+    /// empty.
+    pub profile_key: Vec<u8>,
     /// Loaded from history rather than received live.
     pub history: bool,
 }
@@ -714,6 +717,8 @@ struct Channel {
 
 pub struct Engine {
     keys: Keys,
+    /// This account's profile key, sent with each text; empty for none.
+    profile_key: Vec<u8>,
     device: Device,
     /// This device again, for call groups only: its state (call groups,
     /// call key packages) is never exported, so no call secret reaches
@@ -846,6 +851,7 @@ impl Engine {
         let (identity, device_key) = (keys.identity.public(), keys.device.public());
         Ok(Self {
             keys,
+            profile_key: Vec::new(),
             device,
             call_device,
             calls: BTreeMap::new(),
@@ -2597,6 +2603,7 @@ impl Engine {
                         server_time: a.server_time,
                         text: queued.body,
                         attachments: queued.attachments,
+                        profile_key: self.profile_key.clone(),
                         history: false,
                     }));
                 }
@@ -3510,6 +3517,14 @@ impl Engine {
     /// The version of this device's own document.
     fn document_version(&self) -> u64 {
         comvoip_core::identity::verify_document(&self.keys.document).map_or(0, |d| d.version)
+    }
+
+    /// Sets the profile key sent with each text from now on: 32 bytes, or
+    /// empty to send none.
+    pub fn set_profile_key(&mut self, key: Vec<u8>) {
+        if key.is_empty() || key.len() == 32 {
+            self.profile_key = key;
+        }
     }
 
     /// Takes a newer document of this identity, one the app stored at the
@@ -4821,6 +4836,7 @@ impl Engine {
                         body: text.body.clone(),
                         reply_to: vec![],
                         attachments: text.attachments.clone(),
+                        profile_key: self.profile_key.clone(),
                     })),
                 },
                 text.send_id.to_vec(),
@@ -5032,7 +5048,7 @@ impl Engine {
                 }
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
-                } else if let Some((text, attachments)) = text_of(&opened.content) {
+                } else if let Some((text, attachments, profile_key)) = text_of(&opened.content) {
                     self.events.push(Event::Message(Message {
                         channel,
                         id: m.id,
@@ -5042,6 +5058,7 @@ impl Engine {
                         server_time: m.server_time,
                         text,
                         attachments,
+                        profile_key,
                         history: false,
                     }));
                 }
@@ -5203,7 +5220,7 @@ impl Engine {
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
-            if let Some((text, attachments)) = text_of(&o.content) {
+            if let Some((text, attachments, profile_key)) = text_of(&o.content) {
                 opened.push(Message {
                     channel,
                     id: m.id,
@@ -5213,6 +5230,7 @@ impl Engine {
                     server_time: m.server_time,
                     text,
                     attachments,
+                    profile_key,
                     history: true,
                 });
             }
@@ -5257,9 +5275,18 @@ fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
 }
 
 /// A text's body and files.
-fn text_of(content: &pb::Content) -> Option<(String, Vec<pb::Attachment>)> {
+fn text_of(content: &pb::Content) -> Option<(String, Vec<pb::Attachment>, Vec<u8>)> {
     match &content.kind {
-        Some(pb::content::Kind::Text(t)) => Some((t.body.clone(), t.attachments.clone())),
+        Some(pb::content::Kind::Text(t)) => Some((
+            t.body.clone(),
+            t.attachments.clone(),
+            // Anything but a key's length is dropped here, once.
+            if t.profile_key.len() == 32 {
+                t.profile_key.clone()
+            } else {
+                Vec::new()
+            },
+        )),
         _ => None,
     }
 }

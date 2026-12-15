@@ -193,6 +193,18 @@ counts against the member who asked for it as one of the 500
 conversations an account may keep, one copy at a time, within the same
 size bounds.
 
+## Open sign-up
+
+By default only people with an invite (and you, by the setup link) can make
+an account on your server. To let anyone make one from its front page, set
+`COMVOIP_OPEN_SIGNUP=true` in `/opt/comvoip/.env` and run the update
+command. Accounts made that way join no community: they can add friends,
+talk with them and join communities by invite, yours included, but your
+community still needs an invite. Each network can make at most 3 accounts
+an hour this way, per server process. There is no other check that a person, rather than a
+script, is signing up, so turn it on only if you're prepared to remove
+accounts made in bulk.
+
 ## Server networks
 
 Servers can join into a network so that each keeps copies of the others'

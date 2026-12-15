@@ -101,6 +101,16 @@ async function send(page: Page, text: string) {
 /// check is soft, so the test goes on to the screens after it and each
 /// one's failures are reported.
 async function screen(page: Page, name: string) {
+  // A fade still running (a message's time appearing on focus, say) is
+  // checked as it ends, not part way. One that loops (a ring) never ends.
+  await page.evaluate(() =>
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((a) => a.effect?.getComputedTiming().endTime !== Infinity)
+        .map((a) => a.finished.catch(() => undefined)),
+    ),
+  );
   const dir = process.env.E2E_SHOTS;
   if (dir) await page.screenshot({ path: `${dir}/${name}.png` });
   const { violations } = await new AxeBuilder({ page })
@@ -291,9 +301,6 @@ async function browserOfBea(browser: Browser, prepare?: (page: Page) => Promise<
   await prepare?.(page);
   await page.goto(ORIGIN_B);
   await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible();
-  const switcher = page.getByRole("button", { name: "Use your password instead" });
-  await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
-  if (await switcher.isVisible()) await switcher.click();
   await page.getByLabel("Your name here").fill("bea");
   return { context, page };
 }
@@ -478,6 +485,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByLabel("Community name").fill("Book club");
     await owner.getByLabel("What should people call you?").fill("Ada");
     await screen(owner, "1-setup");
+    await owner.getByRole("button", { name: "Use a passkey instead" }).click();
     await owner.getByRole("button", { name: "Create community" }).click();
 
     await expect(owner.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -562,6 +570,7 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByText("1 member", { exact: true })).toBeVisible();
     await erin.getByLabel("What should people call you?").fill("Erin");
     await screen(erin, "2-invite");
+    await erin.getByRole("button", { name: "Use a passkey instead" }).click();
     await erin.getByRole("button", { name: "Join Book club" }).click();
 
     // What was said before she joined reaches her too.
@@ -772,6 +781,7 @@ test.describe.serial("a community from its setup link", () => {
     await sam.goto(invite);
     // Erin's user name is taken, so this account gets another one.
     await sam.getByLabel("What should people call you?").fill("Erin");
+    await sam.getByRole("button", { name: "Use a passkey instead" }).click();
     await sam.getByRole("button", { name: "Join Book club" }).click();
     await expect(sam.getByLabel("Choose a password")).toBeVisible({ timeout: 30_000 });
     await screen(sam, "4-password");
@@ -796,6 +806,7 @@ test.describe.serial("a community from its setup link", () => {
     await page.goto(`${ORIGIN}/claim#not-the-token`);
     await page.getByLabel("Community name").fill("Mine now");
     await page.getByLabel("What should people call you?").fill("Mallory");
+    await page.getByRole("button", { name: "Use a passkey instead" }).click();
     await page.getByRole("button", { name: "Create community" }).click();
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Book club" })).toHaveCount(0);
@@ -932,6 +943,7 @@ test.describe.serial("a community from its setup link", () => {
     const cy = (await person(browser)).page;
     await cy.goto(invite);
     await cy.getByLabel("What should people call you?").fill("Cy");
+    await cy.getByRole("button", { name: "Use a passkey instead" }).click();
     await cy.getByRole("button", { name: "Join Book club" }).click();
     await expect(log(cy).getByText("welcome, Erin")).toBeVisible({ timeout: 30_000 });
     const nav = cy.getByRole("navigation", { name: "Channels" });
@@ -973,7 +985,6 @@ test.describe.serial("a community from its setup link", () => {
     await bea.goto(setupLink(`${DB}_b`, DOMAIN_B, ORIGIN_B));
     await bea.getByLabel("Community name").fill("Go club");
     await bea.getByLabel("What should people call you?").fill("Bea");
-    await bea.getByRole("button", { name: "Use a password instead" }).click();
     await bea.getByLabel("Choose a password").fill("correct horse battery");
     await bea.getByRole("button", { name: "Create community" }).click();
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
@@ -1278,6 +1289,7 @@ test.describe.serial("a community from its setup link", () => {
     const finn = (await person(browser)).page;
     await finn.goto(invite);
     await finn.getByLabel("What should people call you?").fill("Finn");
+    await finn.getByRole("button", { name: "Use a passkey instead" }).click();
     await finn.getByRole("button", { name: "Join Book club" }).click();
     await expect(finn.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await finn.context().route(
@@ -1316,7 +1328,7 @@ test.describe.serial("a community from its setup link", () => {
     const { context: laptop, page: bea2 } = await browserOfBea(browser);
     const { context: tablet, page: bea3 } = await browserOfBea(browser);
     await bea2.getByLabel("Password").fill("wrong horse battery");
-    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await bea2.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(bea2.getByRole("alert")).toContainText("That name and password don't match an account here.");
     await screen(bea2, "12a-sign-in");
 
@@ -1346,7 +1358,7 @@ test.describe.serial("a community from its setup link", () => {
       await route.continue();
     });
     await bea3.getByLabel("Password").fill("correct horse battery");
-    await bea3.getByRole("button", { name: "Sign in" }).click();
+    await bea3.getByRole("button", { name: "Sign in", exact: true }).click();
     await tabletWaiting;
 
     // The home stores the laptop's document, but the answer is lost: the
@@ -1359,17 +1371,14 @@ test.describe.serial("a community from its setup link", () => {
       await route.abort("connectionreset");
     });
     await bea2.getByLabel("Password").fill("correct horse battery");
-    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await bea2.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(bea2.getByRole("alert")).toContainText("Can't reach your server", { timeout: 30_000 });
     expect(homeVersion()).toBe("2");
     // She reloads before trying again: the browser kept the device.
     await bea2.reload();
-    const again = bea2.getByRole("button", { name: "Use your password instead" });
-    await expect(again.or(bea2.getByLabel("Your name here"))).toBeVisible();
-    if (await again.isVisible()) await again.click();
     await bea2.getByLabel("Your name here").fill("bea");
     await bea2.getByLabel("Password").fill("correct horse battery");
-    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await bea2.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(bea2.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     expect(laptopPuts).toBe(1);
     expect(homeVersion()).toBe("2");
@@ -1418,6 +1427,7 @@ test.describe.serial("a community from its setup link", () => {
     const { context, page: gil } = await person(browser);
     await gil.goto(invite);
     await gil.getByLabel("What should people call you?").fill("Gil");
+    await gil.getByRole("button", { name: "Use a passkey instead" }).click();
     await gil.getByRole("button", { name: "Join Book club" }).click();
     await expect(log(gil).getByText("the club starts here")).toBeVisible({ timeout: 30_000 });
     await send(gil, "Gil on the first device");
@@ -1434,6 +1444,7 @@ test.describe.serial("a community from its setup link", () => {
         }),
     );
     await fresh.goto(ORIGIN);
+    await fresh.getByRole("button", { name: "Sign in with a passkey instead" }).click();
     await fresh.getByRole("button", { name: "Sign in with your passkey" }).click();
     await expect(fresh.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(fresh).getByText("Gil on the first device")).toBeVisible({ timeout: 60_000 });
@@ -1446,7 +1457,7 @@ test.describe.serial("a community from its setup link", () => {
   test("a removed device keeps nothing, is signed out everywhere, and reads nothing sent after", async ({ browser }) => {
     const signIn = async (page: Page) => {
       await page.getByLabel("Password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
       await expect(log(page).getByText("first stone")).toBeVisible({ timeout: 60_000 });
     };
@@ -1519,10 +1530,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(await keptMessages(tablet)).toBe(0);
     await expect(tablet.getByText("said after the removals")).toHaveCount(0);
     // Signing in again makes it a new device.
-    await tablet.getByRole("button", { name: "Sign in" }).click();
-    const switcher = tablet.getByRole("button", { name: "Use your password instead" });
-    await expect(switcher.or(tablet.getByLabel("Your name here"))).toBeVisible();
-    if (await switcher.isVisible()) await switcher.click();
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByLabel("Your name here").fill("bea");
     await signIn(tablet);
     await expect(log(tablet).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
@@ -1905,7 +1913,7 @@ test.describe.serial("a community from its setup link", () => {
   }) => {
     const signIn = async (page: Page, password: string) => {
       await page.getByLabel("Password").fill(password);
-      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
     };
     const home = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
@@ -2046,10 +2054,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(await kept(tablet)).toEqual(["key"]);
 
     // The old password opens nothing; the new one does, as a new device.
-    await tablet.getByRole("button", { name: "Sign in" }).click();
-    const switcher = tablet.getByRole("button", { name: "Use your password instead" });
-    await expect(switcher.or(tablet.getByLabel("Your name here"))).toBeVisible();
-    if (await switcher.isVisible()) await switcher.click();
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByLabel("Your name here").fill("bea");
     await signIn(tablet, "correct horse battery");
     await expect(tablet.getByRole("alert")).toContainText("That name and password don't match an account here.");
@@ -2078,6 +2083,7 @@ test.describe.serial("a community from its setup link", () => {
     );
     await cuttable(bea);
     await bea.goto(ORIGIN_B);
+    await bea.getByRole("button", { name: "Sign in with a passkey instead" }).click();
     await bea.getByRole("button", { name: "Sign in with your passkey" }).click();
     await expect(bea.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
@@ -2144,9 +2150,7 @@ test.describe.serial("a community from its setup link", () => {
     // between (a reload asks the home again at once): a group Bea starts
     // from the tablet, signed in again after the change, is refused until
     // then, tried again, and reaches her as a friend's.
-    await tablet.getByRole("button", { name: "Sign in" }).click();
-    await expect(switcher.or(tablet.getByLabel("Your name here"))).toBeVisible();
-    if (await switcher.isVisible()) await switcher.click();
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByLabel("Your name here").fill("bea");
     await signIn(tablet, "battery staple horse");
     await expect(tablet.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
@@ -2192,8 +2196,6 @@ test.describe.serial("a community from its setup link", () => {
       await ana.goto(setupLink(dbC, domainC, originC));
       await ana.getByLabel("Community name").fill("Chess club");
       await ana.getByLabel("What should people call you?").fill("Ana");
-      const password = ana.getByRole("button", { name: "Use a password instead" });
-      if (await password.isVisible()) await password.click();
       await ana.getByLabel("Choose a password").fill("correct horse battery");
       await ana.getByRole("button", { name: "Create community" }).click();
       await expect(ana.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
@@ -2226,8 +2228,6 @@ test.describe.serial("a community from its setup link", () => {
       await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
       await expect(moving.getByText("ana@c.localhost moves here from c.localhost")).toBeVisible();
       await screen(moving, "20-move-here");
-      const instead = moving.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await moving.getByLabel("Choose a password").fill("correct horse battery staple");
       await moving.getByRole("button", { name: "Move here" }).click();
       await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -2264,12 +2264,9 @@ test.describe.serial("a community from its setup link", () => {
       const again = await back.newPage();
       await again.goto(originC);
       await expect(again.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
-      const switcher = again.getByRole("button", { name: "Use your password instead" });
-      await expect(switcher.or(again.getByLabel("Your name here"))).toBeVisible();
-      if (await switcher.isVisible()) await switcher.click();
       await again.getByLabel("Your name here").fill("ana");
       await again.getByLabel("Password").fill("correct horse battery");
-      await again.getByRole("button", { name: "Sign in" }).click();
+      await again.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(again.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
       const naming = async () => Buffer.from(await served(`http://127.0.0.1:${portC}`), "base64").includes("ana@c.localhost");
       await expect.poll(naming, { timeout: 30_000 }).toBe(true);
@@ -2304,8 +2301,6 @@ test.describe.serial("a community from its setup link", () => {
       await eve.goto(setupLink(dbE, domainE, originE));
       await eve.getByLabel("Community name").fill("Rook club");
       await eve.getByLabel("What should people call you?").fill("Eve");
-      const instead = eve.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await eve.getByLabel("Choose a password").fill("correct horse battery");
       await eve.getByRole("button", { name: "Create community" }).click();
       await expect(eve.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
@@ -2324,12 +2319,9 @@ test.describe.serial("a community from its setup link", () => {
       let laptop = await laptopContext.newPage();
       await laptop.goto(originE);
       await expect(laptop.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
-      const switcher = laptop.getByRole("button", { name: "Use your password instead" });
-      await expect(switcher.or(laptop.getByLabel("Your name here"))).toBeVisible();
-      if (await switcher.isVisible()) await switcher.click();
       await laptop.getByLabel("Your name here").fill("eve");
       await laptop.getByLabel("Password").fill("correct horse battery");
-      await laptop.getByRole("button", { name: "Sign in" }).click();
+      await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
       await friends(laptop);
       const devices = laptop.getByRole("region", { name: "Your devices" });
@@ -2347,8 +2339,6 @@ test.describe.serial("a community from its setup link", () => {
         dialog.getByRole("button", { name: "Make this my home" }).click(),
       ]);
       await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
-      const insteadHere = moving.getByRole("button", { name: "Use a password instead" });
-      if (await insteadHere.isVisible()) await insteadHere.click();
       await moving.getByLabel("Choose a password").fill("correct horse battery staple");
       await moving.getByRole("button", { name: "Move here" }).click();
       await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -2437,12 +2427,9 @@ test.describe.serial("a community from its setup link", () => {
     const signIn = async (page: Page, origin: string, password: string) => {
       await page.goto(origin);
       await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
-      const switcher = page.getByRole("button", { name: "Use your password instead" });
-      await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
-      if (await switcher.isVisible()) await switcher.click();
       await page.getByLabel("Your name here").fill("uma");
       await page.getByLabel("Password").fill(password);
-      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
     };
     const directOn = (db: string) =>
       Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim());
@@ -2461,8 +2448,6 @@ test.describe.serial("a community from its setup link", () => {
       await uma.goto(setupLink(dbM, domainM, originM));
       await uma.getByLabel("Community name").fill("Moss club");
       await uma.getByLabel("What should people call you?").fill("Uma");
-      const instead = uma.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await uma.getByLabel("Choose a password").fill("correct horse battery");
       await uma.getByRole("button", { name: "Create community" }).click();
       await expect(uma.getByRole("heading", { name: "Moss club" })).toBeVisible({ timeout: 30_000 });
@@ -2499,6 +2484,7 @@ test.describe.serial("a community from its setup link", () => {
         const { page } = await person(browser);
         await page.goto(invite);
         await page.getByLabel("What should people call you?").fill(name);
+        await page.getByRole("button", { name: "Use a passkey instead" }).click();
         await page.getByRole("button", { name: "Join Book club" }).click();
         await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
         await page.context().route(
@@ -2579,8 +2565,6 @@ test.describe.serial("a community from its setup link", () => {
         dialog.getByRole("button", { name: "Make this my home" }).click(),
       ]);
       await expect(moving.getByRole("heading", { name: "Make localhost your home" })).toBeVisible({ timeout: 30_000 });
-      const insteadHere = moving.getByRole("button", { name: "Use a password instead" });
-      if (await insteadHere.isVisible()) await insteadHere.click();
       await moving.getByLabel("Choose a password").fill("correct horse battery staple");
       await moving.getByRole("button", { name: "Move here" }).click();
       await expect(moving.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -2781,12 +2765,9 @@ test.describe.serial("a community from its setup link", () => {
     await expect
       .poll(() => page.evaluate(() => navigator.serviceWorker.controller !== null), { timeout: 30_000 })
       .toBe(true);
-    const switcher = page.getByRole("button", { name: "Use your password instead" });
-    await expect(switcher.or(page.getByLabel("Your name here"))).toBeVisible();
-    if (await switcher.isVisible()) await switcher.click();
     await page.getByLabel("Your name here").fill("bea");
     await page.getByLabel("Password").fill("battery staple horse");
-    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
     const club = page.getByRole("heading", { name: "Go club" });
     await expect(club).toBeVisible({ timeout: 30_000 });
 
@@ -2978,6 +2959,7 @@ test("a community founded from its setup link gets its channels and invite after
     await page.goto(link);
     await page.getByLabel("Community name").fill("Pottery club");
     await page.getByLabel("What should people call you?").fill("Pia");
+    await page.getByRole("button", { name: "Use a passkey instead" }).click();
     // Once the founding entry (the frame carrying the setup link's claim
     // token) has gone out, the community's later entries never reach the
     // server: "#general", the voice channel and the invite stay unsent,
@@ -3142,6 +3124,7 @@ test("a conversation's call runs on the server nearest its callers, which admits
     await vera.page.goto(setupLink(dbV, domainV, originV));
     await vera.page.getByLabel("Community name").fill("Valley");
     await vera.page.getByLabel("What should people call you?").fill("Vera");
+    await vera.page.getByRole("button", { name: "Use a passkey instead" }).click();
     await vera.page.getByRole("button", { name: "Create community" }).click();
     await expect(vera.page.getByRole("heading", { name: "Valley" })).toBeVisible({ timeout: 30_000 });
     await vera.page.getByRole("button", { name: "Invite people" }).click();
@@ -3151,6 +3134,7 @@ test("a conversation's call runs on the server nearest its callers, which admits
     await hana.page.goto(setupLink(dbH, domainH, originH));
     await hana.page.getByLabel("Community name").fill("Harbour");
     await hana.page.getByLabel("What should people call you?").fill("Hana");
+    await hana.page.getByRole("button", { name: "Use a passkey instead" }).click();
     await hana.page.getByRole("button", { name: "Create community" }).click();
     await expect(hana.page.getByRole("heading", { name: "Harbour" })).toBeVisible({ timeout: 30_000 });
     await hana.page.goto(invite);
@@ -3243,8 +3227,6 @@ test("a device keeps showing what it received after the server that hosted it is
       await page.goto(setupLink(s.db, s.domain, origin(s)));
       await page.getByLabel("Community name").fill(community);
       await page.getByLabel("What should people call you?").fill(name);
-      const instead = page.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await page.getByLabel("Choose a password").fill("correct horse battery");
       await page.getByRole("button", { name: "Create community" }).click();
       await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
@@ -3375,8 +3357,6 @@ test("a conversation moves to another member's home server, and both follow it t
       await page.goto(setupLink(s.db, s.domain, origin(s)));
       await page.getByLabel("Community name").fill(community);
       await page.getByLabel("What should people call you?").fill(name);
-      const instead = page.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await page.getByLabel("Choose a password").fill("correct horse battery");
       await page.getByRole("button", { name: "Create community" }).click();
       await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
@@ -3481,8 +3461,6 @@ test("a member reads a conversation's history through their home while its serve
       await page.goto(setupLink(s.db, s.domain, origin(s)));
       await page.getByLabel("Community name").fill(community);
       await page.getByLabel("What should people call you?").fill(name);
-      const instead = page.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await page.getByLabel("Choose a password").fill("correct horse battery");
       await page.getByRole("button", { name: "Create community" }).click();
       await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
@@ -3593,8 +3571,6 @@ test("a member's app reaches a conversation hosted elsewhere through their home,
       await page.goto(setupLink(s.db, s.domain, origin(s)));
       await page.getByLabel("Community name").fill(community);
       await page.getByLabel("What should people call you?").fill(name);
-      const instead = page.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await page.getByLabel("Choose a password").fill("correct horse battery");
       await page.getByRole("button", { name: "Create community" }).click();
       await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
@@ -3691,8 +3667,6 @@ test("a conversation keeps copies on its server's network once a member turns th
       await page.goto(setupLink(s.db, s.domain, origin(s)));
       await page.getByLabel("Community name").fill(community);
       await page.getByLabel("What should people call you?").fill(name);
-      const instead = page.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await page.getByLabel("Choose a password").fill("correct horse battery");
       await page.getByRole("button", { name: "Create community" }).click();
       await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
@@ -3784,8 +3758,6 @@ test("a conversation moves by itself to the server its members have reached far 
       await page.goto(setupLink(s.db, s.domain, origin(s)));
       await page.getByLabel("Community name").fill(community);
       await page.getByLabel("What should people call you?").fill(name);
-      const instead = page.getByRole("button", { name: "Use a password instead" });
-      if (await instead.isVisible()) await instead.click();
       await page.getByLabel("Choose a password").fill("correct horse battery");
       await page.getByRole("button", { name: "Create community" }).click();
       await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
@@ -3869,5 +3841,154 @@ test("a conversation moves by itself to the server its members have reached far 
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
+  }
+});
+
+test("someone makes an account by open sign-up with a password, a friend sees their profile, and they replace their recovery key", async ({
+  browser,
+}) => {
+  test.setTimeout(240_000);
+  const s = { port: PORT + 60, domain: "o.localhost", db: `${DB}_o` };
+  const origin = `http://${s.domain}:${s.port}`;
+  freshDatabase(s.db);
+  const server = await startServer(s.db, s.domain, s.port, { COMVOIP_OPEN_SIGNUP: "true" });
+  const contexts: BrowserContext[] = [];
+  try {
+    const browserFor = async () => {
+      const { context, page } = await person(browser);
+      contexts.push(context);
+      await context.route(
+        (url) => url.host === s.domain,
+        (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin}/`) }),
+      );
+      return page;
+    };
+    const sql = (statement: string) => execFileSync("psql", [databaseUrl(s.db), "-tAc", statement]).toString().trim();
+    const toHome = (page: Page) =>
+      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    const settings = async (page: Page) => {
+      await page.locator("footer.me").getByRole("button", { name: "Settings" }).click();
+      return page.getByRole("dialog", { name: "Settings" });
+    };
+    const recoveryShown = async (page: Page) => {
+      const banner = page.getByRole("region", { name: "Recovery key" });
+      await banner.getByRole("button", { name: "Show key" }).click({ timeout: 30_000 });
+      return (await banner.locator("code.recovery-key").textContent())!;
+    };
+
+    // Before its owner claims it, the server offers no sign-up.
+    const early = await browserFor();
+    await early.goto(origin);
+    await expect(early.getByRole("heading", { name: "Already have an account here?" })).toBeVisible();
+    await expect(early.getByRole("button", { name: "Create an account" })).toHaveCount(0);
+
+    // A password is offered first; a passkey is the other choice.
+    const alice = await browserFor();
+    await alice.goto(setupLink(s.db, s.domain, origin));
+    await alice.getByLabel("Community name").fill("Lighthouse");
+    await alice.getByLabel("What should people call you?").fill("Alice");
+    await expect(alice.getByRole("button", { name: "Use a passkey instead" })).toBeVisible();
+    await alice.getByLabel("Choose a password").fill("correct horse battery");
+    await alice.getByRole("button", { name: "Create community" }).click();
+    await expect(alice.getByRole("heading", { name: "Lighthouse" })).toBeVisible({ timeout: 30_000 });
+    expect(sql("SELECT count(*) FROM passkeys")).toBe("0");
+
+    // Bob makes an account with no invite; it joins no community.
+    const bob = await browserFor();
+    await bob.goto(origin);
+    await bob.getByRole("button", { name: "Create an account" }).click();
+    await bob.getByLabel("What should people call you?").fill("Bob");
+    await bob.getByLabel("Choose a password").fill("battery staple horse");
+    await bob.getByRole("button", { name: "Create account" }).click();
+    await expect(bob.getByRole("region", { name: "Your friends" })).toBeVisible({ timeout: 30_000 });
+    await screen(bob, "20-open-signup-home");
+    expect(sql("SELECT count(*) FROM home_accounts")).toBe("2");
+    await expect(bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Lighthouse/ })).toHaveCount(0);
+    const firstRecovery = await recoveryShown(bob);
+
+    // Friends, then a direct conversation.
+    await bob.getByLabel("Add a friend by their address").fill(`alice@${s.domain}`);
+    await bob.getByRole("button", { name: "Send request" }).click();
+    await toHome(alice);
+    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
+
+    // Alice fills in her profile: a picture, a status and a description,
+    // and a new display name.
+    const dialog = await settings(alice);
+    await dialog.getByRole("button", { name: "Edit profile…" }).click();
+    const profile = alice.getByRole("dialog", { name: "Your profile" });
+    // A 2x2 PNG.
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGM4YaMBRAwQCgAjXgSxbgN+HAAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    await profile.locator('input[type="file"]').setInputFiles({ name: "me.png", mimeType: "image/png", buffer: png });
+    await expect(profile.getByRole("img", { name: "Your picture" })).toBeVisible();
+    await profile.getByLabel("Display name").fill("Alice Lamp");
+    await profile.getByLabel("Status").fill("Out sailing");
+    await profile.getByLabel("About you").fill("Keeps the light on.");
+    await screen(alice, "21-edit-profile");
+    await profile.getByRole("button", { name: "Save" }).click();
+    await expect(profile).toHaveCount(0, { timeout: 30_000 });
+    // The server holds the profile only sealed, at one padded size.
+    const stored = sql("SELECT encode(sealed, 'escape') FROM profiles");
+    expect(stored).not.toContain("Out sailing");
+    expect(sql("SELECT length(sealed) FROM profiles")).toBe(String(48 * 1024 + 40));
+
+    const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
+    await expect(aliceLog.getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    await alice.getByRole("textbox", { name: "Message Bob" }).fill("ahoy");
+    await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
+    await expect(aliceLog.getByText("ahoy")).toBeVisible({ timeout: 30_000 });
+
+    // Bob reads her message, which carries the key to her profile.
+    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
+    const bobLog = bob.getByRole("log", { name: /^Messages in Alice/ });
+    await expect(bobLog.getByText("ahoy")).toBeVisible({ timeout: 30_000 });
+    await expect(bobLog.locator("img.avatar").first()).toBeVisible({ timeout: 30_000 });
+    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+    const friends = bob.getByRole("region", { name: "Your friends" });
+    await expect(friends.getByText("Out sailing")).toBeVisible({ timeout: 30_000 });
+    await expect(friends.locator("img.avatar")).toBeVisible();
+    await screen(bob, "22-friend-profile");
+
+    // Bob replaces his recovery key: this device still has the first, so
+    // it isn't asked for. The new one shows for saving.
+    const recoveryOf = () => sql(`SELECT encode(i.recovery_key, 'hex') FROM identities i JOIN home_accounts a USING (identity_key) WHERE a.name = 'bob'`);
+    const pinned = recoveryOf();
+    let bobSettings = await settings(bob);
+    await bobSettings.getByRole("button", { name: "New recovery key…" }).click();
+    let replace = bob.getByRole("dialog", { name: "New recovery key" });
+    await expect(replace.getByText("This device still has your current recovery key")).toBeVisible();
+    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect(replace).toHaveCount(0, { timeout: 30_000 });
+    const secondRecovery = await recoveryShown(bob);
+    expect(secondRecovery).not.toBe(firstRecovery);
+    expect(recoveryOf()).not.toBe(pinned);
+    await bob.getByRole("button", { name: "I've saved it" }).click();
+    await expect(bob.getByRole("region", { name: "Recovery key" })).toHaveCount(0);
+
+    // Now it asks for the current key, and the replaced one opens nothing.
+    bobSettings = await settings(bob);
+    await bobSettings.getByRole("button", { name: "New recovery key…" }).click();
+    replace = bob.getByRole("dialog", { name: "New recovery key" });
+    await replace.getByLabel("Your current recovery key").fill(firstRecovery);
+    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect(replace.getByRole("alert")).toHaveText("That isn't your recovery key.");
+    await replace.getByLabel("Your current recovery key").fill(secondRecovery);
+    await replace.getByRole("button", { name: "Make a new recovery key" }).click();
+    await expect(replace).toHaveCount(0, { timeout: 30_000 });
+    expect(await recoveryShown(bob)).not.toBe(secondRecovery);
+
+    // The conversation goes on: its log follows Bob's new recovery key.
+    await bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click();
+    await bob.getByRole("textbox", { name: /^Message Alice/ }).fill("still me");
+    await bob.getByRole("textbox", { name: /^Message Alice/ }).press("Enter");
+    await expect(aliceLog.getByText("still me")).toBeVisible({ timeout: 30_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    await stop(server);
   }
 });

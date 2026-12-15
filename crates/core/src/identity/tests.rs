@@ -487,11 +487,11 @@ fn only_a_statement_by_the_pinned_recovery_key_moving_this_key_shows_it_rotated_
     let current = f.document(&f.identity, 1, vec![]);
     let new = SigningKey::generate().public();
     let moved = sign_rotation(&f.recovery, f.identity.public(), new, 1);
-    assert!(rotated_away(&current, &moved));
+    assert!(rotated_away(&current, &moved, None));
     let by_another = sign_rotation(&RecoveryKey::generate(), f.identity.public(), new, 1);
-    assert!(!rotated_away(&current, &by_another));
+    assert!(!rotated_away(&current, &by_another, None));
     let of_another = sign_rotation(&f.recovery, SigningKey::generate().public(), new, 1);
-    assert!(!rotated_away(&current, &of_another));
+    assert!(!rotated_away(&current, &of_another, None));
 }
 
 /// Two documents at version 3 made from one at version 2: a move to
@@ -622,4 +622,150 @@ fn the_losing_change_is_applied_again_on_top_of_the_winner() {
     // Each device listed once.
     let keys: BTreeSet<PublicKey> = merged.devices.iter().map(|d| d.device_key).collect();
     assert_eq!(keys.len(), merged.devices.len());
+}
+
+#[test]
+fn a_document_carrying_its_recovery_change_is_followed_from_the_old_key() {
+    let f = Fixture::new();
+    let first = f.document(&f.identity, 1, vec![]);
+    let mut known = KnownIdentity::first_seen(&first).unwrap();
+    let second = RecoveryKey::generate();
+    let third = RecoveryKey::generate();
+    let changed = change_recovery(&f.identity, &first, &f.recovery, &second, 10).unwrap();
+    let again = change_recovery(&f.identity, &changed, &second, &third, 20).unwrap();
+    // Two changes behind: both are followed, in order.
+    assert_eq!(known.offer_document(&again), Ok(Change::Updated));
+    assert_eq!(known.recovery().sign_key, third.signing_key().public());
+    assert_eq!(known.document().version, 3);
+    // A later plain update carries them on.
+    let later = next_document(&f.identity, &again, |_| {}).unwrap();
+    let mut from_first = KnownIdentity::first_seen(&first).unwrap();
+    assert_eq!(from_first.offer_document(&later), Ok(Change::Updated));
+}
+
+#[test]
+fn a_recovery_change_needs_the_key_the_document_names() {
+    let f = Fixture::new();
+    let first = f.document(&f.identity, 1, vec![]);
+    let thief = RecoveryKey::generate();
+    assert!(matches!(
+        change_recovery(&f.identity, &first, &thief, &RecoveryKey::generate(), 1),
+        Err(IdentityError::NotRecoveryKey)
+    ));
+    // A carried change signed by another key is not followed: the identity
+    // key alone cannot replace the recovery key.
+    let forged = sign_recovery_change(&thief, f.identity.public(), thief.public(), 1);
+    let content = |recovery: RecoveryPublic| DocumentContent {
+        recovery,
+        address: f.address.clone(),
+        display_name: "Alice".into(),
+        devices: vec![],
+        revoked: vec![],
+        version: 2,
+    };
+    let carrying = sign_full(&f.identity, &content(thief.public()), None, vec![forged]);
+    let mut known = KnownIdentity::first_seen(&first).unwrap();
+    assert_eq!(
+        known.offer_document(&carrying),
+        Err(IdentityError::RecoveryMismatch)
+    );
+    assert_eq!(known.recovery().sign_key, f.recovery.signing_key().public());
+}
+
+#[test]
+fn two_recovery_changes_from_one_key_dispute_the_identity() {
+    let f = Fixture::new();
+    let first = f.document(&f.identity, 1, vec![]);
+    let mut known = KnownIdentity::first_seen(&first).unwrap();
+    let owner = change_recovery(
+        &f.identity,
+        &first,
+        &f.recovery,
+        &RecoveryKey::generate(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(known.offer_document(&owner), Ok(Change::Updated));
+    // Someone else holding the old recovery key changes it too.
+    let thief = change_recovery(
+        &f.identity,
+        &first,
+        &f.recovery,
+        &RecoveryKey::generate(),
+        2,
+    )
+    .unwrap();
+    assert_eq!(known.offer_document(&thief), Err(IdentityError::Disputed));
+    assert!(known.is_disputed());
+}
+
+#[test]
+fn a_rotation_after_a_recovery_change_is_followed_from_the_old_key() {
+    let f = Fixture::new();
+    let first = f.document(&f.identity, 1, vec![]);
+    let mut known = KnownIdentity::first_seen(&first).unwrap();
+    let second = RecoveryKey::generate();
+    let changed = change_recovery(&f.identity, &first, &f.recovery, &second, 10).unwrap();
+    let new_identity = SigningKey::generate();
+    let certificate = issue_device_certificate(&new_identity, f.device.public(), "Laptop", 11);
+    let (statement, next) =
+        rotate_identity(&second, &changed, &new_identity, &certificate, 11).unwrap();
+    known.follow_recovery_changes(&verify_document(&next).unwrap());
+    assert!(matches!(
+        known.offer_rotation(&statement),
+        Ok(Change::Rotated { .. })
+    ));
+    assert_eq!(known.offer_document(&next), Ok(Change::Updated));
+}
+
+#[test]
+fn a_document_keeps_only_the_newest_recovery_changes() {
+    let f = Fixture::new();
+    let mut document = f.document(&f.identity, 1, vec![]);
+    let mut recovery = RecoveryKey::from_seed([1; 32]);
+    document = change_recovery(&f.identity, &document, &f.recovery, &recovery, 0).unwrap();
+    for n in 2..=(MAX_RECOVERY_CHANGES as u8 + 2) {
+        let next = RecoveryKey::from_seed([n; 32]);
+        document = change_recovery(&f.identity, &document, &recovery, &next, 0).unwrap();
+        recovery = next;
+    }
+    let carried = verify_document(&document).unwrap().recovery_changes;
+    assert_eq!(carried.len(), MAX_RECOVERY_CHANGES);
+    // Someone who pinned a key from before the kept changes no longer follows.
+    let mut known = KnownIdentity::first_seen(&f.document(&f.identity, 1, vec![])).unwrap();
+    assert_eq!(
+        known.offer_document(&document),
+        Err(IdentityError::RecoveryMismatch)
+    );
+}
+
+#[test]
+fn a_device_that_missed_a_recovery_change_sees_a_key_change_signed_by_the_new_recovery_key() {
+    let f = Fixture::new();
+    let first = f.document(&f.identity, 1, vec![]);
+    let second_recovery = RecoveryKey::generate();
+    let changed = change_recovery(&f.identity, &first, &f.recovery, &second_recovery, 1).unwrap();
+    let new_identity = SigningKey::generate();
+    let certificate = issue_device_certificate(&new_identity, f.device.public(), "Laptop", 2);
+    let (statement, rotated) =
+        rotate_identity(&second_recovery, &changed, &new_identity, &certificate, 2).unwrap();
+    // Through the home's newer document, which carries the change.
+    assert!(rotated_away(&first, &statement, Some(&rotated)));
+    // A newer document whose changes don't lead to the signing key shows
+    // nothing.
+    assert!(!rotated_away(&first, &statement, Some(&first)));
+    // The replaced recovery key signing a key change is not taken.
+    let by_old = sign_rotation(&f.recovery, f.identity.public(), new_identity.public(), 3);
+    assert!(!rotated_away(&first, &by_old, Some(&rotated)));
+    // A document the home made up, naming a recovery key of its own,
+    // leads nowhere: a key change that key signs is not taken.
+    let forger = Fixture::new();
+    let forged = forger.document(&forger.identity, 9, vec![]);
+    let by_forger = sign_rotation(
+        &forger.recovery,
+        f.identity.public(),
+        forger.identity.public(),
+        3,
+    );
+    assert!(!rotated_away(&first, &by_forger, Some(&forged)));
 }

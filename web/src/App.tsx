@@ -58,6 +58,7 @@ import {
   VideoOffIcon,
 } from "./icons";
 import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
+import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { MAX_FILES, shownInline } from "./protocol";
 import type {
@@ -76,6 +77,11 @@ import type {
 
 const client = new Client();
 const calls = new Calls(client);
+const profiles = new Profiles(client);
+
+function useScreen() {
+  return useSyncExternalStore(client.subscribeScreen, client.screen);
+}
 
 function useCall() {
   return useSyncExternalStore(calls.subscribe, calls.snapshot);
@@ -112,6 +118,7 @@ export function App() {
   const [failure, setFailure] = useState<string | null>(null);
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const [moved, setMoved] = useState(false);
+  const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const here = useMemo(route, []);
 
   useEffect(() => {
@@ -123,7 +130,14 @@ export function App() {
     });
     client
       .request<{ account: boolean }>({ op: "init" })
-      .then((r) => setAccount(r.account))
+      .then((r) => {
+        setAccount(r.account);
+        if (!r.account) {
+          void client
+            .request<boolean>({ op: "signupOpen" })
+            .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now)));
+        }
+      })
       .catch((e: Error) => setFailure(e.message));
     return () => {
       stop();
@@ -250,13 +264,25 @@ export function App() {
       />
     );
   }
+  if (signup === "making") {
+    return <Onboarding route={{ page: "signup" }} onDone={() => setAccount(true)} />;
+  }
   return (
     <Centered>
       <Logo />
       <h1>Welcome to ComVOIP</h1>
-      <p className="muted">
-        Private chat and calls for your community. To join, open the invite link someone sent you.
-      </p>
+      {signup === "open" ? (
+        <>
+          <p className="muted">Private chat and calls with your friends and communities.</p>
+          <button className="primary" onClick={() => setSignup("making")}>
+            Create an account
+          </button>
+        </>
+      ) : (
+        <p className="muted">
+          Private chat and calls for your community. To join, open the invite link someone sent you.
+        </p>
+      )}
       <h2>Already have an account here?</h2>
       <SignIn onDone={() => setAccount(true)} />
     </Centered>
@@ -268,16 +294,17 @@ export function App() {
 /// joins that invite's community once signed in.
 function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: string }) {
   const [linkingHere, setLinkingHere] = useState(false);
-  // Null until it is known whether this browser is likely to sign in by
-  // passkey, so the form shown first doesn't change under the person.
-  const [password, setPassword] = useState<boolean | null>(null);
+  // The password form first, as accounts are made with a password first;
+  // a passkey where this browser likely has one.
+  const [password, setPassword] = useState(true);
+  const [passkeyOffered, setPasskeyOffered] = useState(false);
   const [name, setName] = useState("");
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    passkeysLikely().then((likely) => setPassword((chosen) => chosen ?? !likely));
+    void passkeysLikely().then(setPasskeyOffered);
     // A linked account whose sign-in didn't finish is offered again.
     client
       .request<{ address: string } | null>({ op: "linkKept" })
@@ -327,7 +354,6 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
       Use a signed-in device
     </button>
   );
-  if (password === null) return null;
   if (!password) {
     return (
       <div className="stack sign-in">
@@ -378,6 +404,11 @@ function SignIn({ onDone, inviteCode }: { onDone: () => void; inviteCode?: strin
       <button className="primary" type="submit" disabled={busy !== null || !name.trim() || !secret}>
         {busy ?? "Sign in"}
       </button>
+      {passkeyOffered && busy === null && (
+        <button type="button" className="link" onClick={() => setPassword(false)}>
+          Sign in with a passkey instead
+        </button>
+      )}
       {fromDevice}
     </form>
   );
@@ -556,13 +587,23 @@ type Stage =
 
 /// What a new account here is made for: founding the community, joining
 /// it by invite, or moving an account (`address`, now at `from`) here.
-type Making = (Route & { page: "claim" | "invite" }) | { page: "moving"; address: string; from: string };
+type Making =
+  | (Route & { page: "claim" | "invite" })
+  | { page: "signup" }
+  | { page: "moving"; address: string; from: string };
 
 function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const founding = route.page === "claim";
+  const signingUp = route.page === "signup";
   const moving = route.page === "moving" ? route : null;
   const admission: Admission =
-    route.page === "claim" ? { claimToken: route.token } : route.page === "invite" ? { inviteCode: route.code } : { move: true };
+    route.page === "claim"
+      ? { claimToken: route.token }
+      : route.page === "invite"
+        ? { inviteCode: route.code }
+        : route.page === "signup"
+          ? { open: true }
+          : { move: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState("");
@@ -570,7 +611,10 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [password, setPassword] = useState("");
   const [stage, setStage] = useState<Stage>({ step: "form" });
   const [error, setError] = useState<string | null>(null);
-  const [usePassword, setUsePassword] = useState(false);
+  // A password first, which works in every browser and app; a passkey
+  // where this browser likely makes one, if the person picks it.
+  const [usePassword, setUsePassword] = useState(true);
+  const [passkeyOffered, setPasskeyOffered] = useState(false);
 
   useEffect(() => {
     if (route.page === "invite") {
@@ -579,7 +623,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         .then(setPreview)
         .catch((e: Error) => setPreviewError(e.message));
     }
-    passkeysLikely().then((likely) => setUsePassword(!likely));
+    void passkeysLikely().then(setPasskeyOffered);
   }, [route]);
 
   const name = displayName.trim();
@@ -622,6 +666,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     } catch (e) {
       if (e instanceof NoPrf) {
         setUsePassword(true);
+        setPasskeyOffered(false);
         setStage({ step: "password", reason: "Your browser's passkeys can't protect an encrypted account here." });
       } else if (e instanceof Cancelled) {
         setStage({ step: "form" });
@@ -662,6 +707,14 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         <>
           <h1>Set up your community</h1>
           <p className="muted">Name it and say who you are. You can change both later.</p>
+        </>
+      ) : signingUp ? (
+        <>
+          <h1>Create your account</h1>
+          <p className="muted">
+            Add friends by their address, and join communities with their invite links. You can change your name
+            later.
+          </p>
         </>
       ) : (
         <>
@@ -733,11 +786,26 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
                 ? "Move here"
                 : founding
                   ? "Create community"
-                  : `Join${preview ? ` ${preview.name}` : ""}`}
+                  : signingUp
+                    ? "Create account"
+                    : `Join${preview ? ` ${preview.name}` : ""}`}
         </button>
         {!passwordMode && !busy && (
           <button type="button" className="link" onClick={() => setUsePassword(true)}>
             Use a password instead
+          </button>
+        )}
+        {passwordMode && passkeyOffered && !busy && (
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              setUsePassword(false);
+              setStage({ step: "form" });
+              setError(null);
+            }}
+          >
+            Use a passkey instead
           </button>
         )}
       </form>
@@ -1399,7 +1467,7 @@ function Chat({ screen }: { screen: Screen }) {
             {screen.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
           </div>
         )}
-        {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
         {screen.callCheck && screen.view?.member && <CallCheck host={screen.host} community={community} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {screen.warning && (
@@ -1459,7 +1527,16 @@ function Chat({ screen }: { screen: Screen }) {
       {open?.dialog === "member" &&
         (() => {
           const m = members.get(open.id);
-          return m ? <MemberCard client={client} screen={screen} community={community} member={m} onClose={close} /> : null;
+          return m ? (
+            <MemberCard
+              client={client}
+              screen={screen}
+              community={community}
+              member={m}
+              onClose={close}
+              profile={<MemberProfile member={m} />}
+            />
+          ) : null;
         })()}
     </div>
   );
@@ -1518,8 +1595,8 @@ function MemberList({
                     title={m.address}
                     onClick={() => onPick(m.id)}
                   >
-                    <Avatar name={label(m)} />
-                    <span className="member-name">{label(m)}</span>
+                    <Avatar name={label(m)} address={m.address} />
+                    <MemberName member={m} />
                     {color && <span className="swatch" aria-hidden="true" ref={(el) => el?.style.setProperty("--swatch", color)} />}
                     {m.owner && (
                       <span className="badge" title="Owner">
@@ -1545,16 +1622,43 @@ function roleColor(roles: { id: number; color: number }[], held: number[]): stri
   return top ? colorOf(top.color) : null;
 }
 
+/// A member's name, with their status line beneath it where their profile
+/// has one.
+function MemberName({ member }: { member: Member }) {
+  const status = useProfile(profiles, member.address)?.profile.status;
+  return (
+    <span className="member-text">
+      <span className="member-name">{label(member)}</span>
+      {status && <small className="member-status">{status}</small>}
+    </span>
+  );
+}
+
 function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
 
-function Avatar({ name }: { name: string }) {
+/// A person's picture where their profile has one, else their initial on
+/// a colour taken from their name.
+function Avatar({ name, address, large }: { name: string; address?: string; large?: boolean }) {
+  const shown = useProfile(profiles, address);
+  if (shown?.picture) {
+    return <img className={large ? "avatar large" : "avatar"} src={shown.picture} alt="" aria-hidden="true" />;
+  }
+  return <Initial name={name} large={large} />;
+}
+
+function Initial({ name, large }: { name: string; large?: boolean }) {
   let hash = 0;
   for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)!) >>> 0;
   const hue = hash % 360;
   return (
-    <span className="avatar" data-hue={hue} aria-hidden="true" ref={(el) => el?.style.setProperty("--hue", String(hue))}>
+    <span
+      className={large ? "avatar large" : "avatar"}
+      data-hue={hue}
+      aria-hidden="true"
+      ref={(el) => el?.style.setProperty("--hue", String(hue))}
+    >
       {[...name][0]?.toUpperCase() ?? "?"}
     </span>
   );
@@ -1894,13 +1998,37 @@ function Me({ screen, members }: { screen: Screen; members: Map<string, Member> 
   return me ? <Account name={label(me)} address={me.address} /> : null;
 }
 
+/// A member's picture, status line and description, atop their card.
+function MemberProfile({ member }: { member: Member }) {
+  const shown = useProfile(profiles, member.address);
+  return (
+    <div className="profile-head">
+      <Avatar name={label(member)} address={member.address} large />
+      <ProfileDetails shown={shown} />
+    </div>
+  );
+}
+
+/// A friend's name and address, with their status line where their
+/// profile has one.
+function FriendName({ friend }: { friend: { name: string; address: string } }) {
+  const status = useProfile(profiles, friend.address)?.profile.status;
+  return (
+    <span className="who">
+      <strong>{friend.name}</strong>
+      <small className="muted">{friend.address}</small>
+      {status && <small className="member-status">{status}</small>}
+    </span>
+  );
+}
+
 /// Who is signed in, at the foot of the sidebar, with this device's settings.
 function Account({ name, address }: { name: string; address: string }) {
   const [settings, setSettings] = useState(false);
   return (
     <>
       <footer className="me">
-        <Avatar name={name} />
+        <Avatar name={name} address={address} />
         <div>
           <div className="member-name">{name}</div>
           <div className="fine">{address}</div>
@@ -1914,12 +2042,39 @@ function Account({ name, address }: { name: string; address: string }) {
   );
 }
 
-/// This device's own settings, kept in its browser: its sounds.
+/// The account's profile and recovery key, and this device's own
+/// settings, kept in its browser: its sounds.
 function Settings({ onClose }: { onClose: () => void }) {
   const sounds = useSoundSettings();
+  const screen = useScreen();
+  const home = screen?.home ?? null;
+  const [open, setOpen] = useState<"profile" | "recovery" | null>(null);
+  if (open === "profile" && home) {
+    return (
+      <EditProfile
+        client={client}
+        profiles={profiles}
+        address={home.address}
+        displayName={home.displayName}
+        onClose={onClose}
+      />
+    );
+  }
+  if (open === "recovery") {
+    return <NewRecoveryKey client={client} holdsCurrent={screen?.recovery != null} onClose={onClose} />;
+  }
   return (
     <Dialog title="Settings" onClose={onClose}>
       <div className="stack">
+        <h3 className="dialog-section">Your account</h3>
+        <div className="row">
+          <button type="button" disabled={!home} onClick={() => setOpen("profile")}>
+            Edit profile…
+          </button>
+          <button type="button" onClick={() => setOpen("recovery")}>
+            New recovery key…
+          </button>
+        </div>
         <h3 className="dialog-section">Sounds</h3>
         <label className="toggle">
           <input
@@ -1946,7 +2101,7 @@ function Settings({ onClose }: { onClose: () => void }) {
             Play a sample
           </button>
         </div>
-        <p className="fine">These settings are kept on this device only.</p>
+        <p className="fine">Sounds are kept on this device only.</p>
       </div>
     </Dialog>
   );
@@ -2685,6 +2840,7 @@ const MessageList = memo(function MessageList({
         <MessageRow
           message={m}
           name={label(members.get(m.sender))}
+          address={members.get(m.sender)?.address}
           grouped={grouped}
           today={today}
           where={where}
@@ -2703,6 +2859,7 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
   const y = b.message;
   return (
     a.name === b.name &&
+    a.address === b.address &&
     a.grouped === b.grouped &&
     a.today === b.today &&
     a.where === b.where &&
@@ -2725,6 +2882,8 @@ interface MessageRowProps {
   message: ChatMessage;
   /// The sender's name as shown.
   name: string;
+  /// The sender's address, whose profile picture shows.
+  address?: string;
   /// Follows a message from the same sender within five minutes, so shows
   /// no name or avatar of its own.
   grouped: boolean;
@@ -2734,7 +2893,7 @@ interface MessageRowProps {
   canDelete: boolean;
 }
 
-const MessageRow = memo(function MessageRow({ message, name, grouped, where, canDelete }: MessageRowProps) {
+const MessageRow = memo(function MessageRow({ message, name, address, grouped, where, canDelete }: MessageRowProps) {
   const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
   return (
     <div className={grouped ? "message grouped" : "message"}>
@@ -2743,7 +2902,7 @@ const MessageRow = memo(function MessageRow({ message, name, grouped, where, can
           {clock(message.serverTime)}
         </time>
       ) : (
-        <Avatar name={name} />
+        <Avatar name={name} address={address} />
       )}
       <div className="body">
         {!grouped && (
@@ -3034,7 +3193,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           </ul>
         </nav>
         <CallBar />
-        <Account name={home.address.split("@")[0]} address={home.address} />
+        <Account name={home.displayName} address={home.address} />
       </aside>
       <main className="conversation">
         <OnePaneCallBar />
@@ -3047,7 +3206,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
             {open.connection === "connecting" ? "Connecting…" : "Offline. Reconnecting…"}
           </div>
         )}
-        {screen.recovery && <RecoveryBanner recovery={screen.recovery} />}
+        {screen.recovery && <RecoveryBanner key={screen.recovery} recovery={screen.recovery} />}
         {screen.home?.moved && <MovedBanner moved={screen.home.moved} />}
         {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
         {open?.reading && !open.gone && (
@@ -3249,11 +3408,8 @@ function Friends({ home, servers, onBack }: { home: HomeScreen; servers: ServerT
             <ul className="people">
               {home.friends.map((f) => (
                 <li key={f.identity}>
-                  <Avatar name={f.name} />
-                  <span className="who">
-                    <strong>{f.name}</strong>
-                    <small className="muted">{f.address}</small>
-                  </span>
+                  <Avatar name={f.name} address={f.address} />
+                  <FriendName friend={f} />
                   {f.conversation ? (
                     <button
                       className="primary"
