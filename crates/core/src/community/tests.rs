@@ -2265,3 +2265,24 @@ fn a_join_proves_an_invites_code_and_no_reader_of_the_log_can_join_with_it() {
     );
     log.by(&mallory, join(&mallory, b"older"));
 }
+
+#[test]
+fn a_proof_made_for_one_joiner_admits_no_one_else_at_the_same_place() {
+    let owner = Person::new();
+    let (alice, mallory) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let code = new_invite_code();
+    log.by(&owner, proven_invite(&code));
+    // Whoever orders Alice's Join sees her proof before it lands.
+    let PbChange::Join(mut taken) = proven_join(&log, &alice, &code) else {
+        unreachable!()
+    };
+    taken.identity_document = Some(mallory.document());
+    assert_eq!(
+        log.clone()
+            .try_by(&mallory, PbChange::Join(taken))
+            .unwrap_err(),
+        EntryError::Invalid("the invite proof doesn't verify")
+    );
+    log.by(&alice, proven_join(&log, &alice, &code));
+}
