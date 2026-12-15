@@ -120,6 +120,106 @@ async function screen(page: Page, name: string) {
   expect.soft(found, `accessibility of ${name}`).toEqual([]);
 }
 
+/// Keeps a message with `text` on `page`'s device as an app that knows
+/// nothing of search would: in the newest kept message's channel, before
+/// every message kept there (so no change to the index's chunks reaches
+/// it), sealed the same way, with the bytes kept counted, and the index
+/// untouched.
+function keepBehindIndex(page: Page, text: string): Promise<void> {
+  return page.evaluate(
+    async (text) => {
+      const key = await new Promise<CryptoKey>((resolve, reject) => {
+        const opening = indexedDB.open("comvoip");
+        opening.onerror = () => reject(opening.error);
+        opening.onsuccess = () => {
+          const request = opening.result.transaction("kv").objectStore("kv").get("key");
+          request.onsuccess = () => resolve(request.result as CryptoKey);
+          request.onerror = () => reject(request.error);
+        };
+      });
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const opening = indexedDB.open("comvoip-history");
+        opening.onsuccess = () => resolve(opening.result);
+        opening.onerror = () => reject(opening.error);
+      });
+      const done = <T,>(r: IDBRequest<T>) =>
+        new Promise<T>((resolve, reject) => {
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+      type Row = { k: [string, string, number, number]; t: number; iv: Uint8Array; data: ArrayBuffer; n: number };
+      const rows = await done(db.transaction("messages").objectStore("messages").getAll() as IDBRequest<Row[]>);
+      const newest = rows.reduce((a, b) => (b.t > a.t ? b : a));
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: newest.iv as BufferSource, additionalData: new TextEncoder().encode(JSON.stringify(newest.k)) },
+        key,
+        newest.data,
+      );
+      const message = { ...JSON.parse(new TextDecoder().decode(plain)), text, attachments: [] };
+      message.id = Math.min(...rows.filter((r) => r.k[2] === newest.k[2]).map((r) => r.k[3])) - 1;
+      const k: Row["k"] = [newest.k[0], newest.k[1], newest.k[2], message.id];
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const data = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(JSON.stringify(k)) },
+        key,
+        new TextEncoder().encode(JSON.stringify(message)),
+      );
+      const tx = db.transaction(["messages", "meta"], "readwrite");
+      const n = data.byteLength + 64;
+      tx.objectStore("messages").put({ k, t: message.serverTime, iv, data, n });
+      const bytes = (await done(tx.objectStore("meta").get("bytes") as IDBRequest<number>)) ?? 0;
+      tx.objectStore("meta").put(bytes + n, "bytes");
+      await new Promise((resolve, reject) => {
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+    },
+    text,
+  );
+}
+
+/// Every word the search index `page`'s device keeps holds, opened with
+/// the device's own key.
+function indexedWords(page: Page): Promise<string[]> {
+  return page.evaluate(async () => {
+    function all<T>(name: string, store: string): Promise<T[]> {
+      return new Promise((resolve, reject) => {
+        const opening = indexedDB.open(name);
+        opening.onerror = () => reject(opening.error);
+        opening.onsuccess = () => {
+          const request = opening.result.transaction(store).objectStore(store).getAll();
+          request.onsuccess = () => {
+            opening.result.close();
+            resolve(request.result as T[]);
+          };
+          request.onerror = () => reject(request.error);
+        };
+      });
+    }
+    const key = await new Promise<CryptoKey>((resolve, reject) => {
+        const opening = indexedDB.open("comvoip");
+        opening.onerror = () => reject(opening.error);
+        opening.onsuccess = () => {
+          const request = opening.result.transaction("kv").objectStore("kv").get("key");
+          request.onsuccess = () => resolve(request.result as CryptoKey);
+          request.onerror = () => reject(request.error);
+        };
+      });
+    const chunks = await all<{ k: unknown[]; iv: Uint8Array; data: ArrayBuffer }>("comvoip-search", "chunks");
+    const found: string[] = [];
+    for (const c of chunks) {
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: c.iv as BufferSource, additionalData: new TextEncoder().encode(JSON.stringify(["search", ...c.k])) },
+        key,
+        c.data,
+      );
+      found.push(...(JSON.parse(new TextDecoder().decode(plain)) as { words: string[] }).words);
+    }
+    return found;
+  });
+}
+
 function log(page: Page) {
   return page.getByRole("log", { name: "Messages in general" });
 }
@@ -603,6 +703,9 @@ test.describe.serial("a community from its setup link", () => {
     await channels.getByRole("button", { name: "general", exact: true }).click();
     await expect(channels).toBeHidden();
     await expect(log(erin).getByText("welcome, Erin")).toBeInViewport();
+    // The header's buttons fit beside the channel's name.
+    await expect(erin.getByRole("button", { name: "Search messages" })).toBeInViewport({ ratio: 1 });
+    await expect(erin.getByRole("button", { name: "Members", exact: true })).toBeInViewport({ ratio: 1 });
     // Home too: its list, then Friends, each as wide as the screen.
     const rail = erin.getByRole("navigation", { name: "Servers" });
     const conversations = erin.getByRole("navigation", { name: "Conversations" });
@@ -3989,6 +4092,175 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await expect(aliceLog.getByText("still me")).toBeVisible({ timeout: 30_000 });
   } finally {
     for (const context of contexts) await context.close();
+    await stop(server);
+  }
+});
+
+test("a member searches the messages their device kept, finds files by name, never what was deleted, and jumps back to a match", async ({ browser }) => {
+  // A server of its own, so its many messages leave the other tests' history as it was.
+  const port = PORT + 70;
+  const domain = "k.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_k`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port);
+  try {
+    const { context, page: erin } = await person(browser);
+    await erin.goto(setupLink(db, domain, origin));
+    await erin.getByLabel("Community name").fill("Book club");
+    await erin.getByLabel("What should people call you?").fill("Erin");
+    await erin.getByLabel("Choose a password").fill("correct horse battery");
+    await erin.getByRole("button", { name: "Create community" }).click();
+    await expect(erin.getByRole("button", { name: "general", exact: true })).toBeVisible({ timeout: 30_000 });
+
+    const search = erin.getByRole("dialog", { name: "Search Book club" });
+    const field = search.getByRole("searchbox", { name: "Search messages" });
+    const matches = search.getByRole("list", { name: "Matches" }).getByRole("listitem");
+    async function find(query: string) {
+      await field.fill(query);
+      await expect(search.getByRole("status")).not.toHaveText("Searching…", { timeout: 30_000 });
+    }
+
+    await send(erin, "Crêpes at Anna's on Friday");
+    await send(erin, "the crepe pan is broken");
+    await send(erin, "a secret pancake plan");
+    await expect(log(erin).getByText("a secret pancake plan")).toBeVisible({ timeout: 30_000 });
+    // A file sent without text.
+    const chooser = erin.waitForEvent("filechooser");
+    await erin.getByRole("button", { name: "Attach files" }).click();
+    await (await chooser).setFiles({ name: "minutes.txt", mimeType: "text/plain", buffer: Buffer.from("the meeting's minutes") });
+    await expect(erin.getByRole("list", { name: "Files to send" }).getByText("Ready")).toBeVisible({ timeout: 30_000 });
+    await erin.getByRole("textbox", { name: "Message #general" }).press("Enter");
+    await expect(log(erin).getByText("minutes.txt")).toBeVisible({ timeout: 30_000 });
+
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await find("CREPE");
+    await expect(matches).toHaveCount(2);
+    await expect(matches.first()).toContainText("the crepe pan is broken");
+    await expect(matches.first().locator("mark")).toHaveText("crepe");
+    await find("crepe fri");
+    await expect(matches).toHaveCount(1);
+    await expect(matches.first()).toContainText("Crêpes at Anna's on Friday");
+    // A file sent without text is found by its name.
+    await find("minutes");
+    await expect(matches).toHaveCount(1);
+    await expect(matches.first()).toContainText("minutes.txt");
+    await screen(erin, "3d-search");
+    await search.getByRole("button", { name: "Close" }).click();
+
+    // A message deleted for everyone is no longer found, and its words
+    // leave the index this device keeps.
+    erin.once("dialog", (d) => d.accept());
+    await log(erin).locator(".message", { hasText: "a secret pancake plan" }).getByRole("button", { name: "Delete message" }).click();
+    await expect(log(erin).getByText("a secret pancake plan")).toHaveCount(0, { timeout: 30_000 });
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await find("pancake");
+    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await expect.poll(() => indexedWords(erin), { timeout: 10_000 }).not.toContain("pancake");
+    expect(await indexedWords(erin)).toContain("crepes");
+    await search.getByRole("button", { name: "Close" }).click();
+
+    // A deleted channel (its messages go with it, its moderator was told)
+    // is searched no more, though this device still keeps what it showed
+    // of it.
+    await erin.getByRole("button", { name: "Create channel", exact: true }).click();
+    await erin.getByLabel("Channel name").fill("secrets");
+    await erin.getByRole("button", { name: "Create channel" }).last().click();
+    await erin.getByRole("button", { name: "secrets", exact: true }).click();
+    const secrets = erin.getByRole("textbox", { name: "Message #secrets" });
+    await secrets.fill("the hidden plan");
+    await secrets.press("Enter");
+    await expect(erin.getByRole("log", { name: "Messages in secrets" }).getByText("the hidden plan")).toBeVisible({ timeout: 30_000 });
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await find("hidden");
+    await expect(matches).toHaveCount(1);
+    await search.getByRole("button", { name: "Close" }).click();
+    erin.once("dialog", (d) => d.accept());
+    await erin.getByRole("button", { name: "Edit #secrets" }).click();
+    await erin.getByRole("button", { name: "Delete channel" }).click();
+    await expect(erin.getByRole("button", { name: "secrets", exact: true })).toHaveCount(0, { timeout: 30_000 });
+    await erin.getByRole("button", { name: "general", exact: true }).click();
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await find("hidden");
+    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await search.getByRole("button", { name: "Close" }).click();
+
+    // A match older than what the channel shows is shown from what the
+    // device kept, scrolled to and marked.
+    // Ten at a time, each ten sent before the next, within the server's
+    // limit on frames a connection sends.
+    for (let i = 0; i < 60; i++) {
+      await send(erin, `filler ${i}`);
+      if (i % 10 === 9) await expect(log(erin).locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    }
+    // Kept (and so shown after a reload) once search finds it.
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await expect
+      .poll(
+        async () => {
+          await find("59");
+          return matches.count();
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(1);
+    await search.getByRole("button", { name: "Close" }).click();
+    // The first start after them shows them all; the next shows only the
+    // newest.
+    await erin.reload();
+    await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
+    await erin.reload();
+    await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
+    await expect(log(erin).getByText("Crêpes at Anna's on Friday")).toHaveCount(0);
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await find("crepes");
+    await matches.first().getByRole("button").click();
+    await expect(log(erin).locator(".message.focused")).toContainText("Crêpes at Anna's on Friday", { timeout: 30_000 });
+    await expect(log(erin).locator(".message.focused")).toBeInViewport();
+
+    // An index lost (or made by no earlier release) is made again from
+    // the kept messages.
+    await erin.evaluate(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const deleting = indexedDB.deleteDatabase("comvoip-search");
+          deleting.onsuccess = () => resolve();
+          deleting.onerror = () => reject(deleting.error);
+        }),
+    );
+    await erin.reload();
+    await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await expect
+      .poll(
+        async () => {
+          await find("crepe");
+          return matches.count();
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(2);
+    await search.getByRole("button", { name: "Close" }).click();
+
+    // A message kept while the index missed it (an app from before search
+    // ran, or one closed between the two writes) is found after the next
+    // start.
+    await keepBehindIndex(erin, "a waffle kept behind the index");
+    await erin.reload();
+    await expect(log(erin).getByText("filler 59")).toBeVisible({ timeout: 30_000 });
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await expect
+      .poll(
+        async () => {
+          await find("waffle");
+          return matches.count();
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(1);
+    await search.getByRole("button", { name: "Close" }).click();
+    await context.close();
+  } finally {
     await stop(server);
   }
 });

@@ -150,6 +150,13 @@ export type Request =
   | { op: "setNetworkCopies"; key: string; on: boolean }
   /// Shows the messages this device kept of `channel` before those shown.
   | { op: "earlier"; channel: number; conversation?: string }
+  /// Searches the messages this device kept of the community shown, or of
+  /// a conversation: answers a `SearchResult`, or null where this device
+  /// keeps no messages.
+  | { op: "search"; query: string; conversation?: string }
+  /// Shows the kept messages of `channel` from message `id` on: answers
+  /// whether it is now shown.
+  | { op: "showFrom"; channel: number; id: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
   | { op: "removeDevice"; device: string }
   /// What a key change must make: a new password when the account has one.

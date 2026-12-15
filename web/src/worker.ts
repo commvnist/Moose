@@ -99,6 +99,7 @@ import {
   type KeptMessage,
   type ListEntry,
   type Place,
+  type SearchResult,
   type Saved,
   type SavedSpace,
 } from "./store";
@@ -1012,6 +1013,43 @@ async function showEarlier(where: string, k: Keeper, channel: number) {
   }
   k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
   push();
+}
+
+/// The newest matches a search answers.
+const SEARCH_LIMIT = 50;
+/// The most kept messages shown at once to reach a search's match.
+const JUMP_MAX = 5_000;
+
+/// Searches what this device kept of `where`'s current session.
+async function search(where: string, k: Keeper | null | undefined, query: string): Promise<SearchResult | null> {
+  const place = k ? placeOf(where, k) : null;
+  if (!history) return null;
+  const channels = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView).map((c) => c.id);
+  if (!place || channels.length === 0) return { hits: [], capped: false, partial: false };
+  return history.search([{ ...place, channels }], query, SEARCH_LIMIT);
+}
+
+/// Shows the kept messages of `channel` from message `id` to those shown,
+/// so a search's match can be scrolled to. Answers false when there are
+/// too many between to show.
+async function showFrom(where: string, k: Keeper, channel: number, id: number): Promise<boolean> {
+  const session = k.session;
+  const place = placeOf(where, k);
+  const shown = k.screen.messages[channel] ?? [];
+  if (!history || !place) return false;
+  if (shown.some((m) => m.id === id)) return true;
+  const before = shown[0]?.id ?? Number.MAX_SAFE_INTEGER;
+  if (id > before) return false;
+  const messages = await history.between(place, channel, id, before, JUMP_MAX);
+  if (!messages) return false;
+  const { more } = await history.earlier(place, channel, id, 0);
+  if (k.session !== session) return false;
+  for (const m of messages) {
+    if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where, false);
+  }
+  k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(more ? [channel] : []);
+  push();
+  return messages.some((m) => m.id === id);
 }
 
 function newConn(host: string): Conn {
@@ -5037,6 +5075,14 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "openFile":
       return fetchFile(request.where, request.channel, request.message, request.index);
+    case "search": {
+      const where = request.conversation ?? active;
+      return search(where, request.conversation ? findSpace(request.conversation) : conns.get(active), request.query);
+    }
+    case "showFrom": {
+      const k = request.conversation ? findSpace(request.conversation) : conns.get(active);
+      return k ? showFrom(request.conversation ?? active, k, request.channel, request.id) : false;
+    }
     case "earlier": {
       const k = request.conversation ? findSpace(request.conversation) : conns.get(active);
       if (k) await showEarlier(request.conversation ?? active, k, request.channel);

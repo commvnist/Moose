@@ -4,6 +4,22 @@ Notable changes to ComVOIP, newest first. Versions follow
 [Semantic Versioning](https://semver.org/); each release is published as
 the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
+## [Unreleased]
+
+### Added
+
+- **Message search, on your device.** The search button above a channel
+  or conversation finds the messages your device has kept, by the words
+  they start with (letter case and accents don't matter), and the names
+  of the files they carry. Picking a match shows it in its channel, even
+  one from long before what the channel shows. The search and its index
+  stay on your device, encrypted like the messages themselves, so no
+  server learns what you looked for. A message deleted for everyone
+  leaves the index too, and nothing from a deleted channel, or one you
+  can no longer see, is found. Search covers what this device has received:
+  messages sent before it joined, or while it was signed out, are found
+  once it has shown them.
+
 ## [0.3.0] - 2026-12-15
 
 ### Changed
