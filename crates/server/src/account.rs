@@ -59,16 +59,25 @@ const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
 const OPAQUE_SETUP: &str = "opaque_server_setup";
 /// Advisory lock key serialising account creation.
 const ADMISSION_LOCK: i64 = 0x636f_6d76_6f69_7001;
+/// Wrong passwords one account name takes an hour from all sites
+/// together: far past what its owner mistypes, while bounding guesses
+/// spread over many networks to 100 an hour.
+pub const WRONG_PASSWORDS_PER_NAME: f64 = 100.0;
 
 pub struct Accounts {
     webauthn: Webauthn,
     opaque: ServerSetup<Suite>,
     /// Sign-in and registration attempts per client network: 10 a minute.
     by_network: Limiter<String>,
-    /// Failed password sign-ins per account name and client network: 10
-    /// a minute. Keyed by network too, so failures elsewhere never lock
+    /// Failed password sign-ins per account name and client site
+    /// (`community::site`: an IPv6 /56, else the IPv4 address): 10 a
+    /// minute. Keyed by site too, so a few failures elsewhere never lock
     /// the owner out.
-    failed_by_name: Limiter<(String, String)>,
+    failed_by_site: Limiter<(String, String)>,
+    /// Failed password sign-ins per account name from anywhere:
+    /// `WRONG_PASSWORDS_PER_NAME` an hour, far past an owner's own
+    /// mistakes, so guesses spread over many sites stay bounded.
+    failed_by_name: Limiter<String>,
     /// Accounts made by open sign-up per client network: 3 an hour.
     open_by_network: Limiter<String>,
 }
@@ -104,7 +113,11 @@ impl Accounts {
             webauthn,
             opaque,
             by_network: Limiter::new(10.0 / 60.0, 20.0),
-            failed_by_name: Limiter::new(10.0 / 60.0, 10.0),
+            failed_by_site: Limiter::new(10.0 / 60.0, 10.0),
+            failed_by_name: Limiter::new(
+                WRONG_PASSWORDS_PER_NAME / 3600.0,
+                WRONG_PASSWORDS_PER_NAME,
+            ),
             open_by_network: Limiter::new(3.0 / 3600.0, 3.0),
         })
     }
@@ -1364,19 +1377,28 @@ pub async fn password_login_finish(
     let (name, state) = take_ceremony(&app.pool, "password-login", &body.ceremony).await?;
     let name =
         name.ok_or_else(|| ServerError::Corrupt("password ceremony without a name".into()))?;
-    // Wrong passwords on one name from one network are limited; starts
-    // aren't, since anyone may start a sign-in for any name.
+    // Wrong passwords on one name are limited per site and in all;
+    // starts aren't, since anyone may start a sign-in for any name. Each
+    // finish is charged before it runs, so finishes sent together can't
+    // all pass, and is given back unless it fails.
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    let key = (name.clone(), community::prefix(ip));
-    app.accounts
+    let now = Instant::now();
+    let by_site = app
+        .accounts
+        .failed_by_site
+        .charge(&(name.clone(), community::site(ip)), now)
+        .map_err(Failure::limited)?;
+    let by_name = app
+        .accounts
         .failed_by_name
-        .ready(&key, Instant::now())
+        .charge(&name, now)
         .map_err(Failure::limited)?;
     let finished = password_finish(&app, name, &state, &body.finalization, device).await;
     if let Err(e) = &finished
         && matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST)
     {
-        let _ = app.accounts.failed_by_name.take(&key, Instant::now());
+        by_site.keep();
+        by_name.keep();
     }
     finished
 }

@@ -788,6 +788,47 @@ async fn wrong_passwords_are_limited_per_name_and_network_and_starts_lock_no_one
 }
 
 #[tokio::test]
+async fn wrong_passwords_are_limited_per_site_and_per_name_across_networks() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.web_origin = Url::parse(ORIGIN).unwrap();
+        c.behind_proxy = true;
+    })
+    .await;
+    let mut http = Http::new(&server);
+    http.forwarded_for = Some("10.1.0.1".into());
+    password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    // Every /64 of one /56 spends the same 10 a minute.
+    for n in 0..10 {
+        http.forwarded_for = Some(format!("2001:db8:9:1{n:02x}::1"));
+        assert_eq!(password_login(&http, "owner", "guess").await.status, 401);
+    }
+    http.forwarded_for = Some("2001:db8:9:1ff::1".into());
+    let limited = password_login(&http, "owner", "guess").await;
+    assert_eq!(
+        (limited.status, limited.code()),
+        (429, "RATE_LIMITED"),
+        "an 11th wrong password from another /64 of the same /56"
+    );
+    // Across sites, the name takes only so many wrong passwords an hour.
+    let per_name = comvoip_server::account::WRONG_PASSWORDS_PER_NAME as usize;
+    for n in 10..per_name {
+        http.forwarded_for = Some(format!("2001:db8:{:x}::1", 0x100 + n));
+        assert_eq!(
+            password_login(&http, "owner", "guess").await.status,
+            401,
+            "guess {n}"
+        );
+    }
+    http.forwarded_for = Some("2001:db8:ffff::1".into());
+    let limited = password_login(&http, "owner", "guess").await;
+    assert_eq!(
+        (limited.status, limited.code()),
+        (429, "RATE_LIMITED"),
+        "a wrong password past the name's share, from a fresh site"
+    );
+}
+
+#[tokio::test]
 async fn expiry_removes_only_expired_sessions() {
     let server = server().await;
     let http = Http::new(&server);
