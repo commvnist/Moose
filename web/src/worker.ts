@@ -39,6 +39,7 @@ import init, {
   recovery_public,
   open_inbox_item,
   public_key_of,
+  new_invite_code,
   qr_svg,
   check_contact_code,
   contact_check,
@@ -4682,7 +4683,7 @@ function joinIntent(secret: string) {
 
 /// What admits an account named `name` here: a move's proof is signed
 /// for that name.
-function admissionBody(admission: Admission, name: string) {
+async function admissionBody(admission: Admission, name: string) {
   if ("move" in admission) {
     const handover = movingHandover();
     const time = Math.floor(Date.now() / 1000);
@@ -4697,7 +4698,13 @@ function admissionBody(admission: Admission, name: string) {
   if ("open" in admission) return { open: true };
   return "claimToken" in admission
     ? { claim_token: admission.claimToken }
-    : { invite_code: splitInvite(admission.inviteCode).code };
+    : { invite_code_hash: await inviteCodeHash(splitInvite(admission.inviteCode).code) };
+}
+
+/// The hash a server knows an invite by, sent in place of its code, so the
+/// server never learns a code it could prove in a Join of its own.
+async function inviteCodeHash(code: string): Promise<string> {
+  return b64(new Uint8Array(await crypto.subtle.digest("SHA-256", unb64(code) as BufferSource)));
 }
 
 /// The name a new account here starts from: for a move, the account's
@@ -4764,7 +4771,7 @@ function newAccount(
   let inviteLink: string | null = null;
   let setup: string | undefined;
   if ("claimToken" in admission) {
-    const code = b64(crypto.getRandomValues(new Uint8Array(16)));
+    const code = new_invite_code();
     const found = { name: communityName || "My community", inviteCode: code };
     intent = { found: { claimToken: admission.claimToken, ...found } };
     setup = JSON.stringify({ found });
@@ -5430,7 +5437,7 @@ async function serve(request: Request): Promise<unknown> {
       if (!host) throw new Problem("That isn't an invite link.");
       return api(
         `${originOf(host)}/v1/invite`,
-        { invite_code: splitInvite(request.inviteCode).code },
+        { invite_code_hash: await inviteCodeHash(splitInvite(request.inviteCode).code) },
         `${serverName(host)} can't be reached right now. Check the link, or try again later.`,
       );
     }
@@ -5488,11 +5495,11 @@ async function serve(request: Request): Promise<unknown> {
     case "passkeyStart": {
       const admission = request.admission;
       const displayName = "move" in admission ? info(movingHandover().document).displayName : request.displayName;
-      const [name, started] = await withFreeName(baseName(admission, displayName), (name) =>
+      const [name, started] = await withFreeName(baseName(admission, displayName), async (name) =>
         api<{ ceremony: string; options: unknown }>("/v1/account/passkey/register/start", {
           name,
           display_name: displayName,
-          ...admissionBody(admission, name),
+          ...(await admissionBody(admission, name)),
         }),
       );
       passkeyCeremony = {
@@ -5526,11 +5533,11 @@ async function serve(request: Request): Promise<unknown> {
       const registration = new PasswordRegistration(request.password);
       try {
         const admission = request.admission;
-        const [name, started] = await withFreeName(baseName(admission, request.displayName), (name) =>
+        const [name, started] = await withFreeName(baseName(admission, request.displayName), async (name) =>
           api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
             name,
             request: registration.request,
-            ...admissionBody(admission, name),
+            ...(await admissionBody(admission, name)),
           }),
         );
         const finished = JSON.parse(registration.finish(request.password, started.response)) as {

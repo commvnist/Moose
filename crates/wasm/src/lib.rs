@@ -285,6 +285,13 @@ pub fn attachment_open_chunk(
     Ok(chunk)
 }
 
+/// A new invite code (unpadded base64url) whose invite carries a code key,
+/// so a Join proves the code instead of revealing it to the server.
+#[wasm_bindgen]
+pub fn new_invite_code() -> String {
+    b64(&comvoip_core::community::new_invite_code())
+}
+
 /// `text` as a QR code's SVG (level M, with its quiet zone), for a
 /// link another device opens.
 #[wasm_bindgen]
