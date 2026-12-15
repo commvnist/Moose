@@ -1,0 +1,108 @@
+# Pinned messages, threads and forum channels
+
+- Status: approved (2026-12-15, by the owner's delegation: "Go with your recommendation", with merge, release and deploy preapproved)
+- Owner: Nick
+- Approvers: Nick
+- Decision record: docs/adr/0007-pins-threads-and-forum-channels.md (proposed)
+- Changes: 2026-12-15 first draft.
+
+## Problem
+
+A community channel is one list of messages. Important messages scroll away, side conversations bury the main one, and a channel meant for separate topics (questions, ideas) has no structure. This hurts every community with more than a few active members.
+
+Signals, with readings now: messages a member can keep pinned per channel (0), threads (none), forum channels (none).
+
+Non-goals: private threads with their own member lists, forum tags and sorting posts by activity, archiving threads, a separate Pin Messages permission, paging a channel's history further back than the newest page (the app doesn't today), and conversations (direct and group), which keep one list.
+
+## Requirements and acceptance criteria
+
+- R1 (request: "Pinned messages"). A member with Manage Messages pins and unpins messages of a channel; every reader sees the channel's pinned messages, up to 50.
+  - Alice (moderator) pins Bob's message; Bob, on another device, opens the pin list and sees it, with sender and time.
+  - A member without Manage Messages sees no pin action; a forged pin list they send is refused by the server and ignored by readers.
+  - Edge: a pinned message older than the loaded page still shows in the pin list.
+- R2 (request: "threads"). Anyone who may send in a channel starts a thread from a message and replies in it; the message shows how many replies its thread has.
+  - Bob replies in a thread under Alice's message; Alice sees "1 reply" under her message and the reply when she opens the thread; the channel itself doesn't show the reply.
+  - Edge: a reply that arrives while the thread is closed raises the count without showing in the channel.
+- R3 (request: "forum channels"). A member with Manage Channels creates a forum channel; its top level is a list of posts with titles, each opening its thread.
+  - Alice creates forum "ideas"; Bob posts "Dark mode" with a body; Alice sees the post in the list and replies in it.
+  - Edge: a post without a title (from an app that predates forums) is listed under its text's first line.
+- R4 (request: "all end-to-end encrypted"; ADR 0003). Titles, text and pin lists are sealed; the server cannot show a message under another root or as another pin (ADR 0007 D3).
+  - A server double answering a root's id with another envelope of the channel: the reader shows no thread under it.
+- R5 (ADR 0007 D5). Apps and servers released before this change keep working beside new ones.
+  - A new app on a server without these fields shows threads (moved by readers from the channel listing) and pins (from messages it already loads).
+
+Quality targets: a thread or pin list opens with one request (two when pinned messages fall outside the loaded page); history answers stay within the current 100-message page; the reply count adds one index lookup per listed message.
+
+## Design
+
+### Context
+
+Thread replies, forum posts and pin lists are ordinary sealed messages of the channel's MLS group, so keyrings and history sharing carry them unchanged. The server keeps two clear indexes beside each message (its thread's root id, and whether it is a pin list) to filter history; readers place and trust messages only by what is sealed.
+
+### Contracts
+
+- `encryption.proto` `Text`: `title` (10), a forum post's title, 1 to 100 characters, set only on a forum channel's top-level messages. `thread` (11), the root's server id, 0 for none; `thread_hash` (12), the SHA-256 of the root's envelope bytes as stored, 32 bytes, set exactly when `thread` is.
+- `Content.pins` (20): `PinList { repeated PinnedMessage messages = 1; }`, `PinnedMessage { uint64 id = 1; bytes hash = 2; }`, at most 50, newest pin first.
+- `community.proto` `CreateChannel.forum` (50): a text channel shown as a forum. Ignored on voice channels; fixed at creation.
+- `gateway.proto` `SendMessage`: `thread` (50), the root's id, 0 for the channel itself; `pins` (51), a pin list.
+  - `thread` must name a message stored in the same space and channel that is neither control, a pin list nor itself in a thread, else `NOT_FOUND`.
+  - `pins` needs Manage Messages in the channel, else `NOT_PERMITTED`.
+  - `MALFORMED`: `thread` or `pins` in a conversation (a space other than the community), `control` with `thread` or `pins`, `pins` with `thread`, or `pins` with attachments. Thread replies may carry files.
+- `StoredMessage`: `thread` (50), `pins` (51), `replies` (52, messages in the thread this message roots, history answers only), `last_reply_at` (53, the newest one's server time).
+- `GetHistory`: `thread` (50) lists one thread (0, the default, the channel itself without pin lists, as before); `pins` (51) lists only pin lists, newest first, paged by `before`; `ids` (52, at most 50) returns those messages of the channel whatever their thread, ignoring the other filters. Readers of the channel only, as before; `limit` as before.
+- `Ready.threads` (50): the server stores and filters by these fields. A new app on a server without it still sends them (ignored there) and places by sealed content.
+- `peers.proto` `PeerMessage`: `thread` (50), `pins` (51), so moves and replicas keep the indexes. A server without them stores replies and pin lists as plain channel messages, which new apps still place by sealed content.
+
+### Client rules
+
+- A message is shown in the thread its sealed `thread` names, only under a root whose envelope hashes to `thread_hash`; a message listed under a root while its sealed text names another (or none) is not shown there.
+- A message listed in the channel whose sealed text names a thread is moved to that thread (a server without the index lists replies in the channel).
+- A pin list is any message whose sealed content is a `PinList`, wherever listed. It counts only when its sender holds Manage Messages in the channel by the log as replayed now. The newest counting list is the channel's pins; the app pages pin lists back (up to 5 pages) until one counts or none remain.
+- A pinned entry shows only when the fetched message's envelope hashes to its `hash`.
+- Pin lists are ordered by the server's id (the order the server stored them); the newest is the highest id.
+- Messages kept on the device (`comvoip-history`) also keep their sealed `thread`, `thread_hash` and `title` and the SHA-256 of their envelope, which the engine's message event carries. A kept message is shown where its kept thread places it, and a kept root or pinned message is checked against its kept hash.
+- A reply count is the server's until the thread is opened, then the count of replies that open there.
+- In a forum channel a top-level message's title is its post title; one without a title is listed under its text's first line. A title elsewhere is ignored.
+
+### Stored data
+
+Migration `0150_threads` adds `messages.thread BIGINT NOT NULL DEFAULT 0` and `messages.pins BOOLEAN NOT NULL DEFAULT false`; `0151_threads_index` (`-- no-transaction`, one statement) builds the index on `(space, channel, thread, id)` concurrently, which serves both the thread filter and the reply count. Existing rows read as top-level messages. Retention expiry deletes each message by its own age, except a thread's root, which is kept while its thread has a reply within retention.
+
+Deleting a message (live `DeleteMessage`, and the same entry replayed when a move or replica copies a log) deletes the messages of the thread it roots, in one function both paths call.
+
+## Risks and threat model
+
+Failures without an attacker:
+
+- A root deleted while a reply is in flight: the reply is refused `NOT_FOUND`, and the app says the thread is gone.
+- Moves or replicas to a server older than this change: indexes lost there; readers still place everything by sealed content, but threads open from the channel listing only (no server filter) and counts show 0.
+- Two moderators editing pins from the same starting list: one change lost (ADR 0007 Consequences).
+
+Threats, at the client-server boundary:
+
+- Spoofing a pin list: refused by the server without Manage Messages; ignored by readers whose replayed log says the sender lacks it.
+- Tampering with placement (another root for a reply, another envelope for an id): readers place by the sealed reference and check hashes.
+- Withholding: a server can leave the newest pin lists out of its answers, so readers show an older list's pins, as it can withhold any message; it cannot show a message no moderator pinned.
+- Reply counts: the server's count, and a member can inflate one by sending messages listed under a root whose sealed thread names another; the opened thread shows the verified count.
+- Information disclosure: the server learns thread shape, reply counts, that a pin list changed and who sent it, and ids fetched for pins outside the loaded page. Accepted (ADR 0007).
+- Denial of service: thread replies and pin lists cost the sender's storage budget like any message; a pin list's 50 entries fit one envelope.
+- Elevation of privilege: none new; posting and replying need Send Messages as before, pins Manage Messages, forums Manage Channels.
+
+Personal data: no new kind; titles and pin lists are sealed message content with its retention.
+
+## Test strategy
+
+- Server integration tests (crates/server/tests): thread filter and counts, `NOT_FOUND` roots of each refused kind, pin list permission and `MALFORMED` combinations, `ids` fetch across threads, delete cascade (live).
+- Engine tests (crates/client, server double): placement by sealed reference, refusal of a root whose envelope doesn't hash, pin list validity by permission and fallback, forum title rules, and a server double that ignores `thread`, `pins` and `ids` and lists replies and pin lists in the channel: replies are placed in their thread and pins are found from the channel listing.
+- Browser test (web/tests): two members pin, reply in a thread, create a forum and post; after a reload the thread reply stays out of the channel.
+- The replayed delete cascade in moves is covered by a server test of the shared function.
+
+## Rollout and way back
+
+Server and web app ship in one image; the migration adds columns with defaults, so the previous image runs on the migrated schema (it ignores the columns). Way back: deploy the previous image. Its web app shows thread replies as plain channel messages, forum posts without titles and no pins; desktop and Android apps already updated keep placing replies and pin lists by sealed content, without the server's filter or counts. Desktop and Android apps take these features with their own next release. Deployed to the owner's server after merge, by the owner's preapproval.
+
+## Steps
+
+- S1. feat(server): store and filter thread replies and pin lists — delivers R1, R2 server side, R5 — proven by server integration tests; README's "What servers see" adds which messages share a thread, reply counts, when a pin list changes and who sent it — after none — ~500 lines — way back: revert; columns stay unused.
+- S2. feat(client): threads, pins and forum posts in the engine — delivers R1-R4 engine side — proven by engine tests — after S1 — ~700 lines — way back: revert.
+- S3. feat(web): thread panel, pin list and forum channels — delivers R1-R3 for users — proven by browser test — after S2 — ~900 lines — way back: revert — worth shipping alone (with S1, S2).
