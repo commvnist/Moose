@@ -99,6 +99,15 @@ pub(crate) async fn delete_message(
     channel: i64,
     id: i64,
 ) -> Result<(), sqlx::Error> {
+    // Locking the root first makes a reply being stored under it (which
+    // holds it FOR SHARE) commit before the DELETE, whose statement then
+    // sees it; a reply after that finds no root.
+    sqlx::query("SELECT 1 FROM messages WHERE space = $1 AND channel = $2 AND id = $3 FOR UPDATE")
+        .bind(space)
+        .bind(channel)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     sqlx::query(
         "DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)",
     )
@@ -1125,7 +1134,8 @@ impl Delivery {
         }
         if m.thread != 0 {
             // A root: a top-level text of this channel, held while this
-            // message is stored so a deletion can't leave it orphaned.
+            // message is stored; a deletion locks it first (delete_message),
+            // so it waits for this reply and deletes it too.
             let root: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM messages
                  WHERE space = $1 AND channel = $2 AND id = $3
@@ -1260,35 +1270,49 @@ impl Delivery {
         }
         let before = if h.before == 0 { i64::MAX } else { i(h.before) };
         let ids: Vec<i64> = h.ids.iter().map(|&id| i(id)).collect();
-        // $5: the ids asked for, else none; $6: pin lists only; $7: the
-        // thread listed otherwise.
-        let rows = sqlx::query(
-            "SELECT m.id, m.sender_device, m.epoch, m.envelope, m.server_time, m.control,
-                    m.thread, m.pins, r.replies, r.last_reply_at
-             FROM messages m
-             LEFT JOIN LATERAL (
-                 SELECT count(*) AS replies, max(t.server_time) AS last_reply_at
-                 FROM messages t
-                 WHERE t.space = m.space AND t.channel = m.channel AND t.thread = m.id
-             ) r ON m.thread = 0
-             WHERE m.space = $4 AND m.channel = $1 AND m.id < $2
-               AND CASE
-                   WHEN cardinality($5::bigint[]) > 0 THEN m.id = ANY($5)
-                   WHEN $6 THEN m.pins
-                   ELSE m.thread = $7 AND NOT m.pins
-               END
-             ORDER BY m.id DESC LIMIT $3",
-        )
-        .bind(i(h.channel))
-        .bind(before)
-        .bind(i64::from(page_limit(h.limit)))
-        .bind(sp(community))
-        .bind(&ids)
-        .bind(h.pins)
-        .bind(i(h.thread))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(ServerError::from)?;
+        // One plain filter per mode, so each reads its own index: the ids
+        // asked for (`before` ignored), the pin lists, one thread (`thread
+        // <> 0` lets the planner read the partial index), or the channel.
+        // Replies are counted from the partial index of messages in
+        // threads, which stays small however many top-level messages
+        // there are.
+        macro_rules! history_sql {
+            ($filter:literal) => {
+                concat!(
+                    "SELECT m.id, m.sender_device, m.epoch, m.envelope, m.server_time, m.control,
+                            m.thread, m.pins, r.replies, r.last_reply_at
+                     FROM messages m
+                     LEFT JOIN LATERAL (
+                         SELECT count(*) AS replies, max(t.server_time) AS last_reply_at
+                         FROM messages t
+                         WHERE t.space = m.space AND t.channel = m.channel
+                           AND t.thread = m.id AND t.thread <> 0
+                     ) r ON m.thread = 0
+                     WHERE m.space = $4 AND m.channel = $1 AND ",
+                    $filter,
+                    " ORDER BY m.id DESC LIMIT $3"
+                )
+            };
+        }
+        let query = if !ids.is_empty() {
+            history_sql!("m.id = ANY($5)")
+        } else if h.pins {
+            history_sql!("m.pins AND m.id < $2")
+        } else if h.thread != 0 {
+            history_sql!("m.thread = $6 AND m.thread <> 0 AND m.id < $2")
+        } else {
+            history_sql!("m.thread = 0 AND NOT m.pins AND m.id < $2")
+        };
+        let rows = sqlx::query(query)
+            .bind(i(h.channel))
+            .bind(before)
+            .bind(i64::from(page_limit(h.limit)))
+            .bind(sp(community))
+            .bind(&ids)
+            .bind(i(h.thread))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
         Ok(pb::Messages {
             messages: rows
                 .iter()
@@ -1394,7 +1418,7 @@ impl Delivery {
                  AND NOT (m.thread = 0 AND EXISTS (
                      SELECT 1 FROM messages r
                      WHERE r.space = m.space AND r.channel = m.channel
-                       AND r.thread = m.id AND r.server_time >= $1))",
+                       AND r.thread = m.id AND r.thread <> 0 AND r.server_time >= $1))",
             )
             .bind(i(cutoff))
             .bind(sp(community))

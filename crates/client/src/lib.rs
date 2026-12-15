@@ -3108,7 +3108,12 @@ impl Engine {
                                 ch.outbox.pop_front();
                                 self.fail(Some(channel), e.message);
                             }
-                            _ => {}
+                            // A refused keyring message is dropped, as
+                            // before: the texts behind it still go.
+                            Some(Outgoing::Control(_)) => {
+                                ch.outbox.pop_front();
+                            }
+                            None => {}
                         }
                         self.sync_slot(slot);
                     }
@@ -6935,6 +6940,47 @@ mod tests {
             [Outgoing::Text(t)] if t.body == "sending"
         ));
         assert!(e.channels[&2].outbox.is_empty());
+    }
+
+    #[test]
+    fn a_refused_control_message_is_dropped_and_the_texts_behind_it_still_go() {
+        let mut e = engine();
+        e.channels.entry(1).or_default().outbox.extend([
+            Outgoing::Control(pb::Content::default()),
+            Outgoing::Text(Queued::new("text".into(), vec![])),
+        ]);
+        e.request(
+            Pending::Send {
+                channel: 1,
+                slot: 1,
+                hash: [0; 32],
+            },
+            Request::GetHead(pb::GetHead {}),
+        );
+        e.pump();
+        let request_id = *e.requests.keys().next().expect("the send is in flight");
+        let refusal = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::NotPermitted.into(),
+                    message: "refused".into(),
+                    ..Default::default()
+                })),
+            })),
+            space: 0,
+        };
+        e.receive(&refusal.encode_to_vec(), T0).unwrap();
+        let left: Vec<&str> = e.channels[&1]
+            .outbox
+            .iter()
+            .map(|o| match o {
+                Outgoing::Text(t) => t.body.as_str(),
+                Outgoing::Control(_) => "control",
+                Outgoing::Pins(_) => "pins",
+            })
+            .collect();
+        assert_eq!(left, ["text"]);
     }
 
     #[test]

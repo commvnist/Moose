@@ -54,6 +54,7 @@ Thread replies, forum posts and pin lists are ordinary sealed messages of the ch
 
 ### Client rules
 
+- The engine reports each opened message's sealed `thread` reference and `title`, the SHA-256 of its envelope, and each counting pin list's entries; the app places messages by these.
 - A message is shown in the thread its sealed `thread` names, only under a root whose envelope hashes to `thread_hash`; a message listed under a root while its sealed text names another (or none) is not shown there.
 - A message listed in the channel whose sealed text names a thread is moved to that thread (a server without the index lists replies in the channel).
 - A pin list is any message whose sealed content is a `PinList`, wherever listed. It counts only when its sender holds Manage Messages in the channel by the log as replayed now. The newest counting list is the channel's pins; the app pages pin lists back (up to 5 pages) until one counts or none remain.
@@ -92,13 +93,13 @@ Personal data: no new kind; titles and pin lists are sealed message content with
 ## Test strategy
 
 - Server integration tests (crates/server/tests): thread filter and counts, `NOT_FOUND` roots of each refused kind, pin list permission and `MALFORMED` combinations, `ids` fetch across threads, delete cascade (live).
-- Engine tests (crates/client, server double): placement by sealed reference, refusal of a root whose envelope doesn't hash, pin list validity by permission and fallback, forum title rules, and a server double that ignores `thread`, `pins` and `ids` and lists replies and pin lists in the channel: replies are placed in their thread and pins are found from the channel listing.
-- Browser test (web/tests): two members pin, reply in a thread, create a forum and post; after a reload the thread reply stays out of the channel.
+- Engine tests (crates/client, server double): placement by sealed reference, pin list validity by permission and fallback, forum title rules, and a server double that ignores `thread`, `pins` and `ids` and lists replies and pin lists in the channel: replies are placed in their thread and pins are found from the channel listing.
+- Browser test (web/tests): two members pin, reply in a thread, create a forum and post; after a reload the thread reply stays out of the channel; a kept root whose hash no longer matches its replies' reference shows no thread under it.
 - The replayed delete cascade in moves is covered by a server test of the shared function.
 
 ## Rollout and way back
 
-Server and web app ship in one image; the migration adds columns with defaults, so the previous image runs on the migrated schema (it ignores the columns). Way back: deploy the previous image. Its web app shows thread replies as plain channel messages, forum posts without titles and no pins; desktop and Android apps already updated keep placing replies and pin lists by sealed content, without the server's filter or counts. Desktop and Android apps take these features with their own next release. Deployed to the owner's server after merge, by the owner's preapproval.
+Server and web app ship in one image; the migration adds columns with defaults, so the previous image runs on the migrated schema (it ignores the columns). Way back: deploy the previous image. Its DeleteMessage doesn't delete a thread's replies, so threads deleted meanwhile leave replies stored until retention. Its web app shows thread replies as plain channel messages, forum posts without titles and no pins; desktop and Android apps already updated keep placing replies and pin lists by sealed content, without the server's filter or counts. Desktop and Android apps take these features with their own next release. Deployed to the owner's server after merge, by the owner's preapproval.
 
 ## Steps
 

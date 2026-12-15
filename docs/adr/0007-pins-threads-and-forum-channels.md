@@ -67,7 +67,7 @@ Chosen: **thread option 1, pin option 1, forum option 2.**
 
 ### Confirmation
 
-Server tests for each refusal and filter; engine tests for placement by the sealed reference, the hash check against a server that answers an id with another envelope, and pin-list validity; a browser test that pins a message, replies in a thread and posts in a forum between two members. Contracts, steps and rollout are in docs/design/0003-pins-threads-and-forum-channels.md.
+Server tests for each refusal and filter; engine tests for placement by the sealed reference and pin-list validity; a browser test that pins a message, replies in a thread and posts in a forum between two members, and that shows no thread under a root whose hash doesn't match its replies' reference. Contracts, steps and rollout are in docs/design/0003-pins-threads-and-forum-channels.md.
 
 ## More Information
 
