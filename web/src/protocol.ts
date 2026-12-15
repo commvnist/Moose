@@ -849,11 +849,15 @@ export interface ConversationScreen {
   /// copies of it once its log names them.
   network: string[];
   /// While its server (this name) can't be reached: its history is read
-  /// from the copy this account's home keeps, and nothing can be sent.
+  /// from a copy, the one this account's home keeps unless `readFrom`
+  /// names another server, and nothing can be sent.
   reading: string | null;
   /// In a direct conversation: the other person's key change, until
   /// acknowledged.
   keyChange: KeyChange | null;
+  /// With `reading`: the server keeping the copy read, where it isn't
+  /// this account's home.
+  readFrom: string | null;
 }
 
 /// A person's profile, as their app sealed it and their messages' key

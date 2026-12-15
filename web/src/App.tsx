@@ -5221,7 +5221,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
         {open?.reading && !open.gone && (
           <div className="banner" role="status">
-            {open.reading} can't be reached, so this is the history your home server keeps. Nothing can be sent until{" "}
+            {open.reading} can't be reached, so this is the history{" "}
+            {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
             {open.reading} is back.
           </div>
         )}

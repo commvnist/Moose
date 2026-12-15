@@ -168,6 +168,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   vouches for the caller, whether or not the caller has an account there.
   Operators can turn calls for other servers off with
   `COMVOIP_FEDERATED_CALLS=false`.
+- **History from a network's copies.** While a conversation's server
+  can't be reached, a member whose home server keeps no copy of it reads
+  its history from a server in its server's network that keeps one, and
+  after 15 minutes can move the conversation there, as members already
+  could to a copy on their home server.
 
 ### Security
 

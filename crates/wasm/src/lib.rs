@@ -1557,10 +1557,12 @@ impl Session {
     }
 
     /// What the engine has for the app since the last call: an object
-    /// `{frames, events}`, `frames` an array of `Uint8Array` to send in
-    /// order and `events` a JSON string (see [`event_json`]).
+    /// `{frames, events, logMoved}`, `frames` an array of `Uint8Array` to
+    /// send in order, `events` a JSON string (see [`event_json`]) and
+    /// `logMoved` whether an entry joined the log.
     pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
         let (frames, events) = self.engine.take();
+        let log_moved = self.engine.take_log_moved();
         let frames: js_sys::Array = frames
             .into_iter()
             .map(|f| JsValue::from(js_sys::Uint8Array::from(f.as_slice())))
@@ -1571,6 +1573,8 @@ impl Session {
             .map_err(|_| JsError::new("frames"))?;
         js_sys::Reflect::set(&out, &"events".into(), &events.into())
             .map_err(|_| JsError::new("events"))?;
+        js_sys::Reflect::set(&out, &"logMoved".into(), &log_moved.into())
+            .map_err(|_| JsError::new("logMoved"))?;
         Ok(out)
     }
 

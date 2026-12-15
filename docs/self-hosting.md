@@ -266,7 +266,11 @@ chat.example.org's network" (naming that server) under the conversation's
 server: any member turns it on, which names the network's servers in the
 conversation's signed log, and each of them copies it within a minute and
 keeps it up to date, as a member's home does (the same bounds, at most 500
-for each server hosting them). Any member can turn it off again ("Stop keeping copies on the
+for each server hosting them). While the hosting server can't be reached,
+members read the conversation's history from those copies, and once it has
+been out of reach for 15 minutes a member's app can move the conversation
+to the server whose copy it reads, which then hosts it, as a member's home
+server would. Any member can turn it off again ("Stop keeping copies on the
 network"), and those servers then delete their copies. They see who is in
 those conversations and when messages are sent, as the hosting server
 does, but not what they say.

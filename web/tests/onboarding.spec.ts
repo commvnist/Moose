@@ -4177,6 +4177,158 @@ test("a conversation keeps copies on its server's network once a member turns th
   }
 });
 
+test("a member whose home keeps no copy reads a conversation from its server's network while its server is stopped", async ({
+  browser,
+}) => {
+  test.setTimeout(360_000);
+  // Alice's home hosts her conversation with Bob and keeps a network
+  // listing two more servers, which join it; Bob's home keeps no copy.
+  // The first of them (w, first in the log) is stopped with Alice's
+  // server, so Bob's app must look past it to z.
+  const at = (n: number, name: string) => ({ port: PORT + n, domain: `${name}.localhost`, db: `${DB}_${name}` });
+  const [x, y, z, w] = [at(60, "nx"), at(61, "ny"), at(62, "nz"), at(63, "nw")];
+  const origin = (s: typeof x) => `http://${s.domain}:${s.port}`;
+  const peers = { COMVOIP_PEER_ORIGINS: [x, y, z, w].map((s) => `${s.domain}=http://127.0.0.1:${s.port}`).join(",") };
+  const keeps = { ...peers, COMVOIP_NETWORK_SERVERS: `${w.domain},${z.domain}` };
+  for (const s of [x, y, z, w]) freshDatabase(s.db);
+  const servers = [await startServer(x.db, x.domain, x.port, keeps), await startServer(y.db, y.domain, y.port, peers)];
+  const contexts: BrowserContext[] = [];
+  try {
+    const invite = execFileSync("../target/debug/comvoipd", ["network-invite"], {
+      env: { ...process.env, COMVOIP_DATABASE_URL: databaseUrl(x.db), COMVOIP_DOMAIN: x.domain, ...keeps },
+    })
+      .toString()
+      .trim();
+    servers.push(await startServer(z.db, z.domain, z.port, { ...peers, COMVOIP_NETWORK: invite }));
+    servers.push(await startServer(w.db, w.domain, w.port, { ...peers, COMVOIP_NETWORK: invite }));
+    await expect
+      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
+      .toEqual({ servers: [w.domain, z.domain] });
+    const browserFor = async () => {
+      const context = await browser.newContext();
+      contexts.push(context);
+      for (const s of [x, y, z, w]) {
+        await context.route(
+          (url) => url.host === s.domain,
+          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
+        );
+      }
+      // A server the device knows only by its domain (w and z, named in
+      // the log) is reached at its port, as the routes above do for
+      // requests.
+      await context.route(ENGINE_WORKER, async (route) => {
+        const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+        const headers = { ...response.headers() };
+        delete headers["content-encoding"];
+        delete headers["content-length"];
+        const body = socketsAtPorts({ [z.domain]: z.port, [w.domain]: w.port }) + (await response.text());
+        await route.fulfill({ status: response.status(), headers, body });
+      });
+      return context.newPage();
+    };
+    const found = async (page: Page, s: typeof x, community: string, name: string) => {
+      await page.goto(setupLink(s.db, s.domain, origin(s)));
+      await page.getByLabel("Community name").fill(community);
+      await page.getByLabel("What should people call you?").fill(name);
+      const instead = page.getByRole("button", { name: "Use a password instead" });
+      if (await instead.isVisible()) await instead.click();
+      await page.getByLabel("Choose a password").fill("correct horse battery");
+      await page.getByRole("button", { name: "Create community" }).click();
+      await expect(page.getByRole("heading", { name: community })).toBeVisible({ timeout: 30_000 });
+    };
+    const toHome = (page: Page) =>
+      page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 30_000 });
+    const alice = await browserFor();
+    await found(alice, x, "Lantern club", "Alice");
+    let bob = await browserFor();
+    await found(bob, y, "Harbour club", "Bob");
+    await toHome(bob);
+    await bob.getByLabel("Add a friend by their address").fill(`alice@${x.domain}`);
+    await bob.getByRole("button", { name: "Send request" }).click();
+    await toHome(alice);
+    await alice.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Friends/ }).click();
+    await alice.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Accept" }).click({ timeout: 30_000 });
+    await alice.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" }).click({ timeout: 60_000 });
+    const aliceLog = alice.getByRole("log", { name: "Messages in Bob" });
+    await expect(aliceLog.getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    const openAlice = () =>
+      bob.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Alice/ }).click({ timeout: 60_000 });
+    await openAlice();
+    await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+
+    // Copies on members' homes off, on the network on.
+    const where = (page: Page) => page.getByRole("region", { name: "Conversation's server" });
+    await expect(where(alice)).toContainText(`${x.domain} is in a network with ${w.domain}, ${z.domain}`, { timeout: 60_000 });
+    await where(alice).getByRole("button", { name: "Stop keeping copies", exact: true }).click();
+    await expect(where(bob)).toContainText(`Its history depends on ${x.domain} alone`, { timeout: 30_000 });
+    await where(alice).getByRole("button", { name: `Keep copies on ${x.domain}'s network` }).click();
+    await expect(where(bob)).toContainText(`Copies are also kept on ${w.domain}, ${z.domain}.`, { timeout: 30_000 });
+    // Bob's page is closed while Alice writes again, so only a copy holds
+    // that for him, and only what his device kept of the log names z. It
+    // saves in order: once a text he sends next, in Harbour club, is
+    // stored, the log his page shows is kept too.
+    await bob.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Harbour club/ }).click();
+    await send(bob, "bob was here");
+    await expect(log(bob).getByText("bob was here")).toBeVisible({ timeout: 30_000 });
+    await expect(log(bob).locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await bob.close();
+    await alice.getByRole("textbox", { name: "Message Bob" }).fill("the boat leaves at six");
+    await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
+    await expect(aliceLog.getByText("the boat leaves at six")).toBeVisible({ timeout: 30_000 });
+    const texts = (s: typeof x, which: string) =>
+      execFileSync("psql", [
+        databaseUrl(s.db),
+        "-tAc",
+        `SELECT count(*) FROM messages m JOIN spaces s ON s.id = m.space WHERE s.kind = 1 AND ${which} AND NOT m.control`,
+      ])
+        .toString()
+        .trim();
+    await expect
+      .poll(() => texts(z, "s.replica AND s.copied_at IS NOT NULL"), { timeout: 90_000, intervals: [2_000] })
+      .toBe(texts(x, "s.landed"));
+    expect(texts(y, "s.replica")).toBe("0");
+    await stop(servers[0]);
+    await stop(servers[3]);
+
+    // Opened again, Bob's app reads it from the network's copy.
+    bob = await contexts[1].newPage();
+    await bob.goto(origin(y));
+    await toHome(bob);
+    await openAlice();
+    await expect(bob.getByRole("log", { name: "Messages in Alice" }).getByText("the boat leaves at six")).toBeVisible({
+      timeout: 60_000,
+    });
+    await expect(
+      bob.getByRole("status").filter({ hasText: `${x.domain} can't be reached, so this is the history ${z.domain} keeps` }),
+    ).toBeVisible();
+    await expect(bob.getByRole("textbox", { name: "Message Alice" })).toBeDisabled();
+
+    // Once Alice's server is back, Bob's app returns to it.
+    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
+    await expect(bob.getByRole("textbox", { name: "Message Alice" })).toBeEnabled({ timeout: 60_000 });
+  } finally {
+    for (const context of contexts) await context.close();
+    for (const server of servers) await stop(server);
+  }
+});
+
+/// Prepended to the engine worker's script: its WebSockets to each of
+/// `ports`' domains, named without a port, go to that domain's port.
+function socketsAtPorts(ports: Record<string, number>): string {
+  return `(() => {
+  const ports = ${JSON.stringify(ports)};
+  const Real = self.WebSocket;
+  self.WebSocket = class extends Real {
+    constructor(url, protocols) {
+      const u = new URL(url);
+      if (!u.port && ports[u.hostname]) u.port = String(ports[u.hostname]);
+      super(u.toString(), protocols);
+    }
+  };
+})();
+`;
+}
+
 /// Prepended to the engine worker's script: its clock reads
 /// `self.__shift` milliseconds from the real one, so a test can let the
 /// app measure at other hours of the day.

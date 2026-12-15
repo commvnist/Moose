@@ -1090,6 +1090,10 @@ pub struct Engine {
     now_ms: u64,
     out: Vec<Vec<u8>>,
     events: Vec<Event>,
+    /// An entry joined the log since [`Engine::take_log_moved`] last
+    /// answered: the app saves the engine then, so a reload while the
+    /// community's servers can't be reached finds the log it showed.
+    log_moved: bool,
 }
 
 impl Engine {
@@ -1169,6 +1173,7 @@ impl Engine {
             now_ms: 0,
             out: Vec::new(),
             events: Vec::new(),
+            log_moved: false,
         })
     }
 
@@ -2074,6 +2079,13 @@ impl Engine {
             std::mem::take(&mut self.out),
             std::mem::take(&mut self.events),
         )
+    }
+
+    /// Whether an entry joined the log since the last call. A
+    /// [`Event::CommunityChanged`] also follows presence and voice, which
+    /// change nothing the engine keeps.
+    pub fn take_log_moved(&mut self) -> bool {
+        std::mem::take(&mut self.log_moved)
     }
 
     /// The community as this device's log replays, once known.
@@ -4375,6 +4387,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        self.log_moved = true;
         self.offer_logged_document(&decoded);
         if let Effect::IdentityRotated { old, new } = &effect
             && *old != self.identity()
@@ -6578,6 +6591,7 @@ mod tests {
         assert_eq!(engine.verification_wait(), 540);
         let ends = (joined + 600) * 1000;
         assert!(engine.next_wakeup().is_some_and(|at| at <= ends));
+        assert!(engine.take_log_moved(), "the restored log was replayed");
         engine.events.clear();
         engine.tick(ends);
         assert_eq!(engine.verification_wait(), 0);
@@ -6586,6 +6600,8 @@ mod tests {
             "{:?}",
             engine.events
         );
+        // A change shown without a new entry leaves nothing to save.
+        assert!(!engine.take_log_moved());
     }
 
     /// `cargo test --release -p comvoip-client join_benchmark -- --ignored --nocapture`

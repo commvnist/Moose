@@ -220,6 +220,14 @@ function globalStore(): Store {
 let history: History | null = null;
 let saved: Saved | null = null;
 let saving: Promise<void> = Promise.resolve();
+/// Conversations read from a copy a server keeps for the hub's network,
+/// by key: that server's host and the copy's space there.
+const readCopies = new Map<string, { host: string; space: string }>();
+/// Conversations whose copy is being looked for on the servers their log
+/// names to keep copies, by key: the server asked now, and those left.
+const seeking = new Map<string, { at: string; left: string[] }>();
+/// Connections opened only to look for or read such copies, by host.
+const copyConns = new Set<string>();
 let pendingKey = 0;
 
 /// Another tab set this device's lock: this one's key is gone, so the
@@ -480,6 +488,7 @@ interface Space {
     | "network"
     | "reading"
     | "keyChange"
+    | "readFrom"
   > & { failures: number };
   keptFor: Session | null;
   dropped: Set<string>;
@@ -608,6 +617,7 @@ function connect(c: Conn) {
   };
   ws.onclose = () => {
     if (c.socket !== ws) return;
+    const wasSignedIn = c.signedIn;
     c.socket = null;
     c.signedIn = false;
     c.session?.disconnected();
@@ -627,6 +637,7 @@ function connect(c: Conn) {
     } else {
       setConnection(c, "offline");
     }
+    if (!wasSignedIn) copyUnreached(c);
     if (c.closed || c.halted) return;
     readReplicasLater(c);
     unrelayLater(c);
@@ -641,13 +652,21 @@ function connect(c: Conn) {
 
 /// Runs after every call that can change an engine: saves its state
 /// before sending what it produced, so a reload never loses a commit or
-/// key package the server has seen; then shows its events.
+/// key package the server has seen, and once an entry joined its log
+/// (not on presence or voice, which it doesn't keep), so a
+/// reload while its server can't be reached finds what the page showed
+/// (the servers keeping copies, above all); then shows its events.
 function after(c: Conn) {
   const session = c.session;
   if (!session) return;
-  const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
+  const { frames, events: json, logMoved } = session.take() as {
+    frames: Uint8Array<ArrayBuffer>[];
+    events: string;
+    logMoved: boolean;
+  };
+  const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
-  if (frames.length > 0) {
+  if (frames.length > 0 || logMoved) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
@@ -671,7 +690,7 @@ function after(c: Conn) {
         },
       );
   }
-  handle(c, JSON.parse(events) as EngineEvent[]);
+  handle(c, events);
   schedule(c);
   for (const s of [...c.spaces.values()]) afterSpace(c, s);
 }
@@ -928,6 +947,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
         if (event.member) void wake(c.host, c, false);
+        askForCopies(c);
         backToHub(c);
         if (c.host === saved?.home) relayAll();
         if (c.host === saved?.home) {
@@ -945,7 +965,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "replicaProgress":
       case "replicaRefused":
-        replicaAnswered(c, event);
+        if (!copyAnswered(c, event)) replicaAnswered(c, event);
         break;
       case "wakeRefused":
         wakeRefused.add(c.host);
@@ -2119,7 +2139,13 @@ function spaceKey(host: string, space: string): string {
 
 function findSpace(key: string): Space | null {
   const replica = saved?.spaces[key]?.replica;
-  return conns.get(hostOf(key))?.spaces.get(key) ?? (replica && conns.get(replica.host)?.spaces.get(key)) ?? null;
+  const copy = readCopies.get(key);
+  return (
+    conns.get(hostOf(key))?.spaces.get(key) ??
+    (replica && conns.get(replica.host)?.spaces.get(key)) ??
+    (copy && conns.get(copy.host)?.spaces.get(key)) ??
+    null
+  );
 }
 
 /// Starts the session of conversation `key` from what this device keeps.
@@ -2198,9 +2224,14 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
 function afterSpace(c: Conn, s: Space) {
   const session = s.session;
   if (!session) return;
-  const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
+  const { frames, events: json, logMoved } = session.take() as {
+    frames: Uint8Array<ArrayBuffer>[];
+    events: string;
+    logMoved: boolean;
+  };
+  const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
-  if (frames.length > 0) {
+  if (frames.length > 0 || logMoved) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
@@ -2221,7 +2252,7 @@ function afterSpace(c: Conn, s: Space) {
         },
       );
   }
-  handleSpace(c, s, JSON.parse(events) as EngineEvent[]);
+  handleSpace(c, s, events);
   if (s.wakeTimer) clearTimeout(s.wakeTimer);
   s.wakeTimer = null;
   const at = s.session?.next_wakeup();
@@ -2500,6 +2531,7 @@ function homeScreen(): HomeScreen | null {
       network: readOnly(s) ? [] : networkOf(hubOf(s).host),
       reading: readOnly(s) ? serverName(hubOf(s).host) : null,
       keyChange: keyChangeIn(shown.conversation),
+      readFrom: readOnly(s) && s.host !== saved.home ? serverName(s.host) : null,
     };
   }
   return {
@@ -3472,12 +3504,14 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
   }
 }
 
-/// Whether the app fails a conversation over to this account's home when
-/// its server has been out of reach for 15 minutes (on unless the app is
-/// built with `VITE_COMVOIP_FAILOVER=0`).
+/// Whether the app fails a conversation over to the copy it reads (this
+/// account's home's, or one a server keeps for the hub's network, which
+/// it reads only with this on) when its server has been out of reach for
+/// 15 minutes (on unless the app is built with `VITE_COMVOIP_FAILOVER=0`).
 const FAILOVER = import.meta.env.VITE_COMVOIP_FAILOVER !== "0";
 /// How long a conversation's server stays out of reach before the app
-/// fails it over to the home's replica, as the home itself waits.
+/// fails it over to the copy it reads, as that copy's server itself
+/// waits.
 const FAILOVER_AFTER_MS = 15 * 60 * 1000;
 /// How long after a failover was signed it is signed again, if it didn't
 /// land (the home may not yet have waited as long).
@@ -3485,14 +3519,14 @@ const FAILOVER_AGAIN_MS = 5 * 60 * 1000;
 /// When each conversation's failover was last signed, by key.
 const failedOver = new Map<string, number>();
 
-/// Fails each conversation read from this account's home's replica over
-/// to it once its server has been out of reach for 15 minutes, so its
-/// members can send again.
+/// Fails each conversation read from a copy (its home's replica, or one
+/// a server keeps for the hub's network) over to that copy once its server
+/// has been out of reach for 15 minutes, so its members can send again.
 function failOver() {
   if (!FAILOVER || !saved) return;
   const now = Date.now();
   for (const c of [...conns.values()]) {
-    if (!c.signedIn || c.host !== saved.home) continue;
+    if (!c.signedIn) continue;
     for (const s of [...c.spaces.values()]) {
       const since = s.reading && saved.unreachable?.[s.reading.host];
       if (!s.session || !readOnly(s) || s.moving || since === undefined || since === null) continue;
@@ -3507,7 +3541,7 @@ function failOver() {
 setInterval(failOver, PLACEMENT_TICK_MS);
 
 /// Once `c` has stayed unreachable a while, reads each conversation it
-/// hosts from this account's home's replica of it, read-only.
+/// hosts from a copy of it, read-only (`readReplica`).
 function readReplicasLater(c: Conn) {
   setTimeout(() => {
     if (c.signedIn || c.closed) return;
@@ -3515,25 +3549,138 @@ function readReplicasLater(c: Conn) {
   }, READ_REPLICA_AFTER_MS);
 }
 
+/// Reads conversation `s`, whose hub `hub` can't be reached, from this
+/// account's home's replica of it; where the home keeps none, or can't be
+/// reached either, from the first server its log names to keep copies
+/// that serves one (with the app's failover on).
 function readReplica(hub: Conn, s: Space) {
+  if (!s.session || s.reading || s.moving) return;
   const replica = saved?.spaces[s.key]?.replica;
-  if (!replica || !s.session || s.reading || s.moving) return;
+  const onHomes = s.screen.view?.community?.replicasOnHomes !== false;
+  if (replica && onHomes && saved?.unreachable?.[replica.host] === undefined) {
+    readFrom(hub, s, replica);
+  } else if (FAILOVER) {
+    seekCopy(s);
+  }
+}
+
+/// Reads conversation `s` from the copy `copy` (a server's host, and the
+/// copy's space there) in place of its hub `hub`, read-only.
+function readFrom(hub: Conn, s: Space, copy: { host: string; space: string }) {
+  if (!s.session) return;
   try {
-    s.session.read_at(serverName(replica.host), replica.space);
+    s.session.read_at(serverName(copy.host), copy.space);
   } catch {
     return;
   }
   hub.spaces.delete(s.key);
   s.reading = { host: s.host, space: s.space };
-  s.host = replica.host;
-  s.space = replica.space;
-  const home = connFor(replica.host);
-  home.spaces.set(s.key, s);
-  if (home.signedIn) {
+  s.host = copy.host;
+  s.space = copy.space;
+  const at = connFor(copy.host);
+  at.spaces.set(s.key, s);
+  if (at.signedIn) {
     s.session.open_space(Date.now());
-    afterSpace(home, s);
+    afterSpace(at, s);
   }
   push();
+}
+
+// -- Copies kept for the hub's network ----------------------------------------------
+
+/// Looks for a copy of conversation `s` on the servers its log names to
+/// keep copies, in the log's order (past the hub, and the home where it
+/// can't be reached): asks each in turn, by a connection that only signs
+/// in, to keep one (`KeepReplica`), which a server keeping one for the
+/// network answers with where it is.
+function seekCopy(s: Space) {
+  if (!saved || seeking.has(s.key)) return;
+  const hub = serverName(s.host);
+  const left = (s.screen.view?.community?.replicaServers ?? [])
+    .filter((d) => d !== hub)
+    .map(hostFor)
+    .filter((h): h is string => h !== null && !(h === saved!.home && saved!.unreachable?.[h] !== undefined));
+  nextCopy(s.key, left);
+}
+
+/// Asks the next of `left` for conversation `key`'s copy; stops looking
+/// once none is left.
+function nextCopy(key: string, left: string[]) {
+  const [at, ...rest] = left;
+  if (at === undefined) {
+    seeking.delete(key);
+    return;
+  }
+  seeking.set(key, { at, left: rest });
+  if (!conns.has(at)) copyConns.add(at);
+  const c = connFor(at);
+  if (c.signedIn) askForCopies(c);
+}
+
+/// `c`'s connection closed before it signed in: each conversation whose
+/// copy was looked for there, while its hub still can't be reached, is
+/// looked for on the next server instead. Once none is left the search
+/// ends, and the hub's next failed reconnect starts it again from the
+/// first (`readReplicasLater`). `c` closes if it was opened only for that.
+function copyUnreached(c: Conn) {
+  for (const [key, sought] of [...seeking]) {
+    if (sought.at !== c.host) continue;
+    const s = findSpace(key);
+    const hub = s && conns.get(s.host);
+    if (s && hub && !hub.signedIn && !s.reading) {
+      nextCopy(key, sought.left);
+    } else {
+      seeking.delete(key);
+    }
+  }
+  closeIfIdle(c);
+}
+
+/// Asks `c`, signed in, for the copy of each conversation looked for
+/// there.
+function askForCopies(c: Conn) {
+  for (const [key, sought] of seeking) {
+    const s = sought.at === c.host ? findSpace(key) : null;
+    const root = s?.screen.view?.community?.root;
+    if (!s || !root || !c.session || s.reading) continue;
+    c.session.ask_replica(serverName(s.host), s.space, root, Date.now());
+  }
+  // Sent once the events being shown, the sign-in among them, are done.
+  queueMicrotask(() => after(c));
+}
+
+/// Closes `c` once nothing uses it, if it was opened only to look for or
+/// read a copy.
+function closeIfIdle(c: Conn) {
+  if (!copyConns.has(c.host) || c.spaces.size > 0 || c.host === saved?.home || saved?.servers[c.host]) return;
+  if ([...seeking.values()].some((x) => x.at === c.host)) return;
+  copyConns.delete(c.host);
+  close(c);
+}
+
+/// A server asked for a copy answered: the conversation is read there
+/// when it keeps a complete one, and the next server is asked otherwise.
+/// False when the answer is to no question of this kind.
+function copyAnswered(c: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>): boolean {
+  const entry = [...seeking].find(([key]) => {
+    const s = findSpace(key);
+    return s && !s.reading && seeking.get(key)!.at === c.host && serverName(s.host) === event.from && s.space === event.space;
+  });
+  if (!entry) return false;
+  const [key, sought] = entry;
+  const s = findSpace(key)!;
+  const hub = conns.get(s.host);
+  if (event.type === "replicaProgress" && event.stage === "ready" && hub && !hub.signedIn) {
+    seeking.delete(key);
+    readCopies.set(key, { host: c.host, space: event.to });
+    readFrom(hub, s, { host: c.host, space: event.to });
+  } else if (hub && !hub.signedIn) {
+    nextCopy(key, sought.left);
+  } else {
+    seeking.delete(key);
+  }
+  closeIfIdle(c);
+  return true;
 }
 
 /// `hub` signed in again: the conversations read from replicas meanwhile
@@ -3543,6 +3690,7 @@ function backToHub(hub: Conn) {
     for (const s of [...c.spaces.values()]) {
       if (s.reading?.host !== hub.host || s.relayed || !s.session?.back_to_hub()) continue;
       c.spaces.delete(s.key);
+      readCopies.delete(s.key);
       s.host = s.reading.host;
       s.space = s.reading.space;
       s.reading = null;
@@ -3550,6 +3698,7 @@ function backToHub(hub: Conn) {
       s.session.open_space(Date.now());
       afterSpace(hub, s);
     }
+    if (c !== hub) closeIfIdle(c);
   }
   push();
 }

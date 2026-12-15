@@ -67,6 +67,15 @@ async fn servers_linking(
     domains: &[&str],
     links: &[(&str, &str)],
 ) -> (Vec<TestServer>, watch::Sender<bool>) {
+    servers_linking_with(domains, links, |_, _, _| {}).await
+}
+
+/// As [`servers_linking`], each server further set by `more`.
+async fn servers_linking_with(
+    domains: &[&str],
+    links: &[(&str, &str)],
+    more: impl Fn(usize, &[TestServer], &mut Config),
+) -> (Vec<TestServer>, watch::Sender<bool>) {
     let mut fronts = Vec::new();
     for _ in links {
         fronts.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -79,7 +88,8 @@ async fn servers_linking(
                 .unwrap()
         })
         .collect();
-    let all = servers_each(domains, |_, _, c| {
+    let all = servers_each(domains, |i, started, c| {
+        more(i, started, c);
         c.failover_after = Duration::from_secs(1);
         for ((from, to), origin) in links.iter().zip(&origins) {
             if c.domain.to_string() == *from {
@@ -1189,4 +1199,99 @@ async fn a_hub_its_failovers_server_kept_reaching_does_not_give_way() {
         .entry(&split.chat.alice.identity, invite(b"after"))
         .await;
     split.chat.at_a_alice.submit(next).await.unwrap();
+}
+
+/// Servers a, b and c: a keeps a network listing c, which joins it and
+/// reaches a only through a link the test cuts; b is in no network.
+async fn network_three() -> (Vec<TestServer>, watch::Sender<bool>) {
+    use comvoip_server::config::NetworkConfig;
+    use comvoip_server::network::Invite;
+    servers_linking_with(&[A, B, C], &[(C, A)], |i, started, c| {
+        c.network_every = Duration::from_millis(500);
+        c.network = match i {
+            0 => Some(NetworkConfig::Keep([Host::parse(C).unwrap()].into())),
+            2 => Some(NetworkConfig::Join(Invite {
+                id: started[0].app.server.public(),
+                keeper: Host::parse(A).unwrap(),
+            })),
+            _ => None,
+        };
+    })
+    .await
+}
+
+/// The complete copy `server` keeps of conversation `space` hosted at a,
+/// once it holds one.
+async fn until_copied(server: &TestServer, space: u64) -> u64 {
+    let copy = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM spaces WHERE replica AND copied_at IS NOT NULL
+             AND moved_from = $1 AND moved_space = $2",
+        )
+        .bind(A)
+        .bind(space as i64)
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap()
+    };
+    until("a network copy to be complete", || async {
+        copy().await.is_some()
+    })
+    .await;
+    copy().await.unwrap() as u64
+}
+
+/// R2 for a member whose home keeps no copy: a conversation that keeps
+/// copies on its hub's network peer, and none on members' homes, is read
+/// at that peer by a member with no account there once the hub is cut
+/// off, and fails over to it.
+#[tokio::test]
+async fn a_member_reads_a_network_copy_without_an_account_there_and_fails_over_to_it() {
+    let (all, cut) = network_three().await;
+    let (a, c) = (&all[0], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let copies = Change::ReplicaSet(pb::ReplicaSet {
+        add: vec![C.into()],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    let entry = chat.at_a_alice.entry(&chat.alice.identity, copies).await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+    let copy = until_copied(c, chat.space).await;
+    let head = chat.at_a_alice.head().await.sequence as i64;
+    until("the copy to take the whole log", || async {
+        log_head(c, copy).await == head
+    })
+    .await;
+
+    // Bob, at home on b, signs in at c, where he has no account: asked to
+    // keep a copy, c names the one it keeps, which he reads.
+    let (mut at_c_bob, _) =
+        Client::login_with(c, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    let found = keep(&mut at_c_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(
+        (found.state, found.space),
+        (pb::replica_state::State::Ready as i32, copy)
+    );
+    let ready = at_c_bob.open_space(copy).await.unwrap();
+    assert!(ready.member);
+    assert_eq!(at_c_bob.entries().await.unwrap().len() as i64, head + 1);
+    // Read-only while a is the hub.
+    let early = at_c_bob
+        .entry(&chat.bob.identity, invite(b"while a is the hub"))
+        .await;
+    let refused = at_c_bob.submit(early).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
+
+    // a is cut off from c; Bob's failover lands there, and he writes.
+    cut.send_replace(true);
+    until_out_of_reach(c, copy).await;
+    let moved = failover_entry(&mut at_c_bob, &chat.bob, C, copy).await;
+    at_c_bob.submit(moved).await.unwrap();
+    let entry = at_c_bob
+        .entry(&chat.bob.identity, invite(b"after the failover"))
+        .await;
+    at_c_bob.submit(entry).await.unwrap();
 }
