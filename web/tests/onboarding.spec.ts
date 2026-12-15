@@ -101,6 +101,9 @@ async function send(page: Page, text: string) {
 /// check is soft, so the test goes on to the screens after it and each
 /// one's failures are reported.
 async function screen(page: Page, name: string) {
+  // A fade still running (a message's time appearing on focus, say) is
+  // checked as it ends, not part way.
+  await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
   const dir = process.env.E2E_SHOTS;
   if (dir) await page.screenshot({ path: `${dir}/${name}.png` });
   const { violations } = await new AxeBuilder({ page })
