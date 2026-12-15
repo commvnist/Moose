@@ -486,8 +486,11 @@ impl Engine {
         sealed
     }
 
-    /// Clears what a connection held: fetches and posts in flight.
+    /// Clears what a connection held: fetches and posts in flight, and a
+    /// server's refusal of sealed sending, asked again on the next one
+    /// (the server may have been upgraded meanwhile).
     pub(crate) fn sealing_disconnected(&mut self) {
+        self.sealing.refused = false;
         self.sealing.fetching = None;
         self.sealing.out.clear();
         self.sealing.signed_only.clear();

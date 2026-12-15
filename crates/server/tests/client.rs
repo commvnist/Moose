@@ -7779,6 +7779,27 @@ async fn an_everyone_mention_goes_signed_in_and_a_plain_text_sealed() {
     assert_eq!(sealed_texts(&server).await, 0);
     owner_peer.send(general, "and the kettle is on").await;
     assert_eq!(sealed_texts(&server).await, 1);
+    // A role not everyone may mention wakes its holders only from a named
+    // sender too; a mentionable one wakes them from a sealed text.
+    for (name, mentionable) in [("quiet", false), ("loud", true)] {
+        let next = owner_peer.engine.community().unwrap().head_sequence + 1;
+        owner_peer.engine.change(
+            Change::CreateRole(pb::CreateRole {
+                name: name.into(),
+                mentionable,
+                ..Default::default()
+            }),
+            now_ms(),
+        );
+        owner_peer.at_head(next).await;
+        let before = sealed_texts(&server).await;
+        owner_peer.send(general, &format!("<@&{next}> look")).await;
+        assert_eq!(
+            sealed_texts(&server).await,
+            before + i64::from(mentionable),
+            "a text mentioning the {name} role"
+        );
+    }
 }
 
 #[tokio::test]
