@@ -5705,8 +5705,24 @@ async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
     );
 }
 
+/// The Joins and CreateInvites an app writes, from every entry in the log.
+fn invites_and_joins(entries: &[Signed]) -> (Vec<pb::CreateInvite>, Vec<pb::Join>) {
+    let (mut invites, mut joins) = (Vec::new(), Vec::new());
+    for e in entries {
+        match comvoip_core::community::open_entry(e).unwrap().0.change {
+            Some(Change::CreateInvite(i)) => invites.push(i),
+            Some(Change::Join(j)) => joins.push(j),
+            _ => {}
+        }
+    }
+    (invites, joins)
+}
+
 #[tokio::test]
-async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in_the_log() {
+async fn an_app_writes_invites_and_joins_that_released_apps_replay_whatever_its_codes_form() {
+    // Released apps refuse an invite with a code key and a Join proving
+    // a code, so the app writes neither, even given a code of the form
+    // made for code keys.
     let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
     let owner = Person::new();
     let code = comvoip_core::community::new_invite_code();
@@ -5731,8 +5747,6 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
     )
     .await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
-    owner_peer.engine.send_text(general, "welcome", now_ms());
-    alongside(&mut owner_peer, bob_peer.text(general, "welcome")).await;
 
     let entries = Client::login(&server, &owner)
         .await
@@ -5740,15 +5754,46 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
         .entries()
         .await
         .unwrap();
-    let joins: Vec<pb::Join> = entries
-        .iter()
-        .filter_map(
-            |e| match comvoip_core::community::open_entry(e).unwrap().0.change {
-                Some(Change::Join(j)) => Some(j),
-                _ => None,
-            },
-        )
-        .collect();
+    let (invites, joins) = invites_and_joins(&entries);
+    assert_eq!((invites.len(), joins.len()), (1, 1));
+    assert!(invites[0].code_key.is_empty());
+    assert!(joins[0].code_proof.is_empty() && joins[0].invite_code == code);
+}
+
+#[tokio::test]
+async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in_the_log() {
+    use comvoip_core::community::{invite_code_key, invite_proof, new_invite_code};
+    let (server, owner, mut client) = founded().await;
+    let code = new_invite_code();
+    let keyed = Change::CreateInvite(pb::CreateInvite {
+        code_key: invite_code_key(&code).public().to_vec(),
+        ..match invite(&code) {
+            Change::CreateInvite(i) => i,
+            _ => unreachable!(),
+        }
+    });
+    let entry = client.entry(&owner.identity, keyed).await;
+    client.submit(entry).await.unwrap();
+
+    let bob = Person::new();
+    let (mut bobs, _) = Client::login(&server, &bob).await;
+    let head = bobs.head().await;
+    let proven = Change::Join(pb::Join {
+        code_proof: invite_proof(
+            &code,
+            &head.root_hash.as_slice().try_into().unwrap(),
+            &bob.id(),
+            &head.hash.as_slice().try_into().unwrap(),
+        ),
+        code_hash: invite_code_hash(&code).to_vec(),
+        identity_document: Some(bob.document(1, vec![])),
+        ..Default::default()
+    });
+    let entry = bobs.entry(&bob.identity, proven).await;
+    bobs.submit(entry).await.unwrap();
+
+    let entries = client.entries().await.unwrap();
+    let (_, joins) = invites_and_joins(&entries);
     assert_eq!(joins.len(), 1);
     assert!(joins[0].invite_code.is_empty() && !joins[0].code_proof.is_empty());
     assert!(

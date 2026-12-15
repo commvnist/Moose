@@ -24,10 +24,7 @@ use catch_up::Gossip;
 pub use comvoip_core::gossip::Trust;
 use trust::Attestations;
 
-use comvoip_core::community::{
-    Community, Effect, EntryError, Hash, Id, entry_hash, invite_code_hash, invite_proof,
-    is_proven_code, sign_entry,
-};
+use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
 use comvoip_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, KeyringSecret,
     Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
@@ -3028,28 +3025,6 @@ impl Engine {
     /// server gave.
     fn admit_at(&mut self, head: pb::Head) {
         let change = match self.intent.clone() {
-            // A code of the form made for an invite with a code key is
-            // proven, never shown, so neither the server nor any reader of
-            // the log learns it.
-            Intent::Join { invite_code } if is_proven_code(&invite_code) => {
-                let (Ok(root), Ok(previous)) = (
-                    <Hash>::try_from(head.root_hash.as_slice()),
-                    <Hash>::try_from(head.hash.as_slice()),
-                ) else {
-                    return self.fail(None, "The server sent an invalid log head.");
-                };
-                Change::Join(pb::Join {
-                    code_proof: invite_proof(
-                        &invite_code,
-                        &root,
-                        &self.keys.identity.public(),
-                        &previous,
-                    ),
-                    code_hash: invite_code_hash(&invite_code).to_vec(),
-                    identity_document: Some(self.keys.document.clone()),
-                    ..Default::default()
-                })
-            }
             Intent::Join { invite_code } => Change::Join(pb::Join {
                 invite_code,
                 identity_document: Some(self.keys.document.clone()),
@@ -3486,9 +3461,7 @@ impl Engine {
     /// restart cut off part way gets only what is missing. Empty for any
     /// other intent, or before the log is known.
     fn setup_missing(&self, intent: &Intent) -> Vec<Change> {
-        use comvoip_core::community::{
-            ChannelKind, invite_code_hash, invite_code_key, is_proven_code,
-        };
+        use comvoip_core::community::{ChannelKind, invite_code_hash};
         let Some(c) = &self.community else {
             return Vec::new();
         };
@@ -3526,11 +3499,6 @@ impl Engine {
                 missing.push(Change::CreateInvite(pb::CreateInvite {
                     code_hash: code_hash.to_vec(),
                     invitee: invitee.map(|i| i.to_vec()).unwrap_or_default(),
-                    code_key: if is_proven_code(code) {
-                        invite_code_key(code).public().to_vec()
-                    } else {
-                        Vec::new()
-                    },
                     ..Default::default()
                 }));
             }

@@ -39,7 +39,6 @@ import init, {
   recovery_public,
   open_inbox_item,
   public_key_of,
-  new_invite_code,
   qr_svg,
   check_contact_code,
   contact_check,
@@ -4771,7 +4770,7 @@ function newAccount(
   let inviteLink: string | null = null;
   let setup: string | undefined;
   if ("claimToken" in admission) {
-    const code = new_invite_code();
+    const code = b64(crypto.getRandomValues(new Uint8Array(16)));
     const found = { name: communityName || "My community", inviteCode: code };
     intent = { found: { claimToken: admission.claimToken, ...found } };
     setup = JSON.stringify({ found });
