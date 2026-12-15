@@ -49,6 +49,8 @@ export type Request =
       current?: { pin: string } | { prf: string };
       pin: { pin: string } | "keep" | null;
       passkey: LockPasskey | "keep" | null;
+      /// Remote wipe on or off; left out, as it is.
+      remote?: boolean;
     }
   /// Checks the proof a lock change will carry, before a passkey is made
   /// for it, so a wrong one leaves no passkey behind.
@@ -805,6 +807,8 @@ export type InitReply = { account: boolean } | { locked: LockedWays };
 /// The ways a locked device opens: its PIN's kind, and its passkey's
 /// credential and the lock's salt (base64url).
 export interface LockedWays {
+  /// With remote wipe on: the home that must be reached to unlock.
+  remote?: string;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: string };
 }
@@ -821,6 +825,10 @@ export interface LockState {
   pin: boolean;
   passkey: { credentialId: string; salt: string } | null;
   idle: number | null;
+  /// Remote wipe is on.
+  remote: boolean;
+  /// Remote wipe can be turned on here: signed in on the home's own site.
+  remoteOffered: boolean;
 }
 
 export interface Envelope {

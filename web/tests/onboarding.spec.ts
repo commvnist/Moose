@@ -4688,7 +4688,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     // under the one it made.
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock"]);
+    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
     expect(shape.lock).not.toContain("rekeying");
     // Search finds what was kept before the lock: its index, sealed under
     // the key before, is made again under the new one.
@@ -5023,7 +5023,7 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock"]);
+    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|passphrase)$/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Lost your passkey?" })).toBeVisible();
@@ -5179,6 +5179,244 @@ test("moderators set automod and slow mode, members report a message, and modera
     await ada.reload();
     await log(ada).locator(".message", { hasText: hidden }).getByRole("button", { name: "Show" }).click({ timeout: 60_000 });
     await expect(log(ada).getByText("the tomatoes are in")).toBeVisible();
+  } finally {
+    await stop(server);
+  }
+});
+
+test("a device with remote wipe unlocks through its home, counts wrong tries there, and opens nothing once the home drops its share", async ({
+  browser,
+}) => {
+  test.setTimeout(300_000);
+  const port = PORT + 14;
+  const domain = "p.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_p`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port);
+  const shares = () =>
+    Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM device_locks"]).toString().trim());
+  try {
+    const { context, page } = await person(browser);
+    await context.route(
+      (url) => url.host === domain,
+      (route) => route.continue({ url: route.request().url().replace(`http://${domain}/`, `${origin}/`) }),
+    );
+    const asked: string[] = [];
+    page.on("request", (r) => {
+      if (r.url().includes("/v1/device-lock/open")) asked.push(r.url());
+    });
+    await page.goto(setupLink(db, domain, origin));
+    await page.getByLabel("Community name").fill("Strongroom");
+    await page.getByLabel("What should people call you?").fill("Rae");
+    const instead = page.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Strongroom" })).toBeVisible({ timeout: 30_000 });
+    await send(page, "in the vault");
+    await expect(log(page).getByText("in the vault")).toBeVisible({ timeout: 30_000 });
+
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    const openSettings = () => page.getByRole("button", { name: "Settings", exact: true }).click();
+    const locked = async () => {
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    };
+    const tryPin = (pin: string) =>
+      page
+        .getByLabel("Your PIN")
+        .fill(pin)
+        .then(() => page.getByRole("button", { name: "Unlock" }).click());
+    const opened = async () => {
+      await expect(page.getByRole("heading", { name: "Strongroom" })).toBeVisible({ timeout: 30_000 });
+      await expect(log(page).getByText("in the vault")).toBeVisible({ timeout: 30_000 });
+    };
+
+    // Remote wipe needs a lock; with a PIN it turns on with that PIN.
+    await openSettings();
+    await expect(settings.getByRole("button", { name: "Turn on remote wipe…" })).toHaveCount(0);
+    await settings.getByRole("button", { name: "Lock with a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByLabel("Again").fill("246810");
+    await settings.getByRole("button", { name: "Lock", exact: true }).click();
+    await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("135791");
+    await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
+    await expect(settings.getByRole("alert")).toHaveText("That isn't your current PIN or passphrase.");
+    expect(shares()).toBe(0);
+    await settings.getByLabel("Current PIN or passphrase").fill("246810");
+    await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Turn off remote wipe…" })).toBeVisible({ timeout: 30_000 });
+    expect(shares()).toBe(1);
+    await settings.getByRole("button", { name: "Close" }).click();
+
+    // Unlocking asks the home; it counts each wrong try and says how
+    // many are left once few are.
+    await locked();
+    await expect(page.getByText(`unlocking asks your home server, ${domain}:${port}`)).toBeVisible();
+    for (let left = 9; left >= 5; left--) {
+      await tryPin("111111");
+      await expect(page.getByRole("alert")).toHaveText(
+        left <= 5 ? `That PIN isn't right. ${left} tries left.` : "That PIN isn't right.",
+        { timeout: 30_000 },
+      );
+    }
+    expect(asked.length).toBe(5);
+    await tryPin("246810");
+    await expect(page.getByRole("heading", { name: "Wrong tries on this device" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("alert")).toContainText("5 wrong tries were made");
+    await expect(page.getByRole("alert")).toContainText("counted 5 wrong tries in all");
+    await screen(page, "lock-remote-tries");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await opened();
+    // Tries already told of aren't told again, but while the home's
+    // count is near its end each unlock offers to start it again.
+    await locked();
+    await tryPin("246810");
+    await expect(page.getByRole("alert")).toHaveText(/^Your home server has counted 5 wrong tries in all/, {
+      timeout: 30_000,
+    });
+    await page.getByRole("button", { name: "Set the lock again" }).click();
+    await opened();
+    const failures = () =>
+      execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT string_agg(failures::text, ',') FROM device_locks"])
+        .toString()
+        .trim();
+    await expect.poll(failures, { timeout: 30_000 }).toBe("0");
+    await locked();
+    await tryPin("246810");
+    await opened();
+
+    // Turning it off stops asking the home and drops the share, at the
+    // next opening when the home didn't answer the first time.
+    const dropping = (url: URL) => url.pathname.startsWith("/v1/account/device-lock/");
+    await context.route(dropping, (route) => route.abort());
+    await openSettings();
+    await settings.getByRole("button", { name: "Turn off remote wipe…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("246810");
+    await settings.getByRole("button", { name: "Turn off remote wipe", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Turn on remote wipe…" })).toBeVisible({ timeout: 30_000 });
+    await settings.getByRole("button", { name: "Close" }).click();
+    expect(shares()).toBe(1);
+    await context.unroute(dropping);
+    await locked();
+    await expect(page.getByText(/unlocking asks your home server/)).toHaveCount(0);
+    const before = asked.length;
+    await tryPin("246810");
+    await opened();
+    expect(asked.length).toBe(before);
+    await expect.poll(shares, { timeout: 30_000 }).toBe(0);
+
+    // On again, then the home drops the share (as when the device is
+    // removed): the right PIN opens nothing, and erasing is the way on.
+    await openSettings();
+    await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
+    await settings.getByLabel("Current PIN or passphrase").fill("246810");
+    await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
+    await expect(settings.getByRole("button", { name: "Turn off remote wipe…" })).toBeVisible({ timeout: 30_000 });
+    await settings.getByRole("button", { name: "Close" }).click();
+    // A 404 that isn't the home's own answer leaves the way back open.
+    const opening = (url: URL) => url.pathname === "/v1/device-lock/open";
+    await context.route(opening, (route) => route.fulfill({ status: 404, body: "not here" }));
+    await locked();
+    await tryPin("246810");
+    await expect(page.getByRole("alert")).toContainText("couldn't open the lock", { timeout: 30_000 });
+    await context.unroute(opening);
+    await tryPin("246810");
+    await opened();
+    await expect.poll(shares, { timeout: 30_000 }).toBe(1);
+    execFileSync("psql", [databaseUrl(db), "-qc", "DELETE FROM device_locks"]);
+    await locked();
+    await tryPin("246810");
+    await expect(page.getByRole("heading", { name: "This device's data can't be opened" })).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.getByRole("button", { name: "Back" })).toHaveCount(0);
+    await screen(page, "lock-remote-gone");
+    await page.getByRole("button", { name: "Erase and sign in again" }).click();
+    await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
+    expect(await keptMessages(page)).toBe(0);
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});
+
+/// Makes the engine worker's writes of the lock's kept proofs fail once
+/// `__crashAuths` is set, as a tab closed right after a lock change was
+/// written would leave it.
+const AUTHS_CRASH = `
+(() => {
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (value, key) {
+    if (self.__crashAuths && key === "lock-auths@2") throw new Error("crashed after the lock changed");
+    return put.call(this, value, key);
+  };
+})();
+`;
+
+test("a PIN changed while its proof wasn't kept never gives the home the old PIN's proof", async ({ browser }) => {
+  test.setTimeout(240_000);
+  const port = PORT + 15;
+  const domain = "q.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_q`;
+  freshDatabase(db);
+  const server = await startServer(db, domain, port);
+  try {
+    const { context, page } = await person(browser);
+    await context.route(
+      (url) => url.host === domain,
+      (route) => route.continue({ url: route.request().url().replace(`http://${domain}/`, `${origin}/`) }),
+    );
+    await context.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(`//${domain}:`, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ status: response.status(), headers, body: AUTHS_CRASH + (await response.text()) });
+    });
+    await page.goto(setupLink(db, domain, origin));
+    await page.getByLabel("Community name").fill("Gatehouse");
+    await page.getByLabel("What should people call you?").fill("Gus");
+    const instead = page.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Gatehouse" })).toBeVisible({ timeout: 30_000 });
+    const settings = page.getByRole("dialog", { name: "Settings" });
+    const engine = () => page.workers().find((w) => ENGINE_WORKER.test(w.url()))!;
+    const crash = (on: boolean) =>
+      engine().evaluate((on) => ((globalThis as { __crashAuths?: boolean }).__crashAuths = on), on);
+
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
+    await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
+    await settings.getByRole("button", { name: "Add a PIN or passphrase…" }).click();
+    await settings.getByLabel("PIN or passphrase").fill("246810");
+    await settings.getByLabel("Again").fill("246810");
+    await settings.getByRole("button", { name: "Add", exact: true }).click();
+    await expect(settings.getByText(/with your PIN or passphrase as the other way in/)).toBeVisible({ timeout: 30_000 });
+    // The PIN changes, proven by the passkey; the new PIN's proof isn't kept.
+    await crash(true);
+    await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
+    await settings.getByRole("button", { name: "Use your passkey instead" }).click();
+    await settings.getByLabel("New PIN or passphrase").fill("112358");
+    await settings.getByLabel("Again").fill("112358");
+    await settings.getByRole("button", { name: "Change", exact: true }).click();
+    await expect(settings.getByRole("alert")).toBeVisible({ timeout: 30_000 });
+    await crash(false);
+    await settings.getByRole("button", { name: "Cancel" }).click();
+    // Remote wipe, proven by the passkey, needs the PIN's proof: the one
+    // kept is the old PIN's, so it is refused rather than sent.
+    await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
+    await settings.getByRole("button", { name: "Use your passkey instead" }).click();
+    await settings.getByRole("button", { name: "Turn on remote wipe", exact: true }).click();
+    await expect(settings.getByRole("alert")).toHaveText("Unlock once with each of your PIN and passkey, then try again.", {
+      timeout: 30_000,
+    });
+    await context.close();
   } finally {
     await stop(server);
   }

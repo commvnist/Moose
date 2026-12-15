@@ -303,6 +303,9 @@ export interface PinWay {
   /// Digits only, so the unlock screen shows a number pad.
   digits: boolean;
   wrap: Sealed;
+  /// With remote wipe on: the wrap's data is sealed again under the
+  /// home's share, with this IV.
+  shared?: Uint8Array<ArrayBuffer>;
 }
 
 /// A lock that was turned off: the storage key is wrapped under a key
@@ -322,6 +325,8 @@ export interface PasskeyWay {
   credentialId: string;
   salt: Uint8Array<ArrayBuffer>;
   wrap: Sealed;
+  /// As `PinWay.shared`.
+  shared?: Uint8Array<ArrayBuffer>;
 }
 
 export type Way = PinWay | PasskeyWay | DeviceWay;
@@ -331,6 +336,33 @@ export type NewWay = { secret: Uint8Array<ArrayBuffer>; way: Omit<PinWay, "wrap"
 
 /// The secret of a way set now, proving the person may change the lock.
 export type Proof = { kind: "pin" | "passkey"; secret: Uint8Array<ArrayBuffer> };
+
+/// The home's side of remote wipe, as the worker reaches it. `open` throws
+/// `RemoteWrong` for a wrong proof and `LockGone` once the share is gone.
+export interface Remote {
+  open(id: string, auth: Uint8Array<ArrayBuffer>): Promise<{ share: Uint8Array<ArrayBuffer>; failures: number }>;
+  put(id: string, share: Uint8Array<ArrayBuffer>, auths: Uint8Array<ArrayBuffer>[], keep: string | null): Promise<void>;
+  remove(id: string): Promise<void>;
+}
+
+/// The home counted a wrong proof: `triesLeft` remain.
+export class RemoteWrong extends Error {
+  constructor(public triesLeft: number) {
+    super("That isn't right.");
+  }
+}
+
+/// The home holds no share for this device any more: it was removed from
+/// the account, or too many wrong proofs were tried.
+export class LockGone extends Error {
+  constructor() {
+    super("This device's data can't be opened. It was removed from your account, or too many wrong PINs were tried.");
+  }
+}
+
+/// A change with remote wipe on needs the proof of a way this device
+/// hasn't been unlocked with since the lock was set.
+export class AuthMissing extends Error {}
 
 /// The lock record, kept in the clear: what unlocking needs.
 interface Lock {
@@ -345,10 +377,16 @@ interface Lock {
   /// The old storage key while the data is sealed again under the new
   /// one, which reads try first.
   rekeying?: CryptoKey;
+  /// With remote wipe on: the share's id at this site's home.
+  server?: { id: string };
+  /// Shares the home may still hold that this lock no longer uses, to be
+  /// deleted there.
+  stale?: string[];
 }
 
 /// What the unlock screen needs to know.
 export interface LockInfo {
+  remote?: boolean;
   pin?: { digits: boolean };
   passkey?: { credentialId: string; salt: Uint8Array<ArrayBuffer> };
 }
@@ -367,6 +405,21 @@ export class WrongUnlock extends Error {}
 export const IDLE_MINUTES = 60;
 
 const KEK_INFO = new TextEncoder().encode("comvoip.v1 device-lock kek");
+const AUTH_INFO = new TextEncoder().encode("comvoip.v1 device-lock auth");
+const SHARE_PLACE = "comvoip.v1 device-lock share";
+/// Each way's `auth`, sealed under the storage key, so a change made
+/// after unlocking with one way can store them all with a new share.
+const AUTHS = "lock-auths@2";
+/// Each way's proof for the home, with the salt of the way it proves (a
+/// proof kept for a way since replaced is never sent), and the wrong
+/// tries the home had counted for its share when this device last opened.
+type KeptAuth = { salt: number[]; auth: number[] };
+type Auths = { pin?: KeptAuth; passkey?: KeptAuth; seen?: { id: string; failures: number } };
+
+/// Whether `kept` was noted for `way`, by its salt.
+function keptFor(kept: KeptAuth | undefined, way: PinWay | PasskeyWay): kept is KeptAuth {
+  return !!kept && kept.salt.length === way.salt.length && kept.salt.every((b, i) => b === way.salt[i]);
+}
 const WRAP_PLACE = "comvoip.v1 device-lock wrap";
 /// Kept messages sealed again per transaction while re-keying.
 const REKEY_BATCH = 500;
@@ -381,6 +434,45 @@ async function kekOf(secret: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
     false,
     ["wrapKey", "unwrapKey"],
   );
+}
+
+/// What the home stores (as SHA-256) to give the share for a way, from
+/// its 32-byte secret.
+async function authOf(secret: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  const base = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: AUTH_INFO },
+    base,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+
+async function shareKey(share: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", share, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+/// `way` with its wrap sealed again under `share` (null: as it is).
+async function shareWay(way: Way, share: Uint8Array<ArrayBuffer> | null): Promise<Way> {
+  if (!share || way.kind === "device") return way;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv, ...bound(SHARE_PLACE) }, await shareKey(share), way.wrap.data);
+  return { ...way, wrap: { iv: way.wrap.iv, data }, shared: iv };
+}
+
+/// `way` with its wrap as only its own key seals it, opening the home's
+/// layer with `share`.
+async function unshareWay(way: Way, share: Uint8Array<ArrayBuffer> | null): Promise<Way> {
+  if (way.kind === "device" || !way.shared) return way;
+  if (!share) throw new Error("The home's share is needed.");
+  const data = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: way.shared, ...bound(SHARE_PLACE) },
+    await shareKey(share),
+    way.wrap.data,
+  );
+  const plain = { ...way, wrap: { iv: way.wrap.iv, data } };
+  delete plain.shared;
+  return plain;
 }
 
 async function wrapUnder(kek: CryptoKey, key: CryptoKey): Promise<Sealed> {
@@ -399,6 +491,13 @@ async function unwrapUnder(kek: CryptoKey, wrap: Sealed, extractable = false): P
     extractable,
     ["encrypt", "decrypt"],
   );
+}
+
+/// Each new way's `auth`, by kind.
+async function authsOf(news: NewWay[]): Promise<{ pin?: Uint8Array<ArrayBuffer>; passkey?: Uint8Array<ArrayBuffer> }> {
+  const auths: { pin?: Uint8Array<ArrayBuffer>; passkey?: Uint8Array<ArrayBuffer> } = {};
+  for (const { secret, way } of news) auths[way.kind] = await authOf(secret);
+  return auths;
 }
 
 /// Each way of `news` with `key` wrapped under its secret, passkey first.
@@ -491,7 +590,7 @@ export class Store {
   /// How this device unlocks, while it is locked; null once open.
   locked(): LockInfo | null {
     if (this.key || !this.lock) return null;
-    const info: LockInfo = {};
+    const info: LockInfo = this.lock.server ? { remote: true } : {};
     for (const way of this.lock.ways) {
       if (way.kind === "pin") info.pin = { digits: way.digits };
       if (way.kind === "passkey") info.passkey = { credentialId: way.credentialId, salt: way.salt };
@@ -532,46 +631,117 @@ export class Store {
   }
 
   /// Opens the store with a way's 32-byte secret, finishing any re-keying
-  /// a closed tab left (answering whether it did). Throws `WrongUnlock`
-  /// when it doesn't open.
-  async unlock(proof: Proof, history: boolean): Promise<boolean> {
+  /// a closed tab left. Answers whether it re-keyed, and the wrong proofs
+  /// the home counted since this device last opened (0 without remote
+  /// wipe).
+  /// Throws `WrongUnlock` when it doesn't open, `LockGone` when the home's
+  /// share is gone.
+  async unlock(
+    proof: Proof,
+    history: boolean,
+    remote: Remote | null,
+  ): Promise<{ rekeyed: boolean; failures: number; total: number }> {
     if (!this.lock) throw new Error("This device has no lock to open.");
-    const key = await this.openWith(proof);
-    if (!key) throw new Error("This device has no such way to open.");
-    const rekeying = !!this.lock.rekeying;
+    const opened = await this.openWith(proof, false, remote);
+    if (!opened) throw new Error("This device has no such way to open.");
+    const rekeyed = !!this.lock.rekeying;
     // Open only once re-keying is done, so a failure there can be tried
     // again with the PIN or passkey.
-    if (rekeying) await this.rekey(key, history);
-    this.key = key;
-    return rekeying;
+    if (rekeyed) await this.rekey(opened.key, history);
+    this.key = opened.key;
+    const id = this.lock.server?.id;
+    // A record that doesn't open only loses the count told before: the
+    // device still opens.
+    const seen = id
+      ? ((
+          await this.read<Auths>(AUTHS).catch((error: unknown) => {
+            console.error("comvoip: the lock's kept proofs didn't open; wrong tries told again:", error);
+            return null;
+          })
+        )?.seen ?? null)
+      : null;
+    const before = seen && seen.id === id ? seen.failures : 0;
+    await this.noteAuths(
+      { [proof.kind]: await authOf(proof.secret) },
+      id ? { id, failures: opened.failures } : undefined,
+    ).catch((error: unknown) => console.error("comvoip: couldn't note the lock's proof; kept as it was:", error));
+    return { rekeyed, failures: Math.max(0, opened.failures - before), total: opened.failures };
   }
 
-  /// The storage key `proof` unwraps (extractable when asked), null when
-  /// no way is of its kind. Throws `WrongUnlock` when it doesn't open.
-  private async openWith(proof: Proof, extractable = false): Promise<CryptoKey | null> {
+  /// The storage key `proof` unwraps (extractable when asked), with the
+  /// home's share and failure count under remote wipe; null when no way
+  /// is of its kind. Throws `WrongUnlock` when it doesn't open.
+  private async openWith(
+    proof: Proof,
+    extractable: boolean,
+    remote: Remote | null,
+  ): Promise<{ key: CryptoKey; share: Uint8Array<ArrayBuffer> | null; failures: number } | null> {
     const way = proof.kind === "pin" ? this.pinWay() : this.passkeyWay();
     if (!way) return null;
-    try {
-      return await unwrapUnder(await kekOf(proof.secret), way.wrap, extractable);
-    } catch {
-      throw new WrongUnlock(
-        way.kind === "passkey"
-          ? "That passkey doesn't open this device's lock."
-          : way.digits
-            ? "That PIN isn't right."
-            : "That passphrase isn't right.",
-      );
+    const wrong =
+      way.kind === "passkey"
+        ? "That passkey doesn't open this device's lock."
+        : way.digits
+          ? "That PIN isn't right."
+          : "That passphrase isn't right.";
+    let share: Uint8Array<ArrayBuffer> | null = null;
+    let failures = 0;
+    if (this.lock?.server && way.shared) {
+      if (!remote) throw new Error("This lock needs its home server.");
+      try {
+        ({ share, failures } = await remote.open(this.lock.server.id, await authOf(proof.secret)));
+      } catch (error) {
+        if (!(error instanceof RemoteWrong)) throw error;
+        throw new WrongUnlock(
+          error.triesLeft <= 5 ? `${wrong} ${error.triesLeft} ${error.triesLeft === 1 ? "try" : "tries"} left.` : wrong,
+        );
+      }
     }
+    try {
+      const plain = await unshareWay(way, share);
+      return { key: await unwrapUnder(await kekOf(proof.secret), plain.wrap, extractable), share, failures };
+    } catch {
+      throw new WrongUnlock(wrong);
+    }
+  }
+
+  /// Adds `auths` to those kept under the storage key, each for this
+  /// lock's way of its kind, with the home's count of wrong tries when
+  /// given.
+  private async noteAuths(
+    auths: { pin?: Uint8Array; passkey?: Uint8Array },
+    seen?: { id: string; failures: number },
+  ): Promise<void> {
+    const kept = (await this.read<Auths>(AUTHS)) ?? {};
+    const next: Auths = { ...kept, ...(seen ? { seen } : {}) };
+    for (const kind of ["pin", "passkey"] as const) {
+      const auth = auths[kind];
+      const way = kind === "pin" ? this.pinWay() : this.passkeyWay();
+      if (auth && way) next[kind] = { salt: Array.from(way.salt), auth: Array.from(auth) };
+    }
+    if (JSON.stringify(next) !== JSON.stringify(kept)) await this.write(() => AUTHS, next);
   }
 
   /// Locks this device with one or two ways (a passkey, a PIN or both):
   /// the data is sealed again under a new storage key kept only wrapped
-  /// under each. Only for a device with no lock set yet.
-  private async lockWith(news: NewWay[], history: History | boolean): Promise<void> {
+  /// under each, and under a new share at the home when `remote` is given.
+  /// Only for a device with no lock set yet.
+  private async lockWith(news: NewWay[], history: History | boolean, remote: Remote | null): Promise<void> {
     if (this.lock || !this.key) throw new Error("This device is already locked.");
     const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-    const ways = await wrapEach(news, fresh);
+    const auths = await authsOf(news);
+    let ways = await wrapEach(news, fresh);
     const lock: Lock = { v: 1, generation: randomId(), ways, rekeying: this.key };
+    if (remote) {
+      // Stored at the home before the lock names it: a lock written first
+      // would open nowhere if the home refused.
+      const share = crypto.getRandomValues(new Uint8Array(32));
+      const id = randomId();
+      await remote.put(id, share, Object.values(auths), null);
+      ways = await Promise.all(ways.map((w) => shareWay(w, share)));
+      lock.ways = ways;
+      lock.server = { id };
+    }
     const key = await crypto.subtle.importKey("raw", await crypto.subtle.exportKey("raw", fresh), "AES-GCM", false, [
       "encrypt",
       "decrypt",
@@ -583,11 +753,12 @@ export class Store {
       this.key = key;
     });
     await this.rekey(key, history);
+    await this.noteAuths(auths);
   }
 
   /// Throws `WrongUnlock` unless `proof` opens this device's lock.
-  async check(proof: Proof): Promise<void> {
-    if (!(await this.openWith(proof))) throw new WrongUnlock("This device isn't locked that way.");
+  async check(proof: Proof, remote: Remote | null): Promise<void> {
+    if (!(await this.openWith(proof, false, remote))) throw new WrongUnlock("This device isn't locked that way.");
   }
 
   /// Whether a PIN or passkey is asked for, so a change needs a proof.
@@ -595,18 +766,36 @@ export class Store {
     return this.pinWay() !== null || this.passkeyWay() !== null;
   }
 
+  /// Whether remote wipe is on.
+  isRemote(): boolean {
+    return !!this.lock?.server;
+  }
+
+  /// Whether shares this lock no longer uses may still be at the home.
+  hasStale(): boolean {
+    return (this.lock?.stale?.length ?? 0) > 0;
+  }
+
   /// Changes how this device unlocks: each of the PIN and the passkey is
   /// set anew, kept as it is (`"keep"`) or dropped (null); with neither,
-  /// the lock is off. `current` proves a way set now (null when none is);
-  /// throws `WrongUnlock` when it doesn't open the lock.
+  /// the lock is off. With `remote` given (remote wipe on after the
+  /// change), a new share is stored at the home, so wraps a copy holds
+  /// under the old one stop opening and the home's count starts again.
+  /// `current` proves a way set now (null when none is); throws
+  /// `WrongUnlock` when it doesn't open the lock, `AuthMissing` when a
+  /// kept way's proof for the home isn't known here.
   async relock(
     current: Proof | null,
     next: { pin: NewWay | "keep" | null; passkey: NewWay | "keep" | null },
     history: History | boolean,
+    remote: Remote | null,
+    /// Reaches the home for the change's proof, and to delete shares no
+    /// longer used, whether or not remote wipe stays on.
+    home: Remote | null,
   ): Promise<void> {
     if (!this.lock) {
       const news = [next.passkey, next.pin].filter((n): n is NewWay => n !== null && n !== "keep");
-      if (news.length > 0) await this.lockWith(news, history);
+      if (news.length > 0) await this.lockWith(news, history, remote);
       return;
     }
     // A first lock cut short is finished first: the record written below
@@ -616,30 +805,78 @@ export class Store {
     const lock = this.lock;
     // The storage key, this once in a form that can be wrapped again.
     let key: CryptoKey;
+    let oldShare: Uint8Array<ArrayBuffer> | null = null;
     if (this.asksProof()) {
       if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
-      const opened = await this.openWith(current, true);
+      const opened = await this.openWith(current, true, home);
       if (!opened) throw new WrongUnlock("This device isn't locked that way.");
-      key = opened;
+      key = opened.key;
+      oldShare = opened.share;
     } else {
       const device = lock.ways.find((w): w is DeviceWay => w.kind === "device")!;
       key = await unwrapUnder(device.key, device.wrap, true);
     }
-    const kept = (kind: "pin" | "passkey") => {
-      const way = kind === "pin" ? this.pinWay() : this.passkeyWay();
-      if (!way) throw new Error(`No ${kind} to keep.`);
-      return way;
-    };
-    const ways: Way[] = [];
+    const kept = await this.read<Auths>(AUTHS);
+    const auths: { pin?: Uint8Array<ArrayBuffer>; passkey?: Uint8Array<ArrayBuffer> } = {};
+    if (current) auths[current.kind] = await authOf(current.secret);
+    let ways: Way[] = [];
     for (const [kind, set] of [["passkey", next.passkey], ["pin", next.pin]] as const) {
-      if (set === "keep") ways.push(kept(kind));
-      else if (set) ways.push(...(await wrapEach([set], key)));
+      if (set === "keep") {
+        const way = kind === "pin" ? this.pinWay() : this.passkeyWay();
+        if (!way) throw new Error(`No ${kind} to keep.`);
+        ways.push(await unshareWay(way, oldShare));
+        const known = kept?.[kind];
+        if (!auths[kind] && keptFor(known, way)) auths[kind] = new Uint8Array(known.auth);
+      } else if (set) {
+        ways.push(...(await wrapEach([set], key)));
+        auths[kind] = await authOf(set.secret);
+      }
     }
+    let server: { id: string } | undefined;
     if (ways.length === 0) {
       const device = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["wrapKey", "unwrapKey"]);
       ways.push({ kind: "device", key: device, wrap: await wrapUnder(device, key) });
+    } else if (remote) {
+      const needed = ways.map((w) => w.kind as "pin" | "passkey");
+      if (needed.some((kind) => !auths[kind])) {
+        throw new AuthMissing("Unlock once with each of your PIN and passkey, then try again.");
+      }
+      const share = crypto.getRandomValues(new Uint8Array(32));
+      const id = randomId();
+      // The home keeps the current share beside the new one until the
+      // lock below names the new one.
+      await remote.put(id, share, needed.map((kind) => auths[kind]!), lock.server?.id ?? null);
+      ways = await Promise.all(ways.map((w) => shareWay(w, share)));
+      server = { id };
     }
-    this.lock = await this.changeLock(lock, (stored) => ({ ...stored, ways }));
+    this.lock = await this.changeLock(lock, (stored) => {
+      const changed: Lock = { ...stored, ways };
+      if (server) changed.server = server;
+      else delete changed.server;
+      if (stored.server) changed.stale = [...(stored.stale ?? []), stored.server.id];
+      return changed;
+    });
+    await this.noteAuths(auths);
+    if (home) await this.dropStale(home);
+  }
+
+  /// Deletes at the home the shares this lock no longer uses, keeping the
+  /// ids of those it couldn't for a later try.
+  async dropStale(home: Remote): Promise<void> {
+    for (const id of this.lock?.stale ?? []) {
+      try {
+        await home.remove(id);
+      } catch (error) {
+        console.error("comvoip: couldn't delete an old device-lock share at the home; kept to try again:", error);
+        continue;
+      }
+      const lock = this.lock!;
+      this.lock = await this.changeLock(lock, (stored) => {
+        const changed: Lock = { ...stored, stale: (stored.stale ?? []).filter((s) => s !== id) };
+        if (changed.stale!.length === 0) delete changed.stale;
+        return changed;
+      });
+    }
   }
 
   /// Writes `change` of the stored lock record, only while its ways are
