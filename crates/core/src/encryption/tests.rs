@@ -3420,3 +3420,68 @@ fn a_commit_with_a_path_after_an_add_without_one_reaches_the_added_device() {
         assert_eq!(body(&group.open(&sealed).unwrap()), "after");
     }
 }
+
+/// MLS's variable-length size prefix (RFC 9420, section 2.1.2).
+fn mls_size(n: usize) -> Vec<u8> {
+    match n {
+        0..=0x3f => vec![n as u8],
+        0x40..=0x3fff => (0x4000 | n as u16).to_be_bytes().to_vec(),
+        _ => (0x8000_0000 | n as u32).to_be_bytes().to_vec(),
+    }
+}
+
+/// `person`'s device's key package with its init key replaced by
+/// `init_key`, signed again by the device so it validates.
+fn key_package_with_init_key(person: &Person, init_key: &[u8]) -> Vec<u8> {
+    let package = person.device().key_package().unwrap();
+    // MLSMessage: version and wire format, then KeyPackageTBS, then the
+    // Ed25519 signature (size prefix 0x4040, 64 bytes).
+    let (header, rest) = package.split_at(4);
+    let (tbs, signature) = rest.split_at(rest.len() - 66);
+    assert_eq!(&signature[..2], &[0x40, 0x40]);
+    // KeyPackageTBS: version and ciphersuite, then the init key.
+    let old_len = HPKE_PUBLIC_KEY_BYTES;
+    assert_eq!(&tbs[4..6], mls_size(old_len).as_slice());
+    let mut forged = tbs[..4].to_vec();
+    forged.extend(mls_size(init_key.len()));
+    forged.extend_from_slice(init_key);
+    forged.extend_from_slice(&tbs[6 + old_len..]);
+    let label = b"MLS 1.0 KeyPackageTBS";
+    let mut content = mls_size(label.len());
+    content.extend_from_slice(label);
+    content.extend(mls_size(forged.len()));
+    content.extend_from_slice(&forged);
+    let signature = SigningKey::from_seed(&person.device_seed).sign_raw(&content);
+    let mut out = header.to_vec();
+    out.extend(forged);
+    out.extend(mls_size(signature.len()));
+    out.extend_from_slice(&signature);
+    out
+}
+
+#[test]
+fn a_key_package_whose_init_key_is_not_the_suites_length_is_refused() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let device = owner.device();
+    // The forged package is well formed: with a full-length key it adds.
+    let good = key_package_with_init_key(&bob, &[7; HPKE_PUBLIC_KEY_BYTES]);
+    assert!(key_package_ref(&good).is_some());
+    for (start, short) in [vec![7; 32], vec![7; HPKE_PUBLIC_KEY_BYTES - 1]]
+        .into_iter()
+        .enumerate()
+    {
+        let package = key_package_with_init_key(&bob, &short);
+        assert_eq!(key_package_ref(&package), None);
+        let mut group = device
+            .create_group(channel, start as u64, readers.head)
+            .unwrap();
+        let added = device
+            .reconcile(&mut group, &readers, &|_| Some(package.clone()), false)
+            .unwrap();
+        assert!(added.is_none(), "no device added");
+    }
+}
