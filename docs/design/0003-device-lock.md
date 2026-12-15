@@ -115,9 +115,9 @@ A start that finds `rekeying` unlocks, writes the history database's `generation
 - `eraseDevice` deletes both databases and answers once done; the page reloads into sign-in.
 
 **Home server** (`crates/server`; JSON, base64url binary fields):
-- `PUT /v1/account/device-lock` (signed in) `{id, share, auths: [1 or 2 × 32 bytes], keep?: id}` → 204. Stores a row for the session's device key (the same `id` again is the same row) and, in the same transaction, under a lock on the device's rows, deletes every other row of that device except `keep` (the device's current share, while a change is pending). So a device holds at most two rows, and any orphan goes at the next change. 400 `NO_DEVICE` when the session names no device (sessions made before devices were named; signing in again names one). 400 for fields of the wrong length.
+- `PUT /v1/account/device-lock` (signed in) `{id, share, auths: [1 or 2 × 32 bytes], keep?: id}` → 204. Stores a row for the session's device key (the same `id` again is the same row) and, in the same transaction, under a lock on the device's rows, deletes every other row of that device except `keep` (the device's current share, while a change is pending). So a device holds at most two rows, and any orphan goes at the next change. 400 `NOT_PERMITTED` when the session names no device (sessions made before devices were named; signing in again names one). 400 for fields of the wrong length.
 - `DELETE /v1/account/device-lock/{id}` (signed in) → 204, deleting that row if it is the account's; 204 too when there is none, so a repeat is harmless.
-- `POST /v1/device-lock/open` (no session) `{id, auth}` → 200 `{share, failures}` when `auth` matches any of the row's; 403 `WRONG {tries_left}` after counting a failure; the 10th failure deletes the row; 404 `GONE` when no row has that id. Limited to 60 tries an hour per network, past which 429; the per-row count is what bounds guessing. The row's `auth` is stored as SHA-256 and compared in constant time.
+- `POST /v1/device-lock/open` (no session) `{id, auth}` → 200 `{share, failures}` when `auth` matches any of the row's; 403 `WRONG {tries_left}` after counting a failure; the 10th failure deletes the row; 404 `NOT_FOUND` when no row has that id. Limited to 60 tries an hour per network, past which 429; the per-row count is what bounds guessing. The row's `auth` is stored as SHA-256 and compared in constant time.
 - Rows are deleted by: a stored identity document that revokes the row's device (the same transaction that ends that device's sessions); a key change, which deletes every row of the account except the asking session's device's, and moves those (its current and any pending) to the new device key (same transaction as the session update); account deletion (cascade).
 
 Repeats: `PUT` of the same body is the same row, with its count at 0; `open` with the right `auth` changes nothing, so the count holds every wrong try since the lock was last set.
@@ -129,6 +129,8 @@ Repeats: `PUT` of the same body is the same row, with its count at 0; `open` wit
 ### Moving home
 
 A device with remote wipe on whose account moved home keeps unlocking at the home named in `lock.server.host`, which keeps its row while it keeps the old account. On the first unlock after `saved.home` differs from that host, the device writes a `pending` lock for a new share at its new home, stores it there, makes it current, and puts the old id (at the old host) in `stale`; a failure leaves the old lock current and the same `pending` to try again on the next unlock.
+
+A removal or key change made at the new home reaches only shares the new home keeps: a device that hasn't unlocked since the move still has its share at the old home, which deletes it when the account there ends (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off and on again, or one unlock, moves it.
 
 ### Dependencies
 
@@ -146,7 +148,7 @@ A device with remote wipe on whose account moved home keeps unlocking at the hom
 | a tab of an older release open | its writes after the lock are ignored | `account@2` key |
 | home down, remote wipe on | "can't be reached" and no access, including kept messages | the setting's text; turning it off needs the home once, or erase |
 | forgotten PIN, lost passkey, 10 wrong tries since the lock was set, the owner's own typos included | "Forgot your PIN?" erases and signs in again; kept messages and an unsaved recovery key lost | R8's warning |
-| session with no device (before S11a) | remote wipe can't be turned on: "Sign in again on this device to use remote wipe." | 400 `NO_DEVICE` |
+| session with no device (before S11a) | remote wipe can't be turned on: "Sign in again on this device to use remote wipe." | 400 `NOT_PERMITTED` |
 
 ### Threats (STRIDE)
 

@@ -12,6 +12,7 @@ pub mod community;
 pub mod config;
 pub mod db;
 pub mod delivery;
+pub mod device_lock;
 pub mod error;
 pub mod failover;
 pub mod gateway;
@@ -214,6 +215,9 @@ pub struct App {
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: Limiter<String>,
+    /// Remote-wipe unlock attempts per client network: 60 an hour. The
+    /// per-share count of wrong proofs is what bounds guessing.
+    pub device_lock_limits: Limiter<String>,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
     /// per server it weighs for a call).
     pub probe_limits: Limiter<String>,
@@ -344,6 +348,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         signing_in: Places::new(gateway::SIGNING_IN_PER_NETWORK, gateway::SIGNING_IN),
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
+        device_lock_limits: Limiter::new(60.0 / 3600.0, 60.0),
         probe_limits: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
         peer_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),
@@ -415,6 +420,9 @@ pub fn router(app: Arc<App>) -> Router {
             )),
         )
         .route("/v1/account/sessions", post(account::session_for_device))
+        .route("/v1/account/device-lock", put(device_lock::put))
+        .route("/v1/account/device-lock/{id}", delete(device_lock::delete))
+        .route("/v1/device-lock/open", post(device_lock::open))
         .route("/v1/account/vault", get(account::vault_list))
         .route("/v1/link", post(link::make))
         .route("/v1/link/{id}/{slot}", put(link::put).get(link::get))
