@@ -530,3 +530,64 @@ async fn a_home_relays_a_conversation_only_for_its_members() {
     .unwrap_err();
     assert_eq!(refused.code, pb::ErrorCode::NotFound as i32, "{refused:?}");
 }
+
+/// Starts a relayed request to `server`'s conversation 1 whose body is
+/// `length` bytes, carrying `peer_header` if given, and sends 2 bytes of
+/// the body: the connection, left open.
+async fn unfinished_relay(
+    server: &TestServer,
+    length: usize,
+    peer_header: Option<&str>,
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let header = peer_header.map_or(String::new(), |h| format!("{}: {h}\r\n", peer::HEADER));
+    let head = format!(
+        "POST /v1/peer/spaces/1/submit HTTP/1.1\r\nhost: a.example\r\ncontent-length: {length}\r\n{header}\r\nxx"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Large relayed bodies that never finish take none of the places members'
+/// own connections assemble commits in: unsigned ones are refused before
+/// their body is read, and one a real server signed holds a place kept
+/// for relayed bodies only until its time runs out.
+#[tokio::test]
+async fn unfinished_relayed_bodies_hold_no_members_place_and_end_in_time() {
+    // The time a body may take is then the fixed part alone.
+    let all = servers_each(&[A, B], |_, _, c| {
+        c.slowest_link_bytes_per_second = 1 << 30;
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let length = 2_000_000;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(unfinished_relay(a, length, None).await);
+    }
+    let path = "/v1/peer/spaces/1/submit";
+    let signed = peer::sign(
+        &b.app,
+        &Host::parse(A).unwrap(),
+        "POST",
+        path,
+        &vec![0u8; length],
+        now(),
+    );
+    held.push(unfinished_relay(a, length, Some(&signed)).await);
+    let kept = comvoip_server::relay::RELAY_BODIES;
+    until("the signed body to take a relayed body's place", || async {
+        a.app.relay_bodies.available_permits() == kept - 1
+    })
+    .await;
+    assert_eq!(a.app.assembling.available_permits(), 4);
+    let started = std::time::Instant::now();
+    until("the unfinished body's place to be given back", || async {
+        a.app.relay_bodies.available_permits() == kept
+    })
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(a.app.assembling.available_permits(), 4);
+    drop(held);
+}

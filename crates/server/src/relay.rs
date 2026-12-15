@@ -60,9 +60,18 @@ pub const SIGNED_WITHIN: u64 = 300;
 /// The largest relayed request: a whole commit, as a connection assembles
 /// one from parts, with the signatures and document around it.
 pub const MAX_RELAYED_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 256 * 1024;
-/// Bodies past this take one of the server's places for assembling a
-/// commit while they are read, so large ones are few at once.
+/// Bodies past this take one of the places kept for large relayed bodies
+/// (`App::relay_bodies`) while they are read, so large ones are few at
+/// once.
 const SMALL_BODY: usize = 1024 * 1024;
+/// Large relayed bodies read at once, per process: apart from the places
+/// members' own connections assemble commits in, so relaying servers
+/// can't take those.
+pub const RELAY_BODIES: usize = 4;
+/// How long a relayed body may take to arrive, beyond the time its length
+/// needs on the slowest link: a sender trickling it holds its place no
+/// longer.
+const BODY_WITHIN: Duration = Duration::from_secs(10);
 /// How often a stream with nothing to say says it is alive.
 pub const KEEPALIVE: Duration = Duration::from_secs(20);
 /// A stream silent this long is taken as gone: three keepalives missed.
@@ -127,6 +136,10 @@ async fn relayed(
     app.relay_ip_limits
         .take(&community::prefix(ip), Instant::now())
         .map_err(Failure::limited)?;
+    // The sender is checked as far as it can be without the body, which
+    // its signature covers, before any of the body is read.
+    let header = peer::PeerHeader::read(headers)?;
+    header.sender_known(app).await?;
     let length: usize = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -140,7 +153,7 @@ async fn relayed(
         ));
     }
     let _place = if length > SMALL_BODY {
-        Some(app.assembling.clone().try_acquire_owned().map_err(|_| {
+        Some(app.relay_bodies.clone().try_acquire_owned().map_err(|_| {
             Failure::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorCode::RateLimited,
@@ -150,11 +163,14 @@ async fn relayed(
     } else {
         None
     };
-    let body = axum::body::to_bytes(body, length)
+    let within = BODY_WITHIN
+        + Duration::from_secs(length as u64 / app.config.slowest_link_bytes_per_second.max(1));
+    let body = tokio::time::timeout(within, axum::body::to_bytes(body, length))
         .await
+        .map_err(|_| Failure::bad_request("A relayed request's body didn't arrive in time."))?
         .map_err(|_| Failure::bad_request("A relayed request's body didn't match its length."))?;
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
-    let peer = peer::signed_by(app, "POST", path, headers, &body).await?;
+    let peer = header.verify(app, "POST", path, &body).await?;
 
     let relay = pb::PeerRelay::decode(body.as_ref())
         .map_err(|_| Failure::bad_request("A relayed request couldn't be read."))?;

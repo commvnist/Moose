@@ -186,6 +186,9 @@ pub struct App {
     /// `delivery::MAX_COMMIT_BYTES`, so parts never make a process buffer
     /// more than 128 MiB.
     pub assembling: Arc<tokio::sync::Semaphore>,
+    /// Places for reading a large relayed request's body
+    /// (`relay::RELAY_BODIES`), apart from `assembling`.
+    pub relay_bodies: Arc<tokio::sync::Semaphore>,
     /// The identities assembling a commit now: one each.
     pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
@@ -325,6 +328,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
+        relay_bodies: Arc::new(tokio::sync::Semaphore::new(relay::RELAY_BODIES)),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -512,11 +516,17 @@ pub fn router(app: Arc<App>) -> Router {
         // Any other API path is a JSON 404, never the web app's page.
         .route("/v1/{*rest}", axum::routing::any(account::unknown_path))
         .with_state(app);
-    match web {
+    let all = match web {
         Some(web) => api.merge(web),
         None => api,
-    }
+    };
+    // A request whose body stops arriving ends, whoever sent it: a
+    // handler reading it holds nothing for longer.
+    all.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(BODY_IDLE))
 }
+
+/// How long a request's body may go without a byte arriving.
+const BODY_IDLE: Duration = Duration::from_secs(30);
 
 /// What other servers may ask of this one: only relayed requests while
 /// both hub moves and replicas are off (`COMVOIP_HUB_MOVES`,
