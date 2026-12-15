@@ -2251,3 +2251,73 @@ fn a_role_manager_cannot_open_a_channel_hidden_from_them() {
     log.by(&owner, open(Subject::Member(alice.id())));
     assert!(log.state.channel_viewers(staff).contains(&alice.id()));
 }
+
+fn document_listing(person: &Person, device: PublicKey, version: u64) -> Signed {
+    sign_document(
+        &person.key,
+        &DocumentContent {
+            recovery: person.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![crate::identity::issue_device_certificate(
+                &person.key,
+                device,
+                "Laptop",
+                1,
+            )],
+            revoked: vec![],
+            version,
+        },
+    )
+}
+
+#[test]
+fn a_device_another_member_lists_cannot_be_listed_again() {
+    let owner = Person::new();
+    let (alice, mallory) = (Person::new(), Person::new());
+    let device = SigningKey::generate().public();
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite(b"a", 0, 0));
+    log.by(
+        &alice,
+        PbChange::Join(pb::Join {
+            invite_code: b"a".to_vec(),
+            identity_document: Some(document_listing(&alice, device, 1)),
+        }),
+    );
+    log.by(&owner, invite(b"m", 0, 0));
+    let join_listing = |person: &Person, code: &[u8], device| {
+        PbChange::Join(pb::Join {
+            invite_code: code.to_vec(),
+            identity_document: Some(document_listing(person, device, 1)),
+        })
+    };
+    let refused = EntryError::Invalid("a device listed is another member's");
+    // Not by joining with it...
+    let thief = Person::new();
+    assert_eq!(
+        log.clone()
+            .try_by(&thief, join_listing(&thief, b"m", device))
+            .unwrap_err(),
+        refused
+    );
+    // ...nor by updating to it once a member.
+    log.by(
+        &mallory,
+        join_listing(&mallory, b"m", SigningKey::generate().public()),
+    );
+    let update = |person: &Person, version| {
+        PbChange::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document_listing(person, device, version)),
+        })
+    };
+    assert_eq!(
+        log.try_by(&mallory, update(&mallory, 2)).unwrap_err(),
+        refused
+    );
+    // A member may list its own device again.
+    log.by(&alice, update(&alice, 2));
+    let general = log.by(&owner, channel("general", 0)).sequence;
+    let readers = crate::encryption::Readers::of_channel(&log.state, general, &|_| None);
+    assert_eq!(readers.devices.get(&device), Some(&alice.id()));
+}
