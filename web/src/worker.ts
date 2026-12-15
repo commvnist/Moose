@@ -2374,6 +2374,9 @@ function setVerified(identity: string, verified: boolean) {
 /// the vault told it holds the conversation too.
 function noteKeyChange(old: string, next: string, name: string | null) {
   if (!saved || old === me?.identity) return;
+  // The account already checked the key it moved to: settled, as when a
+  // device linked later replays the change from the log's start.
+  if (isVerified(next)) return;
   const now = Date.now();
   saved.keyNotices = saved.keyNotices.filter((n) => !n.seen || now - n.at < FOLLOW_FOR_MS);
   if (saved.keyNotices.some((n) => n.next === next)) return;
