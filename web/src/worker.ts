@@ -1134,6 +1134,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "moved":
         followCommunity(c, event.domain, event.space);
         return;
+      case "superseded":
+        giveWayCommunity(c, event.domain, event.space);
+        return;
       case "joinMoved":
         joinAt(c, event.domain, event.space);
         return;
@@ -2041,7 +2044,7 @@ function followCommunity(c: Conn, domain: string, space: string) {
   const session = engineOf(c);
   if (!host || !kept || !session) return;
   const s = c.community;
-  if (s?.relayed || s?.reading) return;
+  if (s?.relayed) return;
   try {
     session.move_to(domain, space);
   } catch (e) {
@@ -2054,6 +2057,9 @@ function followCommunity(c: Conn, domain: string, space: string) {
   c.moveSigned?.(null);
   c.moveSigned = null;
   if (s) {
+    // Read from a copy, it follows a failover to that copy, now the hub.
+    readCopies.delete(s.key);
+    s.reading = null;
     conns.get(s.host)?.spaces.delete(s.key);
     s.host = host;
     s.space = space;
@@ -2070,6 +2076,40 @@ function followCommunity(c: Conn, domain: string, space: string) {
   }
   // Taken from `c`, which keeps only signing in.
   c.session = null;
+  hostCommunity(c, kept.at, null, null, session);
+}
+
+/// `c`'s community gave way to the side of a split that won against the
+/// server it was followed at (its session, rebuilt on that side's log,
+/// follows `domain`'s space `space` already): it is kept there from now
+/// on, or, where that is `c`'s own space 0 (a failover its founding
+/// server refused), returns to `c`; what the losing side showed is read
+/// again from the winner.
+function giveWayCommunity(c: Conn, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.servers[c.host];
+  const session = engineOf(c);
+  if (!host || !kept || !session) return;
+  const s = c.community;
+  kept.snapshot = b64(session.snapshot());
+  if (s) {
+    // Kept from `stopCommunity`, which frees the session it stops.
+    s.session = null;
+    readCopies.delete(s.key);
+  }
+  if (host === c.host && space === "0") {
+    delete kept.at;
+    void persist();
+    stopCommunity(c);
+    if (c.session !== session) c.session?.free();
+    start(c, session);
+    return;
+  }
+  kept.at = { host, space };
+  void persist();
+  c.screen.messages = {};
+  c.screen.ready = [];
+  c.screen.earlier = [];
   hostCommunity(c, kept.at, null, null, session);
 }
 
@@ -3964,6 +4004,9 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
 /// account's home's, or one a server keeps for the hub's network, which
 /// it reads only with this on) when its server has been out of reach for
 /// 15 minutes (on unless the app is built with `VITE_COMVOIP_FAILOVER=0`).
+/// A community, read from a copy a server keeps for its network, fails
+/// over the same way, but only with `VITE_COMVOIP_COMMUNITY_COPIES=1` as
+/// well, and only by a member who may manage its server.
 const FAILOVER = import.meta.env.VITE_COMVOIP_FAILOVER !== "0";
 /// How long a conversation's server stays out of reach before the app
 /// fails it over to the copy it reads, as that copy's server itself
@@ -3981,19 +4024,21 @@ const REPORT_AGAIN_MS = 5 * 60 * 1000;
 /// hub out of reach, by key.
 const reportsLeft = new Map<string, number>();
 
-/// Fails each conversation read from a copy (its home's replica, or one
-/// a server keeps for the hub's network) over to that copy once its server
-/// has been out of reach for 15 minutes, so its members can send again;
-/// from then on, leaves this member's report of it with that copy's
-/// server every 5 minutes, for a failover signed elsewhere to carry.
+/// Fails each conversation or community read from a copy (its home's
+/// replica, or one a server keeps for the hub's network) over to that copy
+/// once its server has been out of reach for 15 minutes, so its members
+/// can send again; from then on, leaves this member's report of it with
+/// that copy's server every 5 minutes, for a failover signed elsewhere to
+/// carry.
 function failOver() {
   if (!FAILOVER || !saved) return;
   const now = Date.now();
   for (const c of [...conns.values()]) {
     if (!c.signedIn) continue;
     for (const s of [...c.spaces.values()]) {
-      // A community's failover is not written by this app yet.
-      if (s.of !== null) continue;
+      // A community's reports and failover are written only with the app
+      // flag that writes its copies and moves (design 0002, "Older apps").
+      if (s.of !== null && !COMMUNITY_COPIES) continue;
       const since = s.reading && saved.unreachable?.[s.reading.host];
       if (!s.session || !readOnly(s) || s.moving || since === undefined || since === null) continue;
       if (now - since < FAILOVER_AFTER_MS) continue;
@@ -4001,6 +4046,11 @@ function failOver() {
       if (now - (reportsLeft.get(s.key) ?? 0) >= REPORT_AGAIN_MS && s.session.leave_report(since, now)) {
         reportsLeft.set(s.key, now);
         afterSpace(c, s);
+      }
+      // A community fails over only by a member who may manage its server.
+      if (s.of !== null) {
+        const community = conns.get(s.of)?.screen.view?.community;
+        if (!community || (BigInt(community.permissions) & MANAGE_SERVER) === 0n) continue;
       }
       if (now - (failedOver.get(s.key) ?? 0) < FAILOVER_AGAIN_MS) continue;
       if (!s.session.fail_over(since, now)) continue;

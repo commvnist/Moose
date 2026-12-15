@@ -294,8 +294,9 @@ pub struct Community {
     /// The sequence of the entry that named `hub`.
     pub hub_moved_at: Option<u64>,
     /// Whether the move that named `hub` was a failover carrying
-    /// reachability reports from more than half the members, which exempts
-    /// it from the one-move-a-week limit servers keep.
+    /// reachability reports from more than half the members who are
+    /// people (bots excluded), which exempts it from the one-move-a-week
+    /// limit servers keep.
     pub hub_move_exempt: bool,
     /// After a failover: the state the move built on, where the old hub's
     /// side of a split starts.
@@ -1667,19 +1668,18 @@ impl Community {
                     .map_err(|_| EntryError::Invalid("a move names a server by its domain"))?;
                 if community {
                     match pb::MoveReason::try_from(c.reason) {
-                        Ok(pb::MoveReason::Manual) => {}
+                        Ok(pb::MoveReason::Manual | pb::MoveReason::Failover) => {}
                         Ok(pb::MoveReason::Placement) => {
                             return Err(EntryError::Invalid(
                                 "a community moves only by hand or by failover",
                             ));
                         }
-                        Ok(pb::MoveReason::Failover) => {
-                            return Err(EntryError::Invalid("a community can't fail over"));
-                        }
                         Err(_) => return Err(EntryError::Malformed),
                     }
                     // A move never starts a copy: the new hub already keeps a
-                    // complete one for the network.
+                    // complete one for the network. A failover's exemption
+                    // below counts all people, as for a conversation, not
+                    // only those who may manage the server.
                     if !self.replica_servers.contains(&domain) {
                         return Err(EntryError::Invalid(
                             "a community moves only to a server keeping its copy",
@@ -1698,7 +1698,7 @@ impl Community {
                     Ok(pb::MoveReason::Failover) => {
                         let reporters =
                             self.reporters(&author, &domain, cx.time, &c.reachability)?;
-                        reporters * 2 > self.members.len()
+                        reporters * 2 > self.people()
                     }
                     Err(_) => return Err(EntryError::Malformed),
                 };
@@ -1728,9 +1728,7 @@ impl Community {
                 Ok(Effect::HubMoved(hub))
             }
             PbChange::LostBranch(c) => {
-                if !self.is_conversation() {
-                    return Err(EntryError::Invalid("a community can't fail over"));
-                }
+                // Any member: what it carries only narrows access.
                 self.require_member(&author)?;
                 self.carry_lost(&c.entries)?;
                 Ok(Effect::AccessChanged)
@@ -1821,11 +1819,22 @@ impl Community {
             .collect()
     }
 
+    /// The members who are people, not bots: those a failover's
+    /// reachability reports count.
+    fn people(&self) -> usize {
+        self.members.values().filter(|m| m.bot.is_none()).count()
+    }
+
     /// Checks a failover's reachability reports against this state (the
     /// one the move builds on) and the move's time: each signed by a
     /// different member, for this conversation, naming a hub other than
     /// `to`, out of reach for 15 minutes or more, and fresh; the signer's
     /// own among them. The number of members who reported.
+    ///
+    /// Only people report: a bot runs no app that watches the hub, and
+    /// counting bots would leave a community with as many bots as people
+    /// unable to reach a majority, while letting one bot owner's keys
+    /// stand in for the people who could not reach the hub.
     fn reporters(
         &self,
         signer: &PublicKey,
@@ -1833,7 +1842,7 @@ impl Community {
         time: u64,
         reports: &[Signed],
     ) -> Result<usize, EntryError> {
-        if reports.len() > self.members.len() {
+        if reports.len() > self.people() {
             return Err(EntryError::Invalid(
                 "a failover carries a report per member at most",
             ));
@@ -1878,7 +1887,7 @@ impl Community {
     /// fails after others narrowed leaves none of their narrowing.
     fn carry_lost(&mut self, entries: &[Signed]) -> Result<(), EntryError> {
         let base = self.failover_base.as_ref().ok_or(EntryError::Invalid(
-            "only a failed-over conversation carries a lost branch",
+            "only a log a failover split carries a lost branch",
         ))?;
         if entries.is_empty() {
             return Err(EntryError::Invalid("a lost branch carries entries"));
@@ -2227,7 +2236,8 @@ pub fn sign_reachability(
     member.sign(Purpose::Reachability, report.encode_to_vec())
 }
 
-/// Verifies a reachability report by a member of `community`.
+/// Verifies a reachability report by a member of `community` who is a
+/// person, not a bot.
 pub fn verify_reachability(
     community: &Community,
     signed: &Signed,
@@ -2236,6 +2246,10 @@ pub fn verify_reachability(
         pb::Reachability::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
     let member = key(&report.member)?;
     community.require_member(&member)?;
+    // Only people report; see `Community::reporters`.
+    if community.members[&member].bot.is_some() {
+        return Err(EntryError::Invalid("a bot sends no reachability report"));
+    }
     member
         .verify(Purpose::Reachability, signed)
         .map_err(|_| EntryError::BadSignature)?;
@@ -2252,22 +2266,23 @@ pub fn verify_reachability(
     })
 }
 
-/// Which side of a split a conversation follows.
+/// Which side of a split a conversation or community follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Ours,
     Theirs,
 }
 
-/// Settles a split of a conversation's log after the entry `at_fork`
-/// replays to: two branches, each the entries after it, that differ at
-/// their first. A branch that starts with a failover (a move signed while
-/// its hub was out of reach, stored by a replica) wins, unless it is void:
-/// its signer is no member at the head of the other branch (removed there,
-/// so the move was backdated), or the other branch moved by its own
-/// entries (a move made by hand or placement while the old hub could be
-/// reached). Of two failovers, both void or neither, the one whose entry
-/// hashes lower wins. A branch that doesn't replay loses. None when
+/// Settles a split of a conversation's or community's log after the entry
+/// `at_fork` replays to: two branches, each the entries after it, that
+/// differ at their first. A branch that starts with a failover (a move
+/// signed while its hub was out of reach, stored by a copy) wins, unless
+/// it is void: its signer is not entitled to move it at the head of the
+/// other branch (no member there, so the move was backdated; in a
+/// community, without "Manage server" there), or the other branch moved
+/// by its own entries (a move made by hand or placement while the old hub
+/// could be reached). Of two failovers, both void or neither, the one
+/// whose entry hashes lower wins. A branch that doesn't replay loses. None when
 /// neither branch starts with a failover: a split no failover explains is
 /// an equivocation, not settled here.
 pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> Option<Side> {
@@ -2312,7 +2327,12 @@ pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> 
     let void = |x: &Branch, other: &Branch| {
         let (signer, _) = x.failover.expect("only failovers are judged");
         let head = other.head.as_ref().expect("both replay");
-        !head.is_member(&signer) || other.moves_after
+        let entitled = if head.is_conversation() {
+            head.is_member(&signer)
+        } else {
+            head.require(&signer, Permissions::MANAGE_SERVER).is_ok()
+        };
+        !entitled || other.moves_after
     };
     match (a.failover, b.failover) {
         (None, None) => None,

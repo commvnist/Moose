@@ -183,10 +183,17 @@ deleted and copied again. A copy your server keeps of a conversation whose serve
 still reach stays with that server when told of a takeover, and follows
 it only once that server takes it or can't be reached. Your server
 answers about a takeover only to servers that
-conversation's log names. To take no conversations over, set `COMVOIP_FAILOVER=false` in
-`/opt/comvoip/.env` and run the update command; your server still settles
-takeovers made elsewhere, and members can still move conversations by
-hand.
+conversation's log names. A community whose copy your server keeps for
+your network is taken over the same way, by a member with "Manage
+server"; such a takeover needs reports from more than half of all its
+members (bots aside) to happen within a week of its last move, unless every other
+server keeping its copy can't reach its server either. If your server's
+own community is taken over elsewhere while your server was cut off, it
+gives way the same way once back: it keeps its accounts, sign-in and
+conversations, as after a move. To take no conversations or communities
+over, set `COMVOIP_FAILOVER=false` in `/opt/comvoip/.env` and run the
+update command; your server still settles takeovers made elsewhere, and
+members can still move conversations by hand.
 
 For the conversations it keeps a copy of, your server also passes its
 accounts' traffic on to the server hosting each one, so their apps need

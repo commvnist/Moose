@@ -727,13 +727,16 @@ async fn run(
     let mut events = app.events.subscribe();
     let mut resets = app.events.resets();
     let _connected = Connected::new(&app, session.identity).await;
+    let member = app.community.is_member(&session.identity).await;
     let ready = pb::Ready {
         session: session_id.to_vec(),
-        member: app.community.is_member(&session.identity).await,
+        member,
         head: app.community.head().await,
         needs_founding: !app.community.is_founded().await,
         shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
-        superseded: None,
+        // A failover of this server's own community that won against it,
+        // told only to members, as for a conversation (`opened_ready`).
+        superseded: app.community.superseded().filter(|_| member),
         lost_branch: None,
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))

@@ -422,13 +422,35 @@ async fn copy_from(app: &Arc<App>, peer: &Host) {
             return;
         }
     };
+    // A log whose copy here follows another hub is not copied again from
+    // `peer`: the copy follows a move in its hub's log, or a failover it is
+    // told of (failover.rs), and a second copy would name the same hub
+    // once it did. `peer` may list a log it no longer hosts, too, until it
+    // learns of a failover that left it.
+    let following: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(
+        "SELECT moved_root FROM spaces
+         WHERE replica AND moved_root IS NOT NULL AND moved_from <> $1",
+    )
+    .bind(peer.to_string())
+    .fetch_all(&app.pool)
+    .await;
+    let following: BTreeSet<Vec<u8>> = match following {
+        Ok(roots) => roots.into_iter().collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "the copies held couldn't be read; asked again shortly");
+            return;
+        }
+    };
     // Each copy started reads the conversation's whole log first: none is
     // tried while every copy place is taken, nor past the 500 copies a
     // peer may have kept here (counting those kept for members too).
     if held.len() >= crate::spaces::MAX_SPACES_PER_CREATOR as usize {
         return;
     }
-    for r in listed.iter().filter(|r| !held.contains(&r.space)) {
+    for r in listed
+        .iter()
+        .filter(|r| !held.contains(&r.space) && !following.contains(&r.root_hash))
+    {
         if app.copies.available_permits() == 0 {
             return;
         }

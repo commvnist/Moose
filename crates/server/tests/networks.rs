@@ -35,7 +35,7 @@ async fn network() -> Vec<TestServer> {
 
 /// As [`network`], each server further set by `more`.
 async fn network_with(more: impl Fn(&mut Config)) -> Vec<TestServer> {
-    servers_each(&[A, B, C, D], |i, started, config| {
+    let all = servers_each(&[A, B, C, D], |i, started, config| {
         more(config);
         config.network_every = Duration::from_millis(500);
         config.network = match i {
@@ -52,7 +52,9 @@ async fn network_with(more: impl Fn(&mut Config)) -> Vec<TestServer> {
             _ => None,
         };
     })
-    .await
+    .await;
+    until_networks_held(&all).await;
+    all
 }
 
 /// A conversation Alice started on `a`, her home, with a text channel and

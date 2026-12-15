@@ -2109,7 +2109,7 @@ fn a_lost_branch_narrows_access_here_and_widens_none() {
                 })
             )
             .unwrap_err(),
-        EntryError::Invalid("only a failed-over conversation carries a lost branch")
+        EntryError::Invalid("only a log a failover split carries a lost branch")
     );
     // A branch holding a move isn't one this side won against.
     let mut moved = at_fork.clone();
@@ -3067,4 +3067,154 @@ fn a_community_keeps_copies_only_while_its_invites_for_anyone_prove_their_code()
     // Removing every copy lets plain invites be made again.
     log.by(&owner, community_copies(&[], &["c.example"]));
     log.by(&owner, invite(b"plain again", 0, 0));
+}
+
+/// A community of four (the owner, Alice, Bob, Carol) whose log names
+/// b.example to keep its copy; each member joined by an invite bound to
+/// them, so no invite stands in the way of the copy.
+fn community_kept_on_b() -> (Log, [Person; 4]) {
+    let people = [Person::new(), Person::new(), Person::new(), Person::new()];
+    let mut log = Log::found(&people[0]);
+    for (n, person) in people[1..].iter().enumerate() {
+        let code = [n as u8];
+        log.by(&people[0], invite_for(&code, person));
+        log.by(person, join(person, &code));
+    }
+    log.by(&people[0], community_copies(&["b.example"], &[]));
+    (log, people)
+}
+
+/// R2 for communities: a failover goes only from a member with "Manage
+/// server" to a server keeping its copy, and is exempt from the weekly
+/// limit only with reports from more than half of all members, not of
+/// those who may manage the server.
+#[test]
+fn a_communitys_failover_without_reports_from_most_members_counts_against_the_weekly_limit() {
+    let (log, [owner, alice, bob, _carol]) = community_kept_on_b();
+    let head = log.state.head_sequence;
+    let long = FAILOVER_AFTER_SECONDS;
+
+    let mut refused = log.clone();
+    let reports = vec![report(&refused, &alice, long)];
+    assert_eq!(
+        refused
+            .try_by(&alice, failover("b.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let reports = vec![report(&refused, &owner, long)];
+    assert_eq!(
+        refused
+            .try_by(&owner, failover("c.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::Invalid("a community moves only to a server keeping its copy")
+    );
+
+    let hub = Hub {
+        domain: Host::parse("b.example").unwrap(),
+        space: 7,
+    };
+    for (reporters, exempt) in [
+        (vec![&owner], false),
+        (vec![&owner, &alice], false),
+        (vec![&owner, &alice, &bob], true),
+    ] {
+        let mut failed_over = log.clone();
+        let reports = reporters
+            .iter()
+            .map(|p| report(&failed_over, p, long))
+            .collect();
+        let applied = failed_over.by(&owner, failover("b.example", 7, head, reports));
+        assert_eq!(applied.effect, Effect::HubMoved(hub.clone()));
+        assert_eq!(
+            failed_over.state.hub_move_exempt,
+            exempt,
+            "{} of 4 members reported",
+            reporters.len()
+        );
+    }
+}
+
+/// Bots are members but send no reachability reports: a failover's
+/// majority counts only people, so bots never keep a community from
+/// reaching one, and a bot's report is refused.
+#[test]
+fn a_communitys_failover_majority_counts_people_not_bots() {
+    let (mut log, [owner, alice, bob, _carol]) = community_kept_on_b();
+    let ops = log.by(&owner, channel("ops", 0)).sequence;
+    let bots: Vec<BotKeys> = (0..4).map(|_| BotKeys::new()).collect();
+    for bot in &bots {
+        log.by(&owner, add_bot(bot, vec![grant(ops, VIEW)]));
+    }
+    assert_eq!(log.state.members.len(), 8);
+    let head = log.state.head_sequence;
+    let long = FAILOVER_AFTER_SECONDS;
+
+    let mut failed_over = log.clone();
+    let reports = [&owner, &alice, &bob]
+        .iter()
+        .map(|p| report(&failed_over, p, long))
+        .collect();
+    failed_over.by(&owner, failover("b.example", 7, head, reports));
+    assert!(failed_over.state.hub_move_exempt, "3 of 4 people reported");
+
+    let bot_report = report(&log, &bots[0].person, long);
+    assert_eq!(
+        verify_reachability(&log.state, &bot_report).unwrap_err(),
+        EntryError::Invalid("a bot sends no reachability report")
+    );
+    let reports = vec![report(&log, &owner, long), bot_report];
+    assert_eq!(
+        log.try_by(&owner, failover("b.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::Invalid("a bot sends no reachability report")
+    );
+}
+
+/// A community's split is settled as a conversation's, but its failover
+/// is void where the other side took "Manage server" from its signer;
+/// what the losing side narrowed is carried over as for a conversation.
+#[test]
+fn a_communitys_failover_by_an_admin_demoted_on_the_other_side_loses_and_its_lost_branch_is_carried()
+ {
+    let (mut log, [owner, alice, bob, carol]) = community_kept_on_b();
+    let admin = log
+        .by(&owner, role("Admin", Permissions::MANAGE_SERVER))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[admin]));
+    let at_fork = log.clone();
+    let head = log.state.head_sequence;
+    let mut failed_over = log.clone();
+    let reports = vec![report(&failed_over, &alice, FAILOVER_AFTER_SECONDS)];
+    failed_over.by(&alice, failover("b.example", 7, head, reports));
+    let new = after_fork(&failed_over, &at_fork);
+
+    // Alice keeps "Manage server" on the old hub's side: her failover wins
+    // though that side kicked Carol, and the kick is carried over.
+    let mut old = log.clone();
+    old.by(&owner, kick(&carol));
+    let lost = after_fork(&old, &at_fork);
+    assert_eq!(
+        winning_side(&at_fork.state, &lost, &new),
+        Some(Side::Theirs)
+    );
+    let held = failed_over.state.narrowed_by_lost(&lost).unwrap().unwrap();
+    assert!(!held.is_member(&carol.id()));
+    failed_over.by(
+        &bob,
+        PbChange::LostBranch(pb::LostBranch {
+            entries: lost.clone(),
+        }),
+    );
+    assert!(!failed_over.state.is_member(&carol.id()));
+
+    // Demoted there instead, her failover is void.
+    let mut demoted = log.clone();
+    demoted.by(&owner, set_roles(&alice, &[]));
+    let lost = after_fork(&demoted, &at_fork);
+    assert_eq!(winning_side(&at_fork.state, &lost, &new), Some(Side::Ours));
+    assert_eq!(
+        winning_side(&at_fork.state, &new, &lost),
+        Some(Side::Theirs)
+    );
 }

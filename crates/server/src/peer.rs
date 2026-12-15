@@ -763,9 +763,7 @@ pub async fn heads(
             named.push(i(space));
         }
     }
-    // This server's own community has no row to note contact against.
-    let numbered: Vec<i64> = named.iter().copied().filter(|&s| s != 0).collect();
-    crate::failover::note_contact(&app, &numbered, &peer).await;
+    crate::failover::note_contact(&app, &named, &peer).await;
     let rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT s, (SELECT max(sequence) FROM governance_log WHERE space = s),
                 (SELECT max(id) FROM messages WHERE space = s)

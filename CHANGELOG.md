@@ -196,6 +196,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   unless their operator sets `COMVOIP_ACCOUNTS_FOR_HOSTED=false`. Apps
   read moved communities now; moving one is offered from the next
   release.
+- **Communities that outlive their server.** When a community's server
+  has been out of reach for 15 minutes, a member with "Manage server"
+  reading it from a network server's copy can move it there, and its
+  members' apps follow, as a conversation already could. Such a move
+  counts against the one-move-a-week limit unless more than half of its
+  members (not counting bots) reported the server out of reach.
+  Once back, the old server gives way to it, or refuses it where it was
+  reached meanwhile, as for conversations. Servers take these moves now
+  (`COMVOIP_FAILOVER`); apps make them from the next release.
 
 ### Security
 

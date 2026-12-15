@@ -361,6 +361,16 @@ fn head_of(c: &Community) -> pb::Head {
     }
 }
 
+/// The side of a split that won against this server's own community
+/// (space 0), encoded, if one did (failover.rs).
+async fn founding_superseded(pool: &PgPool) -> Result<Option<Vec<u8>>, ServerError> {
+    Ok(
+        sqlx::query_scalar("SELECT superseded FROM founding_superseded WHERE space = 0")
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
 impl CommunityService {
     /// Replays the community's stored log (space 0) of this server,
     /// `here`: once a move names another hub, it is read here, never
@@ -383,7 +393,9 @@ impl CommunityService {
     ) -> Result<Self, ServerError> {
         let (state, views) = replay(&pool, space, events.group_mode()).await?;
         let (superseded, lost_side): (Option<Vec<u8>>, Option<Vec<u8>>) = match space {
-            0 => (None, None),
+            // A failover's server never takes the old hub's side as
+            // space 0, so it holds no lost side.
+            0 => (founding_superseded(&pool).await?, None),
             _ => sqlx::query_as("SELECT superseded, lost_side FROM spaces WHERE id = $1")
                 .bind(space as i64)
                 .fetch_optional(&pool)
@@ -839,6 +851,14 @@ impl CommunityService {
     /// announcing each to the connections here as if submitted here.
     /// A conversation another process deleted is marked deleted here.
     pub async fn sync(&self) -> Result<(), ServerError> {
+        if self.space == 0 {
+            // A failover's split another process settled; a numbered
+            // space's is read with the others (`Spaces::sync_all`).
+            let side = founding_superseded(&self.pool)
+                .await?
+                .and_then(|b| pb::Superseded::decode(b.as_slice()).ok());
+            self.adopt_superseded(side);
+        }
         let (stored, exists): (Option<i64>, bool) = sqlx::query_as(
             "SELECT (SELECT max(sequence) FROM governance_log WHERE space = $1),
                     $1 = 0 OR EXISTS (SELECT 1 FROM spaces WHERE id = $1)",
@@ -1524,13 +1544,18 @@ impl CommunityService {
     }
 
     /// The log's root, where it names `host` among the servers keeping
-    /// copies of it and is hosted here (no move named another hub).
+    /// copies of it and is hosted here (no move named another hub, and no
+    /// failover's side won against it).
     pub async fn root_naming_keeper(&self, host: &Host) -> Option<Hash> {
         self.state
             .read()
             .await
             .as_ref()
-            .filter(|c| c.hub.is_none() && c.replica_servers.contains(host))
+            .filter(|c| {
+                c.hub.is_none()
+                    && self.superseded_by().is_none()
+                    && c.replica_servers.contains(host)
+            })
             .map(|c| c.root_hash)
     }
 
