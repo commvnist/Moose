@@ -2032,7 +2032,9 @@ function setBadge(count: number) {
 // -- Files ----------------------------------------------------------------------
 
 /// A file as a message carries it, with what fetches and opens it.
-type ArrivedFile = FileInfo & { readSecret: string; key: string };
+/// paddedSize: what the file was padded to before sealing, absent or 0 for one
+/// sent unpadded.
+type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: number };
 
 /// The secrets of each file messages shown carry, by blob; they stay in
 /// this worker, and the page names a file by its blob alone.
