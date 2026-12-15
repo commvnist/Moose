@@ -304,6 +304,10 @@ pub enum Event {
     CommunityChanged,
     /// A channel's group holds this device: messages can be sent and read.
     ChannelReady { channel: Id },
+    /// A page of a channel's history was read, its messages (those that
+    /// opened) shown before this. `newest` is the newest message id the
+    /// page held, opened or not; `None` for an empty page.
+    HistoryRead { channel: Id, newest: Option<u64> },
     /// Boxed, as a message is several times larger than any other event.
     Message(Box<Message>),
     /// A moderator deleted a message: it is no longer shown or kept.
@@ -6005,6 +6009,7 @@ impl Engine {
             return (false, !messages.is_empty());
         };
         let community = self.community.as_ref();
+        let newest_stored = messages.iter().map(|m| m.id).max();
         let ch = self.channels.entry(channel).or_default();
         let mut unopened = false;
         // Opened texts and pin lists, shown once the page is read.
@@ -6093,6 +6098,10 @@ impl Engine {
                 self.events.push(Event::Message(Box::new(message)));
             }
         }
+        self.events.push(Event::HistoryRead {
+            channel,
+            newest: newest_stored,
+        });
         for (id, device, gossip, server_time) in heads {
             self.heard(channel, id, device, gossip, server_time);
         }

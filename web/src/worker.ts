@@ -704,6 +704,7 @@ type EngineEvent =
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
+  | { type: "historyRead"; channel: number; newest: number | null }
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }

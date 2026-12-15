@@ -17,7 +17,14 @@ use crate::permissions::Permissions;
 pub const MAX_BOTS: usize = 50;
 /// The most commands one card lists.
 pub const MAX_COMMANDS: usize = 25;
-const MAX_BOT_NAME: usize = 32;
+/// The longest bot name, in characters.
+pub const MAX_BOT_NAME: usize = 32;
+
+/// Whether a card may carry `name`: 1 to [`MAX_BOT_NAME`] characters, none
+/// of them control characters.
+pub fn valid_bot_name(name: &str) -> bool {
+    check_text(name, 1, MAX_BOT_NAME, "bot name").is_ok()
+}
 const MAX_COMMAND_NAME: usize = 32;
 const MAX_COMMAND_DESCRIPTION: usize = 100;
 
@@ -58,7 +65,9 @@ pub fn open_card(signed: &Signed) -> Result<Card, EntryError> {
         .current_key()
         .verify(Purpose::BotCard, signed)
         .map_err(|_| EntryError::BadSignature)?;
-    check_text(&card.name, 1, MAX_BOT_NAME, "bot name")?;
+    if !valid_bot_name(&card.name) {
+        return Err(EntryError::Limit("bot name"));
+    }
     let command_key: [u8; 32] = card
         .command_key
         .as_slice()

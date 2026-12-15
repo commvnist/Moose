@@ -1844,7 +1844,8 @@ fn previews_of(list: &Value) -> Result<Vec<pb::LinkPreview>, JsError> {
 }
 
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
-/// "changed"}`, `{type: "ready", channel}`, `{type: "message", channel, id,
+/// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
+/// newest}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
 /// channel, message}` or `{type: "notice", notice: "hidingChanges" |
 /// "invalidState" | "equivocated" | "trust", channel?, id?, identity?,
@@ -1854,6 +1855,9 @@ fn event_json(event: &Event) -> Value {
         Event::SignedIn { member } => json!({"type": "signedIn", "member": member}),
         Event::CommunityChanged => json!({"type": "changed"}),
         Event::ChannelReady { channel } => json!({"type": "ready", "channel": channel}),
+        Event::HistoryRead { channel, newest } => {
+            json!({"type": "historyRead", "channel": channel, "newest": newest})
+        }
         Event::Message(m) => json!({
             "type": "message",
             "channel": m.channel,

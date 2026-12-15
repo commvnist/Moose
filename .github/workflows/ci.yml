@@ -99,6 +99,9 @@ jobs:
       - run: cargo install --locked wasm-bindgen-cli --version 0.2.130
       - run: sudo apt-get install -y postgresql-client
       - run: npm ci --ignore-scripts
+      - name: Bot package tests
+        working-directory: sdk/bot
+        run: npm test
       - run: npx playwright install --with-deps chromium
       # The browser tests' calls go through the LiveKit server the
       # deployment uses.

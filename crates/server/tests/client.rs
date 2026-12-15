@@ -12,6 +12,7 @@ use common::*;
 use comvoip_client::{
     Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust, rich,
 };
+use tokio::sync::mpsc;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -6733,4 +6734,504 @@ async fn a_bot_sending_fast_is_slowed_and_loses_nothing() {
     let sent = stored_messages(&server, general).await - before;
     assert!(sent <= 12, "{sent} stored in the first second");
     alongside(&mut bot_peer, owner_peer.text(general, "t14")).await;
+}
+
+// -- The bot runner ------------------------------------------------------------
+
+/// A forward receiver: answers 204 to each POST and hands on its
+/// signature header and body.
+async fn forward_receiver() -> (String, mpsc::UnboundedReceiver<(String, String)>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let (head, body) = loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&seen).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                }
+            };
+            let signature = head
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with("x-comvoip-signature:")
+                        .then(|| l.split_once(':').unwrap().1.trim().to_owned())
+                })
+                .unwrap_or_default();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tx.send((signature, body));
+        }
+    });
+    (url, rx)
+}
+
+/// The next of `incoming` that `pick` accepts; fails after 20 s.
+async fn heard(
+    incoming: &mut mpsc::UnboundedReceiver<comvoip_bot::Incoming>,
+    mut pick: impl FnMut(&comvoip_bot::Incoming) -> bool,
+) -> comvoip_bot::Incoming {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let event = incoming.recv().await.expect("the bot runs");
+            if pick(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("heard within 20 s")
+}
+
+#[tokio::test]
+async fn the_bot_runner_answers_a_command_and_forwards_it_signed() {
+    use comvoip_bot::{Config, Incoming, Outgoing, State};
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let dir = std::env::temp_dir().join(format!(
+        "comvoip-bot-{}",
+        comvoip_server::random_bytes::<8>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ));
+    let mut state = State::init(&dir, "Weather").unwrap();
+    state
+        .set_commands(vec![("weather".into(), "Today's forecast".into())])
+        .unwrap();
+    let card = {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(state.card())
+            .unwrap();
+        Signed::decode(bytes.as_slice()).unwrap()
+    };
+    let forward_key = state.forward_secret();
+    let (forward, mut forwarded) = forward_receiver().await;
+    let config = Config {
+        server: DOMAIN.into(),
+        gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
+        forward: Some(forward),
+    };
+    let (incoming_tx, mut incoming) = mpsc::unbounded_channel();
+    let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+    let runner = {
+        let dir = dir.clone();
+        tokio::spawn(async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await })
+    };
+    heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        grants: vec![pb::ChannelGrant {
+            channel: general,
+            permissions: P::VIEW_CHANNEL.union(P::SEND_MESSAGES).0,
+        }],
+    });
+    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    owner_peer.engine.send_command(
+        general,
+        &state.identity(),
+        "weather",
+        "paris",
+        owner_peer.clock(),
+    );
+    let command = alongside(
+        &mut owner_peer,
+        heard(&mut incoming, |e| matches!(e, Incoming::Command { .. })),
+    )
+    .await;
+    let Incoming::Command {
+        channel,
+        name,
+        args,
+        channel_name,
+        ..
+    } = &command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (
+            *channel,
+            name.as_str(),
+            args.as_str(),
+            channel_name.as_str()
+        ),
+        (general, "weather", "paris", "general")
+    );
+    outgoing
+        .send(Outgoing::Send {
+            channel: general,
+            text: "Sunny in paris".into(),
+        })
+        .unwrap();
+    owner_peer.text(general, "Sunny in paris").await;
+    // The command was forwarded, signed with the forward secret.
+    let (signature, body) = tokio::time::timeout(Duration::from_secs(10), forwarded.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(
+        &(0..32)
+            .map(|i| u8::from_str_radix(&forward_key[2 * i..2 * i + 2], 16).unwrap())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    mac.update(body.as_bytes());
+    let expected: String = mac
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(signature, format!("sha256={expected}"));
+    // The published field names, as bots in other languages read them.
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (
+            &body["type"],
+            &body["channel"],
+            &body["channelName"],
+            &body["name"],
+            &body["args"]
+        ),
+        (
+            &"command".into(),
+            &general.into(),
+            &"general".into(),
+            &"weather".into(),
+            &"paris".into()
+        )
+    );
+    // Closing the sends ends the run, with the state saved.
+    drop(outgoing);
+    tokio::time::timeout(Duration::from_secs(10), runner)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(State::load(&dir).is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join(comvoip_bot::STATE_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "the state file is readable by others");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_bot_killed_at_any_moment_reads_on_after_a_restart() {
+    use comvoip_bot::{Config, Incoming, State};
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let dir = std::env::temp_dir().join(format!(
+        "comvoip-bot-{}",
+        comvoip_server::random_bytes::<8>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ));
+    let state = State::init(&dir, "Weather").unwrap();
+    let card = {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(state.card())
+            .unwrap();
+        Signed::decode(bytes.as_slice()).unwrap()
+    };
+    let config = Config {
+        server: DOMAIN.into(),
+        gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
+        forward: None,
+    };
+    let start = |dir: std::path::PathBuf, config: Config| {
+        let (incoming_tx, incoming) = mpsc::unbounded_channel();
+        let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+        let task =
+            tokio::spawn(
+                async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await },
+            );
+        (task, incoming, outgoing)
+    };
+    let (task, mut incoming, _outgoing) = start(dir.clone(), config.clone());
+    heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        grants: vec![pb::ChannelGrant {
+            channel: general,
+            permissions: P::VIEW_CHANNEL.union(P::SEND_MESSAGES).0,
+        }],
+    });
+    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    owner_peer
+        .engine
+        .send_text(general, "one", owner_peer.clock());
+    alongside(
+        &mut owner_peer,
+        heard(
+            &mut incoming,
+            |e| matches!(e, Incoming::Message { text, .. } if text == "one"),
+        ),
+    )
+    .await;
+    // Stopped with no chance to save, as a kill would.
+    task.abort();
+    let _ = task.await;
+    // Said while the bot is stopped, so it reaches the bot only as history.
+    let before = stored_messages(&server, general).await;
+    owner_peer
+        .engine
+        .send_text(general, "two", owner_peer.clock());
+    while stored_messages(&server, general).await == before {
+        owner_peer.run_for(Duration::from_millis(100)).await;
+    }
+    let (task, mut incoming, outgoing) = start(dir.clone(), config);
+    let mut texts = Vec::new();
+    alongside(
+        &mut owner_peer,
+        heard(&mut incoming, |e| match e {
+            Incoming::Message { text, .. } => {
+                texts.push(text.clone());
+                text == "two"
+            }
+            _ => false,
+        }),
+    )
+    .await;
+    // Handed on once: "one" went before the stop.
+    assert_eq!(texts, ["two"]);
+    drop(outgoing);
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A bot set up in a folder of its own, with the card an admin adds it by.
+fn fresh_bot() -> (std::path::PathBuf, comvoip_bot::State, Signed) {
+    let dir = std::env::temp_dir().join(format!(
+        "comvoip-bot-{}",
+        comvoip_server::random_bytes::<8>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ));
+    let state = comvoip_bot::State::init(&dir, "Weather").unwrap();
+    let card = {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(state.card())
+            .unwrap();
+        Signed::decode(bytes.as_slice()).unwrap()
+    };
+    (dir, state, card)
+}
+
+/// Runs the bot in `dir` against `server`.
+fn bot_runner(
+    server: &TestServer,
+    dir: &std::path::Path,
+) -> (
+    tokio::task::JoinHandle<Result<(), comvoip_bot::BotError>>,
+    mpsc::UnboundedReceiver<comvoip_bot::Incoming>,
+    mpsc::UnboundedSender<comvoip_bot::Outgoing>,
+) {
+    let config = comvoip_bot::Config {
+        server: DOMAIN.into(),
+        gateway: Some(format!("ws://{}/v1/gateway", server.addr)),
+        forward: None,
+    };
+    let (incoming_tx, incoming) = mpsc::unbounded_channel();
+    let (outgoing, outgoing_rx) = mpsc::unbounded_channel();
+    let dir = dir.to_owned();
+    let task =
+        tokio::spawn(async move { comvoip_bot::run(&dir, config, incoming_tx, outgoing_rx).await });
+    (task, incoming, outgoing)
+}
+
+/// Sends `text` in `channel` and waits until the server has stored it.
+async fn stored(server: &TestServer, peer: &mut Peer, channel: u64, text: &str) {
+    let before = stored_messages(server, channel).await;
+    peer.engine.send_text(channel, text, peer.clock());
+    while stored_messages(server, channel).await == before {
+        peer.run_for(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_bot_hands_on_nothing_said_before_it_could_read_a_channel() {
+    use comvoip_bot::Incoming;
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    for text in ["a", "b", "c"] {
+        stored(&server, &mut owner_peer, general, text).await;
+    }
+    let (dir, _state, card) = fresh_bot();
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        grants: vec![pb::ChannelGrant {
+            channel: general,
+            permissions: P::VIEW_CHANNEL
+                .union(P::SEND_MESSAGES)
+                .union(P::READ_MESSAGE_HISTORY)
+                .0,
+        }],
+    });
+    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    // Time to join and read the channel's history, which holds "a" to "c".
+    owner_peer.run_for(Duration::from_secs(2)).await;
+    owner_peer
+        .engine
+        .send_text(general, "d", owner_peer.clock());
+    let mut texts = Vec::new();
+    alongside(
+        &mut owner_peer,
+        heard(&mut incoming, |e| match e {
+            Incoming::Message { text, .. } => {
+                texts.push(text.clone());
+                text == "d"
+            }
+            _ => false,
+        }),
+    )
+    .await;
+    drop(outgoing);
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(texts, ["d"]);
+}
+
+#[tokio::test]
+async fn a_restarted_bot_hands_on_what_was_said_while_it_was_stopped_though_more_follows_at_once() {
+    use comvoip_bot::Incoming;
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let (dir, _state, card) = fresh_bot();
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+    let add = Change::AddBot(pb::AddBot {
+        card: Some(card),
+        grants: vec![pb::ChannelGrant {
+            channel: general,
+            permissions: P::VIEW_CHANNEL.union(P::SEND_MESSAGES).0,
+        }],
+    });
+    assert!(owner_peer.engine.change(add, owner_peer.clock()));
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    owner_peer
+        .engine
+        .send_text(general, "one", owner_peer.clock());
+    alongside(
+        &mut owner_peer,
+        heard(
+            &mut incoming,
+            |e| matches!(e, Incoming::Message { text, .. } if text == "one"),
+        ),
+    )
+    .await;
+    drop(outgoing);
+    let _ = task.await;
+    stored(&server, &mut owner_peer, general, "two").await;
+    // Said as the bot starts, so it arrives live before the history page.
+    let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+    owner_peer
+        .engine
+        .send_text(general, "three", owner_peer.clock());
+    let mut texts = Vec::new();
+    alongside(
+        &mut owner_peer,
+        heard(&mut incoming, |e| {
+            if let Incoming::Message { text, .. } = e {
+                texts.push(text.clone());
+            }
+            texts.contains(&"two".to_owned()) && texts.contains(&"three".to_owned())
+        }),
+    )
+    .await;
+    drop(outgoing);
+    let _ = task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+    texts.sort();
+    assert_eq!(texts, ["three", "two"]);
+}
+
+#[tokio::test]
+async fn a_bot_stopped_before_it_handed_on_anything_hands_on_what_was_said_meanwhile() {
+    use comvoip_bot::Incoming;
+    use comvoip_core::permissions::Permissions as P;
+    // With history, its first read opens "a" to "c"; without, it opens
+    // nothing. Either way that read only marks where the bot starts.
+    for history in [true, false] {
+        let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+        for text in ["a", "b", "c"] {
+            stored(&server, &mut owner_peer, general, text).await;
+        }
+        let (dir, _state, card) = fresh_bot();
+        let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+        heard(&mut incoming, |e| matches!(e, Incoming::Ready { .. })).await;
+        let mut permissions = P::VIEW_CHANNEL.union(P::SEND_MESSAGES);
+        if history {
+            permissions = permissions.union(P::READ_MESSAGE_HISTORY);
+        }
+        let add = Change::AddBot(pb::AddBot {
+            card: Some(card),
+            grants: vec![pb::ChannelGrant {
+                channel: general,
+                permissions: permissions.0,
+            }],
+        });
+        assert!(owner_peer.engine.change(add, owner_peer.clock()));
+        // Time to join and read the channel's history.
+        alongside(&mut owner_peer, async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        })
+        .await;
+        drop(outgoing);
+        let _ = task.await;
+        stored(&server, &mut owner_peer, general, "d").await;
+        let (task, mut incoming, outgoing) = bot_runner(&server, &dir);
+        let mut texts = Vec::new();
+        alongside(
+            &mut owner_peer,
+            heard(&mut incoming, |e| match e {
+                Incoming::Message { text, .. } => {
+                    texts.push(text.clone());
+                    text == "d"
+                }
+                _ => false,
+            }),
+        )
+        .await;
+        drop(outgoing);
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(texts, ["d"], "history granted: {history}");
+    }
 }
