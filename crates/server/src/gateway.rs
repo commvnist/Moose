@@ -342,7 +342,9 @@ pub async fn upgrade(
             .into_response();
     };
     let Some(allowance) = app.allowances.of(&peer) else {
-        tracing::error!(%peer, "gateway connection has no read allowance: serve the router with comvoip_server::serve");
+        tracing::error!(
+            "gateway connection has no read allowance: serve the router with comvoip_server::serve"
+        );
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     // From here, before the socket is handed over, so bytes sent right
