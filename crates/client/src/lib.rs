@@ -720,6 +720,9 @@ struct Channel {
     ready: bool,
     /// Message ids already shown.
     seen: BTreeSet<u64>,
+    /// The ids of the texts opened ([`Opened::id`]), so one the server
+    /// stores or sends again under another id is shown once.
+    opened: BTreeSet<[u8; 32]>,
 }
 
 pub struct Engine {
@@ -5067,10 +5070,21 @@ impl Engine {
             // ordered after it has since moved this device on.
             Err(EncryptionError::StaleEpoch(_)) => group.open(&m.envelope).map_err(|_| false),
             Err(_) => Err(false),
-        };
+        }
+        // Sealed in another channel of the same group: the server moved it.
+        .and_then(|opened| {
+            if opened.channel == channel {
+                Ok(opened)
+            } else {
+                Err(false)
+            }
+        });
         match opened {
             Ok(opened) => {
                 ch.seen.insert(m.id);
+                if !ch.opened.insert(opened.id) {
+                    return;
+                }
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
@@ -5214,7 +5228,9 @@ impl Engine {
             if m.control {
                 // A request made while no reader was online waits here
                 // for one to come.
-                if let Ok(o) = group.open(&m.envelope) {
+                if let Ok(o) = group.open(&m.envelope)
+                    && o.channel == channel
+                {
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(r)) => {
                             if self.now.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH {
@@ -5233,6 +5249,9 @@ impl Engine {
                 continue;
             }
             let o = match group.open(&m.envelope) {
+                // Sealed in another channel of the same group: the server
+                // moved it.
+                Ok(o) if o.channel != channel => continue,
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
@@ -5248,6 +5267,9 @@ impl Engine {
                 Err(_) => continue,
             };
             ch.seen.insert(m.id);
+            if !ch.opened.insert(o.id) {
+                continue;
+            }
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }

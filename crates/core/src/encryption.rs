@@ -1416,7 +1416,10 @@ pub struct Opened {
     pub sent_at: u64,
     pub content: pb::Content,
     pub gossip: Option<Signed>,
-    /// SHA-256 of the envelope: the message's id.
+    /// SHA-256 of the signed body: the message's id. Only the sender can
+    /// make another (the body holds a random nonce), so a copy relayed
+    /// again in a new envelope, or with the envelope's framing changed,
+    /// keeps it.
     pub id: [u8; 32],
 }
 
@@ -1764,7 +1767,6 @@ impl Group {
     /// Opens a stored message sealed at any epoch this device holds the key
     /// of, as history.
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
-        let id: [u8; 32] = Sha256::digest(envelope).into();
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
         let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
             .map(u64::from_be_bytes)
@@ -1795,6 +1797,7 @@ impl Group {
             .ok_or(EncryptionError::Malformed)?;
         let (identity, device) = certificate_owner(&certificate)?;
         let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
+        let id: [u8; 32] = Sha256::digest(&signed.body).into();
         let body = device
             .verify(Purpose::Message, &signed)
             .map_err(|_| EncryptionError::BadMessage)?;

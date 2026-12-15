@@ -119,6 +119,12 @@ struct Double {
     /// The texts and log entries the home relays from the hub arrive
     /// altered, as a home that tampers with them would pass them on.
     alter_relayed: bool,
+    /// Live messages in the first channel arrive labelled as the second's.
+    relabel: Option<(u64, u64)>,
+    /// Live texts, as the server sent them.
+    captured: std::cell::RefCell<Vec<pb::StoredMessage>>,
+    /// Stored messages added to every page of history.
+    page_extra: Vec<pb::StoredMessage>,
 }
 
 impl Double {
@@ -139,7 +145,17 @@ impl Double {
                 pb::event::Event::EntryAppended(entry) if hidden(entry) => return None,
                 pb::event::Event::EntryAppended(_) if self.drop_entry_events => return None,
                 pb::event::Event::Message(m) if self.drop_control && m.control => return None,
-                pb::event::Event::Message(m) => m.server_time -= self.backdate_s,
+                pb::event::Event::Message(m) => {
+                    if !m.control {
+                        self.captured.borrow_mut().push(m.clone());
+                    }
+                    m.server_time -= self.backdate_s;
+                    if let Some((from, to)) = self.relabel
+                        && m.channel == from
+                    {
+                        m.channel = to;
+                    }
+                }
                 _ => {}
             },
             Some(Frame::Response(pb::Response {
@@ -162,6 +178,9 @@ impl Double {
                 }
                 Reply::Messages(page) if self.drop_control => {
                     page.messages.retain(|m| !m.control);
+                }
+                Reply::Messages(page) if !self.page_extra.is_empty() => {
+                    page.messages.extend(self.page_extra.iter().cloned());
                 }
                 _ => {}
             },
@@ -5477,4 +5496,82 @@ async fn round_trips_favouring_another_server_for_a_day_move_the_conversation_th
         panic!("the last entry is {entry:?}");
     };
     assert_eq!(m.reason, pb::MoveReason::Placement as i32);
+}
+
+#[tokio::test]
+async fn a_text_the_server_moves_to_another_channel_or_sends_again_is_shown_once_where_sealed() {
+    let (server, _owner, mut owner_peer, general, random) = set_up_shared().await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer.ready(random).await;
+    })
+    .await;
+    let shown = |peer: &Peer, body: &str| -> Vec<u64> {
+        peer.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Message(m) if m.text == body => Some(m.channel),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Live, moved from #random to #general, which share a group.
+    bob_peer.double.relabel = Some((random, general));
+    owner_peer.send(random, "moved").await;
+    bob_peer.run_for(Duration::from_secs(2)).await;
+    assert_eq!(shown(&bob_peer, "moved"), Vec::<u64>::new());
+    bob_peer.double.relabel = None;
+
+    // Live, sent again under another id.
+    owner_peer.send(random, "once").await;
+    bob_peer.text(random, "once").await;
+    let stored = bob_peer
+        .double
+        .captured
+        .borrow()
+        .iter()
+        .find(|m| m.channel == random)
+        .cloned()
+        .unwrap();
+    // An unknown field added to the envelope's framing, outside its
+    // encryption, makes it other bytes.
+    let reframed = |envelope: &mut Vec<u8>| envelope.extend_from_slice(&[0x78, 0x01]);
+    let mut again = bob_peer.double.captured.borrow().last().cloned().unwrap();
+    again.id += 1_000_000;
+    reframed(&mut again.envelope);
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event {
+            event: Some(pb::event::Event::Message(again.clone())),
+        })),
+        space: 0,
+    };
+    bob_peer
+        .engine
+        .receive(&frame.encode_to_vec(), now_ms())
+        .unwrap();
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    assert_eq!(shown(&bob_peer, "once"), Vec::<u64>::new());
+
+    // In history, as a restored engine loads it again: every page
+    // carries "moved" under another id, so #general's page holds it as
+    // #general's, and #random's twice.
+    let mut moved = stored;
+    moved.id += 2_000_000;
+    reframed(&mut moved.envelope);
+    let double = Double {
+        page_extra: vec![moved],
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, 0, double).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.text(random, "moved").await;
+        bob_peer.text(random, "once").await;
+    })
+    .await;
+    bob_peer.run_for(Duration::from_secs(2)).await;
+    assert_eq!(shown(&bob_peer, "moved"), Vec::<u64>::new());
+    assert_eq!(shown(&bob_peer, "once"), Vec::<u64>::new());
 }
