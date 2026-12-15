@@ -83,6 +83,10 @@ export interface VerifiedEntry {
   identity: string;
   addedAt: number;
   removedAt?: number;
+  /// Set when a log moved this key to another: the key it moved to. The
+  /// mark no longer counts, but every device of the account learns from it
+  /// that the change was a verified person's, whichever device saw it first.
+  changedTo?: string | null;
 }
 
 /// A friend's or a verified person's identity key that a log moved to

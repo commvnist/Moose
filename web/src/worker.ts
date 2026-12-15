@@ -2339,14 +2339,22 @@ function memberName(view: View | null, ...identities: string[]): string | null {
 }
 
 function isVerified(identity: string): boolean {
-  return present(saved?.verified ?? []).some((v) => v.identity === identity);
+  return present(saved?.verified ?? []).some((v) => v.identity === identity && !v.changedTo);
+}
+
+/// Whether `old` was verified until a log moved it to `next`, as any
+/// device of the account recorded.
+function verifiedUntil(old: string, next: string): boolean {
+  return present(saved?.verified ?? []).some((v) => v.identity === old && v.changedTo === next);
 }
 
 /// Marks `identity` verified or not, on every device of the account.
 function setVerified(identity: string, verified: boolean) {
   if (!saved) return;
+  // A new check clears what an earlier key change recorded.
+  const extra = verified ? JSON.stringify({ changedTo: null }) : "{}";
   saved.verified = JSON.parse(
-    mark_entry(JSON.stringify(saved.verified), "identity", identity, verified, Date.now(), "{}"),
+    mark_entry(JSON.stringify(saved.verified), "identity", identity, verified, Date.now(), extra),
   ) as VerifiedEntry[];
   // Checking the number again settles any notice that it changed.
   if (verified) for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
@@ -2361,16 +2369,16 @@ function setVerified(identity: string, verified: boolean) {
 /// For someone verified, sending in their direct conversation waits until
 /// the notice is acknowledged. Each change is noted once: every log the
 /// person shares reports it, and an acknowledged notice is kept, hidden,
-/// a while for that. A device signed in after the change finds the mark
-/// already dropped (the vault holds it), so an old change holds nothing
-/// there.
+/// a while for that. The mark is not removed but records the key it moved
+/// to, so another device of the account that hears of the change after
+/// the vault told it holds the conversation too.
 function noteKeyChange(old: string, next: string, name: string | null) {
   if (!saved || old === me?.identity) return;
   const now = Date.now();
   saved.keyNotices = saved.keyNotices.filter((n) => !n.seen || now - n.at < FOLLOW_FOR_MS);
   if (saved.keyNotices.some((n) => n.next === next)) return;
   const friend = present(saved.friends).find((f) => f.identity === old);
-  const verified = isVerified(old);
+  const verified = isVerified(old) || verifiedUntil(old, next);
   // A change in a row with one not yet acknowledged replaces it.
   const earlier = saved.keyNotices.find((n) => n.next === old && !n.seen);
   if (!friend && !verified && !earlier) return;
@@ -2384,7 +2392,12 @@ function noteKeyChange(old: string, next: string, name: string | null) {
       hold: verified || earlier?.hold === true,
     },
   ];
-  if (verified) setVerified(old, false);
+  if (verified && !verifiedUntil(old, next)) {
+    saved.verified = JSON.parse(
+      mark_entry(JSON.stringify(saved.verified), "identity", old, true, now, JSON.stringify({ changedTo: next })),
+    ) as VerifiedEntry[];
+    void syncVault("verified");
+  }
   void persist();
   push();
 }
@@ -2408,7 +2421,9 @@ function shownChange(n: Saved["keyNotices"][number]): KeyChange {
 function contacts(): Contacts {
   if (!saved) return { verified: [], changed: [] };
   return {
-    verified: present(saved.verified).map((v) => hexOf(v.identity)),
+    verified: present(saved.verified)
+      .filter((v) => !v.changedTo)
+      .map((v) => hexOf(v.identity)),
     changed: unseen().map(shownChange),
   };
 }
