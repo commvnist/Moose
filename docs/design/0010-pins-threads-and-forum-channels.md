@@ -63,6 +63,7 @@ Thread replies, forum posts and pin lists are ordinary sealed messages of the ch
 - Messages kept on the device (`comvoip-history`) also keep their sealed `thread`, `thread_hash` and `title` and the SHA-256 of their envelope, which the engine's message event carries. A kept message is shown where its kept thread places it, and a kept root or pinned message is checked against its kept hash.
 - A reply count is the larger of the server's count from a page of history and the replies seen since.
 - In a forum channel a top-level message's title is its post title; one without a title is listed under its text's first line. A title elsewhere is ignored.
+- Moderation tools apply to threads and forums as to the channel: slow mode counts every text a member sends in the channel, a forum post or a reply in a thread included, and pin lists don't count; automod judges a forum post's title and body each on its own, and a post held by either is shown hidden (its title too) to members who may not show it; a report carries a post's title, and any text, a reply included, can be reported, a pin list not.
 
 ### Stored data
 

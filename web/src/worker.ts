@@ -1304,7 +1304,7 @@ async function search(where: string, k: Keeper | null | undefined, query: string
   const session = k?.session;
   return {
     ...found,
-    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, "", h.text)),
+    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
   };
 }
 
