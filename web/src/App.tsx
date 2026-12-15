@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -30,6 +31,7 @@ import {
   type Community,
 } from "./Manage";
 import {
+  ChevronLeftIcon,
   CloseIcon,
   CopyIcon,
   DownloadIcon,
@@ -1227,6 +1229,9 @@ function Chat({ screen }: { screen: Screen }) {
   );
   const firstText = groups.flatMap((g) => g.channels).find((c) => c.kind === "text");
   const [selected, setSelected] = useState<number | null>(null);
+  // On a screen with room for one pane, which one shows (see `.app[data-pane]`).
+  const [pane, setPane] = useState<Pane>("main");
+  const paneApp = usePaneFocus(pane);
   const channel =
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
@@ -1277,7 +1282,7 @@ function Chat({ screen }: { screen: Screen }) {
   const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
   const close = () => setOpen(null);
   return (
-    <div className="app">
+    <div className="app" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
         <header className="community">
           <h2>{community.name}</h2>
@@ -1353,7 +1358,10 @@ function Chat({ screen }: { screen: Screen }) {
                     {c.kind === "text" ? (
                       <button
                         className={c.id === channel?.id ? "channel active" : "channel"}
-                        onClick={() => setSelected(c.id)}
+                        onClick={() => {
+                          setSelected(c.id);
+                          setPane("main");
+                        }}
                         aria-current={c.id === channel?.id ? "page" : undefined}
                       >
                         <span className="sigil" aria-hidden="true">
@@ -1384,6 +1392,7 @@ function Chat({ screen }: { screen: Screen }) {
         <Me screen={screen} members={members} />
       </aside>
       <main className="conversation">
+        <OnePaneCallBar />
         <CallVideos where={screen.host} members={members} />
         {screen.connection !== "online" && (
           <div className="banner" role="status">
@@ -1406,9 +1415,12 @@ function Chat({ screen }: { screen: Screen }) {
             where={screen.host}
             members={members}
             onMembers={() => setOpen({ dialog: "members" })}
+            onBack={() => setPane("list")}
+            backLabel="Channels"
           />
         ) : (
           <div className="empty">
+            <BackButton label="Channels" onClick={() => setPane("list")} />
             No text channels you can see yet.
             {screen.notice && (
               <p className="notice" role="alert">
@@ -1759,6 +1771,55 @@ function VideoTrack({ track, mirrored }: { track: MediaStreamTrack; mirrored: bo
     };
   }, [track]);
   return <video ref={ref} autoPlay playsInline muted className={mirrored ? "mirrored" : undefined} />;
+}
+
+/// Which pane shows where the screen has room for one: the list of
+/// channels or conversations, or what is open.
+type Pane = "list" | "main";
+
+/// Keeps focus in view as one pane replaces the other (on a phone): the
+/// control that switched them is hidden with its pane, so focus moves to
+/// the heading of what opened, or to the current item of the list. Returns
+/// the ref for the `.app` element.
+function usePaneFocus(pane: Pane) {
+  const app = useRef<HTMLDivElement>(null);
+  const shown = useRef(pane);
+  useEffect(() => {
+    if (shown.current === pane) return;
+    shown.current = pane;
+    const focused = document.activeElement as HTMLElement | null;
+    if (focused && focused !== document.body && focused.offsetParent !== null) return;
+    const target =
+      pane === "main"
+        ? app.current?.querySelector<HTMLElement>(".conversation h2")
+        : (app.current?.querySelector<HTMLElement>('.sidebar [aria-current="page"]') ??
+          app.current?.querySelector<HTMLElement>(".sidebar button"));
+    if (!target) return;
+    if (target.tagName === "H2") target.tabIndex = -1;
+    target.focus();
+  }, [pane]);
+  return app;
+}
+
+/// Goes back to the list, where the screen has room for one pane only.
+function BackButton({ label, onClick }: { label: string; onClick: () => void }) {
+  return (
+    <button type="button" className="icon-button back one-pane-only" onClick={onClick} aria-label={label} title={label}>
+      <ChevronLeftIcon size={20} />
+    </button>
+  );
+}
+
+/// The call's controls above what is open, where the screen has room for
+/// one pane and so hides the list that holds them otherwise.
+function OnePaneCallBar() {
+  const { call, error } = useCall();
+  if (!call && !error) return null;
+  return (
+    <div className="one-pane-only pane-call">
+      <CallBar />
+    </div>
+  );
 }
 
 /// The call this device is in, wherever it is: mute, deafen and leave.
@@ -2268,17 +2329,25 @@ function sameDay(a: number, b: number): boolean {
   return new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
 }
 
+// Made once: a formatter costs far more to make than to use, and a long
+// conversation formats two times per message.
+const FULL = new Intl.DateTimeFormat(undefined, { dateStyle: "full", timeStyle: "short" });
+const CLOCK = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const DATED = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
 function full(seconds: number): string {
-  return new Date(seconds * 1000).toLocaleString([], { dateStyle: "full", timeStyle: "short" });
+  return FULL.format(seconds * 1000);
 }
 
+/// The time of day alone.
+function clock(seconds: number): string {
+  return CLOCK.format(seconds * 1000);
+}
+
+/// The time of day, with the date unless it is today.
 function time(seconds: number): string {
   const date = new Date(seconds * 1000);
-  const today = new Date();
-  const sameDay = date.toDateString() === today.toDateString();
-  return sameDay
-    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-    : date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  return date.toDateString() === new Date().toDateString() ? CLOCK.format(date) : DATED.format(date);
 }
 
 function Conversation({
@@ -2291,6 +2360,8 @@ function Conversation({
   title,
   call,
   readOnly = null,
+  onBack,
+  backLabel,
 }: {
   channel: Channel;
   screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "earlier" | "banner" | "notice">;
@@ -2307,6 +2378,9 @@ function Conversation({
   /// Its server is gone, or can't be reached (its history is read from a
   /// copy), or another conversation replaced it: nothing can be sent.
   readOnly?: "gone" | "reading" | "replaced" | null;
+  /// Goes back to the list of channels or conversations, named `backLabel`.
+  onBack: () => void;
+  backLabel: string;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -2401,6 +2475,7 @@ function Conversation({
   return (
     <>
       <header className="channel-header">
+        <BackButton label={backLabel} onClick={onBack} />
         <h2>
           {!title && (
             <span className="sigil" aria-hidden="true">
@@ -2446,26 +2521,12 @@ function Conversation({
               : "Setting up encryption for this conversation…"}
           </div>
         )}
-        {messages.map((m, i) => {
-          const previous = messages[i - 1];
-          const newDay = !previous || !sameDay(previous.serverTime, m.serverTime);
-          return (
-            <Fragment key={m.id}>
-              {newDay && (
-                <div className="day-divider" role="separator" aria-label={day(m.serverTime)}>
-                  <span aria-hidden="true">{day(m.serverTime)}</span>
-                </div>
-              )}
-              <MessageRow
-                message={m}
-                previous={newDay ? undefined : previous}
-                members={members}
-                where={where}
-                onDelete={channel.canManageMessages ? () => deleteMessage(m, label(members.get(m.sender))) : undefined}
-              />
-            </Fragment>
-          );
-        })}
+        <MessageList
+          messages={messages}
+          members={members}
+          where={where}
+          canDelete={channel.canManageMessages}
+        />
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
             <div className="body">
@@ -2594,35 +2655,100 @@ function deleteMessage(m: ChatMessage, sender: string) {
   void act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
 }
 
-function MessageRow({
-  message,
-  previous,
+/// A channel's messages. Kept apart from the composer, so typing a
+/// message re-renders none of them.
+const MessageList = memo(function MessageList({
+  messages,
   members,
   where,
-  onDelete,
+  canDelete,
 }: {
-  message: ChatMessage;
-  previous: ChatMessage | undefined;
+  messages: ChatMessage[];
   members: Map<string, Member>;
   where: string;
-  onDelete?: () => void;
+  canDelete: boolean;
 }) {
-  const sender = members.get(message.sender);
-  const grouped =
-    previous && previous.sender === message.sender && message.serverTime - previous.serverTime < 300;
+  // Rows compare it, so a time shown without its date gains one at midnight.
+  const today = new Date().toDateString();
+  return messages.map((m, i) => {
+    const previous = messages[i - 1];
+    const newDay = !previous || !sameDay(previous.serverTime, m.serverTime);
+    const grouped =
+      !newDay && previous.sender === m.sender && m.serverTime - previous.serverTime < 300;
+    return (
+      <Fragment key={m.id}>
+        {newDay && (
+          <div className="day-divider" role="separator" aria-label={day(m.serverTime)}>
+            <span aria-hidden="true">{day(m.serverTime)}</span>
+          </div>
+        )}
+        <MessageRow
+          message={m}
+          name={label(members.get(m.sender))}
+          grouped={grouped}
+          today={today}
+          where={where}
+          canDelete={canDelete}
+        />
+      </Fragment>
+    );
+  });
+});
+
+/// Whether two renderings of a message row would differ. The worker sends
+/// every message afresh with each update, so rows compare what they show
+/// rather than which object they were given.
+function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
+  const x = a.message;
+  const y = b.message;
+  return (
+    a.name === b.name &&
+    a.grouped === b.grouped &&
+    a.today === b.today &&
+    a.where === b.where &&
+    a.canDelete === b.canDelete &&
+    x.id === y.id &&
+    x.channel === y.channel &&
+    x.sender === y.sender &&
+    x.serverTime === y.serverTime &&
+    x.text === y.text &&
+    x.invalidState === y.invalidState &&
+    x.attachments.length === y.attachments.length &&
+    x.attachments.every((f, i) => {
+      const g = y.attachments[i];
+      return f.blob === g.blob && f.name === g.name && f.type === g.type && f.size === g.size;
+    })
+  );
+}
+
+interface MessageRowProps {
+  message: ChatMessage;
+  /// The sender's name as shown.
+  name: string;
+  /// Follows a message from the same sender within five minutes, so shows
+  /// no name or avatar of its own.
+  grouped: boolean;
+  /// The date of the render (`toDateString`); see `time`.
+  today: string;
+  where: string;
+  canDelete: boolean;
+}
+
+const MessageRow = memo(function MessageRow({ message, name, grouped, where, canDelete }: MessageRowProps) {
+  const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
   return (
     <div className={grouped ? "message grouped" : "message"}>
       {grouped ? (
         <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
-          {new Date(message.serverTime * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
+          {clock(message.serverTime)}
         </time>
       ) : (
-        <Avatar name={label(sender)} />
+        <Avatar name={name} />
       )}
       <div className="body">
         {!grouped && (
           <div className="meta">
-            <strong>{label(sender)}</strong>
+            <strong>{name}</strong>
             <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
               {time(message.serverTime)}
             </time>
@@ -2648,7 +2774,7 @@ function MessageRow({
       )}
     </div>
   );
-}
+}, sameRow);
 
 /// Where a file is: its message's place, and its place in the message.
 interface FileRef {
@@ -2828,8 +2954,19 @@ function alertSaved(where: string) {
 function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [grouping, setGrouping] = useState(false);
   const open = home.conversation;
+  const [pane, setPane] = useState<Pane>(open ? "main" : "list");
+  const paneApp = usePaneFocus(pane);
+  // A conversation opened from elsewhere (joining a call that rings) shows.
+  const openKey = open?.key;
+  useEffect(() => {
+    if (openKey) setPane("main");
+  }, [openKey]);
+  const show = (conversation: string) => {
+    setPane("main");
+    void client.request({ op: "home", conversation });
+  };
   return (
-    <div className="app home-view">
+    <div className="app home-view" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
         <header className="community">
           <h2>Home</h2>
@@ -2840,7 +2977,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
               <button
                 className={open ? "channel" : "channel active"}
                 aria-current={open ? undefined : "page"}
-                onClick={() => void client.request({ op: "home", conversation: "" })}
+                onClick={() => show("")}
               >
                 Friends
                 {home.requests.length > 0 && <span className="badge">{home.requests.length}</span>}
@@ -2868,7 +3005,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
                 <button
                   className={open?.key === c.key ? "channel active" : "channel"}
                   aria-current={open?.key === c.key ? "page" : undefined}
-                  onClick={() => void client.request({ op: "home", conversation: c.key })}
+                  onClick={() => show(c.key)}
                 >
                   <Avatar name={c.name} />
                   {/* Named by its content, not an aria-label, so the name
@@ -2900,6 +3037,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         <Account name={home.address.split("@")[0]} address={home.address} />
       </aside>
       <main className="conversation">
+        <OnePaneCallBar />
         <CallVideos
           where={open?.key ?? null}
           members={new Map((open?.view?.community?.members ?? []).map((m) => [m.id, m]))}
@@ -2939,9 +3077,10 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           <ConversationPane
             conversation={open}
             call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
+            onBack={() => setPane("list")}
           />
         ) : (
-          <Friends home={home} servers={screen.servers} />
+          <Friends home={home} servers={screen.servers} onBack={() => setPane("list")} />
         )}
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
@@ -2952,9 +3091,11 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
 function ConversationPane({
   conversation,
   call,
+  onBack,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   call: ConversationCall | null;
+  onBack: () => void;
 }) {
   const community = conversation.view?.community ?? null;
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
@@ -2963,6 +3104,7 @@ function ConversationPane({
   if (!community || !channel) {
     return (
       <Centered>
+        <BackButton label="Conversations" onClick={onBack} />
         <p className="muted">{conversation.connection === "online" ? "Setting up the conversation…" : "Connecting…"}</p>
         {conversation.notice && <p className="error">{conversation.notice}</p>}
       </Centered>
@@ -2983,11 +3125,13 @@ function ConversationPane({
       conversation={conversation.key}
       title={conversation.name}
       call={call}
+      onBack={onBack}
+      backLabel="Conversations"
     />
   );
 }
 
-function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) {
+function Friends({ home, servers, onBack }: { home: HomeScreen; servers: ServerTab[]; onBack: () => void }) {
   const [movingHome, setMovingHome] = useState(false);
   const [address, setAddress] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -3011,6 +3155,7 @@ function Friends({ home, servers }: { home: HomeScreen; servers: ServerTab[] }) 
   return (
     <div className="friends">
       <header className="channel-header">
+        <BackButton label="Conversations" onClick={onBack} />
         <h2>Friends</h2>
       </header>
       <div className="friends-body">

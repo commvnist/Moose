@@ -87,10 +87,13 @@ function serverListVersion(name: string): number {
   return Number(sql(`SELECT version FROM vault_items WHERE name = '${name}' AND item = 'servers'`).trim());
 }
 
+function box(page: Page) {
+  return page.getByRole("textbox", { name: "Message #general" });
+}
+
 async function send(page: Page, text: string) {
-  const box = page.getByRole("textbox", { name: "Message #general" });
-  await box.fill(text);
-  await box.press("Enter");
+  await box(page).fill(text);
+  await box(page).press("Enter");
 }
 
 /// Checks one of the app's screens against WCAG 2.2 A and AA with axe,
@@ -580,6 +583,40 @@ test.describe.serial("a community from its setup link", () => {
     const members = erin.getByRole("complementary", { name: "Members" });
     await expect(members.getByText("Ada")).toBeVisible();
     await expect(members.getByText("Erin")).toBeVisible();
+
+    // On a phone the channel list and the chat take turns at the screen.
+    const channels = erin.getByRole("navigation", { name: "Channels" });
+    await erin.setViewportSize({ width: 360, height: 740 });
+    await expect(channels).toBeHidden();
+    await expect(box(erin)).toBeInViewport();
+    await erin.getByRole("button", { name: "Channels" }).click();
+    await expect(log(erin)).toBeHidden();
+    await channels.getByRole("button", { name: "general", exact: true }).click();
+    await expect(channels).toBeHidden();
+    await expect(log(erin).getByText("welcome, Erin")).toBeInViewport();
+    // Home too: its list, then Friends, each as wide as the screen.
+    const rail = erin.getByRole("navigation", { name: "Servers" });
+    const conversations = erin.getByRole("navigation", { name: "Conversations" });
+    const width = async (l: ReturnType<Page["locator"]>) => (await l.boundingBox())?.width ?? 0;
+    await rail.getByRole("button", { name: "Home" }).click();
+    expect(await width(conversations)).toBeGreaterThan(300);
+    await conversations.getByRole("button", { name: "Friends" }).click();
+    await expect(conversations).toBeHidden();
+    expect(await width(erin.getByRole("main"))).toBeGreaterThan(300);
+    await erin.getByRole("button", { name: "Conversations" }).click();
+    await expect(conversations).toBeVisible();
+    await rail.getByRole("button", { name: /^Book club/ }).click();
+    // A large phone on its side, wider than 900px: the member list opens as a dialog.
+    await erin.setViewportSize({ width: 932, height: 430 });
+    const memberDialog = erin.getByRole("dialog", { name: "Members" });
+    const membersButton = erin.getByRole("button", { name: "Members", exact: true });
+    await expect(membersButton).toBeVisible();
+    await membersButton.click();
+    await expect(memberDialog.getByText("Ada")).toBeVisible();
+    await erin.keyboard.press("Escape");
+    await expect(memberDialog).toBeHidden();
+    await erin.setViewportSize({ width: 1280, height: 720 });
+    await expect(channels).toBeVisible();
 
     // Sounds are this device's own setting, kept across the reload below.
     const settings = erin.getByRole("dialog", { name: "Settings" });

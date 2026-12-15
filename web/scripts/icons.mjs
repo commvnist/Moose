@@ -14,7 +14,7 @@ const names = {
  Hash: "hash", Plus: "plus", Close: "x", Home: "house", Mic: "mic", MicOff: "mic-off",
   Headphones: "headphones", HeadphonesOff: "headphone-off", Video: "video", VideoOff: "video-off", Phone: "phone",
   PhoneOff: "phone-off", Paperclip: "paperclip", Send: "send-horizontal", Lock: "lock", Users: "users",
-  Download: "download", File: "file", Copy: "copy",
+  Download: "download", File: "file", Copy: "copy", ChevronLeft: "chevron-left",
 };
 let src = `// Icons from Lucide ${JSON.parse(readFileSync(dir + "/package.json", "utf8")).version} (https://lucide.dev),
 // copied as drawn. Lucide is under the ISC License; the icons it took from
