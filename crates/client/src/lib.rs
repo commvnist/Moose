@@ -167,6 +167,7 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
+const NO_NAMES_KEY: &str = "Names here are sealed, and this device hasn't got their key yet. It comes with the next message anyone sends here; try again then.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -2757,6 +2758,16 @@ impl Engine {
             self.fail(None, READING);
             return false;
         }
+        // A name written while the log seals names but this device holds
+        // no key would reach the server plain: it waits for the key.
+        if c.names_key_id.is_some() && self.names_key().is_none() {
+            let mut probe = change.clone();
+            names::seal_change(&mut probe, &[0; 32], c.kind == pb::SpaceKind::Community);
+            if probe != change {
+                self.fail(None, NO_NAMES_KEY);
+                return false;
+            }
+        }
         let entry = sign_entry(
             &self.keys.identity,
             c.head_sequence + 1,
@@ -3920,6 +3931,20 @@ impl Engine {
         let mut change = change;
         if let Some(key) = self.names_key() {
             names::seal_change(&mut change, &key, c.kind == pb::SpaceKind::Community);
+        }
+        // Apps from before sealed names compare plain nicknames alone, and
+        // refuse one equal to the member's current one as changing
+        // nothing: a sealed nickname's placeholder differs from it.
+        if let Change::SetNickname(n) = &mut change
+            && !n.sealed_nickname.is_empty()
+        {
+            let current = PublicKey::from_bytes(&n.member)
+                .ok()
+                .and_then(|m| c.members.get(&m))
+                .map(|m| m.nickname.as_str());
+            if current == Some(n.nickname.as_str()) {
+                n.nickname = names::other_placeholder(&n.nickname).to_owned();
+            }
         }
         let carrying = matches!(change, Change::LostBranch(_));
         let entry = sign_entry(

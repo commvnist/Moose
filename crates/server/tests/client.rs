@@ -7291,3 +7291,70 @@ async fn a_log_founded_before_sealed_names_gets_a_key_from_its_owner_and_seals_a
         "plans"
     );
 }
+
+#[tokio::test]
+async fn a_sealed_nickname_set_twice_never_repeats_its_plain_placeholder() {
+    let (_server, _owner, mut owner_peer, _general) = set_up().await;
+    let me = owner_peer.engine.identity().to_vec();
+    for _ in 0..3 {
+        let now = owner_peer.clock();
+        assert!(owner_peer.engine.change(
+            Change::SetNickname(pb::SetNickname {
+                member: me.clone(),
+                nickname: "Al".into(),
+                ..Default::default()
+            }),
+            now,
+        ));
+    }
+    let plain = |peer: &Peer| -> Vec<String> {
+        peer.engine
+            .log()
+            .iter()
+            .filter_map(
+                |e| match comvoip_core::community::open_entry(e).ok()?.0.change {
+                    Some(Change::SetNickname(n)) => Some(n.nickname),
+                    _ => None,
+                },
+            )
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while plain(&owner_peer).len() < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the nicknames stalled"
+        );
+        owner_peer.run_for(Duration::from_millis(100)).await;
+    }
+    // Apps from before sealed names compare the plain value alone: each
+    // differs from the one before it, so none is refused as no change.
+    let logged = plain(&owner_peer);
+    assert!(logged.windows(2).all(|w| w[0] != w[1]), "{logged:?}");
+    let shown = owner_peer.engine.shown_community().unwrap();
+    assert_eq!(shown.members[&owner_peer.engine.identity()].nickname, "Al");
+}
+
+#[tokio::test]
+async fn a_device_without_the_names_key_writes_no_name_in_the_clear() {
+    let (server, _owner, mut owner_peer, _general) = set_up().await;
+    // Bob has joined and holds no key: no message reached him yet.
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    let general = owner_peer.channel("general");
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    assert!(bob_peer.engine.names_key().is_none());
+    let now = bob_peer.clock();
+    let me = bob_peer.engine.identity().to_vec();
+    assert!(!bob_peer.engine.change(
+        Change::SetNickname(pb::SetNickname {
+            member: me,
+            nickname: "Bobby".into(),
+            ..Default::default()
+        }),
+        now,
+    ));
+    let (frames, events) = bob_peer.engine.take();
+    assert!(frames.is_empty());
+    assert!(matches!(&events[..], [Event::Failed { channel: None, .. }]));
+}

@@ -30,6 +30,20 @@ pub type KeyId = [u8; 16];
 /// from before sealed names show.
 pub const PLACEHOLDER: &str = "…";
 
+/// The placeholder a sealed value takes where [`PLACEHOLDER`] would equal
+/// the plain value it replaces (a nickname, which older replays refuse to
+/// set to what it already is).
+pub const OTHER_PLACEHOLDER: &str = "⋯";
+
+/// The placeholder other than `current`.
+pub fn other_placeholder(current: &str) -> &'static str {
+    if current == PLACEHOLDER {
+        OTHER_PLACEHOLDER
+    } else {
+        PLACEHOLDER
+    }
+}
+
 const KEY_ID_LABEL: &[u8] = b"comvoip.v1 names-key";
 const ID: usize = 16;
 const NONCE: usize = 24;
