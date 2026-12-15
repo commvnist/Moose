@@ -1729,10 +1729,12 @@ impl Session {
 }
 
 /// The members who may view a channel, as hex keys; null when @everyone
-/// may view it and no overwrite denies View Channel to anyone, which spares
-/// checking each member in most channels.
+/// may view it, every bot is granted View there and no overwrite denies
+/// View Channel to anyone, which spares checking each member in most
+/// channels.
 fn viewers(c: &comvoip_core::community::Community, channel: u64, now: u64) -> Value {
     let restricted = !c.everyone_may_view(channel)
+        || c.hides_from_a_bot(channel)
         || c.channels.get(&channel).is_some_and(|ch| {
             c.overwrites_of(ch)
                 .values()

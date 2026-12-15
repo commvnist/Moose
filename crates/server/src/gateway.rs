@@ -582,6 +582,21 @@ pub(crate) async fn opened_ready(
     }
 }
 
+/// Whether an entry adds or widens a bot, which a server takes only with
+/// `COMVOIP_BOTS` on; removing one is always taken.
+fn adds_bots(entry: &pb::Signed) -> bool {
+    use comvoip_proto::v1::community_entry::Change;
+    comvoip_proto::v1::CommunityEntry::decode(entry.body.as_slice())
+        .is_ok_and(|e| matches!(e.change, Some(Change::AddBot(_) | Change::EditBot(_))))
+}
+
+fn bots_off() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotPermitted,
+        "This server doesn't take bots yet. Its operator can turn them on with COMVOIP_BOTS=true.",
+    )
+}
+
 fn not_open() -> ApiError {
     ApiError::new(
         ErrorCode::NotFound,
@@ -1147,6 +1162,9 @@ async fn handle(
                     Ok(accepted) => to.reply(id, Reply::EntryAccepted(accepted)),
                     Err(f) => to.failure(id, f),
                 };
+            }
+            if !app.config.bots && adds_bots(&entry) {
+                return to.error(id, &bots_off(), "bots off");
             }
             if community.space() != 0
                 && let Err(f) = crate::moves::check_ready(app, community, &entry).await

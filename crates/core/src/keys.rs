@@ -33,6 +33,7 @@ pub enum Purpose {
     Reachability,
     InviteProof,
     ReportKey,
+    BotCard,
 }
 
 impl Purpose {
@@ -60,6 +61,7 @@ impl Purpose {
             Purpose::Reachability => b"comvoip.v1 reachability",
             Purpose::InviteProof => b"comvoip.v1 invite-proof",
             Purpose::ReportKey => b"comvoip.v1 report-key",
+            Purpose::BotCard => b"comvoip.v1 bot-card",
         }
     }
 

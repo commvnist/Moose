@@ -340,6 +340,13 @@ pub fn permission_names() -> Vec<Value> {
         .collect()
 }
 
+/// The identity key a bot card's document names.
+fn bot_of_card(card: Option<&Signed>) -> Option<Vec<u8>> {
+    let card = pb::BotCard::decode(card?.body.as_slice()).ok()?;
+    let document = pb::IdentityDocument::decode(card.identity_document?.body.as_slice()).ok()?;
+    Some(document.identity_key)
+}
+
 /// Adds to `names` the display name each identity has in `entries`,
 /// later entries winning, so members who left are still named. The log
 /// was verified as it was applied, so entries are only decoded here.
@@ -348,6 +355,17 @@ pub fn add_names(names: &mut HashMap<Vec<u8>, String>, entries: &[Signed]) {
         let Ok(entry) = CommunityEntry::decode(signed.body.as_slice()) else {
             continue;
         };
+        if let Some(Change::AddBot(pb::AddBot {
+            card: Some(card), ..
+        })) = &entry.change
+            && let Ok(card) = pb::BotCard::decode(card.body.as_slice())
+            && let Some(d) = card
+                .identity_document
+                .and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
+        {
+            names.insert(d.identity_key, card.name);
+            continue;
+        }
         let document = match entry.change {
             Some(Change::Found(f)) => f.owner_document,
             Some(Change::Join(j)) => j.identity_document,
@@ -373,7 +391,10 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
         .filter_map(|signed| {
             let entry = CommunityEntry::decode(signed.body.as_slice()).ok()?;
             let author = PublicKey::from_bytes(&entry.author).ok()?;
-            let (kind, target): (&str, Option<&[u8]>) = match entry.change.as_ref()? {
+            let (kind, target): (&str, Option<Vec<u8>>) = match entry.change.as_ref()? {
+                Change::AddBot(c) => ("added the bot", bot_of_card(c.card.as_ref())),
+                Change::EditBot(c) => ("changed what this bot may do:", Some(c.bot.clone())),
+                Change::RemoveBot(c) => ("removed the bot", Some(c.bot.clone())),
                 Change::Found(_) => ("founded the community", None),
                 Change::SetCommunity(_) => ("changed the community", None),
                 Change::CreateCategory(_) => ("created a category", None),
@@ -386,17 +407,17 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
                 Change::EditRole(_) => ("edited a role", None),
                 Change::DeleteRole(_) => ("deleted a role", None),
                 Change::MoveRole(_) => ("moved a role", None),
-                Change::SetMemberRoles(c) => ("changed the roles of", Some(&c.member)),
+                Change::SetMemberRoles(c) => ("changed the roles of", Some(c.member.clone())),
                 Change::SetOverwrite(_) => ("changed a channel's permissions", None),
                 Change::CreateInvite(_) => ("created an invite", None),
                 Change::RevokeInvite(_) => ("revoked an invite", None),
                 Change::Join(_) => ("joined", None),
                 Change::Leave(_) => ("left", None),
-                Change::Kick(c) => ("kicked", Some(&c.member)),
-                Change::Ban(c) => ("banned", Some(&c.member)),
-                Change::Unban(c) => ("unbanned", Some(&c.member)),
-                Change::Timeout(c) => ("timed out", Some(&c.member)),
-                Change::SetNickname(c) => ("changed the nickname of", Some(&c.member)),
+                Change::Kick(c) => ("kicked", Some(c.member.clone())),
+                Change::Ban(c) => ("banned", Some(c.member.clone())),
+                Change::Unban(c) => ("unbanned", Some(c.member.clone())),
+                Change::Timeout(c) => ("timed out", Some(c.member.clone())),
+                Change::SetNickname(c) => ("changed the nickname of", Some(c.member.clone())),
                 Change::DeleteMessage(_) => ("deleted a message", None),
                 Change::RotateIdentity(_) => ("moved to a new identity key", None),
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
@@ -415,7 +436,7 @@ pub fn audit(log: &[Signed], names: &HashMap<Vec<u8>, String>) -> Vec<Value> {
                 "time": entry.created_at,
                 "kind": kind,
             });
-            if let Some(target) = target.and_then(|t| PublicKey::from_bytes(t).ok()) {
+            if let Some(target) = target.and_then(|t| PublicKey::from_bytes(&t).ok()) {
                 v["target"] = json!(hex(&target));
                 v["targetName"] = json!(names.get(target.as_bytes().as_slice()));
             }

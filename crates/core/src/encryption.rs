@@ -231,7 +231,7 @@ impl Readers {
         let mut devices = Vec::new();
         let mut history = Vec::new();
         for &identity in community.members.keys() {
-            let permissions = if untouched {
+            let permissions = if untouched && community.same_in_untouched_channels(&identity) {
                 *open
                     .0
                     .entry(identity)
@@ -2153,11 +2153,13 @@ impl ReaderTracker {
             let keys_changed = seen.keys != keys;
             seen.placed.extend(keys.iter().copied());
             // Its permissions in a channel no overwrite touches, the same
-            // in all of them.
+            // in all of them, except for a bot, whose grants differ per
+            // channel.
+            let uniform = after.same_in_untouched_channels(&m);
             let mut open_permissions = None;
             let mut before: Vec<PublicKey> = Vec::new();
             for (&channel, c) in &after.channels {
-                let open = after.overwrites_of(c).is_empty();
+                let open = uniform && after.overwrites_of(c).is_empty();
                 let permissions = match (open, open_permissions) {
                     (true, Some(p)) => p,
                     _ => {

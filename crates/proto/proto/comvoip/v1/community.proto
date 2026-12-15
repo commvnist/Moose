@@ -45,6 +45,9 @@ message CommunityEntry {
     HubMove hub_move = 37;
     ReplicaSet replica_set = 38;
     LostBranch lost_branch = 39;
+    AddBot add_bot = 80;
+    EditBot edit_bot = 81;
+    RemoveBot remove_bot = 82;
   }
 }
 
@@ -365,4 +368,49 @@ message Attestation {
   uint64 head_sequence = 2;
   bytes head_hash = 3;
   uint64 created_at = 4;
+}
+
+// A bot's own description of itself, signed by its identity key (purpose
+// comvoip.v1 bot-card): what an admin pastes to add it. Only the bot can
+// make one, so an admin adds exactly the keys the bot holds.
+message BotCard {
+  Signed identity_document = 1;
+  string name = 2;                  // 1 to 32 characters, shown with a Bot badge
+  bytes command_key = 3;            // X25519 public key commands are sealed to, 32 bytes
+  repeated BotCommand commands = 4; // at most 25, names distinct
+}
+
+message BotCommand {
+  string name = 1;        // 1 to 32 of a-z 0-9 _ -
+  string description = 2; // at most 100 characters
+}
+
+// What a bot may do in one text channel: a subset of View Channel, Send
+// Messages, Read Message History, Attach Files and Embed Links.
+message ChannelGrant {
+  uint64 channel = 1;
+  uint64 permissions = 2;
+}
+
+// Makes the bot the card names a member whose permissions are exactly its
+// grants: no roles, no overwrites, nothing community-wide. Signed by a
+// member with Manage Server who holds every granted permission in its
+// channel. Communities only.
+message AddBot {
+  Signed card = 1;
+  repeated ChannelGrant grants = 2;
+}
+
+// Replaces a bot's grants (the complete set) and, when `card` is set, its
+// card (the same identity's, newer commands or name). Same rules as AddBot.
+message EditBot {
+  bytes bot = 1;
+  repeated ChannelGrant grants = 2;
+  Signed card = 3;
+}
+
+// Removes a bot from the community and every channel's group. Its identity
+// may not join as a person; only another AddBot brings it back.
+message RemoveBot {
+  bytes bot = 1;
 }

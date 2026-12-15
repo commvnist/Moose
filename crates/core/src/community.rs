@@ -179,6 +179,8 @@ pub struct Member {
     /// Approved under [`Verification::Approval`]: by a moderator, or by
     /// being a member when the level was raised to it.
     pub approved: bool,
+    /// Set for a bot ([`bots`]): its card and per-channel grants.
+    pub bot: Option<Bot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -281,6 +283,9 @@ pub struct Community {
     /// Every identity key rotated away from here. Its holder may have been
     /// a thief, so none of them may join again or be rotated to.
     pub retired: BTreeSet<PublicKey>,
+    /// Bots removed since they were last added: none of them may join as a
+    /// person; only another `AddBot` brings one back.
+    pub removed_bots: BTreeSet<PublicKey>,
     /// The hub the latest `HubMove` named; `None` while the space is on
     /// the server it was founded on, which no entry names.
     pub hub: Option<Hub>,
@@ -472,6 +477,7 @@ impl Community {
                 timeout_until: 0,
                 identity,
                 approved: true,
+                bot: None,
             },
         );
         let community = Community {
@@ -496,6 +502,7 @@ impl Community {
             invites: BTreeMap::new(),
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
+            removed_bots: BTreeSet::new(),
             hub: None,
             hub_moved_at: None,
             hub_move_exempt: false,
@@ -599,6 +606,9 @@ impl Community {
         let Some(m) = self.members.get(member) else {
             return Permissions::NONE;
         };
+        if m.bot.is_some() {
+            return Permissions::NONE;
+        }
         let roles: Vec<_> = m
             .roles
             .iter()
@@ -625,6 +635,16 @@ impl Community {
         let (Some(m), Some(c)) = (self.members.get(member), self.channels.get(&channel)) else {
             return Permissions::NONE;
         };
+        // A bot holds its grant and nothing else: roles, @everyone and
+        // overwrites neither widen nor narrow it.
+        if let Some(bot) = &m.bot {
+            let granted = bot.grants.get(&channel).copied().unwrap_or_default();
+            return if m.timeout_until > now {
+                granted.minus(Permissions::TIMEOUT_REVOKES)
+            } else {
+                granted
+            };
+        }
         let overwrites = self.overwrites_of(c);
         let get = |s: Subject| overwrites.get(&s).copied().unwrap_or_default();
         permissions::in_channel(&Evaluation {
@@ -648,12 +668,13 @@ impl Community {
     /// they may read but not send, speak or share video. The owner and
     /// members holding any role are exempt. Under [`Verification::Wait`]
     /// this counts from the join entry's own time; a server also counts
-    /// from when it stored the join, which a joiner can't backdate.
+    /// from when it stored the join, which a joiner can't backdate. A bot,
+    /// which an admin added, is exempt too.
     pub fn is_unverified(&self, member: &PublicKey, now: u64) -> bool {
         let Some(m) = self.members.get(member) else {
             return false;
         };
-        if self.acts_as_owner(member) || !m.roles.is_empty() {
+        if self.acts_as_owner(member) || !m.roles.is_empty() || m.bot.is_some() {
             return false;
         }
         match self.verification {
@@ -671,7 +692,8 @@ impl Community {
         let m = self.members.get(member)?;
         (self.verification == Verification::Wait
             && !self.acts_as_owner(member)
-            && m.roles.is_empty())
+            && m.roles.is_empty()
+            && m.bot.is_none())
         .then_some(m.joined_sequence)
     }
 
@@ -775,7 +797,8 @@ impl Community {
     }
 
     /// Whether @everyone, with no other role, may view a channel: such a
-    /// channel hides nothing from any member.
+    /// channel hides nothing from any person (bots hold only their grants:
+    /// see [`Community::hides_from_a_bot`]).
     pub fn everyone_may_view(&self, channel: Id) -> bool {
         let Some(c) = self.channels.get(&channel) else {
             return false;
@@ -881,8 +904,12 @@ impl Community {
 
     fn change(&mut self, cx: &Context, change: PbChange) -> Result<Effect, EntryError> {
         let author = cx.author;
+        self.check_bot_author(&author, &change)?;
         match change {
             PbChange::Found(_) => Err(EntryError::NotFounding),
+            PbChange::AddBot(c) => self.add_bot(cx, c),
+            PbChange::EditBot(c) => self.edit_bot(cx, c),
+            PbChange::RemoveBot(c) => self.remove_bot(cx, c),
             PbChange::SetCommunity(c) => {
                 self.require(&author, Permissions::MANAGE_SERVER)?;
                 if let Some(name) = &c.name {
@@ -1069,6 +1096,7 @@ impl Community {
                 self.channels
                     .remove(&c.channel)
                     .ok_or(EntryError::NotFound("channel"))?;
+                self.drop_grants(c.channel);
                 Ok(Effect::ChannelsChanged(vec![]))
             }
             PbChange::CreateRole(c) => {
@@ -1174,6 +1202,9 @@ impl Community {
                 self.require(&author, Permissions::MANAGE_ROLES)?;
                 let member = key(&c.member)?;
                 self.require_member(&member)?;
+                if self.is_bot(&member) {
+                    return Err(EntryError::Invalid("a bot's grants are set with EditBot"));
+                }
                 let wanted: BTreeSet<Id> = c.roles.into_iter().collect();
                 if wanted.contains(&EVERYONE) {
                     return Err(EntryError::Invalid("@everyone is implicit"));
@@ -1222,6 +1253,9 @@ impl Community {
                     pb::set_overwrite::Subject::Member(m) => {
                         let member = key(&m)?;
                         self.require_member(&member)?;
+                        if self.is_bot(&member) {
+                            return Err(EntryError::Invalid("a bot's grants are set with EditBot"));
+                        }
                         if member != author {
                             self.require_above(&author, &member)?;
                         }
@@ -1332,6 +1366,9 @@ impl Community {
                 if self.retired.contains(&author) {
                     return Err(EntryError::Invalid("this key was rotated away from"));
                 }
+                if self.removed_bots.contains(&author) {
+                    return Err(EntryError::Invalid("a removed bot can't join as a person"));
+                }
                 if self.members.len() >= self.member_limit() {
                     return Err(EntryError::Limit("members"));
                 }
@@ -1417,6 +1454,7 @@ impl Community {
                         timeout_until: 0,
                         identity,
                         approved: false,
+                        bot: None,
                     },
                 );
                 Ok(Effect::MemberJoined(author))
@@ -1426,14 +1464,11 @@ impl Community {
                 if author == self.owner && !self.is_conversation() {
                     return Err(EntryError::Invalid("the owner cannot leave"));
                 }
-                self.members.remove(&author);
+                let effect = self.drop_member(author, false);
                 if author == self.owner {
                     self.pass_ownership();
                 }
-                Ok(Effect::MemberRemoved {
-                    member: author,
-                    banned: false,
-                })
+                Ok(effect)
             }
             PbChange::Kick(c) => {
                 let member = key(&c.member)?;
@@ -1443,11 +1478,7 @@ impl Community {
                 self.require(&author, Permissions::KICK_MEMBERS)?;
                 self.require_member(&member)?;
                 self.require_above(&author, &member)?;
-                self.members.remove(&member);
-                Ok(Effect::MemberRemoved {
-                    member,
-                    banned: false,
-                })
+                Ok(self.drop_member(member, false))
             }
             PbChange::Ban(c) => {
                 let member = key(&c.member)?;
@@ -1461,12 +1492,9 @@ impl Community {
                 } else if member == self.owner {
                     return Err(EntryError::Hierarchy);
                 }
-                self.members.remove(&member);
+                let effect = self.drop_member(member, true);
                 self.bans.insert(member, c.reason);
-                Ok(Effect::MemberRemoved {
-                    member,
-                    banned: true,
-                })
+                Ok(effect)
             }
             PbChange::Unban(c) => {
                 let member = key(&c.member)?;
@@ -2484,6 +2512,9 @@ pub struct ReplayBenchmark {
     /// does.
     pub restored_ms: f64,
 }
+
+mod bots;
+pub use bots::{Bot, Card, MAX_BOTS, MAX_COMMANDS, open_card, sign_card, valid_command_name};
 
 #[cfg(test)]
 mod tests;

@@ -6307,3 +6307,120 @@ async fn a_forum_posts_title_is_judged_by_automod_and_reported_and_a_thread_repl
     assert_eq!(shown(post.id), ("oh darn".into(), "nice weather".into()));
     assert_eq!(shown(reply.id), (String::new(), "a reply".into()));
 }
+
+// -- Bots ---------------------------------------------------------------------
+
+/// A community whose server takes bots, set up as [`set_up`] does.
+async fn set_up_with_bots() -> (TestServer, Person, Peer, u64) {
+    let server = TestServer::start_configured(fresh_database().await, |c| c.bots = true).await;
+    let owner = Person::new();
+    let intent = Intent::Found {
+        claim_token: server.claim_token.clone().unwrap(),
+        name: "Friends".into(),
+        invite_code: b"welcome".to_vec(),
+    };
+    let mut peer = Peer::of(&server, &owner, intent).await;
+    peer.until(|e| matches!(e, Event::ChannelReady { .. }))
+        .await;
+    let general = peer.channel("general");
+    (server, owner, peer, general)
+}
+
+/// The change adding `bot`, by its card, to `channel` with `permissions`.
+fn add_bot(
+    bot: &Person,
+    channel: u64,
+    permissions: comvoip_core::permissions::Permissions,
+) -> Change {
+    let card = comvoip_core::community::sign_card(
+        &bot.identity,
+        bot.document_at("weather@bot.invalid", 1),
+        "Weather",
+        [7; 32],
+        &[],
+    );
+    Change::AddBot(pb::AddBot {
+        card: Some(card),
+        grants: vec![pb::ChannelGrant {
+            channel,
+            permissions: permissions.0,
+        }],
+    })
+}
+
+#[tokio::test]
+async fn a_bot_added_to_one_channel_reads_and_answers_there_and_nowhere_else() {
+    use comvoip_core::permissions::Permissions as P;
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    assert!(
+        owner_peer
+            .engine
+            .change(create_channel("ops"), owner_peer.clock())
+    );
+    let ops = loop {
+        owner_peer.run_for(Duration::from_millis(100)).await;
+        if let Some((id, _)) = owner_peer
+            .engine
+            .text_channels()
+            .into_iter()
+            .find(|(_, n)| n == "ops")
+        {
+            break id;
+        }
+    };
+    owner_peer.ready(ops).await;
+    let bot = Person::new();
+    let keys = keys_for(&bot, &bot.device, bot.document_at("weather@bot.invalid", 1));
+    let mut bot_peer = Peer::connect(&server, keys, Intent::SignIn).await;
+    let grant = P::VIEW_CHANNEL
+        .union(P::SEND_MESSAGES)
+        .union(P::READ_MESSAGE_HISTORY);
+    assert!(
+        owner_peer
+            .engine
+            .change(add_bot(&bot, ops, grant), owner_peer.clock())
+    );
+    alongside(&mut owner_peer, bot_peer.ready(ops)).await;
+    owner_peer.send(general, "not for bots").await;
+    owner_peer.send(ops, "deploy?").await;
+    alongside(&mut owner_peer, bot_peer.text(ops, "deploy?")).await;
+    bot_peer.send(ops, "deployed").await;
+    alongside(&mut bot_peer, owner_peer.text(ops, "deployed")).await;
+    assert!(
+        !bot_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.channel == general)),
+        "the bot read #general"
+    );
+    assert!(
+        !bot_peer
+            .engine
+            .text_channels()
+            .iter()
+            .any(|(id, _)| *id == general)
+    );
+}
+
+#[tokio::test]
+async fn a_server_with_bots_off_refuses_adding_one() {
+    use comvoip_core::permissions::Permissions as P;
+    let (_server, _owner, mut owner_peer, general) = set_up().await;
+    let bot = Person::new();
+    assert!(
+        owner_peer
+            .engine
+            .change(add_bot(&bot, general, P::VIEW_CHANNEL), owner_peer.clock())
+    );
+    let failed = owner_peer
+        .until(|e| matches!(e, Event::Failed { .. }))
+        .await;
+    assert!(format!("{failed:?}").contains("COMVOIP_BOTS"), "{failed:?}");
+    assert!(
+        !owner_peer
+            .engine
+            .community()
+            .unwrap()
+            .is_member(&bot.identity.public())
+    );
+}
