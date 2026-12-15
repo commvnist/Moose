@@ -1015,9 +1015,11 @@ pub struct Engine {
     names_keys: Vec<NamesKey>,
     /// A key was made for a log that names none, on this connection.
     naming_sent: bool,
-    /// A names key was taken since the state was last saved: a key a
-    /// received message carried sends nothing, so nothing else would save it.
-    names_unsaved: bool,
+    /// State a reload must keep changed with nothing sent for it, so
+    /// nothing else would save it: a names key or profile a received
+    /// message carried, or a text queued while nothing goes out for it yet
+    /// (its tokens still being fetched, or the channel busy).
+    unsaved: bool,
     /// This member's own profile (comvoip-core `member::profile`), when it
     /// takes part under a member key: plain, sealed under the names key
     /// when sent.
@@ -1158,7 +1160,7 @@ impl Engine {
             pinned_root: None,
             names_keys: Vec::new(),
             naming_sent: false,
-            names_unsaved: false,
+            unsaved: false,
             own_profile: Vec::new(),
             profile_sent: BTreeMap::new(),
             member_profiles: BTreeMap::new(),
@@ -2172,14 +2174,15 @@ impl Engine {
                 self.names_keys.remove(0);
             }
             self.names_keys.push(key);
-            self.names_unsaved = true;
+            self.unsaved = true;
         }
     }
 
-    /// Whether the state holds a names key not yet saved, as of the last
-    /// call: the app saves the state then even with nothing to send.
+    /// Whether the state holds what a reload must keep and no save has
+    /// taken since the last call (a names key, a profile, a queued text):
+    /// the app saves the state then even with nothing to send.
     pub fn take_unsaved(&mut self) -> bool {
-        std::mem::take(&mut self.names_unsaved)
+        std::mem::take(&mut self.unsaved)
     }
 
     /// Sets this member's own profile, sent in its next text in each
@@ -2232,7 +2235,7 @@ impl Engine {
         }
         self.member_profiles
             .insert(member, (plain.to_vec(), document));
-        self.names_unsaved = true;
+        self.unsaved = true;
     }
 
     /// A names key a member's message carried: taken only when the log
@@ -2580,6 +2583,7 @@ impl Engine {
             .or_default()
             .outbox
             .push_back(Outgoing::Text(text));
+        self.unsaved = true;
         self.sync_channel(channel);
         self.pump();
     }

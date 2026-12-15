@@ -1762,7 +1762,8 @@ impl Session {
         js_sys::Reflect::set(&out, &"events".into(), &events.into())
             .map_err(|_| JsError::new("events"))?;
         // Something to keep with nothing to send (a names key a received
-        // message carried): the app saves the state anyway.
+        // message carried, a text waiting for tokens): the app saves the
+        // state anyway.
         let save = JsValue::from_bool(self.engine.take_unsaved());
         js_sys::Reflect::set(&out, &"save".into(), &save).map_err(|_| JsError::new("save"))?;
         Ok(out)

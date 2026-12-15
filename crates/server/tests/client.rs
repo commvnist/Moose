@@ -7784,6 +7784,37 @@ async fn a_server_with_no_sealed_path_gets_texts_signed_in_at_once() {
 }
 
 #[tokio::test]
+async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.engine.take_unsaved();
+    // The token fetch answers later: nothing goes out for the text yet, so
+    // only the state saved now keeps it across a reload.
+    owner_peer
+        .engine
+        .send_text(general, "kept", owner_peer.clock());
+    assert!(owner_peer.engine.take_unsaved());
+
+    // The page reloads from that state: the text goes once it reconnects.
+    let snapshot = owner_peer.engine.snapshot();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    owner_peer.socket = socket;
+    owner_peer.double = Double::default();
+    owner_peer.engine = Engine::restore(&snapshot, DOMAIN).unwrap();
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.events.clear();
+    for _ in 0..20 {
+        if sealed_texts(&server).await == 1 {
+            break;
+        }
+        owner_peer.run_for(Duration::from_millis(250)).await;
+    }
+    assert_eq!(sealed_texts(&server).await, 1);
+}
+
+#[tokio::test]
 async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelope() {
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     owner_peer.engine.set_sealed_sending(true);
