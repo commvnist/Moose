@@ -127,22 +127,86 @@ impl PublicKey {
         .map_err(|_| KeyError::BadSignature)?;
         Ok(&signed.body)
     }
+}
 
-    /// A stable fingerprint people compare: 60 decimal digits in 12 groups
-    /// of five. Each group is a 5-byte chunk of SHA-512 of the key, taken
-    /// modulo 100000, so every digit is close to uniform.
-    pub fn safety_number(&self) -> String {
-        use sha2::{Digest, Sha512};
-        let digest = Sha512::digest(self.0);
-        digest
-            .chunks(5)
-            .take(12)
-            .map(|chunk| {
-                let value = chunk.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)) % 100_000;
-                format!("{value:05}")
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+/// What a scanned verification code says about a pair of keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeCheck {
+    /// The code names exactly these two keys.
+    Matches,
+    /// A verification code, for another pair of keys.
+    Differs,
+    /// Not a verification code (or another version's).
+    Unreadable,
+}
+
+/// Bound into the safety number's hash, so its digits never equal a hash
+/// of the same keys made for another use.
+const SAFETY_NUMBER_CONTEXT: &[u8] = b"comvoip.v1 safety-number";
+/// What a verification code begins with; the digit after it is its
+/// version.
+const CODE_PREFIX: &str = "comvoip-verify:1:";
+
+/// The two keys in byte order, so both people get the same pair.
+fn sorted<'a>(a: &'a PublicKey, b: &'a PublicKey) -> [&'a PublicKey; 2] {
+    if a <= b { [a, b] } else { [b, a] }
+}
+
+/// The safety number two people compare to check that each holds the
+/// other's real identity key: the same for (a, b) and (b, a), and
+/// different once either key changes. 60 decimal digits in 12 groups of
+/// five; each group is a 5-byte chunk of SHA-512 over a context string
+/// and both keys in byte order, taken modulo 100000, so every digit is
+/// close to uniform.
+pub fn safety_number(a: &PublicKey, b: &PublicKey) -> String {
+    use sha2::{Digest, Sha512};
+    let [first, second] = sorted(a, b);
+    let mut hash = Sha512::new();
+    hash.update(SAFETY_NUMBER_CONTEXT);
+    hash.update([0]);
+    hash.update(first.as_bytes());
+    hash.update(second.as_bytes());
+    hash.finalize()
+        .chunks(5)
+        .take(12)
+        .map(|chunk| {
+            let value = chunk.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)) % 100_000;
+            format!("{value:05}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The text a verification QR code carries for the pair (a, b): a prefix
+/// naming its version, then both keys in byte order as 128 lowercase hex
+/// digits. Text, not raw bytes, since a scanner hands back what it reads
+/// as a string. The same for (a, b) and (b, a), so either person's code
+/// checks against the other's pair.
+pub fn verification_code(a: &PublicKey, b: &PublicKey) -> String {
+    let mut code = String::with_capacity(CODE_PREFIX.len() + 128);
+    code.push_str(CODE_PREFIX);
+    for key in sorted(a, b) {
+        for byte in key.as_bytes() {
+            code.push_str(&format!("{byte:02x}"));
+        }
+    }
+    code
+}
+
+/// Checks a scanned code against the pair (mine, theirs). Surrounding
+/// whitespace and the hex digits' letter case are ignored; anything else
+/// that isn't exactly a version-1 code is `Unreadable`.
+pub fn check_verification_code(code: &str, mine: &PublicKey, theirs: &PublicKey) -> CodeCheck {
+    let Some(digits) = code.trim().strip_prefix(CODE_PREFIX) else {
+        return CodeCheck::Unreadable;
+    };
+    if digits.len() != 128 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return CodeCheck::Unreadable;
+    }
+    if digits.eq_ignore_ascii_case(&verification_code(mine, theirs)[CODE_PREFIX.len()..]) {
+        CodeCheck::Matches
+    } else {
+        CodeCheck::Differs
     }
 }
 
@@ -247,15 +311,64 @@ mod tests {
         );
     }
 
+    fn key(seed: u8) -> PublicKey {
+        SigningKey::from_seed(&[seed; 32]).public()
+    }
+
     #[test]
-    fn safety_number_is_twelve_groups_of_five_digits() {
-        let number = SigningKey::from_seed(&[7; 32]).public().safety_number();
-        let groups: Vec<_> = number.split(' ').collect();
-        assert_eq!(groups.len(), 12);
-        assert!(
-            groups
-                .iter()
-                .all(|g| g.len() == 5 && g.chars().all(|c| c.is_ascii_digit()))
+    fn safety_number_is_the_same_for_both_people_and_changes_with_either_key() {
+        let (alice, bob, carol) = (key(1), key(2), key(3));
+        let number = safety_number(&alice, &bob);
+        assert_eq!(number, safety_number(&bob, &alice));
+        assert_ne!(number, safety_number(&alice, &carol));
+        assert_ne!(number, safety_number(&carol, &bob));
+    }
+
+    #[test]
+    fn safety_number_matches_its_fixed_vector() {
+        // SHA-512("comvoip.v1 safety-number" || 0 || both keys in byte
+        // order), each 5-byte chunk modulo 100000, worked with Python's
+        // hashlib and the keys of seeds 0x01.. and 0x02.. from the
+        // `cryptography` package.
+        assert_eq!(
+            safety_number(&key(2), &key(1)),
+            "74318 11188 60966 06885 42262 62743 12042 52432 01631 95507 47036 75831"
         );
+    }
+
+    #[test]
+    fn a_code_checks_against_its_pair_in_either_order_only() {
+        let (alice, bob, carol) = (key(1), key(2), key(3));
+        let code = verification_code(&alice, &bob);
+        assert_eq!(
+            check_verification_code(&code, &bob, &alice),
+            CodeCheck::Matches
+        );
+        assert_eq!(
+            check_verification_code(
+                &code
+                    .to_uppercase()
+                    .replace("COMVOIP-VERIFY", "comvoip-verify"),
+                &alice,
+                &bob
+            ),
+            CodeCheck::Matches
+        );
+        assert_eq!(
+            check_verification_code(&code, &alice, &carol),
+            CodeCheck::Differs
+        );
+        for bad in [
+            &code[..code.len() - 1],
+            &code.replace(":1:", ":2:"),
+            "https://example.com",
+            "",
+        ] {
+            assert_eq!(
+                check_verification_code(bad, &alice, &bob),
+                CodeCheck::Unreadable,
+                "{bad}"
+            );
+        }
     }
 }
