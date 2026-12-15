@@ -275,6 +275,14 @@ copies kept for the network are deleted within about 70 minutes. Your server
 can't make other servers delete theirs. A server keeps no copies for its
 network while `COMVOIP_REPLICAS=false`.
 
+## Limits per network
+
+A server holds at most 256 signed-in connections of its community's
+members from one network (an IPv4 address or IPv6 /64) and 512 from one
+IPv6 /56, and 8 and 16 for people who aren't members. A larger crowd
+behind one address, such as a big school on one carrier NAT, sees some
+devices refused with "too many requests" until others close.
+
 ## More capacity
 
 To spread the load over several server processes, set `COMVOIP_PROCESSES=2`

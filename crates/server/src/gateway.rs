@@ -41,10 +41,11 @@ pub const SIGNING_IN: usize = 512;
 pub const SOCKETS_PER_IDENTITY: usize = 32;
 /// Signed-in sockets per client network (an IPv4 address or IPv6 /64)
 /// and per site (`community::site`: an IPv6 /56), held for each socket's
-/// life: a household, office or school behind one address, while a frame
-/// arriving on each holds at most 1 GiB per network.
-pub const SOCKETS_PER_NETWORK: usize = 64;
-pub const SOCKETS_PER_SITE: usize = 128;
+/// life: room for an office, school or carrier NAT of a hundred people
+/// with two devices each behind one address. Only members get these, and
+/// a frame arriving on each holds at most 4 GiB per network.
+pub const SOCKETS_PER_NETWORK: usize = 256;
+pub const SOCKETS_PER_SITE: usize = 512;
 /// Of those, sockets of identities that are no member when they sign in.
 /// Such an identity costs nothing to make, so these get far fewer: a
 /// network's non-members hold at most 128 MiB in frames.
