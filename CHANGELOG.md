@@ -8,6 +8,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Changed
 
+- **A password first.** Signing up asks for a password, which works in
+  every browser and in the desktop and Android apps; **Use a passkey
+  instead** makes a passkey where the browser supports one. Signing in
+  shows the password form first, with **Sign in with a passkey instead**.
+
 - **A more refined app.** One consistent set of line icons
   ([Lucide](https://lucide.dev), ISC License) replaces the app's
   hand-drawn icons and text symbols. The call controls are round icon
@@ -31,6 +36,22 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
+- **Profiles.** Settings › **Edit profile…** sets a picture, a status
+  line, a description and your display name. The picture, status and
+  description are end-to-end encrypted: your server stores them sealed,
+  padded to one size, under a key that travels only inside your encrypted
+  messages, so the people who read them (and your own devices) can open
+  your profile and no server can. The member list, friends and messages
+  show pictures and status lines; a member's card shows their description.
+- **A new recovery key.** Settings › **New recovery key…** replaces the
+  account's recovery key, signed by the current one, and shows the new
+  one for saving. Identity documents carry the signed change, so every
+  server and member follows it. Without the current key no one can make
+  a new one, so a stolen device can't lock its owner out.
+- **Open sign-up.** A server's owner can let anyone make an account
+  without an invite (`COMVOIP_OPEN_SIGNUP=true`, off by default), from
+  the front page. Such an account joins no community; at most 3 are made
+  an hour from one network.
 - **Sound effects.** Soft sounds, drawn by the app as they play (no sound
   files), for a message arriving while you're elsewhere, sending one,
   joining and leaving a call, others joining and leaving it, mute and

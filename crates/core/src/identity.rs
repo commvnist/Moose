@@ -259,6 +259,9 @@ pub struct Document {
     pub moved_from: Option<Address>,
     /// SHA-256 of the signed body, to tell two documents of one version apart.
     pub digest: [u8; 32],
+    /// The recovery-key changes the document carries, oldest first, as
+    /// signed; unchecked until a [`KnownIdentity`] follows them.
+    pub recovery_changes: Vec<Signed>,
 }
 
 impl Document {
@@ -295,6 +298,16 @@ fn sign_moved(
     content: &DocumentContent,
     moved_from: Option<&Address>,
 ) -> Signed {
+    sign_full(identity, content, moved_from, Vec::new())
+}
+
+/// [`sign_moved`], carrying `recovery_changes`.
+fn sign_full(
+    identity: &SigningKey,
+    content: &DocumentContent,
+    moved_from: Option<&Address>,
+    recovery_changes: Vec<Signed>,
+) -> Signed {
     let document = IdentityDocument {
         identity_key: identity.public().to_vec(),
         recovery: Some(content.recovery.clone()),
@@ -304,6 +317,7 @@ fn sign_moved(
         version: content.version,
         display_name: content.display_name.clone(),
         moved_from: moved_from.map(Address::to_string).unwrap_or_default(),
+        recovery_changes,
     };
     identity.sign(Purpose::IdentityDocument, document.encode_to_vec())
 }
@@ -317,6 +331,17 @@ pub fn next_document(
     identity: &SigningKey,
     current: &Signed,
     change: impl FnOnce(&mut DocumentContent),
+) -> Result<Signed, IdentityError> {
+    next_carrying(identity, current, change, None)
+}
+
+/// [`next_document`], also carrying `recovery_change` after the changes
+/// `current` carries, keeping the newest [`MAX_RECOVERY_CHANGES`].
+fn next_carrying(
+    identity: &SigningKey,
+    current: &Signed,
+    change: impl FnOnce(&mut DocumentContent),
+    recovery_change: Option<Signed>,
 ) -> Result<Signed, IdentityError> {
     let document = verify_document(current)?;
     if document.identity_key != identity.public() {
@@ -338,9 +363,44 @@ pub fn next_document(
     };
     change(&mut content);
     let moved_from = (content.address != document.address).then_some(&document.address);
-    let next = sign_moved(identity, &content, moved_from);
+    let mut carried = document.recovery_changes;
+    carried.extend(recovery_change);
+    let excess = carried.len().saturating_sub(MAX_RECOVERY_CHANGES);
+    carried.drain(..excess);
+    let next = sign_full(identity, &content, moved_from, carried);
     verify_document(&next)?;
     Ok(next)
+}
+
+/// The most recovery-key changes a document carries; past it, the oldest
+/// are dropped. Someone who pinned a recovery key more changes back than
+/// this no longer follows the identity's documents.
+pub const MAX_RECOVERY_CHANGES: usize = 8;
+
+/// A new recovery key: the next version of `identity`'s document
+/// `current`, naming `new_recovery`'s public key and carrying the
+/// `RecoveryChange` that `recovery`, the key `current` names, signs for it.
+/// Fails with [`IdentityError::NotRecoveryKey`] when `recovery` isn't the
+/// one `current` names.
+pub fn change_recovery(
+    identity: &SigningKey,
+    current: &Signed,
+    recovery: &RecoveryKey,
+    new_recovery: &RecoveryKey,
+    now: u64,
+) -> Result<Signed, IdentityError> {
+    let document = verify_document(current)?;
+    if document.recovery.sign_key != recovery.signing_key().public() {
+        return Err(IdentityError::NotRecoveryKey);
+    }
+    let statement =
+        sign_recovery_change(recovery, document.identity_key, new_recovery.public(), now);
+    next_carrying(
+        identity,
+        current,
+        |content| content.recovery = new_recovery.public(),
+        Some(statement),
+    )
 }
 
 /// Of two documents of one identity at one version, the one every device
@@ -466,6 +526,7 @@ pub fn verify_document(signed: &Signed) -> Result<Document, IdentityError> {
         version: unverified.version,
         moved_from,
         digest: Sha256::digest(&signed.body).into(),
+        recovery_changes: unverified.recovery_changes,
     })
 }
 
@@ -507,7 +568,9 @@ pub fn rotate_identity(
         revoke_device(&mut content, &device.device_key);
     }
     add_device(&mut content, certificate);
-    let next = sign_document(new_identity, &content);
+    // Carried on, so whoever still pins an earlier recovery key follows
+    // them before checking the rotation, which the current one signs.
+    let next = sign_full(new_identity, &content, None, document.recovery_changes);
     verify_document(&next)?;
     let statement = sign_rotation(recovery, document.identity_key, new_identity.public(), now);
     Ok((statement, next))
@@ -676,7 +739,16 @@ impl KnownIdentity {
             return Err(IdentityError::NotCurrentIdentity);
         }
         if document.recovery != self.recovery {
-            return Err(IdentityError::RecoveryMismatch);
+            let mut followed = self.clone();
+            followed.follow_recovery_changes(&document);
+            if followed.disputed {
+                *self = followed;
+                return Err(IdentityError::Disputed);
+            }
+            if followed.recovery != document.recovery {
+                return Err(IdentityError::RecoveryMismatch);
+            }
+            *self = followed;
         }
         if !self.document_is_current() {
             self.document = document;
@@ -692,6 +764,22 @@ impl KnownIdentity {
                 self.document = document;
                 Ok(Change::Updated)
             }
+        }
+    }
+
+    /// Applies, in order, the recovery-key changes `document` carries that
+    /// the pinned recovery key (and then each key it changed to) signed;
+    /// the others, already applied or from before the pinned key, change
+    /// nothing. One that conflicts with a change already applied disputes
+    /// the identity.
+    pub fn follow_recovery_changes(&mut self, document: &Document) {
+        for change in &document.recovery_changes {
+            if self.disputed {
+                return;
+            }
+            // Each is checked against the key pinned at that point; one
+            // that isn't the next change is skipped, not an error.
+            let _ = self.offer_recovery_change(change);
         }
     }
 

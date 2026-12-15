@@ -74,6 +74,8 @@ services:
       # Whether conversations may move here when all their members belong
       # to this server's community, though none has an account here.
       COMVOIP_HOST_FOR_MEMBERS: ${COMVOIP_HOST_FOR_MEMBERS:-false}
+      # Whether anyone may make an account here without an invite.
+      COMVOIP_OPEN_SIGNUP: ${COMVOIP_OPEN_SIGNUP:-false}
       # A server network: the other servers this one lists (it keeps the
       # list), or the invite it joined by; at most one of the two.
       COMVOIP_NETWORK_SERVERS: ${COMVOIP_NETWORK_SERVERS:-}

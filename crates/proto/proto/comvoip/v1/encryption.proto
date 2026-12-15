@@ -86,6 +86,10 @@ message Text {
   string body = 1;
   bytes reply_to = 2; // the message id replied to, or empty
   repeated Attachment attachments = 3;
+  // The sender's profile key (32 bytes), or empty: it opens the sealed
+  // profile the sender's home serves, so whoever reads the sender's
+  // messages sees their picture, status line and description.
+  bytes profile_key = 4;
 }
 
 // A file sent with a text: where it is, how to fetch it and how to open

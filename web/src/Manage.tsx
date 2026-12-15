@@ -871,12 +871,15 @@ export function MemberCard({
   community,
   member,
   onClose,
+  profile,
 }: {
   client: Client;
   screen: Screen;
   community: Community;
   member: Member;
   onClose: () => void;
+  /// Their picture and what their profile says, shown first.
+  profile?: ReactNode;
 }) {
   const p = community.permissions;
   const me = screen.view?.me;
@@ -900,6 +903,7 @@ export function MemberCard({
   return (
     <Dialog title={name} onClose={onClose}>
       <div className="stack">
+        {profile}
         <p className="muted">
           {member.address} · {member.online ? "Online" : "Offline"}
           {member.owner && <span className="badge">owner</span>}

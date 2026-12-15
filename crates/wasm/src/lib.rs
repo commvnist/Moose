@@ -467,6 +467,61 @@ pub fn change_keys(
     .to_string())
 }
 
+/// A new recovery key, in the form shown for saving.
+#[wasm_bindgen]
+pub fn new_recovery_key() -> String {
+    RecoveryKey::generate().to_display()
+}
+
+/// `document`'s next version naming the recovery key `new_recovery` in
+/// place of `recovery` (both as shown and typed), and carrying the change
+/// `recovery` signs, so everyone who knows the identity follows it. Fails
+/// with "That isn't your recovery key." when `recovery` doesn't parse or
+/// isn't the one `document` names.
+#[wasm_bindgen]
+pub fn with_recovery(
+    identity_seed: &str,
+    document: &str,
+    recovery: &str,
+    new_recovery: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let wrong = || JsError::new("That isn't your recovery key.");
+    let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
+    let new_recovery = RecoveryKey::parse(new_recovery).map_err(err)?;
+    let next = comvoip_core::identity::change_recovery(
+        &signing_key(identity_seed)?,
+        &signed(document)?,
+        &recovery,
+        &new_recovery,
+        (now_ms / 1000.0) as u64,
+    )
+    .map_err(|e| match e {
+        comvoip_core::identity::IdentityError::NotRecoveryKey => wrong(),
+        other => err(other),
+    })?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
+/// `document`'s next version shown as `display_name` (1 to 64
+/// characters, trimmed).
+#[wasm_bindgen]
+pub fn with_display_name(
+    identity_seed: &str,
+    document: &str,
+    display_name: &str,
+) -> Result<String, JsError> {
+    let display_name = display_name.trim();
+    if display_name.is_empty() || display_name.chars().count() > 64 {
+        return Err(JsError::new("A display name has 1 to 64 characters."));
+    }
+    let next = next_document(&signing_key(identity_seed)?, &signed(document)?, |c| {
+        c.display_name = display_name.to_owned();
+    })
+    .map_err(err)?;
+    Ok(b64(&next.encode_to_vec()))
+}
+
 /// Whether `statement` (the bytes the home serves at
 /// `/.well-known/comvoip/rotation/{key}`, base64url) moves this device's
 /// identity away, signed by the recovery key its own `document` pins: the
@@ -529,8 +584,18 @@ pub fn document_info(document: &str) -> Result<String, JsError> {
             "issuedAt": x.issued_at,
         })).collect::<Vec<_>>(),
         "revoked": d.revoked.iter().map(|k| b64(k.as_bytes())).collect::<Vec<_>>(),
+        "recovery": b64(d.recovery.sign_key.as_bytes()),
     })
     .to_string())
+}
+
+/// The public signing key (unpadded base64url) of the recovery key
+/// `recovery` as shown: what `document_info`'s `recovery` names when a
+/// document pins it.
+#[wasm_bindgen]
+pub fn recovery_public(recovery: &str) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    Ok(b64(recovery.signing_key().public().as_bytes()))
 }
 
 /// A fresh random vault key.
@@ -1160,6 +1225,13 @@ impl Session {
         Ok(())
     }
 
+    /// The profile key (unpadded base64url, 32 bytes) sent with each text
+    /// from now on; empty to send none.
+    pub fn set_profile_key(&mut self, key: &str) -> Result<(), JsError> {
+        self.engine.set_profile_key(unb64(key)?);
+        Ok(())
+    }
+
     /// Joins `channel`'s call, preferring `via`'s LiveKit (a server's
     /// name; this server's own for none other): a `callToken` event
     /// follows, or a `callTicket` to redeem at the server the call is
@@ -1471,6 +1543,7 @@ fn event_json(event: &Event) -> Value {
                 "type": a.r#type,
                 "size": a.size,
             })).collect::<Vec<_>>(),
+            "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "history": m.history,
         }),
         Event::UploadReady {

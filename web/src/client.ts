@@ -1,6 +1,6 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
-import type { CallEvent, Envelope, Push, ReplyEnvelope, Request, Screen } from "./protocol";
+import type { CallEvent, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 
 export class WorkerError extends Error {
   constructor(
@@ -18,6 +18,9 @@ export class Client {
   private listeners = new Set<(screen: Screen) => void>();
   private callListeners = new Set<(where: string, event: CallEvent) => void>();
   private removedListeners = new Set<(keysChanged: boolean) => void>();
+  /// The newest screen, for components that read it outside the tree.
+  private last: Screen | null = null;
+  private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
@@ -27,7 +30,10 @@ export class Client {
           for (const listener of this.callListeners) listener(data.where, data.event);
         } else if (data.type === "removed") {
           for (const listener of this.removedListeners) listener(data.keysChanged);
+        } else if (data.type === "profiles") {
+          for (const listener of this.profileListeners) listener(data.profiles);
         } else {
+          this.last = data.screen;
           for (const listener of this.listeners) listener(data.screen);
         }
         return;
@@ -63,9 +69,18 @@ export class Client {
     return () => this.listeners.delete(listener);
   }
 
+  /// For `useSyncExternalStore`: the newest screen and its changes.
+  subscribeScreen = (listener: () => void) => this.onScreen(listener);
+  screen = () => this.last;
+
   onRemoved(listener: (keysChanged: boolean) => void): () => void {
     this.removedListeners.add(listener);
     return () => this.removedListeners.delete(listener);
+  }
+
+  onProfiles(listener: (profiles: Record<string, Profile>) => void): () => void {
+    this.profileListeners.add(listener);
+    return () => this.profileListeners.delete(listener);
   }
 
   onCall(listener: (where: string, event: CallEvent) => void): () => void {

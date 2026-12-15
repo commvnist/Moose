@@ -2059,4 +2059,72 @@ label.inline {
     min-width: 2rem;
     height: 2rem;
   }
+
+/* Profiles */
+
+img.avatar {
+  object-fit: cover;
+  background: var(--bg-soft);
+}
+
+.avatar.large {
+  width: 4.5rem;
+  height: 4.5rem;
+  font-size: 1.8rem;
+}
+
+.member-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.member-status {
+  color: var(--muted);
+  font-size: 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-head,
+.profile-picture-row {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.profile-details {
+  min-width: 0;
+}
+
+.profile-status {
+  margin: 0 0 0.25rem;
+  font-weight: 500;
+}
+
+.profile-about {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+/* A file input's label, looking like a button. */
+label.button-like {
+  cursor: pointer;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 0.55rem 0.95rem;
+  font-weight: 500;
+  align-self: flex-start;
+}
+
+label.button-like:hover {
+  background: var(--bg-soft);
+}
+
+label.button-like:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

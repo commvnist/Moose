@@ -68,6 +68,11 @@ pub struct Config {
     /// this server's bandwidth and storage for people it isn't home to.
     /// Needs `hub_moves`.
     pub host_for_members: bool,
+    /// Whether anyone may make an account here without an invite
+    /// (`COMVOIP_OPEN_SIGNUP`, default off), once the server's owner has
+    /// claimed it. Such an account joins no community: joining one still
+    /// takes its invite. Sign-ups are limited to 3 an hour per network.
+    pub open_signup: bool,
     /// Whether this server passes its home accounts' requests for
     /// conversations it keeps replicas of on to their hubs, and takes
     /// requests other servers relay for their own accounts in the
@@ -224,6 +229,7 @@ impl Config {
         let hub_moves = switch(&lookup, "COMVOIP_HUB_MOVES", true)?;
         let replicas = switch(&lookup, "COMVOIP_REPLICAS", true)?;
         let host_for_members = switch(&lookup, "COMVOIP_HOST_FOR_MEMBERS", false)?;
+        let open_signup = switch(&lookup, "COMVOIP_OPEN_SIGNUP", false)?;
         let relay = switch(&lookup, "COMVOIP_RELAY", true)?;
         let failover = switch(&lookup, "COMVOIP_FAILOVER", true)?;
         let peer_origins = peer_origins(&lookup)?;
@@ -256,6 +262,7 @@ impl Config {
             hub_moves,
             replicas,
             host_for_members,
+            open_signup,
             relay,
             failover,
             failover_after: std::time::Duration::from_secs(

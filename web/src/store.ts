@@ -161,6 +161,14 @@ export interface Saved {
   follows?: { old: string; next: string; at: number; followed?: boolean }[];
   /// When this device last took new keys of the account's own.
   keysChangedAt?: number;
+  /// This account's profile key (base64url), which its texts carry and
+  /// the vault item `profile` holds, once one was made.
+  profileKey?: string;
+  /// Profile keys others' messages carried, by their address.
+  profileKeys?: Record<string, string>;
+  /// A new recovery key sent to the home and not yet seen there: shown
+  /// once the home's document names it, dropped otherwise.
+  recoveryChange?: { fresh: string; at: number };
 }
 
 /// A key change kept until it is seen to land, with any earlier one still

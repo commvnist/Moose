@@ -15,6 +15,7 @@ fn text(body: &str) -> pb::Content {
             body: body.into(),
             reply_to: vec![],
             attachments: vec![],
+            profile_key: vec![],
         })),
     }
 }

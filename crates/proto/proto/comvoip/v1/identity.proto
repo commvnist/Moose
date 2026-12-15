@@ -41,6 +41,11 @@ message IdentityDocument {
   // changes the address (a move): two versions made apart are told apart
   // by it.
   string moved_from = 8;
+  // The recovery-key changes that led to `recovery`, oldest first, each a
+  // `RecoveryChange` signed by the recovery key it replaces. Whoever still
+  // pins an earlier recovery key follows them to this one. At most 8 are
+  // kept.
+  repeated Signed recovery_changes = 9;
 }
 
 // Signed by the current recovery signing key: the identity key moves.

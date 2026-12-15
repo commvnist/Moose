@@ -23,6 +23,7 @@ pub mod media;
 pub mod moves;
 pub mod network;
 pub mod peer;
+pub mod profile;
 pub mod relay;
 pub mod replicas;
 pub mod servers;
@@ -375,6 +376,7 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/account/password/login/finish",
             post(account::password_login_finish),
         )
+        .route("/v1/signup", get(account::signup))
         .route("/v1/account/me", get(account::me))
         .route("/v1/account/sign-out", post(account::sign_out))
         .route("/v1/account/identity", put(account::identity_put))
@@ -413,6 +415,16 @@ pub fn router(app: Arc<App>) -> Router {
             "/.well-known/comvoip/rotation/{key}",
             get(account::rotation_statement)
                 .layer(axum::middleware::map_response(account::any_origin)),
+        )
+        .route(
+            "/v1/account/profile",
+            put(profile::put).layer(axum::extract::DefaultBodyLimit::max(
+                profile::MAX_PROFILE_BYTES,
+            )),
+        )
+        .route(
+            "/.well-known/comvoip/profile/{name}",
+            get(profile::get).layer(axum::middleware::map_response(account::any_origin)),
         )
         .route(
             "/.well-known/comvoip/id/{name}",
