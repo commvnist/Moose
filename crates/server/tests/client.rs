@@ -128,6 +128,9 @@ struct Double {
     captured: std::cell::RefCell<Vec<pb::StoredMessage>>,
     /// Stored messages added to every page of history.
     page_extra: Vec<pb::StoredMessage>,
+    /// Texts the device sends are kept here rather than sent.
+    swallow_sends: bool,
+    swallowed: Vec<pb::SendMessage>,
 }
 
 impl Double {
@@ -373,6 +376,10 @@ impl Peer {
                     self.double.entries_asked += 1;
                 }
                 Some(Request::SendMessage(m)) if m.control => self.double.sent_control += 1,
+                Some(Request::SendMessage(m)) if self.double.swallow_sends => {
+                    self.double.swallowed.push(m.clone());
+                    continue;
+                }
                 Some(Request::GetAttestations(_)) if self.double.ignore_attestations => continue,
                 Some(Request::GetEntries(_)) if self.double.fail_entries => {
                     self.engine
@@ -5625,4 +5632,75 @@ async fn a_shared_group_ended_while_its_key_package_claims_are_out_is_let_go() {
     .await;
     owner_peer.send(random, "together").await;
     alongside(&mut owner_peer, dave_peer.text(random, "together")).await;
+}
+
+#[tokio::test]
+async fn history_shows_nothing_sealed_by_a_device_its_owner_revoked() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut laptop = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, laptop.ready(general)).await;
+    let phone_key = SigningKey::generate();
+    let document = document_listing(&alice, &[&alice.device, &phone_key], 2);
+    let mut phone = Peer::connect(
+        &server,
+        keys_for(&alice, &phone_key, document),
+        Intent::SignIn,
+    )
+    .await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut laptop, phone.ready(general)),
+    )
+    .await;
+    laptop
+        .engine
+        .send_text(general, "from the laptop", now_ms());
+    alongside(&mut laptop, owner_peer.text(general, "from the laptop")).await;
+
+    // The phone is lost: whoever holds it seals a text at the epoch it
+    // still holds, and the server keeps it for history.
+    phone.double.swallow_sends = true;
+    phone
+        .engine
+        .send_text(general, "from the lost phone", now_ms());
+    phone.run_for(Duration::from_secs(1)).await;
+    let sealed = phone.double.swallowed.pop().unwrap();
+    drop(phone);
+
+    // Alice revokes it.
+    let mut admin = Client::login(&server, &alice).await.0;
+    let entry = admin
+        .entry(
+            &alice.identity,
+            Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(alice.document(3, vec![phone_key.public()])),
+            }),
+        )
+        .await;
+    let sequence = admin.submit(entry).await.unwrap().sequence;
+    owner_peer.at_head(sequence).await;
+
+    let stored = pb::StoredMessage {
+        id: 1_000_000,
+        channel: general,
+        sender_device: phone_key.public().to_vec(),
+        epoch: sealed.epoch,
+        envelope: sealed.envelope,
+        server_time: now_ms() / 1000,
+        control: false,
+    };
+    let double = Double {
+        page_extra: vec![stored],
+        ..Double::default()
+    };
+    let mut owner_peer = reconnect(&server, owner_peer, 0, double).await;
+    owner_peer.text(general, "from the laptop").await;
+    owner_peer.run_for(Duration::from_secs(2)).await;
+    assert!(
+        !owner_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "from the lost phone"))
+    );
 }

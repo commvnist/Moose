@@ -5081,7 +5081,10 @@ impl Engine {
             Err(EncryptionError::NoEpochKey(e)) if e > group.epoch() => Err(true),
             // The server accepted it at the group's epoch then; a commit
             // ordered after it has since moved this device on.
-            Err(EncryptionError::StaleEpoch(_)) => group.open(&m.envelope).map_err(|_| false),
+            Err(EncryptionError::StaleEpoch(_)) => match group.open(&m.envelope) {
+                Ok(o) if sent_by_listed_device(self.community.as_ref(), &o) => Ok(o),
+                _ => Err(false),
+            },
             Err(_) => Err(false),
         }
         // Sealed in another channel of the same group: the server moved it.
@@ -5223,6 +5226,7 @@ impl Engine {
         else {
             return;
         };
+        let community = self.community.as_ref();
         let ch = self.channels.entry(channel).or_default();
         let mut opened = Vec::new();
         // Some text was sealed before this device's oldest key, so only
@@ -5243,6 +5247,7 @@ impl Engine {
                 // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
                     && o.channel == channel
+                    && sent_by_listed_device(community, &o)
                 {
                     match &o.content.kind {
                         Some(pb::content::Kind::KeyringRequest(r)) => {
@@ -5265,6 +5270,7 @@ impl Engine {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel => continue,
+                Ok(o) if !sent_by_listed_device(community, &o) => continue,
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
@@ -5331,6 +5337,17 @@ impl Engine {
             self.sync_channel(channel);
         }
     }
+}
+
+/// Whether `opened` came from a device its sender's document, as the log
+/// holds it, lists unrevoked: what a stored message opened without the
+/// group's member list must show, so a device its owner revoked (lost or
+/// stolen) speaks for them no more. A sender no longer a member is taken
+/// as the message says: the log keeps no document of theirs.
+fn sent_by_listed_device(community: Option<&Community>, opened: &Opened) -> bool {
+    community
+        .and_then(|c| c.members.get(&opened.identity))
+        .is_none_or(|m| m.identity.document().device(&opened.device).is_ok())
 }
 
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
