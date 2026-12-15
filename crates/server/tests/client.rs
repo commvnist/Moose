@@ -1384,6 +1384,10 @@ async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried
     // The laptop's next change is signed on its stale head: it should be
     // caught up and sent again, as any change is the first time.
     let before = laptop.events.len();
+    // Names here are sealed: the laptop needs their key to set one.
+    laptop
+        .engine
+        .offer_names_key(owner_peer.engine.names_key().expect("the founder's key"));
     let mine = laptop.engine.identity().to_vec();
     let now = laptop.clock();
     assert!(laptop.engine.change(
@@ -1405,7 +1409,7 @@ async fn a_change_after_a_dropped_identity_update_is_still_caught_up_and_retried
         .collect();
     assert!(failed.is_empty(), "the next change was refused: {failed:?}");
     assert_eq!(
-        laptop.engine.community().unwrap().members[&alice.id()].nickname,
+        laptop.engine.shown_community().unwrap().members[&alice.id()].nickname,
         "al"
     );
     let _ = owner;

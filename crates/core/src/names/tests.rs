@@ -88,3 +88,15 @@ fn a_communitys_own_name_stays_plain_for_its_invite_page() {
     };
     assert_eq!((r.name.as_deref(), r.sealed_name), (Some("Books"), None));
 }
+
+#[test]
+fn clearing_a_topic_writes_no_name_and_stays_unsealed() {
+    let mut change = Change::EditChannel(pb::EditChannel {
+        channel: 1,
+        topic: Some(String::new()),
+        ..Default::default()
+    });
+    let before = change.clone();
+    seal_change(&mut change, &KEY, true);
+    assert_eq!(change, before);
+}

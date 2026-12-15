@@ -236,7 +236,10 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
     };
     // The same for an edit's optional field, which only a set name fills.
     let fill_edit = |field: Field, plain: &mut Option<String>, sealed: &mut Option<Vec<u8>>| {
-        if let (Some(plain), None) = (plain.as_mut(), sealed.as_ref()) {
+        // A cleared field (empty text) writes no name, so it stays unsealed.
+        if let (Some(plain), None) = (plain.as_mut(), sealed.as_ref())
+            && !plain.is_empty()
+        {
             let mut value = Vec::new();
             fill(field, plain, &mut value);
             *sealed = Some(value);
