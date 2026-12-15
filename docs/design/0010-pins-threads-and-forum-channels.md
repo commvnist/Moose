@@ -3,8 +3,8 @@
 - Status: approved (2026-12-15, by the owner's delegation: "Go with your recommendation", with merge, release and deploy preapproved)
 - Owner: Nick
 - Approvers: Nick
-- Decision record: docs/adr/0007-pins-threads-and-forum-channels.md (proposed)
-- Changes: 2026-12-15 first draft.
+- Decision record: docs/adr/0010-pins-threads-and-forum-channels.md (proposed)
+- Changes: 2026-12-15 first draft; 2026-12-15 renumbered from 0003 (another branch took that number); the hash check is tested on the app's placement rules rather than in the browser, since a kept message can't be altered from a browser test.
 
 ## Problem
 
@@ -26,9 +26,9 @@ Non-goals: private threads with their own member lists, forum tags and sorting p
 - R3 (request: "forum channels"). A member with Manage Channels creates a forum channel; its top level is a list of posts with titles, each opening its thread.
   - Alice creates forum "ideas"; Bob posts "Dark mode" with a body; Alice sees the post in the list and replies in it.
   - Edge: a post without a title (from an app that predates forums) is listed under its text's first line.
-- R4 (request: "all end-to-end encrypted"; ADR 0003). Titles, text and pin lists are sealed; the server cannot show a message under another root or as another pin (ADR 0007 D3).
+- R4 (request: "all end-to-end encrypted"; ADR 0003). Titles, text and pin lists are sealed; the server cannot show a message under another root or as another pin (ADR 0010 D3).
   - A server double answering a root's id with another envelope of the channel: the reader shows no thread under it.
-- R5 (ADR 0007 D5). Apps and servers released before this change keep working beside new ones.
+- R5 (ADR 0010 D5). Apps and servers released before this change keep working beside new ones.
   - A new app on a server without these fields shows threads (moved by readers from the channel listing) and pins (from messages it already loads).
 
 Quality targets: a thread or pin list opens with one request (two when pinned messages fall outside the loaded page); history answers stay within the current 100-message page; the reply count adds one index lookup per listed message.
@@ -76,7 +76,7 @@ Failures without an attacker:
 
 - A root deleted while a reply is in flight: the reply is refused `NOT_FOUND`, and the app says the thread is gone.
 - Moves or replicas to a server older than this change: indexes lost there; readers still place everything by sealed content, but threads open from the channel listing only (no server filter) and counts show 0.
-- Two moderators editing pins from the same starting list: one change lost (ADR 0007 Consequences).
+- Two moderators editing pins from the same starting list: one change lost (ADR 0010 Consequences).
 
 Threats, at the client-server boundary:
 
@@ -84,7 +84,7 @@ Threats, at the client-server boundary:
 - Tampering with placement (another root for a reply, another envelope for an id): readers place by the sealed reference and check hashes.
 - Withholding: a server can leave the newest pin lists out of its answers, so readers show an older list's pins, as it can withhold any message; it cannot show a message no moderator pinned.
 - Reply counts: the server's count, and a member can inflate one by sending messages listed under a root whose sealed thread names another; the opened thread shows the verified count.
-- Information disclosure: the server learns thread shape, reply counts, that a pin list changed and who sent it, and ids fetched for pins outside the loaded page. Accepted (ADR 0007).
+- Information disclosure: the server learns thread shape, reply counts, that a pin list changed and who sent it, and ids fetched for pins outside the loaded page. Accepted (ADR 0010).
 - Denial of service: thread replies and pin lists cost the sender's storage budget like any message; a pin list's 50 entries fit one envelope.
 - Elevation of privilege: none new; posting and replying need Send Messages as before, pins Manage Messages, forums Manage Channels.
 
@@ -94,7 +94,8 @@ Personal data: no new kind; titles and pin lists are sealed message content with
 
 - Server integration tests (crates/server/tests): thread filter and counts, `NOT_FOUND` roots of each refused kind, pin list permission and `MALFORMED` combinations, `ids` fetch across threads, delete cascade (live).
 - Engine tests (crates/client, server double): placement by sealed reference, pin list validity by permission and fallback, forum title rules, and a server double that ignores `thread`, `pins` and `ids` and lists replies and pin lists in the channel: replies are placed in their thread and pins are found from the channel listing.
-- Browser test (web/tests): two members pin, reply in a thread, create a forum and post; after a reload the thread reply stays out of the channel; a kept root whose hash no longer matches its replies' reference shows no thread under it.
+- Browser test (web/tests): two members pin, reply in a thread, create a forum and post; after a reload the thread reply stays out of the channel.
+- App placement test (web/tests/threads.spec.ts): a root whose hash no longer matches its replies' reference shows no thread under it, and a pin whose hash doesn't match shows no message.
 - The replayed delete cascade in moves is covered by a server test of the shared function.
 
 ## Rollout and way back
