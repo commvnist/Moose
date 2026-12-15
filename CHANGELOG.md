@@ -75,6 +75,25 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   verified, the mark goes and sending there waits until the notice is
   read.
 
+### Security
+
+- **An internal security audit** (docs/security/2026-12-internal-audit.md)
+  and its fixes: servers now limit what a visitor can send before signing
+  in and how many connections one network or site holds; wrong passwords,
+  key-package claims, strangers' inbox messages and relayed bodies are
+  limited per network; a session ends 90 days after it began; servers
+  check a failover notice's premises, bound copied message ids and logs,
+  and read relayed bodies only after the sender is known. The app shows a
+  message only in the channel its sealed envelope names, takes no history
+  from a removed device, and refuses malformed key material.
+- **Invites carry a proof** instead of the raw code (readers first): this
+  release reads the new form; apps write it from a later release, so older
+  apps keep joining.
+- **Signed, reproducible releases.** Each release comes with SHA256SUMS
+  signed by the release key in deploy/release-signers and a signed tag.
+  scripts/verify-release.sh checks them, and with --rebuild builds the
+  same commit and compares it byte for byte (docs/releases.md).
+
 ## [0.3.0] - 2026-12-15
 
 ### Changed
