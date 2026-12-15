@@ -3666,7 +3666,7 @@ function Conversation({
                     {m === null || m === "changed" ? (
                       <div className="pin-gone">
                         {m === null ? (
-                          <p className="muted">This message isn't available.</p>
+                          <p className="muted">This message hasn't loaded. It may have been deleted.</p>
                         ) : (
                           <p className="warning">This pinned message doesn't match the message the server now has under its id.</p>
                         )}

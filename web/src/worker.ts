@@ -91,6 +91,7 @@ import {
   PROFILE_STATUS_MAX,
   shownInline,
 } from "./protocol";
+import { takesNaming } from "./threads";
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
   History,
@@ -965,7 +966,7 @@ function addMessage(
     }
     // Only the message it kept: a server handing out another under its
     // id names no reply or pin to it.
-    if (!shown.hash && m.hash && shown.sender === m.sender && shown.sentAt === m.sentAt && shown.text === m.text) {
+    if (takesNaming(shown, m)) {
       Object.assign(shown, placement(m));
     }
     return false;

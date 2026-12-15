@@ -5680,7 +5680,22 @@ async fn a_pin_list_counts_only_while_its_sender_may_manage_messages() {
         !bob_peer
             .events
             .iter()
-            .any(|e| matches!(e, Event::Pins { pins, by: Some(_), .. } if pins.is_empty())),
-        "a list from a sender who may no longer manage messages is not shown"
+            .any(|e| matches!(e, Event::Pins { pins, .. } if pins.is_empty())),
+        "no empty pins are shown: not the list of a sender who may no longer manage messages, nor none before the owner's list opens"
     );
+}
+
+#[tokio::test]
+async fn a_pin_change_queued_when_the_connection_drops_is_sent_on_the_next() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.send_text(general, "pinned", now_ms());
+    let root = root_of(&owner_peer.text(general, "pinned").await);
+    // The change is queued, and the connection drops before it goes.
+    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    owner_peer.engine.disconnected();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    owner_peer.socket = socket;
+    owner_peer.pins(general, &[root]).await;
 }

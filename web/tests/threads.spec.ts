@@ -4,7 +4,7 @@
 
 import { test, expect } from "@playwright/test";
 import type { ChatMessage } from "../src/protocol";
-import { pinned, repliesOf, replyCount, topLevel } from "../src/threads";
+import { pinned, repliesOf, replyCount, takesNaming, topLevel } from "../src/threads";
 
 function message(id: number, fields: Partial<ChatMessage> = {}): ChatMessage {
   return { id, channel: 1, sender: "aa", sentAt: id, serverTime: id, text: `m${id}`, attachments: [], hash: `h${id}`, ...fields };
@@ -32,4 +32,12 @@ test("a pin shows its message only while the hash matches", () => {
   expect(pinned({ id: 2, hash: "h2" }, list)).toBe(list[1]);
   expect(pinned({ id: 2, hash: "h9" }, list)).toBe("changed");
   expect(pinned({ id: 7, hash: "h7" }, list)).toBeNull();
+});
+
+test("a message kept without a hash takes the server's naming only when the server's message is the one kept", () => {
+  const kept = message(5, { hash: undefined });
+  expect(takesNaming(kept, message(5))).toBe(true);
+  expect(takesNaming(kept, message(5, { text: "another" }))).toBe(false);
+  expect(takesNaming(kept, message(5, { sender: "bb" }))).toBe(false);
+  expect(takesNaming(kept, message(5, { sentAt: 9 }))).toBe(false);
 });

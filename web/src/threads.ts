@@ -48,3 +48,11 @@ export function known(pages: ChatMessage[], loaded: ChatMessage[]): ChatMessage[
   const ids = new Set(pages.map((m) => m.id));
   return [...pages, ...loaded.filter((m) => !ids.has(m.id))].sort((a, b) => a.id - b.id);
 }
+
+/// Whether `shown`, kept by an app that kept no hashes, takes the thread,
+/// title and hash of `m`, which the server now gives under its id: only
+/// when `m` is the message kept, so a server handing out another names no
+/// reply or pin to it.
+export function takesNaming(shown: ChatMessage, m: Omit<ChatMessage, "attachments">): boolean {
+  return !shown.hash && !!m.hash && shown.sender === m.sender && shown.sentAt === m.sentAt && shown.text === m.text;
+}
