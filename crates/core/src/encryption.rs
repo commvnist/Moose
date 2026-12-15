@@ -1767,6 +1767,32 @@ impl Group {
     /// Opens a stored message sealed at any epoch this device holds the key
     /// of, as history.
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
+        let (envelope, channel, plaintext) = self.decrypt(envelope)?;
+        let checked = verify_sealed(&plaintext)?;
+        // The signature covers the group and epoch, so a member cannot
+        // replay another's message into another group or epoch.
+        if checked.channel != channel || checked.epoch != envelope.epoch {
+            return Err(EncryptionError::BadMessage);
+        }
+        Ok(Opened {
+            channel,
+            identity: checked.identity,
+            device: checked.device,
+            epoch: checked.epoch,
+            sent_at: checked.sent_at,
+            content: checked.content,
+            gossip: checked.gossip,
+            id: checked.id,
+        })
+    }
+
+    /// A stored message's plaintext, its `Sealed` exactly as sealed, for a
+    /// report: a moderator checks its signature with [`verify_sealed`].
+    pub fn sealed_plaintext(&self, envelope: &[u8]) -> Result<Vec<u8>, EncryptionError> {
+        Ok(self.decrypt(envelope)?.2)
+    }
+
+    fn decrypt(&self, envelope: &[u8]) -> Result<(pb::Envelope, Id, Vec<u8>), EncryptionError> {
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
         let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
             .map(u64::from_be_bytes)
@@ -1790,34 +1816,56 @@ impl Group {
                 },
             )
             .map_err(|_| EncryptionError::BadMessage)?;
-        let sealed =
-            pb::Sealed::decode(plaintext.as_slice()).map_err(|_| EncryptionError::Malformed)?;
-        let certificate = sealed
-            .device_certificate
-            .ok_or(EncryptionError::Malformed)?;
-        let (identity, device) = certificate_owner(&certificate)?;
-        let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
-        let id: [u8; 32] = Sha256::digest(&signed.body).into();
-        let body = device
-            .verify(Purpose::Message, &signed)
-            .map_err(|_| EncryptionError::BadMessage)?;
-        let body = pb::SealedBody::decode(body).map_err(|_| EncryptionError::Malformed)?;
-        // The signature covers the group and epoch, so a member cannot
-        // replay another's message into another group or epoch.
-        if body.group_id != envelope.group_id || body.epoch != envelope.epoch {
-            return Err(EncryptionError::BadMessage);
-        }
-        Ok(Opened {
-            channel,
-            identity,
-            device,
-            epoch: body.epoch,
-            sent_at: body.sent_at,
-            content: body.content.ok_or(EncryptionError::Malformed)?,
-            gossip: body.gossip,
-            id,
-        })
+        Ok((envelope, channel, plaintext))
     }
+}
+
+/// A `Sealed` whose signature verifies under the device certificate it
+/// carries, which its identity signed.
+#[derive(Clone, Debug)]
+pub struct VerifiedSealed {
+    /// The channel its signed body names.
+    pub channel: Id,
+    pub identity: PublicKey,
+    pub device: PublicKey,
+    pub epoch: u64,
+    pub sent_at: u64,
+    pub content: pb::Content,
+    pub gossip: Option<Signed>,
+    /// The SHA-256 of the signed body, which names the message however it
+    /// is enveloped.
+    pub id: [u8; 32],
+}
+
+/// Checks a message's `Sealed` (its plaintext) on its own: the device
+/// certificate's signature by the identity inside it, and the body's
+/// signature by that device. Says nothing of whether the identity is a
+/// member; the caller judges that by its replay.
+pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
+    let sealed = pb::Sealed::decode(sealed).map_err(|_| EncryptionError::Malformed)?;
+    let certificate = sealed
+        .device_certificate
+        .ok_or(EncryptionError::Malformed)?;
+    let (identity, device) = certificate_owner(&certificate)?;
+    let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
+    let id: [u8; 32] = Sha256::digest(&signed.body).into();
+    let body = device
+        .verify(Purpose::Message, &signed)
+        .map_err(|_| EncryptionError::BadMessage)?;
+    let body = pb::SealedBody::decode(body).map_err(|_| EncryptionError::Malformed)?;
+    let channel = <[u8; 8]>::try_from(body.group_id.as_slice())
+        .map(u64::from_be_bytes)
+        .map_err(|_| EncryptionError::BadMessage)?;
+    Ok(VerifiedSealed {
+        channel,
+        identity,
+        device,
+        epoch: body.epoch,
+        sent_at: body.sent_at,
+        content: body.content.ok_or(EncryptionError::Malformed)?,
+        gossip: body.gossip,
+        id,
+    })
 }
 
 /// Who may read each channel as a log replays, and the sequence of the

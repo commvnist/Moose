@@ -15,7 +15,7 @@ const names = {
   Headphones: "headphones", HeadphonesOff: "headphone-off", Video: "video", VideoOff: "video-off", Phone: "phone",
   PhoneOff: "phone-off", Paperclip: "paperclip", Send: "send-horizontal", Lock: "lock", Users: "users",
   Download: "download", File: "file", Copy: "copy", ChevronLeft: "chevron-left", Search: "search",
-  ScreenShare: "screen-share", ScreenShareOff: "screen-share-off", Maximize: "maximize",
+  ScreenShare: "screen-share", ScreenShareOff: "screen-share-off", Maximize: "maximize", Flag: "flag",
   ShieldCheck: "shield-check", ScanQrCode: "scan-qr-code",
 };
 let src = `// Icons from Lucide ${JSON.parse(readFileSync(dir + "/package.json", "utf8")).version} (https://lucide.dev),

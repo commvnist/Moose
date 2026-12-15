@@ -5802,3 +5802,108 @@ async fn a_join_proving_its_invites_code_admits_the_joiner_and_leaves_no_code_in
             .any(|e| e.body.windows(code.len()).any(|w| w == code.as_slice()))
     );
 }
+
+// -- Moderation -------------------------------------------------------------
+
+#[tokio::test]
+async fn a_report_reaches_the_moderator_who_sees_the_message_as_its_author_sent_it() {
+    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "buy cheap watches").await;
+    let text = alongside(&mut owner_peer, bob_peer.text(general, "buy cheap watches")).await;
+
+    bob_peer.engine.report(
+        general,
+        text.id,
+        pb::ReportReason::Spam,
+        "posted everywhere",
+        bob_peer.clock(),
+    );
+    let reported = alongside(
+        &mut owner_peer,
+        bob_peer.until(|e| matches!(e, Event::Reported { .. })),
+    )
+    .await;
+    assert_eq!(
+        reported,
+        Event::Reported {
+            channel: general,
+            message: text.id,
+            reached: 1,
+            moderators: 1,
+        }
+    );
+    let Event::Reports(reports) = owner_peer
+        .until(|e| matches!(e, Event::Reports(r) if !r.is_empty()))
+        .await
+    else {
+        unreachable!()
+    };
+    let [report] = reports.as_slice() else {
+        panic!("one report expected, got {reports:?}")
+    };
+    assert_eq!((report.channel, report.message), (general, text.id));
+    assert_eq!(report.reason, pb::ReportReason::Spam);
+    assert_eq!(report.comment, "posted everywhere");
+    assert_eq!(report.problem, None);
+    let shown = report.reported.as_ref().unwrap();
+    assert_eq!(
+        (shown.sender, shown.text.as_str()),
+        (owner.id(), "buy cheap watches")
+    );
+
+    owner_peer
+        .engine
+        .close_report(report.id, owner_peer.clock());
+    owner_peer
+        .until(|e| matches!(e, Event::Reports(r) if r.is_empty()))
+        .await;
+}
+
+#[tokio::test]
+async fn automod_and_slow_mode_stop_a_text_before_it_is_sent_and_automod_hides_one_already_sent() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    // Said before the rule existed.
+    bob_peer.send(general, "oh darn").await;
+    alongside(&mut bob_peer, owner_peer.text(general, "oh darn")).await;
+    let rules = pb::AutomodRules {
+        rules: vec![pb::AutomodRule {
+            name: "No swearing".into(),
+            trigger: Some(pb::automod_rule::Trigger::Keywords(pb::Keywords {
+                terms: vec!["darn".into()],
+                allow: vec![],
+            })),
+            exempt_roles: vec![],
+            exempt_channels: vec![],
+        }],
+    };
+    let change = Change::SetCommunity(pb::SetCommunity {
+        automod: Some(rules),
+        ..Default::default()
+    });
+    assert!(owner_peer.engine.change(change, owner_peer.clock()));
+    let slow = Change::EditChannel(pb::EditChannel {
+        channel: general,
+        slowmode_seconds: Some(60),
+        ..Default::default()
+    });
+    assert!(owner_peer.engine.change(slow, owner_peer.clock()));
+    let head = owner_peer.engine.community().unwrap().head_sequence + 2;
+    alongside(&mut owner_peer, bob_peer.at_head(head)).await;
+
+    let failed = |e: &Event, what: &str| matches!(e, Event::Failed { channel: Some(c), message } if *c == general && message.contains(what));
+    bob_peer
+        .engine
+        .send_text(general, "darn it", bob_peer.clock());
+    bob_peer.until(|e| failed(e, "No swearing")).await;
+    // His earlier text holds slow mode's interval from when it was stored.
+    bob_peer.engine.send_text(general, "fine", bob_peer.clock());
+    bob_peer.until(|e| failed(e, "Slow mode")).await;
+
+    // A member reading the history sees Bob's earlier text hidden by the
+    // rule now in force.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    let got = alongside(&mut owner_peer, carol_peer.text(general, "oh darn")).await;
+    assert_eq!(got.held.as_deref(), Some("No swearing"));
+}

@@ -28,6 +28,7 @@ pub mod profile;
 pub mod push;
 pub mod relay;
 pub mod replicas;
+pub mod reports;
 pub mod servers;
 pub mod spaces;
 pub mod tickets;
@@ -239,6 +240,8 @@ pub struct App {
     pub calls: calls::Calls,
     /// Attachments' sealed files.
     pub media: media::Media,
+    /// Reports of messages to moderators.
+    pub reports: reports::Reports,
     /// This server's key and card.
     pub server: servers::ServerIdentity,
     /// Other servers' keys, from their cards.
@@ -308,6 +311,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let spaces =
         crate::spaces::Spaces::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let delivery = crate::delivery::Delivery::new(pool.clone(), events.clone());
+    let reports = reports::Reports::new(pool.clone(), events.clone());
     let calls = calls::Calls::new(config.livekit.clone(), config.federated_calls);
     let server = servers::ServerIdentity::load(&pool, &config).await?;
     let peers = servers::Peers::new(config.peer_origins.clone());
@@ -352,6 +356,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         link: link::Relay::default(),
         calls,
         media,
+        reports,
         server,
         peers,
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
@@ -628,6 +633,9 @@ pub async fn serve(
             }
             if let Err(e) = relay::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
+            }
+            if let Err(e) = reports::expire(&expiring.pool, gateway::now_seconds()).await {
+                tracing::warn!(error = %e, "expiring old reports failed; retrying in an hour");
             }
             if let Err(e) = expiring.delivery.expire(&expiring.community).await {
                 tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");

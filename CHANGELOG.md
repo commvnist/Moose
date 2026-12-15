@@ -66,6 +66,34 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   again. The lock changes or turns off only with the current PIN, and
   locks again after an hour without use (5 or 15 minutes, or only when
   the app closes, by choice), never during a call.
+- **Lock this device with a passkey.** On the website, in a browser
+  whose passkeys give the PRF extension, a passkey can lock the device
+  instead of a PIN, or with a PIN beside it as the other way in. One
+  passkey prompt unlocks; the passkey is made for this device's lock
+  alone, and its secret never leaves the browser.
+- **Moderation tools that keep messages end-to-end encrypted.**
+  - **Automod:** up to 10 rules in a community's settings, each matching
+    words and phrases (with `*` for more letters at either end, and words
+    that never match) or links outside allowed domains. Every member's
+    app refuses to send a message a rule matches and hides one that
+    arrives anyway, with **Show** for moderators to read it. Members who
+    manage messages, and the roles and channels a rule exempts, aren't
+    held to it.
+  - **Slow mode:** a channel can make each member wait from 5 seconds to
+    6 hours between messages; the server enforces it and the composer
+    counts down. Moderators are exempt.
+  - **Verification for new members:** none, a 10-minute wait from
+    joining, or a moderator's **Approve**. A member held back can read
+    but not send, speak, share video or share their screen; anyone
+    holding a role is never held back, and raising the level to approval
+    approves everyone already in.
+  - **Report a message:** members flag a message to the channel's
+    moderators with a reason. The report is sealed to the moderators'
+    devices, carrying the message as its author signed it, so moderators
+    see exactly what was sent; the server can't read the report and
+    keeps no record of who filed it. Moderators open **Reports** to
+    delete the message, time its author out, or close the report.
+    Reports go after 30 days.
 - **Verify a contact.** "Verify" on a direct conversation, beside each
   friend and on any community member's card shows a safety number that
   both people see the same, and a QR code the other can scan (where the

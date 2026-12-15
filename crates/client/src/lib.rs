@@ -13,6 +13,7 @@
 mod call;
 mod catch_up;
 pub mod mentions;
+mod moderation;
 mod placement;
 mod trust;
 
@@ -22,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use catch_up::Gossip;
 pub use comvoip_core::gossip::Trust;
+pub use moderation::{Report, Reported};
 use trust::Attestations;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
@@ -390,6 +392,17 @@ pub enum Event {
     WakeRefused {
         message: String,
     },
+    /// The open reports this device holds, newest first, each opened and
+    /// checked ([`Engine::fetch_reports`]).
+    Reports(Vec<Report>),
+    /// A report was filed, reaching `reached` of the channel's
+    /// `moderators` ([`Engine::report`]).
+    Reported {
+        channel: Id,
+        message: u64,
+        reached: usize,
+        moderators: usize,
+    },
 }
 
 /// How far a copy for a move has got.
@@ -442,6 +455,9 @@ pub struct Message {
     pub profile_key: Vec<u8>,
     /// Loaded from history rather than received live.
     pub history: bool,
+    /// The automod rule the text matches, which hides it until someone
+    /// chooses to show it.
+    pub held: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -559,6 +575,23 @@ enum Pending {
     },
     RemoveUpload,
     SetWake,
+    /// This device's report key.
+    ReportKey,
+    /// The open reports this device holds copies of.
+    Reports,
+    CloseReport,
+    /// The stored message a report being filed names.
+    ReportMessage(moderation::Filing),
+    /// The moderators' report keys, for a report whose message's sealed
+    /// bytes are held.
+    ReportKeys(moderation::Filing, Vec<u8>),
+    /// A report sealed to `reached` of the channel's `moderators`.
+    Report {
+        channel: Id,
+        message: u64,
+        reached: usize,
+        moderators: usize,
+    },
 }
 
 impl Pending {
@@ -773,6 +806,7 @@ pub struct Engine {
     voice_known: bool,
     /// Who is online was asked on this connection.
     presence_asked: bool,
+    moderation: moderation::Moderation,
     /// The log, entry `i` at sequence `i`, and its replay.
     log: Vec<Signed>,
     community: Option<Community>,
@@ -880,6 +914,7 @@ impl Engine {
             call_started: BTreeMap::new(),
             voice_known: false,
             presence_asked: false,
+            moderation: Default::default(),
             log: Vec::new(),
             community: None,
             // Readers matter only once this device is one: a device
@@ -1954,6 +1989,7 @@ impl Engine {
         self.voice.clear();
         self.voice_known = false;
         self.presence_asked = false;
+        self.moderation.disconnected();
         self.submitting = false;
         self.retried = false;
         self.fetching_entries = false;
@@ -2013,6 +2049,9 @@ impl Engine {
         }
         if self.paused_for_moderator(channel) {
             return self.fail(Some(channel), PAUSED);
+        }
+        if let Some(why) = self.refuse_text(channel, text) {
+            return self.fail(Some(channel), why);
         }
         self.channels
             .entry(channel)
@@ -2111,7 +2150,10 @@ impl Engine {
             self.now,
             change.clone(),
         );
-        if let Err(e) = c.apply(&entry) {
+        if let Err(e) = c
+            .check_new(&entry)
+            .and_then(|()| c.apply(&entry).map(|_| ()))
+        {
             self.fail(None, change_refused(&e));
             return false;
         }
@@ -2138,12 +2180,18 @@ impl Engine {
             .chain(self.calls_wakeup())
             .chain(self.names_retry_at)
             .chain(self.slots.values().filter_map(|s| s.turn_at))
+            .chain(self.verification_wakeup())
             .min()
     }
 
     /// Lets time pass: sends requests whose turn has come.
     pub fn tick(&mut self, now_ms: u64) {
+        let verified_at = self.verification_wakeup();
         self.set_time(now_ms);
+        if verified_at.is_some_and(|at| now_ms >= at) {
+            // The member may send now; nothing else marks the change.
+            self.events.push(Event::CommunityChanged);
+        }
         self.catch_up_tick();
         self.attest_if_due();
         self.calls_tick();
@@ -2604,6 +2652,13 @@ impl Engine {
             }
             (Pending::Send { channel, slot }, Reply::MessageAccepted(a)) => {
                 self.slots.entry(slot).or_default().busy = false;
+                if self
+                    .channels
+                    .get(&channel)
+                    .is_some_and(|ch| matches!(ch.outbox.front(), Some(Outgoing::Text(_))))
+                {
+                    self.sent_at(channel, a.server_time);
+                }
                 let ch = self.channels.entry(channel).or_default();
                 if let Some(Outgoing::Text(queued)) = ch.outbox.pop_front()
                     && ch.seen.insert(a.id)
@@ -2630,6 +2685,7 @@ impl Engine {
                         attachments: queued.attachments,
                         profile_key: self.profile_key.clone(),
                         history: false,
+                        held: None,
                     }));
                 }
                 self.sync_slot(slot);
@@ -2655,6 +2711,29 @@ impl Engine {
             }
             (Pending::RemoveUpload, Reply::Ok(_)) => {}
             (Pending::SetWake, Reply::Ok(_)) => {}
+            (Pending::ReportKey, Reply::Ok(_)) => {}
+            (Pending::Reports, Reply::Reports(r)) => self.reports(r.reports),
+            (Pending::CloseReport, Reply::Ok(_)) => self.fetch_reports(true),
+            (Pending::ReportMessage(filing), Reply::Messages(m)) => {
+                self.report_message(filing, m.messages);
+            }
+            (Pending::ReportKeys(filing, sealed), Reply::ReportKeys(k)) => {
+                self.report_to(filing, sealed, k.keys);
+            }
+            (
+                Pending::Report {
+                    channel,
+                    message,
+                    reached,
+                    moderators,
+                },
+                Reply::Ok(_),
+            ) => self.events.push(Event::Reported {
+                channel,
+                message,
+                reached,
+                moderators,
+            }),
             (Pending::History { channel }, Reply::Messages(m)) => {
                 self.history(channel, m.messages);
             }
@@ -2715,6 +2794,12 @@ impl Engine {
             // A server that doesn't take it (an older one) gives this
             // device no wakes until it connects again.
             Pending::SetWake => self.events.push(Event::WakeRefused { message: e.message }),
+            // Sent again on the next connection.
+            Pending::ReportKey => {}
+            Pending::Reports | Pending::CloseReport => self.fail(None, e.message),
+            Pending::ReportMessage(moderation::Filing { channel, .. })
+            | Pending::ReportKeys(moderation::Filing { channel, .. }, _)
+            | Pending::Report { channel, .. } => self.fail(Some(channel), e.message),
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
                 self.fetching_entries = false;
                 self.events.push(Event::DeviceRevoked);
@@ -3425,6 +3510,10 @@ impl Engine {
             let missing = self.setup_missing(&intent);
             self.changes.extend(missing);
         }
+        if self.signed_in {
+            self.publish_report_key();
+        }
+        self.fetch_reports(false);
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
@@ -3878,6 +3967,7 @@ impl Engine {
             }
             Some(E::Message(m)) => self.arrived(m, true),
             Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
+            Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::IdentityUpdated(document)) => {
                 let own = comvoip_core::identity::verify_document(&document)
                     .is_ok_and(|d| d.identity_key == self.keys.identity.public());
@@ -4845,6 +4935,21 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         }
+        let refused = match self.channels[&channel].outbox.front() {
+            Some(Outgoing::Text(text)) => self.automod_refusal(channel, &text.body),
+            _ => None,
+        };
+        if let Some(why) = refused {
+            if let Some(Outgoing::Text(text)) = self
+                .channels
+                .get_mut(&channel)
+                .and_then(|c| c.outbox.pop_front())
+            {
+                self.give_up_files(&text);
+            }
+            self.fail(Some(channel), why);
+            return self.send_next(slot);
+        }
         let gossip = self.log.last().cloned();
         let held = self.sending_held();
         let paused = self.paused_for_moderator(channel);
@@ -5111,6 +5216,10 @@ impl Engine {
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
                 } else if let Some((text, attachments, profile_key)) = text_of(&opened.content) {
+                    if opened.identity == self.identity() {
+                        self.sent_at(channel, m.server_time);
+                    }
+                    let held = self.automod_hold(&opened.identity, channel, &text);
                     self.events.push(Event::Message(Message {
                         channel,
                         id: m.id,
@@ -5122,6 +5231,7 @@ impl Engine {
                         attachments,
                         profile_key,
                         history: false,
+                        held,
                     }));
                 }
             }
@@ -5305,10 +5415,18 @@ impl Engine {
                     attachments,
                     profile_key,
                     history: true,
+                    held: None,
                 });
             }
         }
         opened.sort_by_key(|m| m.id);
+        let me = self.identity();
+        for m in &mut opened {
+            if m.sender == me {
+                self.sent_at(channel, m.server_time);
+            }
+            m.held = self.automod_hold(&m.sender, channel, &m.text);
+        }
         self.events.extend(opened.into_iter().map(Event::Message));
         for (id, device, gossip, server_time) in heads {
             self.heard(channel, id, device, gossip, server_time);
@@ -5596,6 +5714,128 @@ mod tests {
         assert_eq!(engine.log.len(), 402);
         let me = engine.identity();
         assert!(engine.community.as_ref().unwrap().is_member(&me));
+    }
+
+    #[test]
+    fn a_report_names_its_author_only_when_the_log_shows_that_device_as_theirs() {
+        use comvoip_core::identity::issue_device_certificate;
+        use comvoip_core::keys::Purpose;
+        use comvoip_core::report;
+        let built = comvoip_core::community::benchmark_log(3, 10).unwrap();
+        let state = pb::ClientState {
+            identity_seed: built.newcomer.to_seed().to_vec(),
+            device_seed: built.newcomer_device.to_seed().to_vec(),
+            document: Some(built.newcomer_document.clone()),
+            certificate: Some(built.newcomer_certificate.clone()),
+            log: built.log.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut engine = Engine::restore(&state, "chat.example").unwrap();
+        let channel = *built.state.channels.keys().next().unwrap();
+        let device = &built.newcomer_device;
+        let body = pb::SealedBody {
+            group_id: channel.to_be_bytes().to_vec(),
+            epoch: 3,
+            sent_at: 1000,
+            content: Some(pb::Content {
+                kind: Some(pb::content::Kind::Text(pb::Text {
+                    body: "buy now".into(),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+        let signed = device.sign(Purpose::Message, body.encode_to_vec());
+        // The same body the member's device signed, under its own
+        // certificate, under one a stranger issued for that device, and
+        // under one another member issued for it.
+        let stranger = comvoip_core::keys::SigningKey::generate();
+        let report_of = |id: u64, by: &comvoip_core::keys::SigningKey| {
+            let sealed = pb::Sealed {
+                body: Some(signed.clone()),
+                device_certificate: Some(issue_device_certificate(by, device.public(), "", 1)),
+            };
+            let (_, seal_key) = report::verify_report_key(&report::report_key(device)).unwrap();
+            pb::Report {
+                id,
+                channel,
+                message: 42,
+                created_at: 1,
+                sealed: report::seal(
+                    &seal_key,
+                    &pb::ReportBody {
+                        channel,
+                        message: 42,
+                        sealed_message: sealed.encode_to_vec(),
+                        reason: pb::ReportReason::Spam.into(),
+                        comment: String::new(),
+                    },
+                ),
+                sender_device: device.public().to_vec(),
+                epoch: 3,
+            }
+        };
+        engine.events.clear();
+        engine.reports(vec![
+            report_of(1, &built.newcomer),
+            report_of(2, &stranger),
+            report_of(3, &built.owner),
+        ]);
+        let Some(Event::Reports(reports)) = engine.events.pop() else {
+            panic!("{:?}", engine.events)
+        };
+        let shown: Vec<_> = reports
+            .iter()
+            .map(|r| (r.reported.as_ref().map(|x| x.sender), r.problem.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Some(built.newcomer.public()), false),
+                (None, true),
+                (None, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_view_is_shown_again_when_the_verification_wait_ends() {
+        let built = comvoip_core::community::benchmark_log(3, 10).unwrap();
+        let mut log = built.log.clone();
+        let joined = built.state.members[&built.newcomer.public()].joined_at;
+        log.push(comvoip_core::community::sign_entry(
+            &built.owner,
+            built.state.head_sequence + 1,
+            Some(built.state.head_hash),
+            joined + 1,
+            pb::community_entry::Change::SetCommunity(pb::SetCommunity {
+                verification_level: Some(pb::VerificationLevel::Wait.into()),
+                ..Default::default()
+            }),
+        ));
+        let state = pb::ClientState {
+            identity_seed: built.newcomer.to_seed().to_vec(),
+            device_seed: built.newcomer_device.to_seed().to_vec(),
+            document: Some(built.newcomer_document.clone()),
+            certificate: Some(built.newcomer_certificate.clone()),
+            log,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut engine = Engine::restore(&state, "chat.example").unwrap();
+        engine.tick((joined + 60) * 1000);
+        assert_eq!(engine.verification_wait(), 540);
+        let ends = (joined + 600) * 1000;
+        assert!(engine.next_wakeup().is_some_and(|at| at <= ends));
+        engine.events.clear();
+        engine.tick(ends);
+        assert_eq!(engine.verification_wait(), 0);
+        assert!(
+            engine.events.contains(&Event::CommunityChanged),
+            "{:?}",
+            engine.events
+        );
     }
 
     /// `cargo test --release -p comvoip-client join_benchmark -- --ignored --nocapture`

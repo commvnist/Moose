@@ -1302,6 +1302,44 @@ async fn handle(
                 .collect();
             to.reply(id, Reply::Groups(pb::Groups { groups }))
         }
+        Request::SetReportKey(k) => match app.reports.set_key(session, &k).await {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
+        Request::GetReportKeys(g) => {
+            match app
+                .reports
+                .keys(community, session, &g, now_seconds())
+                .await
+            {
+                Ok(keys) => to.reply(id, Reply::ReportKeys(keys)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::SubmitReport(r) => {
+            match app
+                .reports
+                .submit(community, session, &r, now_seconds())
+                .await
+            {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GetReports(_) => match app.reports.list(community, session, now_seconds()).await {
+            Ok(reports) => to.reply(id, Reply::Reports(reports)),
+            Err(f) => to.failure(id, f),
+        },
+        Request::CloseReport(c) => {
+            match app
+                .reports
+                .close(community, session, &c, now_seconds())
+                .await
+            {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
         Request::GetHistory(h) => match app.delivery.history(community, session, &h).await {
             Ok(messages) => to.reply(id, Reply::Messages(messages)),
             Err(f) => to.failure(id, f),

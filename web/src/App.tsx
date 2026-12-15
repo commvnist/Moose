@@ -14,7 +14,16 @@ import {
 import { Calls, canShareScreens, type CallState } from "./call";
 import { desktop } from "./desktop";
 import { Client, WorkerError } from "./client";
-import { Cancelled, NoPrf, makePasskey, passkeysLikely, usePasskey } from "./passkey";
+import {
+  Cancelled,
+  NoPrf,
+  lockPasskeyPrf,
+  lockSalt,
+  makeLockPasskey,
+  makePasskey,
+  passkeysLikely,
+  usePasskey,
+} from "./passkey";
 import {
   CategorySettings,
   ChannelSettings,
@@ -29,11 +38,13 @@ import {
   can,
   colorOf,
   mayManage,
+  slowmodeText,
   type Community,
 } from "./Manage";
 import {
   ChevronLeftIcon,
   CloseIcon,
+  FlagIcon,
   CopyIcon,
   DownloadIcon,
   FileIcon,
@@ -77,6 +88,8 @@ import type {
   Admission,
   Badge,
   Channel,
+  Report,
+  ReportReason,
   ChatMessage,
   Contacts,
   ConversationCall,
@@ -85,10 +98,12 @@ import type {
   HomeScreen,
   InitReply,
   KeyChange,
+  LockState,
   Member,
   Role,
   Screen,
   ServerTab,
+  Verification,
   View,
 } from "./protocol";
 
@@ -118,8 +133,8 @@ function useIdleLock() {
     let idle: number | null = null;
     let last = Date.now();
     const read = () =>
-      client.request<{ pin: boolean; idle: number | null }>({ op: "lockState" }).then(
-        (s) => (idle = s.pin ? s.idle : null),
+      client.request<LockState>({ op: "lockState" }).then(
+        (s) => (idle = s.pin || s.passkey ? s.idle : null),
         () => (idle = null),
       );
     void read();
@@ -633,20 +648,43 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [forgot, setForgot] = useState(false);
+  const passkey = locked.passkey;
+  // With a passkey, the PIN is the fallback, shown on request.
+  const [withPin, setWithPin] = useState(!passkey);
   const digits = locked.pin?.digits ?? false;
-  const noun = digits ? "PIN" : "passphrase";
-  const unlock = (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
+  const noun = locked.pin ? (digits ? "PIN" : "passphrase") : "passkey";
+  const open = (request: { op: "unlock"; pin: string } | { op: "unlock"; prf: string }) =>
     client
-      .request<{ account: boolean }>({ op: "unlock", pin })
+      .request<{ account: boolean }>(request)
       .then((r) => onOpen(r.account))
       .catch((err: Error) => {
         setError(err.message);
         setPin("");
         setBusy(false);
       });
+  const unlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    void open({ op: "unlock", pin });
+  };
+  const unlockWithPasskey = () => {
+    if (!passkey) return;
+    setBusy(true);
+    setError(null);
+    lockPasskeyPrf(passkey.credentialId, passkey.salt).then(
+      (prf) => open({ op: "unlock", prf }),
+      (err: Error) => {
+        setError(
+          err instanceof Cancelled
+            ? "The passkey wasn't used. Try again."
+            : err instanceof NoPrf
+              ? `This passkey gave no answer this browser can use. Try again, or ${locked.pin ? "use your PIN" : "erase this device"}.`
+              : err.message,
+        );
+        setBusy(false);
+      },
+    );
   };
   if (forgot) {
     return (
@@ -692,31 +730,45 @@ function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: bool
     <Centered>
       <Logo />
       <h1>This device is locked</h1>
-      <form onSubmit={unlock} className="stack sign-in">
-        <label>
-          <span>Your {noun}</span>
-          <input
-            type="password"
-            inputMode={digits ? "numeric" : undefined}
-            value={pin}
-            onChange={(e) => setPin(e.target.value)}
-            autoComplete="off"
-            autoFocus
-            disabled={busy}
-          />
-        </label>
+      <div className="stack sign-in">
+        {passkey && (
+          <button type="button" className="primary" onClick={unlockWithPasskey} disabled={busy}>
+            {busy && !withPin ? "Unlocking…" : "Unlock with your passkey"}
+          </button>
+        )}
+        {locked.pin && withPin && (
+          <form onSubmit={unlock} className="stack">
+            <label>
+              <span>Your {noun}</span>
+              <input
+                type="password"
+                inputMode={digits ? "numeric" : undefined}
+                value={pin}
+                onChange={(e) => setPin(e.target.value)}
+                autoComplete="off"
+                autoFocus
+                disabled={busy}
+              />
+            </label>
+            <button className="primary" type="submit" disabled={busy || !pin}>
+              {busy ? "Unlocking…" : "Unlock"}
+            </button>
+          </form>
+        )}
         {error && (
           <p role="alert" className="error">
             {error}
           </p>
         )}
-        <button className="primary" type="submit" disabled={busy || !pin}>
-          {busy ? "Unlocking…" : "Unlock"}
-        </button>
+        {locked.pin && !withPin && (
+          <button type="button" className="link" onClick={() => setWithPin(true)} disabled={busy}>
+            Use your {noun} instead
+          </button>
+        )}
         <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
-          Forgot your {noun}?
+          {locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}
         </button>
-      </form>
+      </div>
     </Centered>
   );
 }
@@ -1525,6 +1577,8 @@ type Open =
   | { dialog: "member"; id: string }
   | { dialog: "members" }
   | { dialog: "search" }
+  | { dialog: "reports" }
+  | { dialog: "report"; message: ChatMessage; name: string }
   | null;
 
 function Chat({ screen }: { screen: Screen }) {
@@ -1592,6 +1646,7 @@ function Chat({ screen }: { screen: Screen }) {
   }
   const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
   const close = () => setOpen(null);
+  openReport = (message, name) => setOpen({ dialog: "report", message, name });
   return (
     <div className="app" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
@@ -1615,6 +1670,14 @@ function Chat({ screen }: { screen: Screen }) {
             </button>
           )}
         </header>
+        {community.moderates && (
+          <div className="sidebar-actions">
+            <button className="invite" onClick={() => setOpen({ dialog: "reports" })}>
+              <FlagIcon size={16} />
+              Reports{screen.reports?.length ? ` (${screen.reports.length})` : ""}
+            </button>
+          </div>
+        )}
         {(can(community.permissions, P.createInvite) || manageChannels) && (
           <div className="sidebar-actions">
             {can(community.permissions, P.createInvite) && (
@@ -1734,6 +1797,9 @@ function Chat({ screen }: { screen: Screen }) {
             members={members}
             roles={community.roles}
             me={screen.view?.me}
+            reportAs={screen.view?.me}
+            verification={screen.view?.community?.verification}
+            verifyWait={screen.view?.community?.verifyWait}
             onMembers={() => setOpen({ dialog: "members" })}
             onBack={() => setPane("list")}
             backLabel="Channels"
@@ -1786,6 +1852,16 @@ function Chat({ screen }: { screen: Screen }) {
         />
       )}
       {open?.dialog === "settings" && <CommunitySettings client={client} screen={screen} community={community} onClose={close} />}
+      {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} onClose={close} />}
+      {open?.dialog === "reports" && (
+        <ReportsDialog
+          screen={screen}
+          community={community}
+          members={members}
+          onMember={(id) => setOpen({ dialog: "member", id })}
+          onClose={close}
+        />
+      )}
       {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
       {open?.dialog === "createChannel" && (
         <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
@@ -2537,21 +2613,27 @@ function VoiceSettingsSection() {
 }
 
 /// Whether this device's stored keys are locked, and setting, changing
-/// or turning off the lock. Changing or turning it off asks for the
-/// current PIN or passphrase, so an unlocked device left alone doesn't
-/// give its lock away.
+/// or turning off the lock: a PIN or passphrase, a passkey, or both (the
+/// PIN then the fallback). Changing it asks for the current PIN or
+/// passkey, so an unlocked device left alone doesn't give its lock away.
 function DeviceLock() {
-  const [state, setState] = useState<{ pin: boolean; idle: number | null } | null>(null);
-  const [mode, setMode] = useState<"set" | "change" | "off" | null>(null);
+  const [state, setState] = useState<LockState | null>(null);
+  const [offered, setOffered] = useState(false);
+  const [mode, setMode] = useState<"pin" | "passkey" | "removePasskey" | "off" | null>(null);
   const [current, setCurrent] = useState("");
   const [pin, setPin] = useState("");
   const [again, setAgain] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // With both ways set, the passkey can prove the change instead of the PIN.
+  const [byPasskey, setByPasskey] = useState(false);
+  const read = () => client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
   useEffect(() => {
-    client.request<{ pin: boolean; idle: number | null }>({ op: "lockState" }).then(setState, () => setState(null));
+    void read();
+    void passkeysLikely().then(setOffered);
   }, []);
   if (!state) return null;
+  const locked = state.pin || !!state.passkey;
   const setIdle = (idle: number | null) => {
     client
       .request({ op: "lockIdle", idle })
@@ -2567,35 +2649,62 @@ function DeviceLock() {
     setPin("");
     setAgain("");
     setError(null);
+    setByPasskey(false);
   };
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (mode !== "off" && pin !== again) {
+    if (mode === "pin" && pin !== again) {
       setError("The two don't match.");
       return;
     }
     setBusy(true);
     setError(null);
-    client
-      .request({ op: "lockSet", current: state.pin ? current : undefined, pin: mode === "off" ? null : pin })
-      .then(() => {
-        setState({ ...state, pin: mode !== "off" });
-        dispatchEvent(new Event(LOCK_CHANGED));
-        close();
-      })
-      .catch((err: Error) => setError(err.message))
-      .finally(() => setBusy(false));
+    try {
+      // The proof first: the PIN when one is set, else the passkey.
+      const proof =
+        state.pin && !byPasskey
+          ? { pin: current }
+          : state.passkey
+            ? { prf: await lockPasskeyPrf(state.passkey.credentialId, state.passkey.salt) }
+            : undefined;
+      let passkey: { credentialId: string; salt: string; prf: string } | "keep" | null = state.passkey ? "keep" : null;
+      if (mode === "passkey") {
+        // A wrong proof is refused before the browser makes a passkey.
+        if (proof) await client.request({ op: "lockCheck", current: proof });
+        const salt = lockSalt();
+        passkey = { ...(await makeLockPasskey(salt)), salt };
+      } else if (mode === "removePasskey" || mode === "off") {
+        passkey = null;
+      }
+      const next = mode === "pin" ? { pin } : mode === "off" ? null : state.pin ? ("keep" as const) : null;
+      await client.request({ op: "lockSet", current: proof, pin: next, passkey });
+      await read();
+      dispatchEvent(new Event(LOCK_CHANGED));
+      close();
+    } catch (err) {
+      setError(
+        err instanceof Cancelled ? "The passkey wasn't used. Nothing changed." : (err as Error).message,
+      );
+    } finally {
+      setBusy(false);
+    }
   };
   const form = mode && (
-    <form onSubmit={submit} className="stack">
-      {mode !== "off" && (
+    <form onSubmit={(e) => void submit(e)} className="stack">
+      {mode === "pin" && (
         <p className="muted">
           Use a PIN of at least 6 digits, or a passphrase of at least 8 characters. A passphrase is much harder to
           guess for someone who copies this device's files. If you forget it, this device has to be erased and signed in
           again.
         </p>
       )}
-      {state.pin && (
+      {mode === "passkey" && (
+        <p className="muted">
+          Your browser makes a passkey for this device's lock and asks for it each time the app opens.
+          {state.pin ? " Your PIN or passphrase stays as the other way in." : " If you lose it, this device has to be erased and signed in again."}
+        </p>
+      )}
+      {state.pin && !byPasskey ? (
         <label>
           <span>Current PIN or passphrase</span>
           <input
@@ -2606,8 +2715,15 @@ function DeviceLock() {
             disabled={busy}
           />
         </label>
+      ) : (
+        state.passkey && <p className="muted">You'll be asked for your passkey first.</p>
       )}
-      {mode !== "off" && (
+      {state.pin && state.passkey && !byPasskey && (
+        <button type="button" className="link" onClick={() => setByPasskey(true)} disabled={busy}>
+          Use your passkey instead
+        </button>
+      )}
+      {mode === "pin" && (
         <>
           <label>
             <span>{state.pin ? "New PIN or passphrase" : "PIN or passphrase"}</span>
@@ -2641,24 +2757,44 @@ function DeviceLock() {
           Cancel
         </button>
         <button
-          className={mode === "off" ? "danger" : "primary"}
+          className={mode === "off" || mode === "removePasskey" ? "danger" : "primary"}
           type="submit"
-          disabled={busy || (state.pin && !current) || (mode !== "off" && (!pin || !again))}
+          disabled={busy || (state.pin && !byPasskey && !current) || (mode === "pin" && (!pin || !again))}
         >
-          {busy ? "Saving…" : mode === "off" ? "Turn off" : mode === "change" ? "Change" : "Lock"}
+          {busy
+            ? "Saving…"
+            : mode === "off"
+              ? "Turn off"
+              : mode === "removePasskey"
+                ? "Remove"
+                : mode === "passkey"
+                  ? locked
+                    ? "Add passkey"
+                    : "Lock with a passkey"
+                  : state.pin
+                    ? "Change"
+                    : locked
+                      ? "Add"
+                      : "Lock"}
         </button>
       </div>
     </form>
   );
+  const ways =
+    state.pin && state.passkey
+      ? "a passkey, with your PIN or passphrase as the other way in"
+      : state.passkey
+        ? "a passkey"
+        : "a PIN or passphrase";
   return (
     <>
       <h3 className="dialog-section">Lock this device</h3>
       {form ??
-        (state.pin ? (
+        (locked ? (
           <>
             <p className="muted">
-              This device is locked with a PIN or passphrase. It's asked for each time the app opens, before anything
-              kept here can be read.
+              This device is locked with {ways}. It's asked for each time the app opens, before anything kept here can
+              be read.
             </p>
             <label>
               <span>Lock again after</span>
@@ -2682,9 +2818,19 @@ function DeviceLock() {
               </p>
             )}
             <div className="row">
-              <button type="button" onClick={() => setMode("change")}>
-                Change PIN or passphrase…
+              <button type="button" onClick={() => setMode("pin")}>
+                {state.pin ? "Change PIN or passphrase…" : "Add a PIN or passphrase…"}
               </button>
+              {state.passkey && state.pin && (
+                <button type="button" onClick={() => setMode("removePasskey")}>
+                  Remove the passkey…
+                </button>
+              )}
+              {!state.passkey && offered && (
+                <button type="button" onClick={() => setMode("passkey")}>
+                  Add a passkey…
+                </button>
+              )}
               <button type="button" onClick={() => setMode("off")}>
                 Turn off the lock…
               </button>
@@ -2693,11 +2839,16 @@ function DeviceLock() {
         ) : (
           <>
             <p className="muted">
-              Ask for a PIN or passphrase each time the app opens, so a copy of this device's files opens nothing
-              without it.
+              Ask for a PIN, a passphrase or a passkey each time the app opens, so a copy of this device's files opens
+              nothing without it.
             </p>
             <div className="row">
-              <button type="button" onClick={() => setMode("set")}>
+              {offered && (
+                <button type="button" onClick={() => setMode("passkey")}>
+                  Lock with a passkey…
+                </button>
+              )}
+              <button type="button" onClick={() => setMode("pin")}>
                 Lock with a PIN or passphrase…
               </button>
             </div>
@@ -3122,6 +3273,9 @@ function Conversation({
   onSearch,
   focus = null,
   peer = null,
+  reportAs,
+  verification,
+  verifyWait: verifyWaitLeft = 0,
 }: {
   channel: Channel;
   screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "earlier" | "banner" | "notice">;
@@ -3152,8 +3306,18 @@ function Conversation({
   /// it offers to verify, and the notice that their key changed, until
   /// acknowledged.
   peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null } | null;
+  /// In a community: this member, who may report others' messages.
+  reportAs?: string;
+  /// In a community: its verification level, which may hold this member back.
+  verification?: Verification;
+  /// Seconds until the wait level stops holding this member back.
+  verifyWait?: number;
 }) {
   const messages = screen.messages[channel.id] ?? [];
+  const slowWait = useCountdown(channel.slowWait);
+  const self = reportAs === undefined ? undefined : members.get(reportAs);
+  const heldBack = self?.unverified ? verification : undefined;
+  const verifyWait = useCountdown(heldBack === "wait" ? verifyWaitLeft : 0);
   const pending = screen.pending.filter((p) => p.channel === channel.id);
   const files = screen.uploads.filter((u) => u.channel === channel.id);
   const uploading = files.some((u) => !u.ready);
@@ -3221,6 +3385,7 @@ function Conversation({
 
   function send() {
     const text = draft.trim();
+    if (slowWait > 0) return;
     if (!text && files.length === 0) {
       setWaiting(false);
       return;
@@ -3355,6 +3520,7 @@ function Conversation({
           where={where}
           canDelete={channel.canManageMessages}
           focused={focused}
+          reportAs={reportAs}
         />
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
@@ -3499,7 +3665,11 @@ function Conversation({
                     ? "Paused: read the notice above"
                     : channel.canSend
                       ? `Message ${title ?? `#${channel.name}`}`
-                      : "You can't send messages here"
+                      : heldBack === "approval"
+                        ? "A moderator must approve you before you can send here."
+                        : heldBack === "wait" && verifyWait > 0
+                          ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
+                          : "You can't send messages here"
           }
           disabled={!maySend}
           rows={1}
@@ -3509,7 +3679,7 @@ function Conversation({
         <button
           className={waiting ? "primary send" : "primary send icon-only"}
           type="submit"
-          disabled={!maySend || waiting || (!draft.trim() && files.length === 0)}
+          disabled={!maySend || waiting || slowWait > 0 || (!draft.trim() && files.length === 0)}
           title={waiting ? undefined : "Send (Enter)"}
         >
           {waiting ? (
@@ -3522,7 +3692,192 @@ function Conversation({
           )}
         </button>
       </form>
+      {maySend && channel.slowmode > 0 && (
+        <p className="slowmode muted" role="status">
+          {slowWait > 0
+            ? `Slow mode: you can send again in ${slowWait} second${slowWait === 1 ? "" : "s"}.`
+            : `Slow mode is on: one message every ${slowmodeText(channel.slowmode)}.`}
+        </p>
+      )}
     </>
+  );
+}
+
+/// Seconds left of a wait the view gave as `seconds`, counting down while
+/// shown; restarts whenever the view gives another.
+function useCountdown(seconds: number): number {
+  const [until, setUntil] = useState(() => Date.now() + seconds * 1000);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = Date.now();
+    setUntil(t + seconds * 1000);
+    setNow(t);
+  }, [seconds]);
+  useEffect(() => {
+    if (until <= now) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(1000, until - now));
+    return () => clearTimeout(timer);
+  }, [until, now]);
+  return Math.max(0, Math.ceil((until - now) / 1000));
+}
+
+/// Opens the report dialog for a message; set by the community screen.
+let openReport: ((m: ChatMessage, name: string) => void) | null = null;
+
+const REASONS: [ReportReason, string][] = [
+  ["spam", "Spam"],
+  ["harassment", "Harassment"],
+  ["harmful", "Harmful or illegal"],
+  ["other", "Something else"],
+];
+
+function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: string; onClose: () => void }) {
+  const [reason, setReason] = useState<ReportReason>("spam");
+  const [comment, setComment] = useState("");
+  return (
+    <Dialog title="Report message" onClose={onClose}>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void client.request({ op: "report", channel: message.channel, id: message.id, reason, comment: comment.trim() });
+          onClose();
+        }}
+      >
+        <blockquote className="reported">
+          <strong>{name}</strong>
+          <p>{message.text || "(files only)"}</p>
+        </blockquote>
+        <p className="muted">
+          Moderators will see this message and your reason, but not who reported it. This server's operator can see that you
+          filed a report, but not which one.
+        </p>
+        <fieldset className="choice stack">
+          <legend>Reason</legend>
+          {REASONS.map(([value, text]) => (
+            <label key={value}>
+              <input type="radio" name="report-reason" checked={reason === value} onChange={() => setReason(value)} /> {text}
+            </label>
+          ))}
+        </fieldset>
+        <label>
+          <span>Anything moderators should know (optional)</span>
+          <textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={3} maxLength={1000} />
+        </label>
+        <button className="primary" type="submit">
+          Send report
+        </button>
+      </form>
+    </Dialog>
+  );
+}
+
+/// Open reports for a moderator: each message as its author signed it,
+/// checked on this device, with what can be done about it.
+function ReportsDialog({
+  screen,
+  community,
+  members,
+  onMember,
+  onClose,
+}: {
+  screen: Screen;
+  community: Community;
+  members: Map<string, Member>;
+  onMember: (id: string) => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    void client.request({ op: "fetchReports" });
+  }, []);
+  const reports = screen.reports;
+  const mayTimeout = can(community.permissions, P.timeoutMembers);
+  return (
+    <Dialog title="Reports" onClose={onClose} wide>
+      <div className="stack">
+        {reports === null ? (
+          <p className="muted">Loading reports…</p>
+        ) : reports.length === 0 ? (
+          <p className="muted">No open reports.</p>
+        ) : (
+          <ul className="reports">
+            {reports.map((r) => (
+              <ReportItem
+                key={r.id}
+                report={r}
+                channel={community.channels.find((c) => c.id === r.channel)?.name ?? "a deleted channel"}
+                sender={r.sender ? members.get(r.sender) : undefined}
+                mayTimeout={mayTimeout}
+                onMember={onMember}
+              />
+            ))}
+          </ul>
+        )}
+        {screen.notice && (
+          <p className="error" role="alert">
+            {screen.notice}
+          </p>
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+function ReportItem({
+  report,
+  channel,
+  sender,
+  mayTimeout,
+  onMember,
+}: {
+  report: Report;
+  channel: string;
+  sender: Member | undefined;
+  mayTimeout: boolean;
+  onMember: (id: string) => void;
+}) {
+  const reason = REASONS.find(([v]) => v === report.reason)?.[1] ?? "Something else";
+  const who = sender ? label(sender) : "someone no longer here";
+  return (
+    <li className="report">
+      <p className="muted">
+        {reason} in #{channel} · {time(report.createdAt)}
+      </p>
+      {report.problem ? (
+        <p className="warning">This report's message couldn't be checked, so it isn't shown: {report.problem}.</p>
+      ) : (
+        <blockquote className="reported">
+          <strong>{who}</strong>
+          <p>{report.text || "(files only)"}</p>
+        </blockquote>
+      )}
+      {report.comment && <p>“{report.comment}”</p>}
+      <div className="row">
+        {!report.problem && (
+          <button
+            className="danger"
+            onClick={() => {
+              if (!confirm(`Delete this message from ${who} for everyone?`)) return;
+              void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message });
+            }}
+          >
+            Delete message
+          </button>
+        )}
+        {sender && mayTimeout && !sender.owner && (
+          <button
+            onClick={() => {
+              if (!confirm(`Time ${who} out for 1 hour? They can read but not send or speak.`)) return;
+              void act(client, { kind: "timeout", member: sender.id, until: Math.floor(Date.now() / 1000) + 3600 });
+            }}
+          >
+            Time out for 1 hour
+          </button>
+        )}
+        {sender && <button onClick={() => onMember(sender.id)}>Open {who}</button>}
+        <button onClick={() => void client.request({ op: "closeReport", id: report.id })}>Close report</button>
+      </div>
+    </li>
   );
 }
 
@@ -3540,6 +3895,7 @@ const MessageList = memo(function MessageList({
   where,
   canDelete,
   focused,
+  reportAs,
 }: {
   messages: ChatMessage[];
   members: Map<string, Member>;
@@ -3548,6 +3904,9 @@ const MessageList = memo(function MessageList({
   canDelete: boolean;
   /// The id of a search's match, scrolled to.
   focused: number | null;
+  /// This member, who may report others' messages; unset where nothing is
+  /// reported (a conversation).
+  reportAs?: string;
 }) {
   // Rows compare it, so a time shown without its date gains one at midnight.
   const today = new Date().toDateString();
@@ -3573,6 +3932,7 @@ const MessageList = memo(function MessageList({
           where={where}
           canDelete={canDelete}
           focused={m.id === focused}
+          canReport={reportAs !== undefined && m.sender !== reportAs}
         />
       </Fragment>
     );
@@ -3595,6 +3955,7 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     a.where === b.where &&
     a.canDelete === b.canDelete &&
     a.focused === b.focused &&
+    a.canReport === b.canReport &&
     x.id === y.id &&
     x.channel === y.channel &&
     x.sender === y.sender &&
@@ -3602,6 +3963,7 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     x.text === y.text &&
     x.invalidState === y.invalidState &&
     x.mention === y.mention &&
+    x.held === y.held &&
     x.attachments.length === y.attachments.length &&
     x.attachments.every((f, i) => {
       const g = y.attachments[i];
@@ -3627,10 +3989,13 @@ interface MessageRowProps {
   canDelete: boolean;
   /// A search's match, scrolled to.
   focused: boolean;
+  canReport: boolean;
 }
 
-const MessageRow = memo(function MessageRow({ message, name, address, grouped, names, where, canDelete, focused }: MessageRowProps) {
+const MessageRow = memo(function MessageRow({ message, name, address, grouped, names, where, canDelete, focused, canReport }: MessageRowProps) {
   const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
+  const [revealed, setRevealed] = useState(false);
+  const hidden = Boolean(message.held) && !revealed;
   return (
     <div
       className={["message", grouped && "grouped", message.mention && "mentioned", focused && "focused"].filter(Boolean).join(" ")}
@@ -3652,12 +4017,25 @@ const MessageRow = memo(function MessageRow({ message, name, address, grouped, n
             </time>
           </div>
         )}
-        {message.text && (
+        {hidden && (
+          <p className="held muted">
+            Hidden by this server's rule "{message.held}".
+            {canDelete && (
+              <>
+                {" "}
+                <button type="button" className="link" onClick={() => setRevealed(true)}>
+                  Show
+                </button>
+              </>
+            )}
+          </p>
+        )}
+        {!hidden && message.text && (
           <p>
             <MentionText text={message.text} names={names} />
           </p>
         )}
-        {message.attachments.map((a, index) => {
+        {!hidden && message.attachments.map((a, index) => {
           const ref = { where, channel: message.channel, message: message.id, index };
           return shownInline(a.type, a.size) ? (
             <AttachedImage key={index} file={a} at={ref} />
@@ -3669,10 +4047,24 @@ const MessageRow = memo(function MessageRow({ message, name, address, grouped, n
           <small className="warning">Sent with an invalid community state</small>
         )}
       </div>
-      {onDelete && (
-        <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
-          <TrashIcon size={15} />
-        </button>
+      {(onDelete || canReport) && (
+        <span className="message-actions">
+          {canReport && (
+            <button
+              className="icon-button small message-action"
+              onClick={() => openReport?.(message, name)}
+              aria-label="Report message"
+              title="Report message"
+            >
+              <FlagIcon size={15} />
+            </button>
+          )}
+          {onDelete && (
+            <button className="icon-button small message-action" onClick={onDelete} aria-label="Delete message" title="Delete message">
+              <TrashIcon size={15} />
+            </button>
+          )}
+        </span>
       )}
     </div>
   );

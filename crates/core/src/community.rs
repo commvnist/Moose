@@ -48,6 +48,10 @@ const MAX_NICKNAME: usize = 32;
 const MAX_ROLES: usize = 250;
 const MAX_CHANNELS_AND_CATEGORIES: usize = 500;
 const MAX_MEMBERS: usize = 10_000;
+/// The longest slow mode: one text per member every 6 hours.
+pub const MAX_SLOWMODE_SECONDS: u32 = 6 * 3600;
+/// How long a member waits after joining under [`Verification::Wait`].
+pub const VERIFICATION_WAIT_SECONDS: u64 = 600;
 /// The most servers a conversation's log names to keep copies of it.
 pub const MAX_REPLICA_SERVERS: usize = 16;
 /// How long a member must have been unable to reach the hub, by their
@@ -88,6 +92,8 @@ pub enum EntryError {
     Limit(&'static str),
     #[error("identity: {0}")]
     Identity(IdentityError),
+    #[error("{0}")]
+    Automod(#[from] crate::automod::RuleError),
 }
 
 impl From<IdentityError> for EntryError {
@@ -100,6 +106,18 @@ impl From<IdentityError> for EntryError {
 pub enum JoinPolicy {
     InviteOnly,
     Open,
+}
+
+/// What a member must do before they may send, speak or share video
+/// ([`Community::is_unverified`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Verification {
+    #[default]
+    None,
+    /// [`VERIFICATION_WAIT_SECONDS`] after joining.
+    Wait,
+    /// Until a member with Timeout Members approves them.
+    Approval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +158,8 @@ pub struct Channel {
     /// When true, the channel uses its category's overwrites.
     pub synced: bool,
     pub overwrites: BTreeMap<Subject, Overwrite>,
+    /// At most one text per member in this many seconds; 0: no limit.
+    pub slowmode_seconds: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +173,9 @@ pub struct Member {
     pub joined_sequence: u64,
     pub timeout_until: u64,
     pub identity: KnownIdentity,
+    /// Approved under [`Verification::Approval`]: by a moderator, or by
+    /// being a member when the level was raised to it.
+    pub approved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,6 +258,9 @@ pub struct Community {
     pub icon: Vec<u8>,
     pub join_policy: JoinPolicy,
     pub retention_days: u32,
+    pub verification: Verification,
+    /// The automod rules every member's app applies ([`crate::automod`]).
+    pub automod: Vec<pb::AutomodRule>,
     pub owner: PublicKey,
     pub roles: BTreeMap<Id, Role>,
     /// Role ids from lowest to highest; @everyone is always first.
@@ -338,6 +364,15 @@ fn check_text(text: &str, min: usize, max: usize, what: &'static str) -> Result<
     Ok(())
 }
 
+fn level_of(level: i32) -> Option<Verification> {
+    match pb::VerificationLevel::try_from(level) {
+        Ok(pb::VerificationLevel::None) => Some(Verification::None),
+        Ok(pb::VerificationLevel::Wait) => Some(Verification::Wait),
+        Ok(pb::VerificationLevel::Approval) => Some(Verification::Approval),
+        Err(_) => None,
+    }
+}
+
 fn key(bytes: &[u8]) -> Result<PublicKey, EntryError> {
     PublicKey::from_bytes(bytes).map_err(|_| EntryError::Malformed)
 }
@@ -433,6 +468,7 @@ impl Community {
                 joined_sequence: 0,
                 timeout_until: 0,
                 identity,
+                approved: true,
             },
         );
         let community = Community {
@@ -445,6 +481,8 @@ impl Community {
             icon: Vec::new(),
             join_policy: JoinPolicy::InviteOnly,
             retention_days: 0,
+            verification: Verification::None,
+            automod: Vec::new(),
             owner: author,
             roles,
             role_order: vec![EVERYONE],
@@ -599,7 +637,138 @@ impl Community {
             role_overwrites: m.roles.iter().map(|&id| get(Subject::Role(id))).collect(),
             member_overwrite: get(Subject::Member(*member)),
             timed_out: m.timeout_until > now,
+            unverified: self.is_unverified(member, now),
         })
+    }
+
+    /// Whether the verification level still holds a member back at `now`:
+    /// they may read but not send, speak or share video. The owner and
+    /// members holding any role are exempt. Under [`Verification::Wait`]
+    /// this counts from the join entry's own time; a server also counts
+    /// from when it stored the join, which a joiner can't backdate.
+    pub fn is_unverified(&self, member: &PublicKey, now: u64) -> bool {
+        let Some(m) = self.members.get(member) else {
+            return false;
+        };
+        if self.acts_as_owner(member) || !m.roles.is_empty() {
+            return false;
+        }
+        match self.verification {
+            Verification::None => false,
+            Verification::Wait => m.joined_at.saturating_add(VERIFICATION_WAIT_SECONDS) > now,
+            Verification::Approval => !m.approved,
+        }
+    }
+
+    /// The sequence of the join entry a [`Verification::Wait`] counts
+    /// from for `member`, where the level holds them back at all: a
+    /// server also counts the wait from when it stored that entry, which
+    /// the joiner can't backdate as they can the entry's own time.
+    pub fn wait_counts_from(&self, member: &PublicKey) -> Option<u64> {
+        let m = self.members.get(member)?;
+        (self.verification == Verification::Wait
+            && !self.acts_as_owner(member)
+            && m.roles.is_empty())
+        .then_some(m.joined_sequence)
+    }
+
+    /// Checks an entry's moderation fields against their limits. These
+    /// are judged only where an entry is made (the server taking a
+    /// submission, an app before signing one): replay skips a field that
+    /// breaks them, as releases that predate the field do, so every
+    /// version agrees on which entries stand, whichever version stored
+    /// them. Everything else about the entry is [`Community::apply`]'s.
+    pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
+        let (entry, _) = open_entry(signed)?;
+        match entry.change {
+            Some(PbChange::SetCommunity(c)) => {
+                if let Some(level) = c.verification_level {
+                    if self.is_conversation() {
+                        return Err(EntryError::Invalid(
+                            "only a community has a verification level",
+                        ));
+                    }
+                    if level_of(level).is_none() {
+                        return Err(EntryError::Invalid("unknown verification level"));
+                    }
+                }
+                if let Some(rules) = &c.automod {
+                    self.check_automod(rules)?;
+                }
+            }
+            Some(PbChange::CreateChannel(c)) if c.slowmode_seconds > MAX_SLOWMODE_SECONDS => {
+                return Err(EntryError::Limit("slow mode"));
+            }
+            Some(PbChange::EditChannel(c))
+                if c.slowmode_seconds.is_some_and(|s| s > MAX_SLOWMODE_SECONDS) =>
+            {
+                return Err(EntryError::Limit("slow mode"));
+            }
+            Some(PbChange::Timeout(c)) if c.approve => {
+                let member = key(&c.member)?;
+                if !self.approval_holds(&member, c.until, entry.created_at) {
+                    return Err(EntryError::Invalid(
+                        "only a member who isn't approved or timed out can be approved",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_automod(&self, rules: &pb::AutomodRules) -> Result<(), EntryError> {
+        let roles: BTreeSet<Id> = self.roles.keys().copied().collect();
+        let channels: BTreeSet<Id> = self.channels.keys().copied().collect();
+        crate::automod::check_rules(rules, &roles, &channels)?;
+        Ok(())
+    }
+
+    /// Whether a `Timeout` marked as an approval, to `until`, approves
+    /// `member` at `time`: they aren't approved or timed out, and `until`
+    /// is the past time an approval carries (1, or 2 where theirs is 1).
+    fn approval_holds(&self, member: &PublicKey, until: u64, time: u64) -> bool {
+        self.members.get(member).is_some_and(|m| {
+            let expected = if m.timeout_until == 1 { 2 } else { 1 };
+            !m.approved && m.timeout_until <= time && until == expected
+        })
+    }
+
+    /// The automod rule matching a text a member sent in a channel, if
+    /// any; see [`crate::automod::check`]. Members holding Manage
+    /// Messages there are exempt.
+    pub fn automod_match(&self, sender: &PublicKey, channel: Id, text: &str) -> Option<&str> {
+        if self.automod.is_empty()
+            || self
+                .channel_permissions(sender, channel, 0)
+                .contains(Permissions::MANAGE_MESSAGES)
+        {
+            return None;
+        }
+        let roles = self
+            .members
+            .get(sender)
+            .map(|m| m.roles.clone())
+            .unwrap_or_default();
+        crate::automod::check(&self.automod, channel, &roles, text)
+    }
+
+    /// Seconds a member must still wait before sending in `channel`, the
+    /// last text of theirs there having been stored at `last_sent`; 0
+    /// when they may send. Members holding Manage Messages or Manage
+    /// Channels there are exempt.
+    pub fn slowmode_wait(&self, member: &PublicKey, channel: Id, last_sent: u64, now: u64) -> u64 {
+        let Some(c) = self.channels.get(&channel) else {
+            return 0;
+        };
+        if c.slowmode_seconds == 0
+            || self
+                .channel_permissions(member, channel, now)
+                .intersects(Permissions::MANAGE_MESSAGES | Permissions::MANAGE_CHANNELS)
+        {
+            return 0;
+        }
+        (last_sent + u64::from(c.slowmode_seconds)).saturating_sub(now)
     }
 
     /// Whether @everyone, with no other role, may view a channel: such a
@@ -620,6 +789,7 @@ impl Community {
             role_overwrites: vec![],
             member_overwrite: Overwrite::default(),
             timed_out: false,
+            unverified: false,
         })
         .contains(Permissions::VIEW_CHANNEL)
     }
@@ -740,6 +910,20 @@ impl Community {
                 if let Some(days) = c.retention_days {
                     self.retention_days = days;
                 }
+                // Fields that break their limits are skipped (check_new).
+                if let Some(level) = c.verification_level.and_then(level_of)
+                    && !self.is_conversation()
+                {
+                    if level == Verification::Approval && self.verification != level {
+                        self.members.values_mut().for_each(|m| m.approved = true);
+                    }
+                    self.verification = level;
+                }
+                if let Some(rules) = c.automod
+                    && self.check_automod(&rules).is_ok()
+                {
+                    self.automod = rules.rules;
+                }
                 Ok(Effect::None)
             }
             PbChange::CreateCategory(c) => {
@@ -818,6 +1002,11 @@ impl Community {
                         position: c.position,
                         synced: category.is_some(),
                         overwrites: BTreeMap::new(),
+                        slowmode_seconds: if c.slowmode_seconds <= MAX_SLOWMODE_SECONDS {
+                            c.slowmode_seconds
+                        } else {
+                            0
+                        },
                     },
                 );
                 Ok(Effect::ChannelsChanged(vec![cx.sequence]))
@@ -855,6 +1044,11 @@ impl Community {
                 }
                 if let Some(synced) = c.synced_with_category {
                     channel.synced = synced;
+                }
+                if let Some(seconds) = c.slowmode_seconds
+                    && seconds <= MAX_SLOWMODE_SECONDS
+                {
+                    channel.slowmode_seconds = seconds;
                 }
                 if channel.category.is_none() {
                     channel.synced = false;
@@ -1218,6 +1412,7 @@ impl Community {
                         joined_sequence: cx.sequence,
                         timeout_until: 0,
                         identity,
+                        approved: false,
                     },
                 );
                 Ok(Effect::MemberJoined(author))
@@ -1282,11 +1477,17 @@ impl Community {
                 self.require(&author, Permissions::TIMEOUT_MEMBERS)?;
                 self.require_member(&member)?;
                 self.require_above(&author, &member)?;
+                // An approval that doesn't hold reads as the plain timeout
+                // releases before approvals read it as (check_new).
+                let approve = c.approve && self.approval_holds(&member, c.until, cx.time);
                 let target = self.members.get_mut(&member).expect("checked");
                 if target.timeout_until == c.until {
                     return Err(EntryError::Invalid("the timeout changes nothing"));
                 }
                 target.timeout_until = c.until;
+                if approve {
+                    target.approved = true;
+                }
                 Ok(Effect::None)
             }
             PbChange::SetNickname(c) => {

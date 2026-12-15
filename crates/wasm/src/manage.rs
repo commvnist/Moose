@@ -33,13 +33,115 @@ fn optional_text(v: &Value, key: &str) -> Option<String> {
 }
 
 fn member(v: &Value) -> Result<Vec<u8>, JsError> {
-    let hex = text(v, "member")?;
+    key_hex(&text(v, "member")?).map_err(|()| bad("member"))
+}
+
+/// The 32 bytes of a key written as 64 hex digits.
+pub(crate) fn key_hex(hex: &str) -> Result<Vec<u8>, ()> {
     if hex.len() != 64 || !hex.is_ascii() {
-        return Err(bad("member"));
+        return Err(());
     }
     (0..32)
-        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad("member")))
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| ()))
         .collect()
+}
+
+/// A channel's slow mode in seconds, if the action sets one.
+fn slowmode(v: &Value) -> Result<Option<u32>, JsError> {
+    match &v["slowmode"] {
+        Value::Null => Ok(None),
+        n => n
+            .as_u64()
+            .and_then(|s| u32::try_from(s).ok())
+            .map(Some)
+            .ok_or_else(|| bad("slowmode")),
+    }
+}
+
+fn strings(v: &Value, key: &str) -> Result<Vec<String>, JsError> {
+    match &v[key] {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(a) => a
+            .iter()
+            .map(|s| s.as_str().map(str::to_owned).ok_or_else(|| bad(key)))
+            .collect(),
+        _ => Err(bad(key)),
+    }
+}
+
+fn numbers(v: &Value, key: &str) -> Result<Vec<u64>, JsError> {
+    match &v[key] {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(a) => a
+            .iter()
+            .map(|n| n.as_u64().ok_or_else(|| bad(key)))
+            .collect(),
+        _ => Err(bad(key)),
+    }
+}
+
+/// One automod rule from the app: `{name, keywords?: {terms, allow},
+/// links?: {allowedDomains}, exemptRoles, exemptChannels}`.
+fn automod_rule(v: &Value) -> Result<pb::AutomodRule, JsError> {
+    use pb::automod_rule::Trigger;
+    let trigger = if v["links"].is_object() {
+        Trigger::Links(pb::Links {
+            allowed_domains: strings(&v["links"], "allowedDomains")?,
+        })
+    } else {
+        Trigger::Keywords(pb::Keywords {
+            terms: strings(&v["keywords"], "terms")?,
+            allow: strings(&v["keywords"], "allow")?,
+        })
+    };
+    Ok(pb::AutomodRule {
+        name: text(v, "name")?,
+        trigger: Some(trigger),
+        exempt_roles: numbers(v, "exemptRoles")?,
+        exempt_channels: numbers(v, "exemptChannels")?,
+    })
+}
+
+/// The community's automod rules as the app edits them, in the form
+/// [`change_of`]'s `setAutomod` takes.
+pub fn automod(c: &Community) -> Value {
+    use pb::automod_rule::Trigger;
+    c.automod
+        .iter()
+        .map(|r| {
+            let mut rule = json!({
+                "name": r.name,
+                "exemptRoles": r.exempt_roles,
+                "exemptChannels": r.exempt_channels,
+            });
+            match &r.trigger {
+                Some(Trigger::Links(l)) => {
+                    rule["links"] = json!({"allowedDomains": l.allowed_domains});
+                }
+                Some(Trigger::Keywords(k)) => {
+                    rule["keywords"] = json!({"terms": k.terms, "allow": k.allow});
+                }
+                None => {}
+            }
+            rule
+        })
+        .collect()
+}
+
+/// The change that approves `member` under the approval level: a timeout
+/// marked as an approval, ending at a time long past (1, or 2 where their
+/// stored timeout already ends at 1, so the entry changes it).
+pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
+    let id = member(action)?;
+    let stored = PublicKey::from_bytes(&id)
+        .ok()
+        .and_then(|k| c.members.get(&k))
+        .map_or(0, |m| m.timeout_until);
+    Ok(Change::Timeout(pb::Timeout {
+        member: id,
+        until: if stored == 1 { 2 } else { 1 },
+        approve: true,
+    }))
 }
 
 /// The change an app action asks for. Actions: `{kind: "createCategory",
@@ -53,8 +155,10 @@ fn member(v: &Value) -> Result<Vec<u8>, JsError> {
 /// channel, role? | member?, allow, deny}`, `{kind: "kick" | "unban",
 /// member}`, `{kind: "ban", member, reason?}`, `{kind: "timeout", member,
 /// until}`, `{kind: "setNickname", member, nickname}`, `{kind: "rename",
-/// name}`, `{kind: "leave"}`. Members are hex identity keys; permissions
-/// are numbers.
+/// name}`, `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
+/// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]).
+/// `createChannel` and `editChannel` take `slowmode`, seconds. Members are
+/// hex identity keys; permissions are numbers.
 pub fn change_of(action: &Value) -> Result<Change, JsError> {
     let kind = text(action, "kind")?;
     Ok(match kind.as_str() {
@@ -72,6 +176,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             category: action["category"].as_u64().unwrap_or(0),
             topic: optional_text(action, "topic").unwrap_or_default(),
             position: 0,
+            slowmode_seconds: slowmode(action)?.unwrap_or(0),
         }),
         "editChannel" => Change::EditChannel(pb::EditChannel {
             channel: number(action, "channel")?,
@@ -80,6 +185,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             category: action["category"].as_u64(),
             position: action["position"].as_i64(),
             synced_with_category: action["synced"].as_bool(),
+            slowmode_seconds: slowmode(action)?,
         }),
         "deleteChannel" => Change::DeleteChannel(pb::DeleteChannel {
             channel: number(action, "channel")?,
@@ -147,10 +253,31 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
         "timeout" => Change::Timeout(pb::Timeout {
             member: member(action)?,
             until: number(action, "until")?,
+            ..Default::default()
         }),
         "setNickname" => Change::SetNickname(pb::SetNickname {
             member: member(action)?,
             nickname: text(action, "nickname")?,
+        }),
+        "setVerification" => Change::SetCommunity(pb::SetCommunity {
+            verification_level: Some(match text(action, "level")?.as_str() {
+                "none" => pb::VerificationLevel::None,
+                "wait" => pb::VerificationLevel::Wait,
+                "approval" => pb::VerificationLevel::Approval,
+                _ => return Err(bad("level")),
+            } as i32),
+            ..Default::default()
+        }),
+        "setAutomod" => Change::SetCommunity(pb::SetCommunity {
+            automod: Some(pb::AutomodRules {
+                rules: action["rules"]
+                    .as_array()
+                    .ok_or_else(|| bad("rules"))?
+                    .iter()
+                    .map(automod_rule)
+                    .collect::<Result<_, _>>()?,
+            }),
+            ..Default::default()
         }),
         "rename" => Change::SetCommunity(pb::SetCommunity {
             name: Some(text(action, "name")?),
