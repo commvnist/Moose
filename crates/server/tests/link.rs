@@ -49,12 +49,25 @@ impl Http {
     }
 
     async fn get(&self, id: &str, slot: u8) -> (u16, Option<Vec<u8>>) {
-        let (status, body) = self
-            .send(
-                self.client
-                    .get(format!("{}/v1/link/{id}/{slot}", self.base)),
-            )
-            .await;
+        self.get_as(
+            self.client
+                .get(format!("{}/v1/link/{id}/{slot}", self.base)),
+        )
+        .await
+    }
+
+    /// As [`Http::get`], as a trusted proxy forwards it for `from`.
+    async fn get_from(&self, id: &str, slot: u8, from: &str) -> (u16, Option<Vec<u8>>) {
+        self.get_as(
+            self.client
+                .get(format!("{}/v1/link/{id}/{slot}", self.base))
+                .header("x-forwarded-for", from),
+        )
+        .await
+    }
+
+    async fn get_as(&self, request: reqwest::RequestBuilder) -> (u16, Option<Vec<u8>>) {
+        let (status, body) = self.send(request).await;
         let message = body["data"].as_str().map(|m| B64.decode(m).unwrap());
         (status, message)
     }
@@ -239,6 +252,53 @@ async fn waiting_reads_are_one_per_message_and_few_per_network() {
     assert_eq!(key.await.unwrap(), (200, Some(b"key".to_vec())));
     for other in others {
         other.abort();
+    }
+}
+
+#[tokio::test]
+async fn waiting_reads_are_few_per_site_across_its_networks() {
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    let http = Http::new(&server);
+    let mut slots = Vec::new();
+    for _ in 0..4 {
+        let id = http.make().await;
+        slots.extend((1..=3).map(|slot| (id.clone(), slot)));
+    }
+    let mut slots = slots.into_iter();
+    let wait = |(id, slot): (String, u8), from: String| {
+        let http = Http::new(&server);
+        tokio::spawn(async move { http.get_from(&id, slot, &from).await })
+    };
+    // Two /64s of one /56 (2001:db8:0:100::/56), each with a network's
+    // share of waits: the site's share.
+    let mut waits = Vec::new();
+    for network in 0..2 {
+        for _ in 0..4 {
+            let from = format!("2001:db8:0:1{network:02x}::1");
+            waits.push(wait(slots.next().unwrap(), from));
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A third /64 of the site is refused, at once.
+    let (id, slot) = slots.next().unwrap();
+    let third = tokio::time::timeout(
+        Duration::from_secs(5),
+        http.get_from(&id, slot, "2001:db8:0:1ff::1"),
+    )
+    .await;
+    assert!(
+        matches!(third, Ok((429, _))),
+        "a wait past its site's share: {third:?}"
+    );
+    // Another site still waits, and gets its message.
+    let (id, slot) = slots.next().unwrap();
+    let other = wait((id.clone(), slot), "2001:db8:0:200::1".into());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(http.put(&id, slot, b"key").await.0, 204);
+    assert_eq!(other.await.unwrap(), (200, Some(b"key".to_vec())));
+    for wait in waits {
+        wait.abort();
     }
 }
 

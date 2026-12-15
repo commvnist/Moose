@@ -33,16 +33,22 @@ pub const WAIT: Duration = Duration::from_secs(30);
 /// How often a waiting GET looks again, for a message another process
 /// stored: one stored here wakes it at once.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
-/// Waiting GETs per client network, and per process: a link has at most
-/// two devices waiting, each on its own message, and linking is rare.
+/// Waiting GETs per client network, per client site, and per process: a
+/// link has at most two devices waiting, each on its own message, and
+/// linking is rare. A waiting GET looks once a second, in one short
+/// transaction, so a full process runs about a thousand of those a
+/// second; filling it takes 128 sites.
 const WAITING_PER_NETWORK: usize = 4;
-const WAITING: usize = 128;
+const WAITING_PER_SITE: usize = 8;
+const WAITING: usize = 1024;
 
 pub struct Relay {
     /// Relays made per client network: 30 an hour.
     by_network: Limiter<String>,
     /// Waiting GETs per client network, and in all.
     waiting: Arc<Places<String>>,
+    /// Waiting GETs per client site (`community::site`).
+    waiting_by_site: Arc<Places<String>>,
     /// Messages waited on: one GET each.
     waited: Arc<Places<(Vec<u8>, i16)>>,
     /// Woken as a message is stored here.
@@ -54,6 +60,7 @@ impl Default for Relay {
         Self {
             by_network: Limiter::new(30.0 / 3600.0, 10.0),
             waiting: Places::new(WAITING_PER_NETWORK, WAITING),
+            waiting_by_site: Places::new(WAITING_PER_SITE, WAITING),
             waited: Places::new(1, WAITING),
             stored: tokio::sync::Notify::new(),
         }
@@ -190,6 +197,11 @@ pub async fn get(
         .link
         .waiting
         .take(community::prefix(ip))
+        .ok_or_else(busy)?;
+    let _waiting_by_site = app
+        .link
+        .waiting_by_site
+        .take(community::site(ip))
         .ok_or_else(busy)?;
     let _waited = app.link.waited.take((id.clone(), slot)).ok_or_else(busy)?;
     let until = tokio::time::Instant::now() + WAIT;
