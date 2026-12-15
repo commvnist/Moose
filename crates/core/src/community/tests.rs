@@ -2172,3 +2172,20 @@ fn a_member_s_new_recovery_key_and_a_rotation_it_signs_are_followed_from_their_d
         );
     }
 }
+
+#[test]
+fn a_refused_lost_branch_narrows_nothing() {
+    let (owner, bob, carol, at_fork, mut old, mut new) = split(true);
+    old.by(&owner, kick(&carol));
+    let mut lost = after_fork(&old, &at_fork);
+    // The kick again does not follow on from itself.
+    lost.push(lost[0].clone());
+    let head = new.state.head_sequence;
+    assert!(
+        new.try_by(&bob, PbChange::LostBranch(pb::LostBranch { entries: lost }))
+            .is_err()
+    );
+    assert_eq!(new.state.head_sequence, head);
+    assert!(new.state.is_member(&carol.id()));
+    assert!(new.state.lost.is_none());
+}

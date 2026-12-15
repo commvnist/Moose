@@ -1472,7 +1472,8 @@ impl Community {
     /// Takes a part of the losing side of the latest failover's split
     /// (`LostBranch`): the entries must replay on from where the last part
     /// left off (the failover's base at first), hold no move, and narrow
-    /// what they narrow here.
+    /// what they narrow here. On error nothing changes: an entry that
+    /// fails after others narrowed leaves none of their narrowing.
     fn carry_lost(&mut self, entries: &[Signed]) -> Result<(), EntryError> {
         let base = self.failover_base.as_ref().ok_or(EntryError::Invalid(
             "only a failed-over conversation carries a lost branch",
@@ -1481,6 +1482,7 @@ impl Community {
             return Err(EntryError::Invalid("a lost branch carries entries"));
         }
         let mut lost = self.lost.as_deref().unwrap_or(base).clone();
+        let mut narrowed = self.clone();
         for entry in entries {
             if let Some(PbChange::HubMove(_) | PbChange::LostBranch(_)) =
                 open_entry(entry)?.0.change
@@ -1491,9 +1493,10 @@ impl Community {
             }
             let before = lost.clone();
             lost.apply(entry)?;
-            self.narrow(&before, &lost);
+            narrowed.narrow(&before, &lost);
         }
-        self.lost = Some(Box::new(lost));
+        narrowed.lost = Some(Box::new(lost));
+        *self = narrowed;
         Ok(())
     }
 
