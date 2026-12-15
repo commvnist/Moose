@@ -44,6 +44,10 @@ message SealedBody {
   // reader, or a member who joined without it, learns it. Taken only when
   // the log names its id.
   bytes names_key = 30;
+  // The sender's member profile (comvoip-core `member`), sealed under the
+  // names key, in its first message to a channel in a session; empty
+  // otherwise and for senders who are their identity.
+  bytes profile = 31;
 }
 
 message Content {

@@ -1392,6 +1392,7 @@ fn envelope_by(
 ) -> Vec<u8> {
     let body = pb::SealedBody {
         names_key: Default::default(),
+        profile: Vec::new(),
         group_id: group_id.to_vec(),
         epoch,
         sent_at: 1,

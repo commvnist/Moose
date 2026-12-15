@@ -32,7 +32,9 @@ use comvoip_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, KeyringSecret,
     Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
 };
+use comvoip_core::identity::Document;
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
+use comvoip_core::member;
 use comvoip_core::names::{self, NamesKey};
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::COMMIT_PART_BYTES;
@@ -1005,6 +1007,17 @@ pub struct Engine {
     /// A names key was taken since the state was last saved: a key a
     /// received message carried sends nothing, so nothing else would save it.
     names_unsaved: bool,
+    /// This member's own profile (comvoip-core `member::profile`), when it
+    /// takes part under a member key: plain, sealed under the names key
+    /// when sent.
+    own_profile: Vec<u8>,
+    /// The epoch each channel was at when a text carrying `own_profile`
+    /// went to it: sent again once the epoch moves, so members added since
+    /// (who can't open older messages) learn it.
+    profile_sent: BTreeMap<Id, u64>,
+    /// Who stands behind each member key, from profiles members' messages
+    /// carried: the plain profile and the identity document it shows.
+    member_profiles: BTreeMap<PublicKey, (Vec<u8>, Document)>,
     /// The server's log started elsewhere: nothing more is fetched.
     wrong_community: bool,
     /// Members with a device connected, as the server last said.
@@ -1133,6 +1146,9 @@ impl Engine {
             names_keys: Vec::new(),
             naming_sent: false,
             names_unsaved: false,
+            own_profile: Vec::new(),
+            profile_sent: BTreeMap::new(),
+            member_profiles: BTreeMap::new(),
             wrong_community: false,
             online: BTreeSet::new(),
             voice: BTreeMap::new(),
@@ -1810,6 +1826,11 @@ impl Engine {
             groups,
             pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
             names_keys: self.names_keys.iter().map(|k| k.to_vec()).collect(),
+            member_profiles: self
+                .member_profiles
+                .values()
+                .map(|(plain, _)| plain.clone())
+                .collect(),
             // Never a replica's: a reload follows the hub again.
             space: self
                 .reading
@@ -1916,6 +1937,9 @@ impl Engine {
             .iter()
             .filter_map(|k| k.as_slice().try_into().ok())
             .collect();
+        for plain in &state.member_profiles {
+            engine.keep_profile(plain);
+        }
         engine
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
@@ -2142,6 +2166,57 @@ impl Engine {
     /// call: the app saves the state then even with nothing to send.
     pub fn take_unsaved(&mut self) -> bool {
         std::mem::take(&mut self.names_unsaved)
+    }
+
+    /// Sets this member's own profile, sent in its next text in each
+    /// channel; empty sends none (a member under its identity key).
+    pub fn set_member_profile(&mut self, profile: Vec<u8>) {
+        if self.own_profile != profile {
+            self.own_profile = profile;
+            self.profile_sent.clear();
+        }
+    }
+
+    /// The identity document behind `member`, as the newest profile a
+    /// member's message carried showed it.
+    pub fn member_profile(&self, member: &PublicKey) -> Option<&Document> {
+        self.member_profiles
+            .get(member)
+            .map(|(_, document)| document)
+    }
+
+    /// A profile a message from `member` carried, sealed under the names
+    /// key: kept when it opens, binds `member` and is no older than the one
+    /// held.
+    fn offer_profile(&mut self, member: &PublicKey, sealed: &[u8]) {
+        if sealed.is_empty() {
+            return;
+        }
+        let Some(plain) = self
+            .names_key()
+            .and_then(|key| names::open(&key, names::Field::Profile, sealed))
+        else {
+            return;
+        };
+        if member::open_profile(&plain, member).is_ok() {
+            self.keep_profile(&plain);
+        }
+    }
+
+    /// Keeps a checked profile in place of an older one for its member key;
+    /// a profile that doesn't check is dropped.
+    fn keep_profile(&mut self, plain: &[u8]) {
+        let Ok((member, document)) = member::read_profile(plain) else {
+            return;
+        };
+        if let Some((held, current)) = self.member_profiles.get(&member)
+            && (held.as_slice() == plain || current.version > document.version)
+        {
+            return;
+        }
+        self.member_profiles
+            .insert(member, (plain.to_vec(), document));
+        self.names_unsaved = true;
     }
 
     /// A names key a member's message carried: taken only when the log
@@ -5751,6 +5826,7 @@ impl Engine {
         let held = self.sending_held();
         let paused = self.paused_for_moderator(channel);
         let awaiting = self.awaiting_trust(channel);
+        let names_key = self.names_key();
         let group = self.slots[&slot].group.as_ref().expect("checked above");
         let ch = self.channels.get_mut(&channel).expect("checked above");
         let next = ch.outbox.front().expect("checked above");
@@ -5801,6 +5877,20 @@ impl Engine {
             Outgoing::Text(text) => mentions::wake_hints(text.body()),
             Outgoing::Control(_) | Outgoing::Pins(_) => None,
         };
+        // A member key's profile rides its first text in each channel at
+        // each epoch, sealed under the names key.
+        let epoch = group.channel_epoch(channel).expect("checked above");
+        let profile = match (next, names_key) {
+            (Outgoing::Text(_), Some(key))
+                if !self.own_profile.is_empty()
+                    && self.profile_sent.get(&channel) != Some(&epoch) =>
+            {
+                names::seal(&key, names::Field::Profile, &self.own_profile)
+            }
+            _ => Vec::new(),
+        };
+        let carries_profile = !profile.is_empty();
+        self.device.carry_profile(profile);
         // Every try of a person's message seals its send id as the body's
         // nonce, so its reference is the same whichever try is stored.
         let sealed = match next {
@@ -5812,6 +5902,10 @@ impl Engine {
                 .device
                 .seal_in(group, channel, content, gossip, self.now),
         };
+        self.device.carry_profile(Vec::new());
+        if carries_profile && sealed.is_ok() {
+            self.profile_sent.insert(channel, epoch);
+        }
         let envelope = match sealed {
             Ok(envelope) => envelope,
             Err(EncryptionError::TooLarge) => {
@@ -6030,6 +6124,7 @@ impl Engine {
                 if let Some(key) = opened.names_key {
                     self.offer_carried_names_key(key);
                 }
+                self.offer_profile(&opened.identity, &opened.profile);
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
@@ -6177,6 +6272,7 @@ impl Engine {
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
+        let mut profiles = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
                 continue;
@@ -6235,6 +6331,9 @@ impl Engine {
             if let Some(key) = o.names_key {
                 carried_keys.push(key);
             }
+            if !o.profile.is_empty() {
+                profiles.push((o.identity, o.profile.clone()));
+            }
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
@@ -6257,6 +6356,9 @@ impl Engine {
         }
         for key in carried_keys {
             self.offer_carried_names_key(key);
+        }
+        for (member, sealed) in profiles {
+            self.offer_profile(&member, &sealed);
         }
         self.events.push(Event::HistoryRead {
             channel,

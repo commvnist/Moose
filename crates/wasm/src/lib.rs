@@ -670,6 +670,56 @@ pub fn recovery_public(recovery: &str) -> Result<String, JsError> {
     Ok(b64(recovery.signing_key().public().as_bytes()))
 }
 
+/// New member keys for one community (decision record 0006), for the
+/// identity whose document is `document` (encoded, signed). Returns JSON
+/// for the vault's `members` item: `seed` (the member key's), `recovery`
+/// (the member recovery key's public half, encoded) and `sealedRecovery`
+/// (its seed, sealed to the identity's recovery key), base64url.
+#[wasm_bindgen]
+pub fn new_member_keys(document: &str) -> Result<String, JsError> {
+    let identity = verify_document(&signed(document)?).map_err(err)?;
+    let keys = comvoip_core::member::MemberKeys::generate();
+    Ok(json!({
+        "seed": b64(&keys.key.to_seed()),
+        "recovery": b64(&keys.recovery.public().encode_to_vec()),
+        "sealedRecovery": b64(&keys.seal_recovery(&identity.recovery.seal_key)),
+    })
+    .to_string())
+}
+
+/// The keys a community's session runs on under the member key `seed` with
+/// member recovery key `recovery` (as [`new_member_keys`] gave them), for
+/// the identity `identity` (JSON, as [`new_identity`] made it): JSON in the
+/// same shape, its document the member document for the identity's current
+/// one, and `profile`, the identity's profile behind the member key for
+/// [`Session::set_member_profile`], base64url.
+#[wasm_bindgen]
+pub fn member_identity(seed: &str, recovery: &str, identity: &str) -> Result<String, JsError> {
+    use comvoip_core::member;
+    let member_key = signing_key(seed)?;
+    let recovery = pb::RecoveryPublic::decode(unb64(recovery)?.as_slice()).map_err(err)?;
+    let identity: Value = serde_json::from_str(identity).map_err(err)?;
+    let field = |name: &str| -> Result<&str, JsError> {
+        identity[name].as_str().ok_or_else(|| JsError::new(name))
+    };
+    let identity_key = signing_key(field("identitySeed")?)?;
+    let device = signing_key(field("deviceSeed")?)?;
+    let identity_document = signed(field("document")?)?;
+    let current = verify_document(&identity_document).map_err(err)?;
+    let member_device = member::device_key(&member_key, &device.public());
+    let document = member::document(&member_key, recovery, &current);
+    let certificate = issue_device_certificate(&member_key, member_device.public(), "", 0);
+    let profile = member::profile(&identity_key, &identity_document, &member_key.public());
+    Ok(json!({
+        "identitySeed": b64(&member_key.to_seed()),
+        "deviceSeed": b64(&member_device.to_seed()),
+        "document": b64(&document.encode_to_vec()),
+        "certificate": b64(&certificate.encode_to_vec()),
+        "profile": b64(&profile),
+    })
+    .to_string())
+}
+
 /// A fresh random vault key.
 #[wasm_bindgen]
 pub fn vault_key() -> String {
@@ -1466,6 +1516,14 @@ impl Session {
         Ok(())
     }
 
+    /// This member's profile behind its member key ([`member_identity`]'s
+    /// `profile`), sent sealed in its next text in each channel; empty for
+    /// a session on the identity itself.
+    pub fn set_member_profile(&mut self, profile: &str) -> Result<(), JsError> {
+        self.engine.set_member_profile(unb64(profile)?);
+        Ok(())
+    }
+
     /// The profile key (unpadded base64url, 32 bytes) sent with each text
     /// from now on; empty to send none.
     pub fn set_profile_key(&mut self, key: &str) -> Result<(), JsError> {
@@ -1725,9 +1783,13 @@ impl Session {
                 .members
                 .iter()
                 .map(|(id, m)| {
-                    let document = m.identity.document();
+                    // A member key shows the identity its profile names.
+                    let behind = self.engine.member_profile(id);
+                    let document = behind.unwrap_or_else(|| m.identity.document());
                     json!({
                         "id": hex(id),
+                        "identity": hex(&document.identity_key),
+                        "memberKey": comvoip_core::member::is_member_address(&m.identity.document().address),
                         "name": document.display_name,
                         "address": document.address.to_string(),
                         "nickname": m.nickname,

@@ -7399,3 +7399,69 @@ async fn a_names_key_outlives_the_device_that_made_it() {
     let now = other.clock();
     assert!(other.engine.change(create_channel("plans"), now));
 }
+
+/// Alice joins under a member key made for this community. The server
+/// knows only the member key and its device; the owner learns who is
+/// behind it from the profile her first text carries, sealed under the
+/// names key, and keeps knowing it after a reload.
+#[tokio::test]
+async fn a_member_key_shows_members_who_is_behind_it_and_the_server_only_the_key() {
+    use comvoip_core::identity::verify_document;
+    use comvoip_core::member::{self, MemberKeys};
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.send(general, "first").await;
+
+    let alice = Person::new();
+    let identity_document = alice.document(1, vec![]);
+    let member_keys = MemberKeys::generate();
+    let member_key = member_keys.key.public();
+    let member_document = member_keys.document(&verify_document(&identity_document).unwrap());
+    let member_device = member::device_key(&member_keys.key, &alice.device.public());
+    let keys = Keys {
+        identity: SigningKey::from_seed(&member_keys.key.to_seed()),
+        device: SigningKey::from_seed(&member_device.to_seed()),
+        document: member_document,
+        certificate: issue_device_certificate(&member_keys.key, member_device.public(), "", 0),
+    };
+    let mut alice_peer = Peer::connect(&server, keys, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    assert!(alice_peer.engine.is_member());
+    alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
+    alice_peer.engine.set_member_profile(member::profile(
+        &alice.identity,
+        &identity_document,
+        &member_key,
+    ));
+    alice_peer
+        .engine
+        .send_text(general, "hi from alice", now_ms());
+    let sent = tokio::join!(
+        alice_peer.text(general, "hi from alice"),
+        owner_peer.text(general, "hi from alice")
+    );
+    assert_eq!(sent.1.sender, member_key);
+    let behind = owner_peer.engine.member_profile(&member_key).unwrap();
+    assert_eq!(behind.identity_key, alice.id());
+    assert_eq!(behind.display_name, "Someone");
+    // The member document names no one.
+    let shown = owner_peer.engine.community().unwrap();
+    let document = shown.members[&member_key].identity.document();
+    assert!(document.display_name.is_empty());
+    assert!(member::is_member_address(&document.address));
+
+    // The server holds the member key's document, never Alice's.
+    let stored: Vec<Vec<u8>> = sqlx::query_scalar("SELECT identity_key FROM identities")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert!(stored.contains(&member_key.as_bytes().to_vec()));
+    assert!(!stored.contains(&alice.id().as_bytes().to_vec()));
+
+    // A reload keeps what the profile showed.
+    let state = owner_peer.engine.snapshot();
+    let restored = Engine::restore(&state, DOMAIN).unwrap();
+    assert_eq!(
+        restored.member_profile(&member_key).unwrap().identity_key,
+        alice.id()
+    );
+}
