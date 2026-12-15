@@ -48,10 +48,11 @@ pub const ASKED_DAYS: i32 = 44;
 pub const MAX_POST_BYTES: usize = comvoip_core::inbox::MAX_ITEM_BYTES * 3 / 2;
 /// Contacts one account may keep.
 const MAX_CONTACTS: i64 = 10_000;
-/// New items from strangers one recipient takes an hour (and at once), so
-/// the stranger quota takes hours to fill, not minutes: time for its owner
-/// to clear what they don't want.
-pub const STRANGER_ITEMS_PER_HOUR: f64 = 60.0;
+/// New items from strangers at one client site that one recipient takes
+/// an hour (and at once): a sixth of what a site may post, so one site
+/// can't keep every stranger out, and filling the stranger quota takes
+/// fifty sites an hour, or one site two days.
+pub const STRANGER_ITEMS_PER_SITE_PER_HOUR: f64 = 10.0;
 
 /// Posting limits, kept in memory per process.
 pub struct Limits {
@@ -62,8 +63,8 @@ pub struct Limits {
     /// Items per client site (`community::site`: an IPv6 /56): 60 an
     /// hour.
     by_network: Limiter<String>,
-    /// New items from strangers per recipient name.
-    from_strangers: Limiter<String>,
+    /// New items from strangers per recipient name and client site.
+    from_strangers: Limiter<(String, String)>,
 }
 
 impl Default for Limits {
@@ -71,7 +72,10 @@ impl Default for Limits {
         Self {
             by_sender: Limiter::new(30.0 / 3600.0, 30.0),
             by_network: Limiter::new(60.0 / 3600.0, 60.0),
-            from_strangers: Limiter::new(STRANGER_ITEMS_PER_HOUR / 3600.0, STRANGER_ITEMS_PER_HOUR),
+            from_strangers: Limiter::new(
+                STRANGER_ITEMS_PER_SITE_PER_HOUR / 3600.0,
+                STRANGER_ITEMS_PER_SITE_PER_HOUR,
+            ),
         }
     }
 }
@@ -260,12 +264,17 @@ pub async fn post(
     if all >= WAITING_PER_RECIPIENT || (!contact && from_strangers >= WAITING_FROM_STRANGERS) {
         return Err(full());
     }
-    if !contact {
-        app.inbox
-            .from_strangers
-            .take(&name, Instant::now())
-            .map_err(|_| full())?;
-    }
+    let stranger = if contact {
+        None
+    } else {
+        let key = (name.clone(), community::site(ip));
+        Some(
+            app.inbox
+                .from_strangers
+                .charge(&key, Instant::now())
+                .map_err(Failure::limited)?,
+        )
+    };
     sqlx::query(
         "INSERT INTO inbox_items (recipient, sender, item_id, item) VALUES ($1, $2, $3, $4)",
     )
@@ -276,6 +285,9 @@ pub async fn post(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    if let Some(charge) = stranger {
+        charge.keep();
+    }
     app.events.send(Outgoing::to_identity(
         item.recipient,
         pb::event::Event::InboxChanged(pb::InboxChanged {}),

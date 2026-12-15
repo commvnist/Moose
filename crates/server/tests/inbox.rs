@@ -643,7 +643,7 @@ async fn a_sender_and_a_network_post_only_so_often() {
 }
 
 #[tokio::test]
-async fn one_ipv6_site_shares_a_limit_and_strangers_reach_one_inbox_only_so_often() {
+async fn one_ipv6_site_shares_a_limit_and_one_site_cannot_keep_strangers_out() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
     let bob = Person::new();
@@ -667,18 +667,28 @@ async fn one_ipv6_site_shares_a_limit_and_strangers_reach_one_inbox_only_so_ofte
         )
         .await;
     assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
-    // Strangers from anywhere bring one inbox 60 new items an hour.
-    for n in 0..60 {
-        let from = format!("2001:db8:{:x}::1", n + 16);
+    // Strangers from one site bring one inbox only that site's share of
+    // new items an hour, so a genuine stranger from elsewhere still gets in.
+    let share = comvoip_server::inbox::STRANGER_ITEMS_PER_SITE_PER_HOUR as usize;
+    let mut landed = 0;
+    for _ in 0..60 {
         let reply = http
-            .post_item_from("bob", &request(&Person::new(), &bob, 1), &from)
+            .post_item_from("bob", &request(&Person::new(), &bob, 1), "198.51.100.7")
             .await;
-        assert_eq!(reply.status, 204, "{from}: {:?}", reply.body);
+        match reply.status {
+            204 => landed += 1,
+            _ => assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED")),
+        }
     }
+    assert_eq!(landed, share, "new items from strangers at one site");
     let reply = http
-        .post_item_from("bob", &request(&Person::new(), &bob, 1), "2001:db8:ff::1")
+        .post_item_from("bob", &request(&Person::new(), &bob, 1), "203.0.113.9")
         .await;
-    assert_eq!((reply.status, reply.code()), (429, "RATE_LIMITED"));
+    assert_eq!(
+        reply.status, 204,
+        "a stranger from elsewhere: {:?}",
+        reply.body
+    );
 }
 
 #[tokio::test]
