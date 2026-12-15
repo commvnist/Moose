@@ -3685,6 +3685,8 @@ function Conversation({
                         today={new Date().toDateString()}
                         where={where}
                         canDelete={false}
+                        names={mentionNames(m.text, members, roleById)}
+                        focused={false}
                         pinned
                         onPin={rowActions.onPin}
                         onThread={
