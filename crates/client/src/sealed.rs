@@ -39,7 +39,9 @@ const POST_RETRY_MAX_MS: u64 = 60_000;
 pub(crate) struct Sealing {
     /// The app sends sealed where it can ([`Engine::set_sealed_sending`]).
     on: bool,
-    /// The server refused `GetSendTokens`: it predates sealed sending.
+    /// The server has no sealed sending (`GetSendTokens` refused as unknown,
+    /// or `/v1/sealed` not found): texts go signed in until the next
+    /// connection.
     refused: bool,
     /// The token key the server gave, and the rights and period of the
     /// tokens held.
@@ -409,8 +411,8 @@ impl Engine {
     }
 
     /// The server refused a token fetch: one that predates sealed sending
-    /// is never asked again; otherwise texts go signed in until the next
-    /// fetch.
+    /// is not asked again on this connection; otherwise texts go signed in
+    /// until the next fetch.
     pub(crate) fn tokens_refused(&mut self, code: ErrorCode) {
         let asked = self.sealing.fetching.take();
         if matches!(code, ErrorCode::Malformed | ErrorCode::Unspecified) {

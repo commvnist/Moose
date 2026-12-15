@@ -7815,6 +7815,27 @@ async fn a_server_with_no_sealed_path_gets_texts_signed_in_at_once() {
 }
 
 #[tokio::test]
+async fn a_server_without_sealed_sending_is_asked_again_on_the_next_connection() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.double.sealed_not_found = true;
+    owner_peer.send(general, "still here").await;
+    assert_eq!(sealed_texts(&server).await, 0);
+    // The server comes back with sealed sending, on a new connection of
+    // the same session.
+    owner_peer.socket.close(None).await.unwrap();
+    owner_peer.engine.disconnected();
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/v1/gateway", server.addr))
+        .await
+        .unwrap();
+    owner_peer.socket = socket;
+    owner_peer.double = Double::default();
+    owner_peer.ready(general).await;
+    owner_peer.send(general, "sealed again").await;
+    assert_eq!(sealed_texts(&server).await, 1);
+}
+
+#[tokio::test]
 async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.engine.set_sealed_sending(true);
