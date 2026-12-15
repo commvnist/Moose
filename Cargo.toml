@@ -53,3 +53,12 @@ rqrr = { version = "0.11", default-features = false }
 # tests that sign and verify thousands of entries stay fast.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The web app's engine (scripts/wasm.sh): whole-program optimisation makes
+# it a fifth smaller (a sixth once compressed), so browsers download and
+# compile less, and it runs as fast. The server keeps the faster-building
+# release profile.
+[profile.wasm]
+inherits = "release"
+lto = true
+codegen-units = 1

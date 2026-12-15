@@ -704,14 +704,14 @@ textarea:focus-visible {
   font-weight: 600;
 }
 
-/* A grouped message's time sits in the avatar's place, shown on hover. */
+/* A grouped message's time sits in the avatar's place, shown on hover.
+   It appears at once: faded part way in, its text is too faint to read. */
 .message .gutter {
   font-size: 0.65rem;
   line-height: 1.6rem;
   text-align: right;
   white-space: nowrap;
   opacity: 0;
-  transition: opacity 0.1s;
 }
 
 .message:hover .gutter,
@@ -910,16 +910,6 @@ textarea:focus-visible {
     width: 38px;
     height: 38px;
     flex: none;
-  }
-  .app {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
-    min-height: 0;
-  }
-  .sidebar {
-    border-right: none;
-    border-bottom: 1px solid var(--line);
-    max-height: 40vh;
   }
   .me {
     display: none;
@@ -2013,4 +2003,60 @@ label.inline {
 /* An empty live region stays in the page, so its text is announced, but takes no room. */
 .banner p[role="status"]:empty {
   margin: 0;
+}
+
+/* Room for one pane (a phone, upright or on its side): the list of
+   channels or conversations fills the screen, or what is open does, and a
+   back button leads from one to the other (data-pane, set by the app).
+   Last in the file, so it wins over the two-pane rules it replaces. */
+.one-pane-only {
+  display: none;
+}
+
+@media (max-width: 600px), (max-height: 500px) and (max-width: 1000px) {
+  .app,
+  .app.home-view {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+  .app[data-pane="main"] > .sidebar,
+  .app[data-pane="list"] > .conversation,
+  .app > .members {
+    display: none;
+  }
+  .sidebar {
+    border-right: none;
+  }
+  .one-pane-only,
+  .narrow-only {
+    display: inline-flex;
+  }
+  .pane-call.one-pane-only {
+    display: block;
+  }
+  .pane-call .call-bar {
+    border-top: none;
+    border-bottom: 1px solid var(--line);
+  }
+  .channel-header .back {
+    margin-left: -0.6rem;
+  }
+}
+
+/* A finger rather than a pointer: controls big enough to hit, and text
+   fields at 16px, below which iPhones zoom the page on focus. */
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+  .icon-button {
+    min-width: 2.75rem;
+    height: 2.75rem;
+  }
+  .icon-button.small {
+    min-width: 2rem;
+    height: 2rem;
+  }
 }

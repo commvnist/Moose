@@ -19,6 +19,16 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   unless the device asks for reduced motion. The desktop and Android
   app icons show the new logo too.
 
+- **A faster app that fits the device.** Typing stays quick in a long
+  conversation (on a phone-speed processor, 16 to 32 ms a key where it
+  took 70 to 260 ms), the app's script is less than half the size on
+  first load since the call library loads only when a call starts, and
+  the engine downloads a sixth smaller. On a phone, upright or on its
+  side, the channel or conversation list and the chat take turns at the
+  screen, with a back button between them, instead of sharing it. On
+  touch screens buttons are bigger to tap, text fields no longer make an
+  iPhone zoom in, and Chrome on Android fits the page above the keyboard.
+
 ### Added
 
 - **Sound effects.** Soft sounds, drawn by the app as they play (no sound

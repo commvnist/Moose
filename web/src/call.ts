@@ -5,16 +5,7 @@
 // Each member's frames are encrypted under its own key, set per device in
 // LiveKit's keyring at slot `epoch mod 16`; see callKeys.ts for when.
 
-import {
-  BaseKeyProvider,
-  Room,
-  RoomEvent,
-  Track,
-  createKeyMaterialFromBuffer,
-  type RemoteTrack,
-  type RemoteTrackPublication,
-  type RemoteParticipant,
-} from "livekit-client";
+import type { RemoteTrack, RemoteTrackPublication, RemoteParticipant, Room } from "livekit-client";
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
 import type { Client } from "./client";
@@ -64,16 +55,38 @@ export interface CallState {
   participants: CallParticipant[];
 }
 
-class FrameKeys extends BaseKeyProvider implements Keyring {
-  constructor() {
-    // No ratcheting: keys come only from the call's group.
-    super({ sharedKey: false, ratchetWindowSize: 0, keyringSize: SLOTS });
-  }
+type LiveKit = typeof import("livekit-client");
 
-  async put(device: string, slot: number, key: Uint8Array) {
-    const copy = new Uint8Array(key);
-    this.onSetEncryptionKey(await createKeyMaterialFromBuffer(copy.buffer), device, slot);
+/// LiveKit, fetched when the first call starts rather than with the page:
+/// it is most of the app's script, and most visits make no call. The
+/// service worker already keeps it, so a call waits on it only on a first
+/// visit.
+let livekit: Promise<LiveKit> | null = null;
+
+function loadLiveKit(): Promise<LiveKit> {
+  livekit ??= import("livekit-client").catch((e: unknown) => {
+    // Fetched again by the next call.
+    livekit = null;
+    throw e;
+  });
+  return livekit;
+}
+
+type FrameKeys = InstanceType<LiveKit["BaseKeyProvider"]> & Keyring;
+
+function frameKeys(lk: LiveKit): FrameKeys {
+  class Provider extends lk.BaseKeyProvider implements Keyring {
+    constructor() {
+      // No ratcheting: keys come only from the call's group.
+      super({ sharedKey: false, ratchetWindowSize: 0, keyringSize: SLOTS });
+    }
+
+    async put(device: string, slot: number, key: Uint8Array) {
+      const copy = new Uint8Array(key);
+      this.onSetEncryptionKey(await lk.createKeyMaterialFromBuffer(copy.buffer), device, slot);
+    }
   }
+  return new Provider();
 }
 
 /// What measures one participant's decoded audio: the energy WebRTC
@@ -95,6 +108,7 @@ interface Meter {
 }
 
 interface Live {
+  lk: LiveKit;
   state: CallState;
   room: Room | null;
   provider: FrameKeys;
@@ -106,6 +120,9 @@ interface Live {
 
 export class Calls {
   private live: Live | null = null;
+  /// Counts joins, so one that waited on LiveKit while a later one began
+  /// gives way to it.
+  private joins = 0;
   private listeners = new Set<() => void>();
   private error: string | null = null;
 
@@ -131,10 +148,23 @@ export class Calls {
   /// conversation's key), leaving any other call first. Call from a click:
   /// audio playback needs the person's gesture.
   async join(where: string, channel: number, title: string, canSpeak: boolean, canVideo: boolean) {
-    await this.leave();
+    const attempt = ++this.joins;
+    await this.end(null);
     this.error = null;
-    const provider = new FrameKeys();
+    let lk: LiveKit;
+    try {
+      lk = await loadLiveKit();
+    } catch (e) {
+      if (attempt !== this.joins) return;
+      console.error("the call library couldn't be loaded", e);
+      this.error = "Calls couldn't load. Check your connection, then try again.";
+      this.changed();
+      return;
+    }
+    if (attempt !== this.joins) return;
+    const provider = frameKeys(lk);
     const live: Live = {
+      lk,
       state: {
         where,
         channel,
@@ -173,6 +203,8 @@ export class Calls {
   }
 
   async leave() {
+    // A join still waiting on LiveKit doesn't go on.
+    this.joins += 1;
     await this.end(null);
   }
 
@@ -249,6 +281,7 @@ export class Calls {
   }
 
   private async connect(live: Live, url: string, token: string) {
+    const { Room, RoomEvent, Track } = live.lk;
     const room = new Room({
       e2ee: {
         keyProvider: live.provider,
@@ -407,7 +440,7 @@ export class Calls {
     let changed = false;
     for (const p of live.state.participants) {
       const sender = p.me ? room?.localParticipant : room?.remoteParticipants.get(p.device);
-      const publication = sender?.getTrackPublication(Track.Source.Camera);
+      const publication = sender?.getTrackPublication(live.lk.Track.Source.Camera);
       let shown: MediaStreamTrack | null = null;
       if (publication?.track && !publication.isMuted) {
         const sent = { encrypted: publication.isEncrypted };
