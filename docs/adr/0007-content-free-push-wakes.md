@@ -10,14 +10,14 @@ decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 
 A device learns of a message only while it holds a gateway connection to the server that stores it. A phone with the app closed, or a browser with no ComVOIP tab, learns of a direct message or a mention only when it is next opened. Record 0001 (item 13) planned "content-free wake-up pushes through FCM, with UnifiedPush as an option", and design 0001 names a `push` module owning `push_targets`, but neither says which server sends a push or how a server that isn't the device's home reaches it.
 
+This supersedes record 0001 item 13 in part: the Android app's push is Web Push to a UnifiedPush distributor, and FCM becomes a later fallback for phones without one; the rest of item 13 (content-free wakes) stands.
+
 The owner asked for push notifications on 2026-12-15, and the request asked that they be privacy-preserving and self-hostable without Google where possible. The choice fixes stored data (subscriptions, tokens, wake rows), a server-to-server request every server will answer, and what every push service learns, so it is expensive to reverse.
 
 Facts the options meet:
 
 - A browser's push subscription (`PushManager.subscribe`) belongs to one origin's service worker and accepts pushes signed by one VAPID key (RFC 8292); Chrome refuses subscriptions without a key. The app's keys live only at the home's origin (design 0001), so the subscription is the home's.
 - UnifiedPush distributors (ntfy and others) accept the same Web Push requests (RFC 8030 with RFC 8291 encryption) at a URL the distributor gives each app.
-This supersedes record 0001 item 13 in part: the Android app's push is Web Push to a UnifiedPush distributor, and FCM becomes a later fallback for phones without one; the rest of item 13 (content-free wakes) stands.
-
 - Messages for a device are stored at many servers: the community servers it joined and conversation hubs, which it reaches directly or through its home (record 0005).
 
 ## Decision Drivers
