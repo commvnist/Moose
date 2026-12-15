@@ -73,10 +73,11 @@ import type {
   Admission,
   Channel,
   ChatMessage,
-  FileInfo,
   ConversationCall,
   ConversationTab,
+  FileInfo,
   HomeScreen,
+  InitReply,
   Member,
   Screen,
   ServerTab,
@@ -93,6 +94,44 @@ function useScreen() {
 
 function useCall() {
   return useSyncExternalStore(calls.subscribe, calls.snapshot);
+}
+
+/// Told when this device's lock settings change, so the idle lock reads
+/// them again.
+const LOCK_CHANGED = "comvoip-lock-changed";
+
+/// Locks a locked device again after its chosen time without input, by
+/// reloading into the unlock screen; never during a call, and the time
+/// counts from the call's end.
+function useIdleLock() {
+  const inCall = useRef(false);
+  inCall.current = !!useCall().call;
+  useEffect(() => {
+    let idle: number | null = null;
+    let last = Date.now();
+    const read = () =>
+      client.request<{ pin: boolean; idle: number | null }>({ op: "lockState" }).then(
+        (s) => (idle = s.pin ? s.idle : null),
+        () => (idle = null),
+      );
+    void read();
+    const seen = () => (last = Date.now());
+    const check = () => {
+      if (inCall.current) last = Date.now();
+      else if (idle !== null && Date.now() - last >= idle * 60_000) location.reload();
+    };
+    const inputs = ["pointerdown", "keydown", "wheel", "touchstart"];
+    for (const name of inputs) addEventListener(name, seen, { capture: true, passive: true });
+    addEventListener(LOCK_CHANGED, read);
+    document.addEventListener("visibilitychange", check);
+    const timer = setInterval(check, 15_000);
+    return () => {
+      for (const name of inputs) removeEventListener(name, seen, { capture: true });
+      removeEventListener(LOCK_CHANGED, read);
+      document.removeEventListener("visibilitychange", check);
+      clearInterval(timer);
+    };
+  }, []);
 }
 
 type Route =
@@ -127,6 +166,7 @@ export function App() {
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const [moved, setMoved] = useState(false);
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
+  const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
 
   useEffect(() => {
@@ -137,8 +177,12 @@ export function App() {
       setScreen(null);
     });
     client
-      .request<{ account: boolean }>({ op: "init" })
+      .request<InitReply>({ op: "init" })
       .then((r) => {
+        if ("locked" in r) {
+          setLocked(r.locked);
+          return;
+        }
         setAccount(r.account);
         if (!r.account) {
           void client
@@ -175,6 +219,18 @@ export function App() {
           Sign in
         </button>
       </Centered>
+    );
+  }
+
+  if (locked && account === null) {
+    return (
+      <Unlock
+        locked={locked}
+        onOpen={(opened) => {
+          setLocked(null);
+          setAccount(opened);
+        }}
+      />
     );
   }
 
@@ -556,6 +612,103 @@ function LinkHere({ inviteCode, onDone, onBack }: { inviteCode?: string; onDone:
         </button>
       )}
     </div>
+  );
+}
+
+type LockedInfo = Extract<InitReply, { locked: unknown }>["locked"];
+
+/// The screen a locked device opens on: its PIN or passphrase opens it;
+/// "Forgot your PIN?" erases it, after saying what is lost.
+function Unlock({ locked, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [forgot, setForgot] = useState(false);
+  const digits = locked.pin?.digits ?? false;
+  const noun = digits ? "PIN" : "passphrase";
+  const unlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    client
+      .request<{ account: boolean }>({ op: "unlock", pin })
+      .then((r) => onOpen(r.account))
+      .catch((err: Error) => {
+        setError(err.message);
+        setPin("");
+        setBusy(false);
+      });
+  };
+  if (forgot) {
+    return (
+      <Centered>
+        <Logo />
+        <h1>Erase this device?</h1>
+        <p className="muted">
+          Without your {noun}, nothing kept on this device can be opened. Erasing it lets you sign in again: your
+          account, friends and servers come back, but messages kept only on this device, and a recovery key you
+          haven't saved, are gone.
+        </p>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <div className="row">
+          <button type="button" onClick={() => setForgot(false)} disabled={busy}>
+            Back
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              client
+                .request({ op: "eraseDevice" })
+                .then(() => location.reload())
+                .catch((err: Error) => {
+                  setError(err.message);
+                  setBusy(false);
+                });
+            }}
+          >
+            {busy ? "Erasing…" : "Erase and sign in again"}
+          </button>
+        </div>
+      </Centered>
+    );
+  }
+  return (
+    <Centered>
+      <Logo />
+      <h1>This device is locked</h1>
+      <form onSubmit={unlock} className="stack sign-in">
+        <label>
+          <span>Your {noun}</span>
+          <input
+            type="password"
+            inputMode={digits ? "numeric" : undefined}
+            value={pin}
+            onChange={(e) => setPin(e.target.value)}
+            autoComplete="off"
+            autoFocus
+            disabled={busy}
+          />
+        </label>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        <button className="primary" type="submit" disabled={busy || !pin}>
+          {busy ? "Unlocking…" : "Unlock"}
+        </button>
+        <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
+          Forgot your {noun}?
+        </button>
+      </form>
+    </Centered>
   );
 }
 
@@ -1130,6 +1283,7 @@ function Shell({
   useUnreadSound(screen);
   useCallSounds();
   useMuteKey();
+  useIdleLock();
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
@@ -2201,6 +2355,7 @@ function Settings({ onClose }: { onClose: () => void }) {
           </button>
         </div>
         <p className="fine">Sounds are kept on this device only.</p>
+        <DeviceLock />
       </div>
     </Dialog>
   );
@@ -2300,6 +2455,177 @@ function VoiceSettingsSection() {
           )}
         </div>
       </div>
+    </>
+  );
+}
+
+/// Whether this device's stored keys are locked, and setting, changing
+/// or turning off the lock. Changing or turning it off asks for the
+/// current PIN or passphrase, so an unlocked device left alone doesn't
+/// give its lock away.
+function DeviceLock() {
+  const [state, setState] = useState<{ pin: boolean; idle: number | null } | null>(null);
+  const [mode, setMode] = useState<"set" | "change" | "off" | null>(null);
+  const [current, setCurrent] = useState("");
+  const [pin, setPin] = useState("");
+  const [again, setAgain] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    client.request<{ pin: boolean; idle: number | null }>({ op: "lockState" }).then(setState, () => setState(null));
+  }, []);
+  if (!state) return null;
+  const setIdle = (idle: number | null) => {
+    client
+      .request({ op: "lockIdle", idle })
+      .then(() => {
+        setState({ ...state, idle });
+        dispatchEvent(new Event(LOCK_CHANGED));
+      })
+      .catch((err: Error) => setError(err.message));
+  };
+  const close = () => {
+    setMode(null);
+    setCurrent("");
+    setPin("");
+    setAgain("");
+    setError(null);
+  };
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mode !== "off" && pin !== again) {
+      setError("The two don't match.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    client
+      .request({ op: "lockSet", current: state.pin ? current : undefined, pin: mode === "off" ? null : pin })
+      .then(() => {
+        setState({ ...state, pin: mode !== "off" });
+        dispatchEvent(new Event(LOCK_CHANGED));
+        close();
+      })
+      .catch((err: Error) => setError(err.message))
+      .finally(() => setBusy(false));
+  };
+  const form = mode && (
+    <form onSubmit={submit} className="stack">
+      {mode !== "off" && (
+        <p className="muted">
+          Use a PIN of at least 6 digits, or a passphrase of at least 8 characters. A passphrase is much harder to
+          guess for someone who copies this device's files. If you forget it, this device has to be erased and signed in
+          again.
+        </p>
+      )}
+      {state.pin && (
+        <label>
+          <span>Current PIN or passphrase</span>
+          <input
+            type="password"
+            value={current}
+            onChange={(e) => setCurrent(e.target.value)}
+            autoComplete="current-password"
+            disabled={busy}
+          />
+        </label>
+      )}
+      {mode !== "off" && (
+        <>
+          <label>
+            <span>{state.pin ? "New PIN or passphrase" : "PIN or passphrase"}</span>
+            <input
+              type="password"
+              value={pin}
+              onChange={(e) => setPin(e.target.value)}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+          <label>
+            <span>Again</span>
+            <input
+              type="password"
+              value={again}
+              onChange={(e) => setAgain(e.target.value)}
+              autoComplete="new-password"
+              disabled={busy}
+            />
+          </label>
+        </>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      <div className="row">
+        <button type="button" onClick={close} disabled={busy}>
+          Cancel
+        </button>
+        <button
+          className={mode === "off" ? "danger" : "primary"}
+          type="submit"
+          disabled={busy || (state.pin && !current) || (mode !== "off" && (!pin || !again))}
+        >
+          {busy ? "Saving…" : mode === "off" ? "Turn off" : mode === "change" ? "Change" : "Lock"}
+        </button>
+      </div>
+    </form>
+  );
+  return (
+    <>
+      <h3 className="dialog-section">Lock this device</h3>
+      {form ??
+        (state.pin ? (
+          <>
+            <p className="muted">
+              This device is locked with a PIN or passphrase. It's asked for each time the app opens, before anything
+              kept here can be read.
+            </p>
+            <label>
+              <span>Lock again after</span>
+              <select
+                value={state.idle === null ? "close" : String(state.idle)}
+                onChange={(e) => setIdle(e.target.value === "close" ? null : Number(e.target.value))}
+              >
+                <option value="5">5 minutes without use</option>
+                <option value="15">15 minutes without use</option>
+                <option value="60">1 hour without use</option>
+                <option value="close">Only when the app closes</option>
+              </select>
+              <small className="muted">
+                While locked, the app connects to nothing: calls don't ring and messages wait until you unlock. Never
+                during a call.
+              </small>
+            </label>
+            {error && (
+              <p role="alert" className="error">
+                {error}
+              </p>
+            )}
+            <div className="row">
+              <button type="button" onClick={() => setMode("change")}>
+                Change PIN or passphrase…
+              </button>
+              <button type="button" onClick={() => setMode("off")}>
+                Turn off the lock…
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="muted">
+              Ask for a PIN or passphrase each time the app opens, so a copy of this device's files opens nothing
+              without it.
+            </p>
+            <div className="row">
+              <button type="button" onClick={() => setMode("set")}>
+                Lock with a PIN or passphrase…
+              </button>
+            </div>
+          </>
+        ))}
     </>
   );
 }

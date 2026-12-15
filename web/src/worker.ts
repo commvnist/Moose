@@ -7,6 +7,8 @@
 // which workers lack.
 
 import init, {
+  lock_pin_cost,
+  lock_pin_secret,
   attachment_keys,
   attachment_sealed_len,
   PasswordLogin,
@@ -90,7 +92,9 @@ import {
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
   History,
+  StaleKey,
   Store,
+  WrongUnlock,
   socialDefaults,
   upgrade,
   type ConversationEntry,
@@ -181,11 +185,54 @@ function socketUrl(host: string): string {
 // -- State ------------------------------------------------------------------
 
 let store: Store | null = null;
+
+function globalStore(): Store {
+  if (!store) throw new Problem("The app's storage isn't open yet.");
+  return store;
+}
 /// The messages this device keeps; null while the app flag is off.
 let history: History | null = null;
 let saved: Saved | null = null;
 let saving: Promise<void> = Promise.resolve();
 let pendingKey = 0;
+
+/// Another tab set this device's lock: this one's key is gone, so the
+/// page reloads into the unlock screen rather than writing what the new
+/// key can't open.
+function stale() {
+  postMessage({ type: "reload" } satisfies Push);
+}
+
+/// Rethrows `error`, reloading this tab first when it is another tab's
+/// change of the lock that refused it.
+function staleThrows(error: unknown): never {
+  if (error instanceof StaleKey) stale();
+  throw error;
+}
+
+/// Tells other tabs the lock was set or changed, so they reload at once
+/// rather than at their next write.
+const lockChannel = new BroadcastChannel("comvoip-lock");
+lockChannel.onmessage = () => stale();
+
+/// The times without input, in minutes, after which a locked device can
+/// lock again.
+const IDLE_CHOICES = [5, 15, 60];
+
+/// The shortest PIN (digits only) and passphrase a lock takes.
+const PIN_DIGITS = 6;
+const PASSPHRASE_CHARS = 8;
+
+/// A PIN or passphrase as a lock reads it: canonically equivalent Unicode
+/// forms (NFC) are one passphrase, and spaces at either end don't count.
+/// Locks already set depend on this form.
+function normalPin(pin: string): string {
+  return pin.normalize("NFC").trim();
+}
+
+function pinSecret(pin: string, way: { salt: Uint8Array; m: number; t: number; p: number }): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(lock_pin_secret(normalPin(pin), way.salt, way.m, way.t, way.p));
+}
 
 function emptyScreen(host: string): Screen {
   return {
@@ -445,7 +492,8 @@ function after(c: Conn) {
         (error) => {
           // Sending without a saved state could lock this device out of a
           // channel after a reload; reconnecting retries from a clean state.
-          console.error("comvoip: couldn't save; reconnecting instead of sending:", error);
+          if (error instanceof StaleKey) stale();
+          else console.error("comvoip: couldn't save; reconnecting instead of sending:", error);
           ws?.close();
         },
       );
@@ -1209,7 +1257,10 @@ async function persist() {
   saving = saving.then(async () => {
     if (saved && store) await store.save(saved);
   });
-  await saving;
+  await saving.catch((error: unknown) => {
+    if (error instanceof StaleKey) stale();
+    throw error;
+  });
 }
 
 // -- Files ----------------------------------------------------------------------
@@ -4838,6 +4889,46 @@ function openHome() {
   else if (saved) connFor(saved.home);
 }
 
+/// Opens the account this device keeps, once its store is open, and
+/// connects to its servers.
+async function openAccount(): Promise<{ account: boolean }> {
+  const store = globalStore();
+  const raw = await store.load();
+  // Messages kept without an account here, or while the app flag is
+  // off, go.
+  if (!raw || !KEEP_HISTORY) await History.erase();
+  if (KEEP_HISTORY) history = await store.openHistory(stale);
+  if (!raw) {
+    push();
+    return { account: false };
+  }
+  saved = upgrade(raw, location.host);
+  if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
+  await persist();
+  active = saved.home;
+  whoAmI(saved);
+  // The keys were changed, on another device or by this one's own
+  // change whose answer was lost: settle that before connecting.
+  const moved = await lookForKeyChange();
+  if (!saved) return { account: false };
+  if (!moved) {
+    for (const host of Object.keys(saved.servers)) open(host);
+    if (!saved.servers[saved.home]) openHome();
+    for (const key of Object.keys(saved.spaces)) openSpace(key);
+  }
+  void syncList();
+  void syncVault("friends");
+  void syncVault("conversations");
+  void flushOutbox();
+  void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
+  void moveProfile();
+  void settleRecoveryChange().catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e));
+  void ownProfileKey(false)
+    .then(() => push())
+    .catch((e: unknown) => console.warn("comvoip: profile key not read:", e));
+  return { account: true };
+}
+
 // -- Requests from the page ---------------------------------------------------
 
 /// The shown server's connection, once it has a session.
@@ -4869,40 +4960,70 @@ async function serve(request: Request): Promise<unknown> {
     }
     case "init": {
       store = await Store.open();
-      const raw = await store.load();
-      // Messages kept without an account here, or while the app flag is
-      // off, go.
-      if (!raw || !KEEP_HISTORY) await History.erase();
-      if (KEEP_HISTORY) history = await store.openHistory();
-      if (!raw) {
-        push();
-        return { account: false };
+      const locked = store.locked();
+      if (locked) return { locked };
+      return openAccount();
+    }
+    case "unlock": {
+      const way = store?.pinWay();
+      if (!store || !way || !store.locked()) throw new Problem("This device isn't locked.");
+      try {
+        if (await store.unlock(pinSecret(request.pin, way), KEEP_HISTORY)) lockChannel.postMessage("locked");
+      } catch (error) {
+        if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
+        throw error;
       }
-      saved = upgrade(raw, location.host);
-      if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
-      await persist();
-      active = saved.home;
-      whoAmI(saved);
-      // The keys were changed, on another device or by this one's own
-      // change whose answer was lost: settle that before connecting.
-      const moved = await lookForKeyChange();
-      if (!saved) return { account: false };
-      if (!moved) {
-        for (const host of Object.keys(saved.servers)) open(host);
-        if (!saved.servers[saved.home]) openHome();
-        for (const key of Object.keys(saved.spaces)) openSpace(key);
+      return openAccount();
+    }
+    case "lockState":
+      return { pin: !!store?.isLocked(), idle: store?.idle() ?? null };
+    case "lockIdle":
+      if (request.idle !== null && !IDLE_CHOICES.includes(request.idle)) throw new Problem("That isn't one of the choices.");
+      await store?.setIdle(request.idle).catch(staleThrows);
+      lockChannel.postMessage("changed");
+      return null;
+    case "lockSet": {
+      if (!store || !saved) throw new Problem("Make an account first.");
+      const current = store.pinWay();
+      if (current && !request.current) throw new Problem("Enter your current PIN or passphrase.");
+      const proof = current && request.current ? pinSecret(request.current, current) : null;
+      if (request.pin === null) {
+        try {
+          await store.relock(proof, null, history ?? KEEP_HISTORY);
+        } catch (error) {
+          if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
+          staleThrows(error);
+        }
+        lockChannel.postMessage("changed");
+        return null;
       }
-      void syncList();
-      void syncVault("friends");
-      void syncVault("conversations");
-      void flushOutbox();
-      void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
-      void moveProfile();
-      void settleRecoveryChange().catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e));
-      void ownProfileKey(false)
-        .then(() => push())
-        .catch((e: unknown) => console.warn("comvoip: profile key not read:", e));
-      return { account: true };
+      const pin = normalPin(request.pin);
+      const digits = /^[0-9]+$/.test(pin);
+      if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
+        throw new Problem(
+          digits
+            ? `Use at least ${PIN_DIGITS} digits.`
+            : `Use at least ${PASSPHRASE_CHARS} characters, or a PIN of at least ${PIN_DIGITS} digits.`,
+        );
+      }
+      const [m, t, p] = lock_pin_cost();
+      const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
+      const firstLock = !store.isLockSet();
+      try {
+        await store.relock(proof, { secret: pinSecret(pin, way), way }, history ?? KEEP_HISTORY);
+      } catch (error) {
+        if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
+        staleThrows(error);
+      }
+      // Other tabs reload, so none keeps offering what this one changed.
+      lockChannel.postMessage(firstLock ? "locked" : "changed");
+      return null;
+    }
+    case "eraseDevice": {
+      for (const c of [...conns.values()]) close(c);
+      saved = null;
+      await Store.erase();
+      return null;
     }
     case "preview": {
       const host = request.host ? parseHost(request.host) : location.host;

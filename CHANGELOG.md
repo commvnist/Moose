@@ -34,6 +34,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Mute key.** An optional key in Settings › Voice mutes and unmutes you
   in a call. In the desktop app it works while the app is in the
   background.
+- **Lock this device.** Settings › Lock this device asks for a PIN (6
+  digits or more) or a passphrase each time the app opens, on the
+  website and in the desktop and Android apps. The keys and messages the
+  device keeps are then sealed under a key kept only wrapped under it
+  (Argon2id), so a copy of the browser's or app's files opens nothing
+  without it. "Forgot your PIN?" erases the device so it can sign in
+  again. The lock changes or turns off only with the current PIN, and
+  locks again after an hour without use (5 or 15 minutes, or only when
+  the app closes, by choice), never during a call.
 
 ## [0.3.0] - 2026-12-15
 

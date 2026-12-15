@@ -23,11 +23,11 @@ Passkeys in an Android app need each server to publish a Digital Asset
 Links file naming the app and the server to accept the app's origin, so
 the packaged build (`VITE_COMVOIP_PACKAGED=1`) doesn't offer them yet.
 
-Saved data: the account is kept as the website keeps it, encrypted under a
-non-extractable key in the app's private storage, and excluded from
-backups and device transfers. Wrapping that key with the Android Keystore
-(record 0001) needs a bridge from the app to the page this build doesn't
-have.
+Saved data: the account is kept as the website keeps it, encrypted in the
+app's private storage, and excluded from backups and device transfers.
+Once the person locks the device (Settings › Lock this device), its key
+is kept only wrapped under a PIN or passphrase (record 0007), the same
+code as the website's.
 
 ## Build
 
