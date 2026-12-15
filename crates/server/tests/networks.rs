@@ -658,3 +658,362 @@ async fn a_network_peer_keeps_a_copy_of_a_community_and_serves_it_once_its_serve
     let refused = at_b.submit(entry).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
 }
+
+fn keyed_invite(code: &[u8]) -> Change {
+    Change::CreateInvite(pb::CreateInvite {
+        code_hash: invite_code_hash(code).to_vec(),
+        code_key: comvoip_core::community::invite_code_key(code)
+            .public()
+            .to_vec(),
+        ..Default::default()
+    })
+}
+
+fn hub_move(to: &str, space: u64, base_sequence: u64) -> Change {
+    Change::HubMove(pb::HubMove {
+        space,
+        to_domain: to.into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence,
+        reachability: vec![],
+    })
+}
+
+/// `change` by `author`, on the log `client` reads: signed without asking
+/// for the head, which a community that moved answers only with where.
+async fn entry_on_log(client: &mut Client, author: &SigningKey, change: Change) -> Signed {
+    let log = client.entries().await.unwrap();
+    sign_entry(
+        author,
+        log.len() as u64,
+        Some(entry_hash(log.last().unwrap())),
+        now(),
+        change,
+    )
+}
+
+/// Starts making a password account named `name` on `server` with
+/// `admission`, as the app's sign-up page does: the status and body.
+async fn start_account(
+    server: &TestServer,
+    name: &str,
+    admission: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    use base64::Engine;
+    let registration = opaque_ke::ClientRegistration::<comvoip_core::account::Suite>::start(
+        &mut rand_core::OsRng,
+        b"pw",
+    )
+    .unwrap();
+    let mut body = serde_json::json!({
+        "name": name,
+        "request": base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(registration.message.serialize()),
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(admission.as_object().unwrap().clone());
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://{}/v1/account/password/register/start",
+            server.addr
+        ))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or_default())
+}
+
+fn invite_admission(code: &[u8]) -> serde_json::Value {
+    use base64::Engine;
+    serde_json::json!({
+        "invite_code": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(code),
+    })
+}
+
+/// A home move's admission to `domain`: `member`'s proof, for `name`.
+fn member_admission(member: &Person, domain: &str, name: &str) -> serde_json::Value {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let time = now();
+    let signature =
+        comvoip_core::account::sign_move_proof(&member.identity, &host(domain), name, time);
+    serde_json::json!({ "member_proof": {
+        "document": b64.encode(member.document(1, vec![]).encode_to_vec()),
+        "signature": b64.encode(signature),
+        "time": time,
+    }})
+}
+
+fn create_webhook(channel: u64, token: &[u8]) -> Change {
+    use sha2::Digest;
+    Change::CreateWebhook(pb::CreateWebhook {
+        channel,
+        name: "CI".into(),
+        token_hash: sha2::Sha256::digest(token).to_vec(),
+        relay_bot: vec![],
+    })
+}
+
+/// Posts a text to webhook `id` with `token`; answers the status.
+async fn post_hook(server: &TestServer, id: u64, token: &[u8]) -> u16 {
+    use base64::Engine as _;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+    reqwest::Client::new()
+        .post(format!("http://{}/v1/hooks/{id}/{token}", server.addr))
+        .header("content-type", "application/json")
+        .body(r#"{"content":"build passed"}"#)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// R3 for communities: an admin moves the community to the network peer
+/// keeping its copy, which serves it as its hub with its history and
+/// takes the next change; the founding server refuses its writes and
+/// sends a joiner by an old invite on to the hub, which admits accounts
+/// and home moves by the community (unless its operator turned that off)
+/// while the founding server no longer does; a member without "Manage
+/// server" can't move it.
+#[tokio::test]
+async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_follow_it() {
+    let mut all = network_with(|c| c.bots = true).await;
+    let (owner, mut client) = community(&all[0]).await;
+    let entry = client
+        .entry(&owner.identity, create_webhook(5, b"hook"))
+        .await;
+    let webhook = client.submit(entry).await.unwrap().sequence;
+    assert_eq!(post_hook(&all[0], webhook, b"hook").await, 204);
+    let entry = client.entry(&owner.identity, keyed_invite(b"old")).await;
+    client.submit(entry).await.unwrap();
+    let alice = Person::new();
+    let entry = client
+        .entry(&owner.identity, invite_for(b"alice's", &alice))
+        .await;
+    client.submit(entry).await.unwrap();
+    let (mut at_a_alice, _) = Client::login(&all[0], &alice).await;
+    let entry = at_a_alice
+        .entry(&alice.identity, join(&alice, b"alice's"))
+        .await;
+    at_a_alice.submit(entry).await.unwrap();
+    // A home move to the founding server by membership, before the move.
+    let (status, body) =
+        start_account(&all[0], "alice", member_admission(&alice, A, "alice")).await;
+    assert_eq!(status, 200, "{body}");
+
+    let entry = client.entry(&owner.identity, community_copies(&[B])).await;
+    client.submit(entry).await.unwrap();
+    let b = &all[1];
+    until(
+        "b keeping a complete copy of the community",
+        Duration::from_secs(60),
+        || async { replicas_of_a(b).await == [3] },
+    )
+    .await;
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM spaces WHERE moved_from = $1")
+        .bind(A)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    let copy = copy as u64;
+
+    // A member without "Manage server" can't move it.
+    let head = at_a_alice.head().await.sequence;
+    let entry = at_a_alice
+        .entry(&alice.identity, hub_move(B, copy, head))
+        .await;
+    let refused = at_a_alice.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
+
+    let head = client.head().await.sequence;
+    let entry = client.entry(&owner.identity, hub_move(B, copy, head)).await;
+    client.submit(entry).await.unwrap();
+    let old_log = client.entries().await.unwrap();
+    until(
+        "the copy landing as the hub",
+        Duration::from_secs(30),
+        || async {
+            sqlx::query_scalar::<_, bool>("SELECT landed AND NOT replica FROM spaces WHERE id = $1")
+                .bind(copy as i64)
+                .fetch_one(&b.pool)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
+
+    // The founding server is written no more, and says where it went.
+    let a = &all[0];
+    let entry = entry_on_log(&mut client, &owner.identity, invite(b"late")).await;
+    let refused = client.submit(entry).await.unwrap_err();
+    assert_eq!(
+        (
+            code(&refused),
+            refused.moved_domain.as_str(),
+            refused.moved_space
+        ),
+        (ErrorCode::SpaceMoved, B, copy),
+        "{refused:?}"
+    );
+    // Its webhooks stop there rather than keep posts no one relays.
+    assert_eq!(post_hook(a, webhook, b"hook").await, 410);
+    let carol = Person::new();
+    let (mut at_a_carol, _) = Client::login(a, &carol).await;
+    // A joiner signs on the head it is given, and its Join is sent on.
+    let head = at_a_carol.head().await;
+    let joining = sign_entry(
+        &carol.identity,
+        head.sequence + 1,
+        Some(head.hash.as_slice().try_into().unwrap()),
+        now(),
+        join(&carol, b"old"),
+    );
+    let refused = at_a_carol.submit(joining).await.unwrap_err();
+    assert_eq!(
+        (
+            code(&refused),
+            refused.moved_domain.as_str(),
+            refused.moved_space
+        ),
+        (ErrorCode::SpaceMoved, B, copy),
+        "{refused:?}"
+    );
+    // It admits no account by the community's invites, nor a home move by
+    // its membership, and says where the community went.
+    for (name, admission) in [
+        ("carol", invite_admission(b"old")),
+        ("alice", member_admission(&alice, A, "alice")),
+    ] {
+        let (status, body) = start_account(a, name, admission).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("SPACE_MOVED")),
+            "{body}"
+        );
+        assert_eq!(
+            body["moved_to"],
+            serde_json::json!({ "domain": B, "space": copy })
+        );
+    }
+    // Its accounts and conversations go on: a home account starts one.
+    make_home_account(a, &owner, "owner").await;
+    client.create_space(pb::SpaceKind::Group).await.unwrap();
+
+    // The hub serves the community with its history, and takes the next
+    // change, signed by a member who has no account there.
+    let (mut at_b, _) = Client::login(b, &owner).await;
+    assert!(at_b.open_space(copy).await.unwrap().member);
+    assert_eq!(at_b.entries().await.unwrap(), old_log);
+    let history = at_b
+        .request(Request::GetHistory(pb::GetHistory {
+            channel: 5,
+            before: 0,
+            limit: 50,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    match history {
+        Reply::Messages(m) => assert_eq!(m.messages.len(), 3),
+        other => panic!("unexpected reply {other:?}"),
+    }
+    let entry = at_b.entry(&owner.identity, keyed_invite(b"new")).await;
+    let accepted = at_b.submit(entry).await.unwrap();
+    assert_eq!(accepted.sequence, old_log.len() as u64);
+
+    // A person with no account follows the old invite to the hub: it
+    // admits an account by it, and joins there.
+    let (status, body) = start_account(b, "carol", invite_admission(b"old")).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = start_account(b, "alice", member_admission(&alice, B, "alice")).await;
+    assert_eq!(status, 200, "{body}");
+    let (mut at_b_carol, _) = Client::login(b, &carol).await;
+    at_b_carol.open_space(copy).await.unwrap();
+    let head = at_b_carol.head().await;
+    let proof = comvoip_core::community::invite_proof(
+        b"old",
+        &head.root_hash.clone().try_into().unwrap(),
+        &carol.id(),
+        &head.hash.clone().try_into().unwrap(),
+    );
+    let joined = Change::Join(pb::Join {
+        code_proof: proof,
+        code_hash: invite_code_hash(b"old").to_vec(),
+        identity_document: Some(carol.document(1, vec![])),
+        ..Default::default()
+    });
+    let entry = at_b_carol.entry(&carol.identity, joined).await;
+    at_b_carol.submit(entry).await.unwrap();
+    assert!(
+        Community::replay(&at_b_carol.entries().await.unwrap())
+            .unwrap()
+            .is_member(&carol.id())
+    );
+
+    // With its operator's setting off, the hub admits no one by it.
+    let b = all
+        .remove(1)
+        .restart_with(|c| c.accounts_for_hosted = false)
+        .await;
+    for (name, admission) in [
+        ("dave", invite_admission(b"new")),
+        ("alice", member_admission(&alice, B, "alice")),
+    ] {
+        let (status, body) = start_account(&b, name, admission).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("NOT_PERMITTED")),
+            "{body}"
+        );
+    }
+
+    // A founding server whose community moved hosts no conversation for
+    // the members it still lists, though its operator hosts for members.
+    let a = all
+        .remove(0)
+        .restart_with(|c| c.host_for_members = true)
+        .await;
+    let document = alice.document_at("alice@b.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(&b, &alice, document.clone()).await;
+    make_home_account(&b, &alice, "alice").await;
+    let space = at_b_alice.create_space(pb::SpaceKind::Group).await.unwrap();
+    at_b_alice.open_space(space).await.unwrap();
+    let found = sign_entry(
+        &alice.identity,
+        0,
+        None,
+        now(),
+        Change::Found(pb::Found {
+            name: "Chat".into(),
+            owner_document: Some(document.clone()),
+            kind: pb::SpaceKind::Group.into(),
+        }),
+    );
+    let root = entry_hash(&found).to_vec();
+    at_b_alice.submit(found).await.unwrap();
+    let grant = pb::CopyGrant {
+        hub: B.into(),
+        space,
+        to: A.into(),
+        expires: now() + 3600,
+        member: alice.id().to_vec(),
+    };
+    let grant = alice
+        .identity
+        .sign(Purpose::CopyGrant, grant.encode_to_vec());
+    let (mut at_a_alice, _) = Client::login_with(&a, &alice, document).await;
+    let refused = at_a_alice
+        .request(Request::MoveSpace(pb::MoveSpace {
+            from: B.into(),
+            space,
+            root_hash: root,
+            grant: Some(grant),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
+}

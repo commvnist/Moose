@@ -676,6 +676,10 @@ message Error {
   ErrorCode code = 1;
   string message = 2;   // shown to people; says what to do next
   string reference = 3; // matches the server's log line
+  // With SPACE_MOVED: the server and space its log names as the hub now,
+  // for one who can't read the log (a joiner, an invite's preview).
+  string moved_domain = 90;
+  uint64 moved_space = 91;
 }
 
 enum ErrorCode {

@@ -328,7 +328,7 @@ pub fn site(ip: IpAddr) -> String {
     }
 }
 
-fn refused(e: &EntryError) -> ApiError {
+pub(crate) fn refused(e: &EntryError) -> ApiError {
     match e {
         EntryError::WrongSequence { .. } | EntryError::WrongPrevious => ApiError::new(
             ErrorCode::StaleHead,
@@ -362,9 +362,11 @@ fn head_of(c: &Community) -> pb::Head {
 }
 
 impl CommunityService {
-    /// Replays the community's stored log (space 0).
-    pub async fn load(pool: PgPool, events: Arc<Events>) -> Result<Self, ServerError> {
-        Self::load_space(pool, events, 0, None, None, None).await
+    /// Replays the community's stored log (space 0) of this server,
+    /// `here`: once a move names another hub, it is read here, never
+    /// written.
+    pub async fn load(pool: PgPool, events: Arc<Events>, here: Host) -> Result<Self, ServerError> {
+        Self::load_space(pool, events, 0, None, Some(here), None).await
     }
 
     /// Replays a space's stored log; `creator` names who made a
@@ -448,8 +450,8 @@ impl CommunityService {
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone());
         }
-        if let Some(hub) = self.moved_to().await {
-            return Err(moved(&hub));
+        if let Some(refusal) = self.moved_refusal().await {
+            return Err(refusal);
         }
         Ok(gate)
     }
@@ -462,6 +464,13 @@ impl CommunityService {
             .await
             .as_ref()
             .and_then(|c| self.moved_in(c))
+    }
+
+    /// The refusal of a write here, once this space moved away.
+    pub async fn moved_refusal(&self) -> Option<ApiError> {
+        let guard = self.state.read().await;
+        let c = guard.as_ref()?;
+        self.moved_in(c).map(|hub| moved_from(c, &hub))
     }
 
     fn moved_in(&self, c: &Community) -> Option<Hub> {
@@ -967,8 +976,8 @@ impl CommunityService {
                 return Err(gone().into());
             }
         }
-        if let Some(hub) = self.moved_to().await {
-            return Err(moved(&hub).into());
+        if let Some(refusal) = self.moved_refusal().await {
+            return Err(refusal.into());
         }
         Ok(())
     }
@@ -1555,6 +1564,16 @@ impl CommunityService {
             .is_some_and(|c| c.bans.contains_key(identity))
     }
 
+    /// Whether this server's community or a community whose hub this
+    /// server is (not a conversation, nor a copy kept for another hub).
+    pub async fn is_hosted_community(&self) -> bool {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| !c.is_conversation() && self.moved_in(c).is_none())
+    }
+
     /// What the log knows of a member's identity.
     pub async fn member_identity(&self, identity: &PublicKey) -> Option<KnownIdentity> {
         self.state
@@ -1566,6 +1585,29 @@ impl CommunityService {
             .map(|m| m.identity.clone())
     }
 
+    /// Once this community moved away: where to, for one who can't read
+    /// its log. None for a conversation, which only members follow.
+    pub async fn community_moved(&self) -> Option<ApiError> {
+        let guard = self.state.read().await;
+        let c = guard.as_ref().filter(|c| !c.is_conversation())?;
+        self.moved_in(c).map(|hub| moved_from(c, &hub))
+    }
+
+    /// The invite a code hash names, once usable here: one in a log that
+    /// moved away is answered with where it moved, whose hub takes it.
+    fn usable_invite<'a>(
+        &self,
+        c: &'a Community,
+        code_hash: &[u8],
+        now: u64,
+    ) -> Result<&'a Invite, ApiError> {
+        let invite = valid_invite(c, code_hash, now)?;
+        match self.moved_in(c) {
+            Some(hub) => Err(moved_from(c, &hub)),
+            None => Ok(invite),
+        }
+    }
+
     pub async fn preview_invite(
         &self,
         code_hash: &[u8],
@@ -1573,7 +1615,7 @@ impl CommunityService {
     ) -> Result<pb::InvitePreview, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        valid_invite(c, code_hash, now)?;
+        self.usable_invite(c, code_hash, now)?;
         Ok(pb::InvitePreview {
             name: c.name.clone(),
             icon: c.icon.clone(),
@@ -1588,7 +1630,7 @@ impl CommunityService {
     pub async fn invite_max_uses(&self, code_hash: &[u8], now: u64) -> Result<u32, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        let invite = valid_invite(c, code_hash, now)?;
+        let invite = self.usable_invite(c, code_hash, now)?;
         if invite.invitee.is_some() {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
@@ -1770,8 +1812,10 @@ impl CommunityService {
         if self.events.is_shared() {
             self.sync_locked(&mut guard).await?;
         }
-        if let Some(hub) = guard.as_ref().and_then(|c| self.moved_in(c)) {
-            return Err(moved(&hub).into());
+        if let Some(c) = guard.as_ref()
+            && let Some(hub) = self.moved_in(c)
+        {
+            return Err(moved_from(c, &hub).into());
         }
         let Some(c) = guard.as_mut() else {
             let packages = packages.filter(|_| own).map(|p| (device, p));
@@ -2535,15 +2579,32 @@ pub(crate) fn names_member_home(state: &Community, host: &Host) -> bool {
             .any(|m| m.identity.document().address.host() == host)
 }
 
-/// The refusal of a write to a conversation that moved to `hub`.
-pub fn moved(hub: &Hub) -> ApiError {
-    ApiError::new(
-        ErrorCode::SpaceMoved,
-        format!(
-            "This conversation moved to {}. The app will follow it there.",
-            hub.domain
-        ),
+/// The refusal of a write to `c`, a space that moved to `hub`.
+fn moved_from(c: &Community, hub: &Hub) -> ApiError {
+    moved_space(
+        hub,
+        if c.is_conversation() {
+            "conversation"
+        } else {
+            "community"
+        },
     )
+}
+
+/// The refusal of a write to a space (`what`: "conversation" or
+/// "community") that moved to `hub`, naming it for one who can't read the
+/// log.
+pub fn moved_space(hub: &Hub, what: &str) -> ApiError {
+    ApiError {
+        moved_to: Some(hub.clone()),
+        ..ApiError::new(
+            ErrorCode::SpaceMoved,
+            format!(
+                "This {what} moved to {}. The app will follow it there.",
+                hub.domain
+            ),
+        )
+    }
 }
 
 fn gone() -> ApiError {

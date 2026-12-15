@@ -220,7 +220,8 @@ home to, so it is off unless you set `COMVOIP_HOST_FOR_MEMBERS=true` in
 `/opt/comvoip/.env` and run the update command. Each such conversation
 counts against the member who asked for it as one of the 500
 conversations an account may keep, one copy at a time, within the same
-size bounds.
+size bounds. Once your community moves to another server, your server
+hosts no more such conversations: the new server keeps its members.
 
 ## Open sign-up
 
@@ -288,6 +289,23 @@ sees the community's whole log (its name, channels, roles, members and
 their nicknames, and its invites, though never a code that still lets
 anyone join) and when messages are sent, as the community's own server does,
 but not what they say. Apps don't offer this yet.
+
+A member with "Manage server" can also move the community to a server
+keeping its copy, which then hosts it; members' apps follow it there. Your
+server keeps its accounts, sign-in and the conversations it hosts, and
+keeps serving the community's history, but takes no more changes to it,
+and makes no more accounts by its invites: an old invite link sends people
+to the new server, with the same code. A server that a community moved to
+makes accounts for people invited to it, and lets members move their
+account there, as for its own community. To make accounts only for your
+own community, set this in `/opt/comvoip/.env` and run the update command:
+
+```sh
+COMVOIP_ACCOUNTS_FOR_HOSTED=false
+```
+
+People invited to a community that moved to your server then make their
+account on another server and join from there.
 
 ## Limits per network
 

@@ -285,7 +285,8 @@ impl Started {
 /// earlier one; `None` once the server is set up.
 pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
     let pool = db::connect(&config.database_url).await?;
-    let community = CommunityService::load(pool, bus::Events::local(1)).await?;
+    let community =
+        CommunityService::load(pool, bus::Events::local(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
     Ok(token.map(|token| format!("https://{}/claim#{token}", config.domain)))
 }
@@ -312,7 +313,8 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         None => (None, bus::Events::local(EVENTS)),
     };
     events.set_group_mode(config.group_mode);
-    let community = CommunityService::load(pool.clone(), events.clone()).await?;
+    let community =
+        CommunityService::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let claim_token = if community.is_founded().await {
         None
     } else {

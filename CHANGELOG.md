@@ -186,6 +186,16 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   Security), so a server keeping a copy can't join through one. Apps
   don't yet turn a community's copies on; the next release does, once
   members' apps read them.
+- **Communities that can move.** A member with "Manage server" can move
+  a community to a server in its server's network that keeps its copy,
+  and everyone's app follows it there; the old server keeps serving its
+  history and its accounts, and sends people with an old invite link on
+  to the new server, where they can make an account. While a community's
+  server can't be reached, members read it from such a copy. Servers
+  make accounts for people invited to communities that moved to them,
+  unless their operator sets `COMVOIP_ACCOUNTS_FOR_HOSTED=false`. Apps
+  read moved communities now; moving one is offered from the next
+  release.
 
 ### Security
 

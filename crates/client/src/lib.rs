@@ -260,6 +260,10 @@ pub enum Event {
     /// space `space`. Nothing more is taken from this server; follow it
     /// with [`Engine::move_to`] and open it there.
     Moved { domain: String, space: u64 },
+    /// The community this device is joining moved to another hub:
+    /// `domain`, where it is space `space`, which takes its invites.
+    /// Nothing more is sent here; join again there, with the same intent.
+    JoinMoved { domain: String, space: u64 },
     /// The server this conversation was followed at gave way to the side
     /// of a split a failover settled: the engine now follows `domain`,
     /// where it is space `space`, with that side's log, and sends again
@@ -993,6 +997,10 @@ pub struct Engine {
     /// written as well as read.
     relaying: bool,
     intent: Intent,
+    /// Signs in for the other spaces on its connection, and follows no log
+    /// of its own: the server's community moved away, and its engine
+    /// follows it at its hub ([`Engine::sign_in_only`]).
+    only_signs_in: bool,
     signed_in: bool,
     member: bool,
     /// Was a member and no longer is: kicked, banned or left.
@@ -1126,6 +1134,7 @@ impl Engine {
             relaying: false,
             space: 0,
             intent,
+            only_signs_in: false,
             signed_in: false,
             member: false,
             removed: false,
@@ -1201,6 +1210,13 @@ impl Engine {
         self.space
     }
 
+    /// Makes this space 0 engine sign in only, for the other spaces on its
+    /// connection: it reads and writes nothing of the server's community,
+    /// whose log moved it to another hub, where another engine follows it.
+    pub fn sign_in_only(&mut self) {
+        self.only_signs_in = true;
+    }
+
     /// Opens this engine's space on a connection space 0's engine has
     /// signed in on; its answer signs this engine in. A conversation whose
     /// log names another hub raises [`Event::Moved`] instead.
@@ -1247,17 +1263,18 @@ impl Engine {
         (here.as_ref() != Some(&hub.domain) || hub.space != space).then_some(hub)
     }
 
-    /// Reads this conversation from a replica, `space` on `server_name`
-    /// (a member's home that keeps one, [`Engine::ask_replica`]), while
-    /// its hub can't be reached: call [`Engine::open_space`] on that
-    /// server's connection next. Everything read is checked as it is from
-    /// the hub (entries against the log held, messages by their groups);
-    /// nothing is written, and a text sent meanwhile fails at once.
-    /// [`Engine::back_to_hub`] returns. Refused for a community, for a log
-    /// not yet held, and while reading.
+    /// Reads this conversation or community from a replica, `space` on
+    /// `server_name` (a member's home or a server its log names that
+    /// keeps one, [`Engine::ask_replica`]), while its hub can't be
+    /// reached: call [`Engine::open_space`] on that server's connection
+    /// next. Everything read is checked as it is from the hub (entries
+    /// against the log held, messages by their groups); nothing is
+    /// written, and a text sent meanwhile fails at once.
+    /// [`Engine::back_to_hub`] returns, to space 0 for a community at its
+    /// founding server, signed in on its connection again. Refused for a
+    /// log not yet held, and while reading.
     pub fn read_at(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        if self.space == 0
-            || self.reading.is_some()
+        if self.reading.is_some()
             || self.community.is_none()
             || self.moved_away().is_some()
             || comvoip_core::address::Host::parse(server_name).is_err()
@@ -1280,6 +1297,11 @@ impl Engine {
     /// ends, and [`Engine::back_to_hub`] returns. Refused as
     /// [`Engine::read_at`] is.
     pub fn relay_through(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
+        // A home relays conversations it keeps replicas of, never a
+        // community at its founding server.
+        if self.space == 0 {
+            return Err(ClientError::Malformed);
+        }
         self.read_at(server_name, space)?;
         self.relaying = true;
         Ok(())
@@ -2967,6 +2989,8 @@ impl Engine {
                     None => Err(ClientError::Malformed),
                 }
             }
+            // Nothing of the community is followed here.
+            Some(Frame::Event(_)) if self.only_signs_in => Ok(()),
             Some(Frame::Event(e)) => {
                 // A server the log no longer names as the hub is followed
                 // only for log entries: messages, commits and the rest
@@ -3527,6 +3551,17 @@ impl Engine {
                 self.events.push(Event::DeviceRevoked);
                 self.fail(None, e.message);
             }
+            // A community moved before this device joined it: joined at
+            // its hub instead, with the same invite.
+            Pending::Head | Pending::Submit(_)
+                if code == ErrorCode::SpaceMoved && !self.member && !e.moved_domain.is_empty() =>
+            {
+                self.submitting = false;
+                self.events.push(Event::JoinMoved {
+                    domain: e.moved_domain,
+                    space: e.moved_space,
+                });
+            }
             Pending::Auth | Pending::Head | Pending::Publish => {
                 self.fetching_entries = false;
                 self.fail(None, e.message);
@@ -3744,6 +3779,11 @@ impl Engine {
     // -- Signing in and the log ---------------------------------------------
 
     fn ready(&mut self, ready: pb::Ready) {
+        if self.only_signs_in {
+            self.signed_in = true;
+            self.events.push(Event::SignedIn { member: false });
+            return;
+        }
         if let Some(side) = ready.superseded
             && self.give_way(side)
         {
@@ -6839,6 +6879,55 @@ mod tests {
         Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
     }
 
+    /// An old invite redeemed at a community's founding server once it
+    /// moved: the server refuses the Join naming the hub, and the joiner is
+    /// told to join there with the same invite rather than given up.
+    #[test]
+    fn a_join_at_a_community_that_moved_is_sent_on_to_its_hub() {
+        let mut e = engine();
+        e.intent = Intent::Join {
+            invite_code: b"code".to_vec(),
+        };
+        e.take();
+        e.admit_at(pb::Head {
+            root_hash: vec![1; 32],
+            sequence: 4,
+            hash: vec![2; 32],
+            invite_keyed: false,
+        });
+        e.pump();
+        let (frames, _) = e.take();
+        let asked = frames
+            .iter()
+            .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+            .find(|f| matches!(f.request, Some(Request::SubmitEntry(_))))
+            .expect("the join is submitted");
+        let moved = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: asked.request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::SpaceMoved as i32,
+                    message: "This community moved to b.example.".into(),
+                    moved_domain: "b.example".into(),
+                    moved_space: 7,
+                    ..Default::default()
+                })),
+            })),
+            space: 0,
+        };
+        e.receive(&moved.encode_to_vec(), 1_800_000_000_000)
+            .unwrap();
+        let (frames, events) = e.take();
+        assert!(frames.is_empty(), "nothing more is sent here");
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, Event::JoinMoved { domain, space: 7 } if domain == "b.example")
+            ),
+            "{events:?}"
+        );
+        assert!(!events.iter().any(|ev| matches!(ev, Event::Failed { .. })));
+    }
+
     #[test]
     fn a_join_proves_a_keyed_invites_code_and_shows_any_other() {
         use comvoip_core::community::{invite_code_hash, invite_proof, new_invite_code};
@@ -8169,6 +8258,7 @@ mod tests {
                     code: ErrorCode::RateLimited.into(),
                     message: "Slow down.".into(),
                     reference: String::new(),
+                    ..Default::default()
                 })),
             })),
             space: 0,
@@ -8210,6 +8300,7 @@ mod tests {
                         code: ErrorCode::NotFound.into(),
                         message: "Not there yet.".into(),
                         reference: String::new(),
+                        ..Default::default()
                     })),
                 })),
                 space: 0,

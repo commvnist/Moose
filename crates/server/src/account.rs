@@ -24,7 +24,7 @@ use comvoip_core::community::{Hash, invite_code_hash};
 use comvoip_core::identity::{self, IdentityError, KnownIdentity};
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message;
-use comvoip_proto::v1::{ErrorCode, Signed};
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
 use opaque_ke::{
     CredentialFinalization, CredentialRequest, RegistrationRequest, RegistrationUpload,
     ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
@@ -39,10 +39,12 @@ use webauthn_rs::prelude::{
 };
 use webauthn_rs_proto::ResidentKeyRequirement;
 
+use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{client_ip, now_seconds};
 use crate::identity::{LoginError, accept_document};
 use crate::limits::Limiter;
+use crate::spaces::Lookup;
 use crate::{App, community, db, random_bytes};
 
 /// A session lasts this long from its last use...
@@ -227,6 +229,10 @@ impl IntoResponse for Failure {
             code: code_name(ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified)),
             message: e.message,
             reference: e.reference,
+            moved_to: self.error.moved_to.map(|hub| MovedTo {
+                domain: hub.domain.to_string(),
+                space: hub.space,
+            }),
         };
         (self.status, Json(body)).into_response()
     }
@@ -237,6 +243,16 @@ pub struct ErrorBody {
     pub code: String,
     pub message: String,
     pub reference: String,
+    /// With `SPACE_MOVED`: the community's hub now, which takes its invites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<MovedTo>,
+}
+
+/// A server and a space there.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct MovedTo {
+    pub domain: String,
+    pub space: u64,
 }
 
 /// An error code as JSON carries it: the protobuf name without its
@@ -634,11 +650,7 @@ async fn admit_member(
             "This device's clock is more than 5 minutes out. Correct it, then try again.",
         ));
     }
-    let mut known = app
-        .community
-        .member_identity(&document.identity_key)
-        .await
-        .ok_or_else(not_a_member)?;
+    let mut known = admitting_member(app, &document.identity_key).await?;
     match known.offer_document(&signed) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
         // Rotated away, another recovery key, or disputed: the log's member
@@ -647,6 +659,145 @@ async fn admit_member(
     }
     Ok(Admitted::Member {
         known: Box::new(known),
+    })
+}
+
+/// The communities other than its own whose hub this server is: it shows
+/// their invites, and makes accounts and takes home moves by their invites
+/// and members as for its own, unless its operator turned that off
+/// (`COMVOIP_ACCOUNTS_FOR_HOSTED`, [`admits_for_hosted`]). A conversation
+/// hosted here, or a copy kept for another hub, admits no one.
+async fn hosted_communities(app: &App) -> Result<Vec<Arc<CommunityService>>, ServerError> {
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM spaces WHERE landed AND kind = $1 ORDER BY id")
+            .bind(pb::SpaceKind::Community as i32 as i16)
+            .fetch_all(&app.pool)
+            .await?;
+    let mut hosted = Vec::new();
+    for id in ids {
+        if let Lookup::Served(space) = app.spaces.lookup(id as u64).await?
+            && space.is_hosted_community().await
+        {
+            hosted.push(space);
+        }
+    }
+    Ok(hosted)
+}
+
+/// Of the answers of this server's own community (`own`) and, where it
+/// gave none, of each community it hosts (`hosted`, asked in turn): the
+/// first answer, else the first refusal other than not finding what was
+/// asked (an expired invite, one for someone else, a community moved
+/// away), else `own`'s refusal.
+pub(crate) fn first_admitting<T>(
+    own: Result<T, ApiError>,
+    hosted: Vec<Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let own = match own {
+        Ok(answer) => return Ok(answer),
+        Err(e) => e,
+    };
+    let mut refusal = None;
+    for answer in hosted {
+        match answer {
+            Ok(answer) => return Ok(answer),
+            Err(e) if e.code != ErrorCode::NotFound && refusal.is_none() => refusal = Some(e),
+            Err(_) => {}
+        }
+    }
+    Err(match refusal {
+        Some(e) if own.code == ErrorCode::NotFound => e,
+        _ => own,
+    })
+}
+
+/// An invite's preview, from the community here that holds it
+/// ([`first_admitting`]).
+pub(crate) async fn preview_admitting(
+    app: &App,
+    code_hash: &[u8],
+    now: u64,
+) -> Result<Result<pb::InvitePreview, ApiError>, ServerError> {
+    let own = app.community.preview_invite(code_hash, now).await;
+    let mut hosted = Vec::new();
+    if own.is_err() {
+        for space in hosted_communities(app).await? {
+            hosted.push(space.preview_invite(code_hash, now).await);
+        }
+    }
+    Ok(first_admitting(own, hosted))
+}
+
+/// The use limit of an invite for making an account, from the community
+/// here that holds it ([`first_admitting`]).
+async fn invite_admitting(
+    app: &App,
+    code_hash: &[u8],
+    now: u64,
+) -> Result<Result<u32, ApiError>, ServerError> {
+    let own = app.community.invite_max_uses(code_hash, now).await;
+    let mut hosted = Vec::new();
+    if own.is_err() {
+        for space in hosted_communities(app).await? {
+            hosted.push(admits_for_hosted(
+                app,
+                space.invite_max_uses(code_hash, now).await,
+            ));
+        }
+    }
+    Ok(first_admitting(own, hosted))
+}
+
+/// `answer`, from a community this server hosts besides its own: refused
+/// where its operator makes no accounts for such communities.
+fn admits_for_hosted<T>(app: &App, answer: Result<T, ApiError>) -> Result<T, ApiError> {
+    match answer {
+        Ok(_) if !app.config.accounts_for_hosted => Err(ApiError::new(
+            ErrorCode::NotPermitted,
+            "This server makes no accounts for communities that moved to it. Make an account on another server, then join with this invite there.",
+        )),
+        answer => answer,
+    }
+}
+
+/// What `c` knows of `identity`, as a community admitting its members
+/// here: one that moved away answers with where it went.
+async fn member_admitting(
+    c: &CommunityService,
+    identity: &PublicKey,
+) -> Result<KnownIdentity, ApiError> {
+    let known = c
+        .member_identity(identity)
+        .await
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "not a member"))?;
+    match c.community_moved().await {
+        Some(moved) => Err(moved),
+        None => Ok(known),
+    }
+}
+
+/// What a community admitting members here knows of `identity`, a member
+/// of it: this server's own community while it is the hub, else one it
+/// hosts. A member only of this server's community once it moved away is
+/// told where it went, whose hub takes the move.
+async fn admitting_member(app: &App, identity: &PublicKey) -> Result<KnownIdentity, Failure> {
+    let own = member_admitting(&app.community, identity).await;
+    let mut hosted = Vec::new();
+    if own.is_err() {
+        for space in hosted_communities(app).await? {
+            hosted.push(admits_for_hosted(
+                app,
+                member_admitting(&space, identity).await,
+            ));
+        }
+    }
+    first_admitting(own, hosted).map_err(|e| match e.code {
+        ErrorCode::SpaceMoved | ErrorCode::NotPermitted => Failure {
+            status: StatusCode::FORBIDDEN,
+            error: e,
+            cause: String::new(),
+        },
+        _ => not_a_member(),
     })
 }
 
@@ -671,11 +822,8 @@ async fn admit(
     // The code itself, never its hash, which every reader of the log holds.
     if let Some(code) = &admission.invite_code {
         let code_hash = invite_code_hash(&decode_b64(code)?).to_vec();
-        return match app
-            .community
-            .invite_max_uses(&code_hash, now_seconds())
-            .await
-        {
+        let now = now_seconds();
+        return match invite_admitting(app, &code_hash, now).await? {
             Ok(max_uses) => Ok(Admitted::Invite {
                 code_hash,
                 max_uses,
@@ -1457,11 +1605,8 @@ pub async fn invite_preview(
         body.invite_code_hash.as_deref(),
     )?
     .ok_or_else(Failure::malformed)?;
-    match app
-        .community
-        .preview_invite(&code_hash, now_seconds())
-        .await
-    {
+    let now = now_seconds();
+    match preview_admitting(&app, &code_hash, now).await? {
         Ok(p) => Ok(Json(InvitePreview {
             name: p.name,
             member_count: p.member_count,

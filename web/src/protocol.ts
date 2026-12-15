@@ -244,6 +244,8 @@ export type Request =
   /// network that keep copies of communities on (naming each in its log)
   /// or off (naming none).
   | { op: "setCommunityCopies"; on: boolean }
+  /// Moves the community shown to `to`, a server keeping its copy.
+  | { op: "moveCommunity"; to: string }
   /// Revokes each live invite link of the community shown that is for
   /// anyone and reveals its code when used: none may stand while servers
   /// keep copies of it.
@@ -778,6 +780,8 @@ export interface KeyChange {
 }
 
 export interface CommunityCopies {
+  /// The server hosting it now.
+  hub: string;
   /// The servers in a network with its server that keep copies of
   /// communities, and are not yet named.
   network: string[];
@@ -785,6 +789,9 @@ export interface CommunityCopies {
   named: string[];
   /// Live invite links for anyone that reveal their code: revoked first.
   revealing: number;
+  /// The servers it may move to: those named that keep copies of
+  /// communities, but the one it is on.
+  moveTo: string[];
 }
 
 export interface Friend {

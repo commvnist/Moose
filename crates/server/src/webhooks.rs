@@ -110,6 +110,17 @@ pub async fn post(
     let Some((channel, relayers)) = found else {
         return not_found();
     };
+    // Once the community moved, its members' apps write at its new hub,
+    // so a post kept here would wait unrelayed until it expired.
+    if let Some(hub) = app.community.moved_to().await {
+        return status(
+            StatusCode::GONE,
+            &format!(
+                "This community moved to {}, and its webhooks don't follow it.",
+                hub.domain
+            ),
+        );
+    }
     if body.len() > MAX_BODY_BYTES {
         return status(StatusCode::PAYLOAD_TOO_LARGE, "Posts are at most 16 KiB.");
     }

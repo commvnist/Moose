@@ -1601,15 +1601,60 @@ fn a_conversation_moves_only_by_a_member_building_on_the_entry_before() {
     assert_eq!(log.state.hub_moved_at, Some(head + 1));
 }
 
+/// A community moves only by a member with "Manage server", by hand, to
+/// a server its log names to keep its copy, and never to space 0.
 #[test]
-fn a_community_never_moves() {
+fn a_community_moves_only_by_manage_server_to_a_server_keeping_its_copy() {
     let owner = Person::new();
+    let alice = Person::new();
     let mut log = Log::found(&owner);
+    log.by(&owner, invite_for(b"alice's", &alice));
+    log.by(&alice, join(&alice, b"alice's"));
     let head = log.state.head_sequence;
     assert_eq!(
         log.try_by(&owner, hub_move("b.example", 7, head))
             .unwrap_err(),
-        EntryError::Invalid("a community can't move to another server")
+        EntryError::Invalid("a community moves only to a server keeping its copy")
+    );
+    log.by(&owner, community_copies(&["b.example"], &[]));
+    let head = log.state.head_sequence;
+    assert_eq!(
+        log.try_by(&alice, hub_move("b.example", 7, head))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let mut placement = hub_move("b.example", 7, head);
+    if let PbChange::HubMove(m) = &mut placement {
+        m.reason = pb::MoveReason::Placement as i32;
+    }
+    assert_eq!(
+        log.try_by(&owner, placement).unwrap_err(),
+        EntryError::Invalid("a community moves only by hand or by failover")
+    );
+    assert_eq!(
+        log.try_by(&owner, hub_move("b.example", 0, head))
+            .unwrap_err(),
+        EntryError::Invalid("a moved space is never 0")
+    );
+    let admin = log
+        .by(&owner, role("Admin", Permissions::MANAGE_SERVER))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[admin]));
+    let head = log.state.head_sequence;
+    let hub = Hub {
+        domain: Host::parse("b.example").unwrap(),
+        space: 7,
+    };
+    assert_eq!(
+        log.by(&alice, hub_move("b.example", 7, head)).effect,
+        Effect::HubMoved(hub.clone())
+    );
+    assert_eq!(log.state.hub, Some(hub));
+    // The hub's copy stays named while it is the hub.
+    assert_eq!(
+        log.try_by(&owner, community_copies(&[], &["b.example"]))
+            .unwrap_err(),
+        EntryError::Invalid("the community's server keeps its copy while it is the hub")
     );
 }
 

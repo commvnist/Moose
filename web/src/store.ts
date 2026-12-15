@@ -46,6 +46,11 @@ export interface SavedServer {
   /// channels and invite that follow the founding: a session restored
   /// before then is given it again (`Session.resume_setup`).
   setup?: string;
+  /// Where the community is hosted now, once its log moved it from the
+  /// server its key names (space 0 there), or where it was joined, for a
+  /// key naming a hub and space (`{host}!{space}`): opened there by a
+  /// connection that only signs in, as a conversation hosted elsewhere is.
+  at?: { host: string; space: string };
 }
 
 /// An entry of the server list every device of the account shares (the

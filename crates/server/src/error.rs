@@ -2,12 +2,15 @@
 //! do next, and a reference that matches the server's log line, so a person
 //! reporting a problem can quote it.
 
+use comvoip_core::community::Hub;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
+    /// With `SpaceMoved`: where the space's log names its hub now.
+    pub moved_to: Option<Hub>,
 }
 
 impl ApiError {
@@ -15,6 +18,7 @@ impl ApiError {
         Self {
             code,
             message: message.into(),
+            moved_to: None,
         }
     }
 
@@ -63,6 +67,12 @@ impl ApiError {
             code: self.code as i32,
             message: self.message.clone(),
             reference,
+            moved_domain: self
+                .moved_to
+                .as_ref()
+                .map(|h| h.domain.to_string())
+                .unwrap_or_default(),
+            moved_space: self.moved_to.as_ref().map_or(0, |h| h.space),
         }
     }
 }

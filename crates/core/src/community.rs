@@ -1651,19 +1651,41 @@ impl Community {
                 }
             }
             PbChange::HubMove(c) => {
-                if !self.is_conversation() {
-                    return Err(EntryError::Invalid(
-                        "a community can't move to another server",
-                    ));
+                let community = !self.is_conversation();
+                if community {
+                    self.require(&author, Permissions::MANAGE_SERVER)?;
+                } else {
+                    // Any member may move a conversation: it has no admins,
+                    // and any member may need to rescue it from a hub gone
+                    // bad.
+                    self.require_member(&author)?;
                 }
-                // Any member may move a conversation: it has no admins, and
-                // any member may need to rescue it from a hub gone bad.
-                self.require_member(&author)?;
                 if c.base_sequence.checked_add(1) != Some(cx.sequence) {
                     return Err(EntryError::Invalid("a move builds on the entry before it"));
                 }
                 let domain = Host::parse(&c.to_domain)
                     .map_err(|_| EntryError::Invalid("a move names a server by its domain"))?;
+                if community {
+                    match pb::MoveReason::try_from(c.reason) {
+                        Ok(pb::MoveReason::Manual) => {}
+                        Ok(pb::MoveReason::Placement) => {
+                            return Err(EntryError::Invalid(
+                                "a community moves only by hand or by failover",
+                            ));
+                        }
+                        Ok(pb::MoveReason::Failover) => {
+                            return Err(EntryError::Invalid("a community can't fail over"));
+                        }
+                        Err(_) => return Err(EntryError::Malformed),
+                    }
+                    // A move never starts a copy: the new hub already keeps a
+                    // complete one for the network.
+                    if !self.replica_servers.contains(&domain) {
+                        return Err(EntryError::Invalid(
+                            "a community moves only to a server keeping its copy",
+                        ));
+                    }
+                }
                 let exempt = match pb::MoveReason::try_from(c.reason) {
                     Ok(pb::MoveReason::Manual | pb::MoveReason::Placement) => {
                         if !c.reachability.is_empty() {
@@ -1681,16 +1703,15 @@ impl Community {
                     Err(_) => return Err(EntryError::Malformed),
                 };
                 if c.space == 0 {
-                    return Err(EntryError::Invalid(
-                        "a moved conversation's space is never 0",
-                    ));
+                    // Space 0 is a server's own community.
+                    return Err(EntryError::Invalid("a moved space is never 0"));
                 }
                 let hub = Hub {
                     domain,
                     space: c.space,
                 };
                 if self.hub.as_ref() == Some(&hub) {
-                    return Err(EntryError::Invalid("the conversation is already there"));
+                    return Err(EntryError::Invalid("the space is already there"));
                 }
                 let failover = c.reason == pb::MoveReason::Failover as i32;
                 let base = failover.then(|| {
@@ -1748,7 +1769,16 @@ impl Community {
                 };
                 let mut servers = self.replica_servers.clone();
                 for removed in &c.remove {
-                    if !servers.remove(&named(removed)?) {
+                    let removed = named(removed)?;
+                    if !self.is_conversation()
+                        && self.hub.as_ref().is_some_and(|h| h.domain == removed)
+                    {
+                        // The community's hub serves it from that copy.
+                        return Err(EntryError::Invalid(
+                            "the community's server keeps its copy while it is the hub",
+                        ));
+                    }
+                    if !servers.remove(&removed) {
                         return Err(EntryError::Invalid(
                             "only a server keeping copies is removed",
                         ));

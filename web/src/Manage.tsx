@@ -753,7 +753,7 @@ function Overview({ client, screen, community }: { client: Client; screen: Scree
           Save
         </button>
       </form>
-      {screen.copies && <Copies client={client} host={screen.host} copies={screen.copies} />}
+      {screen.copies && <Copies client={client} copies={screen.copies} />}
     </>
   );
 }
@@ -761,10 +761,16 @@ function Overview({ client, screen, community }: { client: Client; screen: Scree
 /// Whether servers in a network with the community's server keep copies of
 /// it, so its history and members survive that server: named in its log,
 /// once no invite link for anyone would reveal its code to them.
-function Copies({ client, host, copies }: { client: Client; host: string; copies: CommunityCopies }) {
+function Copies({ client, copies }: { client: Client; copies: CommunityCopies }) {
+  const host = copies.hub;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const run = (request: { op: "setCommunityCopies"; on: boolean } | { op: "revokeRevealingInvites" }) => {
+  const run = (
+    request:
+      | { op: "setCommunityCopies"; on: boolean }
+      | { op: "revokeRevealingInvites" }
+      | { op: "moveCommunity"; to: string },
+  ) => {
     setBusy(true);
     setError(null);
     client
@@ -803,6 +809,19 @@ function Copies({ client, host, copies }: { client: Client; host: string; copies
           <button disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: true })}>
             Keep copies on {host}'s network
           </button>
+        </div>
+      )}
+      {copies.moveTo.length > 0 && (
+        <div className="row">
+          <p>
+            Move this community to a server keeping its copy: it is hosted there from then on, and everyone's app follows
+            it. {host} keeps serving its history, but takes no more messages.
+          </p>
+          {copies.moveTo.map((to) => (
+            <button key={to} disabled={busy} onClick={() => run({ op: "moveCommunity", to })}>
+              Move this community to {to}
+            </button>
+          ))}
         </div>
       )}
       {error && <p role="alert">{error}</p>}

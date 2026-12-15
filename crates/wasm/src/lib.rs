@@ -908,6 +908,12 @@ impl Session {
         self.engine.space().to_string()
     }
 
+    /// Makes this space 0 session sign in only, for conversations on its
+    /// connection, once its server's community moved to another hub.
+    pub fn sign_in_only(&mut self) {
+        self.engine.sign_in_only();
+    }
+
     /// Opens this session's space on its connection (see
     /// [`Session::in_space`]); its answer signs it in.
     pub fn open_space(&mut self, now_ms: f64) {
@@ -2057,6 +2063,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Moved { domain, space } => {
             json!({"type": "moved", "domain": domain, "space": space.to_string()})
+        }
+        Event::JoinMoved { domain, space } => {
+            json!({"type": "joinMoved", "domain": domain, "space": space.to_string()})
         }
         Event::Superseded { domain, space } => {
             json!({"type": "superseded", "domain": domain, "space": space.to_string()})
