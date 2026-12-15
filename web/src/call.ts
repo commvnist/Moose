@@ -5,11 +5,55 @@
 // Each member's frames are encrypted under its own key, set per device in
 // LiveKit's keyring at slot `epoch mod 16`; see callKeys.ts for when.
 
-import type { RemoteTrack, RemoteTrackPublication, RemoteParticipant, Room } from "livekit-client";
+import type {
+  AudioCaptureOptions,
+  LocalAudioTrack,
+  RemoteTrack,
+  RemoteTrackPublication,
+  RemoteParticipant,
+  Room,
+  Track,
+} from "livekit-client";
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
 import type { Client } from "./client";
+import { NoiseFilter } from "./noise";
 import type { CallEvent } from "./protocol";
+import { onVoiceSettings, voiceSettings } from "./voice";
+
+/// What sharing a screen captures and sends: up to 1080p at 30 frames a
+/// second, and the sound it plays where the browser offers it (a tab's, or
+/// the whole system's on Windows and ChromeOS), as it is, without the
+/// processing meant for a voice.
+const screenCapture = (lk: LiveKit) => ({
+  // restrictOwnAudio leaves out the sound this app itself plays (the call),
+  // where the browser can.
+  audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, restrictOwnAudio: true },
+  systemAudio: "include",
+  selfBrowserSurface: "exclude",
+  surfaceSwitching: "include",
+  resolution: lk.ScreenSharePresets.h1080fps30.resolution,
+}) as const;
+const screenPublish = (lk: LiveKit) => ({ screenShareEncoding: lk.ScreenSharePresets.h1080fps30.encoding });
+
+/// Whether this browser can share a screen at all: Android's and iOS's
+/// cannot.
+export const canShareScreens = typeof navigator !== "undefined" && !!navigator.mediaDevices?.getDisplayMedia;
+
+/// The microphone's processing for this device's noise setting (voice.ts):
+/// the browser's own noise suppression only at "standard"; at "strong",
+/// RNNoise does that job instead (noise.ts).
+function microphoneOptions(): AudioCaptureOptions {
+  const standard = voiceSettings().noise === "standard";
+  return { echoCancellation: true, autoGainControl: true, noiseSuppression: standard, voiceIsolation: standard };
+}
+
+/// What a member may send in a call, by the channel's permissions.
+export interface CallRights {
+  canSpeak: boolean;
+  canVideo: boolean;
+  canShareScreen: boolean;
+}
 /// Decoded audio louder than this (RMS of samples in -1..1, over one
 /// measuring interval) shows a participant as speaking.
 const SPEAKING_LEVEL = 0.01;
@@ -31,6 +75,8 @@ export interface CallParticipant {
   /// Its camera, while it shows one this device may play (see
   /// callMedia.ts): another device's only when sent end-to-end encrypted.
   video: MediaStreamTrack | null;
+  /// Its shared screen, on the same terms.
+  screen: MediaStreamTrack | null;
 }
 
 export interface CallState {
@@ -45,8 +91,12 @@ export interface CallState {
   canSpeak: boolean;
   /// The channel lets this member show video.
   canVideo: boolean;
+  /// The channel lets this member share a screen.
+  canShareScreen: boolean;
   /// This device's camera is on.
   camera: boolean;
+  /// This device is sharing a screen.
+  sharing: boolean;
   muted: boolean;
   deafened: boolean;
   /// Every track in the room, this device's own included, is published
@@ -107,6 +157,13 @@ interface Meter {
   loudAt: number;
 }
 
+/// The sound of a member's shared screen: played on the same terms as its
+/// voice, never measured.
+interface ScreenSound {
+  publication: RemoteTrackPublication;
+  element: HTMLMediaElement;
+}
+
 interface Live {
   lk: LiveKit;
   state: CallState;
@@ -114,6 +171,9 @@ interface Live {
   provider: FrameKeys;
   keys: KeySchedule;
   meters: Map<string, Meter>;
+  screenSounds: Map<string, ScreenSound>;
+  /// Changes to the microphone, one at a time, in order.
+  microphone: Promise<void>;
   meterTimer: ReturnType<typeof setInterval> | null;
   measuring: boolean;
 }
@@ -129,6 +189,13 @@ export class Calls {
   constructor(private client: Client) {
     client.onCall((where, event) => void this.event(where, event));
     addEventListener("pagehide", () => void this.leave());
+    let noise = voiceSettings().noise;
+    onVoiceSettings(() => {
+      const live = this.live;
+      const changed = voiceSettings().noise !== noise;
+      noise = voiceSettings().noise;
+      if (live && changed) void this.microphone(live, () => this.denoise(live, true));
+    });
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -147,7 +214,8 @@ export class Calls {
   /// Joins `channel`'s call at `where` (a server's host or a
   /// conversation's key), leaving any other call first. Call from a click:
   /// audio playback needs the person's gesture.
-  async join(where: string, channel: number, title: string, canSpeak: boolean, canVideo: boolean) {
+  async join(where: string, channel: number, title: string, rights: CallRights) {
+    const { canSpeak, canVideo, canShareScreen } = rights;
     const attempt = ++this.joins;
     await this.end(null);
     this.error = null;
@@ -173,7 +241,9 @@ export class Calls {
         signalled: false,
         canSpeak,
         canVideo,
+        canShareScreen,
         camera: false,
+        sharing: false,
         muted: !canSpeak,
         deafened: false,
         encrypted: null,
@@ -190,6 +260,8 @@ export class Calls {
         },
       ),
       meters: new Map(),
+      screenSounds: new Map(),
+      microphone: Promise.resolve(),
       meterTimer: null,
       measuring: false,
     };
@@ -211,14 +283,70 @@ export class Calls {
   async setMuted(muted: boolean) {
     const live = this.live;
     if (!live?.room || (!muted && !live.state.canSpeak)) return;
-    try {
-      await live.room.localParticipant.setMicrophoneEnabled(!muted);
-      live.state.muted = muted;
-    } catch (e) {
-      console.error("the microphone couldn't be turned", muted ? "off" : "on", e);
-      this.error = "Your microphone isn't available.";
-    }
+    await this.microphone(live, async (room) => {
+      try {
+        await room.localParticipant.setMicrophoneEnabled(!muted, microphoneOptions());
+        live.state.muted = muted;
+        if (!muted) await this.denoise(live, false);
+      } catch (e) {
+        console.error("the microphone couldn't be turned", muted ? "off" : "on", e);
+        this.error = "Your microphone isn't available.";
+      }
+    });
     this.changed();
+  }
+
+  /// Mutes if unmuted and unmutes if muted: the mute key's press.
+  toggleMuted() {
+    const live = this.live;
+    if (live?.state.status === "connected") void this.setMuted(!live.state.muted);
+  }
+
+  /// Runs `change` on the microphone once those before it are done, while
+  /// `live` is still the call and connected.
+  private microphone(live: Live, change: (room: Room) => Promise<void>): Promise<void> {
+    live.microphone = live.microphone.then(() => {
+      const room = live.room;
+      if (this.live !== live || !room) return;
+      return change(room);
+    });
+    return live.microphone;
+  }
+
+  /// Brings the microphone in line with the noise setting: the browser's
+  /// processing, by capturing again with its options when `recapture`, and
+  /// RNNoise on or off. A filter that fails to start leaves the
+  /// microphone as captured, and says so.
+  private async denoise(live: Live, recapture: boolean) {
+    const track = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
+    if (!track) return;
+    const strong = voiceSettings().noise === "strong";
+    try {
+      if (recapture) await track.restartTrack(microphoneOptions());
+      if (strong && !track.getProcessor()) await track.setProcessor(new NoiseFilter());
+      if (!strong && track.getProcessor()) await track.stopProcessor();
+    } catch (e) {
+      console.error("the noise setting couldn't be applied to the microphone", e);
+      this.error = "Noise suppression couldn't start on this device.";
+      this.changed();
+    }
+  }
+
+  /// Starts or stops sharing a screen. The browser asks which screen,
+  /// window or tab; closing its picker shares nothing and is no error.
+  async setSharing(on: boolean) {
+    const live = this.live;
+    if (!live?.room || (on && (!live.state.canShareScreen || !canShareScreens))) return;
+    try {
+      await live.room.localParticipant.setScreenShareEnabled(on, screenCapture(live.lk), screenPublish(live.lk));
+    } catch (e) {
+      const name = (e as Error).name;
+      if (name !== "NotAllowedError" && name !== "AbortError") {
+        console.error("the screen couldn't be shared", e);
+        this.error = "Your screen couldn't be shared.";
+      }
+    }
+    this.roster(live);
   }
 
   async setCamera(on: boolean) {
@@ -237,7 +365,7 @@ export class Calls {
     const live = this.live;
     if (!live) return;
     live.state.deafened = deafened;
-    for (const meter of live.meters.values()) meter.element.muted = deafened || !meter.playable;
+    this.gate(live);
     this.changed();
     if (deafened && !live.state.muted) void this.setMuted(true);
   }
@@ -256,7 +384,7 @@ export class Calls {
         .catch(() => undefined);
     }
     if (live.meterTimer) clearInterval(live.meterTimer);
-    for (const { element } of live.meters.values()) element.remove();
+    for (const { element } of [...live.meters.values(), ...live.screenSounds.values()]) element.remove();
     await live.room?.disconnect().catch(() => {});
     this.changed();
   }
@@ -283,6 +411,7 @@ export class Calls {
   private async connect(live: Live, url: string, token: string) {
     const { Room, RoomEvent, Track } = live.lk;
     const room = new Room({
+      audioCaptureDefaults: microphoneOptions(),
       e2ee: {
         keyProvider: live.provider,
         worker: new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" }),
@@ -298,18 +427,28 @@ export class Calls {
     room
       .on(RoomEvent.ParticipantConnected, report)
       .on(RoomEvent.ParticipantDisconnected, (p: RemoteParticipant) => {
-        live.meters.get(p.identity)?.element.remove();
-        live.meters.delete(p.identity);
+        for (const sounds of [live.meters, live.screenSounds]) {
+          sounds.get(p.identity)?.element.remove();
+          sounds.delete(p.identity);
+        }
         report();
       })
       .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, pub: RemoteTrackPublication, p: RemoteParticipant) => {
-        if (track.kind === Track.Kind.Audio) this.listen(live, p.identity, track, pub);
+        if (pub.source === Track.Source.ScreenShareAudio) this.screenSound(live, p.identity, track, pub);
+        else if (track.kind === Track.Kind.Audio) this.listen(live, p.identity, track, pub);
         this.roster(live);
       })
       .on(RoomEvent.ParticipantEncryptionStatusChanged, () => this.roster(live))
       .on(RoomEvent.LocalTrackPublished, () => this.roster(live))
       .on(RoomEvent.LocalTrackUnpublished, () => this.roster(live))
-      .on(RoomEvent.TrackUnsubscribed, () => this.roster(live))
+      .on(RoomEvent.TrackUnsubscribed, (_track: RemoteTrack, pub: RemoteTrackPublication, p: RemoteParticipant) => {
+        const sound = live.screenSounds.get(p.identity);
+        if (pub.source === Track.Source.ScreenShareAudio && sound?.publication === pub) {
+          sound.element.remove();
+          live.screenSounds.delete(p.identity);
+        }
+        this.roster(live);
+      })
       .on(RoomEvent.TrackMuted, () => this.roster(live))
       .on(RoomEvent.TrackUnmuted, () => this.roster(live))
       .on(RoomEvent.TrackPublished, () => this.roster(live))
@@ -335,10 +474,15 @@ export class Calls {
     await live.keys.connected();
     report();
     if (!live.state.muted) {
-      await room.localParticipant.setMicrophoneEnabled(true).catch((e) => {
-        console.error("the microphone couldn't be turned on", e);
-        live.state.muted = true;
-        this.error = "Your microphone isn't available. You can still listen.";
+      await this.microphone(live, async () => {
+        try {
+          await room.localParticipant.setMicrophoneEnabled(true, microphoneOptions());
+          await this.denoise(live, false);
+        } catch (e) {
+          console.error("the microphone couldn't be turned on", e);
+          live.state.muted = true;
+          this.error = "Your microphone isn't available. You can still listen.";
+        }
       });
     }
     live.meterTimer = setInterval(() => void this.measure(live), MEASURE_MS);
@@ -355,6 +499,17 @@ export class Calls {
     element.hidden = true;
     document.body.append(element);
     live.meters.set(device, { track, publication, element, playable: false, energy: null, duration: 0, loudAt: -Infinity });
+  }
+
+  /// Plays the sound of a member's shared screen, muted until gate finds
+  /// it may play.
+  private screenSound(live: Live, device: string, track: RemoteTrack, publication: RemoteTrackPublication) {
+    live.screenSounds.get(device)?.element.remove();
+    const element = track.attach();
+    element.muted = true;
+    element.hidden = true;
+    document.body.append(element);
+    live.screenSounds.set(device, { publication, element });
   }
 
   private async measure(live: Live) {
@@ -411,7 +566,10 @@ export class Calls {
       ? [room.localParticipant, ...room.remoteParticipants.values()].filter((p) => p.trackPublications.size > 0)
       : [];
     live.state.encrypted = publishing.length === 0 ? null : publishing.every((p) => p.isEncrypted);
-    if (room) live.state.camera = room.localParticipant.isCameraEnabled;
+    if (room) {
+      live.state.camera = room.localParticipant.isCameraEnabled;
+      live.state.sharing = room.localParticipant.isScreenShareEnabled;
+    }
     live.state.participants = [...devices].map((device) => ({
       device,
       identity: live.keys.current.get(device)?.identity ?? null,
@@ -419,13 +577,15 @@ export class Calls {
       speaking: was.get(device)?.speaking ?? false,
       me: device === me,
       video: null,
+      screen: null,
     }));
     this.gate(live);
     this.changed();
   }
 
   /// Plays only what may play (callMedia.ts): mutes audio that may not,
-  /// and shows a camera only where it may. True if a camera came or went.
+  /// and shows a camera or screen only where it may. True if one came or
+  /// went.
   private gate(live: Live): boolean {
     const room = live.room;
     const me = room?.localParticipant.identity ?? null;
@@ -437,17 +597,24 @@ export class Calls {
       meter.playable = mayPlay(device, me, { encrypted: meter.publication.isEncrypted }, keysOf(device));
       meter.element.muted = live.state.deafened || !meter.playable;
     }
+    for (const [device, sound] of live.screenSounds) {
+      const playable = mayPlay(device, me, { encrypted: sound.publication.isEncrypted }, keysOf(device));
+      sound.element.muted = live.state.deafened || !playable;
+    }
     let changed = false;
     for (const p of live.state.participants) {
       const sender = p.me ? room?.localParticipant : room?.remoteParticipants.get(p.device);
-      const publication = sender?.getTrackPublication(live.lk.Track.Source.Camera);
-      let shown: MediaStreamTrack | null = null;
-      if (publication?.track && !publication.isMuted) {
+      const shown = (source: Track.Source): MediaStreamTrack | null => {
+        const publication = sender?.getTrackPublication(source);
+        if (!publication?.track || publication.isMuted) return null;
         const sent = { encrypted: publication.isEncrypted };
-        if (mayPlay(p.device, me, sent, keysOf(p.device))) shown = publication.track.mediaStreamTrack;
-      }
-      if (p.video !== shown) {
-        p.video = shown;
+        return mayPlay(p.device, me, sent, keysOf(p.device)) ? publication.track.mediaStreamTrack : null;
+      };
+      const video = shown(live.lk.Track.Source.Camera);
+      const screen = shown(live.lk.Track.Source.ScreenShare);
+      if (p.video !== video || p.screen !== screen) {
+        p.video = video;
+        p.screen = screen;
         changed = true;
       }
     }

@@ -11,7 +11,8 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Calls, type CallState } from "./call";
+import { Calls, canShareScreens, type CallState } from "./call";
+import { desktop } from "./desktop";
 import { Client, WorkerError } from "./client";
 import { Cancelled, NoPrf, makePasskey, passkeysLikely, usePasskey } from "./passkey";
 import {
@@ -43,6 +44,7 @@ import {
   HomeIcon,
   LockIcon,
   LogOutIcon,
+  MaximizeIcon,
   MicIcon,
   MicOffIcon,
   PaperclipIcon,
@@ -50,6 +52,8 @@ import {
   PhoneOffIcon,
   PlusIcon,
   SearchIcon,
+  ScreenShareIcon,
+  ScreenShareOffIcon,
   SendIcon,
   SettingsIcon,
   SpeakerIcon,
@@ -60,6 +64,7 @@ import {
 } from "./icons";
 import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
+import { hotkeyName, hotkeyOf, setVoiceSettings, useVoiceSettings, type NoiseSuppression } from "./voice";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { MAX_FILES, shownInline } from "./protocol";
 import { segments, terms } from "./search";
@@ -1081,6 +1086,33 @@ function useCallSounds() {
   }, [call]);
 }
 
+/// The mute key (Settings), while this device is in a call: across the
+/// whole computer in the desktop app, else while the page has the focus.
+function useMuteKey() {
+  const { muteKey } = useVoiceSettings();
+  const inCall = useCall().call !== null;
+  const key = inCall ? muteKey : null;
+  useEffect(() => {
+    return desktop?.onMuteKey(() => calls.toggleMuted());
+  }, []);
+  useEffect(() => {
+    if (desktop) {
+      void desktop.setMuteKey(key).then((held) => {
+        if (!held && key) console.error(`the system refused the mute key ${key}: another app may hold it`);
+      });
+      return;
+    }
+    if (!key) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.repeat || hotkeyOf(e) !== key) return;
+      e.preventDefault();
+      calls.toggleMuted();
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [key]);
+}
+
 /// The server rail beside the shown server's community, and a join the
 /// page was opened for.
 function Shell({
@@ -1097,6 +1129,7 @@ function Shell({
   const [linkingFrom, setLinkingFrom] = useState(link);
   useUnreadSound(screen);
   useCallSounds();
+  useMuteKey();
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
     // address bar.
@@ -1707,7 +1740,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         title={channel.canConnect ? undefined : "You can't join this channel's calls"}
         aria-label={here ? `${channel.name}, you're in this call` : `Join ${channel.name}`}
         onClick={() => {
-          if (!here) void calls.join(host, channel.id, channel.name, channel.canSpeak, channel.canVideo);
+          if (!here) void calls.join(host, channel.id, channel.name, channel);
         }}
       >
         <span className="sigil" aria-hidden="true">
@@ -1754,7 +1787,7 @@ function CallButton({
         disabled={!channel.canConnect}
         title={channel.canConnect ? undefined : "You can't call in this conversation"}
         aria-label={joining ? "Join the call" : undefined}
-        onClick={() => void calls.join(conversation, channel.id, title, channel.canSpeak, channel.canVideo)}
+        onClick={() => void calls.join(conversation, channel.id, title, channel)}
       >
         <PhoneIcon size={16} />
         {joining ? "Join" : "Call"}
@@ -1846,7 +1879,7 @@ function Ringing({ conversations }: { conversations: ConversationTab[] }) {
             className="primary accept"
             onClick={() => {
               void client.request({ op: "home", conversation: c.key });
-              void calls.join(c.key, call.channel, c.name, call.canSpeak, call.canVideo);
+              void calls.join(c.key, call.channel, c.name, call);
             }}
           >
             <PhoneIcon size={16} />
@@ -1869,19 +1902,49 @@ function useRingTone(on: boolean) {
 /// included, above whatever is open.
 function CallVideos({ where, members }: { where: string | null; members: Map<string, Member> }) {
   const { call } = useCall();
-  const shown = call?.participants.filter((p) => p.video) ?? [];
-  if (!call || shown.length === 0) return null;
+  if (!call) return null;
   // Names are known where the call's members are shown.
   const names = call.where === where ? members : new Map<string, Member>();
+  const name = (p: CallState["participants"][number]) =>
+    p.identity && names.has(p.identity) ? label(names.get(p.identity)) : "Someone";
+  const screens = call.participants.filter((p) => p.screen);
+  const cameras = call.participants.filter((p) => p.video);
+  if (screens.length === 0 && cameras.length === 0) return null;
   return (
     <section className="call-videos" aria-label="Video">
-      {shown.map((p) => (
+      {screens.map((p) => (
+        <ScreenTile key={`screen ${p.device}`} track={p.screen!} name={p.me ? "Your screen" : `${name(p)}'s screen`} />
+      ))}
+      {cameras.map((p) => (
         <figure key={p.device} className={p.speaking ? "speaking" : undefined}>
           <VideoTrack track={p.video!} mirrored={p.me} />
-          <figcaption>{p.me ? "You" : p.identity && names.has(p.identity) ? label(names.get(p.identity)) : "Someone"}</figcaption>
+          <figcaption>{p.me ? "You" : name(p)}</figcaption>
         </figure>
       ))}
     </section>
+  );
+}
+
+/// A shared screen: shown whole, never cropped, with a button that fills
+/// the screen with it.
+function ScreenTile({ track, name }: { track: MediaStreamTrack; name: string }) {
+  const ref = useRef<HTMLElement>(null);
+  return (
+    <figure ref={ref} className="screen">
+      <VideoTrack track={track} mirrored={false} />
+      <figcaption>{name}</figcaption>
+      {document.fullscreenEnabled && (
+        <button
+          type="button"
+          className="icon-button full-screen"
+          aria-label={`Show ${name} full screen`}
+          title="Full screen"
+          onClick={() => void ref.current?.requestFullscreen().catch(() => undefined)}
+        >
+          <MaximizeIcon size={16} />
+        </button>
+      )}
+    </figure>
   );
 }
 
@@ -2006,6 +2069,20 @@ function ActiveCall({ call, error }: { call: CallState; error: string | null }) 
         >
           {call.camera ? <VideoIcon /> : <VideoOffIcon />}
         </button>
+        {canShareScreens && (
+          <button
+            className="call-control camera"
+            aria-label="Share screen"
+            aria-pressed={call.sharing}
+            onClick={() => void calls.setSharing(!call.sharing)}
+            disabled={call.status !== "connected" || !call.canShareScreen}
+            title={
+              call.canShareScreen ? (call.sharing ? "Stop sharing your screen" : "Share your screen") : "You can't share your screen here"
+            }
+          >
+            {call.sharing ? <ScreenShareIcon /> : <ScreenShareOffIcon />}
+          </button>
+        )}
         <button className="call-control leave" aria-label="Leave call" title="Leave call" onClick={() => void calls.leave()}>
           <PhoneOffIcon />
         </button>
@@ -2064,7 +2141,7 @@ function Account({ name, address }: { name: string; address: string }) {
 }
 
 /// The account's profile and recovery key, and this device's own
-/// settings, kept in its browser: its sounds.
+/// settings, kept in its browser: its sounds and voice.
 function Settings({ onClose }: { onClose: () => void }) {
   const sounds = useSoundSettings();
   const screen = useScreen();
@@ -2096,6 +2173,7 @@ function Settings({ onClose }: { onClose: () => void }) {
             New recovery key…
           </button>
         </div>
+        <VoiceSettingsSection />
         <h3 className="dialog-section">Sounds</h3>
         <label className="toggle">
           <input
@@ -2125,6 +2203,104 @@ function Settings({ onClose }: { onClose: () => void }) {
         <p className="fine">Sounds are kept on this device only.</p>
       </div>
     </Dialog>
+  );
+}
+
+const NOISE: { value: NoiseSuppression; name: string; about: string }[] = [
+  { value: "off", name: "Off", about: "Your microphone as it is." },
+  { value: "standard", name: "Standard", about: "Your browser's own noise suppression." },
+  {
+    value: "strong",
+    name: "Strong",
+    about: "Removes typing, fans and other steady noise with RNNoise, run on this device. Uses a little more battery.",
+  },
+];
+
+/// Noise suppression and the mute key.
+function VoiceSettingsSection() {
+  const voice = useVoiceSettings();
+  const [listening, setListening] = useState(false);
+  const [refused, setRefused] = useState(false);
+  useEffect(() => {
+    if (!listening) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      // Escape cancels; Tab moves on as ever.
+      if (e.code === "Tab") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === "Escape") {
+        setListening(false);
+        return;
+      }
+      const key = hotkeyOf(e);
+      if (!key) {
+        setRefused(true);
+        return;
+      }
+      setRefused(false);
+      setListening(false);
+      setVoiceSettings({ muteKey: key });
+    };
+    // Captured before the dialog's own Escape handling closes it.
+    addEventListener("keydown", onKey, true);
+    return () => removeEventListener("keydown", onKey, true);
+  }, [listening]);
+  const about = NOISE.find((n) => n.value === voice.noise)?.about;
+  return (
+    <>
+      <h3 className="dialog-section">Voice</h3>
+      <div className="setting">
+        <span id="noise-label">
+          <strong>Noise suppression</strong>
+          <small className="muted">{about}</small>
+        </span>
+        <div role="radiogroup" aria-labelledby="noise-label" className="segmented">
+          {NOISE.map((n) => (
+            <label key={n.value} className={voice.noise === n.value ? "on chosen" : undefined}>
+              <input
+                type="radio"
+                name="noise"
+                checked={voice.noise === n.value}
+                onChange={() => setVoiceSettings({ noise: n.value })}
+              />
+              {n.name}
+            </label>
+          ))}
+        </div>
+      </div>
+      <div className="setting">
+        <span>
+          <strong id="mute-key-label">Mute key</strong>
+          <small className="muted" aria-live="polite">
+            {listening
+              ? refused
+                ? "Hold Ctrl or ⌘ with a letter or digit, or press a function key. Escape cancels."
+                : "Press the keys to use…"
+              : voice.muteKey
+                ? desktop
+                  ? "Mutes and unmutes you in a call, even while ComVOIP is in the background."
+                  : "Mutes and unmutes you in a call while this page is in front."
+                : "A key that mutes and unmutes you in a call."}
+          </small>
+        </span>
+        <div className="row">
+          <button
+            type="button"
+            id="mute-key"
+            aria-labelledby="mute-key-label mute-key"
+            onClick={() => setListening(true)}
+            disabled={listening}
+          >
+            {listening ? "Listening…" : voice.muteKey ? hotkeyName(voice.muteKey) : "Set key"}
+          </button>
+          {voice.muteKey && !listening && (
+            <button type="button" onClick={() => setVoiceSettings({ muteKey: null })}>
+              Remove
+            </button>
+          )}
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -2389,7 +2565,7 @@ function CallCheck({ host, community }: { host: string; community: View["communi
     setState("testing");
     setWhy(null);
     // Joined muted: no microphone is asked for.
-    void calls.join(host, test.id, test.name, false, false);
+    void calls.join(host, test.id, test.name, { canSpeak: false, canVideo: false, canShareScreen: false });
   }
   const done = () => void client.request({ op: "callChecked" });
   return (

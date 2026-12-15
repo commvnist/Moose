@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'" />
+    <title>Share your screen</title>
+    <link rel="stylesheet" href="picker.css" />
+    <script type="module" src="picker.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Share your screen</h1>
+      <p id="status" role="status">Finding screens and windows…</p>
+      <section aria-labelledby="screens-heading" hidden>
+        <h2 id="screens-heading">Screens</h2>
+        <ul id="screens" class="sources"></ul>
+      </section>
+      <section aria-labelledby="windows-heading" hidden>
+        <h2 id="windows-heading">Windows</h2>
+        <ul id="windows" class="sources"></ul>
+      </section>
+    </main>
+    <footer>
+      <label id="sound-choice" hidden><input type="checkbox" id="sound" /> Share your computer's sound too (the call's voices may echo)</label>
+      <button type="button" id="cancel">Cancel</button>
+      <button type="button" id="share" class="primary" disabled>Share</button>
+    </footer>
+  </body>
+</html>

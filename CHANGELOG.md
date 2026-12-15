@@ -19,6 +19,21 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   can no longer see, is found. Search covers what this device has received:
   messages sent before it joined, or while it was signed out, are found
   once it has shown them.
+- **Screen sharing.** Share a screen, window or tab in a voice channel or a
+  conversation's call, with its sound where the system can capture it (a
+  tab's in Chrome and Edge, the whole system's on Windows). Like the
+  camera, it is end-to-end encrypted with the call's keys and shows only
+  while the call's group holds the sharer's device. Members need the
+  channel's Share Screen permission. The desktop app has its own picker of
+  screens and windows; Android shows others' screens but can't share its
+  own yet.
+- **Noise suppression.** Settings › Voice chooses Off, Standard (the
+  browser's own) or Strong: RNNoise (Jitsi's WebAssembly build), run on
+  the device, removes typing, fans and other steady noise before anything
+  is sent.
+- **Mute key.** An optional key in Settings › Voice mutes and unmutes you
+  in a call. In the desktop app it works while the app is in the
+  background.
 
 ## [0.3.0] - 2026-12-15
 

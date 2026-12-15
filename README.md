@@ -25,7 +25,10 @@ and Caddy (for HTTPS).
   (`name@chat.example`), then message them and call them. Group
   conversations hold up to 10 people.
 - **Calls.** Voice and camera calls in voice channels and in conversations,
-  with a ring for people not yet in the call.
+  with a ring for people not yet in the call. Share your screen, with its
+  sound where the system allows, from the website and the desktop app.
+  Noise suppression (the browser's own, or RNNoise run on your device) and
+  an optional mute key, which works with the desktop app in the background.
 - **Files.** Attach files of up to 100 MB (the server's owner can change the
   limit); images show in the message.
 - **Sign-up in one step.** A new user opens an invite link, types a display

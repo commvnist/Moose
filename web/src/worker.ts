@@ -1768,6 +1768,7 @@ function conversationCall(view: View | null): ConversationCall | null {
     canConnect: channel.canConnect,
     canSpeak: channel.canSpeak,
     canVideo: channel.canVideo,
+    canShareScreen: channel.canShareScreen,
   };
 }
 

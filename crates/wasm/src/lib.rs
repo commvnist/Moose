@@ -1383,7 +1383,7 @@ impl Session {
     /// What the screen shows, as JSON: `{me, member, removed, community:
     /// {name, kind ("community", "direct" or "group"), root, channels: [{id, name, topic, kind, category, position,
     /// canView, canSend, canManageMessages, canConnect, canSpeak, canVideo,
-    /// overwrites, synced, viewers, voice: [{identity, device}],
+    /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
     /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
@@ -1417,6 +1417,7 @@ impl Session {
                         "canConnect": p.contains(Permissions::CONNECT),
                         "canSpeak": p.contains(Permissions::SPEAK),
                         "canVideo": p.contains(Permissions::VIDEO),
+                        "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "voice": self.engine.voice().get(id).into_iter().flatten().map(|(identity, device)| json!({
                             "identity": hex(identity),
                             "device": b64(device.as_bytes()),
