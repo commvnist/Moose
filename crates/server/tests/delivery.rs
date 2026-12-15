@@ -3552,3 +3552,63 @@ async fn deleting_a_root_deletes_its_thread_and_retention_keeps_a_root_while_its
             .unwrap();
     assert_eq!(left, [kept as i64, kept_reply as i64]);
 }
+
+#[tokio::test]
+async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let root = client
+        .send(channel, group.epoch(), vec![1; 32])
+        .await
+        .unwrap();
+    // A reply being stored: it holds its root as the server's send does,
+    // and commits only once the deletion is waiting on that root.
+    let mut reply = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM messages WHERE id = $1 FOR SHARE")
+        .bind(root as i64)
+        .execute(&mut *reply)
+        .await
+        .unwrap();
+    let store_reply = async {
+        let mut waited = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE '%FROM messages%'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            waited += 1;
+            assert!(waited < 500, "the deletion never waited on the root");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query(
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, thread)
+             SELECT space, channel, sender_device, epoch, envelope, server_time, id
+             FROM messages WHERE id = $1",
+        )
+        .bind(root as i64)
+        .execute(&mut *reply)
+        .await
+        .unwrap();
+        reply.commit().await.unwrap();
+    };
+    let delete = client.submit_change(
+        &owner.identity,
+        Change::DeleteMessage(pb::DeleteMessage {
+            channel,
+            message_id: root.to_be_bytes().to_vec(),
+        }),
+    );
+    tokio::join!(delete, store_reply);
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 OR thread = $1")
+            .bind(root as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}

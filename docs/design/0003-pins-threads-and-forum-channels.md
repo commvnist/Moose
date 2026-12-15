@@ -99,7 +99,7 @@ Personal data: no new kind; titles and pin lists are sealed message content with
 
 ## Rollout and way back
 
-Server and web app ship in one image; the migration adds columns with defaults, so the previous image runs on the migrated schema (it ignores the columns). Way back: deploy the previous image. Its DeleteMessage doesn't delete a thread's replies, so threads deleted meanwhile leave replies stored until retention. Its web app shows thread replies as plain channel messages, forum posts without titles and no pins; desktop and Android apps already updated keep placing replies and pin lists by sealed content, without the server's filter or counts. Desktop and Android apps take these features with their own next release. Deployed to the owner's server after merge, by the owner's preapproval.
+Server and web app ship in one image; the migration adds columns with defaults, so the previous image runs on the migrated schema (it ignores the columns). Way back: deploy the previous image. Its DeleteMessage doesn't delete a thread's replies, so threads deleted meanwhile leave their replies stored until retention removes them, or for good in a community that keeps messages forever. Its web app shows thread replies as plain channel messages, forum posts without titles and no pins; desktop and Android apps already updated keep placing replies and pin lists by sealed content, without the server's filter or counts. Desktop and Android apps take these features with their own next release. Deployed to the owner's server after merge, by the owner's preapproval.
 
 ## Steps
 
