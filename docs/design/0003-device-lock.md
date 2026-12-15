@@ -109,7 +109,7 @@ A start that finds `rekeying` unlocks, writes the history database's `generation
 **Worker requests** (page to worker; `web/src/protocol.ts`):
 - `init` answers `{account: false}`, `{account: true}`, or `{locked: {pin?: {digits}, passkey?: {credentialId, salt}}, remote: boolean, home}`. A device whose lock is `device` without remote wipe opens without asking, as today.
 - `unlock {pin} | {prf}` answers `{account: true, wrongTries}` (`wrongTries` from the home with remote wipe on, else 0), or fails with code `WRONG` ("That PIN isn't right." and, with remote wipe, "N tries left" once 5 or fewer remain), `GONE` ("This device's data can't be opened. It was removed from your account, or too many wrong PINs were tried."), or `UNREACHABLE` ("Your home server, {home}, can't be reached, and this device needs it to unlock. Try again once you're online.").
-- `lockState` answers `{pin: boolean, passkey: boolean, remote, idle}`.
+- `lockState` answers `{pin: boolean, passkey: {credentialId, salt} | null, remote, idle}`.
 - `lockSet {current: {pin} | {prf} | null, pin: {pin} | "keep" | null, passkey: {credentialId, salt, prf} | "keep" | null, remote}`: `current` is the R6 proof (null only when the lock is off); `"keep"` keeps that way's wrap; both null turns the lock off. Each `lockSet` with remote wipe on stores a new share and id at the home, so wraps a copy holds under the old share no longer open, and the failure count starts again. Fails with `WRONG`, `UNREACHABLE` as above.
 - `lockIdle {idle}` changes the idle time alone; it needs no proof, since it only shortens or lengthens when the app locks next.
 - `eraseDevice` deletes both databases and answers once done; the page reloads into sign-in.

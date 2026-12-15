@@ -27,7 +27,7 @@ saves screenshots of those screens.
 
 The app keeps the messages a device receives in IndexedDB
 (`comvoip-history`), sealed under the same storage key as the account
-(kept wrapped under a PIN or passphrase once the device is locked;
+(kept wrapped under a passkey, a PIN or passphrase, or both, once the device is locked;
 docs/design/0003-device-lock.md), so a conversation whose server is gone can still be read.
 Message search runs over those kept messages, on the device: servers
 never see what is searched for. Its index is a database of its own

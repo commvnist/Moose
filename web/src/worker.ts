@@ -74,6 +74,9 @@ import type {
   FriendRequest,
   Handover,
   HomeScreen,
+  LockPasskey,
+  LockState,
+  LockedWays,
   PendingMessage,
   Profile,
   ReplyEnvelope,
@@ -103,7 +106,10 @@ import {
   type KeptKeyChange,
   type KeptMessage,
   type ListEntry,
+  type LockInfo,
+  type NewWay,
   type Place,
+  type Proof,
   type SearchResult,
   type ReadMarks,
   type Saved,
@@ -235,6 +241,57 @@ function normalPin(pin: string): string {
 
 function pinSecret(pin: string, way: { salt: Uint8Array; m: number; t: number; p: number }): Uint8Array<ArrayBuffer> {
   return new Uint8Array(lock_pin_secret(normalPin(pin), way.salt, way.m, way.t, way.p));
+}
+
+/// A PRF output or a lock's salt as sent by the page: 32 bytes.
+function lockBytes(text: string, what: string): Uint8Array<ArrayBuffer> {
+  let bytes: Uint8Array;
+  try {
+    bytes = unb64(text);
+  } catch {
+    bytes = new Uint8Array(0);
+  }
+  if (bytes.length !== 32) throw new Problem(`That passkey's ${what} isn't usable.`);
+  return new Uint8Array(bytes);
+}
+
+/// The secret `given` proves, for the lock of `store`.
+function lockProof(store: Store, given: { pin: string } | { prf: string }): Proof {
+  if ("prf" in given) return { kind: "passkey", secret: lockBytes(given.prf, "answer") };
+  const way = store.pinWay();
+  if (!way) throw new Problem("This device has no PIN or passphrase. Use your passkey.");
+  return { kind: "pin", secret: pinSecret(given.pin, way) };
+}
+
+/// A new PIN or passphrase way, refusing one too short.
+function newPinWay(given: string): NewWay {
+  const pin = normalPin(given);
+  const digits = /^[0-9]+$/.test(pin);
+  if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
+    throw new Problem(
+      digits
+        ? `Use at least ${PIN_DIGITS} digits.`
+        : `Use at least ${PASSPHRASE_CHARS} characters, or a PIN of at least ${PIN_DIGITS} digits.`,
+    );
+  }
+  const [m, t, p] = lock_pin_cost();
+  const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
+  return { secret: pinSecret(pin, way), way };
+}
+
+/// A new passkey way, from the passkey the page made and its PRF output.
+function newPasskeyWay(given: LockPasskey): NewWay {
+  if (!given.credentialId || given.credentialId.length > 1024) throw new Problem("That passkey isn't usable.");
+  const way = { kind: "passkey" as const, credentialId: given.credentialId, salt: lockBytes(given.salt, "salt") };
+  return { secret: lockBytes(given.prf, "answer"), way };
+}
+
+/// How a locked device opens, as the page is told.
+function lockedWays(info: LockInfo): LockedWays {
+  return {
+    ...(info.pin ? { pin: info.pin } : {}),
+    ...(info.passkey ? { passkey: { credentialId: info.passkey.credentialId, salt: b64(info.passkey.salt) } } : {}),
+  };
 }
 
 function emptyScreen(host: string): Screen {
@@ -5230,22 +5287,27 @@ async function serve(request: Request): Promise<unknown> {
     case "init": {
       store = await Store.open();
       const locked = store.locked();
-      if (locked) return { locked };
+      if (locked) return { locked: lockedWays(locked) };
       return openAccount();
     }
     case "unlock": {
-      const way = store?.pinWay();
-      if (!store || !way || !store.locked()) throw new Problem("This device isn't locked.");
+      if (!store || !store.locked()) throw new Problem("This device isn't locked.");
       try {
-        if (await store.unlock(pinSecret(request.pin, way), KEEP_HISTORY)) lockChannel.postMessage("locked");
+        if (await store.unlock(lockProof(store, request), KEEP_HISTORY)) lockChannel.postMessage("locked");
       } catch (error) {
         if (error instanceof WrongUnlock) throw new Problem(error.message, "WRONG");
         throw error;
       }
       return openAccount();
     }
-    case "lockState":
-      return { pin: !!store?.isLocked(), idle: store?.idle() ?? null };
+    case "lockState": {
+      const passkey = store?.passkeyWay();
+      return {
+        pin: !!store?.hasPin(),
+        passkey: passkey ? { credentialId: passkey.credentialId, salt: b64(passkey.salt) } : null,
+        idle: store?.idle() ?? null,
+      } satisfies LockState;
+    }
     case "lockIdle":
       if (request.idle !== null && !IDLE_CHOICES.includes(request.idle)) throw new Problem("That isn't one of the choices.");
       await store?.setIdle(request.idle).catch(staleThrows);
@@ -5253,39 +5315,36 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     case "lockSet": {
       if (!store || !saved) throw new Problem("Make an account first.");
-      const current = store.pinWay();
-      if (current && !request.current) throw new Problem("Enter your current PIN or passphrase.");
-      const proof = current && request.current ? pinSecret(request.current, current) : null;
-      if (request.pin === null) {
-        try {
-          await store.relock(proof, null, history ?? KEEP_HISTORY);
-        } catch (error) {
-          if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
-          staleThrows(error);
-        }
-        lockChannel.postMessage("changed");
-        return null;
+      if (store.asksProof() && !request.current) throw new Problem("Enter your current PIN or use your passkey.");
+      const proof = request.current ? lockProof(store, request.current) : null;
+      if ((request.pin === "keep" && !store.hasPin()) || (request.passkey === "keep" && !store.passkeyWay())) {
+        throw new Problem("This device's lock changed. Try again.");
       }
-      const pin = normalPin(request.pin);
-      const digits = /^[0-9]+$/.test(pin);
-      if (digits ? pin.length < PIN_DIGITS : [...pin].length < PASSPHRASE_CHARS) {
-        throw new Problem(
-          digits
-            ? `Use at least ${PIN_DIGITS} digits.`
-            : `Use at least ${PASSPHRASE_CHARS} characters, or a PIN of at least ${PIN_DIGITS} digits.`,
-        );
-      }
-      const [m, t, p] = lock_pin_cost();
-      const way = { kind: "pin" as const, salt: crypto.getRandomValues(new Uint8Array(16)), m, t, p, digits };
+      const pin = request.pin && request.pin !== "keep" ? newPinWay(request.pin.pin) : request.pin;
+      const passkey = request.passkey && request.passkey !== "keep" ? newPasskeyWay(request.passkey) : request.passkey;
       const firstLock = !store.isLockSet();
       try {
-        await store.relock(proof, { secret: pinSecret(pin, way), way }, history ?? KEEP_HISTORY);
+        await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY);
       } catch (error) {
-        if (error instanceof WrongUnlock) throw new Problem("That isn't your current PIN or passphrase.", "WRONG");
+        if (error instanceof WrongUnlock) {
+          throw new Problem(proof?.kind === "pin" ? "That isn't your current PIN or passphrase." : error.message, "WRONG");
+        }
         staleThrows(error);
       }
       // Other tabs reload, so none keeps offering what this one changed.
-      lockChannel.postMessage(firstLock ? "locked" : "changed");
+      lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
+      return null;
+    }
+    case "lockCheck": {
+      if (!store) throw new Problem("Make an account first.");
+      try {
+        await store.check(lockProof(store, request.current));
+      } catch (error) {
+        if (error instanceof WrongUnlock) {
+          throw new Problem("prf" in request.current ? error.message : "That isn't your current PIN or passphrase.", "WRONG");
+        }
+        throw error;
+      }
       return null;
     }
     case "eraseDevice": {

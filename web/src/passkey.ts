@@ -183,3 +183,79 @@ export async function usePasskey(options: { publicKey: Record<string, unknown> }
   const output = results.prf?.results?.first;
   return { credential, prfOutput: output ? b64(output) : null, credentialId: b64(used.rawId) };
 }
+
+/// A passkey made to lock this device: its id and its PRF output for
+/// `salt` (both base64url).
+export interface LockKey {
+  credentialId: string;
+  prf: string;
+}
+
+/// Makes a passkey for this device's lock and reads its PRF output for
+/// `salt` (base64url), the lock's own. The passkey is kept by the browser
+/// or the platform for this site; the server never sees it. Throws
+/// `NoPrf` when the passkey gives no PRF output.
+export async function makeLockPasskey(salt: string): Promise<LockKey> {
+  const prf = { eval: { first: unb64(salt) } };
+  let created: PublicKeyCredential;
+  try {
+    created = (await navigator.credentials.create({
+      publicKey: {
+        rp: { name: "ComVOIP" },
+        user: {
+          id: crypto.getRandomValues(new Uint8Array(16)),
+          name: "This device's lock",
+          displayName: "ComVOIP lock for this device",
+        },
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 },
+          { type: "public-key", alg: -257 },
+        ],
+        authenticatorSelection: { userVerification: "required", residentKey: "discouraged" },
+        extensions: { prf } as AuthenticationExtensionsClientInputs,
+      },
+    })) as PublicKeyCredential;
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "AbortError")) {
+      throw new Cancelled("No passkey was made.");
+    }
+    throw error;
+  }
+  const results = created.getClientExtensionResults() as { prf?: { enabled?: boolean; results?: { first?: ArrayBuffer } } };
+  const credentialId = b64(created.rawId);
+  if (results.prf?.enabled === false) throw new NoPrf("This passkey can't lock this device. Use a PIN instead.");
+  const output = results.prf?.results?.first;
+  return { credentialId, prf: output ? b64(output) : await lockPasskeyPrf(credentialId, salt) };
+}
+
+/// The PRF output for `salt` of the passkey `credentialId` (base64url),
+/// after its prompt. Throws `Cancelled` when dismissed, `NoPrf` when the
+/// passkey gives none.
+export async function lockPasskeyPrf(credentialId: string, salt: string): Promise<string> {
+  let used: PublicKeyCredential | null;
+  try {
+    used = (await navigator.credentials.get({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        allowCredentials: [{ type: "public-key", id: unb64(credentialId) }],
+        userVerification: "required",
+        extensions: { prf: { eval: { first: unb64(salt) } } } as AuthenticationExtensionsClientInputs,
+      },
+    })) as PublicKeyCredential | null;
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "AbortError")) {
+      throw new Cancelled("The passkey wasn't used.");
+    }
+    throw error;
+  }
+  const results = used?.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer } } } | undefined;
+  const output = results?.prf?.results?.first;
+  if (!output) throw new NoPrf("This passkey can't lock this device. Use a PIN instead.");
+  return b64(output);
+}
+
+/// A new salt for a lock's passkey: 32 random bytes, base64url.
+export function lockSalt(): string {
+  return b64(crypto.getRandomValues(new Uint8Array(32)));
+}
