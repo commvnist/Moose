@@ -17,7 +17,7 @@ use comvoip_core::community::{ChannelKind, Id};
 use comvoip_core::tokens::{self, Blinded, Class, Token};
 use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
-use crate::{Engine, Event, Notice, Pending};
+use crate::{Engine, Event, Notice, Pending, Queued};
 
 /// Batches one fetch may ask for.
 const MAX_BATCHES: usize = 8;
@@ -133,6 +133,25 @@ impl Engine {
         self.pump();
     }
 
+    /// The server has no sealed path (`/v1/sealed` answered not found: an
+    /// older server, or one rolled back to it), so request `id` stored
+    /// nothing: it and every later text go signed in on this connection.
+    pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
+        self.set_time(now_ms);
+        self.sealing.refused = true;
+        self.sealing.clear_wallet();
+        let Some((pending, _)) = self.requests.remove(&id) else {
+            return;
+        };
+        if let Pending::Send { slot, .. } = pending {
+            let s = self.slots.entry(slot).or_default();
+            s.busy = false;
+            s.again = true;
+            self.sync_slot(slot);
+        }
+        self.pump();
+    }
+
     /// Whether texts in `channel` may go sealed now, tokens aside.
     pub(crate) fn seals_in(&self, channel: Id) -> bool {
         let s = &self.sealing;
@@ -151,12 +170,28 @@ impl Engine {
 
     /// Whether the wallet's tokens are for the rights in force, as far as
     /// this device has replayed (the server may be ahead: its newer
-    /// rights are kept), and a period still open.
+    /// rights are kept, and spent once the replay reaches them), and a
+    /// period still open.
     fn wallet_current(&self) -> bool {
         self.community
             .as_ref()
             .is_some_and(|c| c.rights <= self.sealing.rights)
             && tokens::period_open(self.sealing.period, self.now)
+    }
+
+    /// Whether `text` mentions what only some senders may: @everyone, or
+    /// a role not everyone may mention.
+    pub(crate) fn mentions_need_sender(&self, text: &Queued) -> bool {
+        let Some(wake) = crate::mentions::wake_hints(text.body()) else {
+            return false;
+        };
+        wake.everyone
+            || wake.roles.iter().any(|id| {
+                self.community
+                    .as_ref()
+                    .and_then(|c| c.roles.get(id))
+                    .is_none_or(|role| !role.mentionable)
+            })
     }
 
     /// What a sealed text in `channel` should do before it is sealed:
@@ -168,6 +203,17 @@ impl Engine {
         }
         if !self.wallet_current() {
             self.sealing.clear_wallet();
+        }
+        // Tokens issued under rights this device's replay hasn't reached
+        // are spent only once it does: a server could otherwise give each
+        // member a rights value of its own and tell their sealed texts
+        // apart by it. Meanwhile texts go signed in.
+        if self
+            .community
+            .as_ref()
+            .is_some_and(|c| c.rights < self.sealing.rights)
+        {
+            return Some(false);
         }
         let held = self
             .sealing

@@ -120,6 +120,9 @@ struct Double {
     /// fail to post (no answer) before any reaches the server.
     sealed_posts: usize,
     unposted: usize,
+    /// Sealed requests are answered not found without reaching the
+    /// server, as by a server rolled back to before sealed sending.
+    sealed_not_found: bool,
     /// Requests for entries are held back rather than sent, until the
     /// test sends them, as a slow server's answers would come late.
     hold_entries: bool,
@@ -342,6 +345,10 @@ impl Peer {
                 continue;
             }
             self.double.sealed_posts += 1;
+            if self.double.sealed_not_found {
+                self.engine.sealed_not_served(id, self.clock());
+                continue;
+            }
             let answer = reqwest::Client::new()
                 .post(format!("http://{}/v1/sealed", self.addr))
                 .body(frame)
@@ -7751,6 +7758,29 @@ async fn texts_in_a_slow_mode_channel_go_signed_in() {
     owner_peer.send(general, "slow").await;
     assert_eq!(sealed_texts(&server).await, 0);
     assert_eq!(owner_peer.double.sealed_posts, 0);
+}
+
+#[tokio::test]
+async fn an_everyone_mention_goes_signed_in_and_a_plain_text_sealed() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.set_sealed_sending(true);
+    // The server wakes for @everyone only from a sender it knows may.
+    owner_peer.send(general, "@everyone the hall is open").await;
+    assert_eq!(sealed_texts(&server).await, 0);
+    owner_peer.send(general, "and the kettle is on").await;
+    assert_eq!(sealed_texts(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_server_with_no_sealed_path_gets_texts_signed_in_at_once() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.set_sealed_sending(true);
+    owner_peer.double.sealed_not_found = true;
+    // Within the send's own wait: no retry with the same tokens.
+    owner_peer.send(general, "still here").await;
+    owner_peer.send(general, "and again").await;
+    assert_eq!(owner_peer.double.sealed_posts, 1);
+    assert_eq!(sealed_texts(&server).await, 0);
 }
 
 #[tokio::test]

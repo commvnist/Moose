@@ -1715,6 +1715,12 @@ impl Session {
         self.engine.set_sealed_sending(on);
     }
 
+    /// The server has no sealed path: request `id` and later texts go
+    /// signed in.
+    pub fn sealed_not_served(&mut self, id: f64, now_ms: f64) {
+        self.engine.sealed_not_served(id as u64, now_ms as u64);
+    }
+
     /// The sealed request `id` couldn't be posted: it goes again later.
     pub fn sealed_unposted(&mut self, id: f64, now_ms: f64) {
         self.engine.sealed_unposted(id as u64, now_ms as u64);

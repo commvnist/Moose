@@ -746,6 +746,9 @@ type Sealed = { id: number; frame: Uint8Array<ArrayBuffer> };
 /// again later.
 async function postSealed(c: Conn, session: Session, request: Sealed) {
   let answer: Uint8Array | null = null;
+  // Not found: a server without sealed sending (older, or rolled back to
+  // one) stored nothing, so the text goes signed in at once.
+  let notServed = false;
   try {
     const response = await fetch(`${originOf(c.host)}/v1/sealed`, {
       method: "POST",
@@ -755,12 +758,14 @@ async function postSealed(c: Conn, session: Session, request: Sealed) {
       cache: "no-store",
     });
     if (response.ok) answer = new Uint8Array(await response.arrayBuffer());
+    notServed = response.status === 404;
   } catch {
     answer = null;
   }
   if (c.session !== session) return;
   try {
-    if (answer) session.receive(answer, Date.now());
+    if (notServed) session.sealed_not_served(request.id, Date.now());
+    else if (answer) session.receive(answer, Date.now());
     else session.sealed_unposted(request.id, Date.now());
   } catch (error) {
     console.error("comvoip: a sealed answer didn't read:", error);

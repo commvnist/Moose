@@ -256,13 +256,19 @@ impl Reports {
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        // A sealed message's envelope rides along; the list stops before
-        // those pass the cap, keeping the answer within a frame.
+        // A sealed message's envelope rides along, up to a cap that keeps
+        // the answer within a frame.
         let mut envelopes = 0;
         let reports = rows
             .iter()
             .map(|r| {
-                let envelope: Option<Vec<u8>> = r.get(7);
+                let mut envelope: Option<Vec<u8>> = r.get(7);
+                // Past the cap a report is still listed, without the
+                // envelope: its moderators see it, unconfirmed.
+                envelopes += envelope.as_ref().map_or(0, Vec::len);
+                if envelopes > MAX_LISTED_ENVELOPES {
+                    envelope = None;
+                }
                 pb::Report {
                     id: u(r.get(0)),
                     channel: u(r.get(1)),
@@ -273,10 +279,6 @@ impl Reports {
                     epoch: u(r.get(6)),
                     envelope: envelope.unwrap_or_default(),
                 }
-            })
-            .take_while(|r| {
-                envelopes += r.envelope.len();
-                envelopes <= MAX_LISTED_ENVELOPES
             })
             .collect();
         Ok(pb::Reports { reports })

@@ -480,6 +480,12 @@ impl Engine {
             .slot_of(listed.channel)
             .and_then(|slot| self.slots.get(&slot))
             .and_then(|s| s.group.as_ref());
+        if listed.envelope.is_empty() {
+            return Err(
+                "The server didn't send the reported message with this report (too many large ones are open), so who sent it can't be confirmed. Close older reports to see it."
+                    .into(),
+            );
+        }
         let opened = group.and_then(|g| g.open(&listed.envelope).ok()).ok_or(
             "This device can't read the reported message, so who sent it can't be confirmed.",
         )?;

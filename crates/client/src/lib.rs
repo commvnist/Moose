@@ -5872,9 +5872,13 @@ impl Engine {
         }
         // A text with no files goes sealed where the wallet pays for it;
         // one waiting for tokens goes once they come. A relayed webhook
-        // post goes signed in: the server checks who may relay it.
+        // post goes signed in: the server checks who may relay it. So does
+        // an @everyone or a mention of a role not everyone may mention:
+        // the server wakes for those only from a sender it knows may.
         let plain = matches!(self.channels[&channel].outbox.front(),
-            Some(Outgoing::Text(t)) if t.files().is_empty() && t.relay.is_none());
+            Some(Outgoing::Text(t)) if t.files().is_empty()
+                && t.relay.is_none()
+                && !self.mentions_need_sender(t));
         let seal = if plain && !self.gossip.hiding {
             match self.sealed_plan(channel) {
                 Some(seal) => seal,
