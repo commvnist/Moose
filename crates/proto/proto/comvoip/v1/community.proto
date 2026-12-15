@@ -77,8 +77,9 @@ message Found {
   string name = 1;
   Signed owner_document = 2; // the owner's identity document
   SpaceKind kind = 3;
-  // The first 16 bytes of SHA-256("comvoip.v1 names-key" || names key):
-  // names the key that seals this log's names, which the server never sees.
+  // An 8-byte random salt || the first 8 bytes of SHA-256("comvoip.v1
+  // names-key" || names key): names the key that seals this log's names,
+  // which the server never sees (comvoip-core `names`).
   bytes names_key_id = 30;
   // Sealed under the names key (comvoip-core `names`); the plain field
   // then holds a placeholder. Apps show the sealed value when it opens.

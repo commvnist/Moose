@@ -2343,6 +2343,13 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
     const { addedAt: _a, removedAt: _r, ...listed } = entry;
     listConversation({ ...listed, root });
   }
+  // A group's name is sealed in its log, and invites carry none: it is
+  // learnt once the log's names key opens it.
+  const shownName = screen.view.community?.name ?? "";
+  if (entry?.kind === "group" && shownName && !SEALED_PLACEHOLDERS.includes(shownName) && shownName !== entry.name) {
+    const { addedAt: _a, removedAt: _r, ...listed } = entry;
+    listConversation({ ...listed, root: listed.root ?? root, name: shownName });
+  }
   const invited = screen.view.community?.invited ?? [];
   const ready = kept.invites.filter((i) => invited.includes(hexOf(i.identity)));
   if (screen.view.member && root && ready.length > 0) {
@@ -2357,7 +2364,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         root,
         inviteCode: invite.code,
         kind: entry?.kind ?? "direct",
-        name: entry?.name ?? "",
+        // The name stays out: the invitee's home server would read it. The
+        // invitee learns it from the log once a message brings its key.
+        name: "",
       });
     }
     kept.invites = kept.invites.filter((i) => !ready.includes(i));
@@ -2448,6 +2457,10 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>) {
   void persist();
   openSpace(key);
 }
+
+/// What a log shows for a name sealed under a key this device lacks
+/// (comvoip-core `names`).
+const SEALED_PLACEHOLDERS = ["…", "⋯"];
 
 /// The title a conversation is shown by: the friend's name for a direct
 /// one, else its name or its members'.

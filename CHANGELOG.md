@@ -210,8 +210,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   reasons are sealed under a names key that only members hold; the
   server's log keeps "…" in their place, which apps from before this
   change show. Every message carries the key, so a member's other
-  devices and new members get it from the first message they open. A
-  community's own name stays visible to its server for now, since its
+  devices and new members get it from the first message they open; the
+  devices of whoever made it can always derive it again. A group's invite
+  no longer carries its name: the invited see it once the first message
+  arrives. A community's own name stays visible to its server for now, since its
   invite page shows it to people who hold no key yet; invite links carry
   the key from the next release. Communities founded before this change
   get a key the next time their owner opens them; names written before

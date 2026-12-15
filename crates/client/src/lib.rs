@@ -2111,13 +2111,18 @@ impl Engine {
         let id = self.community.as_ref()?.names_key_id?;
         self.names_keys
             .iter()
-            .find(|k| names::key_id(k) == id)
+            .find(|k| names::names(&id, k))
             .copied()
     }
 
     /// Offers a names key (from an invite or a link): kept, and used once
     /// the log names its id.
     pub fn offer_names_key(&mut self, key: NamesKey) {
+        self.keep_names_key(key);
+        self.carry_names_key();
+    }
+
+    fn keep_names_key(&mut self, key: NamesKey) {
         if !self.names_keys.contains(&key) {
             // A handful at most: one real key, and whatever a link or a
             // message carried before the log was known.
@@ -2126,7 +2131,6 @@ impl Engine {
             }
             self.names_keys.push(key);
         }
-        self.carry_names_key();
     }
 
     /// A names key a member's message carried: taken only when the log
@@ -2137,7 +2141,7 @@ impl Engine {
             .community
             .as_ref()
             .and_then(|c| c.names_key_id)
-            .is_some_and(|id| id == names::key_id(&key));
+            .is_some_and(|id| names::names(&id, &key));
         if named && self.names_key().is_none() {
             self.offer_names_key(key);
         }
@@ -2146,6 +2150,14 @@ impl Engine {
     /// Every body sealed from now on carries the log's names key, once
     /// known.
     fn carry_names_key(&mut self) {
+        if self.names_key().is_none() {
+            // A key this identity named is derived again here, so it
+            // outlives the device that made it.
+            let id = self.community.as_ref().and_then(|c| c.names_key_id);
+            if let Some(key) = id.and_then(|id| names::recover(&self.keys.identity, &id)) {
+                self.keep_names_key(key);
+            }
+        }
         if let Some(key) = self.names_key() {
             self.device.carry_names_key(key);
         }
@@ -3885,12 +3897,15 @@ impl Engine {
     /// A founding change naming a new names key, which seals a
     /// conversation's name (a community's stays plain for its invite
     /// page); the key is kept, so the setup after it is sealed too.
-    fn found_change(&mut self, found: pb::Found) -> Change {
-        let key = self
-            .names_keys
-            .first()
-            .copied()
-            .unwrap_or_else(names::new_key);
+    fn found_change(&mut self, mut found: pb::Found) -> Change {
+        let named = <names::KeyId>::try_from(found.names_key_id.as_slice())
+            .ok()
+            .and_then(|id| names::recover(&self.keys.identity, &id));
+        let key = named.unwrap_or_else(|| {
+            let (key, id) = names::new_key(&self.keys.identity);
+            found.names_key_id = id.to_vec();
+            key
+        });
         self.offer_names_key(key);
         let community = found.kind == pb::SpaceKind::Community as i32;
         let mut change = Change::Found(found);
@@ -4270,9 +4285,9 @@ impl Engine {
         // owner's device, once a session.
         if unnamed && !self.naming_sent {
             self.naming_sent = true;
-            let key = names::new_key();
+            let (key, id) = names::new_key(&self.keys.identity);
             self.offer_names_key(key);
-            self.changes.push_back(names::naming(&key));
+            self.changes.push_back(names::naming(&id));
         }
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;

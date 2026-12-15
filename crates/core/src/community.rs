@@ -1575,7 +1575,10 @@ impl Community {
                     self.require_above(&author, &member)?;
                 }
                 let target = self.members.get_mut(&member).expect("checked");
-                if target.nickname == c.nickname && target.sealed_nickname == c.sealed_nickname {
+                // The plain value alone decides, as in replays from before
+                // sealed names: a writer gives a sealed nickname the other
+                // placeholder (`names::other_placeholder`).
+                if target.nickname == c.nickname {
                     return Err(EntryError::Invalid("the nickname changes nothing"));
                 }
                 target.nickname = c.nickname;

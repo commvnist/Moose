@@ -4,7 +4,10 @@
 //!
 //! A log names its key by [`key_id`] (in `Found` or `SetCommunity`); the
 //! key itself travels only between members (inside sealed messages, invites
-//! and links). A sealed value is `key_id (16) ‖ nonce (24) ‖
+//! and links). The key is derived from the identity key of whoever named
+//! it and the id's random salt, so every device of that identity can derive
+//! it again ([`recover`]) even if the device that made it is lost before
+//! sending anything. A sealed value is `check (8) ‖ nonce (24) ‖
 //! XChaCha20-Poly1305(length (4, big-endian) ‖ text ‖ zero padding)`, the
 //! plaintext padded to a power of two of at least 32 bytes, with the
 //! field's label as associated data, so a value cannot be moved to another
@@ -18,12 +21,15 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use comvoip_proto::v1::{self as pb, community_entry::Change};
 use sha2::{Digest, Sha256};
 
+use hkdf::Hkdf;
+
 use crate::community::Community;
-use crate::keys::random_bytes;
+use crate::keys::{SigningKey, random_bytes};
 
 /// A names key.
 pub type NamesKey = [u8; 32];
-/// What a log names its names key by.
+/// What a log names its names key by: a random salt (8 bytes) and the key's
+/// check (8 bytes).
 pub type KeyId = [u8; 16];
 
 /// What a writer puts in a plain field beside a sealed value, which apps
@@ -45,23 +51,56 @@ pub fn other_placeholder(current: &str) -> &'static str {
 }
 
 const KEY_ID_LABEL: &[u8] = b"comvoip.v1 names-key";
-const ID: usize = 16;
+const DERIVE_LABEL: &[u8] = b"comvoip.v1 names-key derive";
+const SALT: usize = 8;
+const CHECK: usize = 8;
 const NONCE: usize = 24;
 const TAG: usize = 16;
 const MIN_PLAIN: usize = 32;
 
-/// A new random names key.
-pub fn new_key() -> NamesKey {
-    random_bytes()
+/// A new names key for a log `identity` names, and the id the log names it
+/// by.
+pub fn new_key(identity: &SigningKey) -> (NamesKey, KeyId) {
+    let salt: [u8; SALT] = random_bytes();
+    let key = derive(identity, &salt);
+    (key, key_id(salt, &key))
 }
 
-/// The id a log names `key` by.
-pub fn key_id(key: &NamesKey) -> KeyId {
+/// The key `identity` named a log's names key by `id` with, if it did.
+pub fn recover(identity: &SigningKey, id: &KeyId) -> Option<NamesKey> {
+    let salt: [u8; SALT] = id[..SALT].try_into().expect("8 of 16 bytes");
+    let key = derive(identity, &salt);
+    names(id, &key).then_some(key)
+}
+
+fn derive(identity: &SigningKey, salt: &[u8; SALT]) -> NamesKey {
+    let seed = zeroize::Zeroizing::new(identity.to_seed());
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(salt), seed.as_ref())
+        .expand(DERIVE_LABEL, &mut key)
+        .expect("32 bytes is a valid HKDF length");
+    key
+}
+
+/// The id naming `key` with `salt`.
+pub fn key_id(salt: [u8; SALT], key: &NamesKey) -> KeyId {
+    let mut id = [0u8; 16];
+    id[..SALT].copy_from_slice(&salt);
+    id[SALT..].copy_from_slice(&check(key));
+    id
+}
+
+/// Whether `id` names `key`.
+pub fn names(id: &KeyId, key: &NamesKey) -> bool {
+    id[SALT..] == check(key)
+}
+
+fn check(key: &NamesKey) -> [u8; CHECK] {
     let digest = Sha256::new()
         .chain_update(KEY_ID_LABEL)
         .chain_update(key)
         .finalize();
-    digest[..ID].try_into().expect("16 of 32 bytes")
+    digest[..CHECK].try_into().expect("8 of 32 bytes")
 }
 
 /// The kind of field a sealed value fills, bound into its seal.
@@ -125,7 +164,7 @@ pub fn seal(key: &NamesKey, field: Field, value: &[u8]) -> Vec<u8> {
             },
         )
         .expect("XChaCha20-Poly1305 encryption cannot fail for in-memory buffers");
-    let mut out = key_id(key).to_vec();
+    let mut out = check(key).to_vec();
     out.extend_from_slice(&nonce);
     out.extend(ciphertext);
     out
@@ -134,10 +173,10 @@ pub fn seal(key: &NamesKey, field: Field, value: &[u8]) -> Vec<u8> {
 /// Opens a value sealed for `field` under `key`: `None` when it was sealed
 /// under another key or for another field, was changed, or is malformed.
 pub fn open(key: &NamesKey, field: Field, sealed: &[u8]) -> Option<Vec<u8>> {
-    if sealed.len() < ID + NONCE + TAG || sealed[..ID] != key_id(key) {
+    if sealed.len() < CHECK + NONCE + TAG || sealed[..CHECK] != check(key) {
         return None;
     }
-    let (nonce, ciphertext) = sealed[ID..].split_at(NONCE);
+    let (nonce, ciphertext) = sealed[CHECK..].split_at(NONCE);
     let plain = XChaCha20Poly1305::new(key.into())
         .decrypt(
             XNonce::from_slice(nonce),
@@ -175,7 +214,7 @@ pub fn show(key: Option<&NamesKey>, field: Field, plain: &str, sealed: &[u8]) ->
 /// `community` with every name as [`show`] gives it, opened with `key`
 /// where the log names that key.
 pub fn shown(community: &Community, key: Option<&NamesKey>) -> Community {
-    let key = key.filter(|k| community.names_key_id == Some(key_id(k)));
+    let key = key.filter(|k| community.names_key_id.is_some_and(|id| names(&id, k)));
     let mut c = community.clone();
     c.name = show(key, Field::CommunityName, &c.name, &c.sealed_name);
     for category in c.categories.values_mut() {
@@ -218,7 +257,8 @@ pub fn shown(community: &Community, key: Option<&NamesKey>) -> Community {
 
 /// Seals every name `change` sets under `key`, leaving [`PLACEHOLDER`] in
 /// each non-empty plain field (an empty topic, nickname or reason stays
-/// empty: clearing one says nothing). A founding entry also names the key.
+/// empty: clearing one says nothing). A founding entry's own name is sealed
+/// only where the entry already names `key` (see [`new_key`]).
 /// A field already sealed is left as it is, so a change sealed once and
 /// submitted again is not sealed twice.
 ///
@@ -247,11 +287,10 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
     };
     match change {
         Change::Found(c) => {
-            if c.names_key_id.is_empty() {
-                c.names_key_id = key_id(key).to_vec();
-                if !community {
-                    fill(Field::CommunityName, &mut c.name, &mut c.sealed_name);
-                }
+            let named =
+                <KeyId>::try_from(c.names_key_id.as_slice()).is_ok_and(|id| names(&id, key));
+            if named && !community {
+                fill(Field::CommunityName, &mut c.name, &mut c.sealed_name);
             }
         }
         Change::SetCommunity(c) if !community => {
@@ -275,10 +314,11 @@ pub fn seal_change(change: &mut Change, key: &NamesKey, community: bool) {
     }
 }
 
-/// A `SetCommunity` naming `key` for a log whose founding named none.
-pub fn naming(key: &NamesKey) -> Change {
+/// A `SetCommunity` naming a key by `id` for a log whose founding named
+/// none.
+pub fn naming(id: &KeyId) -> Change {
     Change::SetCommunity(pb::SetCommunity {
-        names_key_id: Some(key_id(key).to_vec()),
+        names_key_id: Some(id.to_vec()),
         ..Default::default()
     })
 }

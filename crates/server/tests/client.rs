@@ -7362,3 +7362,37 @@ async fn a_device_without_the_names_key_writes_no_name_in_the_clear() {
     assert!(frames.is_empty());
     assert!(matches!(&events[..], [Event::Failed { channel: None, .. }]));
 }
+
+#[tokio::test]
+async fn a_names_key_outlives_the_device_that_made_it() {
+    // The owner's device names a key and is lost before sending anything.
+    let (server, owner, _client) = founded().await;
+    let mut lost = Peer::of(&server, &owner, Intent::SignIn).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while lost.engine.names_key().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "no names key named");
+        lost.run_for(Duration::from_millis(100)).await;
+    }
+    let key = lost.engine.names_key();
+    while lost.engine.community().unwrap().names_key_id.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the naming never landed"
+        );
+        lost.run_for(Duration::from_millis(100)).await;
+    }
+    drop(lost);
+    // Another device of the same identity derives it again.
+    let mut other = Peer::of(&server, &owner, Intent::SignIn).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while other.engine.names_key().is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the key never came back"
+        );
+        other.run_for(Duration::from_millis(100)).await;
+    }
+    assert_eq!(other.engine.names_key(), key);
+    let now = other.clock();
+    assert!(other.engine.change(create_channel("plans"), now));
+}

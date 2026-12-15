@@ -2933,10 +2933,11 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
     use crate::names::{self, PLACEHOLDER};
     let owner = Person::new();
     let bob = Person::new();
-    let key = names::new_key();
+    let (key, id) = names::new_key(&owner.key);
     let mut found = PbChange::Found(pb::Found {
         name: "Friends".into(),
         owner_document: Some(owner.document()),
+        names_key_id: id.to_vec(),
         ..Default::default()
     });
     names::seal_change(&mut found, &key, false);
@@ -2969,15 +2970,19 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
             ..Default::default()
         }),
     );
-    // The same nickname sealed again is a new value, not a no-op.
-    sealed(
-        &mut log,
-        PbChange::SetNickname(pb::SetNickname {
-            member: bob.id().to_vec(),
-            nickname: "B".into(),
-            ..Default::default()
-        }),
-    );
+    // As in replays from before sealed names, the plain value alone decides
+    // whether a nickname changes: the same placeholder sealed again is
+    // refused (writers use the other placeholder).
+    let mut again = PbChange::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "C".into(),
+        ..Default::default()
+    });
+    names::seal_change(&mut again, &key, false);
+    assert!(matches!(
+        log.try_by(&owner, again),
+        Err(EntryError::Invalid("the nickname changes nothing"))
+    ));
     // A plain rename by an app without the key drops the sealed name.
     log.by(
         &owner,
@@ -2988,7 +2993,7 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
     );
 
     let c = &log.state;
-    assert_eq!(c.names_key_id, Some(names::key_id(&key)));
+    assert_eq!(c.names_key_id, Some(id));
     assert_eq!(
         (c.name.as_str(), c.channels[&channel].name.as_str()),
         (PLACEHOLDER, PLACEHOLDER)
@@ -3000,7 +3005,7 @@ fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
     assert_eq!(shown.members[&bob.id()].nickname, "B");
     assert!(shown.roles.values().any(|r| r.name == "Mods"));
     // Another key, or none: placeholders, plain names still shown.
-    for other in [None, Some(&names::new_key())] {
+    for other in [None, Some(&names::new_key(&owner.key).0)] {
         let shown = names::shown(c, other);
         assert_eq!(shown.channels[&channel].name, PLACEHOLDER);
         assert!(shown.roles.values().any(|r| r.name == "Mods"));
@@ -3013,8 +3018,8 @@ fn a_names_key_named_once_is_never_replaced() {
     let owner = Person::new();
     let mut log = Log::found(&owner);
     assert_eq!(log.state.names_key_id, None);
-    let (first, second) = (names::new_key(), names::new_key());
+    let (first, second) = (names::new_key(&owner.key).1, names::new_key(&owner.key).1);
     log.by(&owner, names::naming(&first));
     log.by(&owner, names::naming(&second));
-    assert_eq!(log.state.names_key_id, Some(names::key_id(&first)));
+    assert_eq!(log.state.names_key_id, Some(first));
 }
