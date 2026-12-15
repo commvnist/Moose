@@ -208,6 +208,16 @@ pub enum Intent {
 /// What the person should see.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    /// A channel's pinned messages, newest pin first: the newest pin list
+    /// whose sender may manage messages there, as `by` sent it in message
+    /// `id`. Fetch messages not loaded with [`Engine::load_messages`], and
+    /// show each only where its hash matches.
+    Pins {
+        channel: Id,
+        pins: Vec<ThreadRef>,
+        by: PublicKey,
+        id: u64,
+    },
     /// Signed in; `member` is false until a join or founding lands.
     SignedIn {
         member: bool,
@@ -442,7 +452,34 @@ pub struct Message {
     pub profile_key: Vec<u8>,
     /// Loaded from history rather than received live.
     pub history: bool,
+    /// The thread its sender put it in, as sealed: the app shows it there
+    /// only under a root whose `hash` is this one's.
+    pub thread: Option<ThreadRef>,
+    /// A forum post's title, as sealed; empty for none.
+    pub title: String,
+    /// The SHA-256 of its envelope, which replies and pin lists name it by.
+    pub hash: [u8; 32],
+    /// From history: the server's count of replies in the thread it roots,
+    /// and the newest one's server time (0 for none).
+    pub replies: u32,
+    pub last_reply_at: u64,
 }
+
+/// A message named by its server id and the SHA-256 of its envelope: a
+/// thread's root, or a pinned message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadRef {
+    pub id: u64,
+    pub hash: [u8; 32],
+}
+
+/// Pinned messages a channel may hold.
+pub const MAX_PINS: usize = 50;
+/// A forum post title's most characters.
+pub const MAX_TITLE: usize = 100;
+/// Pages of pin lists read back for one that counts.
+const PIN_PAGES: u8 = 5;
+const PIN_PAGE: u32 = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -512,6 +549,8 @@ enum Pending {
     Send {
         channel: Id,
         slot: Id,
+        /// The SHA-256 of the envelope sent.
+        hash: [u8; 32],
     },
     Segments {
         slot: Id,
@@ -525,6 +564,11 @@ enum Pending {
     Groups,
     History {
         channel: Id,
+    },
+    /// A page of a channel's pin lists; `page` counts from 1.
+    PinLists {
+        channel: Id,
+        page: u8,
     },
     /// Claiming a keyring request this device can answer with `answer`.
     KeyringClaim {
@@ -593,6 +637,8 @@ enum Outgoing {
     Text(Queued),
     /// A keyring request or answer, never shown.
     Control(pb::Content),
+    /// A pin list (`Content.pins`), sent marked as one.
+    Pins(pb::Content),
 }
 
 /// A queued text and the id that makes every try of it one message: a
@@ -602,14 +648,53 @@ struct Queued {
     body: String,
     send_id: [u8; 16],
     attachments: Vec<pb::Attachment>,
+    thread: Option<ThreadRef>,
+    title: String,
 }
 
 impl Queued {
     fn new(body: String, attachments: Vec<pb::Attachment>) -> Self {
+        Self::placed(body, attachments, None, String::new())
+    }
+
+    fn placed(
+        body: String,
+        attachments: Vec<pb::Attachment>,
+        thread: Option<ThreadRef>,
+        title: String,
+    ) -> Self {
         Self {
             body,
             send_id: comvoip_core::keys::random_bytes(),
             attachments,
+            thread,
+            title,
+        }
+    }
+
+    /// A saved text; None if its send id isn't 16 bytes.
+    fn restored(q: pb::QueuedText) -> Option<Self> {
+        let thread = match <[u8; 32]>::try_from(q.thread_hash.as_slice()) {
+            Ok(hash) if q.thread != 0 => Some(ThreadRef { id: q.thread, hash }),
+            _ => None,
+        };
+        Some(Self {
+            send_id: q.send_id.try_into().ok()?,
+            body: q.body,
+            attachments: q.attachments,
+            thread,
+            title: q.title,
+        })
+    }
+
+    fn saved(&self) -> pb::QueuedText {
+        pb::QueuedText {
+            body: self.body.clone(),
+            send_id: self.send_id.to_vec(),
+            attachments: self.attachments.clone(),
+            thread: self.thread.map_or(0, |t| t.id),
+            thread_hash: self.thread.map_or_else(Vec::new, |t| t.hash.to_vec()),
+            title: self.title.clone(),
         }
     }
 }
@@ -720,6 +805,8 @@ struct Channel {
     ready: bool,
     /// Message ids already shown.
     seen: BTreeSet<u64>,
+    /// The pin list shown: its message id and its pins.
+    pins: Option<(u64, Vec<ThreadRef>)>,
 }
 
 pub struct Engine {
@@ -1479,12 +1566,9 @@ impl Engine {
                     .outbox
                     .iter()
                     .filter_map(|o| match o {
-                        Outgoing::Text(text) => Some(pb::QueuedText {
-                            body: text.body.clone(),
-                            send_id: text.send_id.to_vec(),
-                            attachments: text.attachments.clone(),
-                        }),
-                        Outgoing::Control(_) => None,
+                        Outgoing::Text(text) => Some(text.saved()),
+                        // A pin list is made again from the list shown.
+                        Outgoing::Control(_) | Outgoing::Pins(_) => None,
                     })
                     .collect(),
                 inherited: ch.inherited,
@@ -1563,11 +1647,7 @@ impl Engine {
                     space: t.space,
                     id: t.id,
                     channel: t.channel,
-                    text: Some(pb::QueuedText {
-                        body: t.text.body.clone(),
-                        send_id: t.text.send_id.to_vec(),
-                        attachments: t.text.attachments.clone(),
-                    }),
+                    text: Some(t.text.saved()),
                 })
                 .collect(),
         }
@@ -1667,11 +1747,7 @@ impl Engine {
                     space: t.space,
                     id: t.id,
                     channel: t.channel,
-                    text: Queued {
-                        body: text.body,
-                        send_id: text.send_id.try_into().ok()?,
-                        attachments: text.attachments,
-                    },
+                    text: Queued::restored(text)?,
                 })
             })
             .collect();
@@ -1777,15 +1853,11 @@ impl Engine {
                         .outbox
                         .into_iter()
                         .map(|body| Queued::new(body, vec![]))
-                        .chain(g.queued.into_iter().map(|q| {
-                            Queued {
-                                send_id: q
-                                    .send_id
-                                    .try_into()
-                                    .unwrap_or_else(|_| comvoip_core::keys::random_bytes()),
-                                body: q.body,
-                                attachments: q.attachments,
+                        .chain(g.queued.into_iter().map(|mut q| {
+                            if q.send_id.len() != 16 {
+                                q.send_id = comvoip_core::keys::random_bytes::<16>().to_vec();
                             }
+                            Queued::restored(q).expect("a 16-byte send id")
                         }))
                         .map(Outgoing::Text)
                         .collect(),
@@ -1995,7 +2067,35 @@ impl Engine {
         attachments: Vec<pb::Attachment>,
         now_ms: u64,
     ) {
+        self.send_placed(channel, None, "", text, attachments, now_ms);
+    }
+
+    /// As [`Engine::send_message`], placed: in the thread `thread` roots
+    /// (a top-level message of the channel, by its id and hash as its
+    /// [`Message`] gave them), or, at the top level of a forum channel, as
+    /// a post titled `title` (1 to [`MAX_TITLE`] characters, which a
+    /// forum post needs and nothing else may have).
+    pub fn send_placed(
+        &mut self,
+        channel: Id,
+        thread: Option<ThreadRef>,
+        title: &str,
+        text: &str,
+        attachments: Vec<pb::Attachment>,
+        now_ms: u64,
+    ) {
         self.set_time(now_ms);
+        let title = title.trim();
+        let forum_post = thread.is_none() && self.is_forum(channel);
+        if forum_post && (title.is_empty() || title.chars().count() > MAX_TITLE) {
+            return self.fail(
+                Some(channel),
+                format!("Give the post a title of up to {MAX_TITLE} characters."),
+            );
+        }
+        if !forum_post && !title.is_empty() {
+            return self.fail(Some(channel), "Only forum posts have titles.");
+        }
         if attachments.len() > MAX_ATTACHMENTS {
             return self.fail(Some(channel), "Send up to 10 files at once.");
         }
@@ -2015,9 +2115,111 @@ impl Engine {
             .entry(channel)
             .or_default()
             .outbox
-            .push_back(Outgoing::Text(Queued::new(text.to_owned(), attachments)));
+            .push_back(Outgoing::Text(Queued::placed(
+                text.to_owned(),
+                attachments,
+                thread,
+                title.to_owned(),
+            )));
         self.sync_channel(channel);
         self.pump();
+    }
+
+    /// Whether `channel` is a forum channel, by the log as replayed so far.
+    pub fn is_forum(&self, channel: Id) -> bool {
+        self.community
+            .as_ref()
+            .and_then(|c| c.channels.get(&channel))
+            .is_some_and(|ch| ch.forum)
+    }
+
+    /// Replaces `channel`'s pin list with `pins`, newest pin first (at most
+    /// [`MAX_PINS`]); answered by [`Event::Pins`] once the server takes it.
+    /// Needs Manage Messages there, else [`Event::Failed`].
+    pub fn set_pins(&mut self, channel: Id, pins: Vec<ThreadRef>, now_ms: u64) {
+        self.set_time(now_ms);
+        let me = self.identity();
+        let may = self.community.as_ref().is_some_and(|c| {
+            c.channel_permissions(&me, channel, self.now)
+                .contains(Permissions::MANAGE_MESSAGES)
+        });
+        if !self.text_channels().iter().any(|(id, _)| *id == channel) || !may {
+            return self.fail(Some(channel), "You can't change the pins here.");
+        }
+        if pins.len() > MAX_PINS {
+            return self.fail(
+                Some(channel),
+                format!("A channel holds at most {MAX_PINS} pins. Unpin one first."),
+            );
+        }
+        if self.is_reading() {
+            return self.fail(Some(channel), READING);
+        }
+        let content = pb::Content {
+            kind: Some(pb::content::Kind::Pins(pb::PinList {
+                messages: pins
+                    .iter()
+                    .map(|p| pb::PinnedMessage {
+                        id: p.id,
+                        hash: p.hash.to_vec(),
+                    })
+                    .collect(),
+            })),
+        };
+        self.channels
+            .entry(channel)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Pins(content));
+        self.sync_channel(channel);
+        self.pump();
+    }
+
+    /// Fetches the newest page of the thread message `root` of `channel`
+    /// roots; its replies come as [`Event::Message`]s naming the thread.
+    pub fn load_thread(&mut self, channel: Id, root: u64) {
+        self.request(
+            Pending::History { channel },
+            Request::GetHistory(pb::GetHistory {
+                channel,
+                thread: root,
+                limit: HISTORY_PAGE,
+                ..Default::default()
+            }),
+        );
+    }
+
+    /// Fetches messages of `channel` by id, at most 50 (pinned messages
+    /// and thread roots outside the loaded page); each comes as an
+    /// [`Event::Message`], unless already shown.
+    pub fn load_messages(&mut self, channel: Id, ids: Vec<u64>) {
+        let ids: Vec<u64> = ids.into_iter().take(MAX_PINS).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.request(
+            Pending::History { channel },
+            Request::GetHistory(pb::GetHistory {
+                channel,
+                ids,
+                ..Default::default()
+            }),
+        );
+    }
+
+    /// Asks for a page of `channel`'s pin lists before message `before`
+    /// (0 for the newest).
+    fn ask_pins(&mut self, channel: Id, before: u64, page: u8) {
+        self.request(
+            Pending::PinLists { channel, page },
+            Request::GetHistory(pb::GetHistory {
+                channel,
+                before,
+                limit: PIN_PAGE,
+                pins: true,
+                ..Default::default()
+            }),
+        );
     }
 
     /// Asks the server to take an upload of `size` sealed bytes for
@@ -2599,10 +2801,26 @@ impl Engine {
                 s.busy = false;
                 self.sync_slot(slot);
             }
-            (Pending::Send { channel, slot }, Reply::MessageAccepted(a)) => {
+            (
+                Pending::Send {
+                    channel,
+                    slot,
+                    hash,
+                },
+                Reply::MessageAccepted(a),
+            ) => {
                 self.slots.entry(slot).or_default().busy = false;
                 let ch = self.channels.entry(channel).or_default();
-                if let Some(Outgoing::Text(queued)) = ch.outbox.pop_front()
+                let sent = ch.outbox.pop_front();
+                if let Some(Outgoing::Pins(content)) = &sent
+                    && ch.seen.insert(a.id)
+                    && let Some(pb::content::Kind::Pins(list)) = &content.kind
+                {
+                    let me = self.keys.identity.public();
+                    self.pins_seen(channel, a.id, me, list);
+                }
+                let ch = self.channels.entry(channel).or_default();
+                if let Some(Outgoing::Text(queued)) = sent
                     && ch.seen.insert(a.id)
                 {
                     let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
@@ -2627,6 +2845,11 @@ impl Engine {
                         attachments: queued.attachments,
                         profile_key: self.profile_key.clone(),
                         history: false,
+                        thread: queued.thread,
+                        title: queued.title,
+                        hash,
+                        replies: 0,
+                        last_reply_at: 0,
                     }));
                 }
                 self.sync_slot(slot);
@@ -2654,6 +2877,18 @@ impl Engine {
             (Pending::SetWake, Reply::Ok(_)) => {}
             (Pending::History { channel }, Reply::Messages(m)) => {
                 self.history(channel, m.messages);
+            }
+            (Pending::PinLists { channel, page }, Reply::Messages(m)) => {
+                // A full page with none that counts: read further back.
+                let full = m.messages.len() >= PIN_PAGE as usize;
+                let oldest = m.messages.iter().map(|m| m.id).min();
+                if !self.history(channel, m.messages)
+                    && full
+                    && page < PIN_PAGES
+                    && let Some(before) = oldest
+                {
+                    self.ask_pins(channel, before, page + 1);
+                }
             }
             (Pending::KeyringClaim { channel, answer }, Reply::Ok(_)) => {
                 let ch = self.channels.entry(channel).or_default();
@@ -2800,6 +3035,8 @@ impl Engine {
                 }
                 self.fail(Some(channel), e.message);
             }
+            // Pins show again on the next connection.
+            Pending::PinLists { .. } => {}
             Pending::Welcome { slot, rest, .. } => self.try_welcomes(slot, rest),
             Pending::Relay(entry) => self.relay_refused(&entry, code),
             // Asked again on the next connection; a refused attestation is
@@ -2848,7 +3085,7 @@ impl Engine {
                     }
                 }
             }
-            Pending::Send { channel, slot } => {
+            Pending::Send { channel, slot, .. } => {
                 let s = self.slots.entry(slot).or_default();
                 s.busy = false;
                 match code {
@@ -2860,9 +3097,18 @@ impl Engine {
                     }
                     _ => {
                         let ch = self.channels.entry(channel).or_default();
-                        if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                            self.give_up_files(&text);
-                            self.fail(Some(channel), e.message);
+                        match ch.outbox.front() {
+                            Some(Outgoing::Text(_)) => {
+                                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                                    self.give_up_files(&text);
+                                }
+                                self.fail(Some(channel), e.message);
+                            }
+                            Some(Outgoing::Pins(_)) => {
+                                ch.outbox.pop_front();
+                                self.fail(Some(channel), e.message);
+                            }
+                            _ => {}
                         }
                         self.sync_slot(slot);
                     }
@@ -4706,6 +4952,7 @@ impl Engine {
                         limit: HISTORY_PAGE,
                     }),
                 );
+                self.ask_pins(channel, 0, 1);
             }
             let early = std::mem::take(&mut self.channels.entry(channel).or_default().early);
             for m in early {
@@ -4858,13 +5105,18 @@ impl Engine {
             return Ok(());
         }
         let control = matches!(next, Outgoing::Control(_));
+        let pins = matches!(next, Outgoing::Pins(_));
+        let thread = match next {
+            Outgoing::Text(text) => text.thread.map_or(0, |t| t.id),
+            _ => 0,
+        };
         let (content, send_id) = match next {
             Outgoing::Text(text) => (
                 pb::Content {
                     kind: Some(pb::content::Kind::Text(pb::Text {
-                        thread: 0,
-                        thread_hash: vec![],
-                        title: String::new(),
+                        thread,
+                        thread_hash: text.thread.map_or_else(Vec::new, |t| t.hash.to_vec()),
+                        title: text.title.clone(),
                         body: text.body.clone(),
                         reply_to: vec![],
                         attachments: text.attachments.clone(),
@@ -4873,11 +5125,11 @@ impl Engine {
                 },
                 text.send_id.to_vec(),
             ),
-            Outgoing::Control(content) => (content.clone(), vec![]),
+            Outgoing::Control(content) | Outgoing::Pins(content) => (content.clone(), vec![]),
         };
         let attachments = match next {
             Outgoing::Text(text) => text.attachments.iter().map(|a| a.blob.clone()).collect(),
-            Outgoing::Control(_) => vec![],
+            Outgoing::Control(_) | Outgoing::Pins(_) => vec![],
         };
         let wake_hints = match next {
             Outgoing::Text(text) => mentions::wake_hints(&text.body),
@@ -4898,11 +5150,16 @@ impl Engine {
             Err(e) => return Err(e.into()),
         };
         let epoch = group.channel_epoch(channel).expect("checked above");
+        let hash = comvoip_core::encryption::envelope_hash(&envelope);
         self.request(
-            Pending::Send { channel, slot },
+            Pending::Send {
+                channel,
+                slot,
+                hash,
+            },
             Request::SendMessage(pb::SendMessage {
-                pins: false,
-                thread: 0,
+                pins,
+                thread,
                 channel,
                 epoch,
                 envelope,
@@ -5087,19 +5344,8 @@ impl Engine {
                 }
                 if m.control {
                     self.control_content(channel, m.id, m.server_time, opened, newest);
-                } else if let Some((text, attachments, profile_key)) = text_of(&opened.content) {
-                    self.events.push(Event::Message(Message {
-                        channel,
-                        id: m.id,
-                        sender: opened.identity,
-                        device: opened.device,
-                        sent_at: opened.sent_at,
-                        server_time: m.server_time,
-                        text,
-                        attachments,
-                        profile_key,
-                        history: false,
-                    }));
+                } else if let Some(message) = self.opened_content(&m, &opened, false) {
+                    self.events.push(Event::Message(message));
                 }
             }
             Err(true) if wait => {
@@ -5188,6 +5434,8 @@ impl Engine {
                                 limit: HISTORY_PAGE,
                             }),
                         );
+                        // Pin lists sealed before this device's keys open now too.
+                        self.ask_pins(channel, 0, 1);
                     }
                 }
             }
@@ -5195,7 +5443,10 @@ impl Engine {
         }
     }
 
-    fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) {
+    /// Opens a page of `channel`'s history (any thread, pin lists or ids
+    /// asked for) and shows what it holds. True when a pin list in it
+    /// counted.
+    fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> bool {
         let me = self.identity();
         let may_read_history = self
             .current_readers(channel)
@@ -5205,10 +5456,11 @@ impl Engine {
             .and_then(|slot| self.slots.get(&slot))
             .and_then(|s| s.group.as_ref())
         else {
-            return;
+            return false;
         };
         let ch = self.channels.entry(channel).or_default();
-        let mut opened = Vec::new();
+        // Opened texts and pin lists, shown once the page is read.
+        let mut pages = Vec::new();
         // Some text was sealed before this device's oldest key, so only
         // another member's keyring opens it.
         let mut missing_older = false;
@@ -5262,23 +5514,17 @@ impl Engine {
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
-            if let Some((text, attachments, profile_key)) = text_of(&o.content) {
-                opened.push(Message {
-                    channel,
-                    id: m.id,
-                    sender: o.identity,
-                    device: o.device,
-                    sent_at: o.sent_at,
-                    server_time: m.server_time,
-                    text,
-                    attachments,
-                    profile_key,
-                    history: true,
-                });
+            pages.push((m, o));
+        }
+        pages.sort_by_key(|(m, _)| m.id);
+        let mut pins_counted = false;
+        for (m, o) in pages {
+            if let Some(pb::content::Kind::Pins(list)) = &o.content.kind {
+                pins_counted |= self.pins_seen(channel, m.id, o.identity, list);
+            } else if let Some(message) = self.opened_content(&m, &o, true) {
+                self.events.push(Event::Message(message));
             }
         }
-        opened.sort_by_key(|m| m.id);
-        self.events.extend(opened.into_iter().map(Event::Message));
         for (id, device, gossip, server_time) in heads {
             self.heard(channel, id, device, gossip, server_time);
         }
@@ -5292,7 +5538,7 @@ impl Engine {
             .and_then(|slot| self.slots.get(&slot))
             .and_then(|s| s.group.as_ref())
         else {
-            return;
+            return pins_counted;
         };
         let ch = self.channels.entry(channel).or_default();
         if missing_older && may_read_history && !ch.asked_keyring {
@@ -5306,6 +5552,103 @@ impl Engine {
             ch.outbox.push_back(Outgoing::Control(request));
             self.sync_channel(channel);
         }
+        pins_counted
+    }
+
+    /// What an opened, non-control message shows: a text, placed by its
+    /// sealed thread, or nothing. A pin list is taken in as one; any
+    /// other content shows nothing.
+    fn opened_content(
+        &mut self,
+        m: &pb::StoredMessage,
+        o: &Opened,
+        history: bool,
+    ) -> Option<Message> {
+        let t = match &o.content.kind {
+            Some(pb::content::Kind::Text(t)) => t,
+            Some(pb::content::Kind::Pins(list)) => {
+                self.pins_seen(m.channel, m.id, o.identity, list);
+                return None;
+            }
+            _ => return None,
+        };
+        let thread = match t.thread {
+            0 => None,
+            // A reference without its root's hash can be shown under no
+            // root.
+            id => Some(ThreadRef {
+                id,
+                hash: t.thread_hash.as_slice().try_into().ok()?,
+            }),
+        };
+        let forum = self
+            .community
+            .as_ref()
+            .and_then(|c| c.channels.get(&m.channel))
+            .is_some_and(|ch| ch.forum);
+        let title = if forum && thread.is_none() {
+            t.title.chars().take(MAX_TITLE).collect()
+        } else {
+            String::new()
+        };
+        Some(Message {
+            channel: m.channel,
+            id: m.id,
+            sender: o.identity,
+            device: o.device,
+            sent_at: o.sent_at,
+            server_time: m.server_time,
+            text: t.body.clone(),
+            attachments: t.attachments.clone(),
+            // Anything but a key's length is dropped here, once.
+            profile_key: if t.profile_key.len() == 32 {
+                t.profile_key.clone()
+            } else {
+                Vec::new()
+            },
+            history,
+            thread,
+            title,
+            hash: o.id,
+            replies: m.replies,
+            last_reply_at: m.last_reply_at,
+        })
+    }
+
+    /// Takes in pin list `id` from `sender`: shown when its sender may
+    /// manage messages in the channel by the log as replayed now, it is
+    /// well formed, and it is newer than the list shown. True when it
+    /// counted (shown, or older than the one shown).
+    fn pins_seen(&mut self, channel: Id, id: u64, sender: PublicKey, list: &pb::PinList) -> bool {
+        let may = self.community.as_ref().is_some_and(|c| {
+            c.channel_permissions(&sender, channel, self.now)
+                .contains(Permissions::MANAGE_MESSAGES)
+        });
+        let pins: Option<Vec<ThreadRef>> = list
+            .messages
+            .iter()
+            .map(|p| {
+                Some(ThreadRef {
+                    id: p.id,
+                    hash: p.hash.as_slice().try_into().ok()?,
+                })
+            })
+            .collect();
+        let (true, Some(pins)) = (may && list.messages.len() <= MAX_PINS, pins) else {
+            return false;
+        };
+        let ch = self.channels.entry(channel).or_default();
+        if ch.pins.as_ref().is_some_and(|(shown, _)| *shown >= id) {
+            return true;
+        }
+        ch.pins = Some((id, pins.clone()));
+        self.events.push(Event::Pins {
+            channel,
+            pins,
+            by: sender,
+            id,
+        });
+        true
     }
 }
 
@@ -5314,23 +5657,6 @@ fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
         early.remove(0);
     }
     early.push(m);
-}
-
-/// A text's body and files.
-fn text_of(content: &pb::Content) -> Option<(String, Vec<pb::Attachment>, Vec<u8>)> {
-    match &content.kind {
-        Some(pb::content::Kind::Text(t)) => Some((
-            t.body.clone(),
-            t.attachments.clone(),
-            // Anything but a key's length is dropped here, once.
-            if t.profile_key.len() == 32 {
-                t.profile_key.clone()
-            } else {
-                Vec::new()
-            },
-        )),
-        _ => None,
-    }
 }
 
 fn open_change(entry: &Signed) -> Option<Change> {
@@ -6089,7 +6415,7 @@ mod tests {
             .iter()
             .map(|o| match o {
                 Outgoing::Text(t) => (t.body.clone(), t.send_id),
-                Outgoing::Control(_) => panic!("a control message was kept"),
+                Outgoing::Control(_) | Outgoing::Pins(_) => panic!("a control message was kept"),
             })
             .collect();
         assert_eq!(kept, texts.map(|t| (t.body, t.send_id)).to_vec());
@@ -6107,7 +6433,7 @@ mod tests {
             .iter()
             .filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t),
-                Outgoing::Control(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) => None,
             })
             .collect();
         assert_eq!(
@@ -6278,7 +6604,7 @@ mod tests {
             .iter()
             .filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.body.as_str()),
-                Outgoing::Control(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) => None,
             })
             .collect();
         assert_eq!(resent, ["dropped"]);
@@ -6409,7 +6735,7 @@ mod tests {
             .iter()
             .filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.body.as_str()),
-                Outgoing::Control(_) => None,
+                Outgoing::Control(_) | Outgoing::Pins(_) => None,
             })
             .collect();
         assert_eq!(resent, ["written at b"]);
@@ -6589,6 +6915,7 @@ mod tests {
             Pending::Send {
                 channel: 1,
                 slot: 1,
+                hash: [0; 32],
             },
             Request::GetHead(pb::GetHead {}),
         );

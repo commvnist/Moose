@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use comvoip_client::{Engine, Event, Intent, Keys, Message as Text, Notice, Trust};
+use comvoip_client::{Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -119,6 +119,9 @@ struct Double {
     /// The texts and log entries the home relays from the hub arrive
     /// altered, as a home that tampers with them would pass them on.
     alter_relayed: bool,
+    /// Sends and history requests lose their thread, pin-list and id
+    /// fields on the way, as a server from before them ignores them.
+    no_thread_index: bool,
 }
 
 impl Double {
@@ -288,8 +291,18 @@ impl Peer {
     }
 
     async fn send_frames(&mut self, frames: Vec<Vec<u8>>) {
-        for frame in frames {
-            let decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+        for mut frame in frames {
+            let mut decoded = pb::ClientFrame::decode(frame.as_slice()).unwrap();
+            if self.double.no_thread_index {
+                match &mut decoded.request {
+                    Some(Request::SendMessage(m)) => (m.thread, m.pins) = (0, false),
+                    Some(Request::GetHistory(h)) => {
+                        (h.thread, h.pins, h.ids) = (0, false, vec![]);
+                    }
+                    _ => {}
+                }
+                frame = decoded.encode_to_vec();
+            }
             let refuse = |code: ErrorCode| pb::ServerFrame {
                 frame: Some(Frame::Response(pb::Response {
                     request_id: decoded.request_id,
@@ -5482,4 +5495,192 @@ async fn round_trips_favouring_another_server_for_a_day_move_the_conversation_th
         panic!("the last entry is {entry:?}");
     };
     assert_eq!(m.reason, pb::MoveReason::Placement as i32);
+}
+
+// -- Threads, pins and forums -------------------------------------------------
+
+fn root_of(m: &Text) -> ThreadRef {
+    ThreadRef {
+        id: m.id,
+        hash: m.hash,
+    }
+}
+
+impl Peer {
+    async fn pins(&mut self, channel: u64, want: &[ThreadRef]) {
+        self.until(
+            |e| matches!(e, Event::Pins { channel: c, pins, .. } if *c == channel && pins == want),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn thread_replies_pins_and_forum_posts_reach_members_as_sealed() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    owner_peer.engine.send_text(general, "root", now_ms());
+    let (_, root) = tokio::join!(
+        owner_peer.text(general, "root"),
+        alice_peer.text(general, "root")
+    );
+    let root = root_of(&root);
+
+    // Alice replies in the thread; both see it placed there.
+    alice_peer
+        .engine
+        .send_placed(general, Some(root), "", "in thread", vec![], now_ms());
+    let (mine, theirs) = tokio::join!(
+        alice_peer.text(general, "in thread"),
+        owner_peer.text(general, "in thread")
+    );
+    assert_eq!((mine.thread, theirs.thread), (Some(root), Some(root)));
+    assert_eq!(mine.hash, theirs.hash);
+
+    // The owner pins the root; Alice, who may not manage messages, can't.
+    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    let pinned = [root];
+    tokio::join!(
+        owner_peer.pins(general, &pinned),
+        alice_peer.pins(general, &pinned)
+    );
+    alice_peer.engine.set_pins(general, vec![], now_ms());
+    alice_peer
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == general))
+        .await;
+
+    // Bob, joining later, finds the pins and the reply count, and the
+    // reply in the thread once he opens it.
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let listed = alongside(&mut owner_peer, bob_peer.text(general, "root")).await;
+    assert_eq!((listed.replies, listed.thread), (1, None));
+    alongside(&mut owner_peer, bob_peer.pins(general, &[root])).await;
+    assert!(
+        !bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "in thread")),
+        "a reply stays out of the channel's own history"
+    );
+    bob_peer.engine.load_thread(general, root.id);
+    let reply = alongside(&mut owner_peer, bob_peer.text(general, "in thread")).await;
+    assert_eq!(reply.thread, Some(root));
+
+    // A forum: its top-level posts need a title, which nothing else may
+    // carry.
+    assert!(owner_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "ideas".into(),
+            forum: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let forum = owner_peer
+        .until(|e| matches!(e, Event::ChannelReady { channel } if *channel != general))
+        .await;
+    let Event::ChannelReady { channel: forum } = forum else {
+        unreachable!()
+    };
+    assert!(owner_peer.engine.is_forum(forum));
+    alongside(&mut owner_peer, alice_peer.ready(forum)).await;
+    for (channel, title, why) in [
+        (forum, "", "a post without a title"),
+        (general, "Title", "a title outside a forum"),
+    ] {
+        owner_peer
+            .engine
+            .send_placed(channel, None, title, "body", vec![], now_ms());
+        owner_peer
+            .until(|e| matches!(e, Event::Failed { channel: Some(c), .. } if *c == channel))
+            .await;
+        let _ = why;
+    }
+    owner_peer
+        .engine
+        .send_placed(forum, None, "Dark mode", "please", vec![], now_ms());
+    let post = alongside(&mut owner_peer, alice_peer.text(forum, "please")).await;
+    assert_eq!(post.title, "Dark mode");
+}
+
+#[tokio::test]
+async fn a_server_without_the_thread_index_still_shows_replies_in_their_thread_and_the_pins() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    owner_peer.double.no_thread_index = true;
+    owner_peer.engine.send_text(general, "root", now_ms());
+    let root = root_of(&owner_peer.text(general, "root").await);
+    owner_peer
+        .engine
+        .send_placed(general, Some(root), "", "reply", vec![], now_ms());
+    owner_peer.text(general, "reply").await;
+    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    owner_peer.pins(general, &[root]).await;
+
+    // Listed in the channel by such a server, the reply still names its
+    // thread, and the pin list is found among the channel's messages.
+    let bob = Person::new();
+    let keys = keys_for(&bob, &bob.device, bob.document(1, vec![]));
+    let mut bob_peer = Peer::connect_with(
+        &server,
+        keys,
+        joining(),
+        Double {
+            no_thread_index: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let reply = alongside(&mut owner_peer, bob_peer.text(general, "reply")).await;
+    assert_eq!(reply.thread, Some(root));
+    alongside(&mut owner_peer, bob_peer.pins(general, &[root])).await;
+}
+
+#[tokio::test]
+async fn a_pin_list_counts_only_while_its_sender_may_manage_messages() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let alice = Person::new();
+    let mut alice_peer = Peer::of(&server, &alice, joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    owner_peer.engine.send_text(general, "pinned", now_ms());
+    let root = root_of(&owner_peer.text(general, "pinned").await);
+    owner_peer.engine.set_pins(general, vec![root], now_ms());
+    owner_peer.pins(general, &[root]).await;
+
+    // Alice, made a moderator of the channel, clears the pins.
+    let overwrite = |allow: u64| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(general)),
+            subject: Some(pb::set_overwrite::Subject::Member(alice.id().to_vec())),
+            allow,
+            deny: 0,
+        })
+    };
+    let manage = comvoip_core::permissions::Permissions::MANAGE_MESSAGES.0;
+    assert!(owner_peer.engine.change(overwrite(manage), now_ms()));
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    alongside(&mut owner_peer, alice_peer.run_for(Duration::from_secs(1))).await;
+    alice_peer.engine.set_pins(general, vec![], now_ms());
+    alongside(&mut owner_peer, alice_peer.pins(general, &[])).await;
+
+    // Once she may no longer, her list no longer counts: a member reading
+    // the pins anew finds the owner's.
+    assert!(owner_peer.engine.change(overwrite(0), now_ms()));
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    alongside(&mut owner_peer, bob_peer.pins(general, &[root])).await;
+    alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(1))).await;
+    assert!(
+        !bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Pins { pins, .. } if pins.is_empty())),
+        "a list from a sender who may no longer manage messages is not shown"
+    );
 }

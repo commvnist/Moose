@@ -1212,6 +1212,29 @@ impl Session {
         attachments: &str,
         now_ms: f64,
     ) -> Result<(), JsError> {
+        self.send_placed(channel, "", "", text, attachments, now_ms)
+    }
+
+    /// As send_message, placed: `thread` is `""` for none, else the JSON
+    /// `{id, hash}` (hash base64url) of the thread's root as its message
+    /// event gave them; `title` is a forum post's title, else `""`.
+    pub fn send_placed(
+        &mut self,
+        channel: f64,
+        thread: &str,
+        title: &str,
+        text: &str,
+        attachments: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let thread = if thread.is_empty() {
+            None
+        } else {
+            Some(thread_ref(
+                &serde_json::from_str(thread)
+                    .map_err(|_| JsError::new("a thread is JSON {id, hash}"))?,
+            )?)
+        };
         let list: Vec<Value> = serde_json::from_str(attachments)
             .map_err(|_| JsError::new("attachments are a JSON array"))?;
         let field = |a: &Value, name: &str| -> Result<Vec<u8>, JsError> {
@@ -1233,7 +1256,31 @@ impl Session {
             });
         }
         self.engine
-            .send_message(channel as Id, text, parsed, now_ms as u64);
+            .send_placed(channel as Id, thread, title, text, parsed, now_ms as u64);
+        Ok(())
+    }
+
+    /// Replaces a channel's pins: `pins` is a JSON array of `{id, hash}`
+    /// (hash base64url), newest pin first; answered by a pins event.
+    pub fn set_pins(&mut self, channel: f64, pins: &str, now_ms: f64) -> Result<(), JsError> {
+        let list: Vec<Value> =
+            serde_json::from_str(pins).map_err(|_| JsError::new("pins are a JSON array"))?;
+        let pins = list.iter().map(thread_ref).collect::<Result<Vec<_>, _>>()?;
+        self.engine.set_pins(channel as Id, pins, now_ms as u64);
+        Ok(())
+    }
+
+    /// Fetches the newest page of the thread `root` roots in `channel`.
+    pub fn load_thread(&mut self, channel: f64, root: f64) {
+        self.engine.load_thread(channel as Id, root as u64);
+    }
+
+    /// Fetches messages of `channel` by id: `ids` is a JSON array of
+    /// numbers, at most 50 used.
+    pub fn load_messages(&mut self, channel: f64, ids: &str) -> Result<(), JsError> {
+        let ids: Vec<u64> =
+            serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON array"))?;
+        self.engine.load_messages(channel as Id, ids);
         Ok(())
     }
 
@@ -1443,6 +1490,7 @@ impl Session {
                             comvoip_core::community::ChannelKind::Text => "text",
                             comvoip_core::community::ChannelKind::Voice => "voice",
                         },
+                        "forum": ch.forum,
                         "category": ch.category,
                         "position": ch.position,
                         "canView": p.contains(Permissions::VIEW_CHANNEL),
@@ -1589,6 +1637,23 @@ fn event_json(event: &Event) -> Value {
             })).collect::<Vec<_>>(),
             "profileKey": (!m.profile_key.is_empty()).then(|| b64(&m.profile_key)),
             "history": m.history,
+            "thread": m.thread.map(|t| thread_json(&t)),
+            "title": m.title,
+            "hash": b64(&m.hash),
+            "replies": m.replies,
+            "lastReplyAt": m.last_reply_at,
+        }),
+        Event::Pins {
+            channel,
+            pins,
+            by,
+            id,
+        } => json!({
+            "type": "pins",
+            "channel": channel,
+            "pins": pins.iter().map(thread_json).collect::<Vec<_>>(),
+            "by": hex(by),
+            "id": id,
         }),
         Event::UploadReady {
             handle,
@@ -1848,4 +1913,21 @@ pub fn lock_pin_secret(
     comvoip_core::device_lock::pin_secret(pin.as_bytes(), salt, memory_kib, passes, lanes)
         .map(|s| s.to_vec())
         .map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// A message reference as JSON: `{id, hash}`, hash base64url.
+fn thread_json(t: &comvoip_client::ThreadRef) -> Value {
+    json!({"id": t.id, "hash": b64(&t.hash)})
+}
+
+/// Reads `{id, hash}` (hash base64url, 32 bytes).
+fn thread_ref(v: &Value) -> Result<comvoip_client::ThreadRef, JsError> {
+    let id = v["id"]
+        .as_u64()
+        .filter(|&id| id != 0)
+        .ok_or_else(|| JsError::new("a message reference lacks its id"))?;
+    let hash = unb64(v["hash"].as_str().unwrap_or_default())?
+        .try_into()
+        .map_err(|_| JsError::new("a message reference's hash is 32 bytes"))?;
+    Ok(comvoip_client::ThreadRef { id, hash })
 }

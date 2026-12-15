@@ -1704,7 +1704,7 @@ impl Group {
     /// Opens a stored message sealed at any epoch this device holds the key
     /// of, as history.
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
-        let id: [u8; 32] = Sha256::digest(envelope).into();
+        let id = envelope_hash(envelope);
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
         let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
             .map(u64::from_be_bytes)
@@ -2188,6 +2188,13 @@ fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
     hk.expand(&info, &mut key)
         .expect("32 bytes is within HKDF-SHA-256's output");
     key
+}
+
+/// The SHA-256 of an envelope's bytes as stored: what a thread's
+/// replies and a pin list name a message by, beside its server id, so a
+/// server answering the id with another envelope is caught.
+pub fn envelope_hash(envelope: &[u8]) -> [u8; 32] {
+    Sha256::digest(envelope).into()
 }
 
 fn envelope_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
