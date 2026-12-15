@@ -31,6 +31,27 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   the system shows badges. Messages that arrived while the device was
   offline count too, and are now fetched as soon as it reconnects.
 
+- **Replies, reactions and edits.** Hover a message to react with an
+  emoji, reply to it (the reply quotes it, and selecting the quote jumps
+  there), or edit your own (the up arrow edits your newest one). Edited
+  messages say so. Each is an encrypted message of its own: the server
+  can't read it, and can't move it onto another message, because it names
+  its message by a reference only that message's sender could have
+  sealed. Only a message's sender can edit it.
+- **Formatted messages.** Messages show `**bold**`, `*italic*`,
+  `__underline__`, `~~strike~~`, `||spoilers||`, `` `code` ``, code
+  blocks, quotes, lists and headings, and web addresses become links that
+  always show where they lead.
+- **Custom emoji.** Add your own in Settings and write `:name:` to use
+  them. Each is redrawn small on your device and travels, encrypted,
+  inside every message that uses it, so everyone sees it with nothing
+  fetched from anywhere.
+- **Link previews, made by the sender.** The desktop app fetches the
+  links you write (from a session with no cookies, never an address on
+  your own network) and sends the title, description and a small image
+  encrypted with the message, so people reading never fetch the link.
+  Settings turns this off. The website and the Android app can't fetch
+  other sites, so they send links without previews.
 - **Message search, on your device.** The search button above a channel
   or conversation finds the messages your device has kept, by the words
   they start with (letter case and accents don't matter), and the names

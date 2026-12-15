@@ -16,9 +16,7 @@ fn text(body: &str) -> pb::Content {
             thread_hash: vec![],
             title: String::new(),
             body: body.into(),
-            reply_to: vec![],
-            attachments: vec![],
-            profile_key: vec![],
+            ..Default::default()
         })),
     }
 }

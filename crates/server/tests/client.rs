@@ -9,7 +9,9 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use comvoip_client::{Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust};
+use comvoip_client::{
+    Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust, rich,
+};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -686,6 +688,49 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
         alice_peer.text(general, "hello alice")
     );
     assert_eq!(got.1.sender, owner.id());
+    // A reply and a reaction travel sealed like a text, naming the message
+    // by its server id.
+    let replying = pb::Content {
+        kind: Some(pb::content::Kind::Text(pb::Text {
+            body: "replying".into(),
+            reply_to: got.1.id.to_be_bytes().to_vec(),
+            reply_ref: got.1.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    alice_peer.engine.send_content(general, replying, now_ms());
+    let reply = tokio::join!(
+        alice_peer.text(general, "replying"),
+        owner_peer.text(general, "replying")
+    );
+    assert_eq!(reply.1.reply_to, Some(got.1.id));
+    // Both name the message by the same reference, the sender's own echo
+    // and the copy the server stored alike.
+    assert_eq!(reply.1.target_ref, Some(got.0.reference));
+    assert_eq!(got.0.reference, got.1.reference);
+    let thumbs = pb::Content {
+        kind: Some(pb::content::Kind::Reaction(pb::Reaction {
+            target: got.1.id,
+            emoji: "👍".into(),
+            target_ref: got.1.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    alice_peer.engine.send_content(general, thumbs, now_ms());
+    let reacted = rich::Kind::Reaction {
+        target: got.1.id,
+        emoji: "👍".into(),
+        remove: false,
+    };
+    let seen = alongside(
+        &mut alice_peer,
+        owner_peer.until(|e| matches!(e, Event::Message(m) if m.kind == reacted)),
+    )
+    .await;
+    let Event::Message(seen) = seen else {
+        unreachable!()
+    };
+    assert_eq!(seen.sender, alice.id());
     // Sent before she joined, "first" opens with the owner's keyring,
     // which her device asked for, and shows as history.
     let first = alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
