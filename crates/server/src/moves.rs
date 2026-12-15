@@ -71,6 +71,9 @@ const KEPT_SECONDS: i32 = 3600;
 const MOVE_EVERY_DAYS: i32 = 7;
 /// The longest log a conversation copied here may have.
 const MAX_ENTRIES: u64 = 100_000;
+/// The most bytes of log a copier holds while it reads it: at
+/// `COPIES_AT_ONCE` copies, a quarter of a GiB per process.
+const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
 /// The most messages a conversation copied here may have.
 const MAX_MESSAGES: u64 = 1_000_000;
 /// How long a copy may take to complete before its move: the old hub
@@ -692,15 +695,17 @@ pub(crate) async fn read_log(
         return Err(Copying::Invalid("only conversations move".into()));
     }
     let mut entries = vec![founding.clone()];
+    let mut bytes = founding.encoded_len();
     let mut page = first.entries[1..].to_vec();
     loop {
         for signed in &page {
             state.apply(signed).map_err(|e| {
                 Copying::Unreplayable(format!("entry {} doesn't replay: {e}", entries.len()))
             })?;
+            bytes += signed.encoded_len();
             entries.push(signed.clone());
         }
-        if entries.len() as u64 > MAX_ENTRIES {
+        if entries.len() as u64 > MAX_ENTRIES || bytes > MAX_LOG_BYTES {
             return Err(Copying::TooLarge(TOO_LARGE));
         }
         if page.is_empty() {
