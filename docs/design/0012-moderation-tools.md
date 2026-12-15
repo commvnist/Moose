@@ -1,6 +1,6 @@
 # Moderation tools: automod, slow mode, verification levels and reports
 
-- **Status:** in review
+- **Status:** approved (2026-12-15, under the owner's delegation; plan review passed)
 - **Owner:** the moderation tools branch
 - **Approvers:** Nick (project owner; on 2026-12-15 delegated every open choice to the recommended answer and pre-approved merging, releasing and deploying this work)
 - **Changes:** 2026-12-15 first draft. Same day, revised: no new kind of log entry (older apps and servers refuse an entry kind they don't know), so automod rules ride on `SetCommunity` and approval on `Timeout`; reports carry the server's record of the named message's sender device and epoch, so a reporter can't pair one message's text with another's id; the server keeps no record of who filed a report; the link rule, term limits, copy cap and demoted moderators are defined. Same day, revised again: the new limits are checked when an entry is submitted, never on replay, which skips a new field that breaks them, so a log a 0.2.0 server stored replays everywhere; a report names its message inside the sealed body, which the moderator's device checks; the Wait level counts from when the server stored the join, so a join another member relays can't be backdated.
