@@ -4682,7 +4682,7 @@ function joinIntent(secret: string) {
 
 /// What admits an account named `name` here: a move's proof is signed
 /// for that name.
-async function admissionBody(admission: Admission, name: string) {
+function admissionBody(admission: Admission, name: string) {
   if ("move" in admission) {
     const handover = movingHandover();
     const time = Math.floor(Date.now() / 1000);
@@ -4697,11 +4697,11 @@ async function admissionBody(admission: Admission, name: string) {
   if ("open" in admission) return { open: true };
   return "claimToken" in admission
     ? { claim_token: admission.claimToken }
-    : { invite_code_hash: await inviteCodeHash(splitInvite(admission.inviteCode).code) };
+    : { invite_code: splitInvite(admission.inviteCode).code };
 }
 
-/// The hash a server knows an invite by, sent in place of its code, so the
-/// server never learns a code it could prove in a Join of its own.
+/// The hash a server knows an invite by, sent in place of its code for the
+/// invite page's preview, so opening a link tells the server no code.
 async function inviteCodeHash(code: string): Promise<string> {
   return b64(new Uint8Array(await crypto.subtle.digest("SHA-256", unb64(code) as BufferSource)));
 }
@@ -5494,11 +5494,11 @@ async function serve(request: Request): Promise<unknown> {
     case "passkeyStart": {
       const admission = request.admission;
       const displayName = "move" in admission ? info(movingHandover().document).displayName : request.displayName;
-      const [name, started] = await withFreeName(baseName(admission, displayName), async (name) =>
+      const [name, started] = await withFreeName(baseName(admission, displayName), (name) =>
         api<{ ceremony: string; options: unknown }>("/v1/account/passkey/register/start", {
           name,
           display_name: displayName,
-          ...(await admissionBody(admission, name)),
+          ...admissionBody(admission, name),
         }),
       );
       passkeyCeremony = {
@@ -5532,11 +5532,11 @@ async function serve(request: Request): Promise<unknown> {
       const registration = new PasswordRegistration(request.password);
       try {
         const admission = request.admission;
-        const [name, started] = await withFreeName(baseName(admission, request.displayName), async (name) =>
+        const [name, started] = await withFreeName(baseName(admission, request.displayName), (name) =>
           api<{ ceremony: string; response: string }>("/v1/account/password/register/start", {
             name,
             request: registration.request,
-            ...(await admissionBody(admission, name)),
+            ...admissionBody(admission, name),
           }),
         );
         const finished = JSON.parse(registration.finish(request.password, started.response)) as {

@@ -246,10 +246,6 @@ pub(crate) fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
 pub struct Admission {
     #[serde(default)]
     pub invite_code: Option<String>,
-    /// The invite's code hash in place of its code, so this server never
-    /// learns a code that would let it join.
-    #[serde(default)]
-    pub invite_code_hash: Option<String>,
     #[serde(default)]
     pub claim_token: Option<String>,
     #[serde(default)]
@@ -659,11 +655,9 @@ async fn admit(
     {
         return Ok(Admitted::Claim);
     }
-    if let Some(code_hash) = named_invite(
-        admission.invite_code.as_deref(),
-        admission.invite_code_hash.as_deref(),
-    )? {
-        let code_hash = code_hash.to_vec();
+    // The code itself, never its hash, which every reader of the log holds.
+    if let Some(code) = &admission.invite_code {
+        let code_hash = invite_code_hash(&decode_b64(code)?).to_vec();
         return match app
             .community
             .invite_max_uses(&code_hash, now_seconds())

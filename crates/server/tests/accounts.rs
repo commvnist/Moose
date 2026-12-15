@@ -2981,7 +2981,7 @@ async fn open_sign_up_makes_accounts_without_an_invite_only_where_turned_on() {
 }
 
 #[tokio::test]
-async fn an_invite_named_by_its_code_hash_shows_its_community_and_makes_an_account() {
+async fn an_invite_named_by_its_code_hash_shows_its_community_but_makes_no_account() {
     let (server, _owner, _client) = founded_with_invite(b"hashed code", 1).await;
     let http = Http::new(&server);
     let hash = B64.encode(invite_code_hash(b"hashed code"));
@@ -2998,10 +2998,11 @@ async fn an_invite_named_by_its_code_hash_shows_its_community_and_makes_an_accou
         .await;
     assert_eq!(short.status, 400, "{:?}", short.body);
 
-    let admission = json!({ "invite_code_hash": hash });
-    let made = password_register(&http, "bob", "pw", &Person::new(), admission.clone()).await;
+    // Every reader of the log holds the hash, so it admits no one.
+    let by_hash = json!({ "invite_code_hash": hash });
+    let refused = password_register(&http, "bob", "pw", &Person::new(), by_hash).await;
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+    let by_code = json!({ "invite_code": B64.encode(b"hashed code") });
+    let made = password_register(&http, "bob", "pw", &Person::new(), by_code).await;
     assert_eq!(made.status, 200, "{:?}", made.body);
-    // Its one use is spent, by hash as by code.
-    let again = password_register(&http, "carol", "pw", &Person::new(), admission).await;
-    assert_eq!((again.status, again.code()), (403, "NOT_PERMITTED"));
 }
