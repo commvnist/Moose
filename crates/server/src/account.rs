@@ -20,7 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_core::account::Suite;
 use comvoip_core::address;
-use comvoip_core::community::invite_code_hash;
+use comvoip_core::community::{Hash, invite_code_hash};
 use comvoip_core::identity::{self, IdentityError, KnownIdentity};
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message;
@@ -240,6 +240,10 @@ pub(crate) fn decode_b64(text: &str) -> Result<Vec<u8>, Failure> {
 pub struct Admission {
     #[serde(default)]
     pub invite_code: Option<String>,
+    /// The invite's code hash in place of its code, so this server never
+    /// learns a code that would let it join.
+    #[serde(default)]
+    pub invite_code_hash: Option<String>,
     #[serde(default)]
     pub claim_token: Option<String>,
     #[serde(default)]
@@ -407,9 +411,27 @@ pub struct Conflict {
     pub current: Option<VaultItem>,
 }
 
+/// An invite, named by its code or, so this server never learns the code,
+/// by the code's hash; one of the two.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct InviteCode {
-    pub invite_code: String,
+    #[serde(default)]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub invite_code_hash: Option<String>,
+}
+
+/// The code hash an invite is named by: `hash` (unpadded base64url of 32
+/// bytes) when given, else the SHA-256 of `code`; `None` with neither.
+fn named_invite(code: Option<&str>, hash: Option<&str>) -> Result<Option<Hash>, Failure> {
+    match (hash, code) {
+        (Some(hash), _) => decode_b64(hash)?
+            .try_into()
+            .map(Some)
+            .map_err(|_| Failure::malformed()),
+        (None, Some(code)) => Ok(Some(invite_code_hash(&decode_b64(code)?))),
+        (None, None) => Ok(None),
+    }
 }
 
 /// What an invite page shows before anyone signs up.
@@ -631,8 +653,11 @@ async fn admit(
     {
         return Ok(Admitted::Claim);
     }
-    if let Some(code) = &admission.invite_code {
-        let code_hash = invite_code_hash(&decode_b64(code)?).to_vec();
+    if let Some(code_hash) = named_invite(
+        admission.invite_code.as_deref(),
+        admission.invite_code_hash.as_deref(),
+    )? {
+        let code_hash = code_hash.to_vec();
         return match app
             .community
             .invite_max_uses(&code_hash, now_seconds())
@@ -1375,7 +1400,11 @@ pub async fn invite_preview(
     Json(body): Json<InviteCode>,
 ) -> Result<Json<InvitePreview>, Failure> {
     limit(&app, peer, &headers)?;
-    let code_hash = invite_code_hash(&decode_b64(&body.invite_code)?);
+    let code_hash = named_invite(
+        body.invite_code.as_deref(),
+        body.invite_code_hash.as_deref(),
+    )?
+    .ok_or_else(Failure::malformed)?;
     match app
         .community
         .preview_invite(&code_hash, now_seconds())
