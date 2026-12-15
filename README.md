@@ -213,8 +213,10 @@ needs root and free ports 80, 443, 7881 and UDP 7882.
   your home server's web app. The desktop and Android apps carry their own
   copy of the app and never load code from a server.
 - **What servers see.** A server sees membership, timing, message and file
-  sizes, and the IP addresses of the devices that connect to it. LiveKit
-  sees who is in which call.
+  sizes, and the IP addresses of the devices that connect to it. It also
+  sees which messages share a thread and how many replies each has, and
+  when a pin list changes and who sent it, though not which messages it
+  pins. LiveKit sees who is in which call.
 
 The design and its threat model are in
 [docs/design/0001-architecture-services-and-ux.md](docs/design/0001-architecture-services-and-ux.md),

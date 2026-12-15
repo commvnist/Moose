@@ -103,6 +103,10 @@ message CreateChannel {
   uint64 category = 3; // 0: no category
   string topic = 4;
   int64 position = 5;
+  // A text channel shown as a forum: its top-level messages are posts with
+  // titles, each with its replies as its thread. Fixed at creation;
+  // ignored on voice channels. Apps that predate it show a text channel.
+  bool forum = 50;
 }
 
 message EditChannel {

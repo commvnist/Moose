@@ -46,7 +46,23 @@ message Content {
     EntriesRequest entries_request = 4;
     EntriesDelivery entries_delivery = 5;
     Measurements measurements = 6;
+    PinList pins = 20;
   }
+}
+
+// A channel's whole pin list, newest pin first, at most 50 entries. Sent
+// with SendMessage.pins by a member with Manage Messages; readers take the
+// newest list (by server id) whose sender holds Manage Messages in the
+// channel by the log as they replay it.
+message PinList {
+  repeated PinnedMessage messages = 1;
+}
+
+// A pinned message: its server id, and the SHA-256 of its envelope bytes
+// as stored, so a server answering the id with another envelope is caught.
+message PinnedMessage {
+  uint64 id = 1;
+  bytes hash = 2; // 32 bytes
 }
 
 // A member device's round trips to a conversation's hub and to the
@@ -90,6 +106,15 @@ message Text {
   // profile the sender's home serves, so whoever reads the sender's
   // messages sees their picture, status line and description.
   bytes profile_key = 4;
+  // A forum post's title, 1 to 100 characters, on a forum channel's
+  // top-level messages only; ignored elsewhere.
+  string title = 10;
+  // The thread this message is in: its root's server id, 0 for none, and
+  // the SHA-256 of the root's envelope bytes as stored (32 bytes, set
+  // exactly when `thread` is). Readers place a message by these alone; the
+  // server's index (SendMessage.thread) only lists it.
+  uint64 thread = 11;
+  bytes thread_hash = 12;
 }
 
 // A file sent with a text: where it is, how to fetch it and how to open

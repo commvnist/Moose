@@ -234,6 +234,8 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
             request_id: number + 1,
             space: 0,
             request: Some(Request::SendMessage(pb::SendMessage {
+                pins: false,
+                thread: 0,
                 channel: general,
                 epoch,
                 envelope: envelope(sender as u32, number as u32, sent),

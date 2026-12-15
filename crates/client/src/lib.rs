@@ -4698,6 +4698,9 @@ impl Engine {
                 self.request(
                     Pending::History { channel },
                     Request::GetHistory(pb::GetHistory {
+                        ids: vec![],
+                        pins: false,
+                        thread: 0,
                         channel,
                         before: 0,
                         limit: HISTORY_PAGE,
@@ -4859,6 +4862,9 @@ impl Engine {
             Outgoing::Text(text) => (
                 pb::Content {
                     kind: Some(pb::content::Kind::Text(pb::Text {
+                        thread: 0,
+                        thread_hash: vec![],
+                        title: String::new(),
                         body: text.body.clone(),
                         reply_to: vec![],
                         attachments: text.attachments.clone(),
@@ -4895,6 +4901,8 @@ impl Engine {
         self.request(
             Pending::Send { channel, slot },
             Request::SendMessage(pb::SendMessage {
+                pins: false,
+                thread: 0,
                 channel,
                 epoch,
                 envelope,
@@ -5172,6 +5180,9 @@ impl Engine {
                         self.request(
                             Pending::History { channel },
                             Request::GetHistory(pb::GetHistory {
+                                ids: vec![],
+                                pins: false,
+                                thread: 0,
                                 channel,
                                 before: 0,
                                 limit: HISTORY_PAGE,

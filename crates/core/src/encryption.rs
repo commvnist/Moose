@@ -2345,6 +2345,9 @@ pub fn benchmark(
 fn text_content(body: &str) -> pb::Content {
     pb::Content {
         kind: Some(pb::content::Kind::Text(pb::Text {
+            thread: 0,
+            thread_hash: vec![],
+            title: String::new(),
             body: body.into(),
             reply_to: vec![],
             attachments: vec![],

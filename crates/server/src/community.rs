@@ -1929,13 +1929,12 @@ impl CommunityService {
                 // Ids are the server's message ids, 8 bytes big-endian; any
                 // other id names no message stored here.
                 if let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice()) {
-                    sqlx::query(
-                        "DELETE FROM messages WHERE space = $3 AND channel = $1 AND id = $2",
+                    crate::delivery::delete_message(
+                        &mut tx,
+                        self.sql_space(),
+                        *channel as i64,
+                        u64::from_be_bytes(id) as i64,
                     )
-                    .bind(*channel as i64)
-                    .bind(u64::from_be_bytes(id) as i64)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
                     .await?;
                 }
             }

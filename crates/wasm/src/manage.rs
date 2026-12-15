@@ -63,6 +63,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             position: 0,
         }),
         "createChannel" => Change::CreateChannel(pb::CreateChannel {
+            forum: false,
             kind: if action["voice"].as_bool() == Some(true) {
                 pb::ChannelKind::Voice.into()
             } else {

@@ -428,6 +428,16 @@ message SendMessage {
   // Whom the text mentions, so the server can wake their devices (SetWake).
   // Not stored or logged. A non-control message only.
   Wake wake = 20;
+  // Server-side indexes, so a thread or the pin lists list with one
+  // GetHistory. Readers place messages by their sealed content alone.
+  // `thread`: the root's id, 0 for the channel itself; it must name a
+  // message stored in this space and channel that is neither control, a
+  // pin list nor itself in a thread, else NOT_FOUND. `pins`: a pin list,
+  // which needs Manage Messages in the channel, else NOT_PERMITTED.
+  // MALFORMED: either in a conversation (a space other than 0), either
+  // with `control`, both together, or `pins` with attachments.
+  uint64 thread = 50;
+  bool pins = 51;
 }
 
 // The mentions a message's text names (design 0011). Identities and roles
@@ -470,6 +480,10 @@ message StoredMessage {
   bytes envelope = 5;
   uint64 server_time = 6;
   bool control = 7;
+  uint64 thread = 50;        // as SendMessage.thread
+  bool pins = 51;            // as SendMessage.pins
+  uint32 replies = 52;       // in history answers: messages in the thread this one roots
+  uint64 last_reply_at = 53; // the newest of those's server time, 0 for none
 }
 
 // Messages before `before` (0: the newest), newest first, at most `limit`
@@ -478,6 +492,14 @@ message GetHistory {
   uint64 channel = 1;
   uint64 before = 2;
   uint32 limit = 3;
+  // One thread, by its root's id; 0 (the default) is the channel itself,
+  // without pin lists.
+  uint64 thread = 50;
+  // Only pin lists, newest first, paged by `before`; `thread` is ignored.
+  bool pins = 51;
+  // Only these messages of the channel (at most 50, else MALFORMED),
+  // whatever their thread; the other filters are ignored.
+  repeated uint64 ids = 52;
 }
 
 message Messages {

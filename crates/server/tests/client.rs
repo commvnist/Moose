@@ -2043,6 +2043,9 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
     let (mut raw, _) = Client::login(&server, &owner).await;
     let Reply::Messages(page) = raw
         .request(Request::GetHistory(pb::GetHistory {
+            ids: vec![],
+            pins: false,
+            thread: 0,
             channel: general,
             before: 0,
             limit: 1,
@@ -2054,6 +2057,8 @@ async fn a_text_sent_as_a_control_message_is_not_shown() {
     };
     let text = &page.messages[0];
     raw.request(Request::SendMessage(pb::SendMessage {
+        pins: false,
+        thread: 0,
         channel: general,
         epoch: text.epoch,
         envelope: text.envelope.clone(),
