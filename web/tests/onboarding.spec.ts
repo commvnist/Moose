@@ -960,7 +960,7 @@ test.describe.serial("a community from its setup link", () => {
     await owner.getByRole("radio", { name: "Forum" }).check();
     await owner.getByLabel("Channel name").fill("ideas");
     await owner.getByRole("button", { name: "Create channel" }).last().click();
-    const forum = (page: Page) => page.getByRole("button", { name: "ideas (forum)" });
+    const forum = (page: Page) => page.getByRole("button", { name: /^ideas \(forum\)(\W+unread)?$/ });
     await expect(forum(erin)).toBeVisible({ timeout: 30_000 });
     await forum(erin).click();
     await erin.getByRole("textbox", { name: "Post title" }).fill("Meet in the park");

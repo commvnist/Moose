@@ -1685,13 +1685,13 @@ function Chat({ screen }: { screen: Screen }) {
                           {c.forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
                         </span>
                         {c.name}
+                        {c.forum && <span className="visually-hidden"> (forum)</span>}
                         {c.id !== channel?.id && screen.badges[c.id] && (
                           <>
                             <span className="visually-hidden">{unreadWords(screen.badges[c.id])}</span>
                             <Count n={screen.badges[c.id].mentions} />
                           </>
                         )}
-                        {c.forum && <span className="visually-hidden"> (forum)</span>}
                       </button>
                     ) : (
                       <VoiceChannel channel={c} host={screen.host} members={members} />
