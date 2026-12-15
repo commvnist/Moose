@@ -1529,7 +1529,11 @@ impl Session {
 
     /// Creates an invite that lapses after `hours` (0: never) and allows
     /// `max_uses` joins (0: any number); returns its secret code, which
-    /// the invite link carries after `#`.
+    /// the invite link carries after `#`. `keyed`: the invite carries a key
+    /// derived from its code, so a join proves the code rather than
+    /// revealing it to the servers keeping copies (apps before 0.3.0 reveal
+    /// the code, which the log refuses, so they can't join by such an
+    /// invite).
     /// Errs when the change is refused at once (the reason also comes as a
     /// `failed` event).
     pub fn create_invite(
@@ -1537,9 +1541,17 @@ impl Session {
         hours: f64,
         max_uses: f64,
         now_ms: f64,
+        keyed: bool,
     ) -> Result<String, JsError> {
-        let mut code = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
+        // A keyed invite's code has the form its joiner proves rather than
+        // reveals.
+        let code = if keyed {
+            comvoip_core::community::new_invite_code()
+        } else {
+            let mut code = vec![0u8; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
+            code
+        };
         let expires_at = if hours > 0.0 {
             (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
         } else {
@@ -1550,6 +1562,13 @@ impl Session {
                 code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
+                code_key: if keyed {
+                    comvoip_core::community::invite_code_key(&code)
+                        .public()
+                        .to_vec()
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             },
         );
@@ -1557,6 +1576,25 @@ impl Session {
             return Err(JsError::new("The invite couldn't be made."));
         }
         Ok(b64(&code))
+    }
+
+    /// Revokes each live invite for anyone that reveals its code, which
+    /// must go before servers keep copies of the community. False when one
+    /// is refused at once (the reason comes as a `failed` event).
+    pub fn revoke_revealing_invites(&mut self, now_ms: f64) -> bool {
+        let hashes = self
+            .engine
+            .community()
+            .map(|c| c.revealing_invites((now_ms / 1000.0) as u64))
+            .unwrap_or_default();
+        hashes.into_iter().all(|hash| {
+            let change = comvoip_proto::v1::community_entry::Change::RevokeInvite(
+                comvoip_proto::v1::RevokeInvite {
+                    code_hash: hash.to_vec(),
+                },
+            );
+            self.engine.change(change, now_ms as u64)
+        })
     }
 
     /// The audit log, newest first, as JSON (see [`manage::audit`]); built
@@ -1752,6 +1790,9 @@ impl Session {
                 "moderates": self.engine.moderates(),
                 "replicasOnHomes": c.replicas_on_homes,
                 "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
+                // Live invites for anyone that reveal their code: none may
+                // stand while servers keep copies of a community.
+                "revealingInvites": c.revealing_invites(now).len(),
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
                 "webhooks": manage::webhooks(c),

@@ -281,6 +281,14 @@ copies kept for the network are deleted within about 70 minutes. Your server
 can't make other servers delete theirs. A server keeps no copies for its
 network while `COMVOIP_REPLICAS=false`.
 
+The servers of a network also keep copies of each other's communities
+once the community's log names them: a member with the "Manage server"
+permission names them, never members' home servers. A server keeping one
+sees the community's whole log (its name, channels, roles, members and
+their nicknames, and its invites, though never a code that still lets
+anyone join) and when messages are sent, as the community's own server does,
+but not what they say. Apps don't offer this yet.
+
 ## Limits per network
 
 A server holds at most 256 signed-in connections of its community's

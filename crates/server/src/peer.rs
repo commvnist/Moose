@@ -18,7 +18,8 @@
 //!    home, or a server keeping copies that shares a network with this
 //!    one), or that one of its members granted `from` a copy of
 //!    (`PEER_NOT_NAMED`, also for a space that isn't here, so a peer
-//!    learns nothing of spaces it has no part in).
+//!    learns nothing of spaces it has no part in). This server's own
+//!    community, space 0, names servers keeping copies alone.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -245,31 +246,60 @@ impl PeerHeader {
     }
 }
 
-/// The space `space` if it is here and its log names `peer` in a role
-/// (the home of one of its members, or a server keeping copies that
-/// shares a network with this one), or `grant` (the `ComVOIP-Grant`
-/// header's) lets `peer` copy it. A server named to keep copies stays
-/// named after the member who named it leaves: outside this server's
-/// network it is served nothing.
-pub async fn space_naming(
-    app: &App,
-    space: u64,
-    peer: &Host,
-    grant: Option<&pb::Signed>,
-) -> Result<Arc<CommunityService>, Failure> {
-    let service = app
+/// A space served here: a numbered one, or this server's own community
+/// (space 0), which [`App::community`] keeps.
+pub enum Served<'a> {
+    Space(Arc<CommunityService>),
+    Community(&'a CommunityService),
+}
+
+impl std::ops::Deref for Served<'_> {
+    type Target = CommunityService;
+
+    fn deref(&self) -> &CommunityService {
+        match self {
+            Served::Space(s) => s,
+            Served::Community(c) => c,
+        }
+    }
+}
+
+/// Space `space` as peers read it: this server's community for 0, which
+/// peers read like any space once its log names them to keep copies.
+async fn served(app: &App, space: u64) -> Result<Option<Served<'_>>, Failure> {
+    if space == 0 {
+        return Ok(Some(Served::Community(&app.community)));
+    }
+    Ok(app
         .spaces
         .get(space)
         .await
         .map_err(Failure::from)?
+        .map(Served::Space))
+}
+
+/// The space `space` if it is here and its log names `peer` in a role
+/// (the home of one of a conversation's members, or a server keeping
+/// copies that shares a network with this one), or `grant` (the
+/// `ComVOIP-Grant` header's) lets `peer` copy it. A server named to keep
+/// copies stays named after the member who named it leaves: outside this
+/// server's network it is served nothing.
+pub async fn space_naming<'a>(
+    app: &'a App,
+    space: u64,
+    peer: &Host,
+    grant: Option<&pb::Signed>,
+) -> Result<Served<'a>, Failure> {
+    let service = served(app, space)
+        .await?
         .ok_or_else(|| not_named("no such space"))?;
     let named = service.is_member_home(peer).await
         || (service.names_keeper(peer).await
             && app.network.shares(app, peer).await == crate::network::Shared::Yes);
     if !named {
-        let granted = match grant {
-            Some(g) => granted(app, &service, peer, g).await,
-            None => false,
+        let granted = match (grant, &service) {
+            (Some(g), Served::Space(_)) => granted(app, &service, peer, g).await,
+            _ => false,
         };
         if !granted {
             return Err(not_named("a space whose log doesn't name the peer"));
@@ -359,7 +389,7 @@ pub async fn log(
             let Some(after) = after.after else {
                 return Err(refused);
             };
-            let Some(service) = app.spaces.get(space).await.map_err(Failure::from)? else {
+            let Some(service) = served(&app, space).await? else {
                 return Err(refused);
             };
             let home = service.stopped_naming_home(&peer, after);
@@ -401,13 +431,13 @@ pub const MESSAGES_PAGE: u32 = 1000;
 
 /// The peer a request came from, and the space it names if that space's
 /// log names the peer.
-async fn peer_and_space(
-    app: &App,
+async fn peer_and_space<'a>(
+    app: &'a App,
     addr: SocketAddr,
     headers: &HeaderMap,
     uri: &axum::http::Uri,
     space: u64,
-) -> Result<Arc<CommunityService>, Failure> {
+) -> Result<Served<'a>, Failure> {
     let ip = client_ip(app.config.behind_proxy, addr, headers);
     let path = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let peer = authenticate(app, ip, "GET", path, headers, &[]).await?;
@@ -733,7 +763,9 @@ pub async fn heads(
             named.push(i(space));
         }
     }
-    crate::failover::note_contact(&app, &named, &peer).await;
+    // This server's own community has no row to note contact against.
+    let numbered: Vec<i64> = named.iter().copied().filter(|&s| s != 0).collect();
+    crate::failover::note_contact(&app, &numbered, &peer).await;
     let rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
         "SELECT s, (SELECT max(sequence) FROM governance_log WHERE space = s),
                 (SELECT max(id) FROM messages WHERE space = s)

@@ -304,10 +304,11 @@ pub struct Community {
     /// the state that side replays to, as far as carried.
     pub lost: Option<Box<Community>>,
     /// Whether members' home servers keep copies of this conversation
-    /// (`ReplicaSet`): on until a member turns it off.
+    /// (`ReplicaSet`): on until a member turns it off. Always off in a
+    /// community.
     pub replicas_on_homes: bool,
-    /// The servers that keep copies of this conversation besides its
-    /// members' homes, as `ReplicaSet` entries added and removed them.
+    /// The servers that keep copies of this space besides its members'
+    /// homes, as `ReplicaSet` entries added and removed them.
     pub replica_servers: BTreeSet<Host>,
 }
 
@@ -320,9 +321,11 @@ pub fn invite_code_hash(code: &[u8]) -> Hash {
 }
 
 /// The first byte of an invite code made for an invite with a code key:
-/// this byte and 16 random ones. Apps of this release make no such codes
-/// and reveal any code in a Join; a later release proves codes of this
-/// form, once every app in use replays invites with a code key.
+/// this byte and 16 random ones. Apps from 0.3.0 make such codes only
+/// where servers keep copies of the community, whose log apps before 0.3.0
+/// can't follow anyway (design 0002, "Older apps"). A joiner proves a code
+/// only where the server's head says its invite has a key, and shows any
+/// other, whatever its form, since apps before 0.3.0 replay no proof.
 pub const PROVEN_CODE_TAG: u8 = 1;
 
 /// A new invite code for an invite with a code key.
@@ -511,7 +514,8 @@ impl Community {
             hub_move_exempt: false,
             failover_base: None,
             lost: None,
-            replicas_on_homes: true,
+            // A community keeps copies only on servers its log names.
+            replicas_on_homes: kind != pb::SpaceKind::Community,
             replica_servers: BTreeSet::new(),
         };
         let applied = Applied {
@@ -1323,6 +1327,17 @@ impl Community {
                 if self.invites.contains_key(&hash) {
                     return Err(EntryError::Invalid("invite already exists"));
                 }
+                // A server keeping a copy reads the log: an invite it could
+                // take for itself must prove its code rather than reveal it.
+                if !self.is_conversation()
+                    && !self.replica_servers.is_empty()
+                    && c.invitee.is_empty()
+                    && c.code_key.is_empty()
+                {
+                    return Err(EntryError::Invalid(
+                        "while servers keep copies, an invite for anyone needs a code key",
+                    ));
+                }
                 self.invites.insert(
                     hash,
                     Invite {
@@ -1700,18 +1715,32 @@ impl Community {
                 Ok(Effect::AccessChanged)
             }
             PbChange::ReplicaSet(c) => {
-                if !self.is_conversation() {
-                    return Err(EntryError::Invalid(
-                        "a community keeps no copies on other servers",
-                    ));
+                if self.is_conversation() {
+                    // As for a move: a conversation has no admins.
+                    self.require_member(&author)?;
+                } else {
+                    self.require(&author, Permissions::MANAGE_SERVER)?;
                 }
-                // As for a move: a conversation has no admins.
-                self.require_member(&author)?;
                 let on = match pb::ReplicaHomes::try_from(c.homes) {
                     Ok(pb::ReplicaHomes::On) => true,
                     Ok(pb::ReplicaHomes::Off) => false,
                     _ => return Err(EntryError::Malformed),
                 };
+                if on && !self.is_conversation() {
+                    // Each of a community's many homes would learn its
+                    // membership.
+                    return Err(EntryError::Invalid(
+                        "a community keeps no copies on its members' servers",
+                    ));
+                }
+                if !c.add.is_empty()
+                    && !self.is_conversation()
+                    && !self.revealing_invites(cx.time).is_empty()
+                {
+                    return Err(EntryError::Invalid(
+                        "revoke the invites for anyone that reveal their code before servers keep copies",
+                    ));
+                }
                 let named = |d: &String| {
                     Host::parse(d).map_err(|_| {
                         EntryError::Invalid("copies are kept on servers named by domain")
@@ -1744,6 +1773,22 @@ impl Community {
                 Ok(Effect::ReplicasChanged)
             }
         }
+    }
+
+    /// The live invites, at `time`, that name no invitee and have no code
+    /// key: a `Join` would reveal their code to whoever reads the log.
+    pub fn revealing_invites(&self, time: u64) -> Vec<Hash> {
+        self.invites
+            .iter()
+            .filter(|(_, i)| {
+                !i.revoked
+                    && i.invitee.is_none()
+                    && i.code_key.is_none()
+                    && (i.expires_at == 0 || time <= i.expires_at)
+                    && (i.max_uses == 0 || i.uses < i.max_uses)
+            })
+            .map(|(hash, _)| *hash)
+            .collect()
     }
 
     /// Checks a failover's reachability reports against this state (the

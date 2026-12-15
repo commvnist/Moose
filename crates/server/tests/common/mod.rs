@@ -439,7 +439,7 @@ impl Client {
 
     pub async fn head(&mut self) -> pb::Head {
         match self
-            .request(Request::GetHead(pb::GetHead {}))
+            .request(Request::GetHead(pb::GetHead::default()))
             .await
             .unwrap()
         {

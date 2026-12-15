@@ -65,6 +65,7 @@ import { UNOPENABLE, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { plain } from "./markdown";
 import type {
+  CommunityCopies,
   ConversationCall,
   Admission,
   CallEvent,
@@ -424,6 +425,7 @@ function emptyScreen(host: string): Screen {
     home: null,
     notify: null,
     contacts: { verified: [], changed: [] },
+    copies: null,
   };
 }
 
@@ -554,6 +556,82 @@ function tabs(): ServerTab[] {
     });
 }
 
+/// Whether the app writes what apps before 0.3.0 refuse in a community:
+/// invites that a join proves rather than reveals, a community's copies on
+/// its server's network, and moving or failing one over (off unless built
+/// with `VITE_COMVOIP_COMMUNITY_COPIES=1`; design 0002, "Older apps").
+/// Apps read them either way.
+const COMMUNITY_COPIES = import.meta.env.VITE_COMVOIP_COMMUNITY_COPIES === "1";
+const MANAGE_SERVER = 1n << 1n;
+/// Whether each server's card says it keeps and serves copies of
+/// communities, by host, and when it was read; asked once at a time.
+const communityCards = new Map<string, { at: number; copies: boolean }>();
+const communityCardsAsked = new Set<string>();
+
+/// Whether `host`'s card says it keeps copies of communities, as last
+/// read; reads it again, showing the answer once it comes, when that is
+/// over a minute old. False until read.
+function keepsCommunityCopies(host: string): boolean {
+  const kept = communityCards.get(host);
+  if ((!kept || Date.now() - kept.at > NETWORK_KEPT_MS) && !communityCardsAsked.has(host)) {
+    communityCardsAsked.add(host);
+    void (async () => {
+      let copies = kept?.copies ?? false;
+      try {
+        const response = await fetch(`${originOf(host)}/.well-known/comvoip/server`, {
+          signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+        });
+        if (response.ok) {
+          const card = JSON.parse(server_card(new Uint8Array(await response.arrayBuffer()))) as { domain: string; communityCopies: boolean };
+          copies = card.domain === serverName(host) && card.communityCopies;
+        }
+      } catch (e) {
+        console.warn(`comvoip: couldn't read ${host}'s card:`, e);
+      }
+      communityCards.set(host, { at: Date.now(), copies });
+      communityCardsAsked.delete(host);
+      push();
+    })();
+  }
+  return kept?.copies ?? false;
+}
+
+/// The copies of community `c` its member may turn on or off, where the
+/// app writes them, the member may manage the server and its server's
+/// card says it keeps copies of communities.
+function communityCopies(c: Conn | undefined): CommunityCopies | null {
+  const community = c?.screen.view?.community;
+  if (!COMMUNITY_COPIES || !c?.session || !community || !c.screen.view?.member) return null;
+  if ((BigInt(community.permissions) & MANAGE_SERVER) === 0n || !keepsCommunityCopies(c.host)) return null;
+  const named = community.replicaServers;
+  const network = networkOf(c.host).filter((d) => {
+    const host = hostFor(d);
+    return !named.includes(d) && host !== null && keepsCommunityCopies(host);
+  });
+  return { network, named, revealing: community.revealingInvites };
+}
+
+/// Names the servers in a network with the shown community's server that
+/// keep copies of communities in its log to keep copies of it (`on`), up
+/// to 16 named in all, or stops naming every server named. Copies wait
+/// until no invite link for anyone reveals its code.
+function setCommunityCopies(on: boolean) {
+  const c = shown();
+  const copies = communityCopies(c);
+  if (!copies) throw new Problem("Copies of this community can't be kept on other servers from this app.");
+  if (on && copies.revealing > 0) throw new Problem("Revoke the invite links for anyone first.");
+  const add = on ? copies.network.slice(0, 16 - copies.named.length) : [];
+  const remove = on ? [] : copies.named;
+  if (add.length === 0 && remove.length === 0) {
+    throw new Problem(on ? "No other server in this server's network keeps copies of communities now." : "No copies are kept on other servers.");
+  }
+  c.screen.notice = null;
+  if (!c.session!.set_replica_servers(add, remove, Date.now())) {
+    throw new Problem(c.screen.notice ?? "The change couldn't be signed.");
+  }
+  after(c);
+}
+
 function push() {
   markSeen();
   const c = conns.get(active);
@@ -581,6 +659,7 @@ function push() {
       home,
       notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
       contacts: contacts(),
+      copies: communityCopies(c),
     },
   });
 }
@@ -6479,6 +6558,21 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "setCommunityCopies": {
+      setCommunityCopies(request.on);
+      push();
+      return null;
+    }
+    case "revokeRevealingInvites": {
+      const c = shown();
+      if (!communityCopies(c)) throw new Problem("Copies of this community can't be kept on other servers from this app.");
+      c.screen.notice = null;
+      const revoked = c.session!.revoke_revealing_invites(Date.now());
+      after(c);
+      push();
+      if (!revoked) throw new Problem(c.screen.notice ?? "The invite links couldn't be revoked.");
+      return null;
+    }
     case "removeConversation": {
       if (!saved) return null;
       const entry = present(saved.conversations).find((e) => e.conversation === request.key);
@@ -6551,7 +6645,11 @@ async function serve(request: Request): Promise<unknown> {
       c.screen.notice = null;
       let code: string | null = null;
       try {
-        code = c.session!.create_invite(request.hours, request.maxUses, Date.now());
+        // Where servers keep copies, a join proves the code rather than
+        // revealing it to them; the log already holds what apps before
+        // 0.3.0 refuse, so this needs no flag.
+        const keyed = (c.screen.view?.community?.replicaServers.length ?? 0) > 0;
+        code = c.session!.create_invite(request.hours, request.maxUses, Date.now(), keyed);
       } catch {
         // Refused: the engine says why in a failed event, handled below.
       }

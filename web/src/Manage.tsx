@@ -16,6 +16,7 @@ import type {
   BotCard,
   Category,
   Channel,
+  CommunityCopies,
   Member,
   Overwrite,
   Role,
@@ -735,22 +736,77 @@ export function CommunitySettings({
 function Overview({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [name, setName] = useState(community.name);
   return (
-    <form
-      className="stack"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (name.trim() && name.trim() !== community.name) void act(client, { kind: "rename", name: name.trim() });
-      }}
-    >
-      <label>
-        <span>Community name</span>
-        <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
-      </label>
-      <Notice screen={screen} />
-      <button className="primary" type="submit" disabled={!name.trim() || name.trim() === community.name}>
-        Save
-      </button>
-    </form>
+    <>
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (name.trim() && name.trim() !== community.name) void act(client, { kind: "rename", name: name.trim() });
+        }}
+      >
+        <label>
+          <span>Community name</span>
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} />
+        </label>
+        <Notice screen={screen} />
+        <button className="primary" type="submit" disabled={!name.trim() || name.trim() === community.name}>
+          Save
+        </button>
+      </form>
+      {screen.copies && <Copies client={client} host={screen.host} copies={screen.copies} />}
+    </>
+  );
+}
+
+/// Whether servers in a network with the community's server keep copies of
+/// it, so its history and members survive that server: named in its log,
+/// once no invite link for anyone would reveal its code to them.
+function Copies({ client, host, copies }: { client: Client; host: string; copies: CommunityCopies }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = (request: { op: "setCommunityCopies"; on: boolean } | { op: "revokeRevealingInvites" }) => {
+    setBusy(true);
+    setError(null);
+    client
+      .request(request)
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <section className="stack" aria-label="Copies on other servers">
+      <h3>Copies on other servers</h3>
+      {copies.named.length > 0 ? (
+        <div className="row">
+          <p>Copies of this community's history are kept on: {copies.named.join(", ")}.</p>
+          <button disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: false })}>
+            Stop keeping copies
+          </button>
+        </div>
+      ) : copies.network.length === 0 ? (
+        <p>Its history depends on {host} alone: no server in its network keeps copies of communities.</p>
+      ) : copies.revealing > 0 ? (
+        <div className="row">
+          <p>
+            {host} is in a network with {copies.network.join(", ")}, which can keep copies of its history. First, revoke the{" "}
+            {copies.revealing === 1 ? "invite link" : `${copies.revealing} invite links`} for anyone made before: they would show
+            those servers a code that lets anyone join.
+          </p>
+          <button disabled={busy} onClick={() => run({ op: "revokeRevealingInvites" })}>
+            Revoke {copies.revealing === 1 ? "it" : "them"}
+          </button>
+        </div>
+      ) : (
+        <div className="row">
+          <p>
+            {host} is in a network with {copies.network.join(", ")}, which can keep copies of its history.
+          </p>
+          <button disabled={busy} onClick={() => run({ op: "setCommunityCopies", on: true })}>
+            Keep copies on {host}'s network
+          </button>
+        </div>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </section>
   );
 }
 

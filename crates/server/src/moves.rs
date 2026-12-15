@@ -208,7 +208,7 @@ pub(crate) async fn start(
 ) -> Result<Asked, Failure> {
     let from = Host::parse(from).map_err(|_| ApiError::malformed())?;
     let root: [u8; 32] = root.try_into().map_err(|_| ApiError::malformed())?;
-    if from == app.config.domain || space == 0 || i64::try_from(space).is_err() {
+    if from == app.config.domain || i64::try_from(space).is_err() {
         return Err(ApiError::malformed().into());
     }
     // Only the asker's own grant, to copy this conversation here.
@@ -217,6 +217,14 @@ pub(crate) async fn start(
         .filter(|g| own_grant(g, &session.identity, &from, space, &app.config.domain));
     if let Some(state) = current(app, &from, space, &root).await? {
         return Ok(state);
+    }
+    // Space 0 is `from`'s community, which only the servers its log names
+    // copy (`keep_for_network`): a member is told of such a copy above.
+    if space == 0 {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "This server keeps no copy of that community.",
+        ));
     }
     refused_lately(app, &from, space, REFUSAL_KEPT_SECONDS).await?;
     // First asking: the log is read and judged now, so a refusal reaches
@@ -297,7 +305,8 @@ pub(crate) async fn keep_for_network(
     space: u64,
     root: [u8; 32],
 ) -> Result<Asked, Failure> {
-    if space == 0 || i64::try_from(space).is_err() {
+    // Space 0 is the peer's own community.
+    if i64::try_from(space).is_err() {
         return Err(ApiError::malformed().into());
     }
     if let Some(state) = current(app, peer, space, &root).await? {
@@ -577,7 +586,9 @@ async fn insert(
     state: &Community,
     entries: &[Signed],
 ) -> Result<Option<u64>, Failure> {
-    let mut id = source.space;
+    // The hub's id where it is free here; never 0, this server's own
+    // community, which a copy of another server's has as its id there.
+    let mut id = source.space.max(1);
     loop {
         let mut tx = app.pool.begin().await.map_err(ServerError::from)?;
         let inserted: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
@@ -613,7 +624,7 @@ async fn insert(
         };
         if inserted.is_none() {
             // The id is another space's here: any free one does.
-            id = u64::from_be_bytes(crate::random_bytes::<8>()) >> 1;
+            id = (u64::from_be_bytes(crate::random_bytes::<8>()) >> 1).max(1);
             continue;
         }
         for (sequence, signed) in entries.iter().enumerate() {
@@ -691,7 +702,8 @@ pub(crate) async fn read_log(
     }
     let (mut state, _) = Community::found(founding)
         .map_err(|e| Copying::Unreplayable(format!("the founding entry doesn't replay: {e}")))?;
-    if !state.is_conversation() {
+    // A community is copied only for a network peer that hosts it.
+    if !state.is_conversation() && !source.replica {
         return Err(Copying::Invalid("only conversations move".into()));
     }
     let mut entries = vec![founding.clone()];

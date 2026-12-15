@@ -240,6 +240,14 @@ export type Request =
   /// Turns copies of conversation `key` on the servers of its server's
   /// network on (naming each of them in its log) or off (naming none).
   | { op: "setNetworkCopies"; key: string; on: boolean }
+  /// Turns copies of the community shown on the servers of its server's
+  /// network that keep copies of communities on (naming each in its log)
+  /// or off (naming none).
+  | { op: "setCommunityCopies"; on: boolean }
+  /// Revokes each live invite link of the community shown that is for
+  /// anyone and reveals its code when used: none may stand while servers
+  /// keep copies of it.
+  | { op: "revokeRevealingInvites" }
   /// Shows the messages this device kept of `channel` before those shown.
   | { op: "earlier"; channel: number; conversation?: string }
   /// Searches the messages this device kept of the community shown, or of
@@ -515,6 +523,8 @@ export interface View {
     verifyWait: number;
     /// This member holds Manage Messages in some channel: reports reach them.
     moderates: boolean;
+    /// Live invite links for anyone that reveal their code when used.
+    revealingInvites: number;
     /// This member's permissions across the community.
     permissions: number;
     /// `channel`: one overwrites can change.
@@ -726,6 +736,10 @@ export interface Screen {
   contacts: Contacts;
   home: HomeScreen | null;
   notify: NotifyState | null;
+  /// Copies of the community shown on its server's network, offered to a
+  /// member who may manage it where the app writes them and its server
+  /// keeps them; null otherwise.
+  copies: CommunityCopies | null;
 }
 
 /// What notifies a device about a server's messages.
@@ -761,6 +775,16 @@ export interface KeyChange {
   /// They had been verified: nothing is sent in their direct
   /// conversation until this is acknowledged.
   hold: boolean;
+}
+
+export interface CommunityCopies {
+  /// The servers in a network with its server that keep copies of
+  /// communities, and are not yet named.
+  network: string[];
+  /// The servers its log names to keep copies of it.
+  named: string[];
+  /// Live invite links for anyone that reveal their code: revoked first.
+  revealing: number;
 }
 
 export interface Friend {

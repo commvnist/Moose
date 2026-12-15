@@ -527,3 +527,134 @@ async fn a_ticket_its_issuer_did_not_sign_stores_nothing() {
         "{answer}"
     );
 }
+
+/// The community founded on `a` by its owner, with five text channels
+/// (the fifth holding three messages) and no invite; the owner's
+/// connection.
+async fn community(a: &TestServer) -> (Person, Client) {
+    let owner = Person::new();
+    let (mut client, _) = Client::login(a, &owner).await;
+    client
+        .submit_with_token(found(&owner), a.claim_token.as_ref().unwrap())
+        .await
+        .unwrap();
+    for n in 1..=5 {
+        let text = Change::CreateChannel(pb::CreateChannel {
+            kind: pb::ChannelKind::Text.into(),
+            name: format!("channel-{n}"),
+            ..Default::default()
+        });
+        let entry = client.entry(&owner.identity, text).await;
+        client.submit(entry).await.unwrap();
+    }
+    stored_traffic(a, 0, 100, 7).await;
+    (owner, client)
+}
+
+fn community_copies(add: &[&str]) -> Change {
+    Change::ReplicaSet(pb::ReplicaSet {
+        add: add.iter().map(|d| d.to_string()).collect(),
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    })
+}
+
+/// R6 for communities: the owner names a network peer to keep copies of
+/// the community, which it holds within a minute and serves read-only to
+/// members once the community's server is gone; a server outside the
+/// network is told nothing and reads nothing.
+#[tokio::test]
+async fn a_network_peer_keeps_a_copy_of_a_community_and_serves_it_once_its_server_is_gone() {
+    let mut all = network().await;
+    let (owner, mut client) = community(&all[0]).await;
+    // A member without "Manage server" can't name one.
+    let alice = Person::new();
+    let entry = client
+        .entry(&owner.identity, invite_for(b"alice's", &alice))
+        .await;
+    client.submit(entry).await.unwrap();
+    let (mut at_a_alice, _) = Client::login(&all[0], &alice).await;
+    let entry = at_a_alice
+        .entry(&alice.identity, join(&alice, b"alice's"))
+        .await;
+    at_a_alice.submit(entry).await.unwrap();
+    let entry = at_a_alice
+        .entry(&alice.identity, community_copies(&[B]))
+        .await;
+    let refused = at_a_alice.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
+
+    let entry = client
+        .entry(&owner.identity, community_copies(&[B, C]))
+        .await;
+    client.submit(entry).await.unwrap();
+    let (b, c) = (&all[1], &all[2]);
+    until(
+        "b keeping a complete copy of the community",
+        Duration::from_secs(60),
+        || async { replicas_of_a(b).await == [3] },
+    )
+    .await;
+    let told = asked_by(b).await.unwrap();
+    assert_eq!(
+        told.replicas.iter().map(|r| r.space).collect::<Vec<_>>(),
+        [0]
+    );
+    // c, named but outside the network, is told and reads nothing.
+    for path in ["/v1/peer/replicas", "/v1/peer/spaces/0/log"] {
+        let read =
+            peer::pull::<pb::PeerLog>(&c.app, &host(A), path, Duration::from_secs(10), 1 << 20)
+                .await;
+        match read {
+            Err(PullError::Refused { code, .. }) => assert_eq!(code, "PEER_NOT_NAMED", "{path}"),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    assert!(replicas_of_a(c).await.is_empty());
+    let head = client.head().await.sequence;
+
+    // The community's server stops for good.
+    let mut a = all.remove(0);
+    let _ = a.stop.take().unwrap().send(());
+    a.task.abort();
+    let b = &all[0];
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM spaces WHERE moved_from = $1")
+        .bind(A)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    // A member asking b for a copy of a's community learns where it is.
+    let (mut at_b, _) = Client::login(b, &owner).await;
+    let found = common::kept::keep(&mut at_b, A, 0, &told.replicas[0].root_hash)
+        .await
+        .unwrap();
+    assert_eq!(
+        (found.state, found.space),
+        (pb::replica_state::State::Ready as i32, copy as u64)
+    );
+    let ready = at_b.open_space(copy as u64).await.unwrap();
+    assert!(ready.member);
+    let entries = at_b.entries().await.unwrap();
+    assert_eq!(entries.len() as u64, head + 1);
+    assert_eq!(
+        Community::replay(&entries).unwrap().kind,
+        pb::SpaceKind::Community
+    );
+    let history = at_b
+        .request(Request::GetHistory(pb::GetHistory {
+            channel: 5,
+            before: 0,
+            limit: 50,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    match history {
+        Reply::Messages(m) => assert_eq!(m.messages.len(), 3),
+        other => panic!("unexpected reply {other:?}"),
+    }
+    // Read-only: a's community has no hub here.
+    let entry = at_b.entry(&owner.identity, community_copies(&[D])).await;
+    let refused = at_b.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
+}

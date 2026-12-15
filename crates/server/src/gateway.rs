@@ -1158,7 +1158,7 @@ async fn handle(
             ),
             "second auth",
         ),
-        Request::GetHead(_) => match community.head().await {
+        Request::GetHead(g) => match community.head_for_invite(&g.invite_code_hash).await {
             Some(head) => to.reply(id, Reply::Head(head)),
             None => to.reply(id, Reply::Head(pb::Head::default())),
         },

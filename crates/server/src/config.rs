@@ -63,7 +63,8 @@ pub struct Config {
     /// Whether this server keeps copies of conversations hosted elsewhere
     /// for its home accounts among their members, and serves its own
     /// conversations' copies to their members' homes (`COMVOIP_REPLICAS`,
-    /// default on): off, it keeps none, and answers other servers only
+    /// default on); its card then says it keeps copies of communities for
+    /// its network too. Off, it keeps none, and answers other servers only
     /// as `hub_moves` allows.
     pub replicas: bool,
     /// Whether a conversation may move here when none of its members has

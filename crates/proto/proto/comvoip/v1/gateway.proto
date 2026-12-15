@@ -189,9 +189,15 @@ message Head {
   bytes root_hash = 1;
   uint64 sequence = 2;
   bytes hash = 3;
+  // Whether the invite GetHead named has a code key (CreateInvite.code_key),
+  // so a joiner proves its code rather than showing it. False from servers
+  // before this field, which a joiner reads as no key.
+  bool invite_keyed = 90;
 }
 
-message GetHead {}
+message GetHead {
+  bytes invite_code_hash = 90; // optional: the invite a joiner will use
+}
 
 // Members only.
 message GetEntries {

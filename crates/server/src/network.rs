@@ -492,8 +492,9 @@ pub async fn servers(
         .into_response())
 }
 
-/// `GET /v1/peer/replicas`: the conversations hosted here whose logs name
-/// the asking server among those keeping copies, to a network peer.
+/// `GET /v1/peer/replicas`: the spaces hosted here (this server's
+/// community and its conversations) whose logs name the asking server
+/// among those keeping copies, to a network peer.
 pub async fn replicas(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -517,13 +518,22 @@ pub async fn replicas(
     .fetch_all(&app.pool)
     .await
     .map_err(ServerError::from)?;
-    Ok(peer::answer(pb::PeerReplicas {
-        replicas: rows
-            .into_iter()
-            .map(|(space, root_hash)| pb::PeerReplica {
-                space: space as u64,
-                root_hash,
-            })
-            .collect(),
-    }))
+    let mut replicas: Vec<pb::PeerReplica> = rows
+        .into_iter()
+        .map(|(space, root_hash)| pb::PeerReplica {
+            space: space as u64,
+            root_hash,
+        })
+        .collect();
+    // This server's own community, which no row indexes, first.
+    if let Some(root_hash) = app.community.root_naming_keeper(&asker).await {
+        replicas.insert(
+            0,
+            pb::PeerReplica {
+                space: 0,
+                root_hash: root_hash.to_vec(),
+            },
+        );
+    }
+    Ok(peer::answer(pb::PeerReplicas { replicas }))
 }

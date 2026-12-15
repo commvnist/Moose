@@ -179,6 +179,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   away gathers those reports from the servers its members' homes and
   copies are on. A move carrying reports from most members may happen
   within a week of the last one.
+- **Communities ready to keep copies.** Servers now keep and serve
+  copies of a community for the servers in its network that its log
+  names, read only by its members. While a community keeps copies, its
+  invite links for anyone carry a proof rather than the raw code (see
+  Security), so a server keeping a copy can't join through one. Apps
+  don't yet turn a community's copies on; the next release does, once
+  members' apps read them.
 
 ### Security
 

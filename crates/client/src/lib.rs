@@ -3574,7 +3574,7 @@ impl Engine {
                     // Another entry landed between the head and the join:
                     // sign it once more on the new head.
                     self.retried = true;
-                    self.request(Pending::Head, Request::GetHead(pb::GetHead {}));
+                    self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
                     self.retried = false;
                     self.changes.clear();
@@ -3831,9 +3831,20 @@ impl Engine {
                 message: "This conversation was already set up.".into(),
             }),
             Intent::Join { .. } | Intent::Rotate { .. } => {
-                self.request(Pending::Head, Request::GetHead(pb::GetHead {}))
+                self.request(Pending::Head, Request::GetHead(self.head_request()))
             }
             Intent::SignIn => {}
+        }
+    }
+
+    /// The head request before a join names the invite, so the server
+    /// says whether its code is to be proven rather than shown.
+    fn head_request(&self) -> pb::GetHead {
+        match &self.intent {
+            Intent::Join { invite_code } if !invite_code.is_empty() => pb::GetHead {
+                invite_code_hash: comvoip_core::community::invite_code_hash(invite_code).to_vec(),
+            },
+            _ => pb::GetHead::default(),
         }
     }
 
@@ -3851,7 +3862,38 @@ impl Engine {
     /// Signs the Join, or the RotateIdentity, on top of the head the
     /// server gave.
     fn admit_at(&mut self, head: pb::Head) {
+        if !matches!(self.intent, Intent::Join { .. } | Intent::Rotate { .. }) {
+            return;
+        }
+        if self.wrong_root(&head.root_hash) {
+            self.wrong_community = true;
+            return self.events.push(Event::AdmissionRefused {
+                message: WRONG_COMMUNITY.into(),
+            });
+        }
+        let (Ok(previous), Ok(root)) = (
+            <[u8; 32]>::try_from(head.hash.as_slice()),
+            <[u8; 32]>::try_from(head.root_hash.as_slice()),
+        ) else {
+            return self.fail(None, "The server sent an invalid log head.");
+        };
         let change = match self.intent.clone() {
+            // The code of an invite with a code key, as the server's head
+            // says, is proven, so the log never holds it; any other is
+            // shown, as apps before 0.3.0 need (they read no proof).
+            Intent::Join { invite_code } if head.invite_keyed && !invite_code.is_empty() => {
+                Change::Join(pb::Join {
+                    code_proof: comvoip_core::community::invite_proof(
+                        &invite_code,
+                        &root,
+                        &self.keys.identity.public(),
+                        &previous,
+                    ),
+                    code_hash: comvoip_core::community::invite_code_hash(&invite_code).to_vec(),
+                    identity_document: Some(self.keys.document.clone()),
+                    ..Default::default()
+                })
+            }
             Intent::Join { invite_code } => Change::Join(pb::Join {
                 invite_code,
                 identity_document: Some(self.keys.document.clone()),
@@ -3862,15 +3904,6 @@ impl Engine {
                 new_document: Some(self.keys.document.clone()),
             }),
             _ => return,
-        };
-        if self.wrong_root(&head.root_hash) {
-            self.wrong_community = true;
-            return self.events.push(Event::AdmissionRefused {
-                message: WRONG_COMMUNITY.into(),
-            });
-        }
-        let Ok(previous) = head.hash.try_into() else {
-            return self.fail(None, "The server sent an invalid log head.");
         };
         let entry = sign_entry(
             &self.keys.identity,
@@ -6807,6 +6840,61 @@ mod tests {
     }
 
     #[test]
+    fn a_join_proves_a_keyed_invites_code_and_shows_any_other() {
+        use comvoip_core::community::{invite_code_hash, invite_proof, new_invite_code};
+        let code = new_invite_code();
+        for keyed in [true, false] {
+            let mut e = engine();
+            e.intent = Intent::Join {
+                invite_code: code.clone(),
+            };
+            e.take();
+            e.request(Pending::Head, Request::GetHead(e.head_request()));
+            e.pump();
+            let (frames, _) = e.take();
+            let asked = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+            assert_eq!(
+                asked.request,
+                Some(Request::GetHead(pb::GetHead {
+                    invite_code_hash: invite_code_hash(&code).to_vec(),
+                }))
+            );
+            e.admit_at(pb::Head {
+                root_hash: vec![1; 32],
+                sequence: 4,
+                hash: vec![2; 32],
+                invite_keyed: keyed,
+            });
+            e.pump();
+            let (frames, _) = e.take();
+            let join = frames
+                .iter()
+                .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+                .find_map(|f| match f.request {
+                    Some(Request::SubmitEntry(s)) => match decode_entry(&s.entry?)?.change {
+                        Some(Change::Join(j)) => Some(j),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("a join is submitted");
+            if keyed {
+                assert!(join.invite_code.is_empty());
+                assert_eq!(join.code_hash, invite_code_hash(&code));
+                assert_eq!(
+                    join.code_proof,
+                    invite_proof(&code, &[1; 32], &e.keys.identity.public(), &[2; 32])
+                );
+            } else {
+                // A code of the keyed form, for an invite without a key, is
+                // shown: apps before 0.3.0 replay no proof.
+                assert_eq!(join.invite_code, code);
+                assert!(join.code_proof.is_empty() && join.code_hash.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn a_commit_too_large_for_a_frame_goes_in_parts_one_at_a_time() {
         let mut e = engine();
         let commit = pb::SubmitCommit {
@@ -7956,7 +8044,7 @@ mod tests {
 
     fn head_requests(engine: &mut Engine, n: usize) {
         for _ in 0..n {
-            engine.request(Pending::Head, Request::GetHead(pb::GetHead {}));
+            engine.request(Pending::Head, Request::GetHead(pb::GetHead::default()));
         }
     }
 
@@ -7979,7 +8067,7 @@ mod tests {
                 slot: 1,
                 hash: [0; 32],
             },
-            Request::GetHead(pb::GetHead {}),
+            Request::GetHead(pb::GetHead::default()),
         );
         e.stop_sending();
         let mut failed = BTreeMap::new();
@@ -8012,7 +8100,7 @@ mod tests {
                 slot: 1,
                 hash: [0; 32],
             },
-            Request::GetHead(pb::GetHead {}),
+            Request::GetHead(pb::GetHead::default()),
         );
         e.pump();
         let request_id = *e.requests.keys().next().expect("the send is in flight");

@@ -209,8 +209,7 @@ fn named_servers(app: &App, state: &Community, old_hub: &Host) -> Vec<Host> {
 /// Whether `state`'s log names `host` as a member's home or among the
 /// servers keeping copies.
 fn names(state: &Community, host: &Host) -> bool {
-    crate::community::names_member_home(state, host)
-        || (state.is_conversation() && state.replica_servers.contains(host))
+    crate::community::names_member_home(state, host) || state.replica_servers.contains(host)
 }
 
 /// How long each other member's home is given to answer whether it

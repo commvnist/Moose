@@ -94,7 +94,7 @@ async fn a_space_is_reached_only_once_opened_and_keeps_its_log_and_events_apart(
     c.space = space;
     assert_eq!(
         code(
-            &c.request(Request::GetHead(pb::GetHead {}))
+            &c.request(Request::GetHead(pb::GetHead::default()))
                 .await
                 .unwrap_err()
         ),
@@ -305,7 +305,7 @@ async fn a_community_ban_leaves_the_banned_persons_conversations_going() {
     a.submit(entry).await.unwrap();
     b.space = 0;
     let refused = b
-        .request(Request::GetHead(pb::GetHead {}))
+        .request(Request::GetHead(pb::GetHead::default()))
         .await
         .unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Banned);

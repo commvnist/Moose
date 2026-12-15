@@ -261,14 +261,14 @@ async fn a_ban_shuts_out_the_member_and_their_network_until_a_new_invite() {
     // Her open connection is refused from its next request on, and so is
     // a new one; she still signs in, for the server's conversations.
     let refused = alice_client
-        .request(Request::GetHead(pb::GetHead {}))
+        .request(Request::GetHead(pb::GetHead::default()))
         .await
         .unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Banned);
     let (mut again, ready) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
     assert!(!ready.unwrap().member);
     let refused = again
-        .request(Request::GetHead(pb::GetHead {}))
+        .request(Request::GetHead(pb::GetHead::default()))
         .await
         .unwrap_err();
     assert_eq!(code(&refused), ErrorCode::Banned);
@@ -448,7 +448,10 @@ async fn requests_are_limited_per_connection() {
     let (_server, _owner, mut owner_client) = founded().await;
     let mut refused = None;
     for _ in 0..70 {
-        if let Err(e) = owner_client.request(Request::GetHead(pb::GetHead {})).await {
+        if let Err(e) = owner_client
+            .request(Request::GetHead(pb::GetHead::default()))
+            .await
+        {
             refused = Some(e);
             break;
         }

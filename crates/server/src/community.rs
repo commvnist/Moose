@@ -47,7 +47,7 @@ struct Views {
     homes: HomeSpans,
 }
 
-/// When a conversation's log named each host in each role, a member's home
+/// When a space's log named each host in each role, a member's home
 /// apart from a server keeping copies: a member's home is served the
 /// entries it was named across, a server keeping copies only while it
 /// shares a network with this one.
@@ -61,18 +61,17 @@ impl HomeSpans {
     /// Takes in the state after one more entry.
     fn observe(&mut self, state: &Community) {
         let at = state.head_sequence;
-        let (homes, keepers) = if state.is_conversation() {
-            (
-                state
-                    .members
-                    .values()
-                    .map(|m| m.identity.document().address.host())
-                    .collect(),
-                state.replica_servers.iter().collect(),
-            )
+        // A community's members' homes keep no copies of it.
+        let homes = if state.is_conversation() {
+            state
+                .members
+                .values()
+                .map(|m| m.identity.document().address.host())
+                .collect()
         } else {
             Default::default()
         };
+        let keepers = state.replica_servers.iter().collect();
         self.member_homes.observe(at, homes);
         self.keepers.observe(at, keepers);
     }
@@ -358,6 +357,7 @@ fn head_of(c: &Community) -> pb::Head {
         root_hash: c.root_hash.to_vec(),
         sequence: c.head_sequence,
         hash: c.head_hash.to_vec(),
+        invite_keyed: false,
     }
 }
 
@@ -1440,6 +1440,21 @@ impl CommunityService {
         self.state.read().await.as_ref().map(head_of)
     }
 
+    /// The head, saying whether the invite `code_hash` names (if any) has
+    /// a code key, so a joiner knows to prove its code.
+    pub async fn head_for_invite(&self, code_hash: &[u8]) -> Option<pb::Head> {
+        let guard = self.state.read().await;
+        let c = guard.as_ref()?;
+        let keyed = <Hash>::try_from(code_hash)
+            .ok()
+            .and_then(|hash| c.invites.get(&hash))
+            .is_some_and(|invite| invite.code_key.is_some());
+        Some(pb::Head {
+            invite_keyed: keyed,
+            ..head_of(c)
+        })
+    }
+
     /// Those of `identities` who are members now.
     pub async fn members_of(&self, identities: &[PublicKey]) -> Vec<PublicKey> {
         let guard = self.state.read().await;
@@ -1499,14 +1514,25 @@ impl CommunityService {
             .stopped_after(host, after)
     }
 
-    /// Whether this space is a conversation whose log names `host` among
-    /// the servers keeping copies of it.
+    /// The log's root, where it names `host` among the servers keeping
+    /// copies of it and is hosted here (no move named another hub).
+    pub async fn root_naming_keeper(&self, host: &Host) -> Option<Hash> {
+        self.state
+            .read()
+            .await
+            .as_ref()
+            .filter(|c| c.hub.is_none() && c.replica_servers.contains(host))
+            .map(|c| c.root_hash)
+    }
+
+    /// Whether this space's log names `host` among the servers keeping
+    /// copies of it.
     pub async fn names_keeper(&self, host: &Host) -> bool {
         self.state
             .read()
             .await
             .as_ref()
-            .is_some_and(|c| c.is_conversation() && c.replica_servers.contains(host))
+            .is_some_and(|c| c.replica_servers.contains(host))
     }
 
     /// Whether `identity` is a member, and not held out
@@ -2089,8 +2115,10 @@ impl CommunityService {
                 }
             }
             // The servers named to keep copies, as an index for network
-            // peers asking which to copy: none once it moved away.
-            Effect::ReplicasChanged | Effect::HubMoved(_) => {
+            // peers asking which to copy: none once it moved away. This
+            // server's community (space 0) has no row to index; peers are
+            // answered from its state (network.rs).
+            Effect::ReplicasChanged | Effect::HubMoved(_) if self.space != 0 => {
                 sqlx::query("DELETE FROM space_replicas WHERE space = $1")
                     .bind(self.sql_space())
                     .execute(&mut *tx)

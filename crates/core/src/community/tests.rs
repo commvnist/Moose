@@ -1651,11 +1651,12 @@ fn only_a_member_turns_a_conversations_copies_on_homes_off_or_on() {
     assert!(log.state.replicas_on_homes);
 
     let mut community = Log::found(&owner);
+    assert!(!community.state.replicas_on_homes);
     assert_eq!(
         community
-            .try_by(&owner, replica_homes(pb::ReplicaHomes::Off))
+            .try_by(&owner, replica_homes(pb::ReplicaHomes::On))
             .unwrap_err(),
-        EntryError::Invalid("a community keeps no copies on other servers")
+        EntryError::Invalid("a community keeps no copies on its members' servers")
     );
 }
 
@@ -2940,4 +2941,85 @@ fn a_webhook_needs_manage_channels_and_send_in_its_channel() {
         PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
     );
     assert!(log.state.webhooks.is_empty());
+}
+
+fn community_copies(add: &[&str], remove: &[&str]) -> PbChange {
+    PbChange::ReplicaSet(pb::ReplicaSet {
+        add: add.iter().map(|d| d.to_string()).collect(),
+        remove: remove.iter().map(|d| d.to_string()).collect(),
+        homes: pb::ReplicaHomes::Off as i32,
+    })
+}
+
+/// In a community only "Manage server" names the servers keeping copies,
+/// and never members' homes.
+#[test]
+fn only_manage_server_names_the_servers_keeping_a_communitys_copies() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite_for(b"alice's", &alice));
+    log.by(&alice, join(&alice, b"alice's"));
+    assert_eq!(
+        log.try_by(&alice, community_copies(&["c.example"], &[]))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let admin = log
+        .by(&owner, role("Admin", Permissions::MANAGE_SERVER))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[admin]));
+    log.by(&alice, community_copies(&["c.example"], &[]));
+    assert_eq!(
+        log.state
+            .replica_servers
+            .iter()
+            .map(|h| h.to_string())
+            .collect::<Vec<_>>(),
+        ["c.example"]
+    );
+    log.by(&owner, community_copies(&[], &["c.example"]));
+    assert!(log.state.replica_servers.is_empty());
+}
+
+/// A server keeping a copy reads the log, so no invite for anyone there
+/// may reveal its code: copies wait until each such live invite is gone,
+/// and none is made while a server keeps one.
+#[test]
+fn a_community_keeps_copies_only_while_its_invites_for_anyone_prove_their_code() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    let blocked = EntryError::Invalid(
+        "revoke the invites for anyone that reveal their code before servers keep copies",
+    );
+    // Neither an invite for one person, one used up, one expired nor a
+    // keyed one stands in the way.
+    log.by(&owner, invite_for(b"alice's", &alice));
+    log.by(&owner, invite(b"once", 0, 1));
+    log.by(&alice, join(&alice, b"once"));
+    log.by(&owner, invite(b"lapsed", 1, 0));
+    log.by(&owner, proven_invite(b"keyed"));
+    log.by(&owner, invite(b"open", 0, 0));
+    assert_eq!(
+        log.try_by(&owner, community_copies(&["c.example"], &[]))
+            .unwrap_err(),
+        blocked
+    );
+    log.by(
+        &owner,
+        PbChange::RevokeInvite(pb::RevokeInvite {
+            code_hash: invite_code_hash(b"open").to_vec(),
+        }),
+    );
+    log.by(&owner, community_copies(&["c.example"], &[]));
+    assert_eq!(
+        log.try_by(&owner, invite(b"another", 0, 0)).unwrap_err(),
+        EntryError::Invalid("while servers keep copies, an invite for anyone needs a code key")
+    );
+    log.by(&owner, proven_invite(b"another"));
+    log.by(&owner, invite_for(b"bob's", &Person::new()));
+    // Removing every copy lets plain invites be made again.
+    log.by(&owner, community_copies(&[], &["c.example"]));
+    log.by(&owner, invite(b"plain again", 0, 0));
 }
