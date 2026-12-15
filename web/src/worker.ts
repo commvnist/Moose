@@ -4715,12 +4715,6 @@ function admissionBody(admission: Admission, name: string) {
     : { invite_code: splitInvite(admission.inviteCode).code };
 }
 
-/// The hash a server knows an invite by, sent in place of its code for the
-/// invite page's preview, so opening a link tells the server no code.
-async function inviteCodeHash(code: string): Promise<string> {
-  return b64(new Uint8Array(await crypto.subtle.digest("SHA-256", unb64(code) as BufferSource)));
-}
-
 /// The name a new account here starts from: for a move, the account's
 /// name at its current home, so a move back finds its old account's name.
 function baseName(admission: Admission, displayName: string): string {
@@ -5451,7 +5445,9 @@ async function serve(request: Request): Promise<unknown> {
       if (!host) throw new Problem("That isn't an invite link.");
       return api(
         `${originOf(host)}/v1/invite`,
-        { invite_code_hash: await inviteCodeHash(splitInvite(request.inviteCode).code) },
+        // The code, not its hash: servers before this release know an
+        // invite only by its code, and its own server holds it anyway.
+        { invite_code: splitInvite(request.inviteCode).code },
         `${serverName(host)} can't be reached right now. Check the link, or try again later.`,
       );
     }
