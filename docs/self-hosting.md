@@ -201,7 +201,7 @@ an account on your server. To let anyone make one from its front page, set
 command. Accounts made that way join no community: they can add friends,
 talk with them and join communities by invite, yours included, but your
 community still needs an invite. Each network can make at most 3 accounts
-an hour this way. There is no other check that a person, rather than a
+an hour this way, per server process. There is no other check that a person, rather than a
 script, is signing up, so turn it on only if you're prepared to remove
 accounts made in bulk.
 

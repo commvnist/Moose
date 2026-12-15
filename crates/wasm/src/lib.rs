@@ -525,12 +525,19 @@ pub fn with_display_name(
 /// Whether `statement` (the bytes the home serves at
 /// `/.well-known/comvoip/rotation/{key}`, base64url) moves this device's
 /// identity away, signed by the recovery key its own `document` pins: the
-/// account's keys were changed on another device.
+/// account's keys were changed on another device. `newer` (or "") is the
+/// home's document, whose recovery-key changes are followed first.
 #[wasm_bindgen]
-pub fn rotated_away(document: &str, statement: &str) -> Result<bool, JsError> {
+pub fn rotated_away(document: &str, statement: &str, newer: &str) -> Result<bool, JsError> {
+    let newer = if newer.is_empty() {
+        None
+    } else {
+        Some(signed(newer)?)
+    };
     Ok(comvoip_core::identity::rotated_away(
         &signed(document)?,
         &signed(statement)?,
+        newer.as_ref(),
     ))
 }
 

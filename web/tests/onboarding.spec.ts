@@ -1318,7 +1318,7 @@ test.describe.serial("a community from its setup link", () => {
     const { context: laptop, page: bea2 } = await browserOfBea(browser);
     const { context: tablet, page: bea3 } = await browserOfBea(browser);
     await bea2.getByLabel("Password").fill("wrong horse battery");
-    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await bea2.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(bea2.getByRole("alert")).toContainText("That name and password don't match an account here.");
     await screen(bea2, "12a-sign-in");
 
@@ -1348,7 +1348,7 @@ test.describe.serial("a community from its setup link", () => {
       await route.continue();
     });
     await bea3.getByLabel("Password").fill("correct horse battery");
-    await bea3.getByRole("button", { name: "Sign in" }).click();
+    await bea3.getByRole("button", { name: "Sign in", exact: true }).click();
     await tabletWaiting;
 
     // The home stores the laptop's document, but the answer is lost: the
@@ -1361,14 +1361,14 @@ test.describe.serial("a community from its setup link", () => {
       await route.abort("connectionreset");
     });
     await bea2.getByLabel("Password").fill("correct horse battery");
-    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await bea2.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(bea2.getByRole("alert")).toContainText("Can't reach your server", { timeout: 30_000 });
     expect(homeVersion()).toBe("2");
     // She reloads before trying again: the browser kept the device.
     await bea2.reload();
     await bea2.getByLabel("Your name here").fill("bea");
     await bea2.getByLabel("Password").fill("correct horse battery");
-    await bea2.getByRole("button", { name: "Sign in" }).click();
+    await bea2.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(bea2.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
     expect(laptopPuts).toBe(1);
     expect(homeVersion()).toBe("2");
@@ -1447,7 +1447,7 @@ test.describe.serial("a community from its setup link", () => {
   test("a removed device keeps nothing, is signed out everywhere, and reads nothing sent after", async ({ browser }) => {
     const signIn = async (page: Page) => {
       await page.getByLabel("Password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(page.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
       await expect(log(page).getByText("first stone")).toBeVisible({ timeout: 60_000 });
     };
@@ -1520,7 +1520,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(await keptMessages(tablet)).toBe(0);
     await expect(tablet.getByText("said after the removals")).toHaveCount(0);
     // Signing in again makes it a new device.
-    await tablet.getByRole("button", { name: "Sign in" }).click();
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByLabel("Your name here").fill("bea");
     await signIn(tablet);
     await expect(log(tablet).getByText("said after the removals")).toBeVisible({ timeout: 60_000 });
@@ -1903,7 +1903,7 @@ test.describe.serial("a community from its setup link", () => {
   }) => {
     const signIn = async (page: Page, password: string) => {
       await page.getByLabel("Password").fill(password);
-      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
     };
     const home = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
@@ -2044,7 +2044,7 @@ test.describe.serial("a community from its setup link", () => {
     expect(await kept(tablet)).toEqual(["key"]);
 
     // The old password opens nothing; the new one does, as a new device.
-    await tablet.getByRole("button", { name: "Sign in" }).click();
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByLabel("Your name here").fill("bea");
     await signIn(tablet, "correct horse battery");
     await expect(tablet.getByRole("alert")).toContainText("That name and password don't match an account here.");
@@ -2140,7 +2140,7 @@ test.describe.serial("a community from its setup link", () => {
     // between (a reload asks the home again at once): a group Bea starts
     // from the tablet, signed in again after the change, is refused until
     // then, tried again, and reaches her as a friend's.
-    await tablet.getByRole("button", { name: "Sign in" }).click();
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await tablet.getByLabel("Your name here").fill("bea");
     await signIn(tablet, "battery staple horse");
     await expect(tablet.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
@@ -2256,7 +2256,7 @@ test.describe.serial("a community from its setup link", () => {
       await expect(again.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
       await again.getByLabel("Your name here").fill("ana");
       await again.getByLabel("Password").fill("correct horse battery");
-      await again.getByRole("button", { name: "Sign in" }).click();
+      await again.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(again.getByRole("heading", { name: "Chess club" })).toBeVisible({ timeout: 30_000 });
       const naming = async () => Buffer.from(await served(`http://127.0.0.1:${portC}`), "base64").includes("ana@c.localhost");
       await expect.poll(naming, { timeout: 30_000 }).toBe(true);
@@ -2311,7 +2311,7 @@ test.describe.serial("a community from its setup link", () => {
       await expect(laptop.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
       await laptop.getByLabel("Your name here").fill("eve");
       await laptop.getByLabel("Password").fill("correct horse battery");
-      await laptop.getByRole("button", { name: "Sign in" }).click();
+      await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
       await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });
       await friends(laptop);
       const devices = laptop.getByRole("region", { name: "Your devices" });
@@ -2419,7 +2419,7 @@ test.describe.serial("a community from its setup link", () => {
       await expect(page.getByRole("heading", { name: "Already have an account here?" })).toBeVisible({ timeout: 30_000 });
       await page.getByLabel("Your name here").fill("uma");
       await page.getByLabel("Password").fill(password);
-      await page.getByRole("button", { name: "Sign in" }).click();
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
     };
     const directOn = (db: string) =>
       Number(execFileSync("psql", [databaseUrl(db), "-tAc", "SELECT count(*) FROM spaces WHERE kind = 1"]).toString().trim());
@@ -2757,7 +2757,7 @@ test.describe.serial("a community from its setup link", () => {
       .toBe(true);
     await page.getByLabel("Your name here").fill("bea");
     await page.getByLabel("Password").fill("battery staple horse");
-    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
     const club = page.getByRole("heading", { name: "Go club" });
     await expect(club).toBeVisible({ timeout: 30_000 });
 

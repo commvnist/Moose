@@ -487,11 +487,11 @@ fn only_a_statement_by_the_pinned_recovery_key_moving_this_key_shows_it_rotated_
     let current = f.document(&f.identity, 1, vec![]);
     let new = SigningKey::generate().public();
     let moved = sign_rotation(&f.recovery, f.identity.public(), new, 1);
-    assert!(rotated_away(&current, &moved));
+    assert!(rotated_away(&current, &moved, None));
     let by_another = sign_rotation(&RecoveryKey::generate(), f.identity.public(), new, 1);
-    assert!(!rotated_away(&current, &by_another));
+    assert!(!rotated_away(&current, &by_another, None));
     let of_another = sign_rotation(&f.recovery, SigningKey::generate().public(), new, 1);
-    assert!(!rotated_away(&current, &of_another));
+    assert!(!rotated_away(&current, &of_another, None));
 }
 
 /// Two documents at version 3 made from one at version 2: a move to
@@ -737,4 +737,24 @@ fn a_document_keeps_only_the_newest_recovery_changes() {
         known.offer_document(&document),
         Err(IdentityError::RecoveryMismatch)
     );
+}
+
+#[test]
+fn a_device_that_missed_a_recovery_change_sees_a_key_change_signed_by_the_new_recovery_key() {
+    let f = Fixture::new();
+    let first = f.document(&f.identity, 1, vec![]);
+    let second_recovery = RecoveryKey::generate();
+    let changed = change_recovery(&f.identity, &first, &f.recovery, &second_recovery, 1).unwrap();
+    let new_identity = SigningKey::generate();
+    let certificate = issue_device_certificate(&new_identity, f.device.public(), "Laptop", 2);
+    let (statement, rotated) =
+        rotate_identity(&second_recovery, &changed, &new_identity, &certificate, 2).unwrap();
+    // Through the home's newer document, which carries the change.
+    assert!(rotated_away(&first, &statement, Some(&rotated)));
+    // A newer document whose changes don't lead to the signing key shows
+    // nothing.
+    assert!(!rotated_away(&first, &statement, Some(&first)));
+    // The replaced recovery key signing a key change is not taken.
+    let by_old = sign_rotation(&f.recovery, f.identity.public(), new_identity.public(), 3);
+    assert!(!rotated_away(&first, &by_old, Some(&rotated)));
 }

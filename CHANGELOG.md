@@ -47,11 +47,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   account's recovery key, signed by the current one, and shows the new
   one for saving. Identity documents carry the signed change, so every
   server and member follows it. Without the current key no one can make
-  a new one, so a stolen device can't lock its owner out.
+  a new one, so a stolen device can't lock its owner out once the recovery key
+  has been saved and is no longer kept on it.
+  Servers on releases before this one don't follow the change: until they
+  update, they refuse the account's sign-in once its recovery key is
+  replaced.
 - **Open sign-up.** A server's owner can let anyone make an account
   without an invite (`COMVOIP_OPEN_SIGNUP=true`, off by default), from
   the front page. Such an account joins no community; at most 3 are made
-  an hour from one network.
+  an hour from one network, per server process.
 - **Sound effects.** Soft sounds, drawn by the app as they play (no sound
   files), for a message arriving while you're elsewhere, sending one,
   joining and leaving a call, others joining and leaving it, mute and

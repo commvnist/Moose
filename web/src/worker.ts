@@ -3397,6 +3397,9 @@ async function adopt(document: string) {
   }
   keys.document = document;
   saved.identity = JSON.stringify(keys);
+  // A recovery key shown here for saving that another device has since
+  // replaced no longer works: it isn't offered any more.
+  if (saved.recovery && recovery_public(saved.recovery) !== next.recovery) saved.recovery = null;
   for (const c of conns.values()) {
     if (c.session) {
       c.session.set_document(document, Date.now());
@@ -3495,9 +3498,13 @@ async function keysChangedElsewhere(statement: string) {
 
 async function keysChangedTo(old: string, statement: string): Promise<boolean> {
   if (!saved || info(keysOf(saved).document).identity !== old) return false;
+  // The home's document carries any recovery-key change this device
+  // missed, which the statement may be signed by.
+  const newer = await homeDocument(homeName(saved));
+  if (!saved || info(keysOf(saved).document).identity !== old) return false;
   let away = false;
   try {
-    away = rotated_away(keysOf(saved).document, statement);
+    away = rotated_away(keysOf(saved).document, statement, newer ?? "");
   } catch {
     away = false;
   }
@@ -4511,7 +4518,6 @@ async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
     throw new Problem("Use a smaller picture.");
   }
   const keys = keysOf(saved);
-  const address = info(keys.document).address;
   const displayName = request.displayName.trim();
   if (displayName !== info(keys.document).displayName) {
     const rename = (current: string) =>
@@ -4520,15 +4526,19 @@ async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
     const first = rename(current);
     await adopt(first === null ? current : await storeDocument(saved.token, first, rename));
   }
+  await storeProfile({ status, about, picture, pictureType: picture ? request.pictureType : null });
+  push();
+}
+
+/// Seals `profile` for this account's address and stores it at its home.
+async function storeProfile(profile: Profile) {
   const key = await ownProfileKey(true);
-  if (!key) throw new Problem("Sign in again on this device to change your profile.");
-  const profile: Profile = { status, about, picture, pictureType: picture ? request.pictureType : null };
-  const sealed = sealProfile(key, address, profile);
-  const response = await authed(saved.token, "PUT", "/v1/account/profile", sealed);
+  if (!key || !saved?.token) throw new Problem("Sign in again on this device to change your profile.");
+  const address = info(keysOf(saved).document).address;
+  const response = await authed(saved.token, "PUT", "/v1/account/profile", sealProfile(key, address, profile));
   if (!response.ok) throw new Problem(`Your server answered ${response.status}. Try again.`);
   profiles.set(address, { at: Date.now(), profile });
   pushProfiles();
-  push();
 }
 
 // -- Recovery key --------------------------------------------------------------
@@ -4631,6 +4641,8 @@ function handOver(port: MessagePort) {
     list: saved.list,
     friends: saved.friends,
     conversations: saved.conversations,
+    profileKey: saved.profileKey,
+    profile: profiles.get(info(keys.document).address)?.profile ?? null,
   };
   port.postMessage({ handover });
   port.close();
@@ -4664,7 +4676,7 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// listed in the identity's next document, which names the new address,
 /// and a new vault key sealing what the old page handed over.
 function movedAccount(name: string) {
-  const { identitySeed, document, changedAt, list, friends, conversations } = movingHandover();
+  const { identitySeed, document, changedAt, list, friends, conversations, profileKey } = movingHandover();
   const host = location.host;
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
   const made = JSON.parse(
@@ -4682,6 +4694,7 @@ function movedAccount(name: string) {
     seal("servers", servers),
     seal("friends", friends),
     seal("conversations", conversations),
+    ...(profileKey ? [seal("profile", { key: profileKey })] : []),
   ];
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
@@ -4704,6 +4717,7 @@ function movedAccount(name: string) {
     recoveryMadeAt: 0,
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
+    ...(profileKey ? { profileKey } : {}),
   };
   return { document: made.document, vaultKey, items, state };
 }
@@ -4720,8 +4734,11 @@ function accountFor(displayName: string, name: string, admission: Admission, com
 /// lists, as a sign-in does.
 function accountMade(admission: Admission) {
   if (!("move" in admission) || !moving) return;
+  const { profile } = moving.handover;
   moving.port.close();
   moving = null;
+  // The profile, sealed again for the new address, at the new home.
+  if (profile) void storeProfile(profile).catch((e: unknown) => console.warn("comvoip: profile not moved:", e));
   void syncList();
   void syncVault("friends");
   void syncVault("conversations");

@@ -22,6 +22,10 @@ export interface Handover {
   list: ListEntry[];
   friends: FriendEntry[];
   conversations: ConversationEntry[];
+  /// The key the account's profile is sealed with, and the profile itself
+  /// as last read, to seal again for the new address.
+  profileKey?: string;
+  profile?: Profile | null;
 }
 
 export type Request =

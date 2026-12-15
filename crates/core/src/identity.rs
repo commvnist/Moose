@@ -482,8 +482,8 @@ pub fn revoke_device(content: &mut DocumentContent, device_key: &PublicKey) {
     content.revoked.drain(..excess);
 }
 
-/// The largest identity document body: about 40 devices and 100 revoked
-/// keys. Small enough that a community entry carrying one (a Join, an
+/// The largest identity document body: about 30 devices, 100 revoked keys
+/// and 8 recovery-key changes. Small enough that a community entry carrying one (a Join, an
 /// UpdateIdentity) stays under the 16 KiB entry limit.
 pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024;
 
@@ -576,13 +576,25 @@ pub fn rotate_identity(
     Ok((statement, next))
 }
 
-/// Whether `statement`, signed by the recovery key `document` pins, moves
-/// `document`'s identity key away: the key change a device of that key
+/// Whether `statement`, signed by the recovery key `document` pins (or
+/// the one its recovery-key changes lead to), moves `document`'s identity
+/// key away: the key change a device of that key
 /// missed, read from its home.
-pub fn rotated_away(document: &Signed, statement: &Signed) -> bool {
-    verify_document(document).is_ok_and(|d| {
-        verify_rotation(&d.recovery, statement).is_ok_and(|r| r.old_identity_key == d.identity_key)
-    })
+///
+/// `newer`, a later document of the identity (the one its home serves),
+/// carries any recovery-key changes made since `document`: the statement
+/// is checked against the key they lead to, so a device that missed a
+/// recovery-key change still sees a key change signed by the new one.
+pub fn rotated_away(document: &Signed, statement: &Signed, newer: Option<&Signed>) -> bool {
+    let Ok(mut known) = KnownIdentity::first_seen(document) else {
+        return false;
+    };
+    if let Some(newer) = newer.and_then(|n| verify_document(n).ok()) {
+        known.follow_recovery_changes(&newer);
+    }
+    let own = known.current_key();
+    // A statement by a replaced recovery key disputes the identity here.
+    matches!(known.offer_rotation(statement), Ok(Change::Rotated { old, .. }) if old == own)
 }
 
 pub fn sign_rotation(recovery: &RecoveryKey, old: PublicKey, new: PublicKey, now: u64) -> Signed {

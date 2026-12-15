@@ -311,6 +311,10 @@ export function NewRecoveryKey({
           Make a new recovery key if yours may have been seen by someone else. The old one stops working, and the new
           one shows at the top of the app for you to save.
         </p>
+        <p className="muted">
+          Servers that haven't updated to this version yet won't let this account sign in after the change, until they
+          do.
+        </p>
         {holdsCurrent ? (
           <p className="muted">This device still has your current recovery key, so you don't need to enter it.</p>
         ) : (
