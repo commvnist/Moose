@@ -1,7 +1,7 @@
 ---
 status: proposed
 date: 2026-12-15
-decision-makers: Nick (project owner; delegated open choices to the recommendation on 2026-12-09)
+decision-makers: Nick (project owner; 2026-12-15: "Go with your recommendation")
 ---
 
 # Content-free push wakes: Web Push from the home, woken by other servers with per-server tokens
@@ -32,18 +32,19 @@ Facts the options meet:
 2. Each server sends Web Push to the device directly.
 3. FCM for every platform, through a gateway the publisher runs.
 4. No push: notifications only while the app runs.
+5. The home wakes its devices from the conversation copies it keeps, and other servers only for communities.
 
 ## Decision Outcome
 
 Chosen option: 1, because it is the only one that reaches browsers at all (driver 1), keeps the endpoint that identifies the device to its push service on one server the person chose (driver 3), and needs no account anywhere (driver 4).
 
-The home keeps each device's Web Push subscription, made with the home's VAPID key, tied to the device's account session. For each server the device uses, it asks its home for a random token and gives it to that server with the level it wants (every message, or mentions only). When a stored message should wake the device, that server posts the token to the home, which sends one push encrypted to the device (RFC 8291) and padded to a fixed size, naming only the token's id and the kind of wake. The device maps the token id to a server itself, so the home never learns server names. The sender names the members and roles a message mentions to its server, in the clear, since the server must choose whom to wake; the server neither stores nor logs them.
+The home keeps each device's Web Push subscription, made with the home's VAPID key, tied to the device's account session. For each server the device uses, it asks its home for a random token and gives it to that server with the level it wants (every message, or mentions only). When a stored message should wake the device, that server posts the token to the home, which sends one push encrypted to the device (RFC 8291) and padded to a fixed size, naming only the token's id and the kind of wake. The device maps the token id to a server itself, so the home is never told server names, though it sees each wake's network address. A conversation the device reaches through its home has its wake registration relayed to the hub like its other requests. The sender names the members and roles a message mentions to its server, in the clear, since the server must choose whom to wake; the server neither stores nor logs them, but it learns who every message mentions.
 
 ### Consequences
 
 - Good: works with every browser's push service and every UnifiedPush distributor; nothing to sign up for; no content or sender leaves the devices; a lost token wakes one device at most once each 30 seconds.
 - Good: FCM can be added later for the Android app as one more endpoint behind a gateway, without changing servers.
-- Bad: the home learns when its account's devices are woken, and from which network address; a community server learns which members a message mentions. Both are what any targeted wake reveals to the party choosing or carrying it.
+- Bad: the home learns when its account's devices are woken, and from which network address. A community server learns which members and roles each message mentions, for every message, whether or not those members turned notifications on: more than the wakes alone reveal.
 - Bad: a home that is down delays no messages but silences pushes from every server until it is back.
 - Reversing: the tables and the gateway request are additive; dropping them stops pushes and loses nothing else.
 
@@ -70,6 +71,11 @@ Server integration tests with a stand-in push service that decrypts what it rece
 - Bad, driver 4: needs the publisher's Firebase project and gateway, through which every self-hosted server's pushes pass; Google sees every device's timing.
 - Bad: does nothing for browsers.
 
+### 5. Wakes from the home's conversation copies
+
+- Good, driver 3: the hub learns nothing; no token for conversations.
+- Bad: copies exist only where replicas are on and a member asked for one, and communities need tokens anyway, so two paths to keep right instead of one.
+
 ### 4. No push
 
 - Bad, driver 1.
@@ -77,4 +83,4 @@ Server integration tests with a stand-in push service that decrypts what it rece
 
 ## More Information
 
-Reopened if browsers start accepting pushes without a VAPID key per origin (option 2 becomes possible), if UnifiedPush stops accepting RFC 8030 requests, or if sealed sender (record 0006) needs servers to stop telling the sender's own devices apart. Plan: docs/design/0003-notifications-mentions-and-unread.md.
+Reopened if browsers start accepting pushes without a VAPID key per origin (option 2 becomes possible), if UnifiedPush stops accepting RFC 8030 requests, if a channel gains a secret shared by its members, stable across epochs and unknown to the server (mention hints could then be tags only the named member's registration matches), or when sealed sender and hidden membership (record 0006) land: the server then can't tell the sender's devices apart or check the sender's Mention @everyone right, and wake rows keyed by device record membership that record means to hide. Plan: docs/design/0003-notifications-mentions-and-unread.md.

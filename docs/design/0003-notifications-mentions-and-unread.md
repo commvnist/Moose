@@ -2,9 +2,9 @@
 
 - Status: in review
 - Owner: Nick
-- Approvers: Nick (delegated: build to the recommendation, 2026-12-09)
+- Approvers: Nick (delegated: "Go with your recommendation", and merging, releasing and deploying preapproved, 2026-12-15)
 - Decision record: docs/adr/0007-content-free-push-wakes.md (proposed)
-- Changes: 2026-12-15 first draft.
+- Changes: 2026-12-15 first draft. Same day, after the first review: conversations relayed through the home wake through the hub (SetWake is relayed); a wake's home is the member's home as the log names it, not the device's word; the Android app's push (UnifiedPush) joins this plan as S6; mention hints are stated as disclosing who each message mentions; role mentions follow the role's mentionable flag; desktop app limits stated; a release check against real push services added.
 
 ## Problem
 
@@ -19,7 +19,8 @@ Non-goals:
 
 - Message text or sender in a push. A push carries no content; the device opens and decrypts what arrived (record 0001 item 13).
 - Read state shared between an account's devices. Read markers stay on each device; syncing them through the vault is a later step.
-- Push for the Android app (Capacitor). It needs a UnifiedPush receiver in the native app, a device to test it on and, for an FCM fallback, a Firebase project the publisher owns: step S6, after this plan's other steps. Android phones get push now through the web app in Chrome, which supports Web Push.
+- An FCM fallback for Android phones with no UnifiedPush distributor installed. It needs a Firebase project the publisher owns and a gateway he runs (open question 1). Such phones get push through the web app in Chrome, which supports Web Push.
+- Push with the desktop app closed. The desktop and Android apps register no service worker; the desktop app notifies only while it runs (in the tray or minimised), through the system's notifications.
 - iPhone (the owner, 2026-12-15: "except iPhone").
 - Notification sounds and per-channel overrides beyond one level per server.
 
@@ -37,9 +38,11 @@ Non-goals:
 - **R4 Push with the app closed.** A device that turned notifications on gets a content-free push when, while it is not connected, a direct message, a mention, or a message in an "All messages" server arrives; the notification says what kind of thing arrived and where (by server name), and opening it shows the message. Source: as R1, and record 0001 item 13 (content-free wake-ups).
   - Erin closes her browser on her phone; Bea mentions her; within seconds her phone shows "You were mentioned on b.example".
   - Edge: a burst of 50 messages in a direct conversation gives one notification, not 50.
-- **R5 Push learns little.** The push service sees neither content nor sender, and payloads have a fixed size; a community server learns no more than which of its own devices a message wakes; the home learns which of its account's devices are woken and when, but not which servers (by name) or channels. Source: the request's "privacy-preserving" (coordinator's note, 2026-12-15) and record 0001's drivers.
+  - Edge: the direct conversation is hosted on Bea's home and Erin's device reaches it through Erin's home (the default relay): Erin is still woken.
+  - The Android app: with a UnifiedPush distributor (ntfy, say) installed, the app registers with it and shows the same notifications natively; without one, Settings says "Install a UnifiedPush app, such as ntfy, to get notifications when ComVOIP is closed."
+- **R5 Push learns little.** The push service sees neither content nor sender, and payloads have a fixed size. The server that stores a message learns which of its devices the message wakes and, from the sender's hints, which members and roles it mentions (whether or not they turned notifications on; never stored or logged). The home learns which of its account's devices are woken and when, and which server sends each wake by its network address, but not which channel or sender. Source: the request's "privacy-preserving" (coordinator's note, 2026-12-15) and record 0001's drivers.
 - **R6 Self-hostable without Google.** The server sends standard Web Push (RFC 8030, 8291, 8292), which works with any push service a browser or UnifiedPush distributor uses; nothing needs an account with Google or anyone else. Source: the request's "self-hostable without depending on Google where possible".
-- **R7 Controls.** Notifications are off until the person turns them on (the browser asks permission then); a server's level is "All messages", "Only mentions" (default) or "Nothing"; conversations always notify unless notifications are off; "Show message text" can be turned off. Source: Discord's defaults, proposed.
+- **R7 Controls.** Notifications are off until the person turns them on (the browser asks permission then); a server's level is "All messages", "Only mentions" (default) or "Nothing"; conversations always notify unless notifications are off; "Show message text" can be turned off. Where push isn't available (no `PushManager`, the browser refuses, or the Android app with no distributor), the toggle says why and notifications still show while the app runs. Source: Discord's defaults, chosen under the owner's delegation (2026-12-15: "Go with your recommendation").
 
 Quality targets:
 
@@ -56,9 +59,13 @@ Drivers: R4 to R6, ease for self-hosters, and the project's reuse rule (reuse on
 3. **FCM (Firebase) for everything.** Needs the publisher's Firebase project and credentials on every server, or a gateway the publisher runs, through which every self-hosted server's pushes pass; Google sees every device's timing. Kept only as a later fallback for Android phones without a UnifiedPush distributor (S6).
 4. **No push; notifications only while the app runs.** Meets R3 alone, fails R4.
 
+5. **The home wakes its devices from the conversation copy it keeps** (the reviewer's alternative). The home already copies its members' conversations each second (replicas.rs), so it could wake from new messages there with no token. Lost because copies exist only where replicas are on and a member asked for one, and a community needs the token path anyway; one path is simpler to keep right. Relaying `SetWake` like any other request reaches the hub on the same path the device's messages take.
+
 Detailed in docs/adr/0007-content-free-push-wakes.md.
 
-Mentions are written in the message text as tokens (`<@{identity hex}>`, `<@&{role id}>`, `@everyone`, `@here`), as Discord does, rather than a new field of the encrypted `Text`: the text is already end-to-end encrypted and every client renders it, the token survives any path a text takes, and a reader decides "mentions me" from what it decrypted. An older app shows the raw token, which is readable enough. The sender also gives its server the identities and roles the message names (`SendMessage.wake`), in the clear, because the server must choose whom to wake; that reveals no more than the wakes themselves would.
+Mention hints, decided under the owner's delegation: they tell the server that stores a message which members and roles it names, for every message that names anyone. The alternative that hides them, tags only the named member's devices can match, needs a secret every member shares and the server doesn't, stable across a channel's epochs so an offline device's registration stays valid; no such secret exists today (epoch keys change with each commit). Plain hints are chosen; record 0007 lists hidden tags as what reopens it.
+
+Mentions are written in the message text as tokens (`<@{identity hex}>`, `<@&{role id}>`, `@everyone`, `@here`), as Discord does, rather than a new field of the encrypted `Text`: the text is already end-to-end encrypted and every client renders it, the token survives any path a text takes, and a reader decides "mentions me" from what it decrypted. An older app shows the raw token, which is readable enough. The sender also gives its server the identities and roles the message names (`SendMessage.wake`), in the clear, because the server must choose whom to wake. This tells the server who each message mentions, which it could not read before (see the decision below).
 
 ## Design
 
@@ -73,7 +80,7 @@ flowchart LR
   D -- "opens the app, which connects and decrypts" --> C
 ```
 
-When the community is on Erin's home itself (a self-hoster's own users), the home wakes the device without the HTTP hop.
+When the community is on Erin's home itself (a self-hoster's own users), the home wakes the device without the HTTP hop. A conversation Erin's device reaches through her home (the default relay) is woken by its hub the same way: her `SetWake` is relayed to the hub like her other requests.
 
 ### Contracts
 
@@ -94,13 +101,13 @@ When the community is on Erin's home itself (a self-hoster's own users), the hom
 
 ```proto
 // Wakes this device, through its home, when a message here should notify
-// it while it isn't connected to this server. Replaces the device's
-// earlier one in this space; an empty token removes it. NOT_PERMITTED for
-// a device that isn't signed in as a member of the space.
+// it while it isn't connected to this server. The home is the member's
+// home as the log names it. Replaces the device's earlier one in this
+// space; an empty token removes it. NOT_PERMITTED for a device that isn't
+// signed in as a member of the space. A home relays it to a hub.
 message SetWake {
-  string home = 1;   // the device's home server, as its address names it
-  bytes token = 2;   // ≤ 64 bytes, from the home's POST /v1/push/tokens
-  WakeLevel level = 3;
+  bytes token = 1;   // ≤ 64 bytes, from the home's POST /v1/push/tokens
+  WakeLevel level = 2;
 }
 enum WakeLevel {
   WAKE_LEVEL_UNSPECIFIED = 0; // as MENTIONS
@@ -112,7 +119,9 @@ enum WakeLevel {
 `SendMessage` gains `Wake wake = 20` (`repeated bytes identities`, `repeated uint64 roles`, `bool everyone`), the mentions the text names. The server never stores or logs it. It wakes, after storing a non-control message and for each reader device other than the sender's identity's devices that has a wake here and no connection to this process:
 
 - in a conversation: every message;
-- in the community: level ALL: every message; MENTIONS: when the device's identity is in `identities`, holds a role in `roles`, or `everyone` is set, the latter two only if the sender has Mention @everyone in the channel (as Discord). Identities and roles that aren't the channel's readers are ignored. `@here` wakes no one (it names who is online).
+- in the community: level ALL: every message; MENTIONS: when the device's identity is in `identities`, holds a role in `roles` that is mentionable or the sender has Mention @everyone in the channel, or `everyone` is set and the sender has Mention @everyone there (as Discord). Identities and roles that aren't the channel's readers are ignored. `@here` wakes no one (it names who is online).
+
+An older server answers `SetWake` with an error; the app then counts that server as giving no wakes until its next connection, and doesn't retry. "No connection to this process" is per process: with several processes (`COMVOIP_PROCESSES`), a device connected to another one may be woken too; its push notification and the app's own carry the same tag, so the device shows one.
 
 A device's wake is coalesced per space to one each 30 s (a mention after an "all" wake still goes). Wakes go out from a queue of at most 10,000, 16 requests at once, batched per home; past the queue's size wakes are dropped and counted in a log line. A wake row unused and unrenewed for 30 days is deleted; a device renews it on every connection.
 
@@ -129,7 +138,7 @@ Removing a device or ending its session (sign-out, key change, removal) deletes 
 
 - Push services: one HTTPS POST per push, 5 s timeout, no redirects, public addresses only (the resolver `servers.rs` uses for cards), no retry. When a push service is down, the device gets no push and catches up when opened.
 - Member homes: one HTTPS POST per batch, 5 s timeout, no redirects, public addresses only (or `COMVOIP_PEER_ORIGINS` in tests), no retry.
-- Crates: `p256` (ECDH, ECDSA), `hkdf`, `aes-gcm`, already in `Cargo.lock` through the WebAuthn and OPAQUE crates, now named by the server. No new crate.
+- Crates: `p256` 0.13 (ECDH, ECDSA), `hkdf` 0.12, `aes-gcm` 0.10, already in `Cargo.lock` (p256 and aes-gcm through OpenMLS's RustCrypto backend and hpke-rs, hkdf through opaque-ke and comvoip-core), now named by the server: no new crate enters the build. A Web Push crate (`web-push`) was weighed and lost: it brings its own HTTP client and `ece` with OpenSSL, crates the tree doesn't have, for about 150 lines of encryption RFC 8291's own example checks.
 
 ## Risks and threat model
 
@@ -138,6 +147,7 @@ Failures:
 - A push service slow or down: wakes queue to 10,000 then drop with a log line; sending is never blocked (wakes are sent after the reply, off the request path).
 - A home down: the community's batch fails after 5 s, logged; no retry.
 - A restart mid-queue: queued wakes are lost; the device catches up when next opened. Accepted: a wake is a hint.
+- A conversation that moves or fails over (record 0005): wake rows stay at the old hub; the device registers at the new hub on its next connection, so until the app is next opened that conversation wakes no one. Accepted: moves are limited to one a week.
 
 Threats (STRIDE at each new crossing):
 
@@ -146,7 +156,8 @@ Threats (STRIDE at each new crossing):
 - Home → push service: payload encrypted to the device (RFC 8291) and padded to one size; the push service learns timing and the home's address, as any push does.
 - Sender → server (wake hints): a forged mention of a non-reader is ignored; `@everyone` or a role without the permission is ignored; hints are not stored or logged. Spam is bounded by Send Messages' existing rate limits and the per-device coalescing.
 - What each party learns: the community server learns that a message woke a device it already delivers to, and that device's home (already in its address) and level; the home learns when its account's devices are woken and from which network address, not which server by name, channel or sender (the token id maps to a server only on the device); the push service learns timing.
-- Sealed sender (record 0006, in another branch): once senders are hidden, the server cannot leave the sender's own devices out; their own message then wakes them and the app shows nothing for it. That branch adjusts the wake path when it lands.
+- Sealed sender and hidden membership (record 0006, in another branch): once senders are hidden, the server can neither leave the sender's own devices out (their own message wakes them; the app shows nothing for it) nor check Mention @everyone and role permissions against the sender (those wakes need the sealed-sender token's rights instead), and `push_wakes` rows are a lasting record of which devices are in which space, which hidden membership aims to remove (they would need to key on the member key and expire with it). The rebase onto that branch settles each.
+- `SetWake`'s home: taken from the log, never from the device, so a member cannot aim wake requests at an arbitrary host.
 
 Personal data: the push endpoint (identifies the device to its push service) and the wake rows. Purpose: delivering wakes the person turned on. Kept until notifications are turned off, the session ends, or the push service says the subscription is gone; rows at other servers until the home says the token is gone or 30 days unrenewed. Not in logs (log lines name the session hash prefix only). Backups hold them as long as backups are kept.
 
@@ -156,7 +167,9 @@ Personal data: the push endpoint (identifies the device to its push service) and
 - Server integration tests (crates/server/tests, real PostgreSQL, a stand-in push service on a local port that decrypts what it receives): a direct message to an offline device pushes once; a burst pushes once; a mention wakes in MENTIONS and a plain message doesn't; `@everyone` without the permission wakes no one; a connected device isn't woken; an unknown token is reported gone and the row deleted; a 410 deletes the subscription; an endpoint at a private address is refused.
 - Client engine unit test: the wake hints parsed from a text's tokens.
 - Browser suite (Playwright): mentions offered, inserted, highlighted; unread and mention badges after an offline period, and cleared on opening; a notification shown for a mention while the page is hidden (the Notification API recorded by the test), none for the channel being looked at.
-- Not tested: a real browser push service (Chromium headless reaches no push service from CI); the service worker's push handler is exercised by dispatching a push event in the browser test, not by a real push.
+- A relayed conversation: an integration test where the device's `SetWake` reaches the hub through its home, and a message there wakes it.
+- Not tested in the suite: a real browser push service (Chromium headless reaches no push service from CI); the service worker's push handler is exercised by dispatching a push event in the browser test, not by a real push. The Android app's receiver is built in CI only.
+- Must pass before shipping: the full Rust and browser suites; and, after deploying, a real push from the deployed server to a real Chrome (FCM's Web Push) and to an ntfy UnifiedPush endpoint, recorded in the release notes; failing that, release notes say push is untried on real services.
 
 ## Rollout and way back
 
@@ -165,11 +178,11 @@ Ships in the next release. Nothing is on until a person turns notifications on i
 ## Steps
 
 S1. feat(server): content-free Web Push from the home — delivers R4, R5, R6 (home half) — proven by the RFC 8291 vector unit test and server integration tests with a stand-in push service — after none — ~700 lines — way back: revert; tables unused
-S2. feat: wake devices for messages and mentions — delivers R1 (server half), R4, R5 — proven by server integration tests (DM, burst, mention, @everyone permission, connected device, gone token) and the engine's hint-parsing unit test — after S1 — ~600 lines — way back: revert; old clients never send SetWake
+S2. feat: wake devices for messages and mentions — delivers R1 (server half), R4, R5 — proven by server integration tests (DM, burst, mention, @everyone permission, mentionable role, connected device, gone token, relayed conversation) and the engine's hint-parsing unit test — after S1 — ~600 lines — way back: revert; old clients never send SetWake
 S3. feat(web): mentions and unread badges — delivers R1, R2 — proven by the browser suite — after S2 (the engine's hints) — ~600 lines — way back: revert — worth shipping alone
 S4. feat(web): notifications and push — delivers R3, R4, R7 — proven by the browser suite with the Notification API recorded and a dispatched push event — after S3 — ~500 lines — way back: revert; subscriptions lapse when the session ends
 S5. docs: self-hosting and the design's push row — delivers R6 (docs) — proven by reading — after S4 — ~40 lines — way back: revert
-S6. (later, own plan revision) feat(android): UnifiedPush receiver and native notifications, FCM fallback through a publisher gateway — R4 on the Android app — needs a device test and a Firebase project owned by the publisher.
+S6. feat(android): notifications and UnifiedPush in the app — delivers R3, R4, R7 on the Android app — proven by the CI build (apps.yml) and a native unit test of the payload's decryption; a device test is left to the owner — after S4 — ~400 lines — way back: revert; the app asks for nothing until notifications are turned on
 
 ## Open questions
 
