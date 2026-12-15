@@ -207,8 +207,8 @@ pub struct App {
     pub allowances: Arc<metered::Allowances>,
     /// Gateway sockets not yet signed in, per client network and in all.
     pub signing_in: Arc<Places<String>>,
-    /// Signed-in gateway sockets per identity.
-    pub sockets: Arc<Places<comvoip_core::keys::PublicKey>>,
+    /// Signed-in gateway sockets per identity, client network and site.
+    pub sockets: gateway::SocketPlaces,
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: Limiter<String>,
@@ -337,7 +337,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         auth_limits: Limiter::new(10.0 / 60.0, 20.0),
         allowances: Arc::default(),
         signing_in: Places::new(gateway::SIGNING_IN_PER_NETWORK, gateway::SIGNING_IN),
-        sockets: Places::new(gateway::SOCKETS_PER_IDENTITY, usize::MAX),
+        sockets: gateway::SocketPlaces::default(),
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
         probe_limits: Limiter::new(2.0, 60.0),
         peer_ip_limits: Limiter::new(peer::PEER_PER_SECOND, peer::PEER_BURST),

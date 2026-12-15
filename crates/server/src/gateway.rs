@@ -14,10 +14,10 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast;
 
 use crate::App;
-use crate::community::{CommunityService, Failure, prefix};
+use crate::community::{CommunityService, Failure, prefix, site};
 use crate::error::ApiError;
 use crate::identity::{self, LoginError, Session};
-use crate::limits::Bucket;
+use crate::limits::{Bucket, Place, Places};
 use crate::random_bytes;
 use crate::spaces::Lookup;
 use comvoip_core::keys::PublicKey;
@@ -36,8 +36,80 @@ pub const SIGNING_IN_BYTES: usize = 64 * 1024;
 pub const SIGNING_IN_PER_NETWORK: usize = 16;
 pub const SIGNING_IN: usize = 512;
 /// Signed-in sockets per identity: each of its devices, in a few tabs or
-/// apps, with room to spare. Each may send frames of `MAX_FRAME_BYTES`.
+/// apps, with room to spare. Each may send frames of `MAX_FRAME_BYTES`,
+/// and its connection buffers a frame until it has all of it.
 pub const SOCKETS_PER_IDENTITY: usize = 32;
+/// Signed-in sockets per client network (an IPv4 address or IPv6 /64)
+/// and per site (`community::site`: an IPv6 /56), held for each socket's
+/// life: a household, office or school behind one address, while a frame
+/// arriving on each holds at most 1 GiB per network.
+pub const SOCKETS_PER_NETWORK: usize = 64;
+pub const SOCKETS_PER_SITE: usize = 128;
+/// Of those, sockets of identities that are no member when they sign in.
+/// Such an identity costs nothing to make, so these get far fewer: a
+/// network's non-members hold at most 128 MiB in frames.
+pub const NON_MEMBER_SOCKETS_PER_NETWORK: usize = 8;
+pub const NON_MEMBER_SOCKETS_PER_SITE: usize = 16;
+
+/// Places for signed-in sockets, each held for a socket's life.
+pub struct SocketPlaces {
+    by_identity: Arc<Places<PublicKey>>,
+    by_network: Arc<Places<String>>,
+    by_site: Arc<Places<String>>,
+    non_members_by_network: Arc<Places<String>>,
+    non_members_by_site: Arc<Places<String>>,
+}
+
+impl Default for SocketPlaces {
+    fn default() -> Self {
+        Self {
+            by_identity: Places::new(SOCKETS_PER_IDENTITY, usize::MAX),
+            by_network: Places::new(SOCKETS_PER_NETWORK, usize::MAX),
+            by_site: Places::new(SOCKETS_PER_SITE, usize::MAX),
+            non_members_by_network: Places::new(NON_MEMBER_SOCKETS_PER_NETWORK, usize::MAX),
+            non_members_by_site: Places::new(NON_MEMBER_SOCKETS_PER_SITE, usize::MAX),
+        }
+    }
+}
+
+/// The places one signed-in socket holds, given back when dropped.
+struct SocketHeld {
+    _places: Vec<Place<String>>,
+    _identity: Place<PublicKey>,
+}
+
+/// Why a socket got no place.
+enum NoPlace {
+    Identity,
+    Network,
+}
+
+impl SocketPlaces {
+    /// Places for a socket of `identity` from `ip`, a member or not.
+    fn take(&self, identity: PublicKey, ip: IpAddr, member: bool) -> Result<SocketHeld, NoPlace> {
+        let identity = self.by_identity.take(identity).ok_or(NoPlace::Identity)?;
+        let mut places = vec![
+            self.by_network.take(prefix(ip)).ok_or(NoPlace::Network)?,
+            self.by_site.take(site(ip)).ok_or(NoPlace::Network)?,
+        ];
+        if !member {
+            places.push(
+                self.non_members_by_network
+                    .take(prefix(ip))
+                    .ok_or(NoPlace::Network)?,
+            );
+            places.push(
+                self.non_members_by_site
+                    .take(site(ip))
+                    .ok_or(NoPlace::Network)?,
+            );
+        }
+        Ok(SocketHeld {
+            _places: places,
+            _identity: identity,
+        })
+    }
+}
 /// Spaces one connection may have open.
 const MAX_OPEN_SPACES: usize = 1_000;
 /// A place for assembling a commit from parts, held by one identity
@@ -272,6 +344,9 @@ pub async fn upgrade(
         tracing::error!(%peer, "gateway connection has no read allowance: serve the router with comvoip_server::serve");
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    // From here, before the socket is handed over, so bytes sent right
+    // after the upgrade count too.
+    allowance.limit(SIGNING_IN_BYTES);
     let unsigned = Unsigned {
         place: signing_in,
         allowance,
@@ -527,8 +602,8 @@ async fn run(
     unsigned: Unsigned,
 ) -> Result<(), &'static str> {
     // The frame limit is the socket's, set at upgrade: until it signs in,
-    // the connection under it reads only what an `Auth` frame needs.
-    unsigned.allowance.limit(SIGNING_IN_BYTES);
+    // the connection under it reads only what an `Auth` frame needs (its
+    // allowance, also set at upgrade).
     let (mut tx, mut rx) = socket.split();
     let nonce: [u8; 32] = random_bytes();
     let challenge = pb::Challenge {
@@ -590,15 +665,29 @@ async fn run(
             return Err("login failed");
         }
     };
-    let Some(_socket) = app.sockets.take(session.identity) else {
-        let e = ApiError::new(
-            ErrorCode::RateLimited,
-            "This account has too many connections open. Close some tabs or apps and try again.",
-        );
-        let _ = tx
-            .send(COMMUNITY.error(request_id, &e, "sockets per identity"))
-            .await;
-        return Err("too many sockets for the identity");
+    let member = app.community.is_member(&session.identity).await;
+    let _socket = match app.sockets.take(session.identity, ip, member) {
+        Ok(held) => held,
+        Err(NoPlace::Identity) => {
+            let e = ApiError::new(
+                ErrorCode::RateLimited,
+                "This account has too many connections open. Close some tabs or apps and try again.",
+            );
+            let _ = tx
+                .send(COMMUNITY.error(request_id, &e, "sockets per identity"))
+                .await;
+            return Err("too many sockets for the identity");
+        }
+        Err(NoPlace::Network) => {
+            let e = ApiError::new(
+                ErrorCode::RateLimited,
+                "Too many connections are open from your network. Try again in a moment.",
+            );
+            let _ = tx
+                .send(COMMUNITY.error(request_id, &e, "sockets per network"))
+                .await;
+            return Err("too many sockets for the network");
+        }
     };
     let Unsigned { place, allowance } = unsigned;
     drop(place);

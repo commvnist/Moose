@@ -937,3 +937,61 @@ async fn sockets_not_signed_in_are_limited_per_network() {
     }
     assert!(reopened, "a closed socket gives its place back");
 }
+
+#[tokio::test]
+async fn signed_in_non_members_are_limited_per_network_and_per_site() {
+    use comvoip_server::gateway::{NON_MEMBER_SOCKETS_PER_NETWORK, NON_MEMBER_SOCKETS_PER_SITE};
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    // A new identity, free to make, signed in from `from`: never a member.
+    let sign_in = |from: String| {
+        let server = &server;
+        async move {
+            let person = Person::new();
+            let (client, ready) =
+                Client::login_from(server, &person, person.document(1, vec![]), Some(&from)).await;
+            (client, ready.map(|_| ()).map_err(|e| code(&e)))
+        }
+    };
+    let mut held = Vec::new();
+    // Every /64 of one /56 (2001:db8:0:100::/56) holds its share, until
+    // the site's are all held.
+    let networks = NON_MEMBER_SOCKETS_PER_SITE / NON_MEMBER_SOCKETS_PER_NETWORK;
+    for network in 0..networks {
+        let from = format!("2001:db8:0:1{network:02x}::1");
+        for _ in 0..NON_MEMBER_SOCKETS_PER_NETWORK {
+            let (client, ready) = sign_in(from.clone()).await;
+            assert_eq!(ready, Ok(()), "from {from}");
+            held.push(client);
+        }
+        let (_, ready) = sign_in(from.clone()).await;
+        assert_eq!(
+            ready,
+            Err(ErrorCode::RateLimited),
+            "past a network's share, from {from}"
+        );
+    }
+    let (_, ready) = sign_in("2001:db8:0:1ff::1".into()).await;
+    assert_eq!(
+        ready,
+        Err(ErrorCode::RateLimited),
+        "past a site's share, from a fresh /64"
+    );
+    // Another site is not held back.
+    let (_, ready) = sign_in("2001:db8:0:200::1".into()).await;
+    assert_eq!(ready, Ok(()));
+    // A closed socket gives its places back.
+    drop(held.pop());
+    let mut reopened = false;
+    for attempt in 0..50 {
+        // Each from a fresh /64 of the site, so only the site's share counts.
+        let (client, ready) = sign_in(format!("2001:db8:0:1{:02x}::1", 0x80 + attempt)).await;
+        if ready.is_ok() {
+            held.push(client);
+            reopened = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(reopened, "a closed socket gives its places back");
+}
