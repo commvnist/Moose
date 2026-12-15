@@ -1652,7 +1652,7 @@ fn event_json(event: &Event) -> Value {
             "type": "pins",
             "channel": channel,
             "pins": pins.iter().map(thread_json).collect::<Vec<_>>(),
-            "by": hex(by),
+            "by": by.as_ref().map(hex),
             "id": id,
         }),
         Event::UploadReady {

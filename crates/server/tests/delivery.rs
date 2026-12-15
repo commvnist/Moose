@@ -3612,3 +3612,50 @@ async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
             .unwrap();
     assert_eq!(left, 0);
 }
+
+#[tokio::test]
+async fn a_reply_sent_while_its_root_is_being_deleted_waits_and_is_refused() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let root = client
+        .send(channel, group.epoch(), vec![1; 32])
+        .await
+        .unwrap();
+    // A deletion under way: the root is locked and deleted, not yet
+    // committed, while the reply is sent.
+    let mut deletion = server.pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM messages WHERE id = $1")
+        .bind(root as i64)
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    let commit_once_waited_on = async {
+        let mut waited = 0;
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND query LIKE '%FROM messages%'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+            == 0
+        {
+            waited += 1;
+            assert!(waited < 500, "the reply never waited on its root");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        deletion.commit().await.unwrap();
+    };
+    let (sent, ()) = tokio::join!(
+        client.send_placed(channel, group.epoch(), vec![2; 32], root, false, false),
+        commit_once_waited_on,
+    );
+    assert_eq!(code(&sent.unwrap_err()), ErrorCode::NotFound);
+    let replies: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE thread = $1")
+        .bind(root as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(replies, 0);
+}

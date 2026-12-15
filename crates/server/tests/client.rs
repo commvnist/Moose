@@ -5680,7 +5680,7 @@ async fn a_pin_list_counts_only_while_its_sender_may_manage_messages() {
         !bob_peer
             .events
             .iter()
-            .any(|e| matches!(e, Event::Pins { pins, .. } if pins.is_empty())),
+            .any(|e| matches!(e, Event::Pins { pins, by: Some(_), .. } if pins.is_empty())),
         "a list from a sender who may no longer manage messages is not shown"
     );
 }

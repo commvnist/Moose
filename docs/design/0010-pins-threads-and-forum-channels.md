@@ -3,7 +3,7 @@
 - Status: approved (2026-12-15, by the owner's delegation: "Go with your recommendation", with merge, release and deploy preapproved)
 - Owner: Nick
 - Approvers: Nick
-- Decision record: docs/adr/0010-pins-threads-and-forum-channels.md (proposed)
+- Decision record: docs/adr/0010-pins-threads-and-forum-channels.md (accepted)
 - Changes: 2026-12-15 first draft; 2026-12-15 renumbered from 0003 (another branch took that number); the hash check is tested on the app's placement rules rather than in the browser, since a kept message can't be altered from a browser test.
 
 ## Problem
@@ -61,12 +61,12 @@ Thread replies, forum posts and pin lists are ordinary sealed messages of the ch
 - A pinned entry shows only when the fetched message's envelope hashes to its `hash`.
 - Pin lists are ordered by the server's id (the order the server stored them); the newest is the highest id.
 - Messages kept on the device (`comvoip-history`) also keep their sealed `thread`, `thread_hash` and `title` and the SHA-256 of their envelope, which the engine's message event carries. A kept message is shown where its kept thread places it, and a kept root or pinned message is checked against its kept hash.
-- A reply count is the server's until the thread is opened, then the count of replies that open there.
+- A reply count is the larger of the server's count from a page of history and the replies seen since.
 - In a forum channel a top-level message's title is its post title; one without a title is listed under its text's first line. A title elsewhere is ignored.
 
 ### Stored data
 
-Migration `0150_threads` adds `messages.thread BIGINT NOT NULL DEFAULT 0` and `messages.pins BOOLEAN NOT NULL DEFAULT false`; `0151_threads_index` (`-- no-transaction`, one statement) builds the index on `(space, channel, thread, id)` concurrently, which serves both the thread filter and the reply count. Existing rows read as top-level messages. Retention expiry deletes each message by its own age, except a thread's root, which is kept while its thread has a reply within retention.
+Migration `0150_threads` adds `messages.thread BIGINT NOT NULL DEFAULT 0` and `messages.pins BOOLEAN NOT NULL DEFAULT false`; `0151_threads_index` and `0152_pin_lists_index` (each `-- no-transaction`, one statement) build, concurrently, a partial index on `(space, channel, thread, id) WHERE thread <> 0`, which serves the thread filter and the reply count, and a partial index on `(space, channel, id) WHERE pins` for the pin lists. Existing rows read as top-level messages. Retention expiry deletes each message by its own age, except a thread's root, which is kept while its thread has a reply within retention.
 
 Deleting a message (live `DeleteMessage`, and the same entry replayed when a move or replica copies a log) deletes the messages of the thread it roots, in one function both paths call.
 

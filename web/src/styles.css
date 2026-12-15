@@ -2272,6 +2272,14 @@ label.inline {
   overflow-y: auto;
 }
 
+.pins .pin-gone {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.3rem 0.5rem;
+}
+
 .composer.forum textarea {
   flex: 1 1 0;
   width: auto;

@@ -1746,7 +1746,7 @@ function Chat({ screen }: { screen: Screen }) {
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
             community={{
-              pins: screen.pins[channel.id] ?? [],
+              pins: screen.pins[channel.id] ?? null,
               loaded: screen.loaded[channel.id] ?? [],
               root: thread?.channel === channel.id ? thread.root : null,
               onThread: (root) => {
@@ -3149,7 +3149,9 @@ function Conversation({
   /// A community channel's threads and pins: `root` is the thread shown in
   /// place of the channel, `onThread` opens one (null: back to the channel).
   community?: {
-    pins: ThreadRef[];
+    /// Null until the channel's pin lists are read, so a pin never
+    /// replaces a list not yet known.
+    pins: ThreadRef[] | null;
     loaded: ChatMessage[];
     root: number | null;
     onThread: (root: number | null) => void;
@@ -3175,7 +3177,7 @@ function Conversation({
   const [showPins, setShowPins] = useState(false);
   const pins = community?.pins ?? NO_PINS;
   const pinnedIds = useMemo(() => new Set(pins.map((p) => p.id)), [pins]);
-  const mayPin = threaded && channel.canManageMessages && !readOnly;
+  const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
   const counts = useMemo(
     () => (threaded && !root ? new Map(messages.map((m) => [m.id, replyCount(m, all)])) : undefined),
     [threaded, root, messages, all],
@@ -3197,10 +3199,14 @@ function Conversation({
     void client.request({ op: "setPins", channel: channel.id, pins: next });
   }
 
+  function unpin(id: number) {
+    setPins(pins.filter((p) => p.id !== id));
+  }
+
   function pin(m: ChatMessage) {
     const ref = refOf(m);
     if (!ref) return;
-    if (pinnedIds.has(m.id)) setPins(pins.filter((p) => p.id !== m.id));
+    if (pinnedIds.has(m.id)) unpin(m.id);
     else if (pins.length >= MAX_PINS) alert(`A channel holds up to ${MAX_PINS} pinned messages. Unpin one first.`);
     else setPins([ref, ...pins]);
   }
@@ -3438,7 +3444,7 @@ function Conversation({
                 return (
                   <li key={m.id}>
                     <button type="button" className="post" onClick={() => community.onThread(m.id)}>
-                      <strong>{m.title || "Untitled post"}</strong>
+                      <strong>{m.title || m.text.split("\n")[0] || "Untitled post"}</strong>
                       {m.text && <span className="muted snippet">{m.text}</span>}
                       <small className="muted">
                         {label(members.get(m.sender))} · {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
@@ -3657,10 +3663,19 @@ function Conversation({
                 const m = pinned(p, all);
                 return (
                   <li key={p.id}>
-                    {m === null ? (
-                      <p className="muted">Loading this message…</p>
-                    ) : m === "changed" ? (
-                      <p className="warning">This pinned message doesn't match the message the server now has under its id.</p>
+                    {m === null || m === "changed" ? (
+                      <div className="pin-gone">
+                        {m === null ? (
+                          <p className="muted">This message isn't available.</p>
+                        ) : (
+                          <p className="warning">This pinned message doesn't match the message the server now has under its id.</p>
+                        )}
+                        {mayPin && (
+                          <button type="button" onClick={() => unpin(p.id)}>
+                            Unpin
+                          </button>
+                        )}
+                      </div>
                     ) : (
                       <MessageRow
                         message={m}

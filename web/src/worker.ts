@@ -560,7 +560,8 @@ type EngineEvent =
   | { type: "deleted"; channel: number; id: number }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
   /// gives them.
-  | { type: "pins"; channel: number; pins: ThreadRef[]; by: string; id: number }
+  /// `by` null, `id` 0 and no pins: the channel pins nothing yet.
+  | { type: "pins"; channel: number; pins: ThreadRef[]; by: string | null; id: number }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
@@ -962,7 +963,11 @@ function addMessage(
       shown.replies = m.replies;
       shown.lastReplyAt = m.lastReplyAt;
     }
-    if (!shown.hash && m.hash) Object.assign(shown, placement(m));
+    // Only the message it kept: a server handing out another under its
+    // id names no reply or pin to it.
+    if (!shown.hash && m.hash && shown.sender === m.sender && shown.sentAt === m.sentAt && shown.text === m.text) {
+      Object.assign(shown, placement(m));
+    }
     return false;
   }
   const message: ChatMessage = {
@@ -1267,6 +1272,9 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   for (const s of c.spaces.values()) s.session?.disconnected();
   c.restored = fromSnapshot;
   c.screen.messages = {};
+  c.screen.loaded = {};
+  c.screen.pins = {};
+  for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
   c.screen.earlier = [];
   c.screen.view = JSON.parse(session.view(Date.now())) as View;

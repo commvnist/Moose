@@ -211,11 +211,13 @@ pub enum Event {
     /// A channel's pinned messages, newest pin first: the newest pin list
     /// whose sender may manage messages there, as `by` sent it in message
     /// `id`. Fetch messages not loaded with [`Engine::load_messages`], and
-    /// show each only where its hash matches.
+    /// show each only where its hash matches. Raised with no pins, `by`
+    /// None and `id` 0 when the server's pin lists hold none that counts,
+    /// so a new list is made from a known one.
     Pins {
         channel: Id,
         pins: Vec<ThreadRef>,
-        by: PublicKey,
+        by: Option<PublicKey>,
         id: u64,
     },
     /// Signed in; `member` is false until a join or founding lands.
@@ -1529,7 +1531,8 @@ impl Engine {
                     .iter()
                     .filter_map(|o| match o {
                         Outgoing::Text(text) => Some(text.saved()),
-                        // A pin list is made again from the list shown.
+                        // A pin change still queued isn't kept across a
+                        // restart: the moderator makes it again.
                         Outgoing::Control(_) | Outgoing::Pins(_) => None,
                     })
                     .collect(),
@@ -2001,9 +2004,12 @@ impl Engine {
         for channel in self.channels.values_mut() {
             // Keyring requests and answers belong to this connection's
             // view; history is asked for again on the next one, which
-            // brings what was sent while this device was away.
+            // brings what was sent while this device was away. A pin
+            // change goes as made: the whole list, sent again.
             channel.ready = false;
-            channel.outbox.retain(|o| matches!(o, Outgoing::Text(_)));
+            channel
+                .outbox
+                .retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
             channel.keyring = None;
             channel.asked_keyring = false;
             channel.keyring_claimed.clear();
@@ -2844,12 +2850,29 @@ impl Engine {
                 // A full page with none that counts: read further back.
                 let full = m.messages.len() >= PIN_PAGE as usize;
                 let oldest = m.messages.iter().map(|m| m.id).min();
-                if !self.history(channel, m.messages)
-                    && full
+                let (counted, unopened) = self.history(channel, m.messages);
+                if counted || unopened {
+                    // Shown, or older than the list shown; or a list this
+                    // device can't open yet, read again once a keyring
+                    // opens it.
+                } else if full
                     && page < PIN_PAGES
                     && let Some(before) = oldest
                 {
                     self.ask_pins(channel, before, page + 1);
+                } else {
+                    // Read back as far as lists are read, and none counts:
+                    // the channel pins nothing yet.
+                    let ch = self.channels.entry(channel).or_default();
+                    if ch.pins.is_none() {
+                        ch.pins = Some((0, Vec::new()));
+                        self.events.push(Event::Pins {
+                            channel,
+                            pins: Vec::new(),
+                            by: None,
+                            id: 0,
+                        });
+                    }
                 }
             }
             (Pending::KeyringClaim { channel, answer }, Reply::Ok(_)) => {
@@ -5411,9 +5434,9 @@ impl Engine {
     }
 
     /// Opens a page of `channel`'s history (any thread, pin lists or ids
-    /// asked for) and shows what it holds. True when a pin list in it
-    /// counted.
-    fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> bool {
+    /// asked for) and shows what it holds. Answers whether a pin list in
+    /// it counted, and whether any message in it couldn't be opened.
+    fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> (bool, bool) {
         let me = self.identity();
         let may_read_history = self
             .current_readers(channel)
@@ -5423,9 +5446,10 @@ impl Engine {
             .and_then(|slot| self.slots.get(&slot))
             .and_then(|s| s.group.as_ref())
         else {
-            return false;
+            return (false, !messages.is_empty());
         };
         let ch = self.channels.entry(channel).or_default();
+        let mut unopened = false;
         // Opened texts and pin lists, shown once the page is read.
         let mut pages = Vec::new();
         // Some text was sealed before this device's oldest key, so only
@@ -5473,9 +5497,13 @@ impl Engine {
                     {
                         missing_older = true;
                     }
+                    unopened = true;
                     continue;
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    unopened = true;
+                    continue;
+                }
             };
             ch.seen.insert(m.id);
             if let Some(gossip) = o.gossip.clone() {
@@ -5505,7 +5533,7 @@ impl Engine {
             .and_then(|slot| self.slots.get(&slot))
             .and_then(|s| s.group.as_ref())
         else {
-            return pins_counted;
+            return (pins_counted, unopened);
         };
         let ch = self.channels.entry(channel).or_default();
         if missing_older && may_read_history && !ch.asked_keyring {
@@ -5519,7 +5547,7 @@ impl Engine {
             ch.outbox.push_back(Outgoing::Control(request));
             self.sync_channel(channel);
         }
-        pins_counted
+        (pins_counted, unopened)
     }
 
     /// What an opened, non-control message shows: a text, placed by its
@@ -5612,7 +5640,7 @@ impl Engine {
         self.events.push(Event::Pins {
             channel,
             pins,
-            by: sender,
+            by: Some(sender),
             id,
         });
         true
