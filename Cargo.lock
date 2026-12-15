@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "comvoip-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "comvoip-core",
  "comvoip-proto",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "comvoip-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2 0.5.3",
  "chacha20poly1305",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "comvoip-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "comvoip-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -676,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "comvoip-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "comvoip-client",
