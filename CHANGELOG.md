@@ -66,6 +66,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   again. The lock changes or turns off only with the current PIN, and
   locks again after an hour without use (5 or 15 minutes, or only when
   the app closes, by choice), never during a call.
+- **Lock this device with a passkey.** On the website, in a browser
+  whose passkeys give the PRF extension, a passkey can lock the device
+  instead of a PIN, or with a PIN beside it as the other way in. One
+  passkey prompt unlocks; the passkey is made for this device's lock
+  alone, and its secret never leaves the browser.
 
 ## [0.3.0] - 2026-12-15
 

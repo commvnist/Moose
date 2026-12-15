@@ -30,15 +30,27 @@ export interface Handover {
 
 export type Request =
   | { op: "init" }
-  /// Opens a locked device with its PIN or passphrase.
+  /// Opens a locked device with its PIN or passphrase, or its passkey's
+  /// PRF output (base64url) for the lock's salt.
   | { op: "unlock"; pin: string }
+  | { op: "unlock"; prf: string }
   | { op: "lockState" }
   /// Minutes without input after which a locked device locks again, or
   /// null for only when the app closes.
   | { op: "lockIdle"; idle: number | null }
-  /// Locks this device with the PIN or passphrase `pin`, or turns its
-  /// lock off (null); `current` is the one set now, when one is.
-  | { op: "lockSet"; current?: string; pin: string | null }
+  /// Sets how this device unlocks: each of the PIN or passphrase and the
+  /// passkey (its credential, the lock's salt and the PRF output for it,
+  /// base64url) set anew, kept, or dropped (null); neither turns the lock
+  /// off. `current` proves a way set now, when one is.
+  | {
+      op: "lockSet";
+      current?: { pin: string } | { prf: string };
+      pin: { pin: string } | "keep" | null;
+      passkey: LockPasskey | "keep" | null;
+    }
+  /// Checks the proof a lock change will carry, before a passkey is made
+  /// for it, so a wrong one leaves no passkey behind.
+  | { op: "lockCheck"; current: { pin: string } | { prf: string } }
   /// Deletes everything this device keeps: its unlock was lost.
   | { op: "eraseDevice" }
   /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
@@ -626,7 +638,28 @@ export type Push =
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
-export type InitReply = { account: boolean } | { locked: { pin?: { digits: boolean } } };
+export type InitReply = { account: boolean } | { locked: LockedWays };
+
+/// The ways a locked device opens: its PIN's kind, and its passkey's
+/// credential and the lock's salt (base64url).
+export interface LockedWays {
+  pin?: { digits: boolean };
+  passkey?: { credentialId: string; salt: string };
+}
+
+/// A passkey made to lock this device, with its PRF output.
+export interface LockPasskey {
+  credentialId: string;
+  salt: string;
+  prf: string;
+}
+
+/// What `lockState` answers.
+export interface LockState {
+  pin: boolean;
+  passkey: { credentialId: string; salt: string } | null;
+  idle: number | null;
+}
 
 export interface Envelope {
   id: number;

@@ -278,7 +278,23 @@ export interface DeviceWay {
   wrap: Sealed;
 }
 
-export type Way = PinWay | DeviceWay;
+/// A passkey's PRF output, for a salt of this lock's own (never the
+/// vault's), is the way's secret.
+export interface PasskeyWay {
+  kind: "passkey";
+  /// The credential's id, base64url, so the prompt offers only it.
+  credentialId: string;
+  salt: Uint8Array<ArrayBuffer>;
+  wrap: Sealed;
+}
+
+export type Way = PinWay | PasskeyWay | DeviceWay;
+
+/// A way to set, with its secret: the PIN's or the passkey's.
+export type NewWay = { secret: Uint8Array<ArrayBuffer>; way: Omit<PinWay, "wrap"> | Omit<PasskeyWay, "wrap"> };
+
+/// The secret of a way set now, proving the person may change the lock.
+export type Proof = { kind: "pin" | "passkey"; secret: Uint8Array<ArrayBuffer> };
 
 /// The lock record, kept in the clear: what unlocking needs.
 interface Lock {
@@ -298,6 +314,7 @@ interface Lock {
 /// What the unlock screen needs to know.
 export interface LockInfo {
   pin?: { digits: boolean };
+  passkey?: { credentialId: string; salt: Uint8Array<ArrayBuffer> };
 }
 
 /// The storage key was replaced by another tab: this one must reload.
@@ -346,6 +363,15 @@ async function unwrapUnder(kek: CryptoKey, wrap: Sealed, extractable = false): P
     extractable,
     ["encrypt", "decrypt"],
   );
+}
+
+/// Each way of `news` with `key` wrapped under its secret, passkey first.
+async function wrapEach(news: NewWay[], key: CryptoKey): Promise<Way[]> {
+  const ways: Way[] = [];
+  for (const { secret, way } of news) {
+    ways.push({ ...way, wrap: await wrapUnder(await kekOf(secret), key) } as Way);
+  }
+  return ways.sort((a, b) => (a.kind === "passkey" ? -1 : 0) - (b.kind === "passkey" ? -1 : 0));
 }
 
 /// Whether two lists of ways are the same ways, by their wraps.
@@ -432,6 +458,7 @@ export class Store {
     const info: LockInfo = {};
     for (const way of this.lock.ways) {
       if (way.kind === "pin") info.pin = { digits: way.digits };
+      if (way.kind === "passkey") info.passkey = { credentialId: way.credentialId, salt: way.salt };
     }
     return info;
   }
@@ -441,8 +468,8 @@ export class Store {
     return this.lock !== null;
   }
 
-  /// Whether a PIN or passphrase is asked for (open or not).
-  isLocked(): boolean {
+  /// Whether a PIN or passphrase is one of the ways (open or not).
+  hasPin(): boolean {
     return this.pinWay() !== null;
   }
 
@@ -463,37 +490,56 @@ export class Store {
     return this.lock?.ways.find((w): w is PinWay => w.kind === "pin") ?? null;
   }
 
+  /// The passkey way's credential and salt, for its PRF output.
+  passkeyWay(): PasskeyWay | null {
+    return this.lock?.ways.find((w): w is PasskeyWay => w.kind === "passkey") ?? null;
+  }
+
   /// Opens the store with a way's 32-byte secret, finishing any re-keying
   /// a closed tab left (answering whether it did). Throws `WrongUnlock`
   /// when it doesn't open.
-  async unlock(secret: Uint8Array<ArrayBuffer>, history: boolean): Promise<boolean> {
-    const way = this.pinWay();
-    if (!this.lock || !way) throw new Error("This device has no lock to open.");
-    const kek = await kekOf(secret);
-    let key: CryptoKey;
-    try {
-      key = await unwrapUnder(kek, way.wrap);
-    } catch {
-      throw new WrongUnlock("That PIN isn't right.");
-    }
+  async unlock(proof: Proof, history: boolean): Promise<boolean> {
+    if (!this.lock) throw new Error("This device has no lock to open.");
+    const key = await this.openWith(proof);
+    if (!key) throw new Error("This device has no such way to open.");
     const rekeying = !!this.lock.rekeying;
     // Open only once re-keying is done, so a failure there can be tried
-    // again with the PIN.
+    // again with the PIN or passkey.
     if (rekeying) await this.rekey(key, history);
     this.key = key;
     return rekeying;
   }
 
-  /// Locks this device with a PIN or passphrase's secret: the data is
-  /// sealed again under a new storage key kept only wrapped under it.
-  /// Only for a device with no lock set yet.
-  async lockWithPin(secret: Uint8Array<ArrayBuffer>, way: Omit<PinWay, "wrap">, history: History | boolean): Promise<void> {
+  /// The storage key `proof` unwraps (extractable when asked), null when
+  /// no way is of its kind. Throws `WrongUnlock` when it doesn't open.
+  private async openWith(proof: Proof, extractable = false): Promise<CryptoKey | null> {
+    const way = proof.kind === "pin" ? this.pinWay() : this.passkeyWay();
+    if (!way) return null;
+    try {
+      return await unwrapUnder(await kekOf(proof.secret), way.wrap, extractable);
+    } catch {
+      throw new WrongUnlock(
+        way.kind === "passkey"
+          ? "That passkey doesn't open this device's lock."
+          : way.digits
+            ? "That PIN isn't right."
+            : "That passphrase isn't right.",
+      );
+    }
+  }
+
+  /// Locks this device with one or two ways (a passkey, a PIN or both):
+  /// the data is sealed again under a new storage key kept only wrapped
+  /// under each. Only for a device with no lock set yet.
+  private async lockWith(news: NewWay[], history: History | boolean): Promise<void> {
     if (this.lock || !this.key) throw new Error("This device is already locked.");
     const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-    const kek = await kekOf(secret);
-    const wrap = await wrapUnder(kek, fresh);
-    const lock: Lock = { v: 1, generation: randomId(), ways: [{ ...way, wrap }], rekeying: this.key };
-    const key = await unwrapUnder(kek, wrap);
+    const ways = await wrapEach(news, fresh);
+    const lock: Lock = { v: 1, generation: randomId(), ways, rekeying: this.key };
+    const key = await crypto.subtle.importKey("raw", await crypto.subtle.exportKey("raw", fresh), "AES-GCM", false, [
+      "encrypt",
+      "decrypt",
+    ]);
     await this.exclusive(async () => {
       // Only if no other tab set a lock meanwhile.
       await this.guarded(null, (s) => s.put(lock, "lock"));
@@ -503,16 +549,28 @@ export class Store {
     await this.rekey(key, history);
   }
 
-  /// Changes how this device unlocks: to the PIN `next` (its secret and
-  /// way), or to none. `current` is the secret of the PIN set now (null
-  /// when none is); throws `WrongUnlock` when it doesn't open the lock.
+  /// Throws `WrongUnlock` unless `proof` opens this device's lock.
+  async check(proof: Proof): Promise<void> {
+    if (!(await this.openWith(proof))) throw new WrongUnlock("This device isn't locked that way.");
+  }
+
+  /// Whether a PIN or passkey is asked for, so a change needs a proof.
+  asksProof(): boolean {
+    return this.pinWay() !== null || this.passkeyWay() !== null;
+  }
+
+  /// Changes how this device unlocks: each of the PIN and the passkey is
+  /// set anew, kept as it is (`"keep"`) or dropped (null); with neither,
+  /// the lock is off. `current` proves a way set now (null when none is);
+  /// throws `WrongUnlock` when it doesn't open the lock.
   async relock(
-    current: Uint8Array<ArrayBuffer> | null,
-    next: { secret: Uint8Array<ArrayBuffer>; way: Omit<PinWay, "wrap"> } | null,
+    current: Proof | null,
+    next: { pin: NewWay | "keep" | null; passkey: NewWay | "keep" | null },
     history: History | boolean,
   ): Promise<void> {
     if (!this.lock) {
-      if (next) await this.lockWithPin(next.secret, next.way, history);
+      const news = [next.passkey, next.pin].filter((n): n is NewWay => n !== null && n !== "keep");
+      if (news.length > 0) await this.lockWith(news, history);
       return;
     }
     // A first lock cut short is finished first: the record written below
@@ -520,28 +578,30 @@ export class Store {
     // opens with no prompt.
     if (this.lock.rekeying) await this.rekey(this.key!, history);
     const lock = this.lock;
-    const pin = this.pinWay();
-    let kek: CryptoKey;
-    let wrap: Sealed;
-    if (pin) {
-      if (!current) throw new WrongUnlock("Enter your current PIN.");
-      kek = await kekOf(current);
-      wrap = pin.wrap;
+    // The storage key, this once in a form that can be wrapped again.
+    let key: CryptoKey;
+    if (this.asksProof()) {
+      if (!current) throw new WrongUnlock("Enter your current PIN or use your passkey.");
+      const opened = await this.openWith(current, true);
+      if (!opened) throw new WrongUnlock("This device isn't locked that way.");
+      key = opened;
     } else {
       const device = lock.ways.find((w): w is DeviceWay => w.kind === "device")!;
-      kek = device.key;
-      wrap = device.wrap;
+      key = await unwrapUnder(device.key, device.wrap, true);
     }
-    // The storage key, this once in a form that can be wrapped again.
-    const key = await unwrapUnder(kek, wrap, true).catch(() => {
-      throw new WrongUnlock("That PIN isn't right.");
-    });
-    let ways: Way[];
-    if (next) {
-      ways = [{ ...next.way, wrap: await wrapUnder(await kekOf(next.secret), key) }];
-    } else {
+    const kept = (kind: "pin" | "passkey") => {
+      const way = kind === "pin" ? this.pinWay() : this.passkeyWay();
+      if (!way) throw new Error(`No ${kind} to keep.`);
+      return way;
+    };
+    const ways: Way[] = [];
+    for (const [kind, set] of [["passkey", next.passkey], ["pin", next.pin]] as const) {
+      if (set === "keep") ways.push(kept(kind));
+      else if (set) ways.push(...(await wrapEach([set], key)));
+    }
+    if (ways.length === 0) {
       const device = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["wrapKey", "unwrapKey"]);
-      ways = [{ kind: "device", key: device, wrap: await wrapUnder(device, key) }];
+      ways.push({ kind: "device", key: device, wrap: await wrapUnder(device, key) });
     }
     this.lock = await this.changeLock(lock, (stored) => ({ ...stored, ways }));
   }
