@@ -4308,6 +4308,17 @@ async function vaultOnce(item: VaultList): Promise<boolean> {
     const merged = merge_entries(JSON.stringify(saved[item] ?? []), remote, key);
     if (item === "members") {
       saved.members = JSON.parse(merged) as MemberEntry[];
+      // A community this device opened with the identity before the vault
+      // brought its member key (a new device signing in) opens again
+      // under the key, from nothing: what the identity's session kept
+      // there is no member's.
+      for (const c of [...conns.values()]) {
+        const kept = saved.servers[c.host];
+        if (!c.member && kept && memberOf(c.host)) {
+          kept.snapshot = null;
+          open(c.host);
+        }
+      }
     } else if (item === "friends") {
       saved.friends = JSON.parse(merged) as FriendEntry[];
       // A removal made on another device also drops an ask kept here from
