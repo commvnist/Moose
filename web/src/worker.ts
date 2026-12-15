@@ -4530,6 +4530,22 @@ async function saveProfile(request: Extract<Request, { op: "saveProfile" }>) {
   push();
 }
 
+/// Stores the profile a move handed over at the new home, once.
+async function moveProfile() {
+  const kept = saved?.profileToMove;
+  if (!kept) return;
+  try {
+    await storeProfile({ ...kept, picture: kept.picture ? unb64(kept.picture) : null });
+  } catch (error) {
+    console.warn("comvoip: the profile didn't move yet:", error);
+    return;
+  }
+  if (saved?.profileToMove === kept) {
+    delete saved.profileToMove;
+    await persist();
+  }
+}
+
 /// Seals `profile` for this account's address and stores it at its home.
 async function storeProfile(profile: Profile) {
   const key = await ownProfileKey(true);
@@ -4737,8 +4753,12 @@ function accountMade(admission: Admission) {
   const { profile } = moving.handover;
   moving.port.close();
   moving = null;
-  // The profile, sealed again for the new address, at the new home.
-  if (profile) void storeProfile(profile).catch((e: unknown) => console.warn("comvoip: profile not moved:", e));
+  // The profile, sealed again for the new address, at the new home: kept
+  // until that is done, and tried again at each start.
+  if (profile && saved) {
+    saved.profileToMove = { ...profile, picture: profile.picture ? b64(profile.picture) : null };
+    void persist().then(moveProfile);
+  }
   void syncList();
   void syncVault("friends");
   void syncVault("conversations");
@@ -4825,6 +4845,7 @@ async function serve(request: Request): Promise<unknown> {
       void syncVault("conversations");
       void flushOutbox();
       void homeDocument(homeName(saved)).then((d) => (d ? adopt(d) : undefined));
+      void moveProfile();
       void settleRecoveryChange().catch((e: unknown) => console.warn("comvoip: recovery key change unsettled:", e));
       void ownProfileKey(false)
         .then(() => push())

@@ -482,9 +482,10 @@ pub fn revoke_device(content: &mut DocumentContent, device_key: &PublicKey) {
     content.revoked.drain(..excess);
 }
 
-/// The largest identity document body: about 30 devices, 100 revoked keys
-/// and 8 recovery-key changes. Small enough that a community entry carrying one (a Join, an
-/// UpdateIdentity) stays under the 16 KiB entry limit.
+/// The largest identity document body: about 20 devices, 100 revoked keys
+/// and 8 recovery-key changes (with short device labels). Small enough
+/// that a community entry carrying one (a Join, an UpdateIdentity) stays
+/// under the 16 KiB entry limit.
 pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024;
 
 /// Verifies a document is self-consistent: signed by the identity key it

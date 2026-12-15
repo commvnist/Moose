@@ -757,4 +757,15 @@ fn a_device_that_missed_a_recovery_change_sees_a_key_change_signed_by_the_new_re
     // The replaced recovery key signing a key change is not taken.
     let by_old = sign_rotation(&f.recovery, f.identity.public(), new_identity.public(), 3);
     assert!(!rotated_away(&first, &by_old, Some(&rotated)));
+    // A document the home made up, naming a recovery key of its own,
+    // leads nowhere: a key change that key signs is not taken.
+    let forger = Fixture::new();
+    let forged = forger.document(&forger.identity, 9, vec![]);
+    let by_forger = sign_rotation(
+        &forger.recovery,
+        f.identity.public(),
+        forger.identity.public(),
+        3,
+    );
+    assert!(!rotated_away(&first, &by_forger, Some(&forged)));
 }
