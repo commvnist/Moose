@@ -1144,7 +1144,7 @@ function judgeHeld(k: Keeper) {
   for (const list of Object.values(k.screen.messages)) {
     list.forEach((m, i) => {
       if (judged.has(m)) return;
-      const held = session.held(m.sender, m.channel, m.text) ?? null;
+      const held = session.held(m.sender, m.channel, m.title ?? "", m.text) ?? null;
       const next = held === m.held ? m : { ...m, held };
       judged.add(next);
       list[i] = next;
@@ -1304,7 +1304,7 @@ async function search(where: string, k: Keeper | null | undefined, query: string
   const session = k?.session;
   return {
     ...found,
-    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.text)),
+    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, "", h.text)),
   };
 }
 

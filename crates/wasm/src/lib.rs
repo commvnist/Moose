@@ -1381,13 +1381,15 @@ impl Session {
             .report(channel as Id, id as u64, reason, comment, now_ms as u64);
     }
 
-    /// The automod rule a text from `sender` (hex identity) in `channel`
+    /// The automod rule a text from `sender` (hex identity) in `channel`,
+    /// or its forum post title (empty for none),
     /// matches under the rules as they stand, if any: such a text is shown
     /// hidden. Judges texts shown from what this device kept, and ones
     /// shown before the rules changed.
-    pub fn held(&self, sender: &str, channel: f64, text: &str) -> Option<String> {
+    pub fn held(&self, sender: &str, channel: f64, title: &str, text: &str) -> Option<String> {
         let sender = PublicKey::from_bytes(&manage::key_hex(sender).ok()?).ok()?;
-        self.engine.automod_hold(&sender, channel as Id, text)
+        self.engine
+            .automod_hold_post(&sender, channel as Id, title, text)
     }
 
     /// Asks again for the open reports this device holds, for a moderator:
@@ -1723,6 +1725,7 @@ fn event_json(event: &Event) -> Value {
                 "comment": r.comment,
                 "sender": r.reported.as_ref().map(|m| hex(&m.sender)),
                 "sentAt": r.reported.as_ref().map(|m| m.sent_at),
+                "title": r.reported.as_ref().map(|m| m.title.clone()),
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
                 "problem": r.problem,
             })).collect::<Vec<_>>(),

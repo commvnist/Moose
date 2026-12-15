@@ -3526,7 +3526,7 @@ function Conversation({
               <span className="sigil" aria-hidden="true">
                 <ThreadIcon size={18} />
               </span>
-              {root.title || "Thread"}
+              {root.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
             </h2>
             <p className="muted">in #{channel.name}</p>
           </>
@@ -3609,8 +3609,18 @@ function Conversation({
                 return (
                   <li key={m.id}>
                     <button type="button" className="post" onClick={() => community.onThread(m.id)}>
-                      <strong>{m.title || m.text.split("\n")[0] || "Untitled post"}</strong>
-                      {m.text && <span className="muted snippet">{m.text}</span>}
+                      {m.held && !channel.canManageMessages ? (
+                        <>
+                          <strong>Hidden post</strong>
+                          <span className="muted snippet">Hidden by this server's rule "{m.held}".</span>
+                        </>
+                      ) : (
+                        <>
+                          <strong>{m.title || m.text.split("\n")[0] || "Untitled post"}</strong>
+                          {m.held && <span className="muted snippet">Hidden from members by this server's rule "{m.held}".</span>}
+                          {m.text && <span className="muted snippet">{m.text}</span>}
+                        </>
+                      )}
                       <small className="muted">
                         {label(members.get(m.sender))} · {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
                       </small>
@@ -3935,6 +3945,7 @@ function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: 
       >
         <blockquote className="reported">
           <strong>{name}</strong>
+          {message.title && <p className="report-title">{message.title}</p>}
           <p>{message.text || "(files only)"}</p>
         </blockquote>
         <p className="muted">
@@ -4037,6 +4048,7 @@ function ReportItem({
       ) : (
         <blockquote className="reported">
           <strong>{who}</strong>
+          {report.title && <p className="report-title">{report.title}</p>}
           <p>{report.text || "(files only)"}</p>
         </blockquote>
       )}

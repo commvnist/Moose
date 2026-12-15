@@ -2115,7 +2115,10 @@ impl Engine {
         if self.paused_for_moderator(channel) {
             return self.fail(Some(channel), PAUSED);
         }
-        if let Some(why) = self.refuse_text(channel, &moderated(title, text)) {
+        if let Some(why) = self
+            .automod_refusal(channel, title)
+            .or_else(|| self.refuse_text(channel, text))
+        {
             return self.fail(Some(channel), why);
         }
         self.channels
@@ -5160,7 +5163,10 @@ impl Engine {
         }
         let refused = match self.channels[&channel].outbox.front() {
             Some(Outgoing::Text(text)) => {
-                self.automod_refusal(channel, &moderated(&text.title, &text.body))
+                // A forum post's title is judged on its own, so no term
+                // matches across it and the body.
+                self.automod_refusal(channel, &text.title)
+                    .or_else(|| self.automod_refusal(channel, &text.body))
             }
             _ => None,
         };
@@ -5445,10 +5451,11 @@ impl Engine {
                     if message.sender == self.identity() {
                         self.sent_at(channel, m.server_time);
                     }
-                    message.held = self.automod_hold(
+                    message.held = self.automod_hold_post(
                         &message.sender,
                         channel,
-                        &moderated(&message.title, &message.text),
+                        &message.title,
+                        &message.text,
                     );
                     self.events.push(Event::Message(Box::new(message)));
                 }
@@ -5636,11 +5643,8 @@ impl Engine {
                 if message.sender == me {
                     self.sent_at(channel, m.server_time);
                 }
-                message.held = self.automod_hold(
-                    &message.sender,
-                    channel,
-                    &moderated(&message.title, &message.text),
-                );
+                message.held =
+                    self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
                 self.events.push(Event::Message(Box::new(message)));
             }
         }
@@ -5943,14 +5947,6 @@ fn decode_entry(entry: &Signed) -> Option<pb::CommunityEntry> {
     pb::CommunityEntry::decode(entry.body.as_slice()).ok()
 }
 
-/// The text automod judges: a forum post's title with its body.
-fn moderated<'a>(title: &str, body: &'a str) -> std::borrow::Cow<'a, str> {
-    if title.is_empty() {
-        body.into()
-    } else {
-        format!("{title}\n{body}").into()
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

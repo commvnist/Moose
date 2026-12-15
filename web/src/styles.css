@@ -1579,6 +1579,10 @@ blockquote.reported p {
   white-space: pre-wrap;
 }
 
+blockquote.reported .report-title {
+  font-weight: 600;
+}
+
 ul.reports {
   list-style: none;
   margin: 0;

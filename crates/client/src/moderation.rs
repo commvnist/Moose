@@ -61,6 +61,8 @@ pub struct Reported {
     pub sender: PublicKey,
     pub device: PublicKey,
     pub sent_at: u64,
+    /// A forum post's title; empty for none.
+    pub title: String,
     pub text: String,
 }
 
@@ -143,6 +145,20 @@ impl Engine {
             .as_ref()?
             .automod_match(sender, channel, text)
             .map(str::to_owned)
+    }
+
+    /// The automod rule a message matches, if any: its forum post title
+    /// (empty for none) judged apart from its body, so no term matches
+    /// across the two.
+    pub fn automod_hold_post(
+        &self,
+        sender: &PublicKey,
+        channel: Id,
+        title: &str,
+        body: &str,
+    ) -> Option<String> {
+        self.automod_hold(sender, channel, title)
+            .or_else(|| self.automod_hold(sender, channel, body))
     }
 
     /// Publishes this device's report key, once per connection.
@@ -230,9 +246,9 @@ impl Engine {
     /// The reported message came: its sealed bytes are opened with the
     /// channel's keys, then the moderators' keys asked for.
     pub(crate) fn report_message(&mut self, filing: Filing, messages: Vec<pb::StoredMessage>) {
-        let stored = messages
-            .into_iter()
-            .find(|m| m.id == filing.message && m.channel == filing.channel && !m.control);
+        let stored = messages.into_iter().find(|m| {
+            m.id == filing.message && m.channel == filing.channel && !m.control && !m.pins
+        });
         let sealed = stored.and_then(|m| {
             let slot = self.slot_of(filing.channel)?;
             let s = self.slots.get(&slot)?;
@@ -403,14 +419,15 @@ impl Engine {
                         );
                     }
                     Ok(checked) => {
-                        let text = match &checked.content.kind {
-                            Some(pb::content::Kind::Text(t)) => t.body.clone(),
-                            _ => String::new(),
+                        let (title, text) = match &checked.content.kind {
+                            Some(pb::content::Kind::Text(t)) => (t.title.clone(), t.body.clone()),
+                            _ => (String::new(), String::new()),
                         };
                         report.reported = Some(Reported {
                             sender: checked.identity,
                             device: checked.device,
                             sent_at: checked.sent_at,
+                            title,
                             text,
                         });
                     }

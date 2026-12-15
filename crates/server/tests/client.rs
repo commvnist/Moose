@@ -5804,3 +5804,111 @@ async fn automod_and_slow_mode_stop_a_text_before_it_is_sent_and_automod_hides_o
     let got = alongside(&mut owner_peer, carol_peer.text(general, "oh darn")).await;
     assert_eq!(got.held.as_deref(), Some("No swearing"));
 }
+
+#[tokio::test]
+async fn a_forum_posts_title_is_judged_by_automod_and_reported_and_a_thread_reply_can_be_reported()
+{
+    let (server, _owner, mut owner_peer, mut bob_peer, _general) = with_bob().await;
+    assert!(owner_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "ideas".into(),
+            forum: true,
+            ..Default::default()
+        }),
+        owner_peer.clock(),
+    ));
+    let head = owner_peer.engine.community().unwrap().head_sequence + 1;
+    alongside(&mut owner_peer, bob_peer.at_head(head)).await;
+    let forum = bob_peer
+        .engine
+        .community()
+        .unwrap()
+        .channels
+        .iter()
+        .find(|(_, c)| c.forum)
+        .map(|(id, _)| *id)
+        .unwrap();
+    alongside(&mut owner_peer, bob_peer.ready(forum)).await;
+
+    // Before any rule: a post whose title alone will match one, and a reply
+    // in its thread.
+    bob_peer.engine.send_placed(
+        forum,
+        None,
+        "oh darn",
+        "nice weather",
+        vec![],
+        bob_peer.clock(),
+    );
+    let post = alongside(&mut owner_peer, bob_peer.text(forum, "nice weather")).await;
+    let root = root_of(&post);
+    bob_peer
+        .engine
+        .send_placed(forum, Some(root), "", "a reply", vec![], bob_peer.clock());
+    let reply = alongside(&mut owner_peer, bob_peer.text(forum, "a reply")).await;
+
+    let rules = pb::AutomodRules {
+        rules: vec![pb::AutomodRule {
+            name: "No swearing".into(),
+            trigger: Some(pb::automod_rule::Trigger::Keywords(pb::Keywords {
+                terms: vec!["darn".into()],
+                allow: vec![],
+            })),
+            exempt_roles: vec![],
+            exempt_channels: vec![],
+        }],
+    };
+    let change = Change::SetCommunity(pb::SetCommunity {
+        automod: Some(rules),
+        ..Default::default()
+    });
+    assert!(owner_peer.engine.change(change, owner_peer.clock()));
+    let head = owner_peer.engine.community().unwrap().head_sequence + 1;
+    alongside(&mut owner_peer, bob_peer.at_head(head)).await;
+
+    // A title that matches is refused at send, the body clean.
+    bob_peer
+        .engine
+        .send_placed(forum, None, "darn again", "clean", vec![], bob_peer.clock());
+    bob_peer
+        .until(|e| matches!(e, Event::Failed { channel: Some(c), message } if *c == forum && message.contains("No swearing")))
+        .await;
+
+    // A member reading the forum later sees the post held by its title.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(&mut owner_peer, carol_peer.ready(forum)).await;
+    let got = alongside(&mut owner_peer, carol_peer.text(forum, "nice weather")).await;
+    assert_eq!(got.held.as_deref(), Some("No swearing"));
+
+    // Carol reports the post and the reply in its thread: the moderator
+    // gets both, the post with its title.
+    for id in [post.id, reply.id] {
+        carol_peer.engine.report(
+            forum,
+            id,
+            pb::ReportReason::Harassment,
+            "",
+            carol_peer.clock(),
+        );
+        alongside(
+            &mut owner_peer,
+            carol_peer.until(|e| matches!(e, Event::Reported { message, .. } if *message == id)),
+        )
+        .await;
+    }
+    let Event::Reports(reports) = owner_peer
+        .until(|e| matches!(e, Event::Reports(r) if r.len() == 2))
+        .await
+    else {
+        unreachable!()
+    };
+    let shown = |id: u64| {
+        let r = reports.iter().find(|r| r.message == id).unwrap();
+        assert_eq!(r.problem, None);
+        let m = r.reported.as_ref().unwrap();
+        (m.title.clone(), m.text.clone())
+    };
+    assert_eq!(shown(post.id), ("oh darn".into(), "nice weather".into()));
+    assert_eq!(shown(reply.id), (String::new(), "a reply".into()));
+}

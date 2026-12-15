@@ -302,6 +302,8 @@ export interface Report {
   /// check out (`problem` says why).
   sender: string | null;
   sentAt: number | null;
+  /// A forum post's title; empty for none.
+  title: string | null;
   text: string | null;
   problem: string | null;
 }
