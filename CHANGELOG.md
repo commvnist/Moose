@@ -173,6 +173,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   its history from a server in its server's network that keeps one, and
   after 15 minutes can move the conversation there, as members already
   could to a copy on their home server.
+- **Failover with most members' word.** A member's app reading a
+  conversation's copy because its server is out of reach leaves a signed
+  report of it with the copy's server; a member moving the conversation
+  away gathers those reports from the servers its members' homes and
+  copies are on. A move carrying reports from most members may happen
+  within a week of the last one.
 
 ### Security
 

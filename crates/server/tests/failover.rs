@@ -1295,3 +1295,174 @@ async fn a_member_reads_a_network_copy_without_an_account_there_and_fails_over_t
         .await;
     at_c_bob.submit(entry).await.unwrap();
 }
+
+/// `person`'s report, on the log `client`'s open copy holds, that
+/// a.example was out of reach for the last 15 minutes.
+async fn own_report(client: &mut Client, person: &Person) -> Signed {
+    let state = Community::replay(&client.entries().await.unwrap()).unwrap();
+    let at = now();
+    sign_reachability(
+        &person.identity,
+        &state,
+        &Host::parse(A).unwrap(),
+        at - FAILOVER_AFTER_SECONDS,
+        at,
+    )
+}
+
+async fn leave(client: &mut Client, report: Signed) -> Result<Reply, pb::Error> {
+    client
+        .request(Request::LeaveReport(pb::LeaveReport {
+            report: Some(report),
+        }))
+        .await
+}
+
+/// Record 0005 item 6: within a week of the last move, a failover carrying
+/// the reports of most members is taken, though another member's home
+/// still reaches the hub. Carol's device, cut off from a though her home
+/// reaches it, leaves her report at her home's copy; Bob's home gathers it
+/// for his failover.
+#[tokio::test]
+async fn reports_gathered_from_most_members_exempt_a_failover_within_a_week() {
+    let (all, cut) = servers_linking(&[A, B, C, D], &[(B, A)]).await;
+    let (a, b, c, d) = (&all[0], &all[1], &all[2], &all[3]);
+    let mut moved = moved_to_a(a, d, D).await;
+    let carol = Person::new();
+    join_by_invite(
+        a,
+        &mut moved.at_a_alice,
+        &moved.chat.alice,
+        &carol,
+        "carol@c.example",
+    )
+    .await;
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+    let (mut at_c_carol, at_c) = kept_at(c, &carol, "carol@c.example", a, &moved).await;
+
+    cut.send_replace(true);
+    at_c_carol.open_space(at_c).await.unwrap();
+    // Only a member's own report is left.
+    let bobs = own_report(&mut at_c_carol, &moved.chat.bob).await;
+    let refused = leave(&mut at_c_carol, bobs).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
+    let carols = own_report(&mut at_c_carol, &carol).await;
+    leave(&mut at_c_carol, carols.clone()).await.unwrap();
+
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let Reply::GatheredReports(gathered) = at_b_bob
+        .request(Request::GatherReports(pb::GatherReports {}))
+        .await
+        .unwrap()
+    else {
+        panic!("gathered reports were expected");
+    };
+    assert_eq!(gathered.reports, vec![carols]);
+    let log = at_b_bob.entries().await.unwrap();
+    let state = Community::replay(&log).unwrap();
+    let mut reports = vec![own_report(&mut at_b_bob, &moved.chat.bob).await];
+    reports.extend(gathered.reports);
+    let failover = at_b_bob
+        .entry(
+            &moved.chat.bob.identity,
+            Change::HubMove(pb::HubMove {
+                space: at_b,
+                to_domain: B.into(),
+                reason: pb::MoveReason::Failover as i32,
+                base_sequence: state.head_sequence,
+                reachability: reports,
+            }),
+        )
+        .await;
+    at_b_bob.submit(failover).await.unwrap();
+    assert_eq!(followed_from(c, at_c).await.as_deref(), Some(A));
+}
+
+/// Servers a, b, c and d: a keeps a network listing c and d, which join
+/// it; b is in no network.
+async fn network_four() -> Vec<TestServer> {
+    use comvoip_server::config::NetworkConfig;
+    use comvoip_server::network::Invite;
+    let (all, _) = servers_linking_with(&[A, B, C, D], &[], |i, started, c| {
+        c.network_every = Duration::from_millis(500);
+        c.network = match i {
+            0 => Some(NetworkConfig::Keep(
+                [Host::parse(C).unwrap(), Host::parse(D).unwrap()].into(),
+            )),
+            2 | 3 => Some(NetworkConfig::Join(Invite {
+                id: started[0].app.server.public(),
+                keeper: Host::parse(A).unwrap(),
+            })),
+            _ => None,
+        };
+    })
+    .await;
+    all
+}
+
+/// `person`, homed at `home`, reading the copy `server` keeps of `chat`
+/// as a member with no account there.
+async fn reading_copy(
+    server: &TestServer,
+    chat: &Conversation,
+    person: &Person,
+    home: &str,
+) -> Client {
+    let (mut client, _) = Client::login_with(server, person, person.document_at(home, 1)).await;
+    let found = keep(&mut client, A, chat.space, &chat.root).await.unwrap();
+    assert_eq!(found.state, pb::replica_state::State::Ready as i32);
+    client.open_space(found.space).await.unwrap();
+    client
+}
+
+async fn gather(client: &mut Client) -> Vec<Signed> {
+    let Reply::GatheredReports(gathered) = client
+        .request(Request::GatherReports(pb::GatherReports {}))
+        .await
+        .unwrap()
+    else {
+        panic!("gathered reports were expected");
+    };
+    gathered.reports
+}
+
+/// A report left at one network server keeping a copy is gathered at
+/// another, which its log names as keeping copies though as no member's
+/// home; the other servers are asked once per copy in 30 seconds, however
+/// often members gather there.
+#[tokio::test]
+async fn a_report_left_at_one_keeper_is_gathered_at_another_and_keepers_are_asked_at_most_twice_a_minute()
+ {
+    let all = network_four().await;
+    let (a, c, d) = (&all[0], &all[2], &all[3]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let copies = Change::ReplicaSet(pb::ReplicaSet {
+        add: vec![C.into(), D.into()],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    let entry = chat.at_a_alice.entry(&chat.alice.identity, copies).await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+    let head = chat.at_a_alice.head().await.sequence as i64;
+    for server in [c, d] {
+        let copy = until_copied(server, chat.space).await;
+        until("the copy to take the whole log", || async {
+            log_head(server, copy).await == head
+        })
+        .await;
+    }
+
+    let (bob, alice) = (&chat.bob, &chat.alice);
+    let mut at_d_bob = reading_copy(d, &chat, bob, "bob@b.example").await;
+    let bobs = own_report(&mut at_d_bob, bob).await;
+    leave(&mut at_d_bob, bobs.clone()).await.unwrap();
+    let mut at_c_bob = reading_copy(c, &chat, bob, "bob@b.example").await;
+    assert_eq!(gather(&mut at_c_bob).await, vec![bobs.clone()]);
+
+    // Alice's report, left at d since, isn't asked for again yet.
+    let mut at_d_alice = reading_copy(d, &chat, alice, "alice@a.example").await;
+    let alices = own_report(&mut at_d_alice, alice).await;
+    leave(&mut at_d_alice, alices).await.unwrap();
+    assert_eq!(gather(&mut at_c_bob).await, vec![bobs]);
+}

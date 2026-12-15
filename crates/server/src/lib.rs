@@ -260,6 +260,9 @@ pub struct App {
     pub network: network::Network,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
+    /// Reports other servers gave for each replica here, shared by the
+    /// members gathering there (failover.rs).
+    pub gathered: failover::Gathered,
 }
 
 /// A started server and, if no community was founded yet, the one-time
@@ -373,6 +376,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
         network,
         push,
+        gathered: failover::Gathered::default(),
     });
     Ok(Started { app, claim_token })
 }
@@ -647,7 +651,7 @@ pub async fn serve(
                 tracing::warn!(error = %e, "expiring call ticket nonces failed; retrying in an hour");
             }
             if let Err(e) = failover::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring servers' spans of contact failed; retrying in an hour");
+                tracing::warn!(error = %e, "expiring servers' spans of contact and members' reachability reports failed; retrying in an hour");
             }
             if let Err(e) = push::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring unrenewed wakes failed; retrying in an hour");

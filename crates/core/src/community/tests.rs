@@ -1886,6 +1886,30 @@ fn a_failover_takes_its_signers_report_and_fresh_reports_from_members_and_most_e
     assert!(!direct.state.hub_move_exempt);
 }
 
+/// A report gathered from another member counts only for the
+/// conversation it names: Carol's report for another conversation she and
+/// Bob are in is refused, though signed by her and naming the same hub.
+#[test]
+fn a_failover_refuses_a_gathered_report_for_another_conversation() {
+    let owner = Person::new();
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    // Bob started the other one.
+    let mut other = Log::found_kind(&bob, pb::SpaceKind::Group);
+    other.admit(&bob, &carol);
+    other.time = log.time;
+    let head = log.state.head_sequence;
+    let long = FAILOVER_AFTER_SECONDS;
+    let reports = vec![report(&log, &bob, long), report(&other, &carol, long)];
+    assert_eq!(
+        log.try_by(&bob, failover("b.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::Invalid("a report for another conversation")
+    );
+}
+
 /// A group of three at the fork point (owner, Bob, Carol); the old hub's
 /// side and the side failing over to b.example, its move by `signer`.
 fn split(signer_is_bob: bool) -> (Person, Person, Person, Log, Log, Log) {

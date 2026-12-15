@@ -3518,10 +3518,18 @@ const FAILOVER_AFTER_MS = 15 * 60 * 1000;
 const FAILOVER_AGAIN_MS = 5 * 60 * 1000;
 /// When each conversation's failover was last signed, by key.
 const failedOver = new Map<string, number>();
+/// How often a device reading a copy leaves its member's report with the
+/// copy's server again: each is kept there an hour.
+const REPORT_AGAIN_MS = 5 * 60 * 1000;
+/// When this device last left its member's report of each conversation's
+/// hub out of reach, by key.
+const reportsLeft = new Map<string, number>();
 
 /// Fails each conversation read from a copy (its home's replica, or one
 /// a server keeps for the hub's network) over to that copy once its server
-/// has been out of reach for 15 minutes, so its members can send again.
+/// has been out of reach for 15 minutes, so its members can send again;
+/// from then on, leaves this member's report of it with that copy's
+/// server every 5 minutes, for a failover signed elsewhere to carry.
 function failOver() {
   if (!FAILOVER || !saved) return;
   const now = Date.now();
@@ -3530,7 +3538,13 @@ function failOver() {
     for (const s of [...c.spaces.values()]) {
       const since = s.reading && saved.unreachable?.[s.reading.host];
       if (!s.session || !readOnly(s) || s.moving || since === undefined || since === null) continue;
-      if (now - since < FAILOVER_AFTER_MS || now - (failedOver.get(s.key) ?? 0) < FAILOVER_AGAIN_MS) continue;
+      if (now - since < FAILOVER_AFTER_MS) continue;
+      // Left first, so a member failing over elsewhere meanwhile counts it.
+      if (now - (reportsLeft.get(s.key) ?? 0) >= REPORT_AGAIN_MS && s.session.leave_report(since, now)) {
+        reportsLeft.set(s.key, now);
+        afterSpace(c, s);
+      }
+      if (now - (failedOver.get(s.key) ?? 0) < FAILOVER_AGAIN_MS) continue;
       if (!s.session.fail_over(since, now)) continue;
       failedOver.set(s.key, now);
       afterSpace(c, s);

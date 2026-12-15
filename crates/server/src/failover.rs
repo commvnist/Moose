@@ -39,9 +39,10 @@
 //! ([`reached_meanwhile`]): it answers `refused` with its entries after the
 //! split, and this server gives way to them, so the split never stands.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
@@ -52,6 +53,7 @@ use comvoip_core::community::{self, Community, Side};
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
+use tokio::sync::OnceCell;
 
 use crate::App;
 use crate::community::{CommunityService, Failure};
@@ -280,12 +282,17 @@ async fn others_out_of_reach(
 pub struct ReachOf {
     hub: String,
     space: u64,
+    /// Whether to carry the reports members left here too.
+    #[serde(default)]
+    reports: bool,
 }
 
-/// `GET /v1/peer/reach?hub={domain}&space={id}`: whether the follower of
-/// the replica kept here of the conversation hosted at `hub` as `space`
-/// finds that hub out of reach now (`spaces.hub_unreachable_since`),
-/// answered only to a server its log names as a member's home.
+/// `GET /v1/peer/reach?hub={domain}&space={id}[&reports=true]`: whether
+/// the follower of the replica kept here of the conversation hosted at
+/// `hub` as `space` finds that hub out of reach now
+/// (`spaces.hub_unreachable_since`), with the reports members left here
+/// for it ([`left_reports`]) where asked, answered only to a server its
+/// log names as a member's home or among those keeping copies.
 pub async fn reach(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -309,15 +316,230 @@ pub async fn reach(
         return Err(peer::not_named("no replica of that conversation"));
     };
     let named = match app.spaces.get(id as u64).await? {
-        Some(service) => service.is_member_home(&peer).await,
+        Some(service) => service.is_member_home(&peer).await || service.names_keeper(&peer).await,
         None => false,
     };
     if !named {
         return Err(peer::not_named(
-            "a replica whose log doesn't name the peer as a member's home",
+            "a replica whose log doesn't name the peer as a member's home or keeper",
         ));
     }
-    Ok(peer::answer(pb::PeerReach { out_of_reach }))
+    let reports = if q.reports {
+        left_reports(&app.pool, id).await?
+    } else {
+        Vec::new()
+    };
+    Ok(peer::answer(pb::PeerReach {
+        out_of_reach,
+        reports,
+    }))
+}
+
+/// How long a report a member left at a replica here is kept.
+const REPORT_KEPT_SECONDS: f64 = 3600.0;
+/// The largest answer to `GET /v1/peer/reach` with reports: one per
+/// member, each under 300 bytes, for a conversation of up to a few
+/// thousand members.
+const REACH_REPORTS_BYTES: usize = 1 << 20;
+
+/// The reports members left at replica `id` within the hour.
+async fn left_reports(pool: &sqlx::PgPool, id: i64) -> Result<Vec<Signed>, ServerError> {
+    let rows: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT report FROM reach_reports WHERE space = $1 AND until > now()")
+            .bind(id)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| Signed::decode(r.as_slice()).ok())
+        .collect())
+}
+
+/// Answers `LeaveReport` on `conversation`, a replica kept here: keeps
+/// `author`'s own report that the hub the replica follows was out of
+/// their reach, made within 5 minutes of now, for an hour, in place of
+/// any they left before.
+pub async fn leave_report(
+    app: &App,
+    conversation: &CommunityService,
+    author: &PublicKey,
+    signed: &Signed,
+) -> Result<(), Failure> {
+    let (Some(old_hub), Some(state)) = (conversation.moved_to().await, conversation.state().await)
+    else {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "Reports are left only at a copy of a conversation hosted elsewhere.",
+        ));
+    };
+    if !conversation.is_member(author).await {
+        return Err(ApiError::not_a_member().into());
+    }
+    let report = community::verify_reachability(&state, signed).map_err(|e| {
+        refused(
+            ErrorCode::EntryRefused,
+            &format!("The server refused this report: {e}."),
+        )
+    })?;
+    if report.member != *author {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "Only a member's own report is left here.",
+        ));
+    }
+    if report.hub != old_hub.domain {
+        return Err(refused(
+            ErrorCode::EntryRefused,
+            &format!(
+                "The report names a server other than this conversation's hub, {}.",
+                old_hub.domain
+            ),
+        ));
+    }
+    let now = crate::gateway::now_seconds();
+    if report.at.abs_diff(now) > crate::community::MAX_CLOCK_SKEW_SECONDS {
+        return Err(refused(
+            ErrorCode::Clock,
+            "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO reach_reports (space, member, report, made_at, until)
+         VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+         ON CONFLICT (space, member) DO UPDATE SET report = $3, made_at = $4, until = EXCLUDED.until
+         WHERE reach_reports.made_at <= $4",
+    )
+    .bind(conversation.space() as i64)
+    .bind(author.as_bytes().as_slice())
+    .bind(signed.encode_to_vec())
+    .bind(report.at as i64)
+    .bind(REPORT_KEPT_SECONDS)
+    .execute(&app.pool)
+    .await
+    .map_err(ServerError::from)?;
+    Ok(())
+}
+
+/// How long the reports other servers gave for a replica here are used
+/// before they are asked again.
+const GATHERED_FOR: Duration = Duration::from_secs(30);
+
+/// The reports other servers gave for each replica here, by its space,
+/// with when they were first asked for: each `GatherReports` reads these
+/// within [`GATHERED_FOR`], so however many members gather at a replica,
+/// each server its log names is asked at most once in that time (those
+/// gathering together share the one request in flight).
+#[derive(Default)]
+pub struct Gathered(std::sync::Mutex<HashMap<u64, (Instant, Answers)>>);
+
+/// Other servers' reports for one replica, asked for once.
+type Answers = Arc<OnceCell<Vec<Signed>>>;
+
+impl Gathered {
+    /// The reports for replica `space`, asked for by the first caller in
+    /// each [`GATHERED_FOR`]; those past it are dropped.
+    fn at(&self, space: u64) -> Answers {
+        let now = Instant::now();
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|_, (at, _)| now.duration_since(*at) < GATHERED_FOR);
+        kept.entry(space)
+            .or_insert_with(|| (now, Arc::default()))
+            .1
+            .clone()
+    }
+}
+
+/// The reports each server `state`'s log names as a member's home or
+/// keeping copies, past this one and `old_hub`, gives for the conversation
+/// `old_hub` hosts (asked at once, each for at most `ASK_TIMEOUT`; one
+/// that doesn't answer adds none), unverified.
+async fn ask_reports(app: &App, state: &Community, old_hub: &community::Hub) -> Vec<Signed> {
+    let others: Vec<Host> = named_servers(app, state, &old_hub.domain)
+        .into_iter()
+        .filter(|h| *h != old_hub.domain)
+        .collect();
+    let path = format!(
+        "/v1/peer/reach?hub={}&space={}&reports=true",
+        old_hub.domain, old_hub.space
+    );
+    let path = &path;
+    let asked = others.iter().map(|other| async move {
+        let signature = peer::sign(app, other, "GET", path, &[], crate::gateway::now_seconds());
+        match app
+            .peers
+            .get(
+                other,
+                path,
+                &signature,
+                None,
+                ASK_TIMEOUT,
+                REACH_REPORTS_BYTES,
+            )
+            .await
+        {
+            Ok((status, body)) if status == reqwest::StatusCode::OK => {
+                pb::PeerReach::decode(body.as_slice()).map_or_else(|_| Vec::new(), |r| r.reports)
+            }
+            answer => {
+                tracing::info!(
+                    server = %other,
+                    answer = ?answer.as_ref().map(|(status, _)| status.as_u16()),
+                    "a server the log names gave no reachability reports for a failover"
+                );
+                Vec::new()
+            }
+        }
+    });
+    futures_util::future::join_all(asked)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Answers `GatherReports` on `conversation`, a replica kept here, for
+/// member `asker`: the reports left within the hour here and at each
+/// other server its log names as a member's home or keeping copies (their
+/// answers shared by every member gathering here within 30 seconds,
+/// [`Gathered`]), that verify against this copy's log and name the hub it
+/// follows, the newest of each member.
+pub async fn gather(
+    app: &App,
+    conversation: &CommunityService,
+    asker: &PublicKey,
+) -> Result<Vec<Signed>, Failure> {
+    let (Some(old_hub), Some(state)) = (conversation.moved_to().await, conversation.state().await)
+    else {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "Reports are gathered only at a copy of a conversation hosted elsewhere.",
+        ));
+    };
+    if !conversation.is_member(asker).await {
+        return Err(ApiError::not_a_member().into());
+    }
+    let mut found = left_reports(&app.pool, conversation.space() as i64).await?;
+    let theirs = app.gathered.at(conversation.space());
+    let theirs = theirs
+        .get_or_init(|| ask_reports(app, &state, &old_hub))
+        .await;
+    found.extend(theirs.iter().cloned());
+    let mut newest: std::collections::BTreeMap<PublicKey, (u64, Signed)> = Default::default();
+    for signed in found {
+        let Ok(report) = community::verify_reachability(&state, &signed) else {
+            continue;
+        };
+        if report.hub != old_hub.domain {
+            continue;
+        }
+        if newest
+            .get(&report.member)
+            .is_none_or(|(at, _)| *at < report.at)
+        {
+            newest.insert(report.member, (report.at, signed));
+        }
+    }
+    Ok(newest.into_values().map(|(_, signed)| signed).collect())
 }
 
 /// Notes, at a conversation's hub, that `peer` asked about each of
@@ -374,6 +596,9 @@ const CONTACT_KEPT_DAYS: i32 = 15;
 pub async fn expire(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM peer_contact WHERE last_at < now() - make_interval(days => $1)")
         .bind(CONTACT_KEPT_DAYS)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM reach_reports WHERE until < now()")
         .execute(pool)
         .await?;
     Ok(())

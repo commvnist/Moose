@@ -1013,13 +1013,23 @@ impl Session {
         Ok(self.engine.hub_choice(&candidates, &loads, now_ms as u64))
     }
 
-    /// While reading this conversation's replica at this device's home
-    /// because its hub can't be reached (since `since_ms`, Unix ms, 15
-    /// minutes or more ago): signs and submits the failover to the
-    /// replica, after which a `moved` event follows to it. False when not
-    /// reading a replica as a member, or too soon.
+    /// While reading a copy of this conversation (its home's replica, or
+    /// one kept for the hub's network) because its hub can't be reached
+    /// (since `since_ms`, Unix ms, 15 minutes or more ago): gathers other
+    /// members' reports from the copy's server, then signs and submits the
+    /// failover to the copy, after which a `moved` event follows to it.
+    /// False when not reading a copy as a member, or too soon.
     pub fn fail_over(&mut self, since_ms: f64, now_ms: f64) -> bool {
         self.engine.fail_over(since_ms as u64, now_ms as u64)
+    }
+
+    /// While reading a copy of this conversation because its hub has been
+    /// out of reach since `since_ms` (Unix ms), 15 minutes or more: leaves
+    /// this member's signed report of it with the copy's server, for a
+    /// failover elsewhere to carry. False when not reading a copy as a
+    /// member, or too soon.
+    pub fn leave_report(&mut self, since_ms: f64, now_ms: f64) -> bool {
+        self.engine.leave_report(since_ms as u64, now_ms as u64)
     }
 
     /// Follows this conversation to the hub its log names (a `moved`

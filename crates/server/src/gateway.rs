@@ -1090,6 +1090,8 @@ async fn handle(
                 | Request::GetHistory(_)
                 | Request::GetPresence(_)
                 | Request::GetVoice(_)
+                | Request::LeaveReport(_)
+                | Request::GatherReports(_)
         )
         && let Some(hub) = community.moved_to().await
     {
@@ -1107,6 +1109,23 @@ async fn handle(
             }
             match crate::moves::ask(app, session, &m).await {
                 Ok(state) => to.reply(id, Reply::MoveState(state)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::LeaveReport(l) => {
+            let Some(report) = l.report else {
+                return to.error(id, &ApiError::malformed(), "no report");
+            };
+            match crate::failover::leave_report(app, community, &session.identity, &report).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GatherReports(_) => {
+            match crate::failover::gather(app, community, &session.identity).await {
+                Ok(reports) => {
+                    to.reply(id, Reply::GatheredReports(pb::GatheredReports { reports }))
+                }
                 Err(f) => to.failure(id, f),
             }
         }
