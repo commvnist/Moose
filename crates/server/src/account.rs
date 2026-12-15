@@ -278,6 +278,14 @@ pub struct MemberProof {
     pub document: String,
     pub signature: String,
     pub time: u64,
+    /// For a member who took part here under a member key (decision record
+    /// 0006): the profile binding the member key to the identity (encoded
+    /// `MemberProfile`), and the member key's own signature on the same
+    /// move proof, both base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_signature: Option<String>,
 }
 
 /// How far a move proof's time may be from this server's clock.
@@ -638,17 +646,50 @@ async fn admit_member(
             "This device's clock is more than 5 minutes out. Correct it, then try again.",
         ));
     }
-    let mut known = app
-        .community
-        .member_identity(&document.identity_key)
-        .await
-        .ok_or_else(not_a_member)?;
+    let Some(mut known) = app.community.member_identity(&document.identity_key).await else {
+        return admit_member_key(app, proof, &signed, &document, name).await;
+    };
     match known.offer_document(&signed) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
         // Rotated away, another recovery key, or disputed: the log's member
         // is not this document's holder.
         Err(_) => return Err(not_a_member()),
     }
+    Ok(Admitted::Member {
+        known: Box::new(known),
+    })
+}
+
+/// Admits the identity of `document` as the holder of a member key in this
+/// server's community: the proof's profile binds a current member key to
+/// that identity, and the member key signed the same move proof. Showing
+/// the link to this server is what becoming its home does anyway.
+async fn admit_member_key(
+    app: &App,
+    proof: &MemberProof,
+    signed: &Signed,
+    document: &comvoip_core::identity::Document,
+    name: &str,
+) -> Result<Admitted, Failure> {
+    let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
+        return Err(not_a_member());
+    };
+    let (member_key, behind) =
+        comvoip_core::member::read_profile(&decode_b64(profile)?).map_err(|_| not_a_member())?;
+    if behind.identity_key != document.identity_key
+        || app.community.member_identity(&member_key).await.is_none()
+    {
+        return Err(not_a_member());
+    }
+    comvoip_core::account::verify_move_proof(
+        &member_key,
+        &decode_b64(signature)?,
+        &app.config.domain,
+        name,
+        proof.time,
+    )
+    .map_err(|_| not_a_member())?;
+    let known = KnownIdentity::first_seen(signed).map_err(|_| Failure::malformed())?;
     Ok(Admitted::Member {
         known: Box::new(known),
     })

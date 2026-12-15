@@ -7400,13 +7400,31 @@ async fn a_names_key_outlives_the_device_that_made_it() {
     assert!(other.engine.change(create_channel("plans"), now));
 }
 
+/// The keys `device` runs on in a community under the member key `member`
+/// (with member recovery key `recovery`), for the identity's `document`.
+fn member_keys_for(
+    member: &SigningKey,
+    recovery: comvoip_proto::v1::RecoveryPublic,
+    document: &Signed,
+    device: &SigningKey,
+) -> Keys {
+    use comvoip_core::member;
+    let current = comvoip_core::identity::verify_document(document).unwrap();
+    let member_device = member::device_key(member, &device.public());
+    Keys {
+        identity: SigningKey::from_seed(&member.to_seed()),
+        device: SigningKey::from_seed(&member_device.to_seed()),
+        document: member::document(member, recovery, &current),
+        certificate: issue_device_certificate(member, member_device.public(), "", 0),
+    }
+}
+
 /// Alice joins under a member key made for this community. The server
 /// knows only the member key and its device; the owner learns who is
 /// behind it from the profile her first text carries, sealed under the
 /// names key, and keeps knowing it after a reload.
 #[tokio::test]
 async fn a_member_key_shows_members_who_is_behind_it_and_the_server_only_the_key() {
-    use comvoip_core::identity::verify_document;
     use comvoip_core::member::{self, MemberKeys};
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.send(general, "first").await;
@@ -7415,14 +7433,12 @@ async fn a_member_key_shows_members_who_is_behind_it_and_the_server_only_the_key
     let identity_document = alice.document(1, vec![]);
     let member_keys = MemberKeys::generate();
     let member_key = member_keys.key.public();
-    let member_document = member_keys.document(&verify_document(&identity_document).unwrap());
-    let member_device = member::device_key(&member_keys.key, &alice.device.public());
-    let keys = Keys {
-        identity: SigningKey::from_seed(&member_keys.key.to_seed()),
-        device: SigningKey::from_seed(&member_device.to_seed()),
-        document: member_document,
-        certificate: issue_device_certificate(&member_keys.key, member_device.public(), "", 0),
-    };
+    let keys = member_keys_for(
+        &member_keys.key,
+        member_keys.recovery.public(),
+        &identity_document,
+        &alice.device,
+    );
     let mut alice_peer = Peer::connect(&server, keys, joining()).await;
     alongside(&mut owner_peer, alice_peer.ready(general)).await;
     assert!(alice_peer.engine.is_member());

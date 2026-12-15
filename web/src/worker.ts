@@ -52,6 +52,10 @@ import init, {
   vault_key,
   vault_open,
   vault_seal,
+  member_identity,
+  member_move_proof,
+  rotate_member,
+  new_member_keys,
   with_address,
   with_device,
   with_display_name,
@@ -123,6 +127,8 @@ import {
   type KeptKeyChange,
   type KeptMessage,
   type ListEntry,
+  type MemberEntry,
+  type SavedServer,
   type LockInfo,
   type NewWay,
   type Place,
@@ -456,6 +462,9 @@ interface Conn {
   moving: ((answer: MoveAnswer) => void)[];
   keptFor: Session | null;
   dropped: Set<string>;
+  /// Signed in with a member key (its community's), so it hosts no
+  /// conversations: those go on a connection signed in with the identity.
+  member: boolean;
 }
 
 type MoveAnswer = Extract<EngineEvent, { type: "moveProgress" } | { type: "moveRefused" }>;
@@ -504,6 +513,50 @@ interface Space {
 }
 
 const conns = new Map<string, Conn>();
+
+/// Connections signed in with the identity, for conversations hosted on a
+/// server whose community this account takes part in under a member key:
+/// that community's connection, in `conns`, signs in with the member key,
+/// so the server never sees the two keys on one connection.
+const identityConns = new Map<string, Conn>();
+
+/// The connection the conversations hosted on `host` use.
+function spaceConn(host: string): Conn | undefined {
+  return identityConns.get(host) ?? conns.get(host);
+}
+
+/// Every connection: communities' and conversations'.
+function allConns(): Conn[] {
+  return [...conns.values(), ...identityConns.values()];
+}
+
+/// What this device keeps of `c`'s community: none for a connection kept
+/// for conversations only.
+function keptOf(c: Conn): SavedServer | undefined {
+  return identityConns.get(c.host) === c ? undefined : saved?.servers[c.host];
+}
+
+/// The member key this account takes part in `host`'s community under, by
+/// the community's root: none where no root is known. Keys are made only
+/// away from home, but one stays when the account moves home there.
+function memberOf(host: string): MemberEntry | null {
+  if (!saved) return null;
+  let root = saved.list.find((e) => e.server === host)?.root;
+  const intent = saved.servers[host]?.intent;
+  if (!root && intent) root = (JSON.parse(intent) as { root?: string }).root;
+  if (!root) return null;
+  return present(saved.members ?? []).find((m) => m.root === root) ?? null;
+}
+
+/// The keys `host`'s community session runs on (identity JSON), and the
+/// profile it sends members when that is a member key.
+function communityKeys(host: string): { identity: string; profile: string | null } {
+  const m = memberOf(host);
+  if (!m) return { identity: saved!.identity, profile: null };
+  const made = JSON.parse(member_identity(m.seed, m.recovery, saved!.identity)) as Keys & { profile: string };
+  const { profile, ...keys } = made;
+  return { identity: JSON.stringify(keys), profile };
+}
 /// The server shown.
 let active = location.host;
 /// Home is shown, with this conversation open in it.
@@ -885,13 +938,14 @@ async function redeemTicket(where: string, event: { channel: number; via: string
 
 function handle(c: Conn, events: EngineEvent[]) {
   const screen = c.screen;
-  const kept = saved?.servers[c.host];
+  const kept = keptOf(c);
   let changed = false;
   for (const event of events) {
     if (callEvent(c.host, event)) continue;
     switch (event.type) {
       case "ownDocument":
-        void adopt(event.document);
+        // A member key's own document is made here from the identity's.
+        if (!c.member) void adopt(event.document);
         break;
       case "deviceRevoked":
         void lookForRemoval();
@@ -1493,7 +1547,7 @@ async function showFrom(where: string, k: Keeper, channel: number, id: number): 
   return messages.some((m) => m.id === id);
 }
 
-function newConn(host: string): Conn {
+function newConn(host: string, into = conns): Conn {
   const c: Conn = {
     host,
     session: null,
@@ -1516,31 +1570,53 @@ function newConn(host: string): Conn {
     moving: [],
     keptFor: null,
     dropped: new Set(),
+    member: false,
   };
-  conns.set(host, c);
+  into.set(host, c);
   return c;
 }
 
 /// A connection to `host`, started from its saved state. One already
 /// open for conversations there takes the community's session instead.
 function open(host: string): Conn {
-  const c = conns.get(host) ?? newConn(host);
+  const keys = communityKeys(host);
+  let c = conns.get(host);
+  if (c && keys.profile !== null && !c.member) {
+    // Conversations there keep the identity's connection; the community
+    // gets one of its own, signed in with the member key.
+    conns.delete(host);
+    if (c.spaces.size > 0) identityConns.set(host, c);
+    else close(c);
+    c = undefined;
+  }
+  c ??= newConn(host);
+  c.member = keys.profile !== null;
   c.session?.free();
   c.session = null;
   const kept = saved!.servers[host];
   if (kept.snapshot) {
-    start(c, restore(kept.snapshot, host), true);
+    start(c, restore(kept.snapshot, host, c.member ? (JSON.parse(keys.identity) as Keys).document : undefined), true);
   } else {
-    const session = new Session(saved!.identity, serverName(host), kept.intent ?? "{}");
+    const session = new Session(keys.identity, serverName(host), kept.intent ?? "{}");
     if (kept.inherit) session.inherit_keys(kept.inherit);
     start(c, session);
   }
+  // A home whose community knows this account by a member key still
+  // hosts its conversations and inbox for the identity.
+  if (c.member && host === saved!.home) connFor(host);
   return c;
 }
 
+/// Community texts go sealed, paid with anonymous tokens, where the server
+/// takes them (decision record 0006; off in a build with
+/// `VITE_COMVOIP_SEALED=0`).
+const SEALED_SENDING = import.meta.env.VITE_COMVOIP_SEALED !== "0";
+
 function start(c: Conn, session: Session, fromSnapshot = false) {
   c.session = session;
+  session.set_sealed_sending(SEALED_SENDING);
   if (saved?.profileKey) session.set_profile_key(saved.profileKey);
+  if (c.member) session.set_member_profile(communityKeys(c.host).profile ?? "");
   c.signedIn = false;
   for (const s of c.spaces.values()) s.session?.disconnected();
   c.restored = fromSnapshot;
@@ -1563,7 +1639,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
 function restart(c: Conn, intent: string) {
   if (!saved) return;
   c.session?.free();
-  const session = new Session(saved.identity, serverName(c.host), intent);
+  const session = new Session(c.member ? communityKeys(c.host).identity : saved.identity, serverName(c.host), intent);
   const inherit = saved.servers[c.host]?.inherit;
   if (inherit) session.inherit_keys(inherit);
   start(c, session);
@@ -1572,9 +1648,9 @@ function restart(c: Conn, intent: string) {
 /// A connection to `host` for the conversations it hosts: signed in only,
 /// whether or not this account is in its community.
 function connFor(host: string): Conn {
-  const existing = conns.get(host);
-  if (existing) return existing;
-  const c = newConn(host);
+  const existing = spaceConn(host);
+  if (existing && !existing.member) return existing;
+  const c = newConn(host, existing ? identityConns : conns);
   start(c, new Session(saved!.identity, serverName(host), "{}"));
   return c;
 }
@@ -1594,6 +1670,10 @@ function close(c: Conn) {
   ws?.close();
   c.session?.free();
   c.session = null;
+  if (identityConns.get(c.host) === c) {
+    identityConns.delete(c.host);
+    return;
+  }
   conns.delete(c.host);
   if (active === c.host && saved) active = saved.home;
 }
@@ -1891,7 +1971,7 @@ function refusedNames(): string[] {
 
 /// Every place's wake, again: after a change of settings or of push.
 function wakeAll() {
-  for (const c of conns.values()) {
+  for (const c of allConns()) {
     if (c.screen.view?.member) void wake(c.host, c, false);
     for (const s of c.spaces.values()) if (s.screen.view?.member) void wake(s.key, s, true);
   }
@@ -1968,7 +2048,7 @@ function sessionOf(where: string): {
 } | null {
   if (where.includes("/")) {
     const s = findSpace(where);
-    const c = s && conns.get(s.host);
+    const c = s && spaceConn(s.host);
     if (!s?.session || !c) return null;
     return { session: s.session, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
   }
@@ -2124,7 +2204,7 @@ function spaceKey(host: string, space: string): string {
 
 function findSpace(key: string): Space | null {
   const replica = saved?.spaces[key]?.replica;
-  return conns.get(hostOf(key))?.spaces.get(key) ?? (replica && conns.get(replica.host)?.spaces.get(key)) ?? null;
+  return spaceConn(hostOf(key))?.spaces.get(key) ?? (replica && spaceConn(replica.host)?.spaces.get(key)) ?? null;
 }
 
 /// Starts the session of conversation `key` from what this device keeps.
@@ -2170,9 +2250,9 @@ function openSpace(key: string) {
 /// where it is newer than the one the snapshot holds (a move, say, taken
 /// from another server's log after this snapshot was saved), so it signs
 /// in with that one and the server stores it.
-function restore(snapshot: string, host: string): Session {
+function restore(snapshot: string, host: string, document = keysOf(saved!).document): Session {
   const session = Session.restore(unb64(snapshot), serverName(host));
-  session.set_document(keysOf(saved!).document, Date.now());
+  session.set_document(document, Date.now());
   return session;
 }
 
@@ -2414,7 +2494,7 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
   // The old home of an account that moved hosts nothing new of it.
   const moved = movedTo();
   if (moved) throw new Problem(`Your account moved to ${moved.address}. Sign in there to keep using it on this device.`);
-  const c = conns.get(saved.home);
+  const c = connFor(saved.home);
   if (!c?.session || !c.signedIn) throw new Problem("Can't reach your server right now. Try again in a moment.");
   const space = await new Promise<string>((resolve, reject) => {
     const waiting = { resolve, reject };
@@ -2517,7 +2597,7 @@ function homeScreen(): HomeScreen | null {
       uploads: uploadsFor(s.key),
       name: title(shown, s),
       kind: shown.kind,
-      connection: conns.get(s.host)?.screen.connection ?? "offline",
+      connection: spaceConn(s.host)?.screen.connection ?? "offline",
       replaced: shown.replaced === true,
       gone: isGone(shown),
       host: serverName(hubOf(s).host),
@@ -2579,7 +2659,7 @@ const GONE_AFTER_MS = 7 * 24 * 3600 * 1000;
 function isGone(e: ConversationEntry): boolean {
   if (e.replaced) return true;
   if (!saved) return false;
-  const home = conns.get(saved.home);
+  const home = spaceConn(saved.home);
   return (
     // Judged only while this device reaches its home, so a device that
     // was itself offline a week doesn't count every conversation gone,
@@ -2587,7 +2667,7 @@ function isGone(e: ConversationEntry): boolean {
     // and has failed to reach the conversation's server since, so a
     // week's outage of this device's own network doesn't show it gone
     // before that server had its chance.
-    (conns.get(hostOf(e.conversation))?.failedAt ?? 0) > home.signedInAt &&
+    (spaceConn(hostOf(e.conversation))?.failedAt ?? 0) > home.signedInAt &&
     Date.now() - (saved.unreachable?.[hostOf(e.conversation)] ?? Infinity) >= GONE_AFTER_MS
   );
 }
@@ -3263,7 +3343,7 @@ async function moveConversation(key: string, to: string, placement = false) {
           done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
           return;
         }
-        afterSpace(conns.get(at.host)!, at);
+        afterSpace(spaceConn(at.host)!, at);
       }),
       Math.max(0, deadline - Date.now()),
       "late" as const,
@@ -3373,7 +3453,7 @@ async function placeConversations() {
     return t;
   };
   try {
-    for (const c of [...conns.values()]) {
+    for (const c of allConns()) {
       for (const s of [...c.spaces.values()]) await placeConversation(c, s, time);
     }
   } catch (e) {
@@ -3461,10 +3541,10 @@ function askReplica(s: Space, again = false) {
       delete kept.replica;
       void persist();
     }
-    if (s.relayed) unrelay(conns.get(s.host)!, s, false);
+    if (s.relayed) unrelay(spaceConn(s.host)!, s, false);
     return;
   }
-  const home = conns.get(saved.home);
+  const home = spaceConn(saved.home);
   const asked = replicaAsked.get(s.key);
   if (!home?.signedIn || !home.session || (!again && asked !== undefined && Date.now() - asked < REPLICA_ASK_MS)) return;
   replicaAsked.set(s.key, Date.now());
@@ -3476,7 +3556,7 @@ function askReplica(s: Space, again = false) {
 /// asked for again while it is copied, and forgotten if refused.
 function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>) {
   if (!saved) return;
-  const s = [...conns.values()]
+  const s = allConns()
     .flatMap((c) => [...c.spaces.values()])
     .find((x) => !readOnly(x) && serverName(hubOf(x).host) === event.from && hubOf(x).space === event.space);
   const kept = s && saved.spaces[s.key];
@@ -3486,7 +3566,7 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
       delete kept.replica;
       void persist();
     }
-    if (s.relayed) unrelay(conns.get(s.host)!, s, false);
+    if (s.relayed) unrelay(spaceConn(s.host)!, s, false);
   } else if (event.stage === "copying") {
     setTimeout(() => askReplica(s, true), 2_000);
   } else {
@@ -3518,8 +3598,8 @@ const failedOver = new Map<string, number>();
 function failOver() {
   if (!FAILOVER || !saved) return;
   const now = Date.now();
-  for (const c of [...conns.values()]) {
-    if (!c.signedIn || c.host !== saved.home) continue;
+  for (const c of allConns()) {
+    if (!c.signedIn || c.host !== saved.home || c.member) continue;
     for (const s of [...c.spaces.values()]) {
       const since = s.reading && saved.unreachable?.[s.reading.host];
       if (!s.session || !readOnly(s) || s.moving || since === undefined || since === null) continue;
@@ -3566,7 +3646,7 @@ function readReplica(hub: Conn, s: Space) {
 /// `hub` signed in again: the conversations read from replicas meanwhile
 /// return to it.
 function backToHub(hub: Conn) {
-  for (const c of [...conns.values()]) {
+  for (const c of allConns()) {
     for (const s of [...c.spaces.values()]) {
       if (s.reading?.host !== hub.host || s.relayed || !s.session?.back_to_hub()) continue;
       c.spaces.delete(s.key);
@@ -3608,7 +3688,7 @@ function readOnly(s: Space): boolean {
 /// The hub's connection closes once nothing else uses it.
 function relay(s: Space) {
   const replica = saved?.spaces[s.key]?.replica;
-  const home = saved && conns.get(saved.home);
+  const home = saved && spaceConn(saved.home);
   if (
     !RELAY ||
     !saved ||
@@ -3629,7 +3709,7 @@ function relay(s: Space) {
   } catch {
     return;
   }
-  const hub = conns.get(s.host);
+  const hub = spaceConn(s.host);
   hub?.spaces.delete(s.key);
   if (s.wakeTimer) clearTimeout(s.wakeTimer);
   s.wakeTimer = null;
@@ -3646,7 +3726,7 @@ function relay(s: Space) {
 
 /// Relays every conversation that can be, once the home signed in.
 function relayAll() {
-  for (const c of [...conns.values()]) {
+  for (const c of allConns()) {
     for (const s of [...c.spaces.values()]) relay(s);
   }
 }
@@ -3693,7 +3773,7 @@ function setReplicas(key: string, on: boolean) {
   if (!s.session.set_replicas_on_homes(on, Date.now())) {
     throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
   }
-  afterSpace(conns.get(s.host)!, s);
+  afterSpace(spaceConn(s.host)!, s);
 }
 
 /// How long a server's network peers, as it lists them, are shown
@@ -3745,7 +3825,7 @@ function setNetworkCopies(key: string, on: boolean) {
   if (!s.session.set_replica_servers(add, remove, Date.now())) {
     throw new Problem(s.screen.notice ?? "The change couldn't be signed.");
   }
-  afterSpace(conns.get(s.host)!, s);
+  afterSpace(spaceConn(s.host)!, s);
 }
 
 /// Takes conversation `key` off the shared list, and off this device with
@@ -3770,7 +3850,7 @@ function stopConversation(key: string) {
   if (s) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
     s.session?.free();
-    conns.get(s.host)?.spaces.delete(key);
+    spaceConn(s.host)?.spaces.delete(key);
   }
   if (selected === key) selected = null;
 }
@@ -3821,10 +3901,10 @@ async function friendMoved(identity: string, address: string): Promise<boolean> 
 /// Members whose address differs from the one kept for them as a friend:
 /// each is looked up (at most once at a time) and followed.
 const followingAddress = new Set<string>();
-function learnAddresses(members: { id: string; address: string }[]) {
+function learnAddresses(members: { identity: string; address: string }[]) {
   if (!saved) return;
   for (const friend of present(saved.friends)) {
-    const member = members.find((m) => m.id === hexOf(friend.identity));
+    const member = members.find((m) => m.identity === hexOf(friend.identity));
     if (!member || member.address === friend.address || followingAddress.has(friend.identity)) continue;
     followingAddress.add(friend.identity);
     void friendMoved(friend.identity, member.address)
@@ -4129,6 +4209,9 @@ async function syncOnce() {
   }
   if (!listed.ok) throw new Error(`listing the vault answered ${listed.status}`);
   listWarning = null;
+  // Member keys first, so a server another device joined under one opens
+  // with it here.
+  await syncVault("members");
   let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === "servers") ?? null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const remote = current
@@ -4150,10 +4233,11 @@ async function syncOnce() {
 
 let vaulting: Promise<void> = Promise.resolve();
 
-/// Merges this device's friends, conversations or verified people with
-/// the vault's and saves the merge to both, as `syncList` does for
-/// servers. Resolves whether this device's list now holds the vault's.
-function syncVault(item: "friends" | "conversations" | "verified"): Promise<boolean> {
+/// Merges this device's friends, conversations, verified people or
+/// member keys with the vault's and saves the merge to both, as
+/// `syncList` does for servers. Resolves whether this device's list now
+/// holds the vault's.
+function syncVault(item: VaultList): Promise<boolean> {
   const done = vaulting.then(() =>
     vaultOnce(item).catch((error: unknown) => {
       console.warn(`comvoip: ${item} didn't sync:`, error);
@@ -4164,18 +4248,22 @@ function syncVault(item: "friends" | "conversations" | "verified"): Promise<bool
   return done;
 }
 
-async function vaultOnce(item: "friends" | "conversations" | "verified"): Promise<boolean> {
+type VaultList = "friends" | "conversations" | "verified" | "members";
+
+async function vaultOnce(item: VaultList): Promise<boolean> {
   if (!saved?.vaultKey || !saved.token || movedTo()) return false;
   const vaultKey = saved.vaultKey;
-  const key = item === "conversations" ? "conversation" : "identity";
+  const key = item === "conversations" ? "conversation" : item === "members" ? "root" : "identity";
   type Item = { item: string; ciphertext: string; version: number };
   const listed = await account("GET", "/v1/account/vault");
   if (!listed.ok) return false;
   let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === item) ?? null;
   for (let attempt = 0; attempt < 3; attempt++) {
     const remote = current ? new TextDecoder().decode(vault_open(vaultKey, item, current.ciphertext)) : "[]";
-    const merged = merge_entries(JSON.stringify(saved[item]), remote, key);
-    if (item === "friends") {
+    const merged = merge_entries(JSON.stringify(saved[item] ?? []), remote, key);
+    if (item === "members") {
+      saved.members = JSON.parse(merged) as MemberEntry[];
+    } else if (item === "friends") {
       saved.friends = JSON.parse(merged) as FriendEntry[];
       // A removal made on another device also drops an ask kept here from
       // before it, so the removed person's next request is shown, not
@@ -4336,8 +4424,14 @@ async function adopt(document: string) {
   // A recovery key shown here for saving that another device has since
   // replaced no longer works: it isn't offered any more.
   if (saved.recovery && recovery_public(saved.recovery) !== next.recovery) saved.recovery = null;
-  for (const c of conns.values()) {
-    if (c.session) {
+  for (const c of allConns()) {
+    if (c.session && c.member) {
+      // The member document and profile are made again from this one.
+      const keys = communityKeys(c.host);
+      c.session.set_document((JSON.parse(keys.identity) as Keys).document, Date.now());
+      c.session.set_member_profile(keys.profile ?? "");
+      after(c);
+    } else if (c.session) {
       c.session.set_document(document, Date.now());
       after(c);
     }
@@ -4389,7 +4483,7 @@ async function lookForRemoval() {
 async function removed(keysChanged = false) {
   if (!saved) return;
   saved = null;
-  for (const c of [...conns.values()]) close(c);
+  for (const c of allConns()) close(c);
   if (inboxTimer) clearTimeout(inboxTimer);
   if (outboxTimer) clearTimeout(outboxTimer);
   inboxTimer = null;
@@ -4459,6 +4553,10 @@ async function keysChangedTo(old: string, statement: string): Promise<boolean> {
 let keyChange: {
   ceremony: string;
   made: Keys & { statement: string };
+  /// Member keys replaced with the identity key, as for `members` and
+  /// `memberStatements` in `KeptKeyChange`.
+  members: MemberEntry[];
+  memberStatements: Record<string, string>;
   passkey: boolean;
   password: { registration: PasswordRegistration; password: string; response: string } | null;
 } | null = null;
@@ -4480,11 +4578,13 @@ async function finishKeyChange(
     const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
     const vault: { item: string; ciphertext: string }[] = [];
     for (const i of items) {
-      // The identity is replaced below, and the old ways in go.
-      if (i.item === "identity" || i.item.startsWith("wrap/")) continue;
+      // The identity and member keys are replaced below, and the old ways
+      // in go.
+      if (i.item === "identity" || i.item === "members" || i.item.startsWith("wrap/")) continue;
       vault.push({ item: i.item, ciphertext: vault_seal(vaultKey, i.item, vault_open(oldKey, i.item, i.ciphertext)) });
     }
     const { statement, ...keys } = change.made;
+    if (change.members.length > 0) vault.push({ item: "members", ciphertext: vault_seal(vaultKey, "members", encode(change.members)) });
     vault.push({
       item: "identity",
       ciphertext: vault_seal(
@@ -4512,7 +4612,14 @@ async function finishKeyChange(
     // this device on the new keys (see lookForKeyChange).
     // An earlier change that may still land (a 5xx it got) stays kept
     // beside this one: whichever the home holds is taken.
-    const kept: KeptKeyChange = { identity: JSON.stringify(keys), statement, vaultKey, earlier: s.keyChange };
+    const kept: KeptKeyChange = {
+      identity: JSON.stringify(keys),
+      statement,
+      vaultKey,
+      members: change.members,
+      memberStatements: change.memberStatements,
+      earlier: s.keyChange,
+    };
     s.keyChange = kept;
     await persist();
     let response: Response;
@@ -4565,7 +4672,7 @@ async function takeNewKeys(change: KeptKeyChange) {
   // The epoch keys this browser held, so history it could read stays
   // readable to its new device.
   const keys = new Map<string, string>();
-  for (const c of conns.values()) {
+  for (const c of allConns()) {
     roots.set(c.host, c.screen.view?.community?.root);
     if (c.session) keys.set(c.host, c.session.epoch_keys());
     for (const space of c.spaces.values()) {
@@ -4586,17 +4693,27 @@ async function takeNewKeys(change: KeptKeyChange) {
   };
   for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, host, kept.snapshot);
   for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, kept.at?.host ?? key.slice(0, key.lastIndexOf("/")), kept.snapshot);
-  for (const c of [...conns.values()]) close(c);
+  for (const c of allConns()) close(c);
   const rotate = (root: string | undefined) =>
     JSON.stringify({ rotate: { statement: change.statement }, ...(root ? { root } : {}) });
+  // Where a community knows this account by a member key, the new member
+  // key takes its membership over, by the statement its member recovery
+  // key signed.
+  const memberRoots = new Map(present(s.members ?? []).map((m) => [m.root, m]));
   for (const [host, kept] of Object.entries(s.servers)) {
+    const root = roots.get(host) ?? s.list.find((e) => e.server === host)?.root;
+    const member = root ? memberRoots.get(root) : undefined;
+    if (member && !change.memberStatements?.[member.root]) continue;
     kept.snapshot = null;
     kept.inherit = keys.get(host);
     // A join still under way goes on as the new identity's own.
     if (kept.intent === null) {
-      kept.intent = rotate(roots.get(host) ?? s.list.find((e) => e.server === host)?.root);
+      kept.intent = member
+        ? JSON.stringify({ rotate: { statement: change.memberStatements![member.root] }, root: member.root })
+        : rotate(root);
     }
   }
+  if (change.members) s.members = change.members;
   for (const [key, kept] of Object.entries(s.spaces)) {
     kept.snapshot = null;
     kept.inherit = keys.get(key);
@@ -5140,17 +5257,41 @@ function joinIntent(secret: string) {
   return { join: { inviteCode: code }, ...(root ? { root } : {}), ...(names ? { names } : {}) };
 }
 
+/// Makes a member key for the community whose root is `root`, unless the
+/// account holds one: kept only once the vault holds it, so every device
+/// of the account takes part under the same key. Without the vault, the
+/// community is joined with the identity, as before member keys.
+async function makeMemberKey(root: string) {
+  if (!saved || present(saved.members ?? []).some((m) => m.root === root)) return;
+  const before = saved.members ?? [];
+  const made = JSON.parse(new_member_keys(keysOf(saved).document)) as Omit<MemberEntry, "root" | "addedAt">;
+  saved.members = JSON.parse(mark_entry(JSON.stringify(before), "root", root, true, Date.now(), JSON.stringify(made))) as MemberEntry[];
+  if (!(await syncVault("members")) || !present(saved.members).some((m) => m.root === root)) {
+    saved.members = before;
+  }
+}
+
 /// What admits an account named `name` here: a move's proof is signed
 /// for that name.
 function admissionBody(admission: Admission, name: string) {
   if ("move" in admission) {
     const handover = movingHandover();
     const time = Math.floor(Date.now() / 1000);
+    // Where the account took part under a member key, that key shows the
+    // link to it.
+    const root = handover.list.find((e) => e.server === location.host)?.root;
+    const member = root && present(handover.members ?? []).find((m) => m.root === root);
+    const memberPart = member
+      ? (JSON.parse(
+          member_move_proof(member.seed, handover.identitySeed, handover.document, location.hostname, name, time * 1000),
+        ) as { profile: string; signature: string })
+      : null;
     return {
       member_proof: {
         document: handover.document,
         signature: move_proof(handover.identitySeed, location.hostname, name, time * 1000),
         time,
+        ...(memberPart ? { member_profile: memberPart.profile, member_signature: memberPart.signature } : {}),
       },
     };
   }
@@ -5445,7 +5586,7 @@ async function ownProfileKey(make: boolean): Promise<string | null> {
 function setProfileKey(key: string) {
   if (!saved) return;
   saved.profileKey = key;
-  for (const c of conns.values()) {
+  for (const c of allConns()) {
     c.session?.set_profile_key(key);
     for (const s of c.spaces.values()) s.session?.set_profile_key(key);
   }
@@ -5605,7 +5746,10 @@ function movingHandover(): Handover {
 
 /// On the account's page: hands the identity over on `port`. The move's
 /// document reaches this device as any other device's change does, through
-/// the log of the new home's community, of which it is a member.
+/// the log of the new home's community, of which it is a member; where
+/// that community knows the account by a member key, its log never names
+/// the identity's document, so the new home's page also sends it back on
+/// `port`, adopted like any document of this identity.
 function handOver(port: MessagePort) {
   if (!saved) throw new Problem("Sign in first.");
   const keys = keysOf(saved);
@@ -5619,9 +5763,15 @@ function handOver(port: MessagePort) {
     conversations: saved.conversations,
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
+    members: saved.members,
   };
   port.postMessage({ handover });
-  port.close();
+  const timer = setTimeout(() => port.close(), 10 * 60_000);
+  port.onmessage = (event: MessageEvent<{ moved?: unknown }>) => {
+    clearTimeout(timer);
+    port.close();
+    if (typeof event.data?.moved === "string") void adopt(event.data.moved);
+  };
 }
 
 /// On the new home's page: waits for the identity on `port`, from a page
@@ -5652,7 +5802,7 @@ async function takeHandover(port: MessagePort, from: string): Promise<{ address:
 /// listed in the identity's next document, which names the new address,
 /// and a new vault key sealing what the old page handed over.
 function movedAccount(name: string) {
-  const { identitySeed, document, changedAt, list, friends, verified = [], conversations, profileKey } = movingHandover();
+  const { identitySeed, document, changedAt, list, friends, verified = [], conversations, profileKey, members } = movingHandover();
   const host = location.host;
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
   const made = JSON.parse(
@@ -5672,6 +5822,7 @@ function movedAccount(name: string) {
     seal("verified", verified),
     seal("conversations", conversations),
     ...(profileKey ? [seal("profile", { key: profileKey })] : []),
+    ...(members ? [seal("members", members)] : []),
   ];
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
@@ -5695,6 +5846,8 @@ function movedAccount(name: string) {
     ...socialDefaults(),
     movedFrom: new URL(moving!.from).host,
     ...(profileKey ? { profileKey } : {}),
+    // This server's community may know the account by a member key.
+    ...(members ? { members } : {}),
   };
   return { document: made.document, vaultKey, items, state };
 }
@@ -5712,6 +5865,7 @@ function accountFor(displayName: string, name: string, admission: Admission, com
 function accountMade(admission: Admission) {
   if (!("move" in admission) || !moving) return;
   const { profile } = moving.handover;
+  if (saved) moving.port.postMessage({ moved: keysOf(saved).document });
   moving.port.close();
   moving = null;
   // The profile, sealed again for the new address, at the new home: kept
@@ -5821,7 +5975,7 @@ async function serve(request: Request): Promise<unknown> {
       else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else session.leave_call(request.channel, Date.now());
       if (c) after(c);
-      else if (s) afterSpace(conns.get(hostOf(request.where))!, s);
+      else if (s) afterSpace(spaceConn(hostOf(request.where))!, s);
       return null;
     }
     case "init": {
@@ -5892,7 +6046,7 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "eraseDevice": {
-      for (const c of [...conns.values()]) close(c);
+      for (const c of allConns()) close(c);
       saved = null;
       await Store.erase();
       return null;
@@ -5923,9 +6077,13 @@ async function serve(request: Request): Promise<unknown> {
         push();
         return null;
       }
+      const intent = joinIntent(request.inviteCode);
+      // Away from home, the community gets a member key of its own, once
+      // the vault holds it for this account's other devices.
+      if (host !== saved.home && intent.root) await makeMemberKey(intent.root);
       saved.servers[host] = {
         snapshot: null,
-        intent: JSON.stringify(joinIntent(request.inviteCode)),
+        intent: JSON.stringify(intent),
         inviteLink: null,
       };
       await persist();
@@ -6562,8 +6720,23 @@ async function serve(request: Request): Promise<unknown> {
         throw new Problem("Your server holds other keys for this account than this device. Try again in a moment.");
       }
       let made: Keys & { statement: string };
+      // Each member key is replaced too, so a device that held the old
+      // keys can no longer act in those communities either.
+      let members = saved.members ?? [];
+      const memberStatements: Record<string, string> = {};
       try {
         made = JSON.parse(change_keys(current, request.recovery.trim(), deviceLabel(), Date.now())) as typeof made;
+        for (const m of present(saved.members ?? [])) {
+          const next = JSON.parse(rotate_member(m.seed, m.sealedRecovery, request.recovery.trim(), Date.now())) as {
+            seed: string;
+            statement: string;
+          };
+          const { root, addedAt: _added, removedAt: _removed, ...kept } = m;
+          members = JSON.parse(
+            mark_entry(JSON.stringify(members), "root", root, true, Date.now(), JSON.stringify({ ...kept, seed: next.seed })),
+          ) as MemberEntry[];
+          memberStatements[root] = next.statement;
+        }
       } catch (error) {
         throw new Problem(error instanceof Error ? error.message : String(error));
       }
@@ -6579,6 +6752,8 @@ async function serve(request: Request): Promise<unknown> {
         keyChange = {
           ceremony: started.ceremony,
           made,
+          members,
+          memberStatements,
           passkey: request.passkey,
           password:
             registration && request.password !== null

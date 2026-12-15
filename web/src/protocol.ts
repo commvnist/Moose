@@ -2,7 +2,7 @@
 // never sees a secret other than a passkey's PRF output, which only the
 // page can obtain and which it hands straight to the worker.
 
-import type { ConversationEntry, FriendEntry, ListEntry, VerifiedEntry } from "./store";
+import type { ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
 
 /// What lets this browser make an account here: the setup link's token, an
 /// invite, or, for a move, the identity another page of this account
@@ -28,6 +28,9 @@ export interface Handover {
   /// as last read, to seal again for the new address.
   profileKey?: string;
   profile?: Profile | null;
+  /// Member keys (the vault's `members`), so a community the account took
+  /// part in under one admits the move.
+  members?: MemberEntry[];
 }
 
 export type Request =
@@ -469,7 +472,14 @@ export interface Category {
 }
 
 export interface Member {
+  /// The key the member takes part under, hex: a member key or the identity.
   id: string;
+  /// The identity behind it, hex: `id` itself unless `memberKey`, where it
+  /// is the identity the member's profile names, once one was received.
+  identity: string;
+  /// Takes part under a member key (decision record 0006).
+  memberKey: boolean;
+  /// The name and address of `identity`.
   name: string;
   address: string;
   nickname: string;

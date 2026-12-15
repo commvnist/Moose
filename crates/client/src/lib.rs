@@ -2172,6 +2172,8 @@ impl Engine {
     /// channel; empty sends none (a member under its identity key).
     pub fn set_member_profile(&mut self, profile: Vec<u8>) {
         if self.own_profile != profile {
+            // Shown for this member here too, as others see it.
+            self.keep_profile(&profile);
             self.own_profile = profile;
             self.profile_sent.clear();
         }

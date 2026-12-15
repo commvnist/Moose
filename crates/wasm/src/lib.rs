@@ -490,6 +490,32 @@ pub fn move_proof(
     Ok(b64(&signature))
 }
 
+/// The member part of a move proof ([`move_proof`]) by an identity that
+/// took part in the new home's community under the member key `seed`: JSON
+/// `{profile, signature}`, the profile binding the member key to the
+/// identity whose seed and document (encoded, signed) are given, and the
+/// member key's signature on the same proof, base64url.
+#[wasm_bindgen]
+pub fn member_move_proof(
+    seed: &str,
+    identity_seed: &str,
+    document: &str,
+    host: &str,
+    name: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let member = signing_key(seed)?;
+    let host = Host::parse(host).map_err(err)?;
+    let profile = comvoip_core::member::profile(
+        &signing_key(identity_seed)?,
+        &signed(document)?,
+        &member.public(),
+    );
+    let signature =
+        comvoip_core::account::sign_move_proof(&member, &host, name, (now_ms / 1000.0) as u64);
+    Ok(json!({ "profile": b64(&profile), "signature": b64(&signature) }).to_string())
+}
+
 /// A key change for the identity whose document is `document`, with the
 /// recovery key `recovery` as the person typed it: a new identity key and
 /// a new device key for this browser, certified with `label`. Returns JSON:
@@ -530,6 +556,37 @@ pub fn change_keys(
         "statement": b64(&statement.encode_to_vec()),
     })
     .to_string())
+}
+
+/// A key change's step for one member key (decision record 0006): a new
+/// member key replacing `seed`, and the statement moving the community's
+/// membership to it, signed by the member recovery key, which only the
+/// identity's recovery key (`recovery`, as typed) opens from
+/// `sealed_recovery`. Returns JSON `{seed, statement}`, base64url. Fails
+/// with "That isn't your recovery key." where it doesn't open.
+#[wasm_bindgen]
+pub fn rotate_member(
+    seed: &str,
+    sealed_recovery: &str,
+    recovery: &str,
+    now_ms: f64,
+) -> Result<String, JsError> {
+    let wrong = || JsError::new("That isn't your recovery key.");
+    let recovery = RecoveryKey::parse(recovery).map_err(|_| wrong())?;
+    let member_recovery = comvoip_core::member::open_recovery(&recovery, &unb64(sealed_recovery)?)
+        .ok_or_else(wrong)?;
+    let old = signing_key(seed)?;
+    let new = SigningKey::generate();
+    let statement = comvoip_core::identity::sign_rotation(
+        &member_recovery,
+        old.public(),
+        new.public(),
+        (now_ms / 1000.0) as u64,
+    );
+    Ok(
+        json!({ "seed": b64(&new.to_seed()), "statement": b64(&statement.encode_to_vec()) })
+            .to_string(),
+    )
 }
 
 /// A new recovery key, in the form shown for saving.
@@ -1783,14 +1840,24 @@ impl Session {
                 .members
                 .iter()
                 .map(|(id, m)| {
-                    // A member key shows the identity its profile names.
+                    // A member key shows the identity its profile names;
+                    // until one arrives, "Member" and its key's first
+                    // characters.
                     let behind = self.engine.member_profile(id);
-                    let document = behind.unwrap_or_else(|| m.identity.document());
+                    let own = m.identity.document();
+                    let member_key = comvoip_core::member::is_member_address(&own.address);
+                    let document = behind.unwrap_or(own);
+                    let name = if member_key && behind.is_none() {
+                        let key = own.address.name();
+                        format!("Member {}", &key[2..key.len().min(8)])
+                    } else {
+                        document.display_name.clone()
+                    };
                     json!({
                         "id": hex(id),
                         "identity": hex(&document.identity_key),
-                        "memberKey": comvoip_core::member::is_member_address(&m.identity.document().address),
-                        "name": document.display_name,
+                        "memberKey": member_key,
+                        "name": name,
                         "address": document.address.to_string(),
                         "nickname": m.nickname,
                         "owner": c.acts_as_owner(id),

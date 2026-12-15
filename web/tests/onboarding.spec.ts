@@ -1395,6 +1395,13 @@ test.describe.serial("a community from its setup link", () => {
     await send(owner, "hello from another server");
     await expect(log(bea).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
     await expect(bea.getByRole("complementary", { name: "Members" }).locator('button[title="ada@localhost"]')).toBeVisible();
+    // Ada joined under a member key: Bea's server holds its document, which
+    // names no one, and never Ada's own; Bea learned who it is from the
+    // profile Ada's message carried, sealed.
+    const goIdentities = (where: string) =>
+      execFileSync("psql", [databaseUrl(`${DB}_b`), "-tAc", `SELECT count(*) FROM identities WHERE ${where}`]).toString().trim();
+    expect(goIdentities("address = 'ada@localhost'")).toBe("0");
+    expect(goIdentities("address LIKE 'm-%@member.invalid'")).toBe("1");
     await screen(owner, "9-two-servers");
 
     // News on the server not shown marks it in the rail.
@@ -2790,6 +2797,13 @@ test.describe.serial("a community from its setup link", () => {
       await expect
         .poll(() => eve.evaluate(() => navigator.serviceWorker.controller !== null), { timeout: 30_000 })
         .toBe(true);
+      // The move reaches the laptop through Book club's log, which names
+      // only members' identities that joined by them: Eve joins with hers,
+      // her vault keeping no member key for Book club.
+      await context.route(
+        (url) => url.pathname === "/v1/account/vault/members",
+        (route) => route.fulfill({ status: 503 }),
+      );
       const rail = eve.getByRole("navigation", { name: "Servers" });
       await rail.getByRole("button", { name: "Add a server" }).click();
       await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(invite);
@@ -3647,6 +3661,14 @@ test("a conversation's call runs on the server nearest its callers, which admits
     await hana.page.getByRole("button", { name: "Use a passkey instead" }).click();
     await hana.page.getByRole("button", { name: "Create community" }).click();
     await expect(hana.page.getByRole("heading", { name: "Harbour" })).toBeVisible({ timeout: 30_000 });
+    // Valley's server counts only identities for the calls it hosts for
+    // its community's members, so Hana joins with hers: her vault can't
+    // keep a member key here, and without one the app joins as before
+    // member keys.
+    await hana.context.route(
+      (url) => url.pathname === "/v1/account/vault/members",
+      (route) => route.fulfill({ status: 503 }),
+    );
     await hana.page.goto(invite);
     await hana.page.getByRole("button", { name: "Already have a ComVOIP account?" }).click();
     await hana.page.getByLabel("Your address").fill(`hana@${domainH}`);

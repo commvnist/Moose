@@ -3256,3 +3256,98 @@ async fn a_device_s_share_counts_every_wrong_proof_sent_at_once() {
     let gone = replies.iter().filter(|r| r.status == 404).count();
     assert_eq!((wrong, gone), (10, 40));
 }
+
+/// Registration's admission for a move by the holder of `member`'s key:
+/// `alice`'s move proof with `profile` beside it and `member`'s signature
+/// on the same proof, when given.
+fn member_key_proof(
+    alice: &Person,
+    current: &pb::Signed,
+    profile: &[u8],
+    member: Option<&SigningKey>,
+    time: u64,
+) -> Value {
+    let mut admission = move_proof(alice, current, "alice", time);
+    let proof = admission["member_proof"].as_object_mut().unwrap();
+    proof.insert("member_profile".into(), json!(B64.encode(profile)));
+    if let Some(member) = member {
+        let signature = comvoip_core::account::sign_move_proof(
+            member,
+            &comvoip_core::address::Host::parse(DOMAIN).unwrap(),
+            "alice",
+            time,
+        );
+        proof.insert("member_signature".into(), json!(B64.encode(signature)));
+    }
+    admission
+}
+
+#[tokio::test]
+async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_link() {
+    let alice = Person::new();
+    // Alice took part here under a member key only.
+    let member = Person::new();
+    let server = community_with(&member).await;
+    let http = Http::new(&server);
+    let current = alice.document(1, vec![]);
+    let profile = comvoip_core::member::profile(&alice.identity, &current, &member.id());
+    let at = now();
+
+    let stranger = Person::new();
+    let cases = [
+        (
+            "no member key signature",
+            member_key_proof(&alice, &current, &profile, None, at),
+        ),
+        (
+            "a key that is no member's",
+            member_key_proof(
+                &alice,
+                &current,
+                &comvoip_core::member::profile(&alice.identity, &current, &stranger.id()),
+                Some(&stranger.identity),
+                at,
+            ),
+        ),
+        (
+            "another member key's signature",
+            member_key_proof(&alice, &current, &profile, Some(&stranger.identity), at),
+        ),
+        (
+            "a profile naming another identity",
+            member_key_proof(
+                &alice,
+                &current,
+                &comvoip_core::member::profile(
+                    &stranger.identity,
+                    &stranger.document(1, vec![]),
+                    &member.id(),
+                ),
+                Some(&member.identity),
+                at,
+            ),
+        ),
+    ];
+    for (case, admission) in cases {
+        let refused = password_register_start(&http, "alice", "pw", admission).await;
+        let refused = refused.err().unwrap_or_else(|| panic!("{case}: started"));
+        assert_eq!(
+            (refused.status, refused.code()),
+            (403, "NOT_PERMITTED"),
+            "{case}"
+        );
+    }
+
+    let next = document_listing(&alice, &format!("alice@{DOMAIN}"), 2, &[], &alice.recovery);
+    let made = password_register_with(
+        &http,
+        "alice",
+        "pw",
+        member_key_proof(&alice, &current, &profile, Some(&member.identity), at),
+        moved_account(&next, "keys/vault"),
+    )
+    .await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let served = served_document(&http, "alice").await;
+    assert_eq!((served.version, served.identity_key), (2, alice.id()));
+}
