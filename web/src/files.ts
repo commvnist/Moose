@@ -42,6 +42,12 @@ export function openFile(sealed: Uint8Array, key: string, type: string): Blob {
   return new Blob(parts, { type });
 }
 
+/// An opened file cut back to its `size`: a padded file's zero bytes past
+/// it are dropped.
+export function cutToSize(opened: Blob, size: number, type: string): Blob {
+  return opened.size === size ? opened : opened.slice(0, size, type);
+}
+
 /// What an upload's answer means to the person sending.
 export function uploadFailure(status: number, body: string): string {
   try {

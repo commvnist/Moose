@@ -248,6 +248,12 @@ pub fn attachment_sealed_len(size: f64) -> f64 {
     attachment::sealed_len(size as u64) as f64
 }
 
+/// The length a file of `size` bytes is padded to before sealing (Padmé).
+#[wasm_bindgen]
+pub fn attachment_padme(size: f64) -> f64 {
+    attachment::padme(size as u64) as f64
+}
+
 /// The sealed size a reader fetches for a file of `size` bytes that a
 /// message says was padded to `padded_size` (0: not padded). Throws when
 /// the padded size is not the one padding gives, so the file doesn't open.

@@ -62,7 +62,7 @@ import init, {
   wrap_for_password,
 } from "./wasm/comvoip_wasm.js";
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
-import { UNOPENABLE, openFile, putSealed, sealFile } from "./files";
+import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { plain } from "./markdown";
 import type {
@@ -2109,8 +2109,7 @@ async function fetchFile(where: string, channel: number, message: number, index:
   }
   try {
     const type = shownInline(f.type, f.size) ? f.type : "application/octet-stream";
-    const opened = openFile(sealed, f.key, type);
-    return opened.size === f.size ? opened : opened.slice(0, f.size, type);
+    return cutToSize(openFile(sealed, f.key, type), f.size, type);
   } catch {
     throw new Problem(UNOPENABLE);
   }
