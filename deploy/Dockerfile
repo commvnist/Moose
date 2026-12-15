@@ -3,8 +3,13 @@
 #   docker build -f deploy/Dockerfile -t comvoip .
 # Behind a TLS-intercepting proxy, pass its CA bundle:
 #   docker build --secret id=cacert,src=/path/to/ca.pem -f deploy/Dockerfile .
+#
+# A release's files come from the `artifacts` stage, built the same way
+# from the same commit to the same bytes (scripts/release.sh). The base
+# images are pinned by digest, so a rebuild uses the same toolchains;
+# move a digest only with the tag beside it.
 
-FROM rust:1.97-slim-trixie AS build
+FROM rust:1.97-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
@@ -30,7 +35,7 @@ RUN --mount=type=secret,id=cacert,required=false \
     && sh web/scripts/build-wasm.sh
 
 # The web app. Packages install without running their scripts.
-FROM node:22-slim AS web
+FROM node:22-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=secret,id=cacert,required=false \
@@ -39,10 +44,15 @@ RUN --mount=type=secret,id=cacert,required=false \
 COPY web ./
 COPY --from=wasm /src/web/src/wasm src/wasm
 RUN npx tsc --noEmit && npx vite build && sh scripts/compress.sh
+# The web app as one archive, the same bytes from any build of a commit:
+# names sorted, owners and times fixed (to the commit's time).
+ARG SOURCE_DATE_EPOCH=0
+RUN tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+      -C dist -cf - . | gzip -9 -n > /comvoip-web.tar.gz
 
 # The server makes no outbound TLS connections, so the image needs no CA
 # certificates; it runs as an unprivileged user with no home or shell.
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 # Attachments' files; a volume mounted here takes this owner.
 RUN install -d -o 10001 -g 10001 /var/lib/comvoip/media
 USER 10001:10001
@@ -61,3 +71,9 @@ COPY --chmod=0755 target/release/comvoipd /usr/local/bin/comvoipd
 FROM runtime AS release
 COPY --from=web /src/web/dist /usr/share/comvoip/web
 COPY --from=build --chmod=0755 /comvoipd /usr/local/bin/comvoipd
+
+# A release's files, for `docker build --target artifacts --output
+# type=local,dest=<dir>`: the server for linux/amd64 and the web app.
+FROM scratch AS artifacts
+COPY --from=build /comvoipd /comvoipd-linux-amd64
+COPY --from=web /comvoip-web.tar.gz /comvoip-web.tar.gz
