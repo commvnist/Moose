@@ -529,6 +529,76 @@ textarea:focus-visible {
   color: var(--accent);
 }
 
+/* A channel with unread messages, and a count of mentions or unread
+   messages beside a channel, conversation or server. */
+.channel.unread {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.count {
+  margin-left: auto;
+  min-width: 1.2rem;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  /* Fixed, not --danger, which is too light for white text when dark. */
+  background: #c03535;
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.2rem;
+  text-align: center;
+}
+
+.server .count {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  border: 2px solid var(--bg-sunken);
+}
+
+.mention {
+  padding: 0 0.15rem;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.message.mentioned {
+  background: color-mix(in srgb, #e0a800 12%, transparent);
+  box-shadow: inset 2px 0 0 #e0a800;
+}
+
+.mention-picker {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 0.4rem);
+  margin: 0;
+  padding: 0.3rem;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  box-shadow: var(--shadow-sm);
+  z-index: 5;
+}
+
+.mention-picker li {
+  padding: 0.35rem 0.5rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.mention-picker li[aria-selected="true"] {
+  background: var(--accent-soft);
+}
+
+.mention-picker li[aria-selected="true"] .muted {
+  color: var(--text);
+}
+
 .sigil {
   color: var(--muted);
   width: 1.1rem;
@@ -848,6 +918,7 @@ textarea:focus-visible {
 }
 
 .composer {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 0.25rem;

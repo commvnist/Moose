@@ -1057,9 +1057,6 @@ impl Engine {
     /// hold texts this device missed.
     fn switch_server(&mut self) {
         self.disconnected();
-        for ch in self.channels.values_mut() {
-            ch.ready = false;
-        }
     }
 
     /// Whether this engine reads a replica ([`Engine::read_at`]), and
@@ -1969,7 +1966,9 @@ impl Engine {
         }
         for channel in self.channels.values_mut() {
             // Keyring requests and answers belong to this connection's
-            // view; history is asked for again on the next one.
+            // view; history is asked for again on the next one, which
+            // brings what was sent while this device was away.
+            channel.ready = false;
             channel.outbox.retain(|o| matches!(o, Outgoing::Text(_)));
             channel.keyring = None;
             channel.asked_keyring = false;

@@ -46,8 +46,9 @@ fn member(v: &Value) -> Result<Vec<u8>, JsError> {
 /// name}`, `{kind: "createChannel", name, voice?, category?}`, `{kind:
 /// "editChannel", channel, name?, topic?, category?}`, `{kind:
 /// "deleteChannel", channel}`, `{kind: "deleteCategory", category}`,
-/// `{kind: "createRole", name, color?, permissions?}`, `{kind: "editRole",
-/// role, name?, color?, permissions?}`, `{kind: "deleteRole", role}`,
+/// `{kind: "createRole", name, color?, permissions?, hoist?,
+/// mentionable?}`, `{kind: "editRole", role, name?, color?, permissions?,
+/// hoist?, mentionable?}`, `{kind: "deleteRole", role}`,
 /// `{kind: "setMemberRoles", member, roles}`, `{kind: "setOverwrite",
 /// channel, role? | member?, allow, deny}`, `{kind: "kick" | "unban",
 /// member}`, `{kind: "ban", member, reason?}`, `{kind: "timeout", member,
@@ -100,7 +101,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             color: action["color"].as_u64().unwrap_or(0) as u32,
             permissions: action["permissions"].as_u64().unwrap_or(0),
             hoist: action["hoist"].as_bool().unwrap_or(false),
-            mentionable: false,
+            mentionable: action["mentionable"].as_bool().unwrap_or(false),
         }),
         "editRole" => Change::EditRole(pb::EditRole {
             role: number(action, "role")?,
@@ -108,7 +109,7 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             color: action["color"].as_u64().map(|c| c as u32),
             permissions: action["permissions"].as_u64(),
             hoist: action["hoist"].as_bool(),
-            mentionable: None,
+            mentionable: action["mentionable"].as_bool(),
         }),
         "deleteRole" => Change::DeleteRole(pb::DeleteRole {
             role: number(action, "role")?,
@@ -174,6 +175,7 @@ pub fn roles(c: &Community) -> Vec<Value> {
                 "permissions": role.permissions.0,
                 "everyone": *id == comvoip_core::community::EVERYONE,
                 "hoist": role.hoist,
+                "mentionable": role.mentionable,
             }))
         })
         .collect()

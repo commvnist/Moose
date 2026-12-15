@@ -727,6 +727,7 @@ export function colorOf(color: number): string {
 function RoleEditor({ client, screen, community, role }: { client: Client; screen: Screen; community: Community; role: Role }) {
   const [permissions, setPermissions] = useLocal(role.permissions, screen.failures);
   const [hoist, setHoist] = useLocal(role.hoist, screen.failures);
+  const [mentionable, setMentionable] = useLocal(role.mentionable, screen.failures);
   const [name, setName] = useState(role.name);
   const [color, setColor] = useState(role.color ? colorOf(role.color) : "#99aab5");
   const groups: [string, (bit: bigint) => boolean][] = [
@@ -779,6 +780,17 @@ function RoleEditor({ client, screen, community, role }: { client: Client; scree
               }}
             />
             <span>Show its members separately in the member list</span>
+          </label>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={mentionable}
+              onChange={(e) => {
+                setMentionable(e.target.checked);
+                void act(client, { kind: "editRole", role: role.id, mentionable: e.target.checked });
+              }}
+            />
+            <span>Let anyone @mention this role</span>
           </label>
         </>
       )}

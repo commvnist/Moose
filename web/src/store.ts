@@ -180,6 +180,17 @@ export interface Saved {
   /// A new recovery key sent to the home and not yet seen there: shown
   /// once the home's document names it, dropped otherwise.
   recoveryChange?: { fresh: string; at: number };
+  /// What this device has read, by server host or conversation key.
+  read?: Record<string, ReadMarks>;
+}
+
+/// What this device has read of a community or conversation: in each
+/// channel shown, up to and including a message id; in a channel never
+/// shown, what the server stored up to `since` (Unix seconds), when this
+/// device first counted the place, so a new place opens read.
+export interface ReadMarks {
+  since: number;
+  channels: Record<number, number>;
 }
 
 /// A key change kept until it is seen to land, with any earlier one still

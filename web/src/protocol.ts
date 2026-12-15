@@ -135,6 +135,10 @@ export type Request =
   /// Shows Home: friends, requests and conversations; `conversation` opens
   /// one there.
   | { op: "home"; conversation?: string }
+  /// What the page shows: the channel of the server shown (`place` its
+  /// host) or the conversation shown (`place` its key), and whether the
+  /// page is seen. Messages shown while it is seen are read.
+  | { op: "viewing"; place: string | null; channel: number | null; visible: boolean }
   /// Sends a friend request to an address such as `bo@chat.example`.
   | { op: "addFriend"; address: string }
   /// Accepts or declines a friend request waiting in the inbox.
@@ -192,7 +196,15 @@ export type Action =
   | { kind: "deleteChannel"; channel: number }
   | { kind: "deleteCategory"; category: number }
   | { kind: "createRole"; name: string; color?: number; permissions?: number }
-  | { kind: "editRole"; role: number; name?: string; color?: number; permissions?: number; hoist?: boolean }
+  | {
+      kind: "editRole";
+      role: number;
+      name?: string;
+      color?: number;
+      permissions?: number;
+      hoist?: boolean;
+      mentionable?: boolean;
+    }
   | { kind: "deleteRole"; role: number }
   | { kind: "setMemberRoles"; member: string; roles: number[] }
   | { kind: "setOverwrite"; channel: number; role?: number; member?: string; allow: number; deny: number }
@@ -216,6 +228,8 @@ export interface Channel {
   position: number;
   canView: boolean;
   canSend: boolean;
+  /// May mention @everyone, @here and every role here.
+  canMentionEveryone: boolean;
   canAttach: boolean;
   canManageMessages: boolean;
   canConnect: boolean;
@@ -249,6 +263,8 @@ export interface Role {
   everyone: boolean;
   /// Its members are listed under it.
   hoist: boolean;
+  /// Any member may mention it.
+  mentionable: boolean;
 }
 
 export interface AuditEntry {
@@ -320,6 +336,14 @@ export interface ChatMessage {
   /// Sent with a community state neither the server nor its sender could
   /// show.
   invalidState?: boolean;
+  /// It mentions this member, once the community is known to tell.
+  mention?: boolean;
+}
+
+/// Unread messages in a channel, and how many of them mention this member.
+export interface Badge {
+  count: number;
+  mentions: number;
 }
 
 /// Image types shown in a message, when no larger than `IMAGE_MAX`. Every
@@ -370,8 +394,11 @@ export interface ServerTab {
   /// Its community's name, once known.
   name: string | null;
   connection: Connection;
-  /// New messages arrived since it was last shown.
+  /// It holds messages this device hasn't shown (not counted while it is
+  /// the server shown).
   unread: boolean;
+  /// Unread messages that mention this member, in all its channels.
+  mentions: number;
   /// The account lives here.
   home: boolean;
   /// This device has heard, on this connection, that the account is a
@@ -389,6 +416,8 @@ export interface Screen {
   connection: Connection;
   view: View | null;
   messages: Record<number, ChatMessage[]>;
+  /// Each channel's unread messages, for channels that have any.
+  badges: Record<number, Badge>;
   pending: PendingMessage[];
   /// Files in the composer of the server shown.
   uploads: UploadChip[];
@@ -441,7 +470,11 @@ export interface ConversationTab {
   kind: "direct" | "group";
   /// As `ConversationScreen.replaced`.
   replaced: boolean;
+  /// It holds messages this device hasn't shown, while it isn't shown.
   unread: boolean;
+  /// Its unread messages, and those that mention this member.
+  count: number;
+  mentions: number;
   /// Its call, while one is under way.
   call: ConversationCall | null;
 }

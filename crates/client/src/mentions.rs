@@ -5,6 +5,9 @@
 //! can wake the devices of those named (design 0003). `@here` names who is
 //! online, whose devices need no waking, so it makes no hint.
 
+use comvoip_core::community::{Community, Id};
+use comvoip_core::keys::PublicKey;
+use comvoip_core::permissions::Permissions;
 use comvoip_proto::v1 as pb;
 
 /// Hints for at most this many identities and roles each, as the server
@@ -38,8 +41,56 @@ pub fn wake_hints(body: &str) -> Option<pb::Wake> {
     (wake.everyone || !wake.identities.is_empty() || !wake.roles.is_empty()).then_some(wake)
 }
 
-/// 64 hex digits as 32 bytes.
-fn hex32(text: &str) -> Option<Vec<u8>> {
+/// Whether a message `sender` wrote in `channel` mentions `me`, by the
+/// rules the server wakes by: `me` named, or a role `me` holds named that
+/// is mentionable or that `sender` may mention, or `@everyone` or `@here`
+/// from a sender who may mention everyone there. In a conversation any
+/// mention of `me`, `@everyone` or `@here` counts. One's own message
+/// mentions no one to oneself.
+pub fn mentions_me(
+    c: &Community,
+    me: &PublicKey,
+    sender: &PublicKey,
+    channel: Id,
+    body: &str,
+    now: u64,
+) -> bool {
+    if sender == me {
+        return false;
+    }
+    let here = has_word(body, "@here");
+    let Some(wake) = wake_hints(body) else {
+        return here && (c.is_conversation() || may_mention_everyone(c, sender, channel, now));
+    };
+    if wake
+        .identities
+        .iter()
+        .any(|i| i.as_slice() == me.as_bytes())
+    {
+        return true;
+    }
+    if c.is_conversation() {
+        return wake.everyone || here;
+    }
+    let may = may_mention_everyone(c, sender, channel, now);
+    if (wake.everyone || here) && may {
+        return true;
+    }
+    let Some(mine) = c.members.get(me) else {
+        return false;
+    };
+    wake.roles.iter().any(|r| {
+        mine.roles.contains(r) && c.roles.get(r).is_some_and(|role| may || role.mentionable)
+    })
+}
+
+fn may_mention_everyone(c: &Community, sender: &PublicKey, channel: Id, now: u64) -> bool {
+    c.channel_permissions(sender, channel, now)
+        .contains(Permissions::MENTION_EVERYONE)
+}
+
+/// 64 hex digits as 32 bytes: an identity key as mentions write it.
+pub fn hex32(text: &str) -> Option<Vec<u8>> {
     if text.len() != 64 {
         return None;
     }
