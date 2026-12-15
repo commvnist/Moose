@@ -2,7 +2,7 @@
   "name": "comvoip-desktop",
   "productName": "ComVOIP",
   "desktopName": "comvoip.desktop",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ComVOIP for Windows, macOS and Linux",
   "license": "AGPL-3.0-or-later",
   "private": true,
