@@ -63,6 +63,10 @@ npm start
 `npm run dist` builds the web app and makes the installer for this system into `dist/` (NSIS on
 Windows, DMG on macOS, AppImage and deb on Linux).
 
+The app icons in `build/` are drawn from the web app's logo,
+`web/public/favicon.svg`: after changing the logo, `npm run icons`
+renders them again with Playwright's Chromium.
+
 ## Tests
 
 ```sh

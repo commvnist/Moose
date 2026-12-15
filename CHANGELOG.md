@@ -16,7 +16,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   above its first message, and every message's full time shows on hover.
   Colours, spacing, focus rings, switches, dialogs and the logo are
   refreshed, in light and dark themes, and things that appear ease in
-  unless the device asks for reduced motion.
+  unless the device asks for reduced motion. The desktop and Android
+  app icons show the new logo too.
 
 ### Added
 
