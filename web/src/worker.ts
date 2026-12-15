@@ -2402,6 +2402,33 @@ function noteKeyChange(old: string, next: string, name: string | null) {
   push();
 }
 
+/// Holds the conversation of each person the vault says is verified
+/// whose key this device already heard move: a log can report the change
+/// before the vault brings the mark, which the notice made then didn't
+/// hold for.
+function holdForKnownChanges() {
+  if (!saved) return;
+  for (const v of present(saved.verified)) {
+    const next =
+      v.changedTo ??
+      saved.follows?.find((f) => f.old === v.identity)?.next ??
+      saved.keyNotices.find((n) => n.old === v.identity)?.next;
+    if (!next) continue;
+    const notice = saved.keyNotices.find((n) => n.next === next);
+    if (!notice) {
+      noteKeyChange(v.identity, next, null);
+      continue;
+    }
+    if (!notice.seen) notice.hold = true;
+    if (v.changedTo !== next) {
+      saved.verified = JSON.parse(
+        mark_entry(JSON.stringify(saved.verified), "identity", v.identity, true, Date.now(), JSON.stringify({ changedTo: next })),
+      ) as VerifiedEntry[];
+      void syncVault("verified");
+    }
+  }
+}
+
 /// Acknowledges the notice that `identity`'s key changed.
 function keyChangeSeen(identity: string) {
   if (!saved) return;
@@ -3753,6 +3780,7 @@ async function vaultOnce(item: "friends" | "conversations" | "verified"): Promis
       }
     } else if (item === "verified") {
       saved.verified = JSON.parse(merged) as VerifiedEntry[];
+      holdForKnownChanges();
     } else {
       saved.conversations = JSON.parse(merged) as ConversationEntry[];
       // One another device took off the list goes from this one too, with

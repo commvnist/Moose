@@ -544,6 +544,8 @@ test.describe.serial("a community from its setup link", () => {
   let erin: Page;
   let sam: Page;
   let bea: Page;
+  // Erin's second device, linked before she verifies Bea.
+  let erinLaptop: Page;
   let invite: string;
   let goInvite: string;
   /// Erin's call signalling marks other members' tracks unencrypted.
@@ -1411,6 +1413,33 @@ test.describe.serial("a community from its setup link", () => {
       timeout: 30_000,
     });
     await screen(erin, "11-direct");
+    // Erin links a second device first; it stays open, so it learns of the
+    // mark she makes only when it next reads her vault.
+    const laptopContext = await browser.newContext();
+    await laptopContext.route(
+      (url) => url.host === DOMAIN_B,
+      (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
+    );
+    erinLaptop = await laptopContext.newPage();
+    await erinLaptop.goto(ORIGIN);
+    await erinLaptop.getByRole("button", { name: "Use a signed-in device" }).click();
+    const laptopLink = erinLaptop.getByLabel("Link to open on your signed-in device");
+    await expect(laptopLink).toHaveValue(/\/link#/, { timeout: 30_000 });
+    await erin.goto(await laptopLink.inputValue());
+    const linkDialog = erin.getByRole("dialog", { name: "Link a device" });
+    const laptopCode = erinLaptop.locator(".link-code");
+    await expect(laptopCode).toHaveText(/^\d{4}$/, { timeout: 30_000 });
+    await linkDialog.getByLabel("Code shown on the new device").fill((await laptopCode.textContent())!);
+    await linkDialog.getByRole("button", { name: "Link device" }).click();
+    await expect(linkDialog.getByRole("status")).toContainText("The new device is signed in", { timeout: 30_000 });
+    await linkDialog.getByRole("button", { name: "Done" }).click();
+    await erinLaptop.getByRole("button", { name: "Sign in", exact: true }).click();
+    await erinLaptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    const laptopChats = erinLaptop.getByRole("navigation", { name: "Conversations" });
+    await expect(laptopChats.getByRole("button", { name: /^Bea/ })).toBeVisible({ timeout: 60_000 });
+    await erin.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await erin.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea/ }).click();
+
     // Each opens the other's safety number, Erin from the conversation and
     // Bea from her friends: both see the same one, and Erin marks Bea
     // verified.
@@ -2209,6 +2238,7 @@ test.describe.serial("a community from its setup link", () => {
     });
     expect(oldLookup.ok()).toBe(true);
     await erin.context().route(beaLookup, (route) => route.fulfill({ response: oldLookup }));
+    await erinLaptop.context().route(beaLookup, (route) => route.fulfill({ response: oldLookup }));
 
     // Bea reads her recovery key from the banner her first browser shows.
     await bea.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Go club/ }).click();
@@ -2275,6 +2305,23 @@ test.describe.serial("a community from its setup link", () => {
     await expect(changed).toBeVisible({ timeout: 30_000 });
     await expect(erin.getByRole("textbox", { name: "Message Bea" })).toBeDisabled();
     await screen(erin, "18a-safety-number-changed");
+    // Her laptop heard of the change before its copy of the vault held
+    // the mark; once it reads the vault, it holds the conversation too.
+    await erinLaptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await erinLaptop.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea/ }).click();
+    await expect(erinLaptop.getByRole("log", { name: "Messages in Bea" }).getByText("new keys, same Bea")).toBeVisible({
+      timeout: 60_000,
+    });
+    await erinLaptop.reload();
+    await erinLaptop.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click({ timeout: 60_000 });
+    await erinLaptop.getByRole("navigation", { name: "Conversations" }).getByRole("button", { name: /^Bea/ }).click({
+      timeout: 60_000,
+    });
+    await expect(erinLaptop.getByRole("status").filter({ hasText: "Bea's safety number changed" })).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(erinLaptop.getByRole("textbox", { name: "Message Bea" })).toBeDisabled({ timeout: 30_000 });
+    await erinLaptop.context().close();
     await changed.getByRole("button", { name: "Continue" }).click();
     await expect(changed).toHaveCount(0);
     await expect(erin.getByRole("textbox", { name: "Message Bea" })).toBeEnabled();
