@@ -11,6 +11,12 @@
 //! encryption: the token's id, which the device alone maps to a server,
 //! and the kind of wake. It carries no content, sender or server name.
 //!
+//! The other half is here too: as any server, this one keeps, for each
+//! device that asked (`SetWake`), its home and a token, and after storing
+//! a message posts the token of each reader device it should wake, and
+//! that isn't connected to this process, to that device's home: batched
+//! per home, 100 to a request.
+//!
 //! A device is pushed at most once each 30 seconds; a mention or direct
 //! message after a wake for "all messages" still goes. Pushes are sent
 //! from a queue off the request path; a full queue drops them, logged,
@@ -31,10 +37,17 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 
+use comvoip_core::address::Host;
+use comvoip_core::keys::PublicKey;
+use comvoip_proto::v1 as pb;
+
 use crate::account::{Failure, bearer_hash, signed_in};
+use crate::community::{CommunityService, Failure as Refusal, Mentioned};
 use crate::config::Config;
+use crate::error::ApiError;
 use crate::error::ServerError;
 use crate::gateway::client_ip;
+use crate::identity::Session;
 use crate::limits::Limiter;
 use crate::{App, random_bytes};
 
@@ -66,6 +79,18 @@ const TOKEN_ID_LEN: usize = 8;
 pub const TOKEN_LEN: usize = TOKEN_ID_LEN + 32;
 /// How long a VAPID signature is valid (RFC 8292 allows up to 24 hours).
 const VAPID_FOR: u64 = 12 * 3600;
+
+/// How long a wake row lives unrenewed.
+pub const WAKE_ROWS_KEPT_DAYS: i32 = 30;
+/// Wakes waiting to be posted to homes; past it they are dropped.
+const WAKE_QUEUE: usize = 10_000;
+/// Wake requests to homes at once.
+const WAKE_POSTS: usize = 16;
+/// One wake request to a home: connecting, the answer and its body.
+const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `SetWake` levels as stored.
+const LEVEL_MENTIONS: i16 = 1;
+const LEVEL_ALL: i16 = 2;
 
 /// Why a device is woken. Serialized lowercase in requests and pushes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +148,40 @@ pub struct Push {
     jobs: Mutex<Option<mpsc::Receiver<Job>>>,
     /// `POST /v1/push/wake` per sending network.
     pub wake_limits: Limiter<String>,
+    /// When each device was last woken from each space here, and whether
+    /// that wake was urgent.
+    woken: Mutex<HashMap<(u64, PublicKey), (Instant, bool)>>,
+    outbound: mpsc::Sender<Outbound>,
+    outbound_jobs: Mutex<Option<mpsc::Receiver<Outbound>>>,
+}
+
+/// A wake to post to a device's home.
+struct Outbound {
+    home: String,
+    token: Vec<u8>,
+    kind: Kind,
+}
+
+/// Whether a wake of `kind` for `key` goes now: none went within 30
+/// seconds, or the last was not urgent and this one is. Records it if so.
+fn fresh<K: Eq + std::hash::Hash + Clone>(
+    recent: &Mutex<HashMap<K, (Instant, bool)>>,
+    key: &K,
+    kind: Kind,
+) -> bool {
+    let now = Instant::now();
+    let mut recent = recent.lock().expect("recent lock");
+    if recent.len() > 100_000 {
+        recent.retain(|_, (at, _)| now.duration_since(*at) < PUSH_EVERY);
+    }
+    if let Some((at, urgent)) = recent.get(key)
+        && now.duration_since(*at) < PUSH_EVERY
+        && (*urgent || !kind.urgent())
+    {
+        return false;
+    }
+    recent.insert(key.clone(), (now, kind.urgent()));
+    true
 }
 
 impl Push {
@@ -168,6 +227,7 @@ impl Push {
         }
         .expect("an HTTP client");
         let (queue, jobs) = mpsc::channel(QUEUE);
+        let (outbound, outbound_jobs) = mpsc::channel(WAKE_QUEUE);
         Ok(Self {
             key,
             public,
@@ -178,6 +238,9 @@ impl Push {
             queue,
             jobs: Mutex::new(Some(jobs)),
             wake_limits: Limiter::new(WAKE_PER_SECOND, WAKE_BURST),
+            woken: Mutex::new(HashMap::new()),
+            outbound,
+            outbound_jobs: Mutex::new(Some(outbound_jobs)),
         })
     }
 
@@ -185,19 +248,8 @@ impl Push {
     /// the last 30 seconds (an urgent one after a non-urgent one still
     /// goes). Never waits.
     fn wake(&self, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
-        let now = Instant::now();
-        {
-            let mut recent = self.recent.lock().expect("recent lock");
-            if recent.len() > 100_000 {
-                recent.retain(|_, (at, _)| now.duration_since(*at) < PUSH_EVERY);
-            }
-            if let Some((at, urgent)) = recent.get(&session)
-                && now.duration_since(*at) < PUSH_EVERY
-                && (*urgent || !kind.urgent())
-            {
-                return;
-            }
-            recent.insert(session.clone(), (now, kind.urgent()));
+        if !fresh(&self.recent, &session, kind) {
+            return;
         }
         if let Err(e) = self.queue.try_send(Job {
             session,
@@ -540,9 +592,20 @@ pub async fn wake(
             .ok()
             .filter(|t| t.len() == TOKEN_LEN)
             .ok_or_else(|| Failure::bad_request("A wake token isn't valid."))?;
-        tokens.push(token);
+        tokens.push((token, wake.kind));
     }
-    let ids: Vec<Vec<u8>> = tokens.iter().map(|t| t[..TOKEN_ID_LEN].to_vec()).collect();
+    Ok(Json(WakesAnswer {
+        gone: wake_tokens(&app, &tokens).await?,
+    }))
+}
+
+/// Wakes each token's device; answers the places of tokens this server
+/// doesn't know (never made, or their session ended).
+async fn wake_tokens(app: &App, tokens: &[(Vec<u8>, Kind)]) -> Result<Vec<usize>, ServerError> {
+    let ids: Vec<Vec<u8>> = tokens
+        .iter()
+        .map(|(t, _)| t[..TOKEN_ID_LEN].to_vec())
+        .collect();
     let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
         "SELECT t.id, t.hash, t.session FROM push_tokens t
          JOIN account_sessions s ON s.token_hash = t.session
@@ -555,17 +618,254 @@ pub async fn wake(
         .into_iter()
         .map(|(id, hash, session)| (id, (hash, session)))
         .collect();
-    let mut answer = WakesAnswer::default();
-    for (index, (token, wake)) in tokens.iter().zip(&w.wakes).enumerate() {
+    let mut gone = Vec::new();
+    for (index, (token, kind)) in tokens.iter().enumerate() {
         let id = &token[..TOKEN_ID_LEN];
         match known.get(id) {
             Some((hash, session)) if hash.as_slice() == Sha256::digest(token).as_slice() => {
-                app.push.wake(session.clone(), wake.kind, Some(id.to_vec()));
+                app.push.wake(session.clone(), *kind, Some(id.to_vec()));
             }
-            _ => answer.gone.push(index),
+            _ => gone.push(index),
         }
     }
-    Ok(Json(answer))
+    Ok(gone)
+}
+
+// -- Gateway: devices' wakes here -----------------------------------------------
+
+/// Answers `SetWake`: keeps (or, with an empty token or level NONE, drops)
+/// this device's wake in this space, naming the member's home as the log
+/// does.
+pub async fn set_wake(
+    app: &App,
+    community: &CommunityService,
+    session: &Session,
+    w: &pb::SetWake,
+) -> Result<(), Refusal> {
+    let level = match pb::WakeLevel::try_from(w.level) {
+        Ok(pb::WakeLevel::All) => Some(LEVEL_ALL),
+        Ok(pb::WakeLevel::Mentions | pb::WakeLevel::Unspecified) => Some(LEVEL_MENTIONS),
+        Ok(pb::WakeLevel::None) => None,
+        Err(_) => return Err(ApiError::malformed().into()),
+    };
+    let keep = level.filter(|_| !w.token.is_empty());
+    if keep.is_some() && w.token.len() != TOKEN_LEN {
+        return Err(ApiError::malformed().into());
+    }
+    if !community
+        .is_member_device_of(&session.identity, &session.device)
+        .await
+    {
+        return Err(ApiError::not_permitted().into());
+    }
+    let space = community.space() as i64;
+    let device = session.device.as_bytes().as_slice();
+    match keep {
+        Some(level) => {
+            let Some(home) = community.home_of(&session.identity).await else {
+                return Err(ApiError::not_permitted().into());
+            };
+            sqlx::query(
+                "INSERT INTO push_wakes (space, device, home, token, level, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, now())
+                 ON CONFLICT (space, device) DO UPDATE
+                 SET home = $3, token = $4, level = $5, updated_at = now()",
+            )
+            .bind(space)
+            .bind(device)
+            .bind(home.to_string())
+            .bind(&w.token)
+            .bind(level)
+            .execute(&app.pool)
+            .await
+            .map_err(ServerError::from)?;
+        }
+        None => {
+            sqlx::query("DELETE FROM push_wakes WHERE space = $1 AND device = $2")
+                .bind(space)
+                .bind(device)
+                .execute(&app.pool)
+                .await
+                .map_err(ServerError::from)?;
+        }
+    }
+    Ok(())
+}
+
+/// After a message `session` sent in `community` was stored: queues a
+/// wake for each reader device with a wake here that isn't the sender's
+/// own nor connected to this process, as design 0003 says. Never fails:
+/// a wake is a hint, so a failure is logged.
+pub async fn after_message(
+    app: &App,
+    community: &CommunityService,
+    session: &Session,
+    m: &pb::SendMessage,
+    now: u64,
+) {
+    if m.control {
+        return;
+    }
+    let space = community.space();
+    let rows: Vec<(Vec<u8>, String, Vec<u8>, i16)> = match sqlx::query_as(
+        "SELECT device, home, token, level FROM push_wakes WHERE space = $1",
+    )
+    .bind(space as i64)
+    .fetch_all(&app.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(error = %e, space, "reading devices to wake failed; no wakes for this message");
+            return;
+        }
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let Some(readers) = community.readers(m.channel) else {
+        return;
+    };
+    let hints = m.wake.clone().unwrap_or_default();
+    let mentioned = community
+        .mentioned(&session.identity, m.channel, &hints, now)
+        .await;
+    for (device, home, token, level) in rows {
+        let Ok(device) = PublicKey::from_bytes(&device) else {
+            continue;
+        };
+        let Some(identity) = readers.devices.get(&device) else {
+            continue;
+        };
+        if *identity == session.identity || app.events.is_connected(space, &device) {
+            continue;
+        }
+        let kind = match &mentioned {
+            None => Kind::Message,
+            Some(Mentioned::Everyone) => Kind::Mention,
+            Some(Mentioned::These(named)) if named.contains(identity) => Kind::Mention,
+            Some(_) if level == LEVEL_ALL => Kind::All,
+            Some(_) => continue,
+        };
+        if !fresh(&app.push.woken, &(space, device), kind) {
+            continue;
+        }
+        if let Err(e) = app.push.outbound.try_send(Outbound { home, token, kind }) {
+            tracing::warn!(error = %e, "wake queue full; wake dropped (the device catches up when opened)");
+        }
+    }
+}
+
+/// Posts queued wakes to homes, batched per home, until the server stops.
+pub async fn run_wakes(app: Arc<App>) {
+    let Some(mut jobs) = app.push.outbound_jobs.lock().expect("jobs lock").take() else {
+        return;
+    };
+    let posts = Arc::new(tokio::sync::Semaphore::new(WAKE_POSTS));
+    while let Some(first) = jobs.recv().await {
+        let mut by_home: HashMap<String, Vec<(Vec<u8>, Kind)>> = HashMap::new();
+        by_home
+            .entry(first.home)
+            .or_default()
+            .push((first.token, first.kind));
+        while let Ok(next) = jobs.try_recv() {
+            by_home
+                .entry(next.home)
+                .or_default()
+                .push((next.token, next.kind));
+            if by_home.values().map(Vec::len).sum::<usize>() >= 1000 {
+                break;
+            }
+        }
+        for (home, wakes) in by_home {
+            for batch in wakes.chunks(WAKES_PER_REQUEST) {
+                let Ok(place) = posts.clone().acquire_owned().await else {
+                    return;
+                };
+                let (app, home, batch) = (app.clone(), home.clone(), batch.to_vec());
+                tokio::spawn(async move {
+                    post_wakes(&app, &home, &batch).await;
+                    drop(place);
+                });
+            }
+        }
+    }
+}
+
+/// Wakes `batch`'s tokens at `home` (this server's own without a
+/// request), and forgets the rows of tokens it calls gone.
+async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
+    let gone = if home == app.config.domain.to_string() {
+        match wake_tokens(app, batch).await {
+            Ok(gone) => gone,
+            Err(e) => {
+                tracing::warn!(error = %e, "waking this server's own devices failed");
+                return;
+            }
+        }
+    } else {
+        let Ok(host) = Host::parse(home) else {
+            tracing::warn!(%home, "a stored wake names no valid home; skipped");
+            return;
+        };
+        let (client, url) = app.peers.locate(&host, "/v1/push/wake");
+        let body = Wakes {
+            wakes: batch
+                .iter()
+                .map(|(token, kind)| Wake {
+                    token: B64.encode(token),
+                    kind: *kind,
+                })
+                .collect(),
+        };
+        let answer = client
+            .post(&url)
+            .timeout(WAKE_TIMEOUT)
+            .json(&body)
+            .send()
+            .await;
+        let answer = match answer {
+            Ok(a) if a.status().is_success() => a.json::<WakesAnswer>().await,
+            Ok(a) => {
+                tracing::warn!(%home, status = %a.status(), "a home refused wakes; dropped");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(%home, error = %e, "a home couldn't be reached with wakes; dropped");
+                return;
+            }
+        };
+        match answer {
+            Ok(a) => a.gone,
+            Err(e) => {
+                tracing::warn!(%home, error = %e, "a home's answer to wakes didn't parse");
+                return;
+            }
+        }
+    };
+    let gone: Vec<Vec<u8>> = gone
+        .into_iter()
+        .filter_map(|i| batch.get(i).map(|(t, _)| t.clone()))
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    if let Err(e) = sqlx::query("DELETE FROM push_wakes WHERE token = ANY($1)")
+        .bind(&gone)
+        .execute(&app.pool)
+        .await
+    {
+        tracing::warn!(error = %e, "forgetting gone wake tokens failed");
+    }
+}
+
+/// Deletes wake rows unrenewed for 30 days.
+pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
+    sqlx::query("DELETE FROM push_wakes WHERE updated_at < now() - make_interval(days => $1)")
+        .bind(WAKE_ROWS_KEPT_DAYS)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 // -- Encryption (RFC 8291, aes128gcm of RFC 8188) -------------------------------

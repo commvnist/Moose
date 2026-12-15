@@ -600,6 +600,9 @@ pub async fn serve(
             if let Err(e) = failover::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring servers' spans of contact failed; retrying in an hour");
             }
+            if let Err(e) = push::expire(&expiring.pool).await {
+                tracing::warn!(error = %e, "expiring unrenewed wakes failed; retrying in an hour");
+            }
             if let Err(e) = relay::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
             }
@@ -641,6 +644,7 @@ pub async fn serve(
     let networking = tokio::spawn(network::follow(app.clone()));
     // Pushes to this server's accounts' devices.
     let pushing = tokio::spawn(push::run(app.clone()));
+    let waking = tokio::spawn(push::run_wakes(app.clone()));
     // The load card, measured a second after start, then each minute.
     let measuring = app.clone();
     let load = tokio::spawn(async move {
@@ -672,6 +676,7 @@ pub async fn serve(
     networking.abort();
     load.abort();
     pushing.abort();
+    waking.abort();
     for task in bus.into_iter().chain(calls) {
         task.abort();
     }

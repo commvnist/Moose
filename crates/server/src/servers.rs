@@ -410,7 +410,7 @@ impl Peers {
     }
 
     /// The client and URL that reach `path` (with its query) at `domain`.
-    fn locate(&self, domain: &Host, path: &str) -> (&reqwest::Client, String) {
+    pub(crate) fn locate(&self, domain: &Host, path: &str) -> (&reqwest::Client, String) {
         match self.origins.get(domain) {
             Some(origin) => (
                 &self.listed,

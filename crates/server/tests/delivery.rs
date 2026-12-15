@@ -106,6 +106,7 @@ impl Client {
             control,
             send_id: vec![],
             attachments: vec![],
+            wake: None,
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m.id,
@@ -128,6 +129,7 @@ impl Client {
             control: false,
             send_id,
             attachments: vec![],
+            wake: None,
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m,
@@ -1603,6 +1605,7 @@ impl Client {
             control: false,
             send_id: comvoip_server::random_bytes::<16>().to_vec(),
             attachments: files,
+            wake: None,
         }))
         .await
         .map(|r| match r {

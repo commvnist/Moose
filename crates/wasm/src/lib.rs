@@ -1164,6 +1164,21 @@ impl Session {
         self.engine.disconnected();
     }
 
+    /// Asks this space's server to wake this device through its home
+    /// while it isn't connected: `token` base64url from the home's
+    /// `POST /v1/push/tokens` (empty stops it), `level` "all",
+    /// "mentions" or "none".
+    pub fn set_wake(&mut self, token: &str, level: &str, now_ms: f64) -> Result<(), JsError> {
+        let level = match level {
+            "all" => pb::WakeLevel::All,
+            "mentions" => pb::WakeLevel::Mentions,
+            "none" => pb::WakeLevel::None,
+            _ => return Err(JsError::new("level is all, mentions or none")),
+        };
+        self.engine.set_wake(unb64(token)?, level, now_ms as u64);
+        Ok(())
+    }
+
     pub fn send_text(&mut self, channel: f64, text: &str, now_ms: f64) {
         self.engine.send_text(channel as Id, text, now_ms as u64);
     }
@@ -1567,6 +1582,7 @@ fn event_json(event: &Event) -> Value {
         Event::UploadRefused { handle, message } => {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
+        Event::WakeRefused { message } => json!({"type": "wakeRefused", "message": message}),
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }
