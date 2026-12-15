@@ -1018,3 +1018,175 @@ async fn a_home_answers_whether_it_reaches_a_hub_only_to_another_members_home() 
     let (status, _) = ask(c).await;
     assert_eq!(status.as_u16(), 404);
 }
+
+/// Bob's failover entry built on entry `base` of `log`, naming his own
+/// home b.example's space `space`: signed by a member, carrying only his
+/// own report, and taken by no server.
+fn bobs_failover_on(log: &[Signed], base: usize, bob: &Person, space: u64) -> Signed {
+    let state = Community::replay(&log[..=base]).unwrap();
+    let at = now();
+    let report = sign_reachability(
+        &bob.identity,
+        &state,
+        &Host::parse(A).unwrap(),
+        at - FAILOVER_AFTER_SECONDS,
+        at,
+    );
+    sign_entry(
+        &bob.identity,
+        base as u64 + 1,
+        Some(entry_hash(&log[base])),
+        at,
+        Change::HubMove(pb::HubMove {
+            space,
+            to_domain: B.into(),
+            reason: pb::MoveReason::Failover as i32,
+            base_sequence: base as u64,
+            reachability: vec![report],
+        }),
+    )
+}
+
+/// b.example, a member's home, posts a failover notice to `to` as its
+/// own: the status `to` answers.
+async fn tell_as_b(b: &TestServer, to: &str, notice: pb::PeerFailover) -> u16 {
+    let path = "/v1/peer/failover";
+    let body = notice.encode_to_vec();
+    let to = Host::parse(to).unwrap();
+    let signature = comvoip_server::peer::sign(&b.app, &to, "POST", path, &body, now());
+    let (status, _) = b
+        .app
+        .peers
+        .post(
+            &to,
+            path,
+            &signature,
+            body,
+            Duration::from_secs(10),
+            4 << 20,
+        )
+        .await
+        .unwrap();
+    status.as_u16()
+}
+
+/// A replica still reaching its hub isn't deleted on another member's
+/// home's word that a failover split from it: a failover that home never
+/// took, of a hub never out of reach.
+#[tokio::test]
+async fn a_replica_reaching_its_hub_is_not_deleted_by_another_homes_notice() {
+    let (all, _cut) = three().await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut split = split_conversation(&all).await;
+    let log = split.chat.at_a_alice.entries().await.unwrap();
+    let entry = bobs_failover_on(&log, log.len() - 2, &split.chat.bob, 4242);
+    let status = tell_as_b(
+        b,
+        C,
+        pb::PeerFailover {
+            from_domain: A.into(),
+            from_space: split.chat.space,
+            space: 4242,
+            entry: Some(entry),
+            messages_through: 0,
+            superseded: None,
+        },
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(log_head(a, split.chat.space).await as usize, log.len() - 1);
+    assert_eq!(followed_from(c, split.at_c).await.as_deref(), Some(A));
+}
+
+/// A replica whose hub is out of reach follows no server a side's own
+/// entries don't name: here one entry past its head, passed off as a side
+/// whose hub is b.example.
+#[tokio::test]
+async fn a_replica_follows_only_the_hub_a_sides_entries_name() {
+    let (all, cut) = three().await;
+    let (b, c) = (&all[1], &all[2]);
+    let mut split = split_conversation(&all).await;
+    let log = split.chat.at_a_alice.entries().await.unwrap();
+    cut.send_replace(true);
+    until_out_of_reach(c, split.at_c).await;
+    let failover = bobs_failover_on(&log, log.len() - 2, &split.chat.bob, 4242);
+    let far = sign_entry(
+        &split.chat.bob.identity,
+        log.len() as u64 + 5,
+        Some([0u8; 32]),
+        now(),
+        invite(b"anything"),
+    );
+    let status = tell_as_b(
+        b,
+        C,
+        pb::PeerFailover {
+            from_domain: A.into(),
+            from_space: split.chat.space,
+            space: 4242,
+            entry: Some(failover),
+            messages_through: 0,
+            superseded: Some(pb::Superseded {
+                domain: B.into(),
+                space: 4242,
+                entries: vec![far],
+                messages_after: 0,
+                refused: None,
+            }),
+        },
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(followed_from(c, split.at_c).await.as_deref(), Some(A));
+}
+
+/// A hub that its failover's server kept reaching doesn't give way to a
+/// member's home telling of a failover to it: neither to a side it passes
+/// on naming any domain, nor to its own failover.
+#[tokio::test]
+async fn a_hub_its_failovers_server_kept_reaching_does_not_give_way() {
+    // The hub waits as long as servers do in use before a failover.
+    let all = servers(&[A, B, C]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut split = split_conversation(&all).await;
+    until("b's follower to ask a about the conversation", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM peer_contact WHERE space = $1 AND domain = $2)",
+        )
+        .bind(split.chat.space as i64)
+        .bind(B)
+        .fetch_one(&a.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    let log = split.chat.at_a_alice.entries().await.unwrap();
+    let failover = bobs_failover_on(&log, log.len() - 1, &split.chat.bob, 4242);
+    let notice = |superseded| pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: split.chat.space,
+        space: 4242,
+        entry: Some(failover.clone()),
+        messages_through: 0,
+        superseded,
+    };
+    let passed_on = pb::Superseded {
+        domain: D.into(),
+        space: 9,
+        entries: vec![failover.clone()],
+        messages_after: 0,
+        refused: None,
+    };
+    assert_eq!(tell_as_b(b, A, notice(Some(passed_on))).await, 409);
+    // Its own failover is answered refused, b's follower having asked a
+    // about the conversation all along.
+    assert_eq!(tell_as_b(b, A, notice(None)).await, 200);
+    assert_eq!(superseded_by(a, split.chat.space).await, None);
+    assert_eq!(log_head(a, split.chat.space).await as usize, log.len() - 1);
+    let next = split
+        .chat
+        .at_a_alice
+        .entry(&split.chat.alice.identity, invite(b"after"))
+        .await;
+    split.chat.at_a_alice.submit(next).await.unwrap();
+}

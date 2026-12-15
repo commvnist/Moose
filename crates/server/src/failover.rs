@@ -24,10 +24,15 @@
 //! ([`told`]). A copy that loses gives way: an old hub whose log the move
 //! extends takes it as an entry; one whose log split from it keeps the
 //! winning side's entries (`spaces.superseded`), refuses writes, and its
-//! members' apps follow that side; a replica follows the new hub while
-//! its own hub is out of its reach (else it stays, and follows the move
-//! in its hub's log if the hub takes it), or is deleted where its log
-//! split from it (members' apps ask for it again).
+//! members' apps follow that side. A hub gives way only to the failover's
+//! own server, never to a side another server passes on, and refuses a
+//! failover whose server asked it about the conversation since it says it
+//! couldn't reach it. A replica acts only where the hub it follows tells
+//! it, or where its own follower found that hub out of reach for as long
+//! as a failover waits (else it stays, and follows the move in its hub's
+//! log if the hub takes it): it follows the hub the side's own entries
+//! name, or is deleted where its log split from it (members' apps ask for
+//! it again).
 //! Where the receiver's side wins, its answer carries its entries, and
 //! this server gives way to them the same way. So does an old hub that
 //! refuses the failover since it was reached meanwhile
@@ -547,7 +552,7 @@ pub async fn told(
     let side = told.superseded.clone().unwrap_or_else(|| pb::Superseded {
         domain: peer.to_string(),
         space: told.space,
-        entries: vec![entry],
+        entries: vec![entry.clone()],
         messages_after: told.messages_through,
         refused: None,
     });
@@ -558,6 +563,7 @@ pub async fn told(
         replica,
         &peer,
         side,
+        &entry,
         told.superseded.is_none(),
     )
     .await
@@ -571,10 +577,18 @@ pub async fn told(
     Ok(peer::answer(answer))
 }
 
-/// Settles `side`, a failover that landed at another server or the side
-/// that won against one (`answers` false), against the copy `id` here:
-/// answered `lost` with this copy's side where that side wins against a
-/// failover.
+/// Settles `side`, the failover `failover` that landed at `peer` (`answers`
+/// true), or the side that won against it (`answers` false), against the
+/// copy `id` here: answered `lost` with this copy's side where that side
+/// wins against a failover.
+///
+/// Nothing here rests on the teller's word alone. A hub copy gives way
+/// only to the failover of the server telling, once the premises it can
+/// check hold ([`reached_meanwhile`]); a replica acts only where its own
+/// hub tells it or it finds that hub out of reach itself
+/// ([`replica_may_act`]); and the hub followed is the one the side's own
+/// entries name, never the notice's `domain` unchecked.
+#[allow(clippy::too_many_arguments)]
 async fn settle(
     app: &App,
     service: &CommunityService,
@@ -582,15 +596,24 @@ async fn settle(
     replica: bool,
     peer: &Host,
     side: pb::Superseded,
+    failover: &Signed,
     answers: bool,
 ) -> Result<pb::PeerFailoverAnswer, Failure> {
     let settled = pb::PeerFailoverAnswer::default();
-    if let Some(failover) = &side.refused {
-        return settle_refused(app, service, id, replica, peer, failover).await;
+    if let Some(refused_failover) = &side.refused {
+        return settle_refused(app, service, id, replica, peer, refused_failover).await;
     }
     let (Some(first), Ok(hub)) = (side.entries.first(), Host::parse(&side.domain)) else {
         return Err(ApiError::malformed().into());
     };
+    if !replica && !answers {
+        // The side's own server tells the hub of it; a side passed on by
+        // another server is no failover the teller took.
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "A conversation's hub gives way only to the server its failover moved it to.",
+        ));
+    }
     let split = split_of(service, first).await?;
     // Only a server the log names as a member's home or among those
     // keeping copies, where the failover split from this copy (its side
@@ -609,16 +632,18 @@ async fn settle(
     }
     let Some(split) = split else {
         // The copy hasn't reached the entry the side built on: a replica
-        // takes the rest from that side's hub, which holds it, once a
-        // member here signed its first entry (its server can't sign one).
+        // takes the rest from the server telling, once the side is that
+        // server's own failover (its signed move names the server), signed
+        // by a member here (its server can't sign one).
         let signer = community::open_entry(first).ok();
         let by_member = match (signer, service.state().await) {
             (Some((_, author)), Some(state)) => state.members.contains_key(&author),
             _ => false,
         };
-        if replica && by_member {
-            follows_while_out_of_reach(app, id, peer).await?;
-            follow_new_hub(app, id, &hub, side.space).await?;
+        let own_failover = community::entry_hash(first) == community::entry_hash(failover);
+        if replica && by_member && own_failover {
+            replica_may_act(app, id, peer).await?;
+            follow_new_hub(app, id, peer, side.space).await?;
             return Ok(settled);
         }
         return Err(ApiError::new(
@@ -648,29 +673,27 @@ async fn settle(
         // that merely extends this copy names no other hub.
         let moved = next.hub_moved_at != split.at_fork.hub_moved_at;
         if replica {
-            follows_while_out_of_reach(app, id, peer).await?;
+            replica_may_act(app, id, peer).await?;
             // The hub the side's entries name; a side that won by moving
             // nothing (the old hub's, against a failover this replica
-            // followed but hadn't copied) names the server its notice
-            // gives, which the replica's follower checks entries from.
+            // followed but hadn't copied) keeps the hub before the split.
             match (moved, &next.hub) {
                 (true, Some(to)) => follow_new_hub(app, id, &to.domain, to.space).await?,
-                _ => follow_new_hub(app, id, &hub, side.space).await?,
+                _ => {
+                    if hub_before(&split.at_fork, failover).as_ref() != Some(&hub) {
+                        return Err(refused(
+                            ErrorCode::EntryRefused,
+                            "The side names a server other than the hub its entries leave the conversation on.",
+                        ));
+                    }
+                    follow_new_hub(app, id, &hub, side.space).await?;
+                }
             }
         } else if !moved {
             return Err(refused(
                 ErrorCode::EntryRefused,
                 "The change doesn't move this conversation.",
             ));
-        } else if !answers {
-            // An old copy the winner's side extends: its members find
-            // the winner by the side.
-            if let Some(refusal) = reached_meanwhile(app, service, &split, first).await? {
-                return Err(refusal);
-            }
-            if wins_against_held(service, &split.at_fork, &side.entries) {
-                supersede(app, service, side, &[]).await?;
-            }
         } else {
             if reached_meanwhile(app, service, &split, first)
                 .await?
@@ -690,29 +713,26 @@ async fn settle(
     }
     match community::winning_side(&split.at_fork, &split.ours, &side.entries) {
         Some(Side::Theirs) if replica => {
+            replica_may_act(app, id, peer).await?;
             tracing::info!(space = id, to = %hub, "a replica split from its conversation's log; deleted, to be copied again from the side that won");
             crate::moves::delete_replica(app, id).await;
             Ok(settled)
         }
         Some(Side::Theirs) => {
-            if let Some(refusal) = reached_meanwhile(app, service, &split, first).await? {
-                if answers {
-                    return Ok(refused_by_hub(app, service, id, split.ours).await);
-                }
-                return Err(refusal);
+            if reached_meanwhile(app, service, &split, first)
+                .await?
+                .is_some()
+            {
+                return Ok(refused_by_hub(app, service, id, split.ours).await);
             }
             if wins_against_held(service, &split.at_fork, &side.entries) {
                 supersede(app, service, side, &[]).await?;
             }
             // The side this copy took meanwhile, which the failover's
             // server holds its members to until a member carries it.
-            Ok(if answers {
-                pb::PeerFailoverAnswer {
-                    entries: split.ours,
-                    ..settled
-                }
-            } else {
-                settled
+            Ok(pb::PeerFailoverAnswer {
+                entries: split.ours,
+                ..settled
             })
         }
         _ if !answers => Ok(settled),
@@ -802,17 +822,20 @@ async fn settle_refused(
 }
 
 /// Refuses, for the teller to try again, a side replica `id` is told of
-/// by a server other than the hub it follows while that hub is within
-/// reach of its follower (`spaces.hub_unreachable_since` unset): the hub
+/// by a server other than the hub it follows unless its follower has
+/// found that hub out of reach for as long as a failover waits
+/// (`failover_after`), the premise of any failover, checked here: the hub
 /// settles the failover, and the replica follows it in the hub's log if
-/// the hub takes it. Told again once its hub is out of reach, it follows.
-/// A side its own hub tells of (one that gave way to the other side)
-/// passes.
-async fn follows_while_out_of_reach(app: &App, id: u64, peer: &Host) -> Result<(), Failure> {
+/// the hub takes it. Told again once its hub is out of reach that long,
+/// it acts. A side its own hub tells of (one that gave way to the other
+/// side) passes.
+async fn replica_may_act(app: &App, id: u64, peer: &Host) -> Result<(), Failure> {
     let row: Option<(bool, Option<String>)> = sqlx::query_as(
-        "SELECT hub_unreachable_since IS NOT NULL, moved_from FROM spaces WHERE id = $1 AND replica",
+        "SELECT coalesce(hub_unreachable_since <= now() - make_interval(secs => $2), false), moved_from
+         FROM spaces WHERE id = $1 AND replica",
     )
     .bind(id as i64)
+    .bind(app.config.failover_after.as_secs_f64())
     .fetch_optional(&app.pool)
     .await
     .map_err(ServerError::from)?;
@@ -845,7 +868,13 @@ const WROTE_AFTER_MARGIN_SECONDS: u64 = crate::community::MAX_CLOCK_SKEW_SECONDS
 /// reach ([`others_reached`]); and any failover is refused once a member
 /// whose report it carries wrote here (an entry or a message) more than
 /// `WROTE_AFTER_MARGIN_SECONDS` after their report's `since`: they did
-/// reach this hub then. A side that starts with no failover passes.
+/// reach this hub then. Any failover is refused too where it was signed
+/// more than the clock skew a device may have in this server's future,
+/// or where the server it moved to asked this hub about the conversation
+/// ([`note_contact`]) when that server says it couldn't reach it: from
+/// `failover_after` before the failover was taken (its time, give or take
+/// that skew) until now; that server's follower stops asking once it
+/// takes the failover. A side that starts with no failover passes.
 /// Err where the failover doesn't verify against the split.
 async fn reached_meanwhile(
     app: &App,
@@ -864,6 +893,29 @@ async fn reached_meanwhile(
             &format!("The server refused this change: {e}."),
         )
     })?;
+    let to = Host::parse(&m.to_domain).map_err(|_| ApiError::malformed())?;
+    let now = crate::gateway::now_seconds();
+    if decoded.created_at > now.saturating_add(crate::community::MAX_CLOCK_SKEW_SECONDS) {
+        return Ok(Some(refused(
+            ErrorCode::Clock,
+            "The failover was signed later than this server's time allows.",
+        )));
+    }
+    let taken_after = decoded
+        .created_at
+        .saturating_add(crate::community::MAX_CLOCK_SKEW_SECONDS)
+        .saturating_sub(app.config.failover_after.as_secs());
+    if server_reached(app, service, &to, taken_after).await? {
+        tracing::info!(
+            space = service.space(),
+            to = %to,
+            "a failover was refused: the server it moved to reached this server while it says it couldn't"
+        );
+        return Ok(Some(refused(
+            ErrorCode::NotPermitted,
+            "The server this conversation failed over to reached this server meanwhile. It isn't taken over.",
+        )));
+    }
     let mut reports = Vec::new();
     for signed in &m.reachability {
         reports.push(
@@ -888,7 +940,6 @@ async fn reached_meanwhile(
                 .created_at
                 .saturating_add(WROTE_AFTER_MARGIN_SECONDS),
         );
-        let to = Host::parse(&m.to_domain).map_err(|_| ApiError::malformed())?;
         if others_reached(app, service, &split.at_fork, &signer, &to, window).await? {
             tracing::info!(
                 space = service.space(),
@@ -992,6 +1043,25 @@ async fn others_reached(
     .await?)
 }
 
+/// Whether `server` asked the copy `service` about the conversation
+/// (a span of contact, [`note_contact`]) after `after` (Unix seconds).
+async fn server_reached(
+    app: &App,
+    service: &CommunityService,
+    server: &Host,
+    after: u64,
+) -> Result<bool, ServerError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM peer_contact
+                        WHERE space = $1 AND domain = $2 AND last_at > to_timestamp($3))",
+    )
+    .bind(service.space() as i64)
+    .bind(server.to_string())
+    .bind(after as f64)
+    .fetch_one(&app.pool)
+    .await?)
+}
+
 /// Whether `member` of `at_fork`, the state at the split, wrote to the copy
 /// `service` after `after` (Unix seconds): an entry after the split they
 /// signed, or a message from one of their devices.
@@ -1042,6 +1112,23 @@ async fn wrote_after(
     .bind(after as i64)
     .fetch_one(&app.pool)
     .await?)
+}
+
+/// The hub a side that moves nothing leaves the conversation on: the one
+/// the log at the split names, else, where it names none (the founding
+/// entry names no server), the one the failover `failover`'s signer
+/// reported out of reach, as a member's device following that side does.
+fn hub_before(at_fork: &Community, failover: &Signed) -> Option<Host> {
+    if let Some(hub) = &at_fork.hub {
+        return Some(hub.domain.clone());
+    }
+    let (_, m) = failover_move(failover)?;
+    let (_, signer) = community::open_entry(failover).ok()?;
+    m.reachability
+        .iter()
+        .filter_map(|r| community::verify_reachability(at_fork, r).ok())
+        .find(|r| r.member == signer)
+        .map(|r| r.hub)
 }
 
 /// Points replica `id` at the conversation's new hub, which its follower
