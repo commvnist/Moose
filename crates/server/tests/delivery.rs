@@ -1262,6 +1262,53 @@ async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers
 }
 
 #[tokio::test]
+async fn a_member_claims_only_its_share_of_a_devices_one_time_packages() {
+    let (server, owner, mut owner_client) = founded().await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let alice = Person::new();
+    let (mut alice_client, _) = Client::login(&server, &alice).await;
+    let entry = alice_client
+        .entry(&alice.identity, join(&alice, b"welcome"))
+        .await;
+    alice_client.submit(entry).await.unwrap();
+    let alice_device = device(&alice);
+    let packages: Vec<Vec<u8>> = (0..10)
+        .map(|_| alice_device.key_package().unwrap())
+        .collect();
+    let last_resort = alice_device.last_resort_key_package().unwrap();
+    alice_client
+        .publish_with_last_resort(packages.clone(), last_resort.clone())
+        .await
+        .unwrap();
+
+    let mut claimed = Vec::new();
+    for _ in 0..6 {
+        claimed.push(
+            owner_client
+                .claim_package(&alice.device.public())
+                .await
+                .unwrap(),
+        );
+    }
+    let mut expected = packages[..4].to_vec();
+    expected.extend([last_resort.clone(), last_resort]);
+    assert_eq!(
+        claimed, expected,
+        "four one-time packages, then the last-resort one"
+    );
+    // Another member's share is its own.
+    assert_eq!(
+        alice_client
+            .claim_package(&alice.device.public())
+            .await
+            .unwrap(),
+        packages[4]
+    );
+}
+
+#[tokio::test]
 async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_key_packages() {
     let (server, owner, mut owner_client) = founded().await;
     let general = owner_client
