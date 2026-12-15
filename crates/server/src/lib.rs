@@ -187,8 +187,9 @@ pub struct App {
     /// more than 128 MiB.
     pub assembling: Arc<tokio::sync::Semaphore>,
     /// Places for reading a large relayed request's body
-    /// (`relay::RELAY_BODIES`), apart from `assembling`.
-    pub relay_bodies: Arc<tokio::sync::Semaphore>,
+    /// (`relay::RELAY_BODIES`), apart from `assembling`, one per network
+    /// (`community::site`).
+    pub relay_bodies: Arc<Places<String>>,
     /// The identities assembling a commit now: one each.
     pub assembling_by: std::sync::Mutex<std::collections::HashSet<comvoip_core::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
@@ -328,7 +329,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         large_replies: Arc::new(tokio::sync::Semaphore::new(LARGE_REPLIES)),
         open_replies: Arc::new(tokio::sync::Semaphore::new(OPEN_REPLIES)),
         assembling: Arc::new(tokio::sync::Semaphore::new(ASSEMBLING)),
-        relay_bodies: Arc::new(tokio::sync::Semaphore::new(relay::RELAY_BODIES)),
+        relay_bodies: Places::new(relay::RELAY_BODIES_PER_NETWORK, relay::RELAY_BODIES),
         assembling_by: std::sync::Mutex::new(std::collections::HashSet::new()),
         large_by_member: std::sync::Mutex::new(std::collections::HashMap::new()),
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),

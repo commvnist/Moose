@@ -152,6 +152,11 @@ impl<K: Eq + Hash + Clone> Places<K> {
         })
     }
 
+    /// Places held now, for all keys.
+    pub fn held(&self) -> usize {
+        self.held.lock().expect("places lock").1
+    }
+
     /// Takes a place for `key`, unless it holds `each` or all `total` are
     /// held.
     pub fn take(self: &Arc<Self>, key: K) -> Option<Place<K>> {

@@ -68,6 +68,11 @@ const SMALL_BODY: usize = 1024 * 1024;
 /// members' own connections assemble commits in, so relaying servers
 /// can't take those.
 pub const RELAY_BODIES: usize = 4;
+/// Large relayed bodies read at once from one network. A body's sender
+/// is verified only once the body is read, so any network can name a
+/// server with a card while it sends one slowly: it holds this many
+/// places at most, leaving the rest to other networks' servers.
+pub const RELAY_BODIES_PER_NETWORK: usize = 1;
 /// How long a relayed body may take to arrive, beyond the time its length
 /// needs on the slowest link: a sender trickling it holds its place no
 /// longer.
@@ -137,7 +142,9 @@ async fn relayed(
         .take(&community::prefix(ip), Instant::now())
         .map_err(Failure::limited)?;
     // The sender is checked as far as it can be without the body, which
-    // its signature covers, before any of the body is read.
+    // its signature covers, before any of the body is read: the header's
+    // form and time, and that the server it names has a card. That it
+    // sent the request is known only once the body is read.
     let header = peer::PeerHeader::read(headers)?;
     header.sender_known(app).await?;
     let length: usize = headers
@@ -153,7 +160,7 @@ async fn relayed(
         ));
     }
     let _place = if length > SMALL_BODY {
-        Some(app.relay_bodies.clone().try_acquire_owned().map_err(|_| {
+        Some(app.relay_bodies.take(community::site(ip)).ok_or_else(|| {
             Failure::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorCode::RateLimited,

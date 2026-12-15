@@ -531,6 +531,16 @@ async fn a_home_relays_a_conversation_only_for_its_members() {
     assert_eq!(refused.code, pb::ErrorCode::NotFound as i32, "{refused:?}");
 }
 
+/// The head of a relayed request to conversation 1 whose body is `length`
+/// bytes, carrying `peer_header` and `x-forwarded-for: forwarded` if given.
+fn relay_head(length: usize, peer_header: Option<&str>, forwarded: Option<&str>) -> String {
+    let header = peer_header.map_or(String::new(), |h| format!("{}: {h}\r\n", peer::HEADER));
+    let forwarded = forwarded.map_or(String::new(), |ip| format!("x-forwarded-for: {ip}\r\n"));
+    format!(
+        "POST /v1/peer/spaces/1/submit HTTP/1.1\r\nhost: a.example\r\ncontent-length: {length}\r\n{header}{forwarded}\r\n"
+    )
+}
+
 /// Starts a relayed request to `server`'s conversation 1 whose body is
 /// `length` bytes, carrying `peer_header` if given, and sends 2 bytes of
 /// the body: the connection, left open.
@@ -539,12 +549,20 @@ async fn unfinished_relay(
     length: usize,
     peer_header: Option<&str>,
 ) -> tokio::net::TcpStream {
+    unfinished_relay_from(server, length, peer_header, None).await
+}
+
+/// As [`unfinished_relay`], from the network `forwarded` names to a
+/// server behind a proxy.
+async fn unfinished_relay_from(
+    server: &TestServer,
+    length: usize,
+    peer_header: Option<&str>,
+    forwarded: Option<&str>,
+) -> tokio::net::TcpStream {
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
-    let header = peer_header.map_or(String::new(), |h| format!("{}: {h}\r\n", peer::HEADER));
-    let head = format!(
-        "POST /v1/peer/spaces/1/submit HTTP/1.1\r\nhost: a.example\r\ncontent-length: {length}\r\n{header}\r\nxx"
-    );
+    let head = relay_head(length, peer_header, forwarded) + "xx";
     stream.write_all(head.as_bytes()).await.unwrap();
     stream
 }
@@ -576,18 +594,67 @@ async fn unfinished_relayed_bodies_hold_no_members_place_and_end_in_time() {
         now(),
     );
     held.push(unfinished_relay(a, length, Some(&signed)).await);
-    let kept = comvoip_server::relay::RELAY_BODIES;
     until("the signed body to take a relayed body's place", || async {
-        a.app.relay_bodies.available_permits() == kept - 1
+        a.app.relay_bodies.held() == 1
     })
     .await;
     assert_eq!(a.app.assembling.available_permits(), 4);
     let started = std::time::Instant::now();
     until("the unfinished body's place to be given back", || async {
-        a.app.relay_bodies.available_permits() == kept
+        a.app.relay_bodies.held() == 0
     })
     .await;
     assert!(started.elapsed() < Duration::from_secs(15));
     assert_eq!(a.app.assembling.available_permits(), 4);
+    drop(held);
+}
+
+/// Large relayed bodies from one network hold one of the places kept for
+/// them, whoever their header names: bodies from one network naming a
+/// known server, with a signature that is never checked because the body
+/// never ends, leave a place for a server's signed body from another
+/// network, which is read and checked.
+#[tokio::test]
+async fn one_network_holds_one_place_for_large_relayed_bodies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let all = servers_each(&[A, B], |_, _, c| {
+        c.behind_proxy = true;
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let length = 2_000_000;
+    let forged = format!("{B} {} {}", now(), "A".repeat(88));
+    let mut held = Vec::new();
+    for _ in 0..comvoip_server::relay::RELAY_BODIES {
+        held.push(unfinished_relay_from(a, length, Some(&forged), Some("203.0.113.7")).await);
+    }
+    // Each forged body has reached the server before the signed one.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let body = vec![0u8; length];
+    let signed = peer::sign(
+        &b.app,
+        &Host::parse(A).unwrap(),
+        "POST",
+        "/v1/peer/spaces/1/submit",
+        &body,
+        now(),
+    );
+    let mut stream = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+    let head = relay_head(length, Some(&signed), Some("198.51.100.1"));
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    let mut status = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut status))
+        .await
+        .expect("no answer to the signed body within 10 s")
+        .unwrap();
+    // Past its place and its signature, the body itself is refused: it is
+    // no relayed request.
+    assert_eq!(
+        std::str::from_utf8(&status).unwrap(),
+        "HTTP/1.1 400",
+        "the signed body from another network wasn't read"
+    );
     drop(held);
 }
