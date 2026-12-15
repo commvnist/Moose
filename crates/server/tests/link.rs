@@ -209,6 +209,33 @@ async fn a_waiting_read_finds_a_message_another_process_stored_and_ends_after_30
 }
 
 #[tokio::test]
+async fn waiting_reads_are_one_per_message_and_few_per_network() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let http = Http::new(&server);
+    let first = http.make().await;
+    let second = http.make().await;
+    let wait = |id: &String, slot: u8| {
+        let http = Http::new(&server);
+        let id = id.clone();
+        tokio::spawn(async move { http.get(&id, slot).await })
+    };
+    let key = wait(&first, 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A second read of a message already waited on.
+    assert_eq!(http.get(&first, 1).await.0, 429);
+    let others = [wait(&first, 2), wait(&first, 3), wait(&second, 1)];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A fifth read from this network.
+    assert_eq!(http.get(&second, 2).await.0, 429);
+    // The read waited on still gets its message.
+    assert_eq!(http.put(&first, 1, b"key").await.0, 204);
+    assert_eq!(key.await.unwrap(), (200, Some(b"key".to_vec())));
+    for other in others {
+        other.abort();
+    }
+}
+
+#[tokio::test]
 async fn relays_are_limited_per_network() {
     let server = TestServer::start_on(fresh_database().await).await;
     let http = Http::new(&server);

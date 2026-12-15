@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::{Failure, decode_b64};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
-use crate::limits::Limiter;
+use crate::limits::{Limiter, Places};
 use crate::{App, community, random_bytes};
 
 /// How long a relay lives from its making.
@@ -30,19 +30,32 @@ pub const LIFETIME: Duration = Duration::from_secs(5 * 60);
 pub const MAX_MESSAGE: usize = 4096;
 /// How long a GET waits for its message before answering 204.
 pub const WAIT: Duration = Duration::from_secs(30);
-/// How often a waiting GET looks again. Any process may have stored the
-/// message, and only a link under way waits, so looking is cheap enough.
-const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// How often a waiting GET looks again, for a message another process
+/// stored: one stored here wakes it at once.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// Waiting GETs per client network, and per process: a link has at most
+/// two devices waiting, each on its own message, and linking is rare.
+const WAITING_PER_NETWORK: usize = 4;
+const WAITING: usize = 128;
 
 pub struct Relay {
     /// Relays made per client network: 30 an hour.
     by_network: Limiter<String>,
+    /// Waiting GETs per client network, and in all.
+    waiting: Arc<Places<String>>,
+    /// Messages waited on: one GET each.
+    waited: Arc<Places<(Vec<u8>, i16)>>,
+    /// Woken as a message is stored here.
+    stored: tokio::sync::Notify,
 }
 
 impl Default for Relay {
     fn default() -> Self {
         Self {
             by_network: Limiter::new(30.0 / 3600.0, 10.0),
+            waiting: Places::new(WAITING_PER_NETWORK, WAITING),
+            waited: Places::new(1, WAITING),
+            stored: tokio::sync::Notify::new(),
         }
     }
 }
@@ -151,6 +164,7 @@ pub async fn put(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    app.link.stored.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -158,12 +172,33 @@ pub async fn put(
 /// hasn't come within 30 seconds, so the device asks again.
 pub async fn get(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path((id, slot)): Path<(String, String)>,
 ) -> Result<Response, Failure> {
     let id = id_of(&id)?;
     let slot = slot_of(&slot)?;
+    let ip = client_ip(app.config.behind_proxy, peer, &headers);
+    let busy = || {
+        Failure::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            ErrorCode::RateLimited,
+            "Too many devices are waiting to link. Try again in a moment.",
+        )
+    };
+    let _waiting = app
+        .link
+        .waiting
+        .take(community::prefix(ip))
+        .ok_or_else(busy)?;
+    let _waited = app.link.waited.take((id.clone(), slot)).ok_or_else(busy)?;
     let until = tokio::time::Instant::now() + WAIT;
     loop {
+        // Listening before looking, so a message stored between the two
+        // still wakes it.
+        let stored = app.link.stored.notified();
+        tokio::pin!(stored);
+        stored.as_mut().enable();
         match take(&app, &id, slot).await? {
             Taken::Message(message) => {
                 return Ok(Json(Message {
@@ -178,7 +213,10 @@ pub async fn get(
         if now >= until {
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
-        tokio::time::sleep((until - now).min(LOOK_EVERY)).await;
+        tokio::select! {
+            _ = stored => {}
+            _ = tokio::time::sleep((until - now).min(LOOK_EVERY)) => {}
+        }
     }
 }
 
