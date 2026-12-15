@@ -217,7 +217,10 @@ pub(crate) async fn start(
     }
     refused_lately(app, &from, space, REFUSAL_KEPT_SECONDS).await?;
     // First asking: the log is read and judged now, so a refusal reaches
-    // the member who asked.
+    // the member who asked; within a copy place, taken first, since the
+    // log is held whole while it is read (who may ask for it is known
+    // only once it is).
+    let permit = copy_place(app)?;
     let source = Source {
         id: 0,
         from,
@@ -277,7 +280,7 @@ pub(crate) async fn start(
             ));
         }
     };
-    begin(app, account, source, &root, &state, &entries).await
+    begin(app, permit, account, source, &root, &state, &entries).await
 }
 
 /// Starts keeping a replica of the conversation network peer `peer`
@@ -298,6 +301,7 @@ pub(crate) async fn keep_for_network(
         return Ok(state);
     }
     refused_lately(app, peer, space, NETWORK_REFUSAL_KEPT_SECONDS).await?;
+    let permit = copy_place(app)?;
     let source = Source {
         id: 0,
         from: peer.clone(),
@@ -335,7 +339,7 @@ pub(crate) async fn keep_for_network(
             "The conversation's server can't be reached. Try again in a minute.",
         )
     })?;
-    begin(app, key.as_bytes(), source, &root, &state, &entries).await
+    begin(app, permit, key.as_bytes(), source, &root, &state, &entries).await
 }
 
 /// Refuses a copy of `from`'s `space` refused within the last `seconds`,
@@ -398,11 +402,23 @@ fn still_there(state: &Community, source: &Source) -> Result<(), Failure> {
     Ok(())
 }
 
+/// One of the process's copy places, which a copy holds from reading
+/// its log on.
+fn copy_place(app: &App) -> Result<tokio::sync::OwnedSemaphorePermit, Failure> {
+    app.copies.clone().try_acquire_owned().map_err(|_| {
+        refused(
+            ErrorCode::RateLimited,
+            "This server is copying several conversations now. Try again in a minute.",
+        )
+    })
+}
+
 /// Starts the copy `source` names for home account `account` (or the
-/// network peer whose key that is), within the process's copy places and
+/// network peer whose key that is), in the copy place `permit`, within
 /// the account's 500.
 async fn begin(
     app: &Arc<App>,
+    permit: tokio::sync::OwnedSemaphorePermit,
     account: &[u8],
     source: Source,
     root: &[u8; 32],
@@ -410,12 +426,6 @@ async fn begin(
     entries: &[Signed],
 ) -> Result<Asked, Failure> {
     let replica = source.replica;
-    let Ok(permit) = app.copies.clone().try_acquire_owned() else {
-        return Err(refused(
-            ErrorCode::RateLimited,
-            "This server is copying several conversations now. Try again in a minute.",
-        ));
-    };
     let made: i64 =
         sqlx::query_scalar("SELECT count(*) FROM spaces WHERE creator = $1 AND replica = $2")
             .bind(account)

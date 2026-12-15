@@ -1104,3 +1104,24 @@ async fn a_copy_whose_message_ids_are_past_what_the_server_gives_out_is_refused(
         .unwrap();
     assert!(next < 1 << 53, "b's message ids jumped to {next}");
 }
+
+/// While every copy place is taken, a member asking for a copy is refused
+/// before the hub's log is read: here a hub that can't be reached, which
+/// a read would report instead.
+#[tokio::test]
+async fn a_copy_asked_for_while_every_copy_place_is_taken_reads_no_log() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let _places = b
+        .app
+        .copies
+        .clone()
+        .try_acquire_many_owned(comvoip_server::moves::COPIES_AT_ONCE as u32)
+        .unwrap();
+    let refused = ask_move(&mut at_b_bob, "gone.example", chat.space, &chat.root)
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::RateLimited, "{refused:?}");
+}
