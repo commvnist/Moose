@@ -83,7 +83,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   key-package claims, strangers' inbox messages and relayed bodies are
   limited per network; a session ends 90 days after it began; servers
   check a failover notice's premises, bound copied message ids and logs,
-  and read relayed bodies only after the sender is known. The app shows a
+  and read a large relayed body only once the server its header names is
+  known, one at a time per network (the relaying server's signature is
+  still checked with the body). The app shows a
   message only in the channel its sealed envelope names, takes no history
   from a removed device, and refuses malformed key material.
 - **Invites carry a proof** instead of the raw code (readers first): this

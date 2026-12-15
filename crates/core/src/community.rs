@@ -283,12 +283,10 @@ pub fn invite_code_hash(code: &[u8]) -> Hash {
     Sha256::digest(code).into()
 }
 
-/// The first byte of an invite code whose invite carries a code key, so
-/// its holder proves it rather than revealing it in the Join: such a code
-/// is this byte and 16 random ones. A code of another form was made for an
-/// invite without one (made before code keys), whose Join reveals it; the
-/// code's form, which the invite link carries, tells the joiner which,
-/// without trusting the server.
+/// The first byte of an invite code made for an invite with a code key:
+/// this byte and 16 random ones. Apps of this release make no such codes
+/// and reveal any code in a Join; a later release proves codes of this
+/// form, once every app in use replays invites with a code key.
 pub const PROVEN_CODE_TAG: u8 = 1;
 
 /// A new invite code for an invite with a code key.
