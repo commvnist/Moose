@@ -37,7 +37,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   messages say so. Each is an encrypted message of its own: the server
   can't read it, and can't move it onto another message, because it names
   its message by a reference only that message's sender could have
-  sealed. Only a message's sender can edit it.
+  sealed. Only a message's sender can edit it. Servers aren't told which
+  messages are reactions or edits, so with push on, one in a direct
+  message or group, or on a server set to "All messages", wakes the
+  closed app like a new message. For the same reason a reaction or edit
+  counts as a message under slow mode. Automod judges an edit's new text:
+  an edit a rule matches hides the message until someone shows it, and
+  reporting an edited message reports its new text.
 - **Formatted messages.** Messages show `**bold**`, `*italic*`,
   `__underline__`, `~~strike~~`, `||spoilers||`, `` `code` ``, code
   blocks, quotes, lists and headings, and web addresses become links that
@@ -47,11 +53,16 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   inside every message that uses it, so everyone sees it with nothing
   fetched from anywhere.
 - **Link previews, made by the sender.** The desktop app fetches the
-  links you write (from a session with no cookies, never an address on
-  your own network) and sends the title, description and a small image
+  links you write (with no cookies, and never from an address on your
+  own network) and sends the title, description and a small image
   encrypted with the message, so people reading never fetch the link.
-  Settings turns this off. The website and the Android app can't fetch
+  Settings turns this off, and where your system sends web traffic
+  through a proxy, no preview is made. The website and the Android app can't fetch
   other sites, so they send links without previews.
+- GIFs and images sent as files already play and show inline. There is no
+  GIF search yet (any GIF service would receive what people search for),
+  and a link to an image shows as a small preview on desktop rather than
+  the full image.
 - **Message search, on your device.** The search button above a channel
   or conversation finds the messages your device has kept, by the words
   they start with (letter case and accents don't matter), and the names

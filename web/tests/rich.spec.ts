@@ -1,0 +1,117 @@
+// How reactions, edits and replies fold into the messages they name, and
+// how message text is formatted.
+
+import { test, expect } from "@playwright/test";
+import { fold } from "../src/rich";
+import { onlyEmoji, parse, plain } from "../src/markdown";
+import type { ChatMessage } from "../src/protocol";
+
+const ALICE = "a1";
+const BOB = "b2";
+
+function message(id: number, sender: string, text: string, extra: Partial<ChatMessage> = {}): ChatMessage {
+  return { id, channel: 1, sender, sentAt: id, serverTime: id, text, attachments: [], ref: `r${id}`, ...extra };
+}
+
+test("an edit counts only from the message's own sender and only for the message its ref names", () => {
+  const list = [
+    message(1, ALICE, "helo"),
+    message(2, BOB, "not yours", { edit: { target: 1 }, targetRef: "r1" }),
+    message(3, ALICE, "moved by the server", { edit: { target: 1 }, targetRef: "r9" }),
+    message(4, ALICE, "hello", { edit: { target: 1 }, targetRef: "r1" }),
+  ];
+  const shown = fold(list, ALICE);
+  expect(shown.map((s) => s.message.id)).toEqual([1]);
+  expect(shown[0].text).toBe("hello");
+  expect(shown[0].edited).toBe(true);
+  // Only Bob's and the misdirected edit: the original stands.
+  expect(fold(list.slice(0, 3), ALICE)[0]).toMatchObject({ text: "helo", edited: false });
+});
+
+test("reactions count per member until taken back, and one naming another message's ref counts nowhere", () => {
+  const react = (id: number, sender: string, emoji: string, remove = false, targetRef = "r1") =>
+    message(id, sender, "", { reaction: { target: 1, emoji, remove }, targetRef });
+  const list = [
+    message(1, ALICE, "lunch?"),
+    react(2, BOB, "👍"),
+    react(3, ALICE, "👍"),
+    react(4, BOB, "👍"),
+    react(5, BOB, "🎉"),
+    react(6, BOB, "🎉", true),
+    react(7, ALICE, "😂", false, "r5"),
+  ];
+  const [shown] = fold(list, ALICE);
+  expect(shown.reactions).toEqual([{ key: "👍", emoji: "👍", who: [ALICE, BOB], mine: true }]);
+});
+
+test("a reply shows the newest text of the message it names, or that it isn't loaded", () => {
+  const list = [
+    message(1, ALICE, "first"),
+    message(2, ALICE, "first!", { edit: { target: 1 }, targetRef: "r1" }),
+    message(3, BOB, "agreed", { replyTo: 1, targetRef: "r1" }),
+    message(4, BOB, "what?", { replyTo: 1, targetRef: "r8" }),
+  ];
+  const shown = fold(list, BOB);
+  expect(shown[1].replied).toEqual({ message: list[0], text: "first!" });
+  expect(shown[2].replied).toBeNull();
+  expect(shown[0].replied).toBeUndefined();
+});
+
+test("an edit an automod rule holds hides the message, and a reply quoting it, until shown", () => {
+  const list = [
+    message(1, ALICE, "fine"),
+    message(2, ALICE, "rude", { edit: { target: 1 }, targetRef: "r1", held: "words" }),
+    message(3, BOB, "hm", { replyTo: 1, targetRef: "r1" }),
+  ];
+  const shown = fold(list, BOB);
+  expect(shown[0]).toMatchObject({ text: "rude", held: "words", current: list[1] });
+  expect(shown[1].replied).toEqual({ message: list[0], text: "(hidden)" });
+  // A held original stays hidden only until an edit the rules pass.
+  const passed = fold([{ ...list[0], held: "words" }, { ...list[1], held: null }], BOB);
+  expect(passed[0].held).toBeNull();
+});
+
+test("text is formatted without any of it becoming markup or a hidden link", () => {
+  expect(parse("**bold _and italic_** `<b>code</b>`")).toEqual([
+    { t: "p", lines: [[{ t: "strong", c: ["bold ", { t: "em", c: ["and italic"] }] }, " ", { t: "code", text: "<b>code</b>" }]] },
+  ]);
+  // A link shows where it leads; other schemes stay text.
+  expect(parse("[safe](https://evil.example) javascript:alert(1)")).toEqual([
+    {
+      t: "p",
+      lines: [
+        ["[safe](", { t: "link", href: "https://evil.example/", text: "https://evil.example" }, ") javascript:alert(1)"],
+      ],
+    },
+  ]);
+  expect(parse("see https://example.com/a_b_c.")).toEqual([
+    { t: "p", lines: [["see ", { t: "link", href: "https://example.com/a_b_c", text: "https://example.com/a_b_c" }, "."]] },
+  ]);
+  expect(parse("snake_case_name and \\*not italic\\*")).toEqual([
+    { t: "p", lines: [["snake_case_name and ", "*", "not italic", "*"]] },
+  ]);
+});
+
+test("blocks, custom emoji and spoilers", () => {
+  expect(parse("> quoted\n- one\n- two\n```\nlet x = **1**;\n```\n||secret|| :wave:")).toEqual([
+    { t: "quote", lines: [["quoted"]] },
+    { t: "ul", items: [["one"], ["two"]] },
+    { t: "pre", text: "let x = **1**;" },
+    { t: "p", lines: [[{ t: "spoiler", c: ["secret"] }, " ", { t: "emoji", name: "wave" }]] },
+  ]);
+  const known = new Map([["wave", "data:"]]);
+  expect(onlyEmoji(":wave: :wave:", known)).toBe(true);
+  expect(onlyEmoji(":wave: hi", known)).toBe(false);
+  expect(onlyEmoji(":other:", known)).toBe(false);
+});
+
+test("a reply quotes the text it answers without its marks", () => {
+  expect(plain("is **anyone**\n> reading `the` _first_ https://x.example :wave:")).toBe(
+    "is anyone reading the first https://x.example :wave:",
+  );
+});
+
+test("text longer than the composer allows is shown as written, so no message is slow to show", () => {
+  const long = "**a** ".repeat(700);
+  expect(parse(long)).toEqual([{ t: "p", lines: [[long]] }]);
+});

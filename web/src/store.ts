@@ -10,6 +10,8 @@
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
 import type { ChatMessage, FileInfo } from "./protocol";
+import { plain } from "./markdown";
+import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
 
 const DB = "comvoip";
@@ -1063,7 +1065,18 @@ function bound(place: unknown): { additionalData?: BufferSource } {
 /// its files.
 export type KeptMessage = Omit<ChatMessage, "attachments"> & {
   attachments: (FileInfo & { readSecret: string; key: string })[];
+  /// The text the message's newest edit gives it (one from its own sender
+  /// naming its ref, as web/src/rich.ts applies edits), and that edit's id:
+  /// what search finds it by.
+  shown?: { text: string; by: number };
 };
+
+/// Whether `edit` gives `target` the text it shows (web/src/rich.ts
+/// `editsMessage`), newer than any edit it already shows.
+type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "targetRef" | "edit" | "reaction" | "shown">;
+export function edits(edit: Editing, target: Editing): boolean {
+  return !target.edit && !target.reaction && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
+}
 
 /// Where kept messages belong: a community's host, or a conversation's
 /// key (`{host}/{space}`), and the root of the log they were read under,
@@ -1287,6 +1300,21 @@ export class History {
     if (this.waiting.push({ row, message }) > 1) return;
     void this.run("keep messages", async () => {
       const batch = this.waiting.splice(0);
+      // An edit is kept on the message it edits too, as the text it now
+      // shows, so search finds the message by what it says now.
+      for (const { row, message } of [...batch]) {
+        if (!message.edit) continue;
+        const k: Key = [row.k[0], row.k[1], row.k[2], message.edit.target];
+        const same = batch.find((b) => b.row.k[2] === k[2] && b.row.k[3] === k[3] && b.row.k[0] === k[0] && b.row.k[1] === k[1]);
+        // One that doesn't open (sealed under a key being replaced) is
+        // skipped by openRows and left as kept.
+        const stored = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
+        const target = same?.message ?? (await openRows(this.key, stored))[0];
+        if (!target || !edits(message, target)) continue;
+        const shown = { text: message.text, by: message.id };
+        if (same) same.message = { ...same.message, shown };
+        else batch.push({ row: { k, t: target.serverTime }, message: { ...target, shown } });
+      }
       const rows: Row[] = await Promise.all(
         batch.map(async ({ row, message }) => {
           const sealed = await seal(this.key, message, row.k);
@@ -1306,6 +1334,34 @@ export class History {
     void this.run("drop a message", async () => {
       await this.remove(IDBKeyRange.only(k));
       await this.index.removed([k]);
+    });
+  }
+
+  /// Drops the kept message `id` of `channel` and the kept edits and
+  /// reactions naming it (by id and ref): its edits hold its newer text.
+  dropAnswered(place: Place, channel: number, id: number) {
+    void this.run("drop a message and its edits", async () => {
+      // Edits and reactions come after the message they name.
+      const range = IDBKeyRange.bound([place.where, place.root, channel, id], [place.where, place.root, channel, Infinity]);
+      const rows: Row[] = [];
+      await transaction(this.db, "readonly", async (tx) => {
+        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
+        while (cursor) {
+          rows.push(cursor.value as Row);
+          cursor.continue();
+          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+        }
+      });
+      const kept = await this.open(rows);
+      const ref = kept.find((m) => m.id === id)?.ref;
+      const naming = kept.filter(
+        // Where the message itself has aged out, anything naming its id
+        // goes: a row whose ref matches no kept message is never shown.
+        (m) => (m.edit?.target === id || m.reaction?.target === id) && (ref === undefined || m.targetRef === ref),
+      );
+      for (const each of [id, ...naming.map((m) => m.id)]) {
+        await this.remove(IDBKeyRange.only([place.where, place.root, channel, each]));
+      }
     });
   }
 
@@ -1584,9 +1640,16 @@ interface Progress {
   done: boolean;
 }
 
-/// The words a kept message is found by: its text's and its files' names'.
+/// The words a kept message is found by: those of its text as shown
+/// (edited, and without its formatting marks) and of its files' names.
+/// Reactions and edits have none: an edit's words are its message's.
 function messageWords(m: KeptMessage): string[] {
-  return [...new Set([m.text, ...m.attachments.map((a) => a.name)].flatMap(words))];
+  if (m.edit || m.reaction) return [];
+  return [...new Set([shownText(m), ...m.attachments.map((a) => a.name)].flatMap(words))];
+}
+
+function shownText(m: KeptMessage): string {
+  return plain(m.shown?.text ?? m.text);
 }
 
 /// The search index of the kept messages: per channel, chunks of a few
@@ -1725,7 +1788,7 @@ class SearchIndex {
           id: m.id,
           sender: m.sender,
           serverTime: m.serverTime,
-          text: m.text,
+          text: shownText(m),
           title: m.title ?? "",
           files: m.attachments.map((a) => a.name),
         });

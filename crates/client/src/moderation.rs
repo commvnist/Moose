@@ -419,10 +419,12 @@ impl Engine {
                         );
                     }
                     Ok(checked) => {
-                        let (title, text) = match &checked.content.kind {
-                            Some(pb::content::Kind::Text(t)) => (t.title.clone(), t.body.clone()),
-                            _ => (String::new(), String::new()),
+                        // A reported edit shows its new text.
+                        let title = match &checked.content.kind {
+                            Some(pb::content::Kind::Text(t)) => t.title.clone(),
+                            _ => String::new(),
                         };
+                        let text = crate::said(&checked.content).to_owned();
                         report.reported = Some(Reported {
                             sender: checked.identity,
                             device: checked.device,

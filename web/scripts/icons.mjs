@@ -18,6 +18,7 @@ const names = {
   ScreenShare: "screen-share", ScreenShareOff: "screen-share-off", Maximize: "maximize", Flag: "flag",
   ShieldCheck: "shield-check", ScanQrCode: "scan-qr-code",
   Pin: "pin", PinOff: "pin-off", Thread: "messages-square", Forum: "message-square-text",
+  Reply: "reply", SmilePlus: "smile-plus", Smile: "smile", Pencil: "pencil",
 };
 let src = `// Icons from Lucide ${JSON.parse(readFileSync(dir + "/package.json", "utf8")).version} (https://lucide.dev),
 // copied as drawn. Lucide is under the ISC License; the icons it took from

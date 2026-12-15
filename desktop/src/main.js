@@ -24,6 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isAppOrigin, isAppPage, mayNavigate } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
+import { makePreview, pinnedFetch } from "./preview.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SETUP_URL = "comvoip://setup/index.html";
@@ -375,6 +376,7 @@ if (!app.requestSingleInstanceLock()) {
       title: "ComVOIP",
       show: false,
       webPreferences: {
+        preload: path.join(here, "preload.cjs"),
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
@@ -382,7 +384,6 @@ if (!app.requestSingleInstanceLock()) {
         webviewTag: false,
         navigateOnDragDrop: false,
         safeDialogs: true,
-        preload: path.join(here, "preload.cjs"),
       },
     });
     win.once("ready-to-show", () => win?.show());
@@ -425,6 +426,22 @@ if (!app.requestSingleInstanceLock()) {
     .whenReady()
     .then(async () => {
       await serveApp(session.defaultSession);
+      // Previews are fetched by Node, apart from the app's session, so no
+      // site sees the app's cookies or keeps any of its own.
+      ipcMain.handle("comvoip:preview", async (event, link) => {
+        const from = event.senderFrame?.url;
+        if (!from || !appOrigins.has(new URL(from).origin) || typeof link !== "string") return null;
+        // Node connects directly: where the system sends any hop (the link,
+        // a redirect, the page's image) through a proxy, no preview is made
+        // rather than going around it.
+        /** @type {(url: string, init: RequestInit) => Promise<Response>} */
+        const direct = async (url, init) => {
+          const route = await session.defaultSession.resolveProxy(url).catch(() => "");
+          if (route !== "DIRECT") throw new Error("this address goes through a proxy");
+          return pinnedFetch(url, init);
+        };
+        return makePreview(direct, link);
+      });
       await loadServers();
       menu();
       open(start());

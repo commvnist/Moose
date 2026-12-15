@@ -882,6 +882,86 @@ test.describe.serial("a community from its setup link", () => {
 
   });
 
+  test("members reply to, react to and edit messages, formatted and with their own emoji, all sealed", async () => {
+    // Erin's own emoji: redrawn small on her device, carried in each message.
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    const settings = erin.getByRole("dialog", { name: "Settings" });
+    await settings.getByLabel("Emoji name").fill("wave");
+    await settings.getByLabel("Emoji image").setInputFiles({
+      name: "wave.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4zwAE/xkgFAAb8gP91pbyKwAAAABJRU5ErkJggg==",
+        "base64",
+      ),
+    });
+    await settings.getByRole("button", { name: "Add emoji" }).click();
+    await expect(settings.getByRole("list", { name: "Your custom emoji" }).getByText(":wave:")).toBeVisible();
+    await settings.getByRole("button", { name: "Close" }).click();
+
+    await send(owner, "is **anyone** reading the _first_ chapter?");
+    const question = log(erin).locator(".message", { hasText: "is anyone reading the first chapter?" });
+    await expect(question.locator("strong", { hasText: "anyone" })).toBeVisible({ timeout: 30_000 });
+    await expect(question.locator("em", { hasText: "first" })).toBeVisible();
+
+    // A reply names the message; the emoji shows for the owner, who never had it.
+    await question.hover();
+    await question.getByRole("button", { name: "Reply" }).click();
+    await expect(erin.getByRole("status").getByText("Replying to")).toBeVisible();
+    await send(erin, "me :wave:");
+    const reply = log(owner).locator(".message", { has: owner.getByRole("img", { name: ":wave:" }) });
+    await expect(reply).toBeVisible({ timeout: 30_000 });
+    await expect(reply.locator(".replied")).toContainText("is anyone reading the first chapter?");
+
+    // A reaction, and another member's on top of it.
+    await reply.hover();
+    await reply.getByRole("button", { name: "Add reaction" }).click();
+    await owner.getByRole("dialog", { name: "Reaction" }).getByRole("button", { name: "🎉" }).click();
+    const party = log(erin).getByRole("button", { name: /^🎉, 1 reaction from Ada/ });
+    await expect(party).toBeVisible({ timeout: 30_000 });
+    await party.click();
+    await expect(log(owner).getByRole("button", { name: /^🎉, 2 reactions from Ada, Erin/ })).toBeVisible({ timeout: 30_000 });
+    await screen(erin, "3d-reactions");
+    // Taken back.
+    await log(erin).getByRole("button", { name: /^🎉, 2 reactions/ }).click();
+    await expect(log(owner).getByRole("button", { name: /^🎉, 1 reaction from Ada/ })).toBeVisible({ timeout: 30_000 });
+
+    // Search finds a message by its words as shown, without formatting marks.
+    const search = erin.getByRole("dialog", { name: "Search Book club" });
+    const matches = search.getByRole("list", { name: "Matches" }).getByRole("listitem");
+    async function find(query: string) {
+      await search.getByRole("searchbox", { name: "Search messages" }).fill(query);
+      await expect(search.getByRole("status")).not.toHaveText("Searching…", { timeout: 30_000 });
+    }
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await find("first");
+    await expect(matches).toHaveCount(1);
+    await expect(matches.first()).toContainText("is anyone reading the first chapter?");
+    await search.getByRole("button", { name: "Close" }).click();
+
+    // The up arrow edits one's newest message; readers see the new text.
+    const box = owner.getByRole("textbox", { name: "Message #general" });
+    await box.press("ArrowUp");
+    await expect(box).toHaveValue("is **anyone** reading the _first_ chapter?");
+    await box.fill("is anyone reading the second chapter?");
+    await box.press("Enter");
+    const edited = log(erin).locator(".message .text", { hasText: "is anyone reading the second chapter?" });
+    await expect(edited).toBeVisible({ timeout: 30_000 });
+    await expect(edited.getByText("(edited)")).toBeVisible();
+    // The reply shows the new text too.
+    await expect(log(erin).locator(".replied")).toContainText("second chapter");
+    // Search finds the edited message once, as it now reads, and no longer
+    // by the words the edit took out; picking it shows it.
+    await erin.getByRole("button", { name: "Search messages" }).click();
+    await find("first");
+    await expect(search.getByRole("status")).toHaveText("No messages found.");
+    await find("chapter");
+    await expect(matches).toHaveCount(1);
+    await expect(matches.first()).toContainText("second chapter");
+    await matches.first().getByRole("button").click();
+    await expect(log(erin).locator(".message.focused")).toContainText("second chapter");
+  });
+
   test("a browser whose passkeys can't unlock a vault is asked for a password on the same screen, and a taken name is made unique", async ({
     browser,
   }) => {
@@ -1168,6 +1248,13 @@ test.describe.serial("a community from its setup link", () => {
     await expect(line.locator(".mention")).toHaveText("@Erin", { timeout: 30_000 });
     await expect(line).toHaveClass(/\bmentioned\b/);
     await expect(log(owner).locator(".message", { hasText: "for the notes" })).not.toHaveClass(/\bmentioned\b/);
+    // Editing it shows the name, not its token, and keeps the mention.
+    await box.press("ArrowUp");
+    await expect(box).toHaveValue("thanks @Erin for the notes");
+    await box.fill("thanks @Erin for all the notes");
+    await box.press("Enter");
+    const edited = log(erin).locator(".message", { hasText: "for all the notes" });
+    await expect(edited.locator(".mention")).toHaveText("@Erin", { timeout: 30_000 });
 
     // While Erin's device hears nothing, Ada writes in #road-map, once
     // naming her: when it hears again, the channel is unread with one
@@ -1202,7 +1289,7 @@ test.describe.serial("a community from its setup link", () => {
     await nav.getByRole("button", { name: "general", exact: true }).click();
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
     await erin.reload();
-    await expect(log(erin).getByText("for the notes")).toBeVisible({ timeout: 30_000 });
+    await expect(log(erin).getByText("for all the notes")).toBeVisible({ timeout: 30_000 });
     await expect(nav.getByRole("button", { name: "road-map", exact: true })).toBeVisible();
     await expect(erin.locator(".count")).toHaveCount(0);
     await ownerNav.getByRole("button", { name: "general", exact: true }).click();
@@ -1251,9 +1338,10 @@ test.describe.serial("a community from its setup link", () => {
       window.dispatchEvent(new Event("blur"));
     });
     await send(owner, "plain while away");
-    await mention("are you there?");
+    // Its text shows as it reads, a spoiler still hidden.
+    await mention("are you ||there||?");
     await expect.poll(shown, { timeout: 30_000 }).toEqual([
-      { title: "Ada in #general (Book club)", body: "@Erin are you there?", tag: `localhost:${PORT}` },
+      { title: "Ada in #general (Book club)", body: "@Erin are you (spoiler)?", tag: `localhost:${PORT}` },
     ]);
     await erin.evaluate(() => {
       document.hasFocus = () => true;

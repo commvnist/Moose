@@ -81,12 +81,38 @@ export type Request =
       files?: string[];
       thread?: ThreadRef;
       title?: string;
+      replyTo?: { id: number; ref: string };
+      emoji?: CustomEmoji[];
+      previews?: LinkPreview[];
     }
   /// Fetches the newest replies of the thread `root` roots in `channel`.
   | { op: "openThread"; channel: number; root: number }
   /// Replaces `channel`'s pinned messages (newest pin first); needs
   /// Manage Messages.
   | { op: "setPins"; channel: number; pins: ThreadRef[] }
+  /// Adds this member's reaction `emoji` to message `target`, or takes it
+  /// away (`remove`).
+  | {
+      op: "react";
+      channel: number;
+      conversation?: string;
+      target: number;
+      targetRef: string;
+      emoji: string;
+      custom?: CustomEmoji;
+      remove: boolean;
+    }
+  /// Replaces the text of this member's own message `target`.
+  | {
+      op: "edit";
+      channel: number;
+      conversation?: string;
+      target: number;
+      targetRef: string;
+      text: string;
+      emoji?: CustomEmoji[];
+      previews?: LinkPreview[];
+    }
   /// Seals and uploads `file` for the channel; answers the upload's id at
   /// once, its progress showing in `uploads`.
   | { op: "attach"; channel: number; conversation?: string; file: File }
@@ -475,6 +501,25 @@ export interface ChatMessage {
   lastReplyAt?: number;
   /// The automod rule it matches: shown hidden until asked for.
   held?: string | null;
+  /// How a reply, reaction or edit names this message (base64url); kept
+  /// messages from before it was kept lack it.
+  ref?: string;
+  /// The id of the message this one answers.
+  replyTo?: number;
+  /// The `ref` of the message this one replies to, reacts to or edits: it
+  /// counts only for the message of that id whose `ref` this is.
+  targetRef?: string;
+  /// The custom emoji its text names as `:name:`, carried with it.
+  emoji?: CustomEmoji[];
+  /// Link previews its sender's device made.
+  previews?: LinkPreview[];
+  /// Not shown as a message: a reaction to message `target`, or its
+  /// removal.
+  reaction?: { target: number; emoji: string; custom?: CustomEmoji; remove: boolean };
+  /// Not shown as a message: new text for message `target`, which counts
+  /// only from that message's own sender. `text`, `emoji` and `previews`
+  /// are the new ones.
+  edit?: { target: number };
 }
 
 /// Unread messages in a channel, and how many of them mention this member.
@@ -494,6 +539,26 @@ export interface ThreadRef {
 export const MAX_PINS = 50;
 /// A forum post's title, in characters at most.
 export const MAX_TITLE = 100;
+
+/// An emoji image a message carries: `image` is base64url bytes of
+/// `type`, one of `IMAGE_TYPES`.
+export interface CustomEmoji {
+  name: string;
+  type: string;
+  image: string;
+}
+
+/// What a sender's device saw at a link in its text, so readers never
+/// fetch it: `image` is base64url bytes of `imageType`, or empty.
+export interface LinkPreview {
+  url: string;
+  title: string;
+  description: string;
+  site: string;
+  imageType: string;
+  image: string;
+}
+
 
 /// Image types shown in a message, when no larger than `IMAGE_MAX`. Every
 /// other file is handed out as untyped bytes, so a file its sender labels

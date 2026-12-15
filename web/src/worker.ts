@@ -62,6 +62,7 @@ import init, {
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
 import { UNOPENABLE, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
+import { plain } from "./markdown";
 import type {
   ConversationCall,
   Admission,
@@ -72,6 +73,8 @@ import type {
   Report,
   Connection,
   Contacts,
+  CustomEmoji,
+  LinkPreview,
   ConversationScreen,
   Envelope,
   FileInfo,
@@ -109,6 +112,7 @@ import {
   StaleKey,
   Store,
   WrongUnlock,
+  edits,
   socialDefaults,
   upgrade,
   type ConversationEntry,
@@ -700,9 +704,7 @@ type EngineEvent =
   | { type: "inboxChanged" }
   | { type: "changed" }
   | { type: "ready"; channel: number }
-  | ({ type: "message"; history: boolean; profileKey: string | null } & Omit<ChatMessage, "attachments"> & {
-      attachments: ArrivedFile[];
-    })
+  | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }
   | { type: "failed"; channel: number | null; message: string }
@@ -959,7 +961,10 @@ function handle(c: Conn, events: EngineEvent[]) {
         uploadAnswered(c.host, event);
         break;
       case "message":
-        if (received(c.host, c, event)) notifyOf(c.host, c, event, false);
+        {
+          const kept = received(c.host, c, event);
+          if (kept && !kept.reaction && !kept.edit) notifyOf(c.host, c, kept, false);
+        }
         changed = true;
         break;
       case "deleted":
@@ -1144,12 +1149,15 @@ function addMessage(
     attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
     ...(m.invalidState ? { invalidState: true } : {}),
     ...placement(m),
+    ...rich(m),
+    // Kept with it, so keeping it again (marked, say) keeps it too.
+    ...(m.shown ? { shown: m.shown } : {}),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
   while (i > 0 && list[i - 1].id > m.id) i--;
   list.splice(i, 0, message);
-  if (sentHere && screen.view && m.sender === screen.view.me) {
+  if (sentHere && screen.view && m.sender === screen.view.me && !m.reaction && !m.edit) {
     const p = screen.pending.findIndex(
       (x) =>
         x.channel === m.channel &&
@@ -1165,7 +1173,7 @@ function addMessage(
 /// Where a message goes and what names it: kept with it, so a reply
 /// shown from what this device kept stays in its thread.
 function placement(
-  m: Omit<ChatMessage, "attachments">,
+  m: Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt">,
 ): Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt"> {
   return {
     ...(m.thread ? { thread: { id: m.thread.id, hash: m.thread.hash } } : {}),
@@ -1250,13 +1258,24 @@ function placeOf(where: string, k: Keeper): Place | null {
   return root ? { where, root } : null;
 }
 
-/// A message the engine opened: shown, and kept if it is new here. One
-/// asked for by id goes beside the channel's pages, and isn't kept.
+/// A message event as the engine gives it (crates/wasm `event_json`): what
+/// a message lacks is null there.
+type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit"> & {
+  attachments: ArrivedFile[];
+  replyTo: number | null;
+  targetRef: string | null;
+  reaction: NonNullable<ChatMessage["reaction"]> | null;
+  edit: NonNullable<ChatMessage["edit"]> | null;
+};
+
+/// A message the engine opened: shown, and kept if it is new here. Answers
+/// it as kept, or null when it was already here. One asked for by id goes
+/// beside the channel's pages, and isn't kept.
 function received(
   where: string,
   k: Keeper & { screen: { loaded?: Screen["loaded"] } },
-  event: KeptMessage & { profileKey?: string | null },
-): boolean {
+  event: ArrivedMessage & { profileKey?: string | null },
+): KeptMessage | null {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
     if (sender) learnProfileKey(sender.address, event.profileKey);
@@ -1278,6 +1297,7 @@ function received(
       key: a.key,
     })),
     ...placement(event),
+    ...rich(event),
   };
   const loaded = k.screen.loaded;
   if (wanted.delete(`${where}#${m.channel}:${m.id}`) && loaded && !k.screen.messages[m.channel]?.some((x) => x.id === m.id)) {
@@ -1297,30 +1317,70 @@ function received(
         attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
       });
     }
-    return false;
+    return null;
   }
+  // The text an edit gives its message goes with that message too, here
+  // and where it is kept (History.keep does the same for one kept only
+  // there), so it is found by what it says now.
+  const list: (ChatMessage & Pick<KeptMessage, "shown">)[] = k.screen.messages[m.channel] ?? [];
+  for (const e of list) if (edits(e, m)) m.shown = { text: e.text, by: e.id };
   const unnamed = k.screen.messages[m.channel]?.find((x) => x.id === m.id && !x.hash);
   if (!addMessage(k.screen, m, where)) {
     if (unnamed?.hash) keepAgain(where, k, m.channel, m.id);
-    return false;
+    return null;
   }
+  const target = m.edit && list.find((x) => x.id === m.edit!.target);
+  if (target && edits(m, target)) target.shown = { text: m.text, by: m.id };
   const place = placeOf(where, k);
   if (place) history!.keep(place, m);
-  return true;
+  return m;
+}
+
+/// What a message carries beyond its text and files, leaving out what it
+/// lacks.
+function rich(m: {
+  ref?: string;
+  replyTo?: number | null;
+  targetRef?: string | null;
+  emoji?: CustomEmoji[];
+  previews?: LinkPreview[];
+  reaction?: ChatMessage["reaction"] | null;
+  edit?: ChatMessage["edit"] | null;
+}): Partial<Pick<ChatMessage, "ref" | "replyTo" | "targetRef" | "emoji" | "previews" | "reaction" | "edit">> {
+  const out: ReturnType<typeof rich> = {};
+  if (m.ref) out.ref = m.ref;
+  if (m.replyTo != null) out.replyTo = m.replyTo;
+  if (m.targetRef) out.targetRef = m.targetRef;
+  if (m.emoji?.length) out.emoji = m.emoji;
+  if (m.previews?.length) out.previews = m.previews;
+  if (m.reaction) {
+    const { target, emoji, custom, remove } = m.reaction;
+    out.reaction = { target, emoji, remove, ...(custom ? { custom } : {}) };
+  }
+  if (m.edit) out.edit = { target: m.edit.target };
+  return out;
 }
 
 /// A message deleted for everyone, as the log says: it goes from the
 /// screen and from what this device kept. One deleted while this device
 /// heard nothing stays as last seen.
-/// A thread's root takes its replies with it, as the server deletes them.
+/// A thread's root takes its replies with it, as the server deletes them,
+/// and each message its edits (which hold its newer text) and reactions.
 function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, id: number) {
   const list = k.screen.messages[channel] ?? [];
-  const gone = list.filter((m) => m.id === id || m.thread?.id === id).map((m) => m.id);
-  if (!gone.includes(id)) gone.push(id);
+  const removed = list.filter((m) => m.id === id || m.thread?.id === id);
+  const named = (m: ChatMessage) =>
+    removed.some(
+      (r) => r.ref !== undefined && m.targetRef === r.ref && (m.edit?.target === r.id || m.reaction?.target === r.id),
+    );
+  const gone = [...new Set([id, ...removed.map((m) => m.id), ...list.filter(named).map((m) => m.id)])];
   k.screen.messages[channel] = list.filter((m) => !gone.includes(m.id));
   const loaded = k.screen.loaded;
   if (loaded?.[channel]) loaded[channel] = loaded[channel].filter((m) => !gone.includes(m.id));
   const place = placeOf(where, k);
+  // First, while each message is still kept to name them: its edits and
+  // reactions kept but not loaded.
+  if (place) for (const x of new Set([id, ...removed.map((m) => m.id)])) history!.dropAnswered(place, channel, x);
   for (const x of gone) {
     k.dropped.add(`${channel}:${x}`);
     if (place) history!.drop(place, channel, x);
@@ -1662,7 +1722,8 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
     for (let i = list.length - 1; i >= 0; i--) {
       const m = list[i];
       if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
-      if (m.sender === me) continue;
+      // Reactions and edits change messages already counted.
+      if (m.sender === me || m.reaction || m.edit) continue;
       if (m.mention === undefined && known) m.mention = k.session!.mentions_me(channel, m.sender, m.text, Date.now());
       badge ??= out.channels[channel] = { count: 0, mentions: 0 };
       badge.count += 1;
@@ -1726,7 +1787,8 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
     heading = `${sender} in #${channel} (${community?.name ?? serverName(place)})`;
   }
   const roles = new Map((community?.roles ?? []).map((r) => [r.id, r]));
-  const text = m.text
+  // As it reads, without marks and with spoilers kept hidden.
+  const text = plain(m.text, true)
     .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
     .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
       const x = members.get(id);
@@ -2202,7 +2264,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         changed = true;
         break;
       case "message":
-        if (received(s.key, s, event)) notifyOf(s.key, s, event, true);
+        {
+          const kept = received(s.key, s, event);
+          if (kept && !kept.reaction && !kept.edit) notifyOf(s.key, s, kept, true);
+        }
         changed = true;
         break;
       case "deleted":
@@ -5945,14 +6010,57 @@ async function serve(request: Request): Promise<unknown> {
       for (const u of files) uploads.delete(u.id);
       target.screen.pending.push(pending);
       target.screen.notice = null;
-      target.session.send_placed(
-        request.channel,
-        request.thread ? JSON.stringify({ id: request.thread.id, hash: request.thread.hash }) : "",
-        request.title?.trim() ?? "",
-        text,
-        attachments,
-        Date.now(),
-      );
+      if (request.replyTo || request.emoji?.length || request.previews?.length) {
+        const message = {
+          kind: "text",
+          text,
+          attachments: JSON.parse(attachments) as unknown,
+          replyTo: request.replyTo?.id,
+          targetRef: request.replyTo?.ref,
+          emoji: request.emoji ?? [],
+          previews: request.previews ?? [],
+          thread: request.thread ? { id: request.thread.id, hash: request.thread.hash } : null,
+          title: request.title?.trim() ?? "",
+        };
+        target.session.send_content(request.channel, JSON.stringify(message), Date.now());
+      } else {
+        target.session.send_placed(
+          request.channel,
+          request.thread ? JSON.stringify({ id: request.thread.id, hash: request.thread.hash }) : "",
+          request.title?.trim() ?? "",
+          text,
+          attachments,
+          Date.now(),
+        );
+      }
+      target.flush();
+      push();
+      return null;
+    }
+    case "react":
+    case "edit": {
+      const target = sessionOf(request.conversation ?? active);
+      if (!target) throw new Problem("Not connected yet.");
+      const message =
+        request.op === "react"
+          ? {
+              kind: "reaction",
+              target: request.target,
+              targetRef: request.targetRef,
+              emoji: request.emoji,
+              custom: request.custom ?? null,
+              remove: request.remove,
+            }
+          : {
+              kind: "edit",
+              target: request.target,
+              targetRef: request.targetRef,
+              text: request.text.trim(),
+              emoji: request.emoji ?? [],
+              previews: request.previews ?? [],
+            };
+      target.screen.notice = null;
+      target.session.send_content(request.channel, JSON.stringify(message), Date.now());
       target.flush();
       push();
       return null;

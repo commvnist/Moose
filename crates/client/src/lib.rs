@@ -5984,7 +5984,7 @@ fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
 
 /// The words a person's message puts in front of readers: a text's body,
 /// or an edit's new one; none for a reaction.
-fn said(content: &pb::Content) -> &str {
+pub(crate) fn said(content: &pb::Content) -> &str {
     match &content.kind {
         Some(pb::content::Kind::Text(t)) => &t.body,
         Some(pb::content::Kind::Edit(e)) => &e.body,

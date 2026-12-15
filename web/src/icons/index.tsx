@@ -391,3 +391,45 @@ export function ForumIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function ReplyIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M20 18v-2a4 4 0 0 0-4-4H4" />
+      <path d="m9 17-5-5 5-5" />
+    </Svg>
+  );
+}
+
+export function SmilePlusIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M13.267 2.08a10 10 0 1 0 8.653 8.653" />
+      <path d="M15 10V9" />
+      <path d="M16 5h6" />
+      <path d="M16.472 15a6 6 0 0 1-8.943 0" />
+      <path d="M19 2v6" />
+      <path d="M9 10V9" />
+    </Svg>
+  );
+}
+
+export function SmileIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M15 10V9" />
+      <path d="M16.472 15a6 6 0 0 1-8.943 0" />
+      <path d="M9 10V9" />
+      <circle cx="12" cy="12" r="10" />
+    </Svg>
+  );
+}
+
+export function PencilIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
+      <path d="m15 5 4 4" />
+    </Svg>
+  );
+}

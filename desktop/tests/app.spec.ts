@@ -232,6 +232,57 @@ test.describe.serial("the desktop app", () => {
     expect(path.basename(offered[0])).toBe("minutes.pdf");
   });
 
+  test("a link written in the app is previewed by the writer's device, and readers fetch nothing", async () => {
+    // The page reaches the computer only through the preload's bridge,
+    // whose preview call refuses links on this machine.
+    expect(await owner.page.evaluate(() => Object.keys((globalThis as { comvoipDesktop?: object }).comvoipDesktop ?? {}))).toEqual([
+      "setMuteKey",
+      "onMuteKey",
+      "preview",
+    ]);
+    const local = await owner.page.evaluate(() =>
+      (globalThis as unknown as { comvoipDesktop: { preview(url: string): Promise<unknown> } }).comvoipDesktop.preview(location.href),
+    );
+    expect(local).toBeNull();
+    // The site, stood in for in the main process's own HTTPS requests: the
+    // address is public, so no name lookup happens.
+    const standIn = (_electron: unknown, answer: string | null) => {
+      const fetched: string[] = [];
+      Object.assign(globalThis, { fetched });
+      const https = process.getBuiltinModule("node:https");
+      const { PassThrough } = process.getBuiltinModule("node:stream");
+      https.request = ((url: URL, _options: unknown, respond: (r: unknown) => void) => {
+        fetched.push(String(url));
+        const response = Object.assign(new PassThrough(), {
+          statusCode: answer === null ? 500 : 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+        const request = {
+          on: () => request,
+          end: () => setTimeout(() => (respond(response), response.end(answer ?? ""))),
+        };
+        return request;
+      }) as unknown as typeof https.request;
+    };
+    await owner.app.evaluate(
+      standIn,
+      '<html><head><meta property="og:title" content="Chapter one notes"><meta property="og:site_name" content="Club wiki"></head></html>',
+    );
+    await erin.app.evaluate(standIn, null);
+    const box = owner.page.getByRole("textbox", { name: "Message #general" });
+    await box.fill("notes at https://93.184.215.14/notes");
+    await expect.poll(() => owner.app.evaluate(() => (globalThis as unknown as { fetched: string[] }).fetched)).toEqual([
+      "https://93.184.215.14/notes",
+    ]);
+    // Sent once the preview is in.
+    await expect(owner.page.getByLabel("Link previews to send")).toContainText("Chapter one notes");
+    await box.press("Enter");
+    const card = log(erin.page).locator(".link-preview", { hasText: "Chapter one notes" });
+    await expect(card).toBeVisible({ timeout: 30_000 });
+    await expect(card).toContainText("Club wiki");
+    expect(await erin.app.evaluate(() => (globalThis as unknown as { fetched: string[] }).fetched)).toEqual([]);
+  });
+
   test("after a restart the app opens straight into the community", async () => {
     await owner.app.close();
     owner = await launch(ownerHome);
