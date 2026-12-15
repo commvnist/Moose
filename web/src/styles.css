@@ -738,6 +738,79 @@ textarea:focus-visible {
   font-size: 0.75rem;
 }
 
+/* A search's match, once scrolled to. */
+.message.focused {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* Message search: the field, what it found, and the words matched. */
+.search label {
+  display: grid;
+  gap: 0.35rem;
+  font-weight: 600;
+}
+
+.search-status {
+  margin: 0.75rem 0 0.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.search-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(28rem, calc(100vh - 16rem));
+  overflow-y: auto;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.search-hit {
+  display: grid;
+  gap: 0.2rem;
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  padding: 0.55rem 0.75rem;
+  font-weight: normal;
+}
+
+.search-hit:hover:not(:disabled) {
+  background: var(--bg-soft);
+}
+
+.search-hit .meta {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+
+.search-hit time,
+.search-hit .file-name {
+  font-size: 0.8rem;
+}
+
+.search-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.search-text mark {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+  border-radius: 3px;
+}
+
 .message.pending {
   opacity: 0.6;
   padding-left: calc(0.5rem + 2rem + 0.75rem);
@@ -2040,6 +2113,16 @@ label.inline {
   }
   .channel-header .back {
     margin-left: -0.6rem;
+  }
+  /* The header's icons go without their words, so its buttons fit a
+     phone's width beside the name; screen readers still read the words. */
+  .channel-header .header-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 

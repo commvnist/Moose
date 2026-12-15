@@ -49,6 +49,7 @@ import {
   PhoneIcon,
   PhoneOffIcon,
   PlusIcon,
+  SearchIcon,
   SendIcon,
   SettingsIcon,
   SpeakerIcon,
@@ -61,6 +62,8 @@ import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
 import { domainOf, joinLink, originOf, parseHost, parseInvite, serverName } from "./links";
 import { MAX_FILES, shownInline } from "./protocol";
+import { segments, terms } from "./search";
+import type { SearchHit, SearchResult } from "./store";
 import type {
   Admission,
   Channel,
@@ -1284,6 +1287,7 @@ type Open =
   | { dialog: "channel"; id: number }
   | { dialog: "member"; id: string }
   | { dialog: "members" }
+  | { dialog: "search" }
   | null;
 
 function Chat({ screen }: { screen: Screen }) {
@@ -1300,6 +1304,7 @@ function Chat({ screen }: { screen: Screen }) {
   // On a screen with room for one pane, which one shows (see `.app[data-pane]`).
   const [pane, setPane] = useState<Pane>("main");
   const paneApp = usePaneFocus(pane);
+  const [focus, setFocus] = useState<Focus | null>(null);
   const channel =
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
@@ -1429,6 +1434,7 @@ function Chat({ screen }: { screen: Screen }) {
                         onClick={() => {
                           setSelected(c.id);
                           setPane("main");
+                          setFocus(null);
                         }}
                         aria-current={c.id === channel?.id ? "page" : undefined}
                       >
@@ -1485,6 +1491,8 @@ function Chat({ screen }: { screen: Screen }) {
             onMembers={() => setOpen({ dialog: "members" })}
             onBack={() => setPane("list")}
             backLabel="Channels"
+            onSearch={() => setOpen({ dialog: "search" })}
+            focus={focus?.channel === channel.id ? focus : null}
           />
         ) : (
           <div className="empty">
@@ -1507,6 +1515,19 @@ function Chat({ screen }: { screen: Screen }) {
             <MemberList community={community} channel={channel} onPick={(id) => setOpen({ dialog: "member", id })} />
           </div>
         </Dialog>
+      )}
+      {open?.dialog === "search" && (
+        <SearchDialog
+          scope={community.name}
+          channels={community.channels}
+          members={members}
+          onPick={(hit) => {
+            setSelected(hit.channel);
+            setFocus({ channel: hit.channel, id: hit.id });
+            close();
+          }}
+          onClose={close}
+        />
       )}
       {open?.dialog === "settings" && <CommunitySettings client={client} screen={screen} community={community} onClose={close} />}
       {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
@@ -2517,6 +2538,8 @@ function Conversation({
   readOnly = null,
   onBack,
   backLabel,
+  onSearch,
+  focus = null,
 }: {
   channel: Channel;
   screen: Pick<Screen, "messages" | "pending" | "uploads" | "ready" | "earlier" | "banner" | "notice">;
@@ -2536,6 +2559,10 @@ function Conversation({
   /// Goes back to the list of channels or conversations, named `backLabel`.
   onBack: () => void;
   backLabel: string;
+  /// Opens the search of its messages.
+  onSearch?: () => void;
+  /// A message of this channel to show and scroll to: a search's match.
+  focus?: Focus | null;
 }) {
   const messages = screen.messages[channel.id] ?? [];
   const pending = screen.pending.filter((p) => p.channel === channel.id);
@@ -2552,6 +2579,32 @@ function Conversation({
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
   }, [messages.length, pending.length]);
+
+  // A search's match: the kept messages back to it are shown, then it is
+  // scrolled to and marked. Runs after the scroll to the end above.
+  const [focused, setFocused] = useState<number | null>(null);
+  const [focusProblem, setFocusProblem] = useState<string | null>(null);
+  const asked = useRef<Focus | null>(null);
+  const log = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focus) return;
+    if (messages.some((m) => m.id === focus.id)) {
+      if (asked.current === focus && focused === focus.id) return;
+      asked.current = focus;
+      setFocusProblem(null);
+      setFocused(focus.id);
+      log.current?.querySelector(`[data-message="${focus.id}"]`)?.scrollIntoView({ block: "center" });
+      return;
+    }
+    if (asked.current === focus) return;
+    asked.current = focus;
+    void client.request({ op: "showFrom", channel: channel.id, id: focus.id, conversation }).then(
+      (shown) => {
+        if (!shown) setFocusProblem("That message is too far back to show here. Use Show earlier messages to reach it.");
+      },
+      (e: unknown) => setFocusProblem(e instanceof Error ? e.message : String(e)),
+    );
+  }, [focus, messages, focused]);
 
   /// Sent once its files finish uploading.
   const [waiting, setWaiting] = useState(false);
@@ -2642,18 +2695,24 @@ function Conversation({
         {channel.topic && <p className="muted">{channel.topic}</p>}
         <span className="lock" title="End-to-end encrypted">
           <LockIcon size={12} />
-          Encrypted
+          <span className="header-word">Encrypted</span>
         </span>
+        {onSearch && (
+          <button className="icon-button" onClick={onSearch} aria-label="Search messages" title="Search messages">
+            <SearchIcon size={18} />
+          </button>
+        )}
         {conversation && <CallButton conversation={conversation} title={title ?? channel.name} channel={channel} call={call ?? null} />}
         {onMembers && (
           <button className="narrow-only" onClick={onMembers}>
             <UsersIcon size={16} />
-            Members
+            <span className="header-word">Members</span>
           </button>
         )}
       </header>
       {conversation && <CallPeople where={conversation} channel={channel.id} members={members} />}
       <div
+        ref={log}
         className="messages"
         role="log"
         aria-label={`Messages in ${title ?? channel.name}`}
@@ -2681,6 +2740,7 @@ function Conversation({
           members={members}
           where={where}
           canDelete={channel.canManageMessages}
+          focused={focused}
         />
         {pending.map((p) => (
           <div key={p.key} className={p.failed ? "message pending failed" : "message pending"}>
@@ -2700,6 +2760,11 @@ function Conversation({
       {screen.banner && (
         <p className="banner" role="status">
           {screen.banner}
+        </p>
+      )}
+      {focusProblem && (
+        <p className="notice" role="alert">
+          {focusProblem}
         </p>
       )}
       {screen.notice && (
@@ -2817,11 +2882,14 @@ const MessageList = memo(function MessageList({
   members,
   where,
   canDelete,
+  focused,
 }: {
   messages: ChatMessage[];
   members: Map<string, Member>;
   where: string;
   canDelete: boolean;
+  /// The id of a search's match, scrolled to.
+  focused: number | null;
 }) {
   // Rows compare it, so a time shown without its date gains one at midnight.
   const today = new Date().toDateString();
@@ -2845,6 +2913,7 @@ const MessageList = memo(function MessageList({
           today={today}
           where={where}
           canDelete={canDelete}
+          focused={m.id === focused}
         />
       </Fragment>
     );
@@ -2864,6 +2933,7 @@ function sameRow(a: MessageRowProps, b: MessageRowProps): boolean {
     a.today === b.today &&
     a.where === b.where &&
     a.canDelete === b.canDelete &&
+    a.focused === b.focused &&
     x.id === y.id &&
     x.channel === y.channel &&
     x.sender === y.sender &&
@@ -2891,12 +2961,17 @@ interface MessageRowProps {
   today: string;
   where: string;
   canDelete: boolean;
+  /// A search's match, scrolled to.
+  focused: boolean;
 }
 
-const MessageRow = memo(function MessageRow({ message, name, address, grouped, where, canDelete }: MessageRowProps) {
+const MessageRow = memo(function MessageRow({ message, name, address, grouped, where, canDelete, focused }: MessageRowProps) {
   const onDelete = canDelete ? () => deleteMessage(message, name) : undefined;
   return (
-    <div className={grouped ? "message grouped" : "message"}>
+    <div
+      className={["message", grouped && "grouped", focused && "focused"].filter(Boolean).join(" ")}
+      data-message={message.id}
+    >
       {grouped ? (
         <time className="gutter muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={full(message.serverTime)}>
           {clock(message.serverTime)}
@@ -3260,6 +3335,8 @@ function ConversationPane({
   const channel = community?.channels.find((c) => c.kind === "text" && c.canView) ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
   useIncomingSound(conversation.messages, conversation.view?.me, channel?.id ?? null);
+  const [searching, setSearching] = useState(false);
+  const [focus, setFocus] = useState<Focus | null>(null);
   if (!community || !channel) {
     return (
       <Centered>
@@ -3272,6 +3349,7 @@ function ConversationPane({
   // Deleting others' messages is a community moderator's tool.
   const plain = { ...channel, canManageMessages: false };
   return (
+    <>
     <Conversation
       key={conversation.key}
       channel={plain}
@@ -3286,7 +3364,169 @@ function ConversationPane({
       call={call}
       onBack={onBack}
       backLabel="Conversations"
+      onSearch={() => setSearching(true)}
+      focus={focus}
     />
+    {searching && (
+      <SearchDialog
+        scope={conversation.name}
+        conversation={conversation.key}
+        members={members}
+        onPick={(hit) => {
+          setFocus({ channel: hit.channel, id: hit.id });
+          setSearching(false);
+        }}
+        onClose={() => setSearching(false)}
+      />
+    )}
+    </>
+  );
+}
+
+/// A message to show and scroll to. A new one each time a match is picked,
+/// so picking the same one again scrolls to it again.
+interface Focus {
+  channel: number;
+  id: number;
+}
+
+/// How long a search waits for typing to pause before it runs.
+const SEARCH_PAUSE_MS = 250;
+
+/// Searches the messages this device kept of a community (`channels`) or
+/// a conversation (`conversation`), and hands the match picked to `onPick`.
+function SearchDialog({
+  scope,
+  channels,
+  conversation,
+  members,
+  onPick,
+  onClose,
+}: {
+  /// The community's or conversation's name.
+  scope: string;
+  channels?: Channel[];
+  conversation?: string;
+  members: Map<string, Member>;
+  onPick: (hit: SearchHit) => void;
+  onClose: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [result, setResult] = useState<SearchResult | null | undefined>(undefined);
+  const [searched, setSearched] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const latest = useRef(0);
+
+  useEffect(() => {
+    const wanted = query.trim();
+    if (terms(wanted).length === 0) {
+      latest.current += 1;
+      setResult(undefined);
+      setSearched("");
+      setBusy(false);
+      setError(null);
+      return;
+    }
+    const run = ++latest.current;
+    setBusy(true);
+    const timer = setTimeout(() => {
+      client.request({ op: "search", query: wanted, conversation }).then(
+        (value) => {
+          if (run !== latest.current) return;
+          setResult(value as SearchResult | null);
+          setSearched(wanted);
+          setError(null);
+          setBusy(false);
+        },
+        (e: unknown) => {
+          if (run !== latest.current) return;
+          setError(e instanceof Error ? e.message : String(e));
+          setBusy(false);
+        },
+      );
+    }, SEARCH_PAUSE_MS);
+    return () => clearTimeout(timer);
+  }, [query, conversation]);
+
+  const marked = terms(searched);
+  return (
+    <Dialog title={`Search ${scope}`} onClose={onClose} wide>
+      <form className="search" role="search" onSubmit={(e) => e.preventDefault()}>
+        <label>
+          Search messages
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            autoFocus
+            autoComplete="off"
+            maxLength={200}
+          />
+        </label>
+      </form>
+      <div className="search-status" role="status">
+        {error ? null : busy ? (
+          "Searching…"
+        ) : result === undefined ? (
+          "Finds messages this device has kept, by the words they start with."
+        ) : result === null ? (
+          "This device doesn't keep messages, so there is nothing to search."
+        ) : (
+          [
+            result.hits.length === 0
+              ? "No messages found."
+              : result.capped
+                ? `Showing the newest ${result.hits.length} matches. Add words to narrow it down.`
+                : `${result.hits.length} ${result.hits.length === 1 ? "match" : "matches"}.`,
+            result.partial ? " Older messages are still being added to search, so some may be missing." : "",
+          ].join("")
+        )}
+      </div>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {!busy && result && result.hits.length > 0 && (
+        <ul className="search-results" aria-label="Matches">
+          {result.hits.map((hit) => {
+            const sender = label(members.get(hit.sender));
+            const where = channels?.find((c) => c.id === hit.channel)?.name;
+            return (
+              <li key={`${hit.channel}:${hit.id}`}>
+                <button type="button" className="search-hit" onClick={() => onPick(hit)}>
+                  <span className="meta">
+                    <strong>{sender}</strong>
+                    {where && <span className="muted">#{where}</span>}
+                    <time className="muted" dateTime={new Date(hit.serverTime * 1000).toISOString()}>
+                      {time(hit.serverTime)}
+                    </time>
+                  </span>
+                  {hit.text && <Marked text={hit.text} terms={marked} />}
+                  {hit.files.map((name, i) => (
+                    <span key={i} className="file-name muted">
+                      <Marked text={name} terms={marked} />
+                    </span>
+                  ))}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Dialog>
+  );
+}
+
+/// `text` with each word that begins with one of `terms` marked.
+function Marked({ text, terms }: { text: string; terms: string[] }) {
+  return (
+    <span className="search-text">
+      {segments(text).map((s, i) =>
+        s.word && terms.some((t) => s.word!.startsWith(t)) ? <mark key={i}>{s.text}</mark> : <Fragment key={i}>{s.text}</Fragment>,
+      )}
+    </span>
   );
 }
 

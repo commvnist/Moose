@@ -28,8 +28,17 @@ saves screenshots of those screens.
 The app keeps the messages a device receives in IndexedDB
 (`comvoip-history`), sealed under the same non-extractable key as the
 account, so a conversation whose server is gone can still be read.
-Building with `VITE_COMVOIP_LOCAL_HISTORY=0` turns that off, and the app
-then erases what it kept when it starts.
+Message search runs over those kept messages, on the device: servers
+never see what is searched for. Its index is a database of its own
+(`comvoip-search`), so an app from before search still opens the
+messages' database. Per channel it holds chunks of a few hundred
+messages, each a list of the words they hold, sealed under the same key
+and bound to its place; at rest it shows the place, channel and message
+ids the messages' own keys show, and each chunk's sealed size, never a
+word. A device whose index is missing or broken makes it again from the
+kept messages, a batch at a time. Building with
+`VITE_COMVOIP_LOCAL_HISTORY=0` turns keeping off, and with it search;
+the app then erases what it kept, the index included, when it starts.
 
 For development, `npm run dev` serves the app with hot reload and passes
 `/v1` to a server on port 8080.
