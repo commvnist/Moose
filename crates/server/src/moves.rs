@@ -1335,21 +1335,42 @@ pub(crate) async fn pass_messages(
         if page.through <= copied.messages_after {
             break;
         }
-        store_messages(app, source, copied, &page).await?;
+        store_messages(app, source, copied, copied.messages_after, &page).await?;
         copied.messages_after = page.through;
     }
     Ok(())
 }
 
-/// Stores a page of messages as they came, then the files they carry.
+/// Stores a page of messages read after id `after` as they came, then
+/// the files they carry. Refused unless its ids are in order, in
+/// (`after`, `through`], and within what this server gives out
+/// ([`id_ceiling`]): they keep their ids here, and the server's message
+/// id sequence is moved past them when the copy lands.
 async fn store_messages(
     app: &App,
     source: &Source,
     copied: &mut Copied,
+    after: u64,
     page: &pb::PeerMessages,
 ) -> Result<(), Copying> {
     let max_bytes = app.config.move_max_bytes;
     let mut tx = begin_write(app, source).await?;
+    let ordered = page.messages.windows(2).all(|w| w[0].id < w[1].id)
+        && page.messages.first().is_some_and(|m| m.id > after)
+        && page.messages.last().map(|m| m.id) == Some(page.through);
+    if !ordered {
+        return Err(Copying::Refused(format!(
+            "a page of messages after id {after} isn't in order or doesn't end at its id {}",
+            page.through
+        )));
+    }
+    let ceiling = id_ceiling(&mut tx).await?;
+    if page.through > ceiling {
+        return Err(Copying::Refused(format!(
+            "message id {} is past {ceiling}, the highest this server takes from another",
+            page.through
+        )));
+    }
     for m in &page.messages {
         let stored = sqlx::query(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id)
@@ -1449,7 +1470,7 @@ async fn fetch_run(
             // Gone there since it was listed (expired): nothing to copy.
             return Ok(());
         }
-        store_messages(app, source, copied, &page).await?;
+        store_messages(app, source, copied, after, &page).await?;
         after = page.through;
         left = left.saturating_sub(got);
     }
@@ -1545,16 +1566,74 @@ pub(crate) async fn land(app: &App, source: &Source, state: &Community) -> Resul
         return Err(Copying::Stopped);
     }
     crate::community::store_replica_servers(&mut tx, id, &state.replica_servers).await?;
-    sqlx::query(
-        "SELECT setval('messages_id_seq', greatest(
-             (SELECT last_value FROM messages_id_seq),
-             (SELECT coalesce(max(id), 1) FROM messages WHERE space = $1)))",
-    )
-    .bind(i(id))
-    .execute(&mut *tx)
-    .await?;
+    if let Err(e) = advance_message_ids(&mut tx, id).await {
+        return Err(match e {
+            MessageIds::PastCeiling { .. } => {
+                tracing::error!(error = %e, from = %source.from, space = id, "a copy's message ids are past what this server gives out; kept unserved");
+                Copying::Stuck
+            }
+            MessageIds::Server(e) => Copying::Server(e),
+        });
+    }
     tx.commit().await?;
     app.spaces.land(id).await?;
+    Ok(())
+}
+
+/// No message id above this is taken from another server: ids stay exact
+/// as numbers in browsers, and the shared sequence (a bigint) keeps more
+/// than 2^62 ids of headroom past any copy landed here.
+pub(crate) const MAX_MESSAGE_ID: u64 = 1 << 53;
+/// How far past the ids this server has given out one copy may move its
+/// message id sequence: more than any server's own messages reach, and so
+/// small that no run of copies brings the sequence near `MAX_MESSAGE_ID`.
+const MAX_ID_JUMP: u64 = 1 << 40;
+
+/// The highest message id a copy may hold here now: `MAX_ID_JUMP` past
+/// the last id this server gave out, and at most `MAX_MESSAGE_ID`.
+async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
+    let last: i64 = sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(u(last).saturating_add(MAX_ID_JUMP).min(MAX_MESSAGE_ID))
+}
+
+/// Why a copy's message ids couldn't be made this server's.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MessageIds {
+    #[error("the copy's highest message id {max} is past {ceiling}")]
+    PastCeiling { max: u64, ceiling: u64 },
+    #[error("{0}")]
+    Server(#[from] ServerError),
+}
+
+impl From<sqlx::Error> for MessageIds {
+    fn from(e: sqlx::Error) -> Self {
+        MessageIds::Server(e.into())
+    }
+}
+
+/// Moves the server's message id sequence past the ids of space `space`'s
+/// copy as it lands here, in its transaction: new messages come after
+/// them. Refused, changing nothing, where they are past [`id_ceiling`].
+pub(crate) async fn advance_message_ids(
+    tx: &mut sqlx::PgConnection,
+    space: u64,
+) -> Result<(), MessageIds> {
+    let max: i64 = sqlx::query_scalar("SELECT coalesce(max(id), 1) FROM messages WHERE space = $1")
+        .bind(i(space))
+        .fetch_one(&mut *tx)
+        .await?;
+    let (max, ceiling) = (u(max), id_ceiling(tx).await?);
+    if max > ceiling {
+        return Err(MessageIds::PastCeiling { max, ceiling });
+    }
+    sqlx::query(
+        "SELECT setval('messages_id_seq', greatest((SELECT last_value FROM messages_id_seq), $1))",
+    )
+    .bind(i(max))
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 

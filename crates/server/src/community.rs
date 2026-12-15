@@ -1768,15 +1768,18 @@ impl CommunityService {
         .await
         .map_err(ServerError::from)?;
         store_replica_servers(&mut tx, self.space, &next.replica_servers).await?;
-        sqlx::query(
-            "SELECT setval('messages_id_seq', greatest(
-                 (SELECT last_value FROM messages_id_seq),
-                 (SELECT coalesce(max(id), 1) FROM messages WHERE space = $1)))",
-        )
-        .bind(self.sql_space())
-        .execute(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
+        match crate::moves::advance_message_ids(&mut tx, self.space).await {
+            Ok(()) => {}
+            Err(e @ crate::moves::MessageIds::PastCeiling { .. }) => {
+                tracing::error!(error = %e, space = self.space, "a replica's message ids are past what this server gives out; it doesn't take the conversation over");
+                return Err(ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "This server's copy of the conversation can't take it over.",
+                )
+                .into());
+            }
+            Err(crate::moves::MessageIds::Server(e)) => return Err(e.into()),
+        }
         for domain in notify {
             sqlx::query("INSERT INTO failover_notices (space, domain) VALUES ($1, $2)")
                 .bind(self.sql_space())
