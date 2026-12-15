@@ -64,21 +64,24 @@ function sql(statement: string): string {
 /// flood of bare sign-in requests would.
 async function exhaustSignIns() {
   const url = `ws://127.0.0.1:${PORT_B}/v1/gateway`;
-  await Promise.all(
-    Array.from(
-      { length: 25 },
-      () =>
-        new Promise<void>((done) => {
-          const ws = new WebSocket(url);
-          ws.binaryType = "arraybuffer";
-          // ClientFrame { request_id: 1, auth: {} }
-          ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
-          ws.onmessage = () => ws.close();
-          ws.onclose = () => done();
-          ws.onerror = () => done();
-        }),
-    ),
-  );
+  // In batches: a network may have only 16 sockets signing in at once.
+  for (let batch = 0; batch < 5; batch++) {
+    await Promise.all(
+      Array.from(
+        { length: 5 },
+        () =>
+          new Promise<void>((done) => {
+            const ws = new WebSocket(url);
+            ws.binaryType = "arraybuffer";
+            // ClientFrame { request_id: 1, auth: {} }
+            ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
+            ws.onmessage = () => ws.close();
+            ws.onclose = () => done();
+            ws.onerror = () => done();
+          }),
+      ),
+    );
+  }
 }
 
 /// The version of an account's sealed server list on the first server:
