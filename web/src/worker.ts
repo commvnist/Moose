@@ -84,6 +84,7 @@ import type {
   LockedWays,
   PendingMessage,
   Profile,
+  ThreadRef,
   ReplyEnvelope,
   Request,
   Screen,
@@ -98,6 +99,7 @@ import {
   PROFILE_STATUS_MAX,
   shownInline,
 } from "./protocol";
+import { takesNaming } from "./threads";
 import { domainOf, originOf, parseHost, serverName } from "./links";
 import {
   History,
@@ -308,6 +310,8 @@ function emptyScreen(host: string): Screen {
     view: null,
     messages: {},
     badges: {},
+    loaded: {},
+    pins: {},
     pending: [],
     uploads: [],
     ready: [],
@@ -622,6 +626,10 @@ type EngineEvent =
   | { type: "failed"; channel: number | null; message: string }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
+  /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
+  /// gives them.
+  /// `by` null, `id` 0 and no pins: the channel pins nothing yet.
+  | { type: "pins"; channel: number; pins: ThreadRef[]; by: string | null; id: number }
   | { type: "reports"; reports: Report[] }
   | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
   | { type: "notice"; notice: "hidingChanges" }
@@ -861,6 +869,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
+        fetchPinned(c, event.channel);
         changed = true;
         break;
       case "uploadReady":
@@ -873,6 +882,11 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
       case "deleted":
         deleted(c.host, c, event.channel, event.id);
+        changed = true;
+        break;
+      case "pins":
+        screen.pins[event.channel] = event.pins;
+        fetchPinned(c, event.channel);
         changed = true;
         break;
       case "reports":
@@ -1023,7 +1037,21 @@ function addMessage(
     }),
   );
   const list = (screen.messages[m.channel] ??= []);
-  if (list.some((x) => x.id === m.id)) return false;
+  const shown = list.find((x) => x.id === m.id);
+  if (shown) {
+    // A page of history counts a thread's replies anew, and names a
+    // message kept by an app that kept no hashes.
+    if (m.replies !== undefined) {
+      shown.replies = m.replies;
+      shown.lastReplyAt = m.lastReplyAt;
+    }
+    // Only the message it kept: a server handing out another under its
+    // id names no reply or pin to it.
+    if (takesNaming(shown, m)) {
+      Object.assign(shown, placement(m));
+    }
+    return false;
+  }
   const message: ChatMessage = {
     id: m.id,
     channel: m.channel,
@@ -1033,6 +1061,7 @@ function addMessage(
     text: m.text,
     attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
     ...(m.invalidState ? { invalidState: true } : {}),
+    ...placement(m),
   };
   // Messages mostly arrive in order; insert the rare late one in place.
   let i = list.length;
@@ -1040,11 +1069,43 @@ function addMessage(
   list.splice(i, 0, message);
   if (sentHere && screen.view && m.sender === screen.view.me) {
     const p = screen.pending.findIndex(
-      (x) => x.channel === m.channel && x.text === m.text && x.files.length === m.attachments.length,
+      (x) =>
+        x.channel === m.channel &&
+        x.thread === m.thread?.id &&
+        x.text === m.text &&
+        x.files.length === m.attachments.length,
     );
     if (p >= 0) screen.pending.splice(p, 1);
   }
   return true;
+}
+
+/// Where a message goes and what names it: kept with it, so a reply
+/// shown from what this device kept stays in its thread.
+function placement(
+  m: Omit<ChatMessage, "attachments">,
+): Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt"> {
+  return {
+    ...(m.thread ? { thread: { id: m.thread.id, hash: m.thread.hash } } : {}),
+    ...(m.title ? { title: m.title } : {}),
+    ...(m.hash ? { hash: m.hash } : {}),
+    ...(m.replies !== undefined ? { replies: m.replies, lastReplyAt: m.lastReplyAt } : {}),
+  };
+}
+
+/// Messages asked for by id (pinned ones not shown), as
+/// `host#channel:id`: they arrive beside the channel's pages, not in them.
+const wanted = new Set<string>();
+
+/// Fetches the pinned messages of `channel` that aren't shown, once its
+/// first page is, so none of that page is taken for one asked for.
+function fetchPinned(c: Conn, channel: number) {
+  if (!c.screen.ready.includes(channel)) return;
+  const have = new Set([...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].map((m) => m.id));
+  const missing = (c.screen.pins[channel] ?? []).map((p) => p.id).filter((id) => !have.has(id));
+  if (missing.length === 0 || !c.session) return;
+  for (const id of missing) wanted.add(`${c.host}#${channel}:${id}`);
+  c.session.load_messages(channel, JSON.stringify(missing));
 }
 
 // -- Messages kept on this device ----------------------------------------------
@@ -1091,7 +1152,7 @@ function judgeHeld(k: Keeper) {
   for (const list of Object.values(k.screen.messages)) {
     list.forEach((m, i) => {
       if (judged.has(m)) return;
-      const held = session.held(m.sender, m.channel, m.text) ?? null;
+      const held = session.held(m.sender, m.channel, m.title ?? "", m.text) ?? null;
       const next = held === m.held ? m : { ...m, held };
       judged.add(next);
       list[i] = next;
@@ -1107,8 +1168,13 @@ function placeOf(where: string, k: Keeper): Place | null {
   return root ? { where, root } : null;
 }
 
-/// A message the engine opened: shown, and kept if it is new here.
-function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: string | null }): boolean {
+/// A message the engine opened: shown, and kept if it is new here. One
+/// asked for by id goes beside the channel's pages, and isn't kept.
+function received(
+  where: string,
+  k: Keeper & { screen: { loaded?: Screen["loaded"] } },
+  event: KeptMessage & { profileKey?: string | null },
+): boolean {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
     if (sender) learnProfileKey(sender.address, event.profileKey);
@@ -1129,8 +1195,33 @@ function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: 
       readSecret: a.readSecret,
       key: a.key,
     })),
+    ...placement(event),
   };
-  if (!addMessage(k.screen, m, where)) return false;
+  const loaded = k.screen.loaded;
+  if (wanted.delete(`${where}#${m.channel}:${m.id}`) && loaded && !k.screen.messages[m.channel]?.some((x) => x.id === m.id)) {
+    const extra = (loaded[m.channel] ??= []);
+    if (!extra.some((x) => x.id === m.id)) {
+      m.attachments.forEach((a, index) =>
+        fileSecrets.set(where, m.channel, m.id, index, {
+          blob: a.blob,
+          readSecret: a.readSecret,
+          key: a.key,
+          type: a.type,
+          size: a.size,
+        }),
+      );
+      extra.push({
+        ...m,
+        attachments: m.attachments.map((a) => ({ blob: a.blob, name: a.name, type: a.type, size: a.size })),
+      });
+    }
+    return false;
+  }
+  const unnamed = k.screen.messages[m.channel]?.find((x) => x.id === m.id && !x.hash);
+  if (!addMessage(k.screen, m, where)) {
+    if (unnamed?.hash) keepAgain(where, k, m.channel, m.id);
+    return false;
+  }
   const place = placeOf(where, k);
   if (place) history!.keep(place, m);
   return true;
@@ -1139,12 +1230,19 @@ function received(where: string, k: Keeper, event: KeptMessage & { profileKey?: 
 /// A message deleted for everyone, as the log says: it goes from the
 /// screen and from what this device kept. One deleted while this device
 /// heard nothing stays as last seen.
-function deleted(where: string, k: Keeper, channel: number, id: number) {
-  const list = k.screen.messages[channel];
-  if (list) k.screen.messages[channel] = list.filter((m) => m.id !== id);
-  k.dropped.add(`${channel}:${id}`);
+/// A thread's root takes its replies with it, as the server deletes them.
+function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, id: number) {
+  const list = k.screen.messages[channel] ?? [];
+  const gone = list.filter((m) => m.id === id || m.thread?.id === id).map((m) => m.id);
+  if (!gone.includes(id)) gone.push(id);
+  k.screen.messages[channel] = list.filter((m) => !gone.includes(m.id));
+  const loaded = k.screen.loaded;
+  if (loaded?.[channel]) loaded[channel] = loaded[channel].filter((m) => !gone.includes(m.id));
   const place = placeOf(where, k);
-  if (place) history!.drop(place, channel, id);
+  for (const x of gone) {
+    k.dropped.add(`${channel}:${x}`);
+    if (place) history!.drop(place, channel, x);
+  }
 }
 
 /// Keeps message `id` again as it is now shown: marked, say.
@@ -1182,7 +1280,9 @@ function showKept(where: string, k: Keeper) {
 async function showEarlier(where: string, k: Keeper, channel: number) {
   const session = k.session;
   const place = placeOf(where, k);
-  const first = k.screen.messages[channel]?.[0];
+  // Kept pages go by the channel's own messages; a thread's replies are
+  // newer than their root.
+  const first = k.screen.messages[channel]?.find((m) => !m.thread);
   if (!history || !place || !first) return;
   const { messages, more } = await history.earlier(place, channel, first.id, KEPT_PAGE);
   if (k.session !== session) return;
@@ -1212,7 +1312,7 @@ async function search(where: string, k: Keeper | null | undefined, query: string
   const session = k?.session;
   return {
     ...found,
-    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.text)),
+    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
   };
 }
 
@@ -1292,6 +1392,9 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   for (const s of c.spaces.values()) s.session?.disconnected();
   c.restored = fromSnapshot;
   c.screen.messages = {};
+  c.screen.loaded = {};
+  c.screen.pins = {};
+  for (const w of [...wanted]) if (w.startsWith(`${c.host}#`)) wanted.delete(w);
   c.screen.ready = [];
   c.screen.earlier = [];
   c.screen.view = JSON.parse(session.view(Date.now())) as View;
@@ -5723,6 +5826,9 @@ async function serve(request: Request): Promise<unknown> {
       const where = request.conversation ?? active;
       const files = (request.files ?? []).map((id) => uploads.get(id)).filter((u) => u !== undefined);
       if (!text && files.length === 0) return null;
+      if (request.conversation && (request.thread || request.title)) {
+        throw new Problem("Conversations have no threads or forum posts.");
+      }
       if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
         throw new Problem("Those files belong to another conversation.");
       }
@@ -5735,6 +5841,7 @@ async function serve(request: Request): Promise<unknown> {
       const pending: PendingMessage = {
         key: ++pendingKey,
         channel: request.channel,
+        ...(request.thread ? { thread: request.thread.id } : {}),
         text,
         files: files.map((u) => u.name),
         failed: false,
@@ -5746,9 +5853,31 @@ async function serve(request: Request): Promise<unknown> {
       for (const u of files) uploads.delete(u.id);
       target.screen.pending.push(pending);
       target.screen.notice = null;
-      target.session.send_message(request.channel, text, attachments, Date.now());
+      target.session.send_placed(
+        request.channel,
+        request.thread ? JSON.stringify({ id: request.thread.id, hash: request.thread.hash }) : "",
+        request.title?.trim() ?? "",
+        text,
+        attachments,
+        Date.now(),
+      );
       target.flush();
       push();
+      return null;
+    }
+    case "openThread": {
+      const c = conns.get(active);
+      if (!c?.session) throw new Problem("Not connected yet.");
+      c.session.load_thread(request.channel, request.root);
+      after(c);
+      return null;
+    }
+    case "setPins": {
+      const c = conns.get(active);
+      if (!c?.session) throw new Problem("Not connected yet.");
+      c.session.set_pins(request.channel, JSON.stringify(request.pins), Date.now());
+      c.screen.notice = null;
+      after(c);
       return null;
     }
     case "attach":

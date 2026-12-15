@@ -147,6 +147,10 @@ message CreateChannel {
   string topic = 4;
   int64 position = 5;
   uint32 slowmode_seconds = 20; // 0 to 21600: one text per member per interval
+  // A text channel shown as a forum: its top-level messages are posts with
+  // titles, each with its replies as its thread. Fixed at creation;
+  // ignored on voice channels. Apps that predate it show a text channel.
+  bool forum = 50;
 }
 
 message EditChannel {

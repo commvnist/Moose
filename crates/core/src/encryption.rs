@@ -1416,11 +1416,14 @@ pub struct Opened {
     pub sent_at: u64,
     pub content: pb::Content,
     pub gossip: Option<Signed>,
-    /// SHA-256 of the signed body: the message's id. Only the sender can
-    /// make another (the body holds a random nonce), so a copy relayed
-    /// again in a new envelope, or with the envelope's framing changed,
-    /// keeps it.
+    /// SHA-256 of the envelope as stored ([`envelope_hash`]): what a
+    /// thread's replies and a pin list name the message by.
     pub id: [u8; 32],
+    /// SHA-256 of the signed body. Only the sender can make another (the
+    /// body holds a random nonce), so a copy relayed again in a new
+    /// envelope, or with the envelope's framing changed, keeps it: what
+    /// shows a message once.
+    pub body_id: [u8; 32],
 }
 
 impl Group {
@@ -1767,6 +1770,7 @@ impl Group {
     /// Opens a stored message sealed at any epoch this device holds the key
     /// of, as history.
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
+        let id = envelope_hash(envelope);
         let (envelope, channel, plaintext) = self.decrypt(envelope)?;
         let checked = verify_sealed(&plaintext)?;
         // The signature covers the group and epoch, so a member cannot
@@ -1782,7 +1786,8 @@ impl Group {
             sent_at: checked.sent_at,
             content: checked.content,
             gossip: checked.gossip,
-            id: checked.id,
+            id,
+            body_id: checked.body_id,
         })
     }
 
@@ -1834,7 +1839,7 @@ pub struct VerifiedSealed {
     pub gossip: Option<Signed>,
     /// The SHA-256 of the signed body, which names the message however it
     /// is enveloped.
-    pub id: [u8; 32],
+    pub body_id: [u8; 32],
 }
 
 /// Checks a message's `Sealed` (its plaintext) on its own: the device
@@ -1848,7 +1853,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         .ok_or(EncryptionError::Malformed)?;
     let (identity, device) = certificate_owner(&certificate)?;
     let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
-    let id: [u8; 32] = Sha256::digest(&signed.body).into();
+    let body_id: [u8; 32] = Sha256::digest(&signed.body).into();
     let body = device
         .verify(Purpose::Message, &signed)
         .map_err(|_| EncryptionError::BadMessage)?;
@@ -1864,7 +1869,7 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         sent_at: body.sent_at,
         content: body.content.ok_or(EncryptionError::Malformed)?,
         gossip: body.gossip,
-        id,
+        body_id,
     })
 }
 
@@ -2301,6 +2306,13 @@ fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
     key
 }
 
+/// The SHA-256 of an envelope's bytes as stored: what a thread's
+/// replies and a pin list name a message by, beside its server id, so a
+/// server answering the id with another envelope is caught.
+pub fn envelope_hash(envelope: &[u8]) -> [u8; 32] {
+    Sha256::digest(envelope).into()
+}
+
 fn envelope_aad(group_id: &[u8], epoch: u64) -> Vec<u8> {
     let mut aad = ENVELOPE_CONTEXT.to_vec();
     aad.extend_from_slice(group_id);
@@ -2456,6 +2468,9 @@ pub fn benchmark(
 fn text_content(body: &str) -> pb::Content {
     pb::Content {
         kind: Some(pb::content::Kind::Text(pb::Text {
+            thread: 0,
+            thread_hash: vec![],
+            title: String::new(),
             body: body.into(),
             reply_to: vec![],
             attachments: vec![],

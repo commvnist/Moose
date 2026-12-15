@@ -1202,12 +1202,13 @@ pub(crate) async fn pass_log(
             } = &applied.effect
                 && let Ok(message) = <[u8; 8]>::try_from(message_id.as_slice())
             {
-                sqlx::query("DELETE FROM messages WHERE space = $1 AND channel = $2 AND id = $3")
-                    .bind(i(id))
-                    .bind(i(*channel))
-                    .bind(i(u64::from_be_bytes(message)))
-                    .execute(&mut *tx)
-                    .await?;
+                crate::delivery::delete_message(
+                    &mut tx,
+                    i(id),
+                    i(*channel),
+                    i(u64::from_be_bytes(message)),
+                )
+                .await?;
             }
         }
         tx.commit().await?;
@@ -1388,8 +1389,8 @@ async fn store_messages(
     }
     for m in &page.messages {
         let stored = sqlx::query(
-            "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (space, id) DO NOTHING",
         )
         .bind(i(source.id))
@@ -1401,6 +1402,8 @@ async fn store_messages(
         .bind(i(m.server_time))
         .bind(m.control)
         .bind((!m.send_id.is_empty()).then_some(&m.send_id))
+        .bind(i(m.thread))
+        .bind(m.pins)
         .execute(&mut *tx)
         .await?
         .rows_affected();

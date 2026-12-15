@@ -145,7 +145,7 @@ pub fn approval(c: &Community, action: &Value) -> Result<Change, JsError> {
 }
 
 /// The change an app action asks for. Actions: `{kind: "createCategory",
-/// name}`, `{kind: "createChannel", name, voice?, category?}`, `{kind:
+/// name}`, `{kind: "createChannel", name, voice?, forum?, category?}`, `{kind:
 /// "editChannel", channel, name?, topic?, category?}`, `{kind:
 /// "deleteChannel", channel}`, `{kind: "deleteCategory", category}`,
 /// `{kind: "createRole", name, color?, permissions?, hoist?,
@@ -167,6 +167,8 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             position: 0,
         }),
         "createChannel" => Change::CreateChannel(pb::CreateChannel {
+            forum: action["forum"].as_bool() == Some(true)
+                && action["voice"].as_bool() != Some(true),
             kind: if action["voice"].as_bool() == Some(true) {
                 pb::ChannelKind::Voice.into()
             } else {

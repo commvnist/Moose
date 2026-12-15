@@ -151,7 +151,7 @@ impl Reports {
             return Err(ApiError::not_permitted().into());
         }
         let stored: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control",
+            "SELECT id FROM messages WHERE space = $1 AND channel = $2 AND id = $3 AND NOT control AND NOT pins",
         )
         .bind(i(community.space()))
         .bind(i(r.channel))

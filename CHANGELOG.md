@@ -124,6 +124,21 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   scripts/verify-release.sh checks them, and with --rebuild builds the
   same commit and compares it byte for byte (docs/releases.md).
 
+- **Pinned messages, threads and forum channels.** Hover a message (or
+  tap it on a touch screen) to **Reply in thread** or, with Manage
+  Messages, **Pin message**. A thread opens in the channel's place, and
+  the channel shows how many replies each message has. The pin button in
+  a channel's header lists its pinned messages, up to 50. **Create
+  channel** offers **Forum** beside Text and Voice: a forum lists posts,
+  each with a title and its own thread, newest activity first. Titles,
+  replies and pin lists are end-to-end encrypted. The server sees which
+  thread a reply belongs to (to list it), how many replies a thread has,
+  and when a pin list changes and who changed it; it can't put a reply
+  under another message or pin another message, since each names its
+  message by a hash of its sealed content. Desktop and Android apps take
+  these with their next release; until then they show a reply that
+  arrives while open as an ordinary message, and no pins.
+
 ## [0.3.0] - 2026-12-15
 
 ### Changed

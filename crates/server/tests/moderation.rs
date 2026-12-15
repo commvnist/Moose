@@ -27,6 +27,8 @@ impl Client {
             send_id,
             attachments: vec![],
             wake: None,
+            thread: 0,
+            pins: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::MessageAccepted(m) => m,

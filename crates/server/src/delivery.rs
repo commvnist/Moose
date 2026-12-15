@@ -48,6 +48,8 @@ pub const MAX_KEY_PACKAGE_BYTES: usize = 16 * 1024;
 /// Key packages kept per device; publishing more drops the oldest.
 pub const MAX_KEY_PACKAGES: i64 = 100;
 pub const MAX_PAGE: u32 = 100;
+/// Messages one GetHistory may ask for by id (a channel's pins at most).
+pub const MAX_HISTORY_IDS: usize = 50;
 /// A page of commits stops once past this size (it always holds one).
 pub const MAX_COMMITS_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Commits are kept this long; a device offline longer is added again.
@@ -101,6 +103,34 @@ fn too_large() -> ApiError {
 
 fn not_found(what: &str) -> ApiError {
     ApiError::new(ErrorCode::NotFound, format!("No {what} is available."))
+}
+
+/// Deletes message `id` of `channel` in `space`, and the replies in the
+/// thread it roots: what a DeleteMessage entry deletes, live or replayed.
+pub(crate) async fn delete_message(
+    conn: &mut sqlx::PgConnection,
+    space: i64,
+    channel: i64,
+    id: i64,
+) -> Result<(), sqlx::Error> {
+    // Locking the root first makes a reply being stored under it (which
+    // holds it FOR SHARE) commit before the DELETE, whose statement then
+    // sees it; a reply after that finds no root.
+    sqlx::query("SELECT 1 FROM messages WHERE space = $1 AND channel = $2 AND id = $3 FOR UPDATE")
+        .bind(space)
+        .bind(channel)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)",
+    )
+    .bind(space)
+    .bind(channel)
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// A page size asked for: 0 asks for the most, 100.
@@ -1076,6 +1106,9 @@ impl Delivery {
             || distinct.len() != files.len()
             || files.iter().any(|b| b.len() != 16)
             || (m.control && !files.is_empty())
+            || ((m.thread != 0 || m.pins)
+                && (community.space() != 0 || m.control || (m.pins && m.thread != 0)))
+            || (m.pins && !files.is_empty())
         {
             return Err(ApiError::malformed().into());
         }
@@ -1085,12 +1118,23 @@ impl Delivery {
         let allowed = if m.control {
             community.is_reader(m.channel, &session.device)
         } else {
+            let needs = Permissions::NONE
+                .union(if files.is_empty() {
+                    Permissions::NONE
+                } else {
+                    Permissions::ATTACH_FILES
+                })
+                .union(if m.pins {
+                    Permissions::MANAGE_MESSAGES
+                } else {
+                    Permissions::NONE
+                });
             self.may_send(community, session, m.channel, now).await
-                && (files.is_empty()
+                && (needs.is_empty()
                     || community
                         .channel_permissions(&session.identity, m.channel, now)
                         .await
-                        .contains(Permissions::ATTACH_FILES))
+                        .contains(needs))
         };
         if !allowed {
             return Err(ApiError::not_permitted().into());
@@ -1134,12 +1178,32 @@ impl Delivery {
         if let Some(accepted) = self.sent_before(community, session, m).await? {
             return Ok(accepted);
         }
-        if !m.control {
+        if !m.control && !m.pins {
             slow_mode(&mut tx, community, session, m.channel, now).await?;
         }
+        if m.thread != 0 {
+            // A root: a top-level text of this channel, held while this
+            // message is stored; a deletion locks it first (delete_message),
+            // so it waits for this reply and deletes it too.
+            let root: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM messages
+                 WHERE space = $1 AND channel = $2 AND id = $3
+                   AND thread = 0 AND NOT control AND NOT pins
+                 FOR SHARE",
+            )
+            .bind(sp(community))
+            .bind(i(m.channel))
+            .bind(i(m.thread))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+            if root.is_none() {
+                return Err(ApiError::new(ErrorCode::NotFound, "That thread is gone.").into());
+            }
+        }
         let id: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id)
-             VALUES ($7, $1, $2, $3, $4, $5, $6, $8)
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10)
              ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
              RETURNING id",
         )
@@ -1151,6 +1215,8 @@ impl Delivery {
         .bind(m.control)
         .bind(sp(community))
         .bind((!m.send_id.is_empty()).then_some(m.send_id.as_slice()))
+        .bind(i(m.thread))
+        .bind(m.pins)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -1184,6 +1250,10 @@ impl Delivery {
             envelope: m.envelope.clone(),
             server_time: now,
             control: m.control,
+            thread: m.thread,
+            pins: m.pins,
+            replies: 0,
+            last_reply_at: 0,
         };
         // A removal stored through another process meanwhile leaves the
         // removed device out of the audience. The message is stored, so a
@@ -1231,28 +1301,67 @@ impl Delivery {
         }))
     }
 
-    /// Messages before `before`, newest first.
+    /// Messages before `before`, newest first: of the channel itself, one
+    /// thread, its pin lists, or the ids asked for, as `h` says. Each
+    /// carries the count and newest time of the replies in the thread it
+    /// roots.
     pub async fn history(
         &self,
         community: &CommunityService,
         session: &Session,
         h: &pb::GetHistory,
     ) -> Result<pb::Messages, Failure> {
+        if h.ids.len() > MAX_HISTORY_IDS {
+            return Err(ApiError::malformed().into());
+        }
         if !community.is_reader(h.channel, &session.device) {
             return Err(ApiError::not_permitted().into());
         }
         let before = if h.before == 0 { i64::MAX } else { i(h.before) };
-        let rows = sqlx::query(
-            "SELECT id, sender_device, epoch, envelope, server_time, control FROM messages
-             WHERE space = $4 AND channel = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
-        )
-        .bind(i(h.channel))
-        .bind(before)
-        .bind(i64::from(page_limit(h.limit)))
-        .bind(sp(community))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(ServerError::from)?;
+        let ids: Vec<i64> = h.ids.iter().map(|&id| i(id)).collect();
+        // One plain filter per mode, so each reads its own index: the ids
+        // asked for (`before` ignored), the pin lists, one thread (`thread
+        // <> 0` lets the planner read the partial index), or the channel.
+        // Replies are counted from the partial index of messages in
+        // threads, which stays small however many top-level messages
+        // there are.
+        macro_rules! history_sql {
+            ($filter:literal) => {
+                concat!(
+                    "SELECT m.id, m.sender_device, m.epoch, m.envelope, m.server_time, m.control,
+                            m.thread, m.pins, r.replies, r.last_reply_at
+                     FROM messages m
+                     LEFT JOIN LATERAL (
+                         SELECT count(*) AS replies, max(t.server_time) AS last_reply_at
+                         FROM messages t
+                         WHERE t.space = m.space AND t.channel = m.channel
+                           AND t.thread = m.id AND t.thread <> 0
+                     ) r ON m.thread = 0
+                     WHERE m.space = $4 AND m.channel = $1 AND ",
+                    $filter,
+                    " ORDER BY m.id DESC LIMIT $3"
+                )
+            };
+        }
+        let query = if !ids.is_empty() {
+            history_sql!("m.id = ANY($5)")
+        } else if h.pins {
+            history_sql!("m.pins AND m.id < $2")
+        } else if h.thread != 0 {
+            history_sql!("m.thread = $6 AND m.thread <> 0 AND m.id < $2")
+        } else {
+            history_sql!("m.thread = 0 AND NOT m.pins AND m.id < $2")
+        };
+        let rows = sqlx::query(query)
+            .bind(i(h.channel))
+            .bind(before)
+            .bind(i64::from(page_limit(h.limit)))
+            .bind(sp(community))
+            .bind(&ids)
+            .bind(i(h.thread))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
         Ok(pb::Messages {
             messages: rows
                 .iter()
@@ -1264,6 +1373,12 @@ impl Delivery {
                     envelope: r.get(3),
                     server_time: u(r.get(4)),
                     control: r.get(5),
+                    thread: u(r.get(6)),
+                    pins: r.get(7),
+                    replies: r
+                        .get::<Option<i64>, _>(8)
+                        .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
+                    last_reply_at: r.get::<Option<i64>, _>(9).map_or(0, u),
                 })
                 .collect(),
         })
@@ -1345,11 +1460,19 @@ impl Delivery {
         let days = community.retention_days().await;
         if days > 0 {
             let cutoff = crate::gateway::now_seconds().saturating_sub(u64::from(days) * 86_400);
-            sqlx::query("DELETE FROM messages WHERE space = $2 AND server_time < $1")
-                .bind(i(cutoff))
-                .bind(sp(community))
-                .execute(&self.pool)
-                .await?;
+            // A thread's root stays while a reply in it is within
+            // retention, so the thread still shows.
+            sqlx::query(
+                "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
+                 AND NOT (m.thread = 0 AND EXISTS (
+                     SELECT 1 FROM messages r
+                     WHERE r.space = m.space AND r.channel = m.channel
+                       AND r.thread = m.id AND r.thread <> 0 AND r.server_time >= $1))",
+            )
+            .bind(i(cutoff))
+            .bind(sp(community))
+            .execute(&self.pool)
+            .await?;
         }
         // Channels are numbered by the entry that created them, so one
         // created while this runs has an id above `head` and is never taken
@@ -1461,7 +1584,7 @@ async fn slow_mode(
         .collect();
     let last: Option<i64> = sqlx::query_scalar(
         "SELECT max(server_time) FROM messages
-         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3) AND NOT control",
+         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3) AND NOT control AND NOT pins",
     )
     .bind(sp(community))
     .bind(i(channel))

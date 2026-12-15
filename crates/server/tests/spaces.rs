@@ -277,6 +277,9 @@ async fn a_spaces_history_holds_only_its_own_messages() {
     }
     let reply = a
         .request(Request::GetHistory(pb::GetHistory {
+            ids: vec![],
+            pins: false,
+            thread: 0,
             channel,
             before: 0,
             limit: 0,

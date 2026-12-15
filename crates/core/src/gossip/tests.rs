@@ -432,6 +432,7 @@ fn a_pause_applies_only_where_everyone_cannot_view() {
         log.by(
             &owner,
             Change::CreateChannel(pb::CreateChannel {
+                forum: false,
                 kind: pb::ChannelKind::Text as i32,
                 name: name.into(),
                 category: 0,
@@ -581,6 +582,7 @@ fn a_group_conversation_pauses_even_where_everyone_may_view() {
     log.by(
         &owner,
         Change::CreateChannel(pb::CreateChannel {
+            forum: false,
             kind: pb::ChannelKind::Text as i32,
             name: "chat".into(),
             category: 0,

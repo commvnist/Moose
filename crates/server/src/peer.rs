@@ -556,9 +556,20 @@ pub async fn messages(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    type Row = (i64, i64, Vec<u8>, i64, Vec<u8>, i64, bool, Option<Vec<u8>>);
+    type Row = (
+        i64,
+        i64,
+        Vec<u8>,
+        i64,
+        Vec<u8>,
+        i64,
+        bool,
+        Option<Vec<u8>>,
+        i64,
+        bool,
+    );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, channel, sender_device, epoch, envelope, server_time, control, send_id
+        "SELECT id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins
          FROM messages WHERE space = $1 AND id > $2 ORDER BY id LIMIT $3",
     )
     .bind(space)
@@ -568,7 +579,19 @@ pub async fn messages(
     .await?;
     let mut messages = Vec::new();
     let mut bytes = 0;
-    for (id, channel, sender_device, epoch, envelope, server_time, control, send_id) in rows {
+    for (
+        id,
+        channel,
+        sender_device,
+        epoch,
+        envelope,
+        server_time,
+        control,
+        send_id,
+        thread,
+        pins,
+    ) in rows
+    {
         if !messages.is_empty() && bytes + envelope.len() > PAGE_BYTES {
             break;
         }
@@ -582,6 +605,8 @@ pub async fn messages(
             server_time: u(server_time),
             control,
             send_id: send_id.unwrap_or_default(),
+            thread: u(thread),
+            pins,
         });
     }
     // Rows are read in id order, so every message in (after, through] is
