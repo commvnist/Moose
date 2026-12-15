@@ -2269,6 +2269,13 @@ async fn the_server_refuses_to_start_with_a_file_limit_over_the_cap_or_an_unwrit
     .await
     .unwrap_err();
     assert!(over.contains("COMVOIP_MAX_FILE_MB (2000)"), "{over}");
+    // A limit that fits the cap unpadded starts, as it did before padding.
+    TestServer::try_start(|c| {
+        c.max_file_mb = 999;
+        c.media_max_gb = 1;
+    })
+    .await
+    .unwrap();
     let missing = TestServer::try_start(|c| c.media_dir = "/nonexistent/media".into())
         .await
         .unwrap_err();

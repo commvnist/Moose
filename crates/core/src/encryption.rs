@@ -125,6 +125,20 @@ pub fn padded_len(len: usize) -> Option<usize> {
     })
 }
 
+/// The padding field's length for an encoded `Sealed` of `base` bytes
+/// (without padding): one that lands its ciphertext on its bucket, else on
+/// the next one up; in the largest bucket, where neither lands, one that
+/// leaves it at most 2 bytes short. `None` when it is too large to seal.
+fn padding(base: usize) -> Option<usize> {
+    let target = padded_len(base)?;
+    Some(
+        padding_for(base, target - TAG_BYTES)
+            .or_else(|| padding_for(base, (2 * target).min(MAX_CIPHERTEXT_BYTES) - TAG_BYTES))
+            .or_else(|| (1..=2).find_map(|short| padding_for(base, target - TAG_BYTES - short)))
+            .unwrap_or(0),
+    )
+}
+
 /// The length of the `padding` field's bytes that brings an encoded
 /// `Sealed` of `base` bytes (without padding) to exactly `target` bytes,
 /// counting the field's tag and length prefix. `None` when no length lands
@@ -1076,13 +1090,7 @@ impl Device {
             device_certificate: Some(self.certificate.clone()),
             padding: Vec::new(),
         };
-        let base = sealed.encoded_len();
-        let target = padded_len(base).ok_or(EncryptionError::TooLarge)?;
-        // Where no padding lands exactly on the bucket, the next one up is
-        // used; at the largest bucket the message stays a few bytes short.
-        let padding = padding_for(base, target - TAG_BYTES)
-            .or_else(|| padding_for(base, (2 * target).min(MAX_CIPHERTEXT_BYTES) - TAG_BYTES))
-            .unwrap_or(0);
+        let padding = padding(sealed.encoded_len()).ok_or(EncryptionError::TooLarge)?;
         sealed.padding = vec![0; padding];
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);

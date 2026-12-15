@@ -104,4 +104,6 @@ fn a_reader_fetches_the_padded_length_only_when_it_is_padme_of_the_size() {
     assert_eq!(fetch_len(1000, 1025), None);
     assert_eq!(fetch_len(1000, 1000), None);
     assert_eq!(fetch_len(10, 1 << 40), None);
+    // Near u64::MAX nothing rounds up or overflows into a smaller length.
+    assert!(padme(u64::MAX) == u64::MAX && fetch_len(u64::MAX, 0).is_none());
 }

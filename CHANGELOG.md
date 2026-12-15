@@ -207,7 +207,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   longer records who sent it.
 - **Message sizes give less away.** Every message is padded to a power
   of two of at least 512 bytes before it is encrypted, so the server
-  sees only a size bucket. Apps now also open files padded to a few
+  sees only a size bucket (each message now stores at least 512 bytes,
+  which servers count against the hourly message allowance). Apps now also open files padded to a few
   percent above their size, and servers allow them; apps start padding
   files in the next release, once every app can read them.
 

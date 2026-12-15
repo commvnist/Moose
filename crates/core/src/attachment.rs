@@ -48,19 +48,25 @@ pub fn padme(len: u64) -> u64 {
     let e = u64::from(len.ilog2());
     let s = u64::from(e.ilog2()) + 1;
     let mask = (1u64 << (e - s)) - 1;
-    len.saturating_add(mask) & !mask
+    // Lengths within `mask` of u64::MAX don't round up; they stay as they
+    // are (no file is near that size, and fetch_len refuses them).
+    len.checked_add(mask).map_or(len, |up| up & !mask)
 }
 
 /// The sealed length a reader fetches for a file of `size` bytes padded to
 /// `padded_size` (0 for a file sent unpadded); `None` when the padded size
-/// is not `padme(size)`, so a sender can't make a reader fetch more than
+/// is not `padme(size)`, or the sealed length overflows, so a sender can't make a reader fetch more than
 /// the file's size allows.
 pub fn fetch_len(size: u64, padded_size: u64) -> Option<u64> {
     match padded_size {
-        0 => Some(sealed_len(size)),
-        p if p == padme(size) => Some(sealed_len(p)),
+        0 => checked_sealed_len(size),
+        p if p == padme(size) => checked_sealed_len(p),
         _ => None,
     }
+}
+
+fn checked_sealed_len(plain: u64) -> Option<u64> {
+    plain.checked_add(TAG as u64 * chunks(plain))
 }
 
 fn nonce(index: u64, last: bool) -> Nonce {

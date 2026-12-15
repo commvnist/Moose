@@ -103,6 +103,7 @@ A message's sender is already hidden inside its ciphertext (the sealed body is s
 - Good: a kick, ban, timeout or role change still stops a member's sending at once, now through the token's `rights`, and every limit on a member's storing holds sealed.
 - Bad: a user with a member key on a server keeps two connections to it, and loses there the conversation hosting and call tickets offered to community members.
 - Bad: each online member fetches tokens for every channel they may send in each hour and after each entry that changes `rights`; a sealed message costs one more round trip (an HTTP request beside the open connection), and one more when its tokens went stale.
+- Bad: every message stores at least 512 bytes and up to about twice its size, counted against the 64 MiB-an-hour message allowance and history storage; padded files take up to about 12% more space.
 - Bad: older apps show `…` for sealed names and `m-…@member.invalid` for members who joined with member keys.
 - Bad: with network bans off by default, a banned member can rejoin a community anyone can join under a new identity unless the operator sets `COMVOIP_NETWORK_BANS=true`; upgrading turns the extension off on servers that had it (design 0001's ban-evasion defence).
 - Follow-ups: member keys for members who joined before this change, offered to them knowing the link it reveals; sealing inbox items to the recipient; Tor support and cover traffic (not approved yet).

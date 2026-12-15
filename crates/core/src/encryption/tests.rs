@@ -580,7 +580,7 @@ fn every_message_seals_to_a_power_of_two_of_at_least_512_bytes_and_opens() {
         // Only the largest bucket may fall a few bytes short.
         assert!(
             len.is_power_of_two() && len >= MIN_CIPHERTEXT_BYTES
-                || (MAX_CIPHERTEXT_BYTES - 3..MAX_CIPHERTEXT_BYTES).contains(&len),
+                || (MAX_CIPHERTEXT_BYTES - 2..MAX_CIPHERTEXT_BYTES).contains(&len),
             "{n} chars seal to {len} bytes"
         );
         sizes.insert(len);
@@ -606,6 +606,21 @@ fn padding_lands_on_the_bucket_wherever_a_length_prefix_changes_size() {
     assert_eq!(padding_for(10, 11), None);
     assert_eq!(padding_for(10, 12), None);
     assert_eq!(padding_for(10, 140), None);
+}
+
+#[test]
+fn every_sealed_length_pads_to_a_bucket_or_at_most_two_bytes_under_the_largest() {
+    for base in 0..=MAX_CIPHERTEXT_BYTES - TAG_BYTES {
+        let p = padding(base).unwrap();
+        let field = if p == 0 { 0 } else { 1 + prefix_len(p) + p };
+        let len = base + field + TAG_BYTES;
+        assert!(
+            len.is_power_of_two() && len >= MIN_CIPHERTEXT_BYTES
+                || (MAX_CIPHERTEXT_BYTES - 2..MAX_CIPHERTEXT_BYTES).contains(&len),
+            "{base} pads to {len}"
+        );
+    }
+    assert_eq!(padding(MAX_CIPHERTEXT_BYTES - TAG_BYTES + 1), None);
 }
 
 fn prefix_len(len: usize) -> usize {

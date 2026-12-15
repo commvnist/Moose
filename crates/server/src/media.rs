@@ -120,11 +120,15 @@ impl Media {
         max_file_mb: u64,
         cap_gb: u64,
     ) -> Result<Self, ServerError> {
+        let max_file = max_file_mb.saturating_mul(1_000_000);
         // Apps pad a file to its Padmé length before sealing, so a file of
-        // exactly the limit is allowed at its padded length.
-        let max_sealed = sealed_len(padme(max_file_mb.saturating_mul(1_000_000)));
+        // exactly the limit is allowed at its padded length. The start
+        // check stays on the unpadded limit, so a configuration that
+        // started before still does; a padded file the cap can't hold is
+        // refused as out of space.
+        let max_sealed = sealed_len(padme(max_file));
         let cap = cap_gb.saturating_mul(1_000_000_000);
-        if max_sealed > cap {
+        if sealed_len(max_file) > cap {
             return Err(ServerError::Config(format!(
                 "COMVOIP_MAX_FILE_MB ({max_file_mb}) is larger than COMVOIP_MEDIA_MAX_GB ({cap_gb}) allows; \
                  lower the first or raise the second"
