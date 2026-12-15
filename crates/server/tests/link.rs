@@ -65,16 +65,23 @@ async fn session(server: &TestServer, name: &str) -> String {
     let person = Person::new();
     Client::login(server, &person).await;
     make_home_account(server, &person, name).await;
+    session_naming(server, name, Some(person.device.public())).await
+}
+
+/// Another session of account `name`, naming `device`; its bearer token.
+async fn session_naming(server: &TestServer, name: &str, device: Option<PublicKey>) -> String {
     let token: [u8; 32] = rand_core::RngCore::next_u64(&mut rand_core::OsRng)
         .to_be_bytes()
         .repeat(4)
         .try_into()
         .unwrap();
     sqlx::query(
-        "INSERT INTO account_sessions (token_hash, name, expires_at) VALUES ($1, $2, now() + interval '1 day')",
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+         VALUES ($1, $2, now() + interval '1 day', $3)",
     )
     .bind(Sha256::digest(token).as_slice())
     .bind(name)
+    .bind(device.map(|d| d.to_vec()))
     .execute(&server.pool)
     .await
     .unwrap();
@@ -288,4 +295,18 @@ async fn a_signed_in_device_gets_a_session_naming_the_device_it_links() {
         401
     );
     assert_eq!(http.send(ask(&token, B64.encode([1u8; 31]))).await.0, 400);
+
+    // Only a session of a device the account lists asks: not one naming
+    // no device, nor one naming a device the account doesn't list.
+    let other = Person::new().device.public();
+    for asking in [
+        session_naming(&server, "bea", None).await,
+        session_naming(&server, "bea", Some(other)).await,
+    ] {
+        let (status, body) = http.send(ask(&asking, B64.encode(other.as_bytes()))).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("NOT_PERMITTED"))
+        );
+    }
 }

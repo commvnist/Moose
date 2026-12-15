@@ -1668,6 +1668,27 @@ pub async fn session_for_device(
         Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
     let known =
         KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    // Only a device the account lists links another: a session naming no
+    // device, or one since removed, can't mint sessions for keys of its
+    // own choosing.
+    let asking: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT device_key FROM account_sessions WHERE token_hash = $1")
+            .bind(bearer_hash(&headers)?)
+            .fetch_one(&mut *tx)
+            .await?;
+    let listed = asking
+        .and_then(|k| PublicKey::from_bytes(&k).ok())
+        .is_some_and(|d| {
+            !known.document().revoked.contains(&d)
+                && known.document().devices.iter().any(|x| x.device_key == d)
+        });
+    if !listed {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "Only a device on this account can link another. Sign in again on this device first.",
+        ));
+    }
     if device.is_some_and(|d| known.document().revoked.contains(&d)) {
         return Err(Failure::bad_request(
             "That device was removed from this account.",
