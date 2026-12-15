@@ -288,7 +288,7 @@ pub fn public_address(ip: IpAddr) -> bool {
 /// Resolves names to their public addresses only, so a fetch can't be
 /// aimed at this server's own network, by its name or by a DNS answer
 /// that changes between check and connection.
-struct PublicOnly;
+pub(crate) struct PublicOnly;
 
 impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {

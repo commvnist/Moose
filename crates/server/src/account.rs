@@ -1002,7 +1002,7 @@ pub(crate) async fn lock_account(
 }
 
 /// The stored hash of the bearer token `headers` carry.
-fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
+pub(crate) fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())

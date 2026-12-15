@@ -1,0 +1,674 @@
+//! Content-free push: the home sends a Web Push (RFC 8030) to its
+//! account's devices when something should notify them while the app is
+//! closed. Record 0007 and design 0003 give the reasons.
+//!
+//! A device stores its subscription here (`PUT /v1/push/subscription`),
+//! made with this server's VAPID key (`GET /v1/push/key`), and asks for a
+//! wake token for each server it uses (`POST /v1/push/tokens`). A server
+//! that stores a message for the device posts the token back here
+//! (`POST /v1/push/wake`), and this server sends the push. The push is
+//! encrypted to the device (RFC 8291) and always 64 bytes before
+//! encryption: the token's id, which the device alone maps to a server,
+//! and the kind of wake. It carries no content, sender or server name.
+//!
+//! A device is pushed at most once each 30 seconds; a mention or direct
+//! message after a wake for "all messages" still goes. Pushes are sent
+//! from a queue off the request path; a full queue drops them, logged,
+//! since a wake is only a hint: the device catches up when opened.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use tokio::sync::mpsc;
+
+use crate::account::{Failure, bearer_hash, signed_in};
+use crate::config::Config;
+use crate::error::ServerError;
+use crate::gateway::client_ip;
+use crate::limits::Limiter;
+use crate::{App, random_bytes};
+
+/// The shortest time between two pushes to one device.
+pub const PUSH_EVERY: Duration = Duration::from_secs(30);
+/// Pushes waiting to be sent; past it they are dropped.
+const QUEUE: usize = 10_000;
+/// Pushes sent at once.
+const SENDERS: usize = 16;
+/// One push's whole request: connecting, the answer and its body.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest subscription endpoint taken.
+const MAX_ENDPOINT: usize = 2048;
+/// Wake tokens one session keeps; past it the oldest go.
+const TOKENS_PER_SESSION: i64 = 2000;
+/// Wakes in one `POST /v1/push/wake`.
+pub const WAKES_PER_REQUEST: usize = 100;
+/// `POST /v1/push/wake` requests per sending network, each second and at
+/// once: a server sends one per batch of up to 100 wakes.
+const WAKE_PER_SECOND: f64 = 100.0;
+const WAKE_BURST: f64 = 200.0;
+/// The plaintext of every push, padded to this size.
+const PAYLOAD_LEN: usize = 64;
+/// How long a push service keeps an undelivered push: a day.
+const TTL_SECONDS: u32 = 86_400;
+/// A token's id, the part the device maps to a server.
+const TOKEN_ID_LEN: usize = 8;
+/// A whole token: its id, then 32 random bytes.
+pub const TOKEN_LEN: usize = TOKEN_ID_LEN + 32;
+/// How long a VAPID signature is valid (RFC 8292 allows up to 24 hours).
+const VAPID_FOR: u64 = 12 * 3600;
+
+/// Why a device is woken. Serialized lowercase in requests and pushes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A conversation's message, or an inbox item.
+    Message,
+    /// A mention of the device's member (or @everyone, or a role it holds).
+    Mention,
+    /// Any message, where the device asked for every one.
+    All,
+}
+
+impl Kind {
+    /// Mentions and direct messages go through a wait set by an "all" wake.
+    fn urgent(self) -> bool {
+        !matches!(self, Kind::All)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Message => "message",
+            Kind::Mention => "mention",
+            Kind::All => "all",
+        }
+    }
+}
+
+/// One push to send.
+struct Job {
+    /// The account session (its token's hash) whose subscription is pushed.
+    session: Vec<u8>,
+    kind: Kind,
+    /// The id of the token that asked, if a server asked.
+    token_id: Option<Vec<u8>>,
+}
+
+/// A stored subscription: its endpoint, browser key and auth secret.
+type StoredSubscription = (String, Vec<u8>, Vec<u8>);
+
+/// The home's push sender.
+pub struct Push {
+    key: p256::ecdsa::SigningKey,
+    /// The VAPID public key, an uncompressed P-256 point.
+    public: [u8; 65],
+    /// `https://{domain}`, the `sub` of every VAPID signature.
+    subject: String,
+    /// For push services: HTTPS to public addresses only, unless
+    /// `Config::push_any_endpoint` (tests).
+    client: reqwest::Client,
+    any_endpoint: bool,
+    /// When each session was last pushed, and whether that push was urgent.
+    recent: Mutex<HashMap<Vec<u8>, (Instant, bool)>>,
+    queue: mpsc::Sender<Job>,
+    jobs: Mutex<Option<mpsc::Receiver<Job>>>,
+    /// `POST /v1/push/wake` per sending network.
+    pub wake_limits: Limiter<String>,
+}
+
+impl Push {
+    /// Reads this server's VAPID key, making it on the first start.
+    pub async fn load(pool: &PgPool, config: &Config) -> Result<Self, ServerError> {
+        let offered = loop {
+            // A random 32 bytes is a valid P-256 scalar but for about 1 in
+            // 2^32 values.
+            if let Ok(key) = p256::SecretKey::from_slice(&random_bytes::<32>()) {
+                break key;
+            }
+        };
+        sqlx::query(
+            "INSERT INTO push_vapid (id, secret) VALUES (1, $1) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(offered.to_bytes().as_slice())
+        .execute(pool)
+        .await?;
+        let secret: Vec<u8> = sqlx::query_scalar("SELECT secret FROM push_vapid WHERE id = 1")
+            .fetch_one(pool)
+            .await?;
+        let secret = p256::SecretKey::from_slice(&secret)
+            .map_err(|_| ServerError::Corrupt("the stored VAPID key is no P-256 key".into()))?;
+        let key = p256::ecdsa::SigningKey::from(secret);
+        let public: [u8; 65] = key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .try_into()
+            .expect("an uncompressed P-256 point is 65 bytes");
+        let builder = reqwest::Client::builder()
+            .timeout(SEND_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            // A proxy would choose the address itself.
+            .no_proxy();
+        let client = if config.push_any_endpoint {
+            builder.build()
+        } else {
+            builder
+                .https_only(true)
+                .dns_resolver(Arc::new(crate::servers::PublicOnly))
+                .build()
+        }
+        .expect("an HTTP client");
+        let (queue, jobs) = mpsc::channel(QUEUE);
+        Ok(Self {
+            key,
+            public,
+            subject: format!("https://{}", config.domain),
+            client,
+            any_endpoint: config.push_any_endpoint,
+            recent: Mutex::new(HashMap::new()),
+            queue,
+            jobs: Mutex::new(Some(jobs)),
+            wake_limits: Limiter::new(WAKE_PER_SECOND, WAKE_BURST),
+        })
+    }
+
+    /// Queues a push to `session`'s subscription, unless one went within
+    /// the last 30 seconds (an urgent one after a non-urgent one still
+    /// goes). Never waits.
+    fn wake(&self, session: Vec<u8>, kind: Kind, token_id: Option<Vec<u8>>) {
+        let now = Instant::now();
+        {
+            let mut recent = self.recent.lock().expect("recent lock");
+            if recent.len() > 100_000 {
+                recent.retain(|_, (at, _)| now.duration_since(*at) < PUSH_EVERY);
+            }
+            if let Some((at, urgent)) = recent.get(&session)
+                && now.duration_since(*at) < PUSH_EVERY
+                && (*urgent || !kind.urgent())
+            {
+                return;
+            }
+            recent.insert(session.clone(), (now, kind.urgent()));
+        }
+        if let Err(e) = self.queue.try_send(Job {
+            session,
+            kind,
+            token_id,
+        }) {
+            tracing::warn!(error = %e, "push queue full; push dropped (the device catches up when opened)");
+        }
+    }
+
+    /// Wakes every device of the account `name` that has a subscription.
+    pub async fn wake_account(&self, pool: &PgPool, name: &str, kind: Kind) {
+        let sessions: Result<Vec<Vec<u8>>, _> = sqlx::query_scalar(
+            "SELECT p.session FROM push_subscriptions p
+             JOIN account_sessions s ON s.token_hash = p.session
+             WHERE s.name = $1 AND s.expires_at > now()",
+        )
+        .bind(name)
+        .fetch_all(pool)
+        .await;
+        match sessions {
+            Ok(sessions) => {
+                for session in sessions {
+                    self.wake(session, kind, None);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "reading subscriptions to wake failed"),
+        }
+    }
+
+    /// The push's plaintext: the token's id and the kind, as JSON padded
+    /// with spaces to 64 bytes.
+    fn payload(kind: Kind, token_id: Option<&[u8]>) -> Vec<u8> {
+        let id = token_id.map(|t| B64.encode(t)).unwrap_or_default();
+        let mut text = format!(r#"{{"t":"{id}","k":"{}"}}"#, kind.name()).into_bytes();
+        debug_assert!(text.len() <= PAYLOAD_LEN);
+        text.resize(PAYLOAD_LEN, b' ');
+        text
+    }
+
+    /// A VAPID `Authorization` value for a push to `endpoint`.
+    fn vapid(&self, endpoint: &reqwest::Url, now: u64) -> String {
+        use p256::ecdsa::signature::Signer;
+        let audience = endpoint.origin().ascii_serialization();
+        let header = B64.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
+        let claims = B64.encode(
+            serde_json::json!({ "aud": audience, "exp": now + VAPID_FOR, "sub": self.subject })
+                .to_string(),
+        );
+        let signed = format!("{header}.{claims}");
+        let signature: p256::ecdsa::Signature = self.key.sign(signed.as_bytes());
+        format!(
+            "vapid t={signed}.{}, k={}",
+            B64.encode(signature.to_bytes()),
+            B64.encode(self.public)
+        )
+    }
+
+    /// Sends one queued push, deleting the subscription when its push
+    /// service says it is gone.
+    async fn send(&self, pool: &PgPool, job: Job) {
+        let row: Result<Option<StoredSubscription>, _> = sqlx::query_as(
+            "SELECT p.endpoint, p.p256dh, p.auth FROM push_subscriptions p
+             JOIN account_sessions s ON s.token_hash = p.session
+             WHERE p.session = $1 AND s.expires_at > now()",
+        )
+        .bind(&job.session)
+        .fetch_optional(pool)
+        .await;
+        let (endpoint, p256dh, auth) = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading a subscription to push failed; push dropped");
+                return;
+            }
+        };
+        let session = hex_prefix(&job.session);
+        let Ok(url) = reqwest::Url::parse(&endpoint) else {
+            tracing::warn!(%session, "a stored push endpoint doesn't parse; push dropped");
+            return;
+        };
+        let (Ok(ua_public), Ok(auth)) = (
+            <[u8; 65]>::try_from(p256dh.as_slice()),
+            <[u8; 16]>::try_from(auth.as_slice()),
+        ) else {
+            tracing::warn!(%session, "stored push keys are the wrong size; push dropped");
+            return;
+        };
+        let plaintext = Self::payload(job.kind, job.token_id.as_deref());
+        let body = loop {
+            let Ok(ephemeral) = p256::SecretKey::from_slice(&random_bytes::<32>()) else {
+                continue;
+            };
+            match crypto::encrypt(&ua_public, &auth, &plaintext, &ephemeral, random_bytes()) {
+                Ok(body) => break body,
+                Err(e) => {
+                    tracing::warn!(%session, error = e, "encrypting a push failed; push dropped");
+                    return;
+                }
+            }
+        };
+        let urgency = if job.kind.urgent() { "high" } else { "normal" };
+        let answer = self
+            .client
+            .post(url.clone())
+            .header("TTL", TTL_SECONDS.to_string())
+            .header("Urgency", urgency)
+            .header("Content-Encoding", "aes128gcm")
+            .header("Content-Type", "application/octet-stream")
+            .header(
+                "Authorization",
+                self.vapid(&url, crate::gateway::now_seconds()),
+            )
+            .body(body)
+            .send()
+            .await;
+        let status = match answer {
+            Ok(answer) => answer.status(),
+            Err(e) => {
+                let host = url.host_str().unwrap_or_default();
+                tracing::warn!(%session, %host, error = %e, "push service unreachable; push dropped");
+                return;
+            }
+        };
+        if status.is_success() {
+            return;
+        }
+        let host = url.host_str().unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+            tracing::info!(%session, %host, %status, "push subscription gone; deleted");
+            if let Err(e) =
+                sqlx::query("DELETE FROM push_subscriptions WHERE session = $1 AND endpoint = $2")
+                    .bind(&job.session)
+                    .bind(&endpoint)
+                    .execute(pool)
+                    .await
+            {
+                tracing::warn!(%session, error = %e, "deleting a gone push subscription failed");
+            }
+        } else {
+            tracing::warn!(%session, %host, %status, "push service refused a push; dropped");
+        }
+    }
+}
+
+/// The first 8 hex digits of a session's hash, enough to find its log
+/// lines and nothing that signs in.
+fn hex_prefix(bytes: &[u8]) -> String {
+    bytes.iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Sends queued pushes, `SENDERS` at once, until the server stops.
+pub async fn run(app: Arc<App>) {
+    let Some(mut jobs) = app.push.jobs.lock().expect("jobs lock").take() else {
+        return;
+    };
+    let senders = Arc::new(tokio::sync::Semaphore::new(SENDERS));
+    while let Some(job) = jobs.recv().await {
+        let Ok(place) = senders.clone().acquire_owned().await else {
+            return;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            app.push.send(&app.pool, job).await;
+            drop(place);
+        });
+    }
+}
+
+// -- HTTP: the device's subscription and tokens --------------------------------
+
+/// The session a request's bearer token names, once it is signed in.
+async fn session_of(app: &App, headers: &HeaderMap) -> Result<Vec<u8>, Failure> {
+    signed_in(&app.pool, headers).await?;
+    bearer_hash(headers)
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct VapidKey {
+    pub key: String,
+}
+
+/// `GET /v1/push/key`: the VAPID public key subscriptions are made with.
+pub async fn key(State(app): State<Arc<App>>) -> Json<VapidKey> {
+    Json(VapidKey {
+        key: B64.encode(app.push.public),
+    })
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Subscription {
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+}
+
+/// `PUT /v1/push/subscription`: replaces the session's subscription.
+pub async fn subscribe(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(s): Json<Subscription>,
+) -> Result<StatusCode, Failure> {
+    let session = session_of(&app, &headers).await?;
+    let bad = || Failure::bad_request("That push subscription isn't valid.");
+    if s.endpoint.len() > MAX_ENDPOINT {
+        return Err(bad());
+    }
+    let url = reqwest::Url::parse(&s.endpoint).map_err(|_| bad())?;
+    let scheme_ok = url.scheme() == "https" || (app.push.any_endpoint && url.scheme() == "http");
+    // A host given as an IP address is connected to without the resolver
+    // that keeps pushes to public addresses: only names are taken.
+    let named = url.host_str().is_some_and(|h| {
+        h.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    });
+    if !scheme_ok
+        || url.host_str().is_none()
+        || !(named || app.push.any_endpoint)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(bad());
+    }
+    let p256dh = B64.decode(&s.p256dh).map_err(|_| bad())?;
+    let auth = B64.decode(&s.auth).map_err(|_| bad())?;
+    if auth.len() != 16 || p256dh.len() != 65 || p256::PublicKey::from_sec1_bytes(&p256dh).is_err()
+    {
+        return Err(bad());
+    }
+    sqlx::query(
+        "INSERT INTO push_subscriptions (session, endpoint, p256dh, auth, updated_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (session) DO UPDATE SET endpoint = $2, p256dh = $3, auth = $4, updated_at = now()",
+    )
+    .bind(&session)
+    .bind(url.as_str())
+    .bind(&p256dh)
+    .bind(&auth)
+    .execute(&app.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/push/subscription`: removes it, if any.
+pub async fn unsubscribe(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, Failure> {
+    let session = session_of(&app, &headers).await?;
+    sqlx::query("DELETE FROM push_subscriptions WHERE session = $1")
+        .bind(&session)
+        .execute(&app.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Token {
+    /// The token's id, as pushes name it.
+    pub id: String,
+    /// The whole token, to give one server.
+    pub token: String,
+}
+
+/// `POST /v1/push/tokens`: a new wake token for the session's device.
+pub async fn token(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Token>, Failure> {
+    let session = session_of(&app, &headers).await?;
+    let token: [u8; TOKEN_LEN] = random_bytes();
+    let id = &token[..TOKEN_ID_LEN];
+    let mut tx = app.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO push_tokens (id, hash, session, created_at) VALUES ($1, $2, $3, now())",
+    )
+    .bind(id)
+    .bind(Sha256::digest(token).as_slice())
+    .bind(&session)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM push_tokens WHERE id IN (
+             SELECT id FROM push_tokens WHERE session = $1
+             ORDER BY created_at DESC, id OFFSET $2)",
+    )
+    .bind(&session)
+    .bind(TOKENS_PER_SESSION)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(Token {
+        id: B64.encode(id),
+        token: B64.encode(token),
+    }))
+}
+
+// -- HTTP: wakes from servers ---------------------------------------------------
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Wake {
+    pub token: String,
+    pub kind: Kind,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Wakes {
+    pub wakes: Vec<Wake>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct WakesAnswer {
+    /// The places in `wakes` of tokens this server doesn't know.
+    pub gone: Vec<usize>,
+}
+
+/// `POST /v1/push/wake`: wakes each token's device. The token is the
+/// capability: no session, no signature.
+pub async fn wake(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(w): Json<Wakes>,
+) -> Result<Json<WakesAnswer>, Failure> {
+    let network = crate::community::prefix(client_ip(app.config.behind_proxy, peer, &headers));
+    app.push
+        .wake_limits
+        .take(&network, Instant::now())
+        .map_err(Failure::limited)?;
+    if w.wakes.len() > WAKES_PER_REQUEST {
+        return Err(Failure::bad_request("Send at most 100 wakes at once."));
+    }
+    let mut tokens = Vec::with_capacity(w.wakes.len());
+    for wake in &w.wakes {
+        let token = B64
+            .decode(&wake.token)
+            .ok()
+            .filter(|t| t.len() == TOKEN_LEN)
+            .ok_or_else(|| Failure::bad_request("A wake token isn't valid."))?;
+        tokens.push(token);
+    }
+    let ids: Vec<Vec<u8>> = tokens.iter().map(|t| t[..TOKEN_ID_LEN].to_vec()).collect();
+    let rows: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT t.id, t.hash, t.session FROM push_tokens t
+         JOIN account_sessions s ON s.token_hash = t.session
+         WHERE t.id = ANY($1) AND s.expires_at > now()",
+    )
+    .bind(&ids)
+    .fetch_all(&app.pool)
+    .await?;
+    let known: HashMap<Vec<u8>, (Vec<u8>, Vec<u8>)> = rows
+        .into_iter()
+        .map(|(id, hash, session)| (id, (hash, session)))
+        .collect();
+    let mut answer = WakesAnswer::default();
+    for (index, (token, wake)) in tokens.iter().zip(&w.wakes).enumerate() {
+        let id = &token[..TOKEN_ID_LEN];
+        match known.get(id) {
+            Some((hash, session)) if hash.as_slice() == Sha256::digest(token).as_slice() => {
+                app.push.wake(session.clone(), wake.kind, Some(id.to_vec()));
+            }
+            _ => answer.gone.push(index),
+        }
+    }
+    Ok(Json(answer))
+}
+
+// -- Encryption (RFC 8291, aes128gcm of RFC 8188) -------------------------------
+
+pub mod crypto {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes128Gcm, Nonce};
+    use hkdf::Hkdf;
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use sha2::Sha256;
+
+    /// The record size written in the header: one record holds a push.
+    const RECORD_SIZE: u32 = 4096;
+
+    /// Encrypts `plaintext` for the browser key `ua_public` and auth
+    /// secret `auth`, with the sender's one-use key `ephemeral` and a
+    /// random `salt`, as one aes128gcm record (RFC 8291 section 3.4).
+    pub fn encrypt(
+        ua_public: &[u8; 65],
+        auth: &[u8; 16],
+        plaintext: &[u8],
+        ephemeral: &p256::SecretKey,
+        salt: [u8; 16],
+    ) -> Result<Vec<u8>, &'static str> {
+        let ua = p256::PublicKey::from_sec1_bytes(ua_public)
+            .map_err(|_| "the browser key is no P-256 point")?;
+        let as_public = ephemeral.public_key().to_encoded_point(false);
+        let shared = p256::ecdh::diffie_hellman(ephemeral.to_nonzero_scalar(), ua.as_affine());
+        // IKM = HKDF(auth, ecdh, "WebPush: info" || 0 || ua_public || as_public, 32)
+        let mut key_info = b"WebPush: info\0".to_vec();
+        key_info.extend_from_slice(ua_public);
+        key_info.extend_from_slice(as_public.as_bytes());
+        let mut ikm = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(auth), shared.raw_secret_bytes())
+            .expand(&key_info, &mut ikm)
+            .map_err(|_| "HKDF refused the key length")?;
+        let prk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+        let mut cek = [0u8; 16];
+        let mut nonce = [0u8; 12];
+        prk.expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+            .map_err(|_| "HKDF refused the key length")?;
+        prk.expand(b"Content-Encoding: nonce\0", &mut nonce)
+            .map_err(|_| "HKDF refused the nonce length")?;
+        // The last (and only) record's padding delimiter is 2.
+        let mut padded = plaintext.to_vec();
+        padded.push(2);
+        let sealed = Aes128Gcm::new(&cek.into())
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &padded,
+                    aad: b"",
+                },
+            )
+            .map_err(|_| "AES-GCM refused the record")?;
+        let mut out = Vec::with_capacity(16 + 4 + 1 + 65 + sealed.len());
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&RECORD_SIZE.to_be_bytes());
+        out.push(65);
+        out.extend_from_slice(as_public.as_bytes());
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+
+        /// RFC 8291 Appendix A: the example's keys, salt and message give
+        /// its exact ciphertext.
+        #[test]
+        fn encrypts_rfc_8291_appendix_a() {
+            let d = |s: &str| B64.decode(s).unwrap();
+            let plaintext = d("V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24");
+            let as_private =
+                p256::SecretKey::from_slice(&d("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"))
+                    .unwrap();
+            let ua_public: [u8; 65] = d("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4").try_into().unwrap();
+            let auth: [u8; 16] = d("BTBZMqHH6r4Tts7J_aSIgg").try_into().unwrap();
+            let salt: [u8; 16] = d("DGv6ra1nlYgDCS1FRnbzlw").try_into().unwrap();
+            let body = encrypt(&ua_public, &auth, &plaintext, &as_private, salt).unwrap();
+            assert_eq!(
+                B64.encode(body),
+                "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_is_always_64_bytes() {
+        for kind in [Kind::Message, Kind::Mention, Kind::All] {
+            assert_eq!(
+                Push::payload(kind, Some(&[0xff; TOKEN_ID_LEN])).len(),
+                PAYLOAD_LEN
+            );
+            assert_eq!(Push::payload(kind, None).len(), PAYLOAD_LEN);
+        }
+    }
+}
