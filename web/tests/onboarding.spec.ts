@@ -4526,10 +4526,11 @@ test("a member reads a community from its network's copy while its server is sto
     // Said while Dave's page is closed, and kept on y; then x stops.
     await dave.close();
     const atX = () => count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control");
-    const before = atX();
+    await expect.poll(atX).not.toBe("");
+    const before = Number(atX());
     await send(alice, "said while dave was away");
     // Stored at x first (a sealed send waits for its tokens), then copied.
-    await expect.poll(atX, { timeout: 60_000 }).not.toBe(before);
+    await expect.poll(() => Number(atX()) > before, { timeout: 60_000 }).toBe(true);
     const stored = atX();
     const texts = "SELECT count(*) FROM messages m JOIN spaces s ON s.id = m.space WHERE s.replica AND NOT m.control";
     await expect.poll(() => count(y, texts), { timeout: 90_000, intervals: [2_000] }).toBe(stored);

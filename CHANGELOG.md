@@ -83,9 +83,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   hour come out of the same hourly allowance as signed-in messages, and
   pins, texts in slow-mode channels and texts with files still go signed
   in. Moderators check reports of such messages by opening the message
-  themselves. A server a community failed over from counts a sealed
-  message written to it since as possibly the reporter's, so it refuses
-  the failover, as when the reporter wrote signed in. Anyone watching the
+  themselves. A server a community failed over from refuses the failover
+  once anyone wrote a sealed message to it between the reporter's report
+  and the failover, since it can't tell who wrote it. Anyone watching the
   network can still match sends to a device's address; a VPN or Tor hides
   that.
 - **Message sizes give less away.** Every message is padded to a power
