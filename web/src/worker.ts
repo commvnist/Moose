@@ -597,7 +597,13 @@ function keyedOf(s: Space): string | null {
 function connAt(s: Space, host: string): Conn {
   const keyed = keyedOf(s);
   if (keyed === null) return connFor(host);
-  if (keyed === host) return conns.get(keyed)!;
+  if (keyed === host) {
+    // Its founding connection stops once the community is followed
+    // elsewhere; coming back to that server signs in again.
+    const c = conns.get(keyed)!;
+    if (!c.session) start(c, signingInOnlyAs(communityKeys(keyed).identity, keyed));
+    return c;
+  }
   return memberConnFor(keyed, host);
 }
 
@@ -1330,8 +1336,9 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.member) void wake(c.host, c, false);
         askForCopies(c);
         backToHub(c);
-        if (c.host === saved?.home) relayAll();
-        if (c.host === saved?.home) {
+        // The account's own work at home, done once, on its own sign-in.
+        if (c.via === null && c.host === saved?.home) relayAll();
+        if (c.via === null && c.host === saved?.home) {
           void syncInbox();
           void startDms();
         }
@@ -1920,7 +1927,7 @@ async function showFrom(where: string, k: Keeper, channel: number, id: number): 
   return messages.some((m) => m.id === id);
 }
 
-function newConn(host: string, into = conns): Conn {
+function newConn(host: string, into = conns, key = host): Conn {
   const c: Conn = {
     host,
     session: null,
@@ -1949,7 +1956,7 @@ function newConn(host: string, into = conns): Conn {
     keeping: [],
     moveSigned: null,
   };
-  into.set(host, c);
+  into.set(key, c);
   return c;
 }
 
@@ -2033,9 +2040,7 @@ function memberConnFor(community: string, host: string): Conn {
   const key = memberConnKey(community, host);
   const existing = memberConns.get(key);
   if (existing) return existing;
-  const c = newConn(host, memberConns);
-  memberConns.delete(host);
-  memberConns.set(key, c);
+  const c = newConn(host, memberConns, key);
   c.member = true;
   c.via = community;
   start(c, signingInOnlyAs(communityKeys(community).identity, host));
@@ -5306,7 +5311,7 @@ async function adopt(document: string) {
   for (const c of allConns()) {
     if (c.session && c.member) {
       // The member document and profile are made again from this one.
-      const keys = communityKeys(c.host);
+      const keys = communityKeys(c.via ?? c.host);
       c.session.set_document((JSON.parse(keys.identity) as Keys).document, Date.now());
       c.session.set_member_profile(keys.profile ?? "");
       after(c);
@@ -5315,10 +5320,17 @@ async function adopt(document: string) {
       after(c);
     }
     for (const s of c.spaces.values()) {
-      if (s.session) {
+      if (!s.session) continue;
+      const keyed = keyedOf(s);
+      if (keyed === null) {
         s.session.set_document(document, Date.now());
-        afterSpace(c, s);
+      } else {
+        // A community followed elsewhere runs on its member key there.
+        const keys = communityKeys(keyed);
+        s.session.set_document((JSON.parse(keys.identity) as Keys).document, Date.now());
+        s.session.set_member_profile(keys.profile ?? "");
       }
+      afterSpace(c, s);
     }
   }
   await persist();
@@ -5552,10 +5564,13 @@ async function takeNewKeys(change: KeptKeyChange) {
   // readable to its new device.
   const keys = new Map<string, string>();
   for (const c of allConns()) {
-    roots.set(c.host, c.screen.view?.community?.root);
+    // A connection that only signs in (for a member key, or the identity
+    // beside one) keeps no community of the server's own.
+    const own = keptOf(c) !== undefined;
+    if (own) roots.set(c.host, c.screen.view?.community?.root);
     // One whose community is followed elsewhere only signs in: that
     // session (among `spaces`) holds its keys.
-    if (c.session && !c.community) keys.set(c.host, c.session.epoch_keys());
+    if (own && c.session && !c.community) keys.set(c.host, c.session.epoch_keys());
     for (const space of c.spaces.values()) {
       roots.set(space.key, space.screen.view?.community?.root);
       if (space.session) keys.set(space.key, space.session.epoch_keys());
