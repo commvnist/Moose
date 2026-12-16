@@ -302,9 +302,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Back up before updating.** The server updates its database when it
   starts (new tables for profiles, push, moderation reports, threads,
   device locks, webhook posts and network copies of communities, and a
-  `created_at` column on sessions). Each change only adds, and 0.2.0
-  skips the ones it doesn't know, so pinning 0.2.0 again starts; anything
-  written meanwhile through the new features stays unused there.
+  `created_at` column on sessions). Each change adds tables, columns or
+  indexes, or widens a check, and 0.2.0 skips the ones it doesn't know,
+  so pinning 0.2.0 again starts; anything written meanwhile through the
+  new features stays unused there.
 - **Bots and webhooks are off** unless `COMVOIP_BOTS=true` is set in
   `/opt/comvoip/.env`. Leave them off until members' desktop and Android
   apps are on this release.
