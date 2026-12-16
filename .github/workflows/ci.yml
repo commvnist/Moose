@@ -114,7 +114,9 @@ jobs:
           docker cp "$id:/livekit-server" /tmp/livekit-server
           docker rm "$id"
       - run: cargo build --locked -p comvoip-server -p comvoip-bot
-      - run: npm run build
+      # Built with member keys, which releases leave off for now; tests
+      # of moved communities build the app as released for members' homes.
+      - run: VITE_COMVOIP_MEMBER_KEYS=1 npm run build
       - run: npm test
 
   install:

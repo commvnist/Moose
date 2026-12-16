@@ -1022,6 +1022,16 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
             (403, Some("NOT_PERMITTED")),
             "{body}"
         );
+        // A member, by identity or member key, is told why.
+        if name != "dave" {
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("makes no accounts for communities that moved to it"),
+                "{body}"
+            );
+        }
     }
 
     // A founding server whose community moved hosts no conversation for

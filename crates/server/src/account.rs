@@ -667,17 +667,18 @@ async fn admit_member(
         // Not a member by its identity: perhaps by a member key the proof
         // binds to it.
         Err(refused) if proof.member_profile.is_some() => {
-            // A member key's community that moved away says where it went;
-            // any other refusal answers as the identity's did.
-            return admit_member_key(app, proof, &signed, &document, name)
-                .await
-                .map_err(|e| {
-                    if e.error.code == ErrorCode::SpaceMoved {
-                        e
-                    } else {
-                        refused
-                    }
-                });
+            // Refused as the identity is unless the proof shows the key.
+            let Some(member_key) = shown_member_key(app, proof, &document, name) else {
+                return Err(refused);
+            };
+            // Then admitted as an identity would be: by this server's
+            // community while it is the hub, else by one hosted here, as
+            // its operator allows; a refusal says why.
+            admitting_member(app, &member_key).await?;
+            let known = KnownIdentity::first_seen(&signed).map_err(|_| Failure::malformed())?;
+            return Ok(Admitted::Member {
+                known: Box::new(known),
+            });
         }
         Err(refused) => return Err(refused),
     };
@@ -692,40 +693,33 @@ async fn admit_member(
     })
 }
 
-/// Admits the identity of `document` as the holder of a member key in this
-/// server's community: the proof's profile binds a current member key to
-/// that identity, and the member key signed the same move proof. Showing
-/// the link to this server is what becoming its home does anyway.
-async fn admit_member_key(
+/// The member key `proof` shows `document`'s identity holds: its profile
+/// binds the key to that identity, and the key signed the same move proof
+/// for `name` here. Showing the link to this server is what becoming its
+/// home does anyway. None where any of it is missing or doesn't hold.
+fn shown_member_key(
     app: &App,
     proof: &MemberProof,
-    signed: &Signed,
     document: &comvoip_core::identity::Document,
     name: &str,
-) -> Result<Admitted, Failure> {
+) -> Option<PublicKey> {
     let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
-        return Err(not_a_member());
+        return None;
     };
     let (member_key, behind) =
-        comvoip_core::member::read_profile(&decode_b64(profile)?).map_err(|_| not_a_member())?;
+        comvoip_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
     if behind.identity_key != document.identity_key {
-        return Err(not_a_member());
+        return None;
     }
     comvoip_core::account::verify_move_proof(
         &member_key,
-        &decode_b64(signature)?,
+        &decode_b64(signature).ok()?,
         &app.config.domain,
         name,
         proof.time,
     )
-    .map_err(|_| not_a_member())?;
-    // Admitted as the identity would be: by this server's community while
-    // it is the hub, else by one hosted here, as its operator allows.
-    admitting_member(app, &member_key).await?;
-    let known = KnownIdentity::first_seen(signed).map_err(|_| Failure::malformed())?;
-    Ok(Admitted::Member {
-        known: Box::new(known),
-    })
+    .ok()?;
+    Some(member_key)
 }
 
 /// The communities other than its own whose hub this server is: it shows

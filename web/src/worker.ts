@@ -1908,7 +1908,10 @@ function newConn(host: string, into = conns): Conn {
 /// A connection to `host`, started from its saved state. One already
 /// open for conversations there takes the community's session instead.
 function open(host: string): Conn {
-  const keys = communityKeys(host);
+  const kept = saved!.servers[host];
+  // A community followed at another server (`kept.at`) is reached as the
+  // account there, member key or not: see `stayingForMemberKey`.
+  const keys = kept.at ? { identity: saved!.identity, profile: null } : communityKeys(host);
   let c = conns.get(host);
   if (c && keys.profile !== null && !c.member) {
     // Conversations there keep the identity's connection; the community
@@ -1922,8 +1925,7 @@ function open(host: string): Conn {
   c.member = keys.profile !== null;
   c.session?.free();
   c.session = null;
-  const kept = saved!.servers[host];
-  if (kept.at && !c.member) {
+  if (kept.at) {
     hostCommunity(c, kept.at, kept.snapshot ? restore(kept.snapshot, kept.at.host) : null, kept.intent);
     return c;
   }
@@ -1944,6 +1946,12 @@ function open(host: string): Conn {
 /// takes them (decision record 0006; off in a build with
 /// `VITE_COMVOIP_SEALED=0`).
 const SEALED_SENDING = import.meta.env.VITE_COMVOIP_SEALED !== "0";
+
+/// A community joined away from home gets a member key of its own (decision
+/// record 0006): off unless built with `VITE_COMVOIP_MEMBER_KEYS=1` until
+/// a member key can follow its community to another server. Keys already
+/// made are used either way.
+const MEMBER_KEYS = import.meta.env.VITE_COMVOIP_MEMBER_KEYS === "1";
 
 function start(c: Conn, session: Session, fromSnapshot = false) {
   c.session = session;
@@ -2165,14 +2173,14 @@ function stopCommunity(c: Conn) {
 }
 
 /// Whether `c`'s community knows this account by a member key. Such a
-/// community stays where it is when its log names another hub: that hub
-/// would be reached signed in with the account, showing the server who the
-/// member is (decision record 0006), so following it waits for a release
-/// that signs in there with the member key.
+/// community stays at its founding server when its log names another hub,
+/// and isn't read from a copy: another server is reached only signed in
+/// with the account, which would show it who the member is (decision
+/// record 0006, "Member keys and moved communities").
 function stayingForMemberKey(c: Conn): boolean {
-  if (!c.member && communityKeys(c.host).profile === null) return false;
+  if (!c.member) return false;
   c.screen.notice =
-    "This community moved to another server. This version of the app stays where it was rather than show that server who you are; update it to follow the community there.";
+    "This community moved to another server. This app doesn't follow it there yet, so that server doesn't learn who you are: what's said there after the move won't show here, and you can't post.";
   push();
   return true;
 }
@@ -4257,7 +4265,8 @@ function readReplicasLater(c: Conn) {
 function readCommunityFromCopy(c: Conn) {
   const engine = c.session;
   const community = c.screen.view?.community;
-  if (!FAILOVER || !engine || c.community || !c.screen.view?.member || !community || !saved?.servers[c.host]) return;
+  if (!FAILOVER || !engine || c.community || c.member || !c.screen.view?.member || !community || !saved?.servers[c.host])
+    return;
   if (!community.replicaServers.some((d) => d !== serverName(c.host))) return;
   c.session = null;
   hostCommunity(c, { host: c.host, space: "0" }, null, null, engine);
@@ -5044,7 +5053,7 @@ async function vaultOnce(item: VaultList): Promise<boolean> {
       // there is no member's.
       for (const c of [...conns.values()]) {
         const kept = saved.servers[c.host];
-        if (!c.member && kept && memberOf(c.host)) {
+        if (!c.member && kept && !kept.at && memberOf(c.host)) {
           kept.snapshot = null;
           open(c.host);
         }
@@ -6931,7 +6940,7 @@ async function serve(request: Request): Promise<unknown> {
       // Away from home, the community gets a member key of its own, once
       // the vault holds it for this account's other devices (a community
       // hosted at a server it didn't found joins with the identity).
-      if (!hosted && host !== saved.home && intent.root) await makeMemberKey(intent.root);
+      if (MEMBER_KEYS && !hosted && host !== saved.home && intent.root) await makeMemberKey(intent.root);
       saved.servers[key] = hosted?.[1] ?? {
         snapshot: null,
         intent: JSON.stringify(intent),
