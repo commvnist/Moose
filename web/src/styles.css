@@ -412,6 +412,20 @@ textarea:focus-visible {
   background: var(--success);
 }
 
+/* The dark theme's fills are light: white on them would fall short of
+   4.5:1, so their text is dark, as on the leave and accept buttons. */
+@media (prefers-color-scheme: dark) {
+  button.primary,
+  .server:hover:not(:disabled),
+  .server.active {
+    color: #16161b;
+  }
+
+  .server.add:hover:not(:disabled) {
+    color: #10241a;
+  }
+}
+
 .server.add::before {
   display: none;
 }

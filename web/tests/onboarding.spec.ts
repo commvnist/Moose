@@ -106,23 +106,31 @@ async function send(page: Page, text: string) {
 /// check is soft, so the test goes on to the screens after it and each
 /// one's failures are reported.
 async function screen(page: Page, name: string) {
-  // A fade still running (a message's time appearing on focus, say) is
-  // checked as it ends, not part way. One that loops (a ring) never ends.
-  await page.evaluate(() =>
-    Promise.all(
-      document
-        .getAnimations()
-        .filter((a) => a.effect?.getComputedTiming().endTime !== Infinity)
-        .map((a) => a.finished.catch(() => undefined)),
-    ),
-  );
   const dir = process.env.E2E_SHOTS;
-  if (dir) await page.screenshot({ path: `${dir}/${name}.png` });
-  const { violations } = await new AxeBuilder({ page })
-    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-    .analyze();
-  const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
-  expect.soft(found, `accessibility of ${name}`).toEqual([]);
+  // Checked in the light theme and the dark one: each has its own colours.
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    // A fade still running (a message's time appearing on focus, or a
+    // colour changing with the theme) is checked as it ends, not part way.
+    // One that loops (a ring) never ends.
+    // Two frames first, so a change of theme has started its transitions.
+    await page.evaluate(async () => {
+      for (let i = 0; i < 2; i++) await new Promise((done) => requestAnimationFrame(done));
+      await Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().endTime !== Infinity)
+          .map((a) => a.finished.catch(() => undefined)),
+      );
+    });
+    if (dir) await page.screenshot({ path: `${dir}/${name}${colorScheme === "dark" ? "-dark" : ""}.png` });
+    const { violations } = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .analyze();
+    const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
+    expect.soft(found, `accessibility of ${name} (${colorScheme})`).toEqual([]);
+  }
+  await page.emulateMedia({ colorScheme: null });
 }
 
 /// Keeps a message with `text` on `page`'s device as an app that knows
