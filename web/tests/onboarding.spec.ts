@@ -4257,7 +4257,7 @@ test("a community moves to a server keeping its copy, its members follow it, and
   // The app as built to write a community's copies and moves.
   const dist = `${tmpdir()}/comvoip_e2e_dist_community_copies`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1", VITE_COMVOIP_MEMBER_KEYS: "0" },
+    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
   });
   // Alice's server keeps a network with the other one, whose operator
@@ -4412,7 +4412,7 @@ test("a member reads a community from its network's copy while its server is sto
   // copies and follows moves.
   const dist = `${tmpdir()}/comvoip_e2e_dist_community_reads`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1", VITE_COMVOIP_MEMBER_KEYS: "0" },
+    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
   });
   // Alice's server x keeps a network with y; Dave and Erin's home z is
@@ -4432,7 +4432,7 @@ test("a member reads a community from its network's copy while its server is sto
       .toString()
       .trim();
     servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_WEB_DIR: dist, COMVOIP_NETWORK: invite }));
-    servers.push(await startServer(z.db, z.domain, z.port, { ...peers, COMVOIP_WEB_DIR: releasedApp(z.domain) }));
+    servers.push(await startServer(z.db, z.domain, z.port, peers));
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
       .toEqual({ servers: [y.domain] });
@@ -4597,6 +4597,13 @@ test("a member reads a community from its network's copy while its server is sto
     await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
     await rail(tablet).getByRole("button", { name: "Lantern club" }).click({ timeout: 60_000 });
     await expect(log(tablet).getByText("after the move")).toBeVisible({ timeout: 60_000 });
+    // Dave and Erin, at home on z, take part in Lantern club under member
+    // keys: neither y, which they read it from and followed it to, nor x
+    // ever saw their accounts.
+    for (const s of [x, y]) {
+      expect(count(s, "SELECT count(*) FROM identities WHERE address LIKE 'dave@%' OR address LIKE 'erin@%'")).toBe("0");
+    }
+    expect(Number(count(y, "SELECT count(*) FROM identities WHERE address LIKE 'm-%@member.invalid'"))).toBeGreaterThanOrEqual(2);
 
     // Alice's app still signs in at x, her home, for what it hosts there
     // besides the community; refused that sign-in, it says so.
@@ -4619,7 +4626,7 @@ test("an admin's app fails a community over to its network's copy while its serv
   // Every app as built to write a community's copies and failovers.
   const dist = `${tmpdir()}/comvoip_e2e_dist_community_failover`;
   execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1", VITE_COMVOIP_MEMBER_KEYS: "0" },
+    env: { ...process.env, VITE_COMVOIP_COMMUNITY_COPIES: "1" },
     stdio: "ignore",
   });
   // Alice's server x keeps a network with y; Dave's home z is outside it.
@@ -4641,7 +4648,7 @@ test("an admin's app fails a community over to its network's copy while its serv
       .toString()
       .trim();
     servers.push(await startServer(y.db, y.domain, y.port, { ...peers, COMVOIP_NETWORK: invite }));
-    servers.push(await startServer(z.db, z.domain, z.port, { ...peers, COMVOIP_WEB_DIR: releasedApp(z.domain) }));
+    servers.push(await startServer(z.db, z.domain, z.port, peers));
     await expect
       .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
       .toEqual({ servers: [y.domain] });
@@ -4780,6 +4787,9 @@ test("an admin's app fails a community over to its network's copy while its serv
       await expect(log(dave).getByText(/^back at x/).first()).toBeVisible({ timeout: 10_000 });
     }).toPass({ timeout: 180_000 });
     expect(Number(count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control"))).toBeGreaterThan(2);
+    // Dave, at home on z, takes part under a member key: neither x nor y,
+    // which he followed the community to and back from, saw his account.
+    for (const s of [x, y]) expect(count(s, "SELECT count(*) FROM identities WHERE address LIKE 'dave@%'")).toBe("0");
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
@@ -4920,19 +4930,6 @@ test("a member whose home keeps no copy reads a conversation from its server's n
     for (const server of servers) await stop(server);
   }
 });
-
-/// The app as released, built into a folder named for `name`: it makes no
-/// member keys, which the build the browser tests serve otherwise makes
-/// (`VITE_COMVOIP_MEMBER_KEYS=1`), since a community known by one can't
-/// follow a move yet.
-function releasedApp(name: string): string {
-  const dist = `${tmpdir()}/comvoip_e2e_dist_released_${name}`;
-  execFileSync("npx", ["vite", "build", "--outDir", dist, "--emptyOutDir"], {
-    env: { ...process.env, VITE_COMVOIP_MEMBER_KEYS: "0" },
-    stdio: "ignore",
-  });
-  return dist;
-}
 
 /// Prepended to the engine worker's script: its WebSockets to each of
 /// `ports`' domains, named without a port, go to that domain's port.

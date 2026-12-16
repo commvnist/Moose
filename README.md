@@ -177,7 +177,7 @@ cargo build --locked -p comvoip-server
 cd web
 npm ci --ignore-scripts
 npx playwright install --with-deps chromium
-VITE_COMVOIP_MEMBER_KEYS=1 npm run build   # the tests expect member keys, which releases leave off
+npm run build
 COMVOIP_TEST_DATABASE_URL=postgres://… COMVOIP_TEST_LIVEKIT=/tmp/livekit-server npm test
 ```
 
