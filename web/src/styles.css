@@ -666,7 +666,9 @@ textarea:focus-visible {
   border-bottom: 1px solid var(--line);
 }
 
-.banner.recovery p {
+/* The text takes the room beside the buttons, which wrap under it only
+   when the banner is narrow. */
+.banner > p {
   flex: 1 1 260px;
 }
 
@@ -1501,6 +1503,11 @@ label.toggle span {
   padding-top: 0.8rem;
 }
 
+/* Kick and End timeout as wide as their words, like Time out and Ban. */
+.moderation > button {
+  align-self: flex-start;
+}
+
 .audit li {
   display: flex;
   gap: 0.35rem;
@@ -1533,6 +1540,13 @@ label.toggle span {
 .channel-row .channel {
   flex: 1;
   min-width: 0;
+}
+
+/* A voice channel lists who is in it below its name; its gear stays
+   beside the name, not halfway down the list. */
+.channel-row .voice-channel + .edit {
+  align-self: flex-start;
+  margin-top: 0.4rem;
 }
 
 .channel-row .edit,
@@ -2146,11 +2160,11 @@ label.inline {
   white-space: nowrap;
 }
 
+/* After the header's lock, which already holds the controls to the right. */
 .call-start {
   display: inline-flex;
   align-items: center;
   gap: 0.6rem;
-  margin-left: auto;
 }
 
 .call-start button {
@@ -2488,9 +2502,15 @@ label.inline {
   z-index: 50;
 }
 
-/* An empty live region stays in the page, so its text is announced, but takes no room. */
+/* An empty status stays in place to announce what comes, but takes no
+   room: as a flex item it would add a gap before the text. */
 .banner p[role="status"]:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   margin: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
 }
 
 /* Verifying contacts */
