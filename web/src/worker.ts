@@ -351,7 +351,7 @@ function homeLock(): Remote {
       }
       if (response.status === 403) {
         const body = (await response.json().catch(() => ({}))) as { tries_left?: number };
-        throw new RemoteWrong(body.tries_left ?? 0);
+        throw new RemoteWrong(typeof body.tries_left === "number" ? body.tries_left : null);
       }
       if (response.status === 404) {
         // Only the home's own answer means the share is gone; any other
@@ -1736,14 +1736,15 @@ async function search(where: string, k: Keeper | null | undefined, query: string
   const shown = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
   const channels = shown.map((c) => c.id);
   if (!place || channels.length === 0) return { hits: [], capped: false, partial: false };
-  const found = await history.search([{ ...place, channels }], query, SEARCH_LIMIT);
   // What automod hides is found only by those who may show it.
   const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
   const session = k?.session;
-  return {
-    ...found,
-    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
-  };
+  return history.search(
+    [{ ...place, channels }],
+    query,
+    SEARCH_LIMIT,
+    (h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text),
+  );
 }
 
 /// Shows the kept messages of `channel` from message `id` to those shown,
@@ -2280,12 +2281,13 @@ function notifySettings(): SavedNotify | null {
 /// Asks the page to show a notification for message `m` at `place`, when
 /// notifications are on, the message is new and from someone else, and
 /// the place's level asks for it: every message of a conversation, and in
-/// a community every message or only those that mention this member. The
-/// page shows it only while it isn't looked at.
+/// a community every message or only those that mention this member. A
+/// message automod holds back notifies no one: it shows hidden. The page
+/// shows it only while it isn't looked at.
 function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
   const notify = saved?.notify;
   const view = k.screen.view;
-  if (!notify?.on || !view || m.sender === view.me) return;
+  if (!notify?.on || !view || m.sender === view.me || m.held) return;
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = conversation ? "all" : (notify.levels[place] ?? "mentions");
   if (level === "none") return;

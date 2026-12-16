@@ -6,6 +6,39 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Profile and settings layout on computers.** Profile pictures, member
+  cards and the Settings dialog's voice section were laid out as meant
+  only on touch screens; they now are everywhere.
+- **Dark theme contrast.** Text on the dark theme's light buttons (the
+  main button of each form or banner, and the server you're in) is dark,
+  so it reads at the contrast it should; it was white and faint.
+- **No chime while deafened.** Messages arriving while you're deafened in
+  a call no longer play their sound.
+- **Hidden messages don't notify with their text.** A message automod
+  hides no longer brings up a notification while the app runs. With the
+  app closed it can still bring the usual push ("New message" or "You
+  were mentioned"), which holds no text.
+- **Search finds as many as it says.** Messages automod hides from you no
+  longer take places among a search's 50 results.
+- **The last wrong PIN says so.** With remote wipe on, the last wrong try
+  goes straight to the screen saying the device's data can't be opened,
+  instead of "0 tries left".
+- **A failed call no longer ends the next one.** A call that failed to
+  start after another was joined meanwhile no longer ends that other call.
+- **Tidier screens.** Banners keep their buttons beside their text where
+  there is room; a thread names its day once; a conversation's controls
+  sit together on the right; a forum's post title comes first in its
+  composer; a voice channel's settings button stays beside its name; the
+  desktop app's start page shows the current logo and colours, and its
+  screen picker the app's own accent.
+
+### Added
+
+- `comvoipd help` lists the server's commands, and `comvoipd version`
+  prints its version.
+
 ## [0.3.0] - 2026-12-16
 
 ### Changed

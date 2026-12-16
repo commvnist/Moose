@@ -1339,6 +1339,12 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
 
 // -- Servers ------------------------------------------------------------------
 
+/// The chime of a message arriving, unless this device is deafened in a
+/// call: deafened hears nothing.
+function chime() {
+  if (!calls.snapshot().call?.deafened) play("messageIn");
+}
+
 /// How recent a message must be to chime: older ones arriving are history
 /// being caught up on, not news.
 const FRESH_SECONDS = 60;
@@ -1352,7 +1358,7 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
   useEffect(() => {
     const before = newest.current;
     const now = new Map<number, number>();
-    let chime = false;
+    let arrived = false;
     for (const [key, list] of Object.entries(messages)) {
       const m = list.at(-1);
       if (!m) continue;
@@ -1360,10 +1366,10 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
       now.set(channel, m.id);
       if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit) continue;
       if (Date.now() / 1000 - m.serverTime > FRESH_SECONDS) continue;
-      if (channel !== shown || document.hidden || !document.hasFocus()) chime = true;
+      if (channel !== shown || document.hidden || !document.hasFocus()) arrived = true;
     }
     newest.current = now;
-    if (chime) play("messageIn");
+    if (arrived) chime();
   }, [messages, me, shown]);
 }
 
@@ -1397,7 +1403,7 @@ function useUnreadSound(screen: Screen) {
   const marked = (screen.servers.filter((s) => s.unread).length) + (screen.home?.conversations.filter((c) => c.unread).length ?? 0);
   const before = useRef(marked);
   useEffect(() => {
-    if (marked > before.current) play("messageIn");
+    if (marked > before.current) chime();
     before.current = marked;
   }, [marked]);
 }
@@ -3994,6 +4000,7 @@ function Conversation({
             </div>
             <MessageList
               messages={replies}
+              after={root.serverTime}
               members={members}
               webhooks={webhooks}
               roles={roleById}
@@ -4122,6 +4129,17 @@ function Conversation({
         onDragOver={onDragOver}
         onDrop={onDrop}
       >
+        {/* A post's title first, on a line of its own above the rest. */}
+        {forum && maySend && (
+          <input
+            className="post-title"
+            value={postTitle}
+            onChange={(e) => setPostTitle(e.target.value)}
+            placeholder="Post title"
+            aria-label="Post title"
+            maxLength={MAX_TITLE}
+          />
+        )}
         {mayAttach && (
           <>
             <button
@@ -4162,16 +4180,6 @@ function Conversation({
               </li>
             ))}
           </ul>
-        )}
-        {forum && maySend && (
-          <input
-            className="post-title"
-            value={postTitle}
-            onChange={(e) => setPostTitle(e.target.value)}
-            placeholder="Post title"
-            aria-label="Post title"
-            maxLength={MAX_TITLE}
-          />
         )}
         {maySend && (
           <div className="picker-anchor">
@@ -4558,6 +4566,7 @@ const MessageList = memo(function MessageList({
   me,
   maySend,
   actions,
+  after,
 }: {
   messages: Shown[];
   members: Map<string, Member>;
@@ -4582,6 +4591,10 @@ const MessageList = memo(function MessageList({
   me: string | undefined;
   maySend: boolean;
   actions: RowActions;
+  /// The server time of a message shown just above the list (a thread's
+  /// root above its replies): the first row names its day only when
+  /// that is another day.
+  after?: number;
 }) {
   // Rows compare it, so a time shown without its date gains one at midnight.
   const today = new Date().toDateString();
@@ -4589,12 +4602,14 @@ const MessageList = memo(function MessageList({
   return messages.map((m, i) => {
     const message = m.message;
     const previous = messages[i - 1]?.message;
-    const newDay = !previous || !sameDay(previous.serverTime, message.serverTime);
+    const before = previous?.serverTime ?? after;
+    const newDay = before === undefined || !sameDay(before, message.serverTime);
     const sender = members.get(message.sender);
     const webhook = message.webhook != null ? webhooks.find((w) => w.id === message.webhook) : undefined;
     const commandBot = message.commandFor ? members.get(message.commandFor) : undefined;
     // A reply shows what it answers, so it starts a group of its own.
     const grouped =
+      previous !== undefined &&
       !newDay &&
       m.replied === undefined &&
       previous.sender === message.sender &&

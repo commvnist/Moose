@@ -106,23 +106,31 @@ async function send(page: Page, text: string) {
 /// check is soft, so the test goes on to the screens after it and each
 /// one's failures are reported.
 async function screen(page: Page, name: string) {
-  // A fade still running (a message's time appearing on focus, say) is
-  // checked as it ends, not part way. One that loops (a ring) never ends.
-  await page.evaluate(() =>
-    Promise.all(
-      document
-        .getAnimations()
-        .filter((a) => a.effect?.getComputedTiming().endTime !== Infinity)
-        .map((a) => a.finished.catch(() => undefined)),
-    ),
-  );
   const dir = process.env.E2E_SHOTS;
-  if (dir) await page.screenshot({ path: `${dir}/${name}.png` });
-  const { violations } = await new AxeBuilder({ page })
-    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-    .analyze();
-  const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
-  expect.soft(found, `accessibility of ${name}`).toEqual([]);
+  // Checked in the light theme and the dark one: each has its own colours.
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    // A fade still running (a message's time appearing on focus, or a
+    // colour changing with the theme) is checked as it ends, not part way.
+    // One that loops (a ring) never ends.
+    // Two frames first, so a change of theme has started its transitions.
+    await page.evaluate(async () => {
+      for (let i = 0; i < 2; i++) await new Promise((done) => requestAnimationFrame(done));
+      await Promise.all(
+        document
+          .getAnimations()
+          .filter((a) => a.effect?.getComputedTiming().endTime !== Infinity)
+          .map((a) => a.finished.catch(() => undefined)),
+      );
+    });
+    if (dir) await page.screenshot({ path: `${dir}/${name}${colorScheme === "dark" ? "-dark" : ""}.png` });
+    const { violations } = await new AxeBuilder({ page })
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+      .analyze();
+    const found = violations.map((v) => `${v.id}: ${v.help} at ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
+    expect.soft(found, `accessibility of ${name} (${colorScheme})`).toEqual([]);
+  }
+  await page.emulateMedia({ colorScheme: null });
 }
 
 /// Keeps a message with `text` on `page`'s device as an app that knows
@@ -6124,8 +6132,9 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     expect(asked.length).toBe(before);
     await expect.poll(shares, { timeout: 30_000 }).toBe(0);
 
-    // On again, then the home drops the share (as when the device is
-    // removed): the right PIN opens nothing, and erasing is the way on.
+    // On again, then the home drops the share (after too many wrong tries,
+    // or as when the device is removed): the right PIN opens nothing, and
+    // erasing is the way on.
     await openSettings();
     await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
     await settings.getByLabel("Current PIN or passphrase").fill("246810");
@@ -6142,7 +6151,15 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     await tryPin("246810");
     await opened();
     await expect.poll(shares, { timeout: 30_000 }).toBe(1);
-    execFileSync("psql", [databaseUrl(db), "-qc", "DELETE FROM device_locks"]);
+    // The last wrong try the home allows deletes its share: the app says
+    // so at once, rather than counting "0 tries left".
+    execFileSync("psql", [databaseUrl(db), "-qc", "UPDATE device_locks SET failures = 9"]);
+    await locked();
+    await tryPin("111111");
+    await expect(page.getByRole("heading", { name: "This device's data can't be opened" })).toBeVisible({
+      timeout: 30_000,
+    });
+    expect(shares()).toBe(0);
     await locked();
     await tryPin("246810");
     await expect(page.getByRole("heading", { name: "This device's data can't be opened" })).toBeVisible({

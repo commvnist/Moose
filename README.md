@@ -16,16 +16,29 @@ and Caddy (for HTTPS).
 - **One account, many servers.** Your account lives on a home server. Join
   communities on other servers from an invite link with the same account;
   your list of servers is saved and appears on every device you sign in on.
-- **Communities.** Text and voice channels, categories that group them,
-  roles, per-channel permissions by role and member, and a member list
-  grouped by role that shows who is online.
+- **Communities.** Text and voice channels, forum channels, categories
+  that group them, roles, per-channel permissions by role and member, and
+  a member list grouped by role that shows who is online.
+- **Messages.** Replies, reactions and edits; formatting (bold, italic,
+  spoilers, code, quotes, lists); custom emoji; @mentions of members and
+  roles; pinned messages and threads; link previews made by the sender's
+  desktop app, so readers never fetch the link. Search finds messages on
+  your own device, from an encrypted index the server never sees.
+- **Notifications.** Unread and mention badges, and notifications for
+  direct messages, groups and mentions, also with the app closed: the
+  push that wakes it carries no message.
 - **Moderation.** Invite links with an optional expiry and use limit, kick,
   ban, timeout, deleting others' messages, and an audit log. Automod rules
   and slow mode, verification levels for new members, and reports to
   moderators, all without the server reading messages.
+- **Bots and webhooks.** Bots are members with keys of their own, so they
+  read and post encrypted messages only in the channels they are granted;
+  other services post into a channel by webhook, and a member's app or a
+  bot encrypts each post. See [docs/bots.md](docs/bots.md).
 - **Friends.** Add a friend on any server by their address
   (`name@chat.example`), then message them and call them. Group
-  conversations hold up to 10 people.
+  conversations hold up to 10 people. Verify a contact by a safety number
+  you both see the same.
 - **Calls.** Voice and camera calls in voice channels and in conversations,
   with a ring for people not yet in the call. Share your screen, with its
   sound where the system allows, from the website and the desktop app.
@@ -45,6 +58,14 @@ and Caddy (for HTTPS).
   device, change your account's keys with your recovery key, replace the
   recovery key itself, and move your account to another server you belong
   to.
+- **Device lock.** Lock what a device keeps with a PIN or a passkey.
+  With remote wipe on, the device also needs your home server to unlock,
+  so removing it from your account, or 10 wrong tries, leaves its data
+  unopenable.
+- **Servers that back each other up.** Servers can form a network that
+  keeps encrypted copies of conversations, so members read them while
+  their server is down, and a conversation whose server is gone carries
+  on at another server of the network.
 - **Offline start.** The web app opens with no network from its saved state.
 
 ## Install a server

@@ -354,7 +354,8 @@ export interface Remote {
 
 /// The home counted a wrong proof: `triesLeft` remain.
 export class RemoteWrong extends Error {
-  constructor(public triesLeft: number) {
+  /// `triesLeft` is the home's count, or null when its answer gave none.
+  constructor(public triesLeft: number | null) {
     super("That isn't right.");
   }
 }
@@ -699,9 +700,10 @@ export class Store {
         ({ share, failures } = await remote.open(this.lock.server.id, await authOf(proof.secret)));
       } catch (error) {
         if (!(error instanceof RemoteWrong)) throw error;
-        throw new WrongUnlock(
-          error.triesLeft <= 5 ? `${wrong} ${error.triesLeft} ${error.triesLeft === 1 ? "try" : "tries"} left.` : wrong,
-        );
+        const left = error.triesLeft;
+        // The last wrong try: the home has deleted its share.
+        if (left === 0) throw new LockGone();
+        throw new WrongUnlock(left !== null && left <= 5 ? `${wrong} ${left} ${left === 1 ? "try" : "tries"} left.` : wrong);
       }
     }
     try {
@@ -1201,10 +1203,10 @@ export class History {
     }
   }
 
-  /// The kept messages of `places` that hold every word of `query`, as
-  /// `SearchIndex.search` says.
-  search(places: SearchPlace[], query: string, limit: number): Promise<SearchResult> {
-    return this.index.search(places, query, limit);
+  /// The kept messages of `places` that hold every word of `query` and
+  /// that `shows`, as `SearchIndex.search` says.
+  search(places: SearchPlace[], query: string, limit: number, shows: (hit: SearchHit) => boolean): Promise<SearchResult> {
+    return this.index.search(places, query, limit, shows);
   }
 
   /// Seals every kept message again under `key` (from `previous`), for
@@ -1761,10 +1763,15 @@ class SearchIndex {
   }
 
   /// The kept messages of `places`' channels holding a word that begins
-  /// with each word of `query`, newest first, at most `limit`. Messages
-  /// kept of other channels (deleted, or no longer viewable) are never
-  /// opened.
-  async search(places: SearchPlace[], query: string, limit: number): Promise<SearchResult> {
+  /// with each word of `query` that `shows`, newest first, at most
+  /// `limit`. Messages kept of other channels (deleted, or no longer
+  /// viewable) are never opened.
+  async search(
+    places: SearchPlace[],
+    query: string,
+    limit: number,
+    shows: (hit: SearchHit) => boolean,
+  ): Promise<SearchResult> {
     const wanted = terms(query);
     const progress = await this.progress();
     const partial = !progress?.done;
@@ -1789,7 +1796,7 @@ class SearchIndex {
       const range = IDBKeyRange.bound([where, root, channel, start], [where, root, channel, c.next ?? Infinity], false, c.next !== null);
       for (const m of await openRows(this.key, await readAll<Row>(this.history, MESSAGES, range))) {
         if (!matches(wanted, messageWords(m))) continue;
-        hits.push({
+        const hit: SearchHit = {
           where,
           channel: m.channel,
           id: m.id,
@@ -1799,7 +1806,8 @@ class SearchIndex {
           title: m.title ?? "",
           files: m.attachments.map((a) => a.name),
           ...(m.webhook != null ? { webhook: m.webhook } : {}),
-        });
+        };
+        if (shows(hit)) hits.push(hit);
       }
       hits.sort((a, b) => b.serverTime - a.serverTime || b.id - a.id);
     }
