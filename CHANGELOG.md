@@ -60,20 +60,20 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   the key from the next release. Communities founded before this change
   get a key the next time their owner opens them; names written before
   stay readable to the server.
-- **Member keys, built and off for now.** Apps built with
-  `VITE_COMVOIP_MEMBER_KEYS=1` join a community on a server other than
-  your home under a member key made for it alone, kept with your account
-  so all your devices use it: that server sees the member key and its
-  devices, never your account, name or address. Other members see who you
-  are from a profile your messages carry, sealed under the names key;
-  until your first message they see "Member" and the start of the key.
+- **Communities away from home don't learn who you are.** Joining a
+  community on a server other than your home makes a member key for it
+  alone, kept with your account so all your devices use it: that server
+  sees the member key and its devices, never your account, name or
+  address. Other members see who you are from a profile your messages
+  carry, sealed under the names key; until your first message they see
+  "Member" and the start of the key. The key goes with the community
+  when it moves to another server or is read from a copy, and a
+  community joined at a server that took it in gets one too.
   Conversations on that server keep a separate connection under your
   account. Moving home to such a server works by showing the link there,
   and changing your keys with your recovery key replaces your member keys
-  too. They are off by default because a community known by a member key
-  can't yet follow a move to another server or be read from a copy: it
-  stays at its old server, saying so, where nothing new shows or can be
-  sent.
+  too. Communities joined before this change, and your own home's, keep
+  using your account.
 - **Servers don't learn who sent a community message.** Texts in
   community channels go without signing in, paid for with anonymous
   tokens the app fetches each hour for every channel it may send in, so
@@ -82,7 +82,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   earlier tokens worthless at once, tokens beyond a few free ones each
   hour come out of the same hourly allowance as signed-in messages, and
   pins, texts in slow-mode channels and texts with files still go signed
-  in. Moderators check reports of such messages by opening the message
+  in, as do texts in a community that moved to another server, there
+  under its member key where you have one. Moderators check reports of
+  such messages by opening the message
   themselves. A server a community failed over from refuses the failover
   once anyone wrote a sealed message to it between the reporter's report
   and the failover, since it can't tell who wrote it. Anyone watching the
