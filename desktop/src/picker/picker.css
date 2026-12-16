@@ -2,7 +2,8 @@
   color-scheme: light dark;
   font: 14px/1.4 system-ui, sans-serif;
   --line: color-mix(in srgb, currentColor 18%, transparent);
-  --accent: #5865f2;
+  /* The web app's accent (styles.css). */
+  --accent: #5b5bd6;
 }
 
 body {
@@ -112,4 +113,15 @@ footer button.primary {
 footer button:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #8080f0;
+  }
+
+  /* White falls short of 4.5:1 on the dark theme's accent. */
+  footer button.primary {
+    color: #16161b;
+  }
 }

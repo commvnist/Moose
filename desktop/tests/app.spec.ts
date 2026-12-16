@@ -104,7 +104,7 @@ test.describe.serial("the desktop app", () => {
     await expect(page.getByRole("heading", { name: "Welcome to ComVOIP" })).toBeVisible();
     await page.getByLabel("Invite or setup link").fill("chat.example");
     await page.getByRole("button", { name: "Continue" }).click();
-    await expect(page.getByRole("alert")).toContainText("isn't an invite link");
+    await expect(page.getByRole("alert")).toContainText("isn't an invite or setup link");
 
     await page.getByLabel("Invite or setup link").fill(setupLink());
     await page.getByRole("button", { name: "Continue" }).click();
