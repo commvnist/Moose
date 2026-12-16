@@ -245,7 +245,9 @@ impl Calls {
     /// `via` is the server the device would rather use (empty from an app
     /// that can't take a ticket); it counts only for the first device to
     /// join, only with federated calls on, and only in a conversation one
-    /// of whose members has it for a home (else this server is named).
+    /// of whose members has it for a home, or whose log names it among the
+    /// servers keeping copies while it shares a network with this server
+    /// (else this server is named).
     #[allow(clippy::too_many_arguments)]
     pub async fn join(
         &self,
@@ -264,13 +266,19 @@ impl Calls {
                 .map(Admission::Token);
         }
         // Only a conversation's call goes elsewhere, and only to one of its
-        // members' homes: any other server a member names would be sent
-        // every later caller's address and identity.
+        // members' homes or a network peer its members named to keep
+        // copies: any other server a member names would be sent every
+        // later caller's address and identity.
         let wanted = match via {
             "" => None,
             via => {
                 let host = Host::parse(via).map_err(|_| ApiError::malformed())?;
-                (host != app.config.domain && community.is_member_home(&host).await).then_some(host)
+                let entitled = host != app.config.domain
+                    && (community.is_member_home(&host).await
+                        || (community.names_keeper(&host).await
+                            && app.network.shares(app, &host).await
+                                == crate::network::Shared::Yes));
+                entitled.then_some(host)
             }
         };
         // Checked before a server is named, so one not entitled names none.

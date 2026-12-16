@@ -11,9 +11,17 @@
   </head>
   <body>
     <main>
+      <!-- The app's logo, as web/public/favicon.svg draws it. -->
       <svg viewBox="0 0 48 48" width="48" height="48" aria-hidden="true">
-        <rect x="2" y="2" width="44" height="44" rx="14" class="logo-bg" />
-        <path d="M14 18h20a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4H22l-6 5v-5h-2a4 4 0 0 1-4-4v-8a4 4 0 0 1 4-4z" class="logo-fg" />
+        <defs>
+          <linearGradient id="logo" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#6d6ae8" />
+            <stop offset="1" stop-color="#4f4fcf" />
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="44" height="44" rx="14" fill="url(#logo)" />
+        <path d="M15 13h18a5 5 0 0 1 5 5v9a5 5 0 0 1-5 5H23l-7 5.5V32h-1a5 5 0 0 1-5-5v-9a5 5 0 0 1 5-5z" fill="#fff" />
+        <path d="M18 22.5v2M22 19.5v8M26 18v11M30 21v5" fill="none" stroke="#4f4fcf" stroke-width="2.2" stroke-linecap="round" />
       </svg>
       <h1>Welcome to ComVOIP</h1>
       <p class="muted">Paste the invite link someone sent you, or the setup link of your own server.</p>

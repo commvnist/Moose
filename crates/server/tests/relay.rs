@@ -421,7 +421,7 @@ async fn a_hub_takes_from_a_home_only_its_members_fresh_signed_requests() {
     let head_request = pb::ClientFrame {
         request_id: 1,
         space,
-        request: Some(Request::GetHead(pb::GetHead {})),
+        request: Some(Request::GetHead(pb::GetHead::default())),
     };
     let request = hub_request(bob, A, space, head_request, now());
     let taken = post_relayed(b, space, "submit", request.clone(), bob_document.clone()).await;

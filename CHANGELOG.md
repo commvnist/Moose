@@ -6,8 +6,152 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Profile and settings layout on computers.** Profile pictures, member
+  cards and the Settings dialog's voice section were laid out as meant
+  only on touch screens; they now are everywhere.
+- **Dark theme contrast.** Text on the dark theme's light buttons (the
+  main button of each form or banner, and the server you're in) is dark,
+  so it reads at the contrast it should; it was white and faint.
+- **No chime while deafened.** Messages arriving while you're deafened in
+  a call no longer play their sound.
+- **Hidden messages don't notify with their text.** A message automod
+  hides no longer brings up a notification while the app runs. With the
+  app closed it can still bring the usual push ("New message" or "You
+  were mentioned"), which holds no text.
+- **Search finds as many as it says.** Messages automod hides from you no
+  longer take places among a search's 50 results.
+- **The last wrong PIN says so.** With remote wipe on, the last wrong try
+  goes straight to the screen saying the device's data can't be opened,
+  instead of "0 tries left".
+- **A failed call no longer ends the next one.** A call that failed to
+  start after another was joined meanwhile no longer ends that other call.
+- **Tidier screens.** Banners keep their buttons beside their text where
+  there is room; a thread names its day once; a conversation's controls
+  sit together on the right; a forum's post title comes first in its
+  composer; a voice channel's settings button stays beside its name; the
+  desktop app's start page shows the current logo and colours, and its
+  screen picker the app's own accent.
+
 ### Added
 
+- `comvoipd help` lists the server's commands, and `comvoipd version`
+  prints its version.
+
+### Security
+
+- **Servers keep less about people.** By default a server keeps no
+  member's network address: bans hold the banned person and no longer
+  their network, unless the operator sets `COMVOIP_NETWORK_BANS=true`
+  (turning it off deletes the addresses kept before, at the next start).
+  No log line names a client's address, and a deleted inbox item no
+  longer records who sent it.
+- **Servers no longer see what things are called.** Conversation,
+  category, channel and role names, channel topics, nicknames and ban
+  reasons are sealed under a names key that only members hold; the
+  server's log keeps "…" in their place, which apps from before this
+  change show. Every message carries the key, so a member's other
+  devices and new members get it from the first message they open; the
+  devices of whoever made it can always derive it again. A group's invite
+  no longer carries its name: the invited see it once the first message
+  arrives. A community's own name stays visible to its server for now, since its
+  invite page shows it to people who hold no key yet; invite links carry
+  the key from the next release. Communities founded before this change
+  get a key the next time their owner opens them; names written before
+  stay readable to the server.
+- **Communities away from home don't learn who you are.** Joining a
+  community on a server other than your home makes a member key for it
+  alone, kept with your account so all your devices use it: that server
+  sees the member key and its devices, never your account, name or
+  address. Other members see who you are from a profile your messages
+  carry, sealed under the names key; until your first message they see
+  "Member" and the start of the key. Conversations on that server keep a
+  separate connection under your account. Moving home to such a server
+  works by showing the link there, and changing your keys with your
+  recovery key replaces your member keys too. Communities joined before
+  this change, and your own home's, keep using your account.
+- **Servers don't learn who sent a community message.** Texts in
+  community channels go without signing in, paid for with anonymous
+  tokens the app fetches each hour for every channel it may send in, so
+  the server stores them knowing only that some member who may send there
+  did. Every limit still holds: a kick, ban, timeout or role change makes
+  earlier tokens worthless at once, tokens beyond a few free ones each
+  hour come out of the same hourly allowance as signed-in messages, and
+  pins, texts in slow-mode channels and texts with files still go signed
+  in. Moderators check reports of such messages by opening the message
+  themselves. Anyone watching the network can still match sends to a
+  device's address; a VPN or Tor hides that.
+- **Message sizes give less away.** Every message is padded to a power
+  of two of at least 512 bytes before it is encrypted, so the server
+  sees only a size bucket (each message now stores at least 512 bytes,
+  which servers count against the hourly message allowance). Apps now also open files padded to a few
+  percent above their size, and servers allow them; apps start padding
+  files in the next release, once every app can read them.
+- **Deploying this release deletes data it no longer keeps.** At its
+  first start the server deletes the network addresses kept for bans and
+  presence (unless `COMVOIP_NETWORK_BANS=true`), and its database update
+  clears the sender of inbox items already deleted. Neither can be
+  brought back: back up first if they may be needed.
+
+## [0.3.0] - 2026-12-16
+
+### Changed
+
+- **A password first.** Signing up asks for a password, which works in
+  every browser and in the desktop and Android apps; **Use a passkey
+  instead** makes a passkey where the browser supports one. Signing in
+  shows the password form first, with **Sign in with a passkey instead**.
+
+- **A more refined app.** One consistent set of line icons
+  ([Lucide](https://lucide.dev), ISC License) replaces the app's
+  hand-drawn icons and text symbols. The call controls are round icon
+  buttons that show mute, deafen and camera at a glance; the composer is
+  one box with attach and send inside it; conversations name each day
+  above its first message, and every message's full time shows on hover.
+  Colours, spacing, focus rings, switches, dialogs and the logo are
+  refreshed, in light and dark themes, and things that appear ease in
+  unless the device asks for reduced motion. The desktop and Android
+  app icons show the new logo too.
+
+- **A faster app that fits the device.** Typing stays quick in a long
+  conversation (on a phone-speed processor, 16 to 32 ms a key where it
+  took 70 to 260 ms), the app's script is less than half the size on
+  first load since the call library loads only when a call starts, and
+  the engine downloads a sixth smaller. On a phone, upright or on its
+  side, the channel or conversation list and the chat take turns at the
+  screen, with a back button between them, instead of sharing it. On
+  touch screens buttons are bigger to tap, text fields no longer make an
+  iPhone zoom in, and Chrome on Android fits the page above the keyboard.
+
+### Added
+
+- **Profiles.** Settings › **Edit profile…** sets a picture, a status
+  line, a description and your display name. The picture, status and
+  description are end-to-end encrypted: your server stores them sealed,
+  padded to one size, under a key that travels only inside your encrypted
+  messages, so the people who read them (and your own devices) can open
+  your profile and no server can. The member list, friends and messages
+  show pictures and status lines; a member's card shows their description.
+- **A new recovery key.** Settings › **New recovery key…** replaces the
+  account's recovery key, signed by the current one, and shows the new
+  one for saving. Identity documents carry the signed change, so every
+  server and member follows it. Without the current key no one can make
+  a new one, so a stolen device can't lock its owner out once the recovery key
+  has been saved and is no longer kept on it.
+  Servers on releases before this one don't follow the change: until they
+  update, they refuse the account's sign-in once its recovery key is
+  replaced.
+- **Open sign-up.** A server's owner can let anyone make an account
+  without an invite (`COMVOIP_OPEN_SIGNUP=true`, off by default), from
+  the front page. Such an account joins no community; at most 3 are made
+  an hour from one network, per server process.
+- **Sound effects.** Soft sounds, drawn by the app as they play (no sound
+  files), for a message arriving while you're elsewhere, sending one,
+  joining and leaving a call, others joining and leaving it, mute and
+  deafen, and a gentler ring for incoming calls. Settings (the gear beside
+  your name) turns the effects and the ring off separately, on that
+  device.
 - **Notifications and push.** Settings turns notifications on (they are
   off until you do): direct messages and groups always notify, and each
   server notifies for mentions only (the default), every message, or
@@ -160,6 +304,65 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   verified person's keys change, their conversation says so; for someone
   verified, the mark goes and sending there waits until the notice is
   read.
+- **Calls on a network's servers.** A conversation that keeps copies on
+  its server's network (the "Keep copies on …'s network" switch) can run
+  its call on one of those servers when it answers its callers sooner
+  than the server hosting the conversation, as it can on a member's home
+  server. A server runs such calls for a server in its network that
+  vouches for the caller, whether or not the caller has an account there.
+  Operators can turn calls for other servers off with
+  `COMVOIP_FEDERATED_CALLS=false`.
+- **History from a network's copies.** While a conversation's server
+  can't be reached, a member whose home server keeps no copy of it reads
+  its history from a server in its server's network that keeps one, and
+  after 15 minutes can move the conversation there, as members already
+  could to a copy on their home server.
+- **Failover with most members' word.** A member's app reading a
+  conversation's copy because its server is out of reach leaves a signed
+  report of it with the copy's server; a member moving the conversation
+  away gathers those reports from the servers its members' homes and
+  copies are on. A move carrying reports from most members may happen
+  within a week of the last one.
+- **Communities ready to keep copies.** Servers now keep and serve
+  copies of a community for the servers in its network that its log
+  names, read only by its members. While a community keeps copies, its
+  invite links for anyone carry a proof rather than the raw code (see
+  Security), so a server keeping a copy can't join through one. Apps
+  don't yet turn a community's copies on; the next release does, once
+  members' apps read them.
+- **Communities that can move.** A member with "Manage server" can move
+  a community to a server in its server's network that keeps its copy,
+  and everyone's app follows it there; the old server keeps serving its
+  history and its accounts, and sends people with an old invite link on
+  to the new server, where they can make an account. While a community's
+  server can't be reached, members read it from such a copy. Servers
+  make accounts for people invited to communities that moved to them,
+  unless their operator sets `COMVOIP_ACCOUNTS_FOR_HOSTED=false`. Apps
+  read moved communities now; moving one is offered from the next
+  release.
+- **Communities that outlive their server.** When a community's server
+  has been out of reach for 15 minutes, a member with "Manage server"
+  reading it from a network server's copy can move it there, and its
+  members' apps follow, as a conversation already could. Such a move
+  counts against the one-move-a-week limit unless more than half of its
+  members (not counting bots) reported the server out of reach.
+  Once back, the old server gives way to it, or refuses it where it was
+  reached meanwhile, as for conversations. Servers take these moves now
+  (`COMVOIP_FAILOVER`); apps make them from the next release.
+- **Pinned messages, threads and forum channels.** Hover a message (or
+  tap it on a touch screen) to **Reply in thread** or, with Manage
+  Messages, **Pin message**. A thread opens in the channel's place, and
+  the channel shows how many replies each message has. The pin button in
+  a channel's header lists its pinned messages, up to 50. **Create
+  channel** offers **Forum** beside Text and Voice: a forum lists posts,
+  each with a title and its own thread, newest activity first. Titles,
+  replies and pin lists are end-to-end encrypted. The server sees which
+  thread a reply belongs to (to list it), how many replies a thread has,
+  and when a pin list changes and who changed it; it can't put a reply
+  under another message or pin another message, since each names its
+  message by a hash of its sealed content. Desktop and Android apps from
+  before this release show a reply that arrives while open as an
+  ordinary message, and no pins.
 
 ### Security
 
@@ -182,129 +385,23 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   scripts/verify-release.sh checks them, and with --rebuild builds the
   same commit and compares it byte for byte (docs/releases.md).
 
-- **Pinned messages, threads and forum channels.** Hover a message (or
-  tap it on a touch screen) to **Reply in thread** or, with Manage
-  Messages, **Pin message**. A thread opens in the channel's place, and
-  the channel shows how many replies each message has. The pin button in
-  a channel's header lists its pinned messages, up to 50. **Create
-  channel** offers **Forum** beside Text and Voice: a forum lists posts,
-  each with a title and its own thread, newest activity first. Titles,
-  replies and pin lists are end-to-end encrypted. The server sees which
-  thread a reply belongs to (to list it), how many replies a thread has,
-  and when a pin list changes and who changed it; it can't put a reply
-  under another message or pin another message, since each names its
-  message by a hash of its sealed content. Desktop and Android apps take
-  these with their next release; until then they show a reply that
-  arrives while open as an ordinary message, and no pins.
+### Upgrade and operation notes
 
-### Security
-
-- **Servers keep less about people.** By default a server keeps no
-  member's network address: bans hold the banned person and no longer
-  their network, unless the operator sets `COMVOIP_NETWORK_BANS=true`
-  (turning it off deletes the addresses kept before, at the next start).
-  No log line names a client's address, and a deleted inbox item no
-  longer records who sent it.
-- **Servers no longer see what things are called.** Conversation,
-  category, channel and role names, channel topics, nicknames and ban
-  reasons are sealed under a names key that only members hold; the
-  server's log keeps "…" in their place, which apps from before this
-  change show. Every message carries the key, so a member's other
-  devices and new members get it from the first message they open; the
-  devices of whoever made it can always derive it again. A group's invite
-  no longer carries its name: the invited see it once the first message
-  arrives. A community's own name stays visible to its server for now, since its
-  invite page shows it to people who hold no key yet; invite links carry
-  the key from the next release. Communities founded before this change
-  get a key the next time their owner opens them; names written before
-  stay readable to the server.
-- **Communities away from home don't learn who you are.** Joining a
-  community on a server other than your home makes a member key for it
-  alone, kept with your account so all your devices use it: that server
-  sees the member key and its devices, never your account, name or
-  address. Other members see who you are from a profile your messages
-  carry, sealed under the names key; until your first message they see
-  "Member" and the start of the key. Conversations on that server keep a
-  separate connection under your account. Moving home to such a server
-  works by showing the link there, and changing your keys with your
-  recovery key replaces your member keys too. Communities joined before
-  this change, and your own home's, keep using your account.
-- **Servers don't learn who sent a community message.** Texts in
-  community channels go without signing in, paid for with anonymous
-  tokens the app fetches each hour for every channel it may send in, so
-  the server stores them knowing only that some member who may send there
-  did. Every limit still holds: a kick, ban, timeout or role change makes
-  earlier tokens worthless at once, tokens beyond a few free ones each
-  hour come out of the same hourly allowance as signed-in messages, and
-  pins, texts in slow-mode channels and texts with files still go signed
-  in. Moderators check reports of such messages by opening the message
-  themselves. Anyone watching the network can still match sends to a
-  device's address; a VPN or Tor hides that.
-- **Message sizes give less away.** Every message is padded to a power
-  of two of at least 512 bytes before it is encrypted, so the server
-  sees only a size bucket (each message now stores at least 512 bytes,
-  which servers count against the hourly message allowance). Apps now also open files padded to a few
-  percent above their size, and servers allow them; apps start padding
-  files in the next release, once every app can read them.
-
-## [0.3.0] - 2026-12-15
-
-### Changed
-
-- **A password first.** Signing up asks for a password, which works in
-  every browser and in the desktop and Android apps; **Use a passkey
-  instead** makes a passkey where the browser supports one. Signing in
-  shows the password form first, with **Sign in with a passkey instead**.
-
-- **A more refined app.** One consistent set of line icons
-  ([Lucide](https://lucide.dev), ISC License) replaces the app's
-  hand-drawn icons and text symbols. The call controls are round icon
-  buttons that show mute, deafen and camera at a glance; the composer is
-  one box with attach and send inside it; conversations name each day
-  above its first message, and every message's full time shows on hover.
-  Colours, spacing, focus rings, switches, dialogs and the logo are
-  refreshed, in light and dark themes, and things that appear ease in
-  unless the device asks for reduced motion. The desktop and Android
-  app icons show the new logo too.
-
-- **A faster app that fits the device.** Typing stays quick in a long
-  conversation (on a phone-speed processor, 16 to 32 ms a key where it
-  took 70 to 260 ms), the app's script is less than half the size on
-  first load since the call library loads only when a call starts, and
-  the engine downloads a sixth smaller. On a phone, upright or on its
-  side, the channel or conversation list and the chat take turns at the
-  screen, with a back button between them, instead of sharing it. On
-  touch screens buttons are bigger to tap, text fields no longer make an
-  iPhone zoom in, and Chrome on Android fits the page above the keyboard.
-
-### Added
-
-- **Profiles.** Settings › **Edit profile…** sets a picture, a status
-  line, a description and your display name. The picture, status and
-  description are end-to-end encrypted: your server stores them sealed,
-  padded to one size, under a key that travels only inside your encrypted
-  messages, so the people who read them (and your own devices) can open
-  your profile and no server can. The member list, friends and messages
-  show pictures and status lines; a member's card shows their description.
-- **A new recovery key.** Settings › **New recovery key…** replaces the
-  account's recovery key, signed by the current one, and shows the new
-  one for saving. Identity documents carry the signed change, so every
-  server and member follows it. Without the current key no one can make
-  a new one, so a stolen device can't lock its owner out once the recovery key
-  has been saved and is no longer kept on it.
-  Servers on releases before this one don't follow the change: until they
-  update, they refuse the account's sign-in once its recovery key is
-  replaced.
-- **Open sign-up.** A server's owner can let anyone make an account
-  without an invite (`COMVOIP_OPEN_SIGNUP=true`, off by default), from
-  the front page. Such an account joins no community; at most 3 are made
-  an hour from one network, per server process.
-- **Sound effects.** Soft sounds, drawn by the app as they play (no sound
-  files), for a message arriving while you're elsewhere, sending one,
-  joining and leaving a call, others joining and leaving it, mute and
-  deafen, and a gentler ring for incoming calls. Settings (the gear beside
-  your name) turns the effects and the ring off separately, on that
-  device.
+- **Back up before updating.** The server updates its database when it
+  starts (new tables for profiles, push, moderation reports, threads,
+  device locks, webhook posts and network copies of communities, and a
+  `created_at` column on sessions). Each change adds tables, columns or
+  indexes, or widens a check, and 0.2.0 skips the ones it doesn't know,
+  so pinning 0.2.0 again starts; anything written meanwhile through the
+  new features stays unused there.
+- **Bots and webhooks are off** unless `COMVOIP_BOTS=true` is set in
+  `/opt/comvoip/.env`. Leave them off until members' desktop and Android
+  apps are on this release.
+- **Sessions made before this release** count their 90 days from the
+  update, so nobody is signed out by it.
+- **A replaced recovery key** is followed only by servers on this release
+  or later: update every server of a network before members replace
+  their recovery keys.
 
 ## [0.2.0] - 2026-12-14
 

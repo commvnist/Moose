@@ -1049,6 +1049,12 @@ impl Session {
         self.engine.space().to_string()
     }
 
+    /// Makes this space 0 session sign in only, for conversations on its
+    /// connection, once its server's community moved to another hub.
+    pub fn sign_in_only(&mut self) {
+        self.engine.sign_in_only();
+    }
+
     /// Opens this session's space on its connection (see
     /// [`Session::in_space`]); its answer signs it in.
     pub fn open_space(&mut self, now_ms: f64) {
@@ -1154,13 +1160,23 @@ impl Session {
         Ok(self.engine.hub_choice(&candidates, &loads, now_ms as u64))
     }
 
-    /// While reading this conversation's replica at this device's home
-    /// because its hub can't be reached (since `since_ms`, Unix ms, 15
-    /// minutes or more ago): signs and submits the failover to the
-    /// replica, after which a `moved` event follows to it. False when not
-    /// reading a replica as a member, or too soon.
+    /// While reading a copy of this conversation (its home's replica, or
+    /// one kept for the hub's network) because its hub can't be reached
+    /// (since `since_ms`, Unix ms, 15 minutes or more ago): gathers other
+    /// members' reports from the copy's server, then signs and submits the
+    /// failover to the copy, after which a `moved` event follows to it.
+    /// False when not reading a copy as a member, or too soon.
     pub fn fail_over(&mut self, since_ms: f64, now_ms: f64) -> bool {
         self.engine.fail_over(since_ms as u64, now_ms as u64)
+    }
+
+    /// While reading a copy of this conversation because its hub has been
+    /// out of reach since `since_ms` (Unix ms), 15 minutes or more: leaves
+    /// this member's signed report of it with the copy's server, for a
+    /// failover elsewhere to carry. False when not reading a copy as a
+    /// member, or too soon.
+    pub fn leave_report(&mut self, since_ms: f64, now_ms: f64) -> bool {
+        self.engine.leave_report(since_ms as u64, now_ms as u64)
     }
 
     /// Follows this conversation to the hub its log names (a `moved`
@@ -1672,7 +1688,11 @@ impl Session {
 
     /// Creates an invite that lapses after `hours` (0: never) and allows
     /// `max_uses` joins (0: any number); returns its secret code, which
-    /// the invite link carries after `#`.
+    /// the invite link carries after `#`. `keyed`: the invite carries a key
+    /// derived from its code, so a join proves the code rather than
+    /// revealing it to the servers keeping copies (apps before 0.3.0 reveal
+    /// the code, which the log refuses, so they can't join by such an
+    /// invite).
     /// Errs when the change is refused at once (the reason also comes as a
     /// `failed` event).
     pub fn create_invite(
@@ -1680,9 +1700,17 @@ impl Session {
         hours: f64,
         max_uses: f64,
         now_ms: f64,
+        keyed: bool,
     ) -> Result<String, JsError> {
-        let mut code = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
+        // A keyed invite's code has the form its joiner proves rather than
+        // reveals.
+        let code = if keyed {
+            comvoip_core::community::new_invite_code()
+        } else {
+            let mut code = vec![0u8; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code);
+            code
+        };
         let expires_at = if hours > 0.0 {
             (now_ms / 1000.0) as u64 + (hours * 3600.0) as u64
         } else {
@@ -1693,6 +1721,13 @@ impl Session {
                 code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
                 expires_at,
                 max_uses: max_uses as u32,
+                code_key: if keyed {
+                    comvoip_core::community::invite_code_key(&code)
+                        .public()
+                        .to_vec()
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             },
         );
@@ -1700,6 +1735,25 @@ impl Session {
             return Err(JsError::new("The invite couldn't be made."));
         }
         Ok(b64(&code))
+    }
+
+    /// Revokes each live invite for anyone that reveals its code, which
+    /// must go before servers keep copies of the community. False when one
+    /// is refused at once (the reason comes as a `failed` event).
+    pub fn revoke_revealing_invites(&mut self, now_ms: f64) -> bool {
+        let hashes = self
+            .engine
+            .community()
+            .map(|c| c.revealing_invites((now_ms / 1000.0) as u64))
+            .unwrap_or_default();
+        hashes.into_iter().all(|hash| {
+            let change = comvoip_proto::v1::community_entry::Change::RevokeInvite(
+                comvoip_proto::v1::RevokeInvite {
+                    code_hash: hash.to_vec(),
+                },
+            );
+            self.engine.change(change, now_ms as u64)
+        })
     }
 
     /// The audit log, newest first, as JSON (see [`manage::audit`]); built
@@ -1726,14 +1780,16 @@ impl Session {
         self.engine.sealed_unposted(id as u64, now_ms as u64);
     }
 
-    /// `{frames, sealed, events, save}`, `frames` an array of `Uint8Array`
-    /// to send in order, `sealed` an array of `{id, frame}` to POST to the
-    /// server's `/v1/sealed` (the answer's body goes to
+    /// `{frames, sealed, events, save, logMoved}`, `frames` an array of
+    /// `Uint8Array` to send in order, `sealed` an array of `{id, frame}` to
+    /// POST to the server's `/v1/sealed` (the answer's body goes to
     /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
-    /// `events` a JSON string (see [`event_json`]), and `save` whether the
-    /// state holds something to keep even with nothing to send.
+    /// `events` a JSON string (see [`event_json`]), `save` whether the state
+    /// holds something to keep even with nothing to send, and `logMoved`
+    /// whether an entry joined the log.
     pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
         let (frames, events) = self.engine.take();
+        let log_moved = self.engine.take_log_moved();
         let frames: js_sys::Array = frames
             .into_iter()
             .map(|f| JsValue::from(js_sys::Uint8Array::from(f.as_slice())))
@@ -1766,6 +1822,8 @@ impl Session {
         // state anyway.
         let save = JsValue::from_bool(self.engine.take_unsaved());
         js_sys::Reflect::set(&out, &"save".into(), &save).map_err(|_| JsError::new("save"))?;
+        js_sys::Reflect::set(&out, &"logMoved".into(), &log_moved.into())
+            .map_err(|_| JsError::new("logMoved"))?;
         Ok(out)
     }
 
@@ -1953,6 +2011,9 @@ impl Session {
                 "moderates": self.engine.moderates(),
                 "replicasOnHomes": c.replicas_on_homes,
                 "replicaServers": c.replica_servers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
+                // Live invites for anyone that reveal their code: none may
+                // stand while servers keep copies of a community.
+                "revealingInvites": c.revealing_invites(now).len(),
                 "permissions": c.base_permissions(&me).0,
                 "permissionNames": manage::permission_names(),
                 "webhooks": manage::webhooks(c),
@@ -2219,6 +2280,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Moved { domain, space } => {
             json!({"type": "moved", "domain": domain, "space": space.to_string()})
+        }
+        Event::JoinMoved { domain, space } => {
+            json!({"type": "joinMoved", "domain": domain, "space": space.to_string()})
         }
         Event::Superseded { domain, space } => {
             json!({"type": "superseded", "domain": domain, "space": space.to_string()})

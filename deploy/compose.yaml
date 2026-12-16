@@ -82,6 +82,9 @@ services:
       # Whether a ban also holds, for 30 days, the network the banned member
       # last connected from. On, the server keeps members' network addresses.
       COMVOIP_NETWORK_BANS: ${COMVOIP_NETWORK_BANS:-false}
+      # Whether this server makes accounts, and takes home moves, for the
+      # communities that moved here, by their invites and members.
+      COMVOIP_ACCOUNTS_FOR_HOSTED: ${COMVOIP_ACCOUNTS_FOR_HOSTED:-true}
       # A server network: the other servers this one lists (it keeps the
       # list), or the invite it joined by; at most one of the two.
       COMVOIP_NETWORK_SERVERS: ${COMVOIP_NETWORK_SERVERS:-}

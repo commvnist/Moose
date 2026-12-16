@@ -306,8 +306,9 @@ pub struct Community {
     /// The sequence of the entry that named `hub`.
     pub hub_moved_at: Option<u64>,
     /// Whether the move that named `hub` was a failover carrying
-    /// reachability reports from more than half the members, which exempts
-    /// it from the one-move-a-week limit servers keep.
+    /// reachability reports from more than half the members who are
+    /// people (bots excluded), which exempts it from the one-move-a-week
+    /// limit servers keep.
     pub hub_move_exempt: bool,
     /// After a failover: the state the move built on, where the old hub's
     /// side of a split starts.
@@ -316,10 +317,11 @@ pub struct Community {
     /// the state that side replays to, as far as carried.
     pub lost: Option<Box<Community>>,
     /// Whether members' home servers keep copies of this conversation
-    /// (`ReplicaSet`): on until a member turns it off.
+    /// (`ReplicaSet`): on until a member turns it off. Always off in a
+    /// community.
     pub replicas_on_homes: bool,
-    /// The servers that keep copies of this conversation besides its
-    /// members' homes, as `ReplicaSet` entries added and removed them.
+    /// The servers that keep copies of this space besides its members'
+    /// homes, as `ReplicaSet` entries added and removed them.
     pub replica_servers: BTreeSet<Host>,
     /// The sequence of the newest entry that may narrow what someone may
     /// send or read (a kick, ban, timeout, role or overwrite change, a
@@ -363,9 +365,11 @@ pub fn invite_code_hash(code: &[u8]) -> Hash {
 }
 
 /// The first byte of an invite code made for an invite with a code key:
-/// this byte and 16 random ones. Apps of this release make no such codes
-/// and reveal any code in a Join; a later release proves codes of this
-/// form, once every app in use replays invites with a code key.
+/// this byte and 16 random ones. Apps from 0.3.0 make such codes only
+/// where servers keep copies of the community, whose log apps before 0.3.0
+/// can't follow anyway (design 0002, "Older apps"). A joiner proves a code
+/// only where the server's head says its invite has a key, and shows any
+/// other, whatever its form, since apps before 0.3.0 replay no proof.
 pub const PROVEN_CODE_TAG: u8 = 1;
 
 /// A new invite code for an invite with a code key.
@@ -559,7 +563,8 @@ impl Community {
             hub_move_exempt: false,
             failover_base: None,
             lost: None,
-            replicas_on_homes: true,
+            // A community keeps copies only on servers its log names.
+            replicas_on_homes: kind != pb::SpaceKind::Community,
             replica_servers: BTreeSet::new(),
             rights: 0,
         };
@@ -1408,6 +1413,17 @@ impl Community {
                 if self.invites.contains_key(&hash) {
                     return Err(EntryError::Invalid("invite already exists"));
                 }
+                // A server keeping a copy reads the log: an invite it could
+                // take for itself must prove its code rather than reveal it.
+                if !self.is_conversation()
+                    && !self.replica_servers.is_empty()
+                    && c.invitee.is_empty()
+                    && c.code_key.is_empty()
+                {
+                    return Err(EntryError::Invalid(
+                        "while servers keep copies, an invite for anyone needs a code key",
+                    ));
+                }
                 self.invites.insert(
                     hash,
                     Invite {
@@ -1732,19 +1748,40 @@ impl Community {
                 }
             }
             PbChange::HubMove(c) => {
-                if !self.is_conversation() {
-                    return Err(EntryError::Invalid(
-                        "a community can't move to another server",
-                    ));
+                let community = !self.is_conversation();
+                if community {
+                    self.require(&author, Permissions::MANAGE_SERVER)?;
+                } else {
+                    // Any member may move a conversation: it has no admins,
+                    // and any member may need to rescue it from a hub gone
+                    // bad.
+                    self.require_member(&author)?;
                 }
-                // Any member may move a conversation: it has no admins, and
-                // any member may need to rescue it from a hub gone bad.
-                self.require_member(&author)?;
                 if c.base_sequence.checked_add(1) != Some(cx.sequence) {
                     return Err(EntryError::Invalid("a move builds on the entry before it"));
                 }
                 let domain = Host::parse(&c.to_domain)
                     .map_err(|_| EntryError::Invalid("a move names a server by its domain"))?;
+                if community {
+                    match pb::MoveReason::try_from(c.reason) {
+                        Ok(pb::MoveReason::Manual | pb::MoveReason::Failover) => {}
+                        Ok(pb::MoveReason::Placement) => {
+                            return Err(EntryError::Invalid(
+                                "a community moves only by hand or by failover",
+                            ));
+                        }
+                        Err(_) => return Err(EntryError::Malformed),
+                    }
+                    // A move never starts a copy: the new hub already keeps a
+                    // complete one for the network. A failover's exemption
+                    // below counts all people, as for a conversation, not
+                    // only those who may manage the server.
+                    if !self.replica_servers.contains(&domain) {
+                        return Err(EntryError::Invalid(
+                            "a community moves only to a server keeping its copy",
+                        ));
+                    }
+                }
                 let exempt = match pb::MoveReason::try_from(c.reason) {
                     Ok(pb::MoveReason::Manual | pb::MoveReason::Placement) => {
                         if !c.reachability.is_empty() {
@@ -1757,21 +1794,20 @@ impl Community {
                     Ok(pb::MoveReason::Failover) => {
                         let reporters =
                             self.reporters(&author, &domain, cx.time, &c.reachability)?;
-                        reporters * 2 > self.members.len()
+                        reporters * 2 > self.people()
                     }
                     Err(_) => return Err(EntryError::Malformed),
                 };
                 if c.space == 0 {
-                    return Err(EntryError::Invalid(
-                        "a moved conversation's space is never 0",
-                    ));
+                    // Space 0 is a server's own community.
+                    return Err(EntryError::Invalid("a moved space is never 0"));
                 }
                 let hub = Hub {
                     domain,
                     space: c.space,
                 };
                 if self.hub.as_ref() == Some(&hub) {
-                    return Err(EntryError::Invalid("the conversation is already there"));
+                    return Err(EntryError::Invalid("the space is already there"));
                 }
                 let failover = c.reason == pb::MoveReason::Failover as i32;
                 let base = failover.then(|| {
@@ -1788,26 +1824,38 @@ impl Community {
                 Ok(Effect::HubMoved(hub))
             }
             PbChange::LostBranch(c) => {
-                if !self.is_conversation() {
-                    return Err(EntryError::Invalid("a community can't fail over"));
-                }
+                // Any member: what it carries only narrows access.
                 self.require_member(&author)?;
                 self.carry_lost(&c.entries)?;
                 Ok(Effect::AccessChanged)
             }
             PbChange::ReplicaSet(c) => {
-                if !self.is_conversation() {
-                    return Err(EntryError::Invalid(
-                        "a community keeps no copies on other servers",
-                    ));
+                if self.is_conversation() {
+                    // As for a move: a conversation has no admins.
+                    self.require_member(&author)?;
+                } else {
+                    self.require(&author, Permissions::MANAGE_SERVER)?;
                 }
-                // As for a move: a conversation has no admins.
-                self.require_member(&author)?;
                 let on = match pb::ReplicaHomes::try_from(c.homes) {
                     Ok(pb::ReplicaHomes::On) => true,
                     Ok(pb::ReplicaHomes::Off) => false,
                     _ => return Err(EntryError::Malformed),
                 };
+                if on && !self.is_conversation() {
+                    // Each of a community's many homes would learn its
+                    // membership.
+                    return Err(EntryError::Invalid(
+                        "a community keeps no copies on its members' servers",
+                    ));
+                }
+                if !c.add.is_empty()
+                    && !self.is_conversation()
+                    && !self.revealing_invites(cx.time).is_empty()
+                {
+                    return Err(EntryError::Invalid(
+                        "revoke the invites for anyone that reveal their code before servers keep copies",
+                    ));
+                }
                 let named = |d: &String| {
                     Host::parse(d).map_err(|_| {
                         EntryError::Invalid("copies are kept on servers named by domain")
@@ -1815,7 +1863,16 @@ impl Community {
                 };
                 let mut servers = self.replica_servers.clone();
                 for removed in &c.remove {
-                    if !servers.remove(&named(removed)?) {
+                    let removed = named(removed)?;
+                    if !self.is_conversation()
+                        && self.hub.as_ref().is_some_and(|h| h.domain == removed)
+                    {
+                        // The community's hub serves it from that copy.
+                        return Err(EntryError::Invalid(
+                            "the community's server keeps its copy while it is the hub",
+                        ));
+                    }
+                    if !servers.remove(&removed) {
                         return Err(EntryError::Invalid(
                             "only a server keeping copies is removed",
                         ));
@@ -1842,11 +1899,38 @@ impl Community {
         }
     }
 
+    /// The live invites, at `time`, that name no invitee and have no code
+    /// key: a `Join` would reveal their code to whoever reads the log.
+    pub fn revealing_invites(&self, time: u64) -> Vec<Hash> {
+        self.invites
+            .iter()
+            .filter(|(_, i)| {
+                !i.revoked
+                    && i.invitee.is_none()
+                    && i.code_key.is_none()
+                    && (i.expires_at == 0 || time <= i.expires_at)
+                    && (i.max_uses == 0 || i.uses < i.max_uses)
+            })
+            .map(|(hash, _)| *hash)
+            .collect()
+    }
+
+    /// The members who are people, not bots: those a failover's
+    /// reachability reports count.
+    fn people(&self) -> usize {
+        self.members.values().filter(|m| m.bot.is_none()).count()
+    }
+
     /// Checks a failover's reachability reports against this state (the
     /// one the move builds on) and the move's time: each signed by a
     /// different member, for this conversation, naming a hub other than
     /// `to`, out of reach for 15 minutes or more, and fresh; the signer's
     /// own among them. The number of members who reported.
+    ///
+    /// Only people report: a bot runs no app that watches the hub, and
+    /// counting bots would leave a community with as many bots as people
+    /// unable to reach a majority, while letting one bot owner's keys
+    /// stand in for the people who could not reach the hub.
     fn reporters(
         &self,
         signer: &PublicKey,
@@ -1854,7 +1938,7 @@ impl Community {
         time: u64,
         reports: &[Signed],
     ) -> Result<usize, EntryError> {
-        if reports.len() > self.members.len() {
+        if reports.len() > self.people() {
             return Err(EntryError::Invalid(
                 "a failover carries a report per member at most",
             ));
@@ -1899,7 +1983,7 @@ impl Community {
     /// fails after others narrowed leaves none of their narrowing.
     fn carry_lost(&mut self, entries: &[Signed]) -> Result<(), EntryError> {
         let base = self.failover_base.as_ref().ok_or(EntryError::Invalid(
-            "only a failed-over conversation carries a lost branch",
+            "only a log a failover split carries a lost branch",
         ))?;
         if entries.is_empty() {
             return Err(EntryError::Invalid("a lost branch carries entries"));
@@ -2253,7 +2337,8 @@ pub fn sign_reachability(
     member.sign(Purpose::Reachability, report.encode_to_vec())
 }
 
-/// Verifies a reachability report by a member of `community`.
+/// Verifies a reachability report by a member of `community` who is a
+/// person, not a bot.
 pub fn verify_reachability(
     community: &Community,
     signed: &Signed,
@@ -2262,6 +2347,10 @@ pub fn verify_reachability(
         pb::Reachability::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
     let member = key(&report.member)?;
     community.require_member(&member)?;
+    // Only people report; see `Community::reporters`.
+    if community.members[&member].bot.is_some() {
+        return Err(EntryError::Invalid("a bot sends no reachability report"));
+    }
     member
         .verify(Purpose::Reachability, signed)
         .map_err(|_| EntryError::BadSignature)?;
@@ -2278,22 +2367,23 @@ pub fn verify_reachability(
     })
 }
 
-/// Which side of a split a conversation follows.
+/// Which side of a split a conversation or community follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Ours,
     Theirs,
 }
 
-/// Settles a split of a conversation's log after the entry `at_fork`
-/// replays to: two branches, each the entries after it, that differ at
-/// their first. A branch that starts with a failover (a move signed while
-/// its hub was out of reach, stored by a replica) wins, unless it is void:
-/// its signer is no member at the head of the other branch (removed there,
-/// so the move was backdated), or the other branch moved by its own
-/// entries (a move made by hand or placement while the old hub could be
-/// reached). Of two failovers, both void or neither, the one whose entry
-/// hashes lower wins. A branch that doesn't replay loses. None when
+/// Settles a split of a conversation's or community's log after the entry
+/// `at_fork` replays to: two branches, each the entries after it, that
+/// differ at their first. A branch that starts with a failover (a move
+/// signed while its hub was out of reach, stored by a copy) wins, unless
+/// it is void: its signer is not entitled to move it at the head of the
+/// other branch (no member there, so the move was backdated; in a
+/// community, without "Manage server" there), or the other branch moved
+/// by its own entries (a move made by hand or placement while the old hub
+/// could be reached). Of two failovers, both void or neither, the one
+/// whose entry hashes lower wins. A branch that doesn't replay loses. None when
 /// neither branch starts with a failover: a split no failover explains is
 /// an equivocation, not settled here.
 pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> Option<Side> {
@@ -2338,7 +2428,12 @@ pub fn winning_side(at_fork: &Community, ours: &[Signed], theirs: &[Signed]) -> 
     let void = |x: &Branch, other: &Branch| {
         let (signer, _) = x.failover.expect("only failovers are judged");
         let head = other.head.as_ref().expect("both replay");
-        !head.is_member(&signer) || other.moves_after
+        let entitled = if head.is_conversation() {
+            head.is_member(&signer)
+        } else {
+            head.require(&signer, Permissions::MANAGE_SERVER).is_ok()
+        };
+        !entitled || other.moves_after
     };
     match (a.failover, b.failover) {
         (None, None) => None,

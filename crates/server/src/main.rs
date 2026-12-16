@@ -2,9 +2,22 @@
 //! finishes setting the server up; `comvoipd network-invite` prints the
 //! invite to the server network this server keeps (`COMVOIP_NETWORK_SERVERS`);
 //! `comvoipd healthcheck` exits 0 when the running server answers its
-//! health check (for container health checks).
+//! health check (for container health checks); `comvoipd help` lists these.
 
 use comvoip_server::config::Config;
+
+const USAGE: &str = "\
+usage: comvoipd [command]
+
+commands:
+  serve           run the server (the default)
+  claim-link      print a fresh link that finishes setting the server up
+  network-invite  print the invite to this server's network
+  healthcheck     exit 0 when the server on this machine answers its health check
+  help            show this
+  version         print the version
+
+Settings are read from COMVOIP_* environment variables: see docs/self-hosting.md.";
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -14,6 +27,19 @@ async fn main() -> std::process::ExitCode {
                 .unwrap_or_else(|_| "info,sqlx=warn".into()),
         )
         .init();
+    let command = std::env::args().nth(1);
+    // Help and the version need no settings.
+    match command.as_deref() {
+        Some("help" | "-h" | "--help") => {
+            println!("{USAGE}");
+            return std::process::ExitCode::SUCCESS;
+        }
+        Some("version" | "-V" | "--version") => {
+            println!("comvoipd {}", env!("CARGO_PKG_VERSION"));
+            return std::process::ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(e) => {
@@ -21,15 +47,13 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    match std::env::args().nth(1).as_deref() {
+    match command.as_deref() {
         None | Some("serve") => serve(config).await,
         Some("claim-link") => claim_link(&config).await,
         Some("network-invite") => network_invite(&config).await,
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
-            eprintln!(
-                "comvoipd: unknown command {other:?}; use serve, claim-link, network-invite or healthcheck"
-            );
+            eprintln!("comvoipd: unknown command {other:?}\n\n{USAGE}");
             std::process::ExitCode::from(2)
         }
     }

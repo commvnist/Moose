@@ -1,24 +1,26 @@
 /* Colours from the web app's styles.css. */
 :root {
   --accent: #5b5bd6;
-  --bg: #f6f6f9;
+  --bg: #f7f7fa;
   --text: #1c1c24;
   --field: #ffffff;
-  --border: #d4d4de;
-  --danger: #d93a3a;
-  font-family: system-ui, sans-serif;
+  --border: #e4e4eb;
+  --danger: #c03535;
+  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   color: var(--text);
   background: var(--bg);
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --accent: #8080f0;
-    --bg: #17171c;
+    --bg: #16161b;
     --text: #ececf1;
-    --field: #1e1e25;
-    --border: #33333f;
-    --danger: #f07070;
+    --field: #1c1c23;
+    --border: #2b2b35;
+    --danger: #f07a7a;
   }
+  /* White falls short of 4.5:1 on the dark theme's accent. */
+  button:not(.secondary) { color: #16161b; }
 }
 body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
 main { width: min(420px, 90vw); display: grid; gap: 12px; }
@@ -29,8 +31,6 @@ label { font-weight: 600; font-size: 0.9rem; }
 input { font: inherit; color: inherit; background: var(--field); padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); }
 button { font: inherit; font-weight: 600; padding: 10px 12px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
 #error { margin: 0; color: var(--danger); }
-.logo-bg { fill: var(--accent); }
-.logo-fg { fill: #fff; }
 input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 h2 { margin: 16px 0 0; font-size: 1rem; }
 ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }

@@ -383,6 +383,7 @@ impl Peer {
                         code: code.into(),
                         message: "refused".into(),
                         reference: String::new(),
+                        ..Default::default()
                     })),
                 })),
                 space: decoded.space,

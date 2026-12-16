@@ -731,13 +731,16 @@ async fn run(
     let mut events = app.events.subscribe();
     let mut resets = app.events.resets();
     let _connected = Connected::new(&app, session.identity).await;
+    let member = app.community.is_member(&session.identity).await;
     let ready = pb::Ready {
         session: session_id.to_vec(),
-        member: app.community.is_member(&session.identity).await,
+        member,
         head: app.community.head().await,
         needs_founding: !app.community.is_founded().await,
         shared_groups: app.events.group_mode() == comvoip_core::encryption::GroupMode::Shared,
-        superseded: None,
+        // A failover of this server's own community that won against it,
+        // told only to members, as for a conversation (`opened_ready`).
+        superseded: app.community.superseded().filter(|_| member),
         lost_branch: None,
     };
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
@@ -782,10 +785,12 @@ async fn run(
                 }
                 // A community ban shuts its identity out of the community
                 // alone: the server's conversations depend on no community.
-                // Starting one is the account's, not the community's.
+                // Starting one is the account's, not the community's, and
+                // once the community moved away its hub keeps its bans.
                 if request.space == 0
                     && !matches!(request.request, Some(Request::CreateSpace(_)))
                     && app.community.is_banned(&session.identity).await
+                    && app.community.community_moved().await.is_none()
                 {
                     tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await.map_err(|_| "send failed")?;
                     continue;
@@ -1075,13 +1080,24 @@ async fn handle(
     let Some(request) = request else {
         return to.error(id, &ApiError::malformed(), "empty request");
     };
-    // A conversation that moved to another server is read here, never
-    // written: its members follow it to the hub its log names. A failover
-    // is the one write a replica takes, once its hub is out of reach.
+    // A space that moved to another server is read here, never written:
+    // its members follow it to the hub its log names. A failover is the
+    // one write a replica takes, once its hub is out of reach. Space 0
+    // also carries the requests of a signed-in account, which go on once
+    // its community moved, as on a server whose community one isn't in.
     let failover = matches!(&request, Request::SubmitEntry(s)
         if s.entry.as_ref().is_some_and(|e| crate::failover::failover_move(e).is_some()));
-    if to.0 != 0
-        && !failover
+    let account = to.0 == 0
+        && matches!(
+            request,
+            Request::MoveSpace(_)
+                | Request::KeepReplica(_)
+                | Request::CreateSpace(_)
+                | Request::PreviewInvite(_)
+                | Request::PublishIdentity(_)
+        );
+    if !failover
+        && !account
         && !matches!(
             request,
             Request::GetHead(_)
@@ -1094,10 +1110,12 @@ async fn handle(
                 | Request::GetHistory(_)
                 | Request::GetPresence(_)
                 | Request::GetVoice(_)
+                | Request::LeaveReport(_)
+                | Request::GatherReports(_)
         )
-        && let Some(hub) = community.moved_to().await
+        && let Some(refusal) = community.moved_refusal().await
     {
-        return to.error(id, &crate::community::moved(&hub), "moved away");
+        return to.error(id, &refusal, "moved away");
     }
     match request {
         Request::OpenSpace(_) => to.error(id, &ApiError::malformed(), "open space handled above"),
@@ -1111,6 +1129,23 @@ async fn handle(
             }
             match crate::moves::ask(app, session, &m).await {
                 Ok(state) => to.reply(id, Reply::MoveState(state)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::LeaveReport(l) => {
+            let Some(report) = l.report else {
+                return to.error(id, &ApiError::malformed(), "no report");
+            };
+            match crate::failover::leave_report(app, community, &session.identity, &report).await {
+                Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GatherReports(_) => {
+            match crate::failover::gather(app, community, &session.identity).await {
+                Ok(reports) => {
+                    to.reply(id, Reply::GatheredReports(pb::GatheredReports { reports }))
+                }
                 Err(f) => to.failure(id, f),
             }
         }
@@ -1143,18 +1178,23 @@ async fn handle(
             ),
             "second auth",
         ),
-        Request::GetHead(_) => match community.head().await {
+        Request::GetHead(g) => match community.head_for_invite(&g.invite_code_hash).await {
             Some(head) => to.reply(id, Reply::Head(head)),
             None => to.reply(id, Reply::Head(pb::Head::default())),
         },
-        Request::PreviewInvite(p) => match app
-            .community
-            .preview_invite(&p.code_hash, now_seconds())
-            .await
-        {
-            Ok(preview) => to.reply(id, Reply::InvitePreview(preview)),
-            Err(e) => to.error(id, &e, "preview"),
-        },
+        Request::PreviewInvite(p) => {
+            let now = now_seconds();
+            let preview = if to.0 == 0 {
+                crate::account::preview_admitting(app, &p.code_hash, now).await
+            } else {
+                Ok(community.preview_invite(&p.code_hash, now).await)
+            };
+            match preview {
+                Ok(Ok(preview)) => to.reply(id, Reply::InvitePreview(preview)),
+                Ok(Err(e)) => to.error(id, &e, "preview"),
+                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+            }
+        }
         Request::GetEntries(g) => {
             match community
                 .entries(&session.identity, g.after, g.from_start, g.limit)
@@ -1180,9 +1220,7 @@ async fn handle(
             if !app.config.bots && adds_bots(&entry) {
                 return to.error(id, &bots_off(), "bots off");
             }
-            if community.space() != 0
-                && let Err(f) = crate::moves::check_ready(app, community, &entry).await
-            {
+            if let Err(f) = crate::moves::check_ready(app, community, &entry).await {
                 return to.failure(id, f);
             }
             let was_member = community.is_member(&session.identity).await;

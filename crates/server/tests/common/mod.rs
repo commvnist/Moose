@@ -104,6 +104,18 @@ impl TestServer {
         pool: PgPool,
         configure: impl FnOnce(&mut Config),
     ) -> Self {
+        let (_, go) = tokio::sync::watch::channel(true);
+        Self::start_listening_once(listener, pool, configure, go).await
+    }
+
+    /// As [`TestServer::start_listening`], serving (and running its rounds
+    /// with other servers) only once `go` is true.
+    async fn start_listening_once(
+        listener: tokio::net::TcpListener,
+        pool: PgPool,
+        configure: impl FnOnce(&mut Config),
+        mut go: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
         let mut config = Config::from_lookup(|name| match name {
             "COMVOIP_DOMAIN" => Some(DOMAIN.into()),
             "COMVOIP_DATABASE_URL" => Some("unused".into()),
@@ -120,6 +132,9 @@ impl TestServer {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let app = started.app.clone();
         let task = tokio::spawn(async move {
+            if go.wait_for(|go| *go).await.is_err() {
+                return;
+            }
             comvoip_server::serve(listener, app, async {
                 let _ = stopped.await;
             })
@@ -439,7 +454,7 @@ impl Client {
 
     pub async fn head(&mut self) -> pb::Head {
         match self
-            .request(Request::GetHead(pb::GetHead {}))
+            .request(Request::GetHead(pb::GetHead::default()))
             .await
             .unwrap()
         {
@@ -574,19 +589,51 @@ pub async fn servers_each(
             )
         })
         .collect();
+    // None serves before all are started: a server's rounds with the
+    // others start as it serves, and a peer's card that can't be read
+    // while that peer is still starting isn't read again for a minute.
+    let (go, waiting) = tokio::sync::watch::channel(false);
     let mut started: Vec<TestServer> = Vec::new();
     for (i, (domain, listener)) in domains.iter().zip(listeners).enumerate() {
         let origins = origins.clone();
-        let server = TestServer::start_listening(listener, fresh_database().await, |c| {
-            c.domain = comvoip_core::address::Host::parse(domain).unwrap();
-            c.hub_moves = true;
-            c.peer_origins = origins.into_iter().collect();
-            configure(i, &started, c);
-        })
+        let server = TestServer::start_listening_once(
+            listener,
+            fresh_database().await,
+            |c| {
+                c.domain = comvoip_core::address::Host::parse(domain).unwrap();
+                c.hub_moves = true;
+                c.peer_origins = origins.into_iter().collect();
+                configure(i, &started, c);
+            },
+            waiting.clone(),
+        )
         .await;
         started.push(server);
     }
+    go.send_replace(true);
     started
+}
+
+/// Waits until each of `servers` set in a network holds its list: one
+/// kept there holds it from the start, one joined once its rounds, which
+/// start as it serves, read it from the keeper. Until then it takes no
+/// server for a network peer.
+pub async fn until_networks_held(servers: &[TestServer]) {
+    let started = std::time::Instant::now();
+    for server in servers.iter().filter(|s| s.app.config.network.is_some()) {
+        while !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM network_lists)")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+        {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "{} didn't read its network's list within 30 seconds",
+                server.app.config.domain
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
 }
 
 /// Stores, for `space` on `server`, a group with two commits (one with a

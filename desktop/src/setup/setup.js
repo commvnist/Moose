@@ -9,7 +9,7 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   const url = linkToOpen(input.value);
   if (!url) {
-    error.textContent = "That isn't an invite link. They look like https://chat.example/invite#…";
+    error.textContent = "That isn't an invite or setup link. An invite looks like https://chat.example/invite#…";
     error.hidden = false;
     return;
   }

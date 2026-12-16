@@ -33,7 +33,7 @@ or run the `curl … | sudo sh -s -- --update` form of the command above.
 
 ## Checking what you run
 
-Releases from v0.4.0 on are signed, and rebuild from source to the same
+Releases from v0.3.0 on are signed, and rebuild from source to the same
 bytes. [releases.md](releases.md) says how to check a release's signature,
 rebuild it yourself, and compare the server in your image with it.
 
@@ -132,10 +132,12 @@ runs.
 ## Calls for other servers
 
 A conversation's call can run on the call service of one of its members'
-homes when that is nearer to them than the server hosting the
-conversation. Your server answers such calls only for its own accounts and
-the members of its community, and only for calls another server vouches
-for with its server key; the call's encryption keys still come from its
+homes, or of a server in the hosting server's network that keeps copies of
+it (see "Server networks"), when that is nearer to its callers than the
+server hosting the conversation. Your server answers such calls only for
+its own accounts and the members of its community, or for calls a server
+in its network vouches for, and only for calls another server vouches for
+with its server key; the call's encryption keys still come from its
 callers alone. To keep every call of your server on your own call service
 and run none for other servers, set `COMVOIP_FEDERATED_CALLS=false` in
 `/opt/comvoip/.env` and run the update command.
@@ -198,10 +200,17 @@ deleted and copied again. A copy your server keeps of a conversation whose serve
 still reach stays with that server when told of a takeover, and follows
 it only once that server takes it or can't be reached. Your server
 answers about a takeover only to servers that
-conversation's log names. To take no conversations over, set `COMVOIP_FAILOVER=false` in
-`/opt/comvoip/.env` and run the update command; your server still settles
-takeovers made elsewhere, and members can still move conversations by
-hand.
+conversation's log names. A community whose copy your server keeps for
+your network is taken over the same way, by a member with "Manage
+server"; such a takeover needs reports from more than half of all its
+members (bots aside) to happen within a week of its last move, unless every other
+server keeping its copy can't reach its server either. If your server's
+own community is taken over elsewhere while your server was cut off, it
+gives way the same way once back: it keeps its accounts, sign-in and
+conversations, as after a move. To take no conversations or communities
+over, set `COMVOIP_FAILOVER=false` in `/opt/comvoip/.env` and run the
+update command; your server still settles takeovers made elsewhere, and
+members can still move conversations by hand.
 
 For the conversations it keeps a copy of, your server also passes its
 accounts' traffic on to the server hosting each one, so their apps need
@@ -235,7 +244,8 @@ home to, so it is off unless you set `COMVOIP_HOST_FOR_MEMBERS=true` in
 `/opt/comvoip/.env` and run the update command. Each such conversation
 counts against the member who asked for it as one of the 500
 conversations an account may keep, one copy at a time, within the same
-size bounds.
+size bounds. Once your community moves to another server, your server
+hosts no more such conversations: the new server keeps its members.
 
 ## Open sign-up
 
@@ -281,7 +291,11 @@ chat.example.org's network" (naming that server) under the conversation's
 server: any member turns it on, which names the network's servers in the
 conversation's signed log, and each of them copies it within a minute and
 keeps it up to date, as a member's home does (the same bounds, at most 500
-for each server hosting them). Any member can turn it off again ("Stop keeping copies on the
+for each server hosting them). While the hosting server can't be reached,
+members read the conversation's history from those copies, and once it has
+been out of reach for 15 minutes a member's app can move the conversation
+to the server whose copy it reads, which then hosts it, as a member's home
+server would. Any member can turn it off again ("Stop keeping copies on the
 network"), and those servers then delete their copies. They see who is in
 those conversations and when messages are sent, as the hosting server
 does, but not what they say.
@@ -291,6 +305,31 @@ the server from `COMVOIP_NETWORK_SERVERS`) and run the update command: the
 copies kept for the network are deleted within about 70 minutes. Your server
 can't make other servers delete theirs. A server keeps no copies for its
 network while `COMVOIP_REPLICAS=false`.
+
+The servers of a network also keep copies of each other's communities
+once the community's log names them: a member with the "Manage server"
+permission names them, never members' home servers. A server keeping one
+sees the community's whole log (its name, channels, roles, members and
+their nicknames, and its invites, though never a code that still lets
+anyone join) and when messages are sent, as the community's own server does,
+but not what they say. Apps don't offer this yet.
+
+A member with "Manage server" can also move the community to a server
+keeping its copy, which then hosts it; members' apps follow it there. Your
+server keeps its accounts, sign-in and the conversations it hosts, and
+keeps serving the community's history, but takes no more changes to it,
+and makes no more accounts by its invites: an old invite link sends people
+to the new server, with the same code. A server that a community moved to
+makes accounts for people invited to it, and lets members move their
+account there, as for its own community. To make accounts only for your
+own community, set this in `/opt/comvoip/.env` and run the update command:
+
+```sh
+COMVOIP_ACCOUNTS_FOR_HOSTED=false
+```
+
+People invited to a community that moved to your server then make their
+account on another server and join from there.
 
 ## Limits per network
 

@@ -67,6 +67,16 @@ async fn servers_linking(
     domains: &[&str],
     links: &[(&str, &str)],
 ) -> (Vec<TestServer>, watch::Sender<bool>) {
+    servers_linking_with(domains, links, |_, _, _| {}).await
+}
+
+/// As [`servers_linking`], each server further set by `more`, which may
+/// set the failover's wait back.
+async fn servers_linking_with(
+    domains: &[&str],
+    links: &[(&str, &str)],
+    more: impl Fn(usize, &[TestServer], &mut Config),
+) -> (Vec<TestServer>, watch::Sender<bool>) {
     let mut fronts = Vec::new();
     for _ in links {
         fronts.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -79,8 +89,9 @@ async fn servers_linking(
                 .unwrap()
         })
         .collect();
-    let all = servers_each(domains, |_, _, c| {
+    let all = servers_each(domains, |i, started, c| {
         c.failover_after = Duration::from_secs(1);
+        more(i, started, c);
         for ((from, to), origin) in links.iter().zip(&origins) {
             if c.domain.to_string() == *from {
                 c.peer_origins
@@ -94,6 +105,7 @@ async fn servers_linking(
         let target = domains.iter().position(|d| d == to).unwrap();
         link(front, all[target].addr, &cut);
     }
+    until_networks_held(&all).await;
     (all, cut)
 }
 
@@ -1189,4 +1201,658 @@ async fn a_hub_its_failovers_server_kept_reaching_does_not_give_way() {
         .entry(&split.chat.alice.identity, invite(b"after"))
         .await;
     split.chat.at_a_alice.submit(next).await.unwrap();
+}
+
+/// Servers a, b and c: a keeps a network listing c, which joins it and
+/// reaches a only through a link the test cuts; b is in no network.
+async fn network_three() -> (Vec<TestServer>, watch::Sender<bool>) {
+    use comvoip_server::config::NetworkConfig;
+    use comvoip_server::network::Invite;
+    servers_linking_with(&[A, B, C], &[(C, A)], |i, started, c| {
+        c.network_every = Duration::from_millis(500);
+        c.network = match i {
+            0 => Some(NetworkConfig::Keep([Host::parse(C).unwrap()].into())),
+            2 => Some(NetworkConfig::Join(Invite {
+                id: started[0].app.server.public(),
+                keeper: Host::parse(A).unwrap(),
+            })),
+            _ => None,
+        };
+    })
+    .await
+}
+
+/// The complete copy `server` keeps of conversation `space` hosted at a,
+/// once it holds one.
+async fn until_copied(server: &TestServer, space: u64) -> u64 {
+    let copy = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM spaces WHERE replica AND copied_at IS NOT NULL
+             AND moved_from = $1 AND moved_space = $2",
+        )
+        .bind(A)
+        .bind(space as i64)
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap()
+    };
+    until("a network copy to be complete", || async {
+        copy().await.is_some()
+    })
+    .await;
+    copy().await.unwrap() as u64
+}
+
+/// R2 for a member whose home keeps no copy: a conversation that keeps
+/// copies on its hub's network peer, and none on members' homes, is read
+/// at that peer by a member with no account there once the hub is cut
+/// off, and fails over to it.
+#[tokio::test]
+async fn a_member_reads_a_network_copy_without_an_account_there_and_fails_over_to_it() {
+    let (all, cut) = network_three().await;
+    let (a, c) = (&all[0], &all[2]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let copies = Change::ReplicaSet(pb::ReplicaSet {
+        add: vec![C.into()],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    let entry = chat.at_a_alice.entry(&chat.alice.identity, copies).await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+    let copy = until_copied(c, chat.space).await;
+    let head = chat.at_a_alice.head().await.sequence as i64;
+    until("the copy to take the whole log", || async {
+        log_head(c, copy).await == head
+    })
+    .await;
+
+    // Bob, at home on b, signs in at c, where he has no account: asked to
+    // keep a copy, c names the one it keeps, which he reads.
+    let (mut at_c_bob, _) =
+        Client::login_with(c, &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    let found = keep(&mut at_c_bob, A, chat.space, &chat.root)
+        .await
+        .unwrap();
+    assert_eq!(
+        (found.state, found.space),
+        (pb::replica_state::State::Ready as i32, copy)
+    );
+    let ready = at_c_bob.open_space(copy).await.unwrap();
+    assert!(ready.member);
+    assert_eq!(at_c_bob.entries().await.unwrap().len() as i64, head + 1);
+    // Read-only while a is the hub.
+    let early = at_c_bob
+        .entry(&chat.bob.identity, invite(b"while a is the hub"))
+        .await;
+    let refused = at_c_bob.submit(early).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
+
+    // a is cut off from c; Bob's failover lands there, and he writes.
+    cut.send_replace(true);
+    until_out_of_reach(c, copy).await;
+    let moved = failover_entry(&mut at_c_bob, &chat.bob, C, copy).await;
+    at_c_bob.submit(moved).await.unwrap();
+    let entry = at_c_bob
+        .entry(&chat.bob.identity, invite(b"after the failover"))
+        .await;
+    at_c_bob.submit(entry).await.unwrap();
+}
+
+/// `person`'s report, on the log `client`'s open copy holds, that
+/// a.example was out of reach for the last 15 minutes.
+async fn own_report(client: &mut Client, person: &Person) -> Signed {
+    let state = Community::replay(&client.entries().await.unwrap()).unwrap();
+    let at = now();
+    sign_reachability(
+        &person.identity,
+        &state,
+        &Host::parse(A).unwrap(),
+        at - FAILOVER_AFTER_SECONDS,
+        at,
+    )
+}
+
+async fn leave(client: &mut Client, report: Signed) -> Result<Reply, pb::Error> {
+    client
+        .request(Request::LeaveReport(pb::LeaveReport {
+            report: Some(report),
+        }))
+        .await
+}
+
+/// Record 0005 item 6: within a week of the last move, a failover carrying
+/// the reports of most members is taken, though another member's home
+/// still reaches the hub. Carol's device, cut off from a though her home
+/// reaches it, leaves her report at her home's copy; Bob's home gathers it
+/// for his failover.
+#[tokio::test]
+async fn reports_gathered_from_most_members_exempt_a_failover_within_a_week() {
+    let (all, cut) = servers_linking(&[A, B, C, D], &[(B, A)]).await;
+    let (a, b, c, d) = (&all[0], &all[1], &all[2], &all[3]);
+    let mut moved = moved_to_a(a, d, D).await;
+    let carol = Person::new();
+    join_by_invite(
+        a,
+        &mut moved.at_a_alice,
+        &moved.chat.alice,
+        &carol,
+        "carol@c.example",
+    )
+    .await;
+    let (mut at_b_bob, at_b) = kept_at(b, &moved.chat.bob, "bob@b.example", a, &moved).await;
+    let (mut at_c_carol, at_c) = kept_at(c, &carol, "carol@c.example", a, &moved).await;
+
+    cut.send_replace(true);
+    at_c_carol.open_space(at_c).await.unwrap();
+    // Only a member's own report is left.
+    let bobs = own_report(&mut at_c_carol, &moved.chat.bob).await;
+    let refused = leave(&mut at_c_carol, bobs).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted, "{refused:?}");
+    let carols = own_report(&mut at_c_carol, &carol).await;
+    leave(&mut at_c_carol, carols.clone()).await.unwrap();
+
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let Reply::GatheredReports(gathered) = at_b_bob
+        .request(Request::GatherReports(pb::GatherReports {}))
+        .await
+        .unwrap()
+    else {
+        panic!("gathered reports were expected");
+    };
+    assert_eq!(gathered.reports, vec![carols]);
+    let log = at_b_bob.entries().await.unwrap();
+    let state = Community::replay(&log).unwrap();
+    let mut reports = vec![own_report(&mut at_b_bob, &moved.chat.bob).await];
+    reports.extend(gathered.reports);
+    let failover = at_b_bob
+        .entry(
+            &moved.chat.bob.identity,
+            Change::HubMove(pb::HubMove {
+                space: at_b,
+                to_domain: B.into(),
+                reason: pb::MoveReason::Failover as i32,
+                base_sequence: state.head_sequence,
+                reachability: reports,
+            }),
+        )
+        .await;
+    at_b_bob.submit(failover).await.unwrap();
+    assert_eq!(followed_from(c, at_c).await.as_deref(), Some(A));
+}
+
+/// Servers a, b, c and d: a keeps a network listing c and d, which join
+/// it; b is in no network.
+async fn network_four() -> Vec<TestServer> {
+    use comvoip_server::config::NetworkConfig;
+    use comvoip_server::network::Invite;
+    let (all, _) = servers_linking_with(&[A, B, C, D], &[], |i, started, c| {
+        c.network_every = Duration::from_millis(500);
+        c.network = match i {
+            0 => Some(NetworkConfig::Keep(
+                [Host::parse(C).unwrap(), Host::parse(D).unwrap()].into(),
+            )),
+            2 | 3 => Some(NetworkConfig::Join(Invite {
+                id: started[0].app.server.public(),
+                keeper: Host::parse(A).unwrap(),
+            })),
+            _ => None,
+        };
+    })
+    .await;
+    all
+}
+
+/// `person`, homed at `home`, reading the copy `server` keeps of `chat`
+/// as a member with no account there.
+async fn reading_copy(
+    server: &TestServer,
+    chat: &Conversation,
+    person: &Person,
+    home: &str,
+) -> Client {
+    let (mut client, _) = Client::login_with(server, person, person.document_at(home, 1)).await;
+    let found = keep(&mut client, A, chat.space, &chat.root).await.unwrap();
+    assert_eq!(found.state, pb::replica_state::State::Ready as i32);
+    client.open_space(found.space).await.unwrap();
+    client
+}
+
+async fn gather(client: &mut Client) -> Vec<Signed> {
+    let Reply::GatheredReports(gathered) = client
+        .request(Request::GatherReports(pb::GatherReports {}))
+        .await
+        .unwrap()
+    else {
+        panic!("gathered reports were expected");
+    };
+    gathered.reports
+}
+
+/// A report left at one network server keeping a copy is gathered at
+/// another, which its log names as keeping copies though as no member's
+/// home; the other servers are asked once per copy in 30 seconds, however
+/// often members gather there.
+#[tokio::test]
+async fn a_report_left_at_one_keeper_is_gathered_at_another_and_keepers_are_asked_at_most_twice_a_minute()
+ {
+    let all = network_four().await;
+    let (a, c, d) = (&all[0], &all[2], &all[3]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let copies = Change::ReplicaSet(pb::ReplicaSet {
+        add: vec![C.into(), D.into()],
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    let entry = chat.at_a_alice.entry(&chat.alice.identity, copies).await;
+    chat.at_a_alice.submit(entry).await.unwrap();
+    let head = chat.at_a_alice.head().await.sequence as i64;
+    for server in [c, d] {
+        let copy = until_copied(server, chat.space).await;
+        until("the copy to take the whole log", || async {
+            log_head(server, copy).await == head
+        })
+        .await;
+    }
+
+    let (bob, alice) = (&chat.bob, &chat.alice);
+    let mut at_d_bob = reading_copy(d, &chat, bob, "bob@b.example").await;
+    let bobs = own_report(&mut at_d_bob, bob).await;
+    leave(&mut at_d_bob, bobs.clone()).await.unwrap();
+    let mut at_c_bob = reading_copy(c, &chat, bob, "bob@b.example").await;
+    assert_eq!(gather(&mut at_c_bob).await, vec![bobs.clone()]);
+
+    // Alice's report, left at d since, isn't asked for again yet.
+    let mut at_d_alice = reading_copy(d, &chat, alice, "alice@a.example").await;
+    let alices = own_report(&mut at_d_alice, alice).await;
+    leave(&mut at_d_alice, alices).await.unwrap();
+    assert_eq!(gather(&mut at_c_bob).await, vec![bobs]);
+}
+
+// -- Communities (S14) --------------------------------------------------------
+
+/// Servers `domains`, the first keeping a network listing the others,
+/// which join it; each `(from, to)` of `links` reaches `to` only through a
+/// link the test cuts.
+async fn community_network(
+    domains: &[&str],
+    links: &[(&str, &str)],
+) -> (Vec<TestServer>, watch::Sender<bool>) {
+    community_network_with(domains, links, |_| {}).await
+}
+
+/// As [`community_network`], each server further set by `more`.
+async fn community_network_with(
+    domains: &[&str],
+    links: &[(&str, &str)],
+    more: impl Fn(&mut Config),
+) -> (Vec<TestServer>, watch::Sender<bool>) {
+    use comvoip_server::config::NetworkConfig;
+    use comvoip_server::network::Invite;
+    let listed: std::collections::BTreeSet<Host> = domains[1..]
+        .iter()
+        .map(|d| Host::parse(d).unwrap())
+        .collect();
+    servers_linking_with(domains, links, |i, started, c| {
+        c.network_every = Duration::from_millis(500);
+        c.network = Some(if i == 0 {
+            NetworkConfig::Keep(listed.clone())
+        } else {
+            NetworkConfig::Join(Invite {
+                id: started[0].app.server.public(),
+                keeper: Host::parse(A).unwrap(),
+            })
+        });
+        more(c);
+    })
+    .await
+}
+
+/// A community the owner, at home on a, founded there, with a text
+/// channel; the owner's connection to it.
+async fn community_on_a(a: &TestServer, owner: &Person) -> Client {
+    let document = owner.document_at("owner@a.example", 1);
+    let (mut client, _) = Client::login_with(a, owner, document.clone()).await;
+    let found = sign_entry(
+        &owner.identity,
+        0,
+        None,
+        now(),
+        Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(document),
+            ..Default::default()
+        }),
+    );
+    client
+        .submit_with_token(found, a.claim_token.as_ref().unwrap())
+        .await
+        .unwrap();
+    let text = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Text.into(),
+        name: "chat".into(),
+        ..Default::default()
+    });
+    let entry = client.entry(&owner.identity, text).await;
+    client.submit(entry).await.unwrap();
+    client
+}
+
+/// `person`, at `address`, joins the community on a by an invite made
+/// for them; their connection to it.
+async fn joins_community(
+    a: &TestServer,
+    owner_client: &mut Client,
+    owner: &Person,
+    person: &Person,
+    address: &str,
+) -> Client {
+    let code = person.id().as_bytes()[..8].to_vec();
+    let entry = owner_client
+        .entry(&owner.identity, invite_for(&code, person))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+    let document = person.document_at(address, 1);
+    let (mut client, _) = Client::login_with(a, person, document.clone()).await;
+    let joined = Change::Join(pb::Join {
+        invite_code: code,
+        identity_document: Some(document),
+        ..Default::default()
+    });
+    let entry = client.entry(&person.identity, joined).await;
+    client.submit(entry).await.unwrap();
+    client
+}
+
+/// Names `servers` to keep copies of the community `client` has open.
+async fn keep_community_on(client: &mut Client, owner: &Person, servers: &[&str]) {
+    let change = Change::ReplicaSet(pb::ReplicaSet {
+        add: servers.iter().map(|d| d.to_string()).collect(),
+        remove: vec![],
+        homes: pb::ReplicaHomes::Off as i32,
+    });
+    let entry = client.entry(&owner.identity, change).await;
+    client.submit(entry).await.unwrap();
+}
+
+/// The complete copy `server` keeps of the one space it copies from `hub`.
+async fn copy_following(server: &TestServer, hub: &str) -> Option<u64> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM spaces WHERE replica AND copied_at IS NOT NULL AND moved_from = $1",
+    )
+    .bind(hub)
+    .fetch_optional(&server.pool)
+    .await
+    .unwrap()
+    .map(|id| id as u64)
+}
+
+/// The side of a split that won against `server`'s own community.
+async fn founding_superseded_by(server: &TestServer) -> Option<pb::Superseded> {
+    let side: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT superseded FROM founding_superseded WHERE space = 0")
+            .fetch_optional(&server.pool)
+            .await
+            .unwrap();
+    side.map(|s| pb::Superseded::decode(s.as_slice()).unwrap())
+}
+
+/// R2 for communities: a community whose server is cut off from the
+/// network servers keeping its copies fails over to one by an admin's
+/// move; the other copy follows it there, and once the link is back the
+/// community's server, which kicked a member meanwhile, gives way to it:
+/// it refuses writes naming the new hub and tells its members, and the new
+/// hub holds the kicked member out until a member carries the kick over.
+#[tokio::test]
+async fn a_community_cut_off_from_its_server_fails_over_to_a_network_copy_and_members_follow() {
+    let (all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let owner = Person::new();
+    let mut at_a_owner = community_on_a(a, &owner).await;
+    let (bob, carol) = (Person::new(), Person::new());
+    joins_community(a, &mut at_a_owner, &owner, &bob, "bob@home.example").await;
+    joins_community(a, &mut at_a_owner, &owner, &carol, "carol@home.example").await;
+    let role = Change::CreateRole(pb::CreateRole {
+        name: "Admin".into(),
+        permissions: comvoip_core::permissions::Permissions::MANAGE_SERVER.0,
+        ..Default::default()
+    });
+    let entry = at_a_owner.entry(&owner.identity, role).await;
+    let admin = at_a_owner.submit(entry).await.unwrap().sequence;
+    let roles = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: bob.id().to_vec(),
+        roles: vec![admin],
+    });
+    let entry = at_a_owner.entry(&owner.identity, roles).await;
+    at_a_owner.submit(entry).await.unwrap();
+    keep_community_on(&mut at_a_owner, &owner, &[B, C]).await;
+    let (at_b, at_c) = (until_copied(b, 0).await, until_copied(c, 0).await);
+    let head = at_a_owner.head().await.sequence as i64;
+    for (server, id) in [(b, at_b), (c, at_c)] {
+        until("a copy to take the whole log", || async {
+            log_head(server, id).await == head
+        })
+        .await;
+    }
+
+    cut.send_replace(true);
+    // Meanwhile, on the community's server, the owner kicks Carol.
+    let kicked = at_a_owner.entry(&owner.identity, kick(&carol)).await;
+    at_a_owner.submit(kicked.clone()).await.unwrap();
+
+    // Bob, an admin, signs in at b, where he has no account, and fails the
+    // community over to its copy there once b found a out of reach: his
+    // report alone, so it counts against the weekly limit, which a
+    // community that never moved is within.
+    let (mut at_b_bob, _) =
+        Client::login_with(b, &bob, bob.document_at("bob@home.example", 1)).await;
+    assert!(at_b_bob.open_space(at_b).await.unwrap().member);
+    until_out_of_reach(b, at_b).await;
+    let moved = failover_entry(&mut at_b_bob, &bob, B, at_b).await;
+    at_b_bob.submit(moved.clone()).await.unwrap();
+    let after = at_b_bob
+        .entry(&bob.identity, invite_for(b"after", &Person::new()))
+        .await;
+    at_b_bob.submit(after).await.unwrap();
+
+    // c, which a doesn't reach either, follows b with the copy it kept,
+    // and makes no second one of b's listing.
+    until(
+        "c's only copy to follow the new hub and take the failover",
+        || async {
+            let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces WHERE replica")
+                .fetch_one(&c.pool)
+                .await
+                .unwrap();
+            match copy_following(c, B).await {
+                Some(copy) => copies == 1 && log_head(c, copy).await == log_head(b, at_b).await,
+                None => false,
+            }
+        },
+    )
+    .await;
+
+    // The link is back: the community's server learns of the failover,
+    // which wins against its kick, since Bob still may manage the server
+    // there.
+    cut.send_replace(false);
+    tell_now(b).await;
+    until("the community's server to give way", || async {
+        founding_superseded_by(a).await.is_some()
+    })
+    .await;
+    let side = founding_superseded_by(a).await.unwrap();
+    assert_eq!((side.domain.as_str(), side.space), (B, at_b));
+    let told = at_a_owner
+        .event_where(|e| match e {
+            pb::event::Event::Superseded(s) => Some(s),
+            _ => None,
+        })
+        .await;
+    assert_eq!((told.domain.as_str(), told.space), (B, at_b));
+    assert_eq!(told.entries, vec![moved]);
+    let late = at_a_owner.entry(&owner.identity, invite(b"late")).await;
+    let refused = at_a_owner.submit(late).await.unwrap_err();
+    assert_eq!(
+        (
+            code(&refused),
+            refused.moved_domain.as_str(),
+            refused.moved_space
+        ),
+        (ErrorCode::SpaceMoved, B, at_b),
+        "{refused:?}"
+    );
+    let (_, ready) = Client::login_with(a, &owner, owner.document_at("owner@a.example", 1)).await;
+    let ready = ready.unwrap();
+    assert_eq!(ready.superseded.map(|s| s.domain).as_deref(), Some(B));
+
+    // b holds Carol out until a member carries the kick over.
+    until("the new hub to hold the old hub's side", || async {
+        holds_lost_side(b, at_b).await
+    })
+    .await;
+    let (mut at_b_carol, _) =
+        Client::login_with(b, &carol, carol.document_at("carol@home.example", 1)).await;
+    assert!(!at_b_carol.open_space(at_b).await.unwrap().member);
+    let (mut at_b_owner, _) =
+        Client::login_with(b, &owner, owner.document_at("owner@a.example", 1)).await;
+    let ready = at_b_owner.open_space(at_b).await.unwrap();
+    assert!(ready.member);
+    assert_eq!(
+        ready.lost_branch.map(|l| l.entries),
+        Some(vec![kicked.clone()])
+    );
+    let carried = at_b_owner
+        .entry(
+            &owner.identity,
+            Change::LostBranch(pb::LostBranch {
+                entries: vec![kicked],
+            }),
+        )
+        .await;
+    at_b_owner.submit(carried).await.unwrap();
+    let state = Community::replay(&at_b_owner.entries().await.unwrap()).unwrap();
+    assert!(state.is_member(&bob.id()) && !state.is_member(&carol.id()));
+    // Nor does c copy the log a listed before it learned of the failover.
+    let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces WHERE replica")
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!((copies, copy_following(c, B).await.is_some()), (1, true));
+}
+
+/// Within a week of a community's last move, a failover is taken while
+/// every other server keeping its copy is out of reach of its hub too:
+/// those servers are asked, not members' homes (the owner's, a, which
+/// keeps no copy, would refuse).
+#[tokio::test]
+async fn a_community_that_moved_this_week_fails_over_while_every_other_copy_is_out_of_reach() {
+    let (all, cut) = community_network(&[A, B, C, D], &[(C, B), (D, B)]).await;
+    let (a, b, c, d) = (&all[0], &all[1], &all[2], &all[3]);
+    let owner = Person::new();
+    let mut at_a_owner = community_on_a(a, &owner).await;
+    // Two members at home on a who report nothing: the owner's report
+    // alone doesn't exempt the failover from the weekly limit, and a,
+    // which keeps no copy, would answer for their homes that it doesn't
+    // find b out of reach.
+    for name in ["dave", "erin"] {
+        let address = format!("{name}@a.example");
+        joins_community(a, &mut at_a_owner, &owner, &Person::new(), &address).await;
+    }
+    keep_community_on(&mut at_a_owner, &owner, &[B, C, D]).await;
+    let at_b = until_copied(b, 0).await;
+    let head = at_a_owner.head().await.sequence;
+    let entry = at_a_owner
+        .entry(
+            &owner.identity,
+            Change::HubMove(pb::HubMove {
+                space: at_b,
+                to_domain: B.into(),
+                reason: pb::MoveReason::Manual as i32,
+                base_sequence: head,
+                reachability: vec![],
+            }),
+        )
+        .await;
+    at_a_owner.submit(entry).await.unwrap();
+    until("b's copy to land as the hub", || async {
+        sqlx::query_scalar::<_, bool>("SELECT landed AND NOT replica FROM spaces WHERE id = $1")
+            .bind(at_b as i64)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let head = log_head(b, at_b).await;
+    until("c and d to keep copies from b holding the move", || async {
+        for server in [c, d] {
+            match copy_following(server, B).await {
+                Some(copy) if log_head(server, copy).await == head => {}
+                _ => return false,
+            }
+        }
+        true
+    })
+    .await;
+    let at_c = copy_following(c, B).await.unwrap();
+    let at_d = copy_following(d, B).await.unwrap();
+
+    cut.send_replace(true);
+    until_out_of_reach(c, at_c).await;
+    until_out_of_reach(d, at_d).await;
+    let (mut at_c_owner, _) =
+        Client::login_with(c, &owner, owner.document_at("owner@a.example", 1)).await;
+    assert!(at_c_owner.open_space(at_c).await.unwrap().member);
+    let moved = failover_entry_naming(&mut at_c_owner, &owner, C, at_c, B).await;
+    at_c_owner.submit(moved).await.unwrap();
+    let after = at_c_owner
+        .entry(&owner.identity, invite_for(b"after", &Person::new()))
+        .await;
+    at_c_owner.submit(after).await.unwrap();
+}
+
+/// The founding server, as a community's old hub, refuses a failover of
+/// its space 0 whose new server kept asking it about the community, as an
+/// old hub of a numbered space does: that server took it on the premise
+/// that it couldn't reach the founding server.
+#[tokio::test]
+async fn a_founding_server_refuses_a_failover_whose_server_kept_reaching_it() {
+    // Servers wait as long as they do in use before a failover.
+    let (all, _cut) = community_network_with(&[A, B], &[], |c| {
+        c.failover_after = Duration::from_secs(FAILOVER_AFTER_SECONDS);
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let owner = Person::new();
+    let mut at_a_owner = community_on_a(a, &owner).await;
+    keep_community_on(&mut at_a_owner, &owner, &[B]).await;
+    let at_b = until_copied(b, 0).await;
+    // An entry b's copy takes only by its follower asking a about the
+    // community.
+    let entry = at_a_owner
+        .entry(&owner.identity, invite_for(b"asked", &Person::new()))
+        .await;
+    let head = at_a_owner.submit(entry).await.unwrap().sequence as i64;
+    until("b's follower to take the next entry from a", || async {
+        log_head(b, at_b).await == head
+    })
+    .await;
+
+    let log = at_a_owner.entries().await.unwrap();
+    let failover = bobs_failover_on(&log, log.len() - 1, &owner, at_b);
+    let notice = pb::PeerFailover {
+        from_domain: A.into(),
+        from_space: 0,
+        space: at_b,
+        entry: Some(failover),
+        messages_through: 0,
+        superseded: None,
+    };
+    assert_eq!(tell_as_b(b, A, notice).await, 200);
+    assert!(founding_superseded_by(a).await.is_none());
+    assert_eq!(log_head(a, 0).await, head);
+    let next = at_a_owner
+        .entry(&owner.identity, invite_for(b"after", &Person::new()))
+        .await;
+    at_a_owner.submit(next).await.unwrap();
 }
