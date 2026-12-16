@@ -1337,8 +1337,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         askForCopies(c);
         backToHub(c);
         // The account's own work at home, done once, on its own sign-in.
-        if (c.via === null && c.host === saved?.home) relayAll();
-        if (c.via === null && c.host === saved?.home) {
+        if (!c.member && c.host === saved?.home) relayAll();
+        if (!c.member && c.host === saved?.home) {
           void syncInbox();
           void startDms();
         }
@@ -2273,13 +2273,15 @@ function followCommunity(c: Conn, domain: string, space: string) {
     // Read from a copy, it follows a failover to that copy, now the hub.
     readCopies.delete(s.key);
     s.reading = null;
-    connOf(s)?.spaces.delete(s.key);
+    const from = connOf(s);
+    from?.spaces.delete(s.key);
     s.host = host;
     s.space = space;
     s.moving?.(null);
     s.moving = null;
     const to = connAt(s, host);
     to.spaces.set(s.key, s);
+    if (from && from !== to) leftBehind(from, s);
     if (to.signedIn) {
       session.open_space(Date.now());
       afterSpace(to, s);
@@ -2290,6 +2292,25 @@ function followCommunity(c: Conn, domain: string, space: string) {
   // Taken from `c`, which keeps only signing in.
   c.session = null;
   hostCommunity(c, kept.at, null, null, session);
+}
+
+/// A member key's connection that `s`, a community known by that key,
+/// no longer uses: it signs out there. A connection reaching anything
+/// else is left as it was.
+function leftBehind(c: Conn, s: Space) {
+  const keyed = keyedOf(s);
+  if (keyed === null || c.spaces.size > 0) return;
+  if (c.via === keyed) {
+    closeIfIdle(c);
+  } else if (c.host === keyed && conns.get(keyed) === c) {
+    // Its founding connection, signed in again for a stay there.
+    c.session?.free();
+    c.session = null;
+    c.signedIn = false;
+    const ws = c.socket;
+    c.socket = null;
+    ws?.close();
+  }
 }
 
 /// `c`'s community gave way to the side of a split that won against the

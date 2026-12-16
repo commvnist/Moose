@@ -4787,6 +4787,9 @@ test("an admin's app fails a community over to its network's copy while its serv
       await expect(log(dave).getByText(/^back at x/).first()).toBeVisible({ timeout: 10_000 });
     }).toPass({ timeout: 180_000 });
     expect(Number(count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control"))).toBeGreaterThan(2);
+    // Dave, at home on z, takes part under a member key: neither x nor y,
+    // which he followed the community to and back from, saw his account.
+    for (const s of [x, y]) expect(count(s, "SELECT count(*) FROM identities WHERE address LIKE 'dave@%'")).toBe("0");
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
