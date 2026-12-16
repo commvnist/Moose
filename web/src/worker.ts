@@ -1736,14 +1736,15 @@ async function search(where: string, k: Keeper | null | undefined, query: string
   const shown = (k?.screen.view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
   const channels = shown.map((c) => c.id);
   if (!place || channels.length === 0) return { hits: [], capped: false, partial: false };
-  const found = await history.search([{ ...place, channels }], query, SEARCH_LIMIT);
   // What automod hides is found only by those who may show it.
   const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
   const session = k?.session;
-  return {
-    ...found,
-    hits: found.hits.filter((h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
-  };
+  return history.search(
+    [{ ...place, channels }],
+    query,
+    SEARCH_LIMIT,
+    (h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text),
+  );
 }
 
 /// Shows the kept messages of `channel` from message `id` to those shown,
