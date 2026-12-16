@@ -10,8 +10,7 @@ Needs Node 22, the `wasm32-unknown-unknown` Rust target and
 
 ```sh
 npm ci --ignore-scripts
-npm run build                       # engine to WebAssembly, type check, bundle into dist/
-VITE_COMVOIP_MEMBER_KEYS=1 npm run build  # the same, with member keys, as the tests expect
+VITE_COMVOIP_MEMBER_KEYS=1 npm run build  # engine to WebAssembly, type check, bundle into dist/, with member keys as the tests expect (releases build without)
 cargo build -p comvoip-server       # the server the tests run
 COMVOIP_TEST_DATABASE_URL=postgres://… COMVOIP_TEST_LIVEKIT=/path/to/livekit-server npm test
 ```

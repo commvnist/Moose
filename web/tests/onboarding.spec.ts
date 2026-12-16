@@ -4359,7 +4359,8 @@ test("a community moves to a server keeping its copy, its members follow it, and
 
     const bob = await browserFor();
     await joinByInvite(bob, oldInvite, "Bob");
-    await expect(log(bob).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    // The channel's name shows once a message brings the names key.
+    await expect(bob.getByRole("log", { name: /^Messages in / }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
     await send(alice, "before the move");
     await expect(log(bob).getByText("before the move")).toBeVisible({ timeout: 30_000 });
 
@@ -4524,11 +4525,14 @@ test("a member reads a community from its network's copy while its server is sto
 
     // Said while Dave's page is closed, and kept on y; then x stops.
     await dave.close();
+    const atX = () => count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control");
+    const before = atX();
     await send(alice, "said while dave was away");
+    // Stored at x first (a sealed send waits for its tokens), then copied.
+    await expect.poll(atX, { timeout: 60_000 }).not.toBe(before);
+    const stored = atX();
     const texts = "SELECT count(*) FROM messages m JOIN spaces s ON s.id = m.space WHERE s.replica AND NOT m.control";
-    await expect.poll(() => count(y, texts), { timeout: 90_000, intervals: [2_000] }).toBe(
-      count(x, "SELECT count(*) FROM messages WHERE space = 0 AND NOT control"),
-    );
+    await expect.poll(() => count(y, texts), { timeout: 90_000, intervals: [2_000] }).toBe(stored);
     await stop(servers[0]);
 
     // Opened again, Dave's app reads it from y's copy.
@@ -4566,7 +4570,7 @@ test("a member reads a community from its network's copy while its server is sto
     await erin.getByLabel("What should people call you?").fill("Erin");
     await byPassword(erin);
     await erin.getByRole("button", { name: "Join Harbour club" }).click();
-    await expect(log(erin).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
+    await expect(erin.getByRole("log", { name: /^Messages in / }).getByText("Say hello!")).toBeVisible({ timeout: 60_000 });
     await addServer(erin, lantern, "Lantern club");
     await expect(log(erin).getByText("after the move")).toBeVisible({ timeout: 60_000 });
 
@@ -4906,8 +4910,6 @@ test("a member whose home keeps no copy reads a conversation from its server's n
   }
 });
 
-/// Prepended to the engine worker's script: its WebSockets to each of
-/// `ports`' domains, named without a port, go to that domain's port.
 /// The app as released, built into a folder named for `name`: it makes no
 /// member keys, which the build the browser tests serve otherwise makes
 /// (`VITE_COMVOIP_MEMBER_KEYS=1`), since a community known by one can't
@@ -4921,6 +4923,8 @@ function releasedApp(name: string): string {
   return dist;
 }
 
+/// Prepended to the engine worker's script: its WebSockets to each of
+/// `ports`' domains, named without a port, go to that domain's port.
 function socketsAtPorts(ports: Record<string, number>): string {
   return `(() => {
   const ports = ${JSON.stringify(ports)};

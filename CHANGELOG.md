@@ -83,8 +83,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   hour come out of the same hourly allowance as signed-in messages, and
   pins, texts in slow-mode channels and texts with files still go signed
   in. Moderators check reports of such messages by opening the message
-  themselves. Anyone watching the network can still match sends to a
-  device's address; a VPN or Tor hides that.
+  themselves. A server a community failed over from counts a sealed
+  message written to it since as possibly the reporter's, so it refuses
+  the failover, as when the reporter wrote signed in. Anyone watching the
+  network can still match sends to a device's address; a VPN or Tor hides
+  that.
 - **Message sizes give less away.** Every message is padded to a power
   of two of at least 512 bytes before it is encrypted, so the server
   sees only a size bucket (each message now stores at least 512 bytes,

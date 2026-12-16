@@ -1379,7 +1379,8 @@ async fn server_reached(
 
 /// Whether `member` of `at_fork`, the state at the split, wrote to the copy
 /// `service` after `after` (Unix seconds): an entry after the split they
-/// signed, or a message from one of their devices.
+/// signed, or a message from one of their devices or stored sealed, with no
+/// device on record, which may be theirs.
 async fn wrote_after(
     app: &App,
     service: &CommunityService,
@@ -1420,7 +1421,8 @@ async fn wrote_after(
         .unwrap_or_default();
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM messages
-         WHERE space = $1 AND sender_device = ANY($2) AND server_time > $3)",
+         WHERE space = $1 AND (sender_device = ANY($2) OR sender_device = '')
+           AND server_time > $3)",
     )
     .bind(space)
     .bind(&devices)
