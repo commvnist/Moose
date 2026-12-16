@@ -270,7 +270,8 @@ export class Calls {
     try {
       await this.client.request({ op: "joinCall", where, channel });
     } catch (e) {
-      await this.end((e as Error).message);
+      // A later join, or a leave, may have replaced this call meanwhile.
+      if (this.live === live) await this.end((e as Error).message);
     }
   }
 
