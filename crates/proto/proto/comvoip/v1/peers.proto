@@ -243,14 +243,18 @@ message PeerFailoverAnswer {
   bool refused = 5;
 }
 
-// GET /v1/peer/reach?hub={domain}&space={id}: whether the follower of the
-// replica kept here of the conversation hosted at `hub` as `space` finds
-// that hub out of reach now, answered only to a server its log names as a
-// member's home. The server taking a failover within a week of the
-// conversation's last move asks each other member's home, and takes it
-// only where none answers that it reaches the hub. Refused PEER_NOT_NAMED
-// by a server keeping no such replica, or whose log doesn't name the
-// asker.
+// GET /v1/peer/reach?hub={domain}&space={id}[&reports=true]: whether the
+// follower of the replica kept here of the conversation hosted at `hub` as
+// `space` finds that hub out of reach now, answered only to a server its
+// log names as a member's home or among those keeping copies. The server
+// taking a failover within a week of the conversation's last move asks
+// each other member's home, and takes it only where none answers that it
+// reaches the hub. With `reports=true`, the answer also carries the
+// reachability reports members left here for that replica within the hour
+// (LeaveReport), one per member, which the server a member's app fails
+// over to gathers (GatherReports). Refused PEER_NOT_NAMED by a server
+// keeping no such replica, or whose log doesn't name the asker.
 message PeerReach {
   bool out_of_reach = 1;
+  repeated Signed reports = 90; // Reachability, signed by its member
 }

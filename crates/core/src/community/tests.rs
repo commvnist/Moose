@@ -1601,15 +1601,60 @@ fn a_conversation_moves_only_by_a_member_building_on_the_entry_before() {
     assert_eq!(log.state.hub_moved_at, Some(head + 1));
 }
 
+/// A community moves only by a member with "Manage server", by hand, to
+/// a server its log names to keep its copy, and never to space 0.
 #[test]
-fn a_community_never_moves() {
+fn a_community_moves_only_by_manage_server_to_a_server_keeping_its_copy() {
     let owner = Person::new();
+    let alice = Person::new();
     let mut log = Log::found(&owner);
+    log.by(&owner, invite_for(b"alice's", &alice));
+    log.by(&alice, join(&alice, b"alice's"));
     let head = log.state.head_sequence;
     assert_eq!(
         log.try_by(&owner, hub_move("b.example", 7, head))
             .unwrap_err(),
-        EntryError::Invalid("a community can't move to another server")
+        EntryError::Invalid("a community moves only to a server keeping its copy")
+    );
+    log.by(&owner, community_copies(&["b.example"], &[]));
+    let head = log.state.head_sequence;
+    assert_eq!(
+        log.try_by(&alice, hub_move("b.example", 7, head))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let mut placement = hub_move("b.example", 7, head);
+    if let PbChange::HubMove(m) = &mut placement {
+        m.reason = pb::MoveReason::Placement as i32;
+    }
+    assert_eq!(
+        log.try_by(&owner, placement).unwrap_err(),
+        EntryError::Invalid("a community moves only by hand or by failover")
+    );
+    assert_eq!(
+        log.try_by(&owner, hub_move("b.example", 0, head))
+            .unwrap_err(),
+        EntryError::Invalid("a moved space is never 0")
+    );
+    let admin = log
+        .by(&owner, role("Admin", Permissions::MANAGE_SERVER))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[admin]));
+    let head = log.state.head_sequence;
+    let hub = Hub {
+        domain: Host::parse("b.example").unwrap(),
+        space: 7,
+    };
+    assert_eq!(
+        log.by(&alice, hub_move("b.example", 7, head)).effect,
+        Effect::HubMoved(hub.clone())
+    );
+    assert_eq!(log.state.hub, Some(hub));
+    // The hub's copy stays named while it is the hub.
+    assert_eq!(
+        log.try_by(&owner, community_copies(&[], &["b.example"]))
+            .unwrap_err(),
+        EntryError::Invalid("the community's server keeps its copy while it is the hub")
     );
 }
 
@@ -1651,11 +1696,12 @@ fn only_a_member_turns_a_conversations_copies_on_homes_off_or_on() {
     assert!(log.state.replicas_on_homes);
 
     let mut community = Log::found(&owner);
+    assert!(!community.state.replicas_on_homes);
     assert_eq!(
         community
-            .try_by(&owner, replica_homes(pb::ReplicaHomes::Off))
+            .try_by(&owner, replica_homes(pb::ReplicaHomes::On))
             .unwrap_err(),
-        EntryError::Invalid("a community keeps no copies on other servers")
+        EntryError::Invalid("a community keeps no copies on its members' servers")
     );
 }
 
@@ -1886,6 +1932,30 @@ fn a_failover_takes_its_signers_report_and_fresh_reports_from_members_and_most_e
     assert!(!direct.state.hub_move_exempt);
 }
 
+/// A report gathered from another member counts only for the
+/// conversation it names: Carol's report for another conversation she and
+/// Bob are in is refused, though signed by her and naming the same hub.
+#[test]
+fn a_failover_refuses_a_gathered_report_for_another_conversation() {
+    let owner = Person::new();
+    let (bob, carol) = (Person::new(), Person::new());
+    let mut log = Log::found_kind(&owner, pb::SpaceKind::Group);
+    log.admit(&owner, &bob);
+    log.admit(&owner, &carol);
+    // Bob started the other one.
+    let mut other = Log::found_kind(&bob, pb::SpaceKind::Group);
+    other.admit(&bob, &carol);
+    other.time = log.time;
+    let head = log.state.head_sequence;
+    let long = FAILOVER_AFTER_SECONDS;
+    let reports = vec![report(&log, &bob, long), report(&other, &carol, long)];
+    assert_eq!(
+        log.try_by(&bob, failover("b.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::Invalid("a report for another conversation")
+    );
+}
+
 /// A group of three at the fork point (owner, Bob, Carol); the old hub's
 /// side and the side failing over to b.example, its move by `signer`.
 fn split(signer_is_bob: bool) -> (Person, Person, Person, Log, Log, Log) {
@@ -2039,7 +2109,7 @@ fn a_lost_branch_narrows_access_here_and_widens_none() {
                 })
             )
             .unwrap_err(),
-        EntryError::Invalid("only a failed-over conversation carries a lost branch")
+        EntryError::Invalid("only a log a failover split carries a lost branch")
     );
     // A branch holding a move isn't one this side won against.
     let mut moved = at_fork.clone();
@@ -2916,4 +2986,235 @@ fn a_webhook_needs_manage_channels_and_send_in_its_channel() {
         PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
     );
     assert!(log.state.webhooks.is_empty());
+}
+
+fn community_copies(add: &[&str], remove: &[&str]) -> PbChange {
+    PbChange::ReplicaSet(pb::ReplicaSet {
+        add: add.iter().map(|d| d.to_string()).collect(),
+        remove: remove.iter().map(|d| d.to_string()).collect(),
+        homes: pb::ReplicaHomes::Off as i32,
+    })
+}
+
+/// In a community only "Manage server" names the servers keeping copies,
+/// and never members' homes.
+#[test]
+fn only_manage_server_names_the_servers_keeping_a_communitys_copies() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite_for(b"alice's", &alice));
+    log.by(&alice, join(&alice, b"alice's"));
+    assert_eq!(
+        log.try_by(&alice, community_copies(&["c.example"], &[]))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let admin = log
+        .by(&owner, role("Admin", Permissions::MANAGE_SERVER))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[admin]));
+    log.by(&alice, community_copies(&["c.example"], &[]));
+    assert_eq!(
+        log.state
+            .replica_servers
+            .iter()
+            .map(|h| h.to_string())
+            .collect::<Vec<_>>(),
+        ["c.example"]
+    );
+    log.by(&owner, community_copies(&[], &["c.example"]));
+    assert!(log.state.replica_servers.is_empty());
+}
+
+/// A server keeping a copy reads the log, so no invite for anyone there
+/// may reveal its code: copies wait until each such live invite is gone,
+/// and none is made while a server keeps one.
+#[test]
+fn a_community_keeps_copies_only_while_its_invites_for_anyone_prove_their_code() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    let blocked = EntryError::Invalid(
+        "revoke the invites for anyone that reveal their code before servers keep copies",
+    );
+    // Neither an invite for one person, one used up, one expired nor a
+    // keyed one stands in the way.
+    log.by(&owner, invite_for(b"alice's", &alice));
+    log.by(&owner, invite(b"once", 0, 1));
+    log.by(&alice, join(&alice, b"once"));
+    log.by(&owner, invite(b"lapsed", 1, 0));
+    log.by(&owner, proven_invite(b"keyed"));
+    log.by(&owner, invite(b"open", 0, 0));
+    assert_eq!(
+        log.try_by(&owner, community_copies(&["c.example"], &[]))
+            .unwrap_err(),
+        blocked
+    );
+    log.by(
+        &owner,
+        PbChange::RevokeInvite(pb::RevokeInvite {
+            code_hash: invite_code_hash(b"open").to_vec(),
+        }),
+    );
+    log.by(&owner, community_copies(&["c.example"], &[]));
+    assert_eq!(
+        log.try_by(&owner, invite(b"another", 0, 0)).unwrap_err(),
+        EntryError::Invalid("while servers keep copies, an invite for anyone needs a code key")
+    );
+    log.by(&owner, proven_invite(b"another"));
+    log.by(&owner, invite_for(b"bob's", &Person::new()));
+    // Removing every copy lets plain invites be made again.
+    log.by(&owner, community_copies(&[], &["c.example"]));
+    log.by(&owner, invite(b"plain again", 0, 0));
+}
+
+/// A community of four (the owner, Alice, Bob, Carol) whose log names
+/// b.example to keep its copy; each member joined by an invite bound to
+/// them, so no invite stands in the way of the copy.
+fn community_kept_on_b() -> (Log, [Person; 4]) {
+    let people = [Person::new(), Person::new(), Person::new(), Person::new()];
+    let mut log = Log::found(&people[0]);
+    for (n, person) in people[1..].iter().enumerate() {
+        let code = [n as u8];
+        log.by(&people[0], invite_for(&code, person));
+        log.by(person, join(person, &code));
+    }
+    log.by(&people[0], community_copies(&["b.example"], &[]));
+    (log, people)
+}
+
+/// R2 for communities: a failover goes only from a member with "Manage
+/// server" to a server keeping its copy, and is exempt from the weekly
+/// limit only with reports from more than half of all members, not of
+/// those who may manage the server.
+#[test]
+fn a_communitys_failover_without_reports_from_most_members_counts_against_the_weekly_limit() {
+    let (log, [owner, alice, bob, _carol]) = community_kept_on_b();
+    let head = log.state.head_sequence;
+    let long = FAILOVER_AFTER_SECONDS;
+
+    let mut refused = log.clone();
+    let reports = vec![report(&refused, &alice, long)];
+    assert_eq!(
+        refused
+            .try_by(&alice, failover("b.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::NotPermitted
+    );
+    let reports = vec![report(&refused, &owner, long)];
+    assert_eq!(
+        refused
+            .try_by(&owner, failover("c.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::Invalid("a community moves only to a server keeping its copy")
+    );
+
+    let hub = Hub {
+        domain: Host::parse("b.example").unwrap(),
+        space: 7,
+    };
+    for (reporters, exempt) in [
+        (vec![&owner], false),
+        (vec![&owner, &alice], false),
+        (vec![&owner, &alice, &bob], true),
+    ] {
+        let mut failed_over = log.clone();
+        let reports = reporters
+            .iter()
+            .map(|p| report(&failed_over, p, long))
+            .collect();
+        let applied = failed_over.by(&owner, failover("b.example", 7, head, reports));
+        assert_eq!(applied.effect, Effect::HubMoved(hub.clone()));
+        assert_eq!(
+            failed_over.state.hub_move_exempt,
+            exempt,
+            "{} of 4 members reported",
+            reporters.len()
+        );
+    }
+}
+
+/// Bots are members but send no reachability reports: a failover's
+/// majority counts only people, so bots never keep a community from
+/// reaching one, and a bot's report is refused.
+#[test]
+fn a_communitys_failover_majority_counts_people_not_bots() {
+    let (mut log, [owner, alice, bob, _carol]) = community_kept_on_b();
+    let ops = log.by(&owner, channel("ops", 0)).sequence;
+    let bots: Vec<BotKeys> = (0..4).map(|_| BotKeys::new()).collect();
+    for bot in &bots {
+        log.by(&owner, add_bot(bot, vec![grant(ops, VIEW)]));
+    }
+    assert_eq!(log.state.members.len(), 8);
+    let head = log.state.head_sequence;
+    let long = FAILOVER_AFTER_SECONDS;
+
+    let mut failed_over = log.clone();
+    let reports = [&owner, &alice, &bob]
+        .iter()
+        .map(|p| report(&failed_over, p, long))
+        .collect();
+    failed_over.by(&owner, failover("b.example", 7, head, reports));
+    assert!(failed_over.state.hub_move_exempt, "3 of 4 people reported");
+
+    let bot_report = report(&log, &bots[0].person, long);
+    assert_eq!(
+        verify_reachability(&log.state, &bot_report).unwrap_err(),
+        EntryError::Invalid("a bot sends no reachability report")
+    );
+    let reports = vec![report(&log, &owner, long), bot_report];
+    assert_eq!(
+        log.try_by(&owner, failover("b.example", 7, head, reports))
+            .unwrap_err(),
+        EntryError::Invalid("a bot sends no reachability report")
+    );
+}
+
+/// A community's split is settled as a conversation's, but its failover
+/// is void where the other side took "Manage server" from its signer;
+/// what the losing side narrowed is carried over as for a conversation.
+#[test]
+fn a_communitys_failover_by_an_admin_demoted_on_the_other_side_loses_and_its_lost_branch_is_carried()
+ {
+    let (mut log, [owner, alice, bob, carol]) = community_kept_on_b();
+    let admin = log
+        .by(&owner, role("Admin", Permissions::MANAGE_SERVER))
+        .sequence;
+    log.by(&owner, set_roles(&alice, &[admin]));
+    let at_fork = log.clone();
+    let head = log.state.head_sequence;
+    let mut failed_over = log.clone();
+    let reports = vec![report(&failed_over, &alice, FAILOVER_AFTER_SECONDS)];
+    failed_over.by(&alice, failover("b.example", 7, head, reports));
+    let new = after_fork(&failed_over, &at_fork);
+
+    // Alice keeps "Manage server" on the old hub's side: her failover wins
+    // though that side kicked Carol, and the kick is carried over.
+    let mut old = log.clone();
+    old.by(&owner, kick(&carol));
+    let lost = after_fork(&old, &at_fork);
+    assert_eq!(
+        winning_side(&at_fork.state, &lost, &new),
+        Some(Side::Theirs)
+    );
+    let held = failed_over.state.narrowed_by_lost(&lost).unwrap().unwrap();
+    assert!(!held.is_member(&carol.id()));
+    failed_over.by(
+        &bob,
+        PbChange::LostBranch(pb::LostBranch {
+            entries: lost.clone(),
+        }),
+    );
+    assert!(!failed_over.state.is_member(&carol.id()));
+
+    // Demoted there instead, her failover is void.
+    let mut demoted = log.clone();
+    demoted.by(&owner, set_roles(&alice, &[]));
+    let lost = after_fork(&demoted, &at_fork);
+    assert_eq!(winning_side(&at_fork.state, &lost, &new), Some(Side::Ours));
+    assert_eq!(
+        winning_side(&at_fork.state, &new, &lost),
+        Some(Side::Theirs)
+    );
 }

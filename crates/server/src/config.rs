@@ -63,7 +63,8 @@ pub struct Config {
     /// Whether this server keeps copies of conversations hosted elsewhere
     /// for its home accounts among their members, and serves its own
     /// conversations' copies to their members' homes (`COMVOIP_REPLICAS`,
-    /// default on): off, it keeps none, and answers other servers only
+    /// default on); its card then says it keeps copies of communities for
+    /// its network too. Off, it keeps none, and answers other servers only
     /// as `hub_moves` allows.
     pub replicas: bool,
     /// Whether a conversation may move here when none of its members has
@@ -78,6 +79,13 @@ pub struct Config {
     /// claimed it. Such an account joins no community: joining one still
     /// takes its invite. Sign-ups are limited to 3 an hour per network.
     pub open_signup: bool,
+    /// Whether this server makes accounts, and takes home moves, for the
+    /// communities whose hub it is besides its own, by their invites and
+    /// their members, as it does for its own community
+    /// (`COMVOIP_ACCOUNTS_FOR_HOSTED`, default on). A community becomes
+    /// hosted here only by a move to the copy this server keeps of it for
+    /// its network; its founding server admits no one by it after that.
+    pub accounts_for_hosted: bool,
     /// Whether this server passes its home accounts' requests for
     /// conversations it keeps replicas of on to their hubs, and takes
     /// requests other servers relay for their own accounts in the
@@ -239,6 +247,7 @@ impl Config {
         let replicas = switch(&lookup, "COMVOIP_REPLICAS", true)?;
         let host_for_members = switch(&lookup, "COMVOIP_HOST_FOR_MEMBERS", false)?;
         let open_signup = switch(&lookup, "COMVOIP_OPEN_SIGNUP", false)?;
+        let accounts_for_hosted = switch(&lookup, "COMVOIP_ACCOUNTS_FOR_HOSTED", true)?;
         let relay = switch(&lookup, "COMVOIP_RELAY", true)?;
         let failover = switch(&lookup, "COMVOIP_FAILOVER", true)?;
         let bots = switch(&lookup, "COMVOIP_BOTS", false)?;
@@ -273,6 +282,7 @@ impl Config {
             replicas,
             host_for_members,
             open_signup,
+            accounts_for_hosted,
             relay,
             failover,
             bots,

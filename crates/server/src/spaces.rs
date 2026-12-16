@@ -1,7 +1,8 @@
 //! Conversations hosted beside the community: each is a space, a signed
 //! log of its own kept by a [`CommunityService`] keyed by the space's id.
 //! Space 0 is the community and lives in [`crate::App::community`]; this
-//! registry holds every other space.
+//! registry holds every other space, copies of other servers' communities
+//! kept for the network among them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -96,10 +97,10 @@ async fn rows(pool: &PgPool, filter: &str, id: Option<i64>) -> Result<Vec<Row>, 
         .collect())
 }
 
+/// A stored kind: a conversation's, or a community's for a copy of one
+/// another server hosts (space 0 is this server's own, and has no row).
 fn kind_of(stored: i16) -> Option<pb::SpaceKind> {
-    pb::SpaceKind::try_from(i32::from(stored))
-        .ok()
-        .filter(|k| *k != pb::SpaceKind::Community)
+    pb::SpaceKind::try_from(i32::from(stored)).ok()
 }
 
 impl Spaces {

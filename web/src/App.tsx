@@ -944,8 +944,13 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   useEffect(() => {
     if (route.page === "invite") {
       client
-        .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: route.code })
-        .then(setPreview)
+        .request<{ name: string; member_count: number; movedTo?: string }>({ op: "preview", inviteCode: route.code })
+        .then((p) => {
+          // The community moved to another server: its account is made
+          // there, by the same invite.
+          if (p.movedTo) location.replace(p.movedTo);
+          else setPreview(p);
+        })
         .catch((e: Error) => setPreviewError(e.message));
     }
     void passkeysLikely().then(setPasskeyOffered);
@@ -5221,7 +5226,8 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
         {open?.gone && <GoneBanner conversation={open.key} kind={open.kind} replaced={open.replaced} />}
         {open?.reading && !open.gone && (
           <div className="banner" role="status">
-            {open.reading} can't be reached, so this is the history your home server keeps. Nothing can be sent until{" "}
+            {open.reading} can't be reached, so this is the history{" "}
+            {open.readFrom ? `${open.readFrom} keeps` : "your home server keeps"}. Nothing can be sent until{" "}
             {open.reading} is back.
           </div>
         )}

@@ -65,6 +65,7 @@ import { UNOPENABLE, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { plain } from "./markdown";
 import type {
+  CommunityCopies,
   ConversationCall,
   Admission,
   CallEvent,
@@ -104,7 +105,7 @@ import {
   shownInline,
 } from "./protocol";
 import { takesNaming } from "./threads";
-import { domainOf, originOf, parseHost, serverName } from "./links";
+import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
 import {
   AuthMissing,
   History,
@@ -130,6 +131,7 @@ import {
   type ReadMarks,
   type Saved,
   type SavedNotify,
+  type SavedServer,
   type SavedSpace,
   type VerifiedEntry,
 } from "./store";
@@ -167,6 +169,8 @@ class Problem extends Error {
     message: string,
     public code?: string,
     public status?: number,
+    /// With `SPACE_MOVED`: the server and space the community moved to.
+    public movedTo?: { domain: string; space: number },
   ) {
     super(message);
   }
@@ -195,8 +199,13 @@ async function api<T>(
     // Not JSON: reported below.
   }
   if (!response.ok) {
-    const error = parsed as { code?: string; message?: string } | null;
-    throw new Problem(error?.message ?? `The server answered ${response.status}.`, error?.code, response.status);
+    const error = parsed as { code?: string; message?: string; moved_to?: { domain: string; space: number } } | null;
+    throw new Problem(
+      error?.message ?? `The server answered ${response.status}.`,
+      error?.code,
+      response.status,
+      error?.moved_to,
+    );
   }
   return parsed as T;
 }
@@ -220,6 +229,14 @@ function globalStore(): Store {
 let history: History | null = null;
 let saved: Saved | null = null;
 let saving: Promise<void> = Promise.resolve();
+/// Conversations read from a copy a server keeps for the hub's network,
+/// by key: that server's host and the copy's space there.
+const readCopies = new Map<string, { host: string; space: string }>();
+/// Conversations whose copy is being looked for on the servers their log
+/// names to keep copies, by key: the server asked now, and those left.
+const seeking = new Map<string, { at: string; left: string[] }>();
+/// Connections opened only to look for or read such copies, by host.
+const copyConns = new Set<string>();
 let pendingKey = 0;
 
 /// Another tab set this device's lock: this one's key is gone, so the
@@ -416,6 +433,7 @@ function emptyScreen(host: string): Screen {
     home: null,
     notify: null,
     contacts: { verified: [], changed: [] },
+    copies: null,
   };
 }
 
@@ -454,7 +472,19 @@ interface Conn {
   moving: ((answer: MoveAnswer) => void)[];
   keptFor: Session | null;
   dropped: Set<string>;
+  /// This server's community, where its log moved it to another server
+  /// or it was joined at one (`SavedServer.at`): its session runs on that
+  /// server's connection, and `session` (if any) only signs in, for the
+  /// conversations hosted here.
+  community: Space | null;
+  /// Where this server was asked where its copy of a community is, for a
+  /// move there, answered in order.
+  keeping: { from: string; space: string; done: (answer: ReplicaAnswer) => void }[];
+  /// A move of this community signed and not yet landed or refused.
+  moveSigned: ((refused: { message: string; again: boolean } | null) => void) | null;
 }
+
+type ReplicaAnswer = Extract<EngineEvent, { type: "replicaProgress" } | { type: "replicaRefused" }>;
 
 type MoveAnswer = Extract<EngineEvent, { type: "moveProgress" } | { type: "moveRefused" }>;
 
@@ -480,11 +510,16 @@ interface Space {
     | "network"
     | "reading"
     | "keyChange"
+    | "readFrom"
   > & { failures: number };
   keptFor: Session | null;
   dropped: Set<string>;
   /// A move of this conversation signed and not yet landed or refused.
   moving: ((refused: { message: string; again: boolean } | null) => void) | null;
+  /// For a community's session hosted at another server than its key's
+  /// (`Conn.community`): that key, whose tab shows it; null for a
+  /// conversation.
+  of: string | null;
   /// Read from the replica at `host` (its connection's) while its hub,
   /// this host and space, can't be reached; or, with `relayed`, reached
   /// through that replica, this account's home.
@@ -545,6 +580,162 @@ function tabs(): ServerTab[] {
     });
 }
 
+/// Whether the app writes what apps before 0.3.0 refuse in a community:
+/// invites that a join proves rather than reveals, a community's copies on
+/// its server's network, and moving or failing one over (off unless built
+/// with `VITE_COMVOIP_COMMUNITY_COPIES=1`; design 0002, "Older apps").
+/// Apps read them either way.
+const COMMUNITY_COPIES = import.meta.env.VITE_COMVOIP_COMMUNITY_COPIES === "1";
+const MANAGE_SERVER = 1n << 1n;
+/// Whether each server's card says it keeps and serves copies of
+/// communities, by host, and when it was read; asked once at a time.
+const communityCards = new Map<string, { at: number; copies: boolean }>();
+const communityCardsAsked = new Set<string>();
+
+/// Whether `host`'s card says it keeps copies of communities, as last
+/// read; reads it again, showing the answer once it comes, when that is
+/// over a minute old. False until read.
+function keepsCommunityCopies(host: string): boolean {
+  const kept = communityCards.get(host);
+  if ((!kept || Date.now() - kept.at > NETWORK_KEPT_MS) && !communityCardsAsked.has(host)) {
+    communityCardsAsked.add(host);
+    void (async () => {
+      let copies = kept?.copies ?? false;
+      try {
+        const response = await fetch(`${originOf(host)}/.well-known/comvoip/server`, {
+          signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
+        });
+        if (response.ok) {
+          const card = JSON.parse(server_card(new Uint8Array(await response.arrayBuffer()))) as { domain: string; communityCopies: boolean };
+          copies = card.domain === serverName(host) && card.communityCopies;
+        }
+      } catch (e) {
+        console.warn(`comvoip: couldn't read ${host}'s card:`, e);
+      }
+      communityCards.set(host, { at: Date.now(), copies });
+      communityCardsAsked.delete(host);
+      push();
+    })();
+  }
+  return kept?.copies ?? false;
+}
+
+/// The copies of community `c` its member may turn on or off, where the
+/// app writes them, the member may manage the server and its server's
+/// card says it keeps copies of communities.
+function communityCopies(c: Conn | undefined): CommunityCopies | null {
+  const community = c?.screen.view?.community;
+  if (!COMMUNITY_COPIES || !c || !engineOf(c) || !community || !c.screen.view?.member) return null;
+  const hub = c.community?.host ?? c.host;
+  if ((BigInt(community.permissions) & MANAGE_SERVER) === 0n || !keepsCommunityCopies(hub)) return null;
+  const named = community.replicaServers;
+  const network = networkOf(hub).filter((d) => {
+    const host = hostFor(d);
+    return !named.includes(d) && host !== null && keepsCommunityCopies(host);
+  });
+  // A move goes only to a server its log names to keep a copy, never to
+  // the one it is on.
+  const moveTo = named.filter((d) => {
+    const host = hostFor(d);
+    return d !== serverName(hub) && host !== null && keepsCommunityCopies(host);
+  });
+  return { hub: serverName(hub), network, named, revealing: community.revealingInvites, moveTo };
+}
+
+/// Names the servers in a network with the shown community's server that
+/// keep copies of communities in its log to keep copies of it (`on`), up
+/// to 16 named in all, or stops naming every server named. Copies wait
+/// until no invite link for anyone reveals its code.
+function setCommunityCopies(on: boolean) {
+  const c = shown();
+  const copies = communityCopies(c);
+  if (!copies) throw new Problem("Copies of this community can't be kept on other servers from this app.");
+  if (on && copies.revealing > 0) throw new Problem("Revoke the invite links for anyone first.");
+  const add = on ? copies.network.slice(0, 16 - copies.named.length) : [];
+  // The hub keeps the copy it serves the community from.
+  const remove = on ? [] : copies.named.filter((d) => d !== copies.hub);
+  if (add.length === 0 && remove.length === 0) {
+    throw new Problem(on ? "No other server in this server's network keeps copies of communities now." : "No copies are kept on other servers.");
+  }
+  c.screen.notice = null;
+  if (!engineOf(c)!.set_replica_servers(add, remove, Date.now())) {
+    throw new Problem(c.screen.notice ?? "The change couldn't be signed.");
+  }
+  flush(c);
+}
+
+/// Moves the shown community to `to`, a server its log names to keep a
+/// copy: asks that server where its copy is, then signs the move at the
+/// community's server, and settles once this device follows it there.
+async function moveCommunity(to: string) {
+  const c = shown();
+  const copies = communityCopies(c);
+  if (!copies) throw new Problem("Communities can't be moved from this app.");
+  if (!copies.moveTo.includes(to)) throw new Problem(`${to} keeps no copy of this community to move it to.`);
+  const engine = engineOf(c)!;
+  const root = engine.root_hash();
+  const host = hostFor(to);
+  if (!root || !host) throw new Problem("Open the community first.");
+  const hub = c.community ? { host: c.community.host, space: c.community.space } : { host: c.host, space: "0" };
+  if (!conns.has(host)) copyConns.add(host);
+  const target = connFor(host);
+  const deadline = Date.now() + MOVE_TIMEOUT_MS;
+  const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const late = () => new Problem(`${to} didn't take the community in time. Try again later.`);
+  try {
+    for (let signed = 0; ; signed++) {
+      // Where the copy is there.
+      let copy: string | null = null;
+      while (copy === null) {
+        if (Date.now() > deadline) throw late();
+        if (!target.signedIn || !target.session) {
+          await later(500);
+          continue;
+        }
+        const from = serverName(hub.host);
+        const a = await within(
+          new Promise<ReplicaAnswer>((done) => {
+            target.keeping.push({ from, space: hub.space, done });
+            target.session!.ask_replica(from, hub.space, root, Date.now());
+            after(target);
+          }),
+          Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
+        );
+        if (a === null) {
+          target.keeping = target.keeping.filter((k) => k.from !== from || k.space !== hub.space);
+          continue;
+        }
+        if (a.type === "replicaRefused") throw new Problem(a.message);
+        if (a.stage === "ready") copy = a.to;
+        else await later(1000);
+      }
+      if (serverName(c.community?.host ?? c.host) === to) return;
+      const refused = await within(
+        new Promise<{ message: string; again: boolean } | null>((done) => {
+          c.moveSigned = done;
+          if (!engineOf(c)!.move_hub(to, copy!, false, Date.now())) {
+            c.moveSigned = null;
+            done({ message: c.screen.notice ?? "The move couldn't be signed.", again: false });
+            return;
+          }
+          flush(c);
+        }),
+        Math.max(0, deadline - Date.now()),
+        "late" as const,
+      );
+      if (refused === "late") {
+        c.moveSigned = null;
+        throw late();
+      }
+      if (refused === null) return;
+      if (!refused.again || signed >= 5 || Date.now() > deadline) throw new Problem(refused.message);
+      await later(1000);
+    }
+  } finally {
+    closeIfIdle(target);
+  }
+}
+
 function push() {
   markSeen();
   const c = conns.get(active);
@@ -572,6 +763,7 @@ function push() {
       home,
       notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
       contacts: contacts(),
+      copies: communityCopies(c),
     },
   });
 }
@@ -608,6 +800,7 @@ function connect(c: Conn) {
   };
   ws.onclose = () => {
     if (c.socket !== ws) return;
+    const wasSignedIn = c.signedIn;
     c.socket = null;
     c.signedIn = false;
     c.session?.disconnected();
@@ -627,6 +820,7 @@ function connect(c: Conn) {
     } else {
       setConnection(c, "offline");
     }
+    if (!wasSignedIn) copyUnreached(c);
     if (c.closed || c.halted) return;
     readReplicasLater(c);
     unrelayLater(c);
@@ -641,18 +835,28 @@ function connect(c: Conn) {
 
 /// Runs after every call that can change an engine: saves its state
 /// before sending what it produced, so a reload never loses a commit or
-/// key package the server has seen; then shows its events.
+/// key package the server has seen, and once an entry joined its log
+/// (not on presence or voice, which it doesn't keep), so a
+/// reload while its server can't be reached finds what the page showed
+/// (the servers keeping copies, above all); then shows its events.
 function after(c: Conn) {
   const session = c.session;
   if (!session) return;
-  const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
+  const { frames, events: json, logMoved } = session.take() as {
+    frames: Uint8Array<ArrayBuffer>[];
+    events: string;
+    logMoved: boolean;
+  };
+  const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
-  if (frames.length > 0) {
+  if (frames.length > 0 || logMoved) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
         const kept = saved?.servers[c.host];
-        if (!saved || !store || !kept) return;
+        // A session that only signs in, while the community is followed
+        // elsewhere, keeps nothing.
+        if (!saved || !store || !kept || c.community || session !== c.session) return;
         kept.snapshot = snapshot;
         await store.save(saved);
       })
@@ -671,7 +875,7 @@ function after(c: Conn) {
         },
       );
   }
-  handle(c, JSON.parse(events) as EngineEvent[]);
+  handle(c, events);
   schedule(c);
   for (const s of [...c.spaces.values()]) afterSpace(c, s);
 }
@@ -696,6 +900,7 @@ type EngineEvent =
   | { type: "spaceRefused"; message: string }
   | { type: "wakeRefused"; message: string }
   | { type: "moved"; domain: string; space: string }
+  | { type: "joinMoved"; domain: string; space: string }
   | { type: "superseded"; domain: string; space: string }
   | { type: "moveProgress"; from: string; space: string; stage: "copying" | "ready" | "moved"; to: string }
   | { type: "moveRefused"; message: string; again: boolean }
@@ -798,27 +1003,35 @@ async function callServerRoundTrip(origin: string, domain: string): Promise<numb
 }
 
 /// The server whose LiveKit `channel`'s call at `where` should use, by
-/// this device's round trips: the conversation's host, or the home of its
-/// members that serves every one of them and answers sooner by more than
-/// the margin. A call under way, or a community's, stays with its host,
-/// which names the server it already uses.
+/// this device's round trips: the conversation's host, or the one
+/// answering sooner by more than the margin of the homes of its members
+/// that serve every one of them and the host's network peers (as it last
+/// listed them) that its log names to keep copies. A call under way, or a
+/// community's, stays with its host, which names the server it already
+/// uses.
 async function chooseCallServer(where: string, channel: number): Promise<string> {
   const space = where.includes("/") ? findSpace(where) : null;
-  const host = space ? hubOf(space).host : where;
+  const host = space ? hubOf(space).host : (conns.get(where)?.community?.host ?? where);
   const hub = serverName(host);
   const view = space?.screen.view;
   if (!CHOOSE_CALL_SERVER || !view?.community) return hub;
   if (view.community.channels.find((c) => c.id === channel)?.voice.length) return hub;
   const members = view.community.members;
   /// Whether `domain` serves `member`: its home, or a member of the
-  /// community there, as this device's copy of that community's log says.
+  /// server's own community, as this device's copy of that community's
+  /// log says.
   const serves = (domain: string, member: { id: string; address: string }) => {
     if (domainOf(member.address) === domain) return true;
-    const there = [...conns.values()].find((c) => serverName(c.host) === domain);
+    const there = conns.get(hostNaming(conns.keys(), domain) ?? "");
     return there?.screen.view?.community?.members.some((m) => m.id === member.id) ?? false;
   };
   const homes = new Set(members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null && d !== hub));
   const candidates = [...homes].filter((home) => members.every((m) => serves(home, m)));
+  // A peer redeems the host's tickets for anyone, so it needn't serve them.
+  const keepers = view.community.replicaServers;
+  for (const peer of networkOf(host)) {
+    if (peer !== hub && keepers.includes(peer) && !candidates.includes(peer)) candidates.push(peer);
+  }
   if (candidates.length === 0) return hub;
   const [atHub, ...elsewhere] = await Promise.all([
     callServerRoundTrip(originOf(host), hub),
@@ -881,13 +1094,52 @@ async function redeemTicket(where: string, event: { channel: number; via: string
   } satisfies Push);
 }
 
-function handle(c: Conn, events: EngineEvent[]) {
+/// What a community's session tells of the community: none comes from a
+/// session that only signs in.
+const COMMUNITY_EVENTS = new Set([
+  "message",
+  "deleted",
+  "ready",
+  "changed",
+  "notice",
+  "failed",
+  "admissionRefused",
+  "uploadReady",
+  "uploadRefused",
+  "memberKeysChanged",
+]);
+
+/// Shows the events of `c`'s sessions: its own, or with `elsewhere`, its
+/// community's session hosted at another server (`Conn.community`).
+function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   const screen = c.screen;
   const kept = saved?.servers[c.host];
   let changed = false;
   for (const event of events) {
     if (callEvent(c.host, event)) continue;
+    if (c.community && !elsewhere && event.type === "failed" && event.channel === null) {
+      // Only signing in here, for what this server hosts besides the
+      // community (conversations, the account's home), and refused: said
+      // on the community's screen, as nothing else would show it.
+      screen.notice = `${serverName(c.host)} refused this device's sign-in: ${event.message}`;
+      screen.failures += 1;
+      changed = true;
+      continue;
+    }
+    if (c.community && !elsewhere && COMMUNITY_EVENTS.has(event.type)) {
+      // Only signing in here: the community is followed elsewhere.
+      continue;
+    }
     switch (event.type) {
+      case "moved":
+        followCommunity(c, event.domain, event.space);
+        return;
+      case "superseded":
+        giveWayCommunity(c, event.domain, event.space);
+        return;
+      case "joinMoved":
+        joinAt(c, event.domain, event.space);
+        return;
       case "ownDocument":
         void adopt(event.document);
         break;
@@ -901,9 +1153,21 @@ function handle(c: Conn, events: EngineEvent[]) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
-        screen.connection = "online";
-        c.reached = true;
-        if (!event.member && c.restored && kept?.intent) {
+        if (elsewhere) {
+          const s = c.community!;
+          screen.connection = "online";
+          c.reached = true;
+          if (!event.member && s.restored && kept?.intent) {
+            startSpace(conns.get(s.host)!, s, null, kept.intent);
+            return;
+          }
+          if (!event.member && kept && kept.intent === null) void lookForRemoval();
+          changed = true;
+          break;
+        }
+        if (!c.community) screen.connection = "online";
+        c.reached = c.reached || !c.community;
+        if (!event.member && c.restored && kept?.intent && !c.community) {
           // A restored session only signs in; join again with the intent
           // that brought this device here.
           restart(c, kept.intent);
@@ -911,7 +1175,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         }
         // No longer a member where this device was one: perhaps removed,
         // perhaps its account's keys were changed while it was away.
-        if (!event.member && kept && kept.intent === null) void lookForRemoval();
+        if (!event.member && kept && kept.intent === null && !c.community) void lookForRemoval();
         if (event.member && c.restored && kept?.setup) c.session?.resume_setup(kept.setup);
         c.signedIn = true;
         c.signedInAt = Date.now();
@@ -921,6 +1185,7 @@ function handle(c: Conn, events: EngineEvent[]) {
         }
         for (const s of c.spaces.values()) s.session?.open_space(Date.now());
         if (event.member) void wake(c.host, c, false);
+        askForCopies(c);
         backToHub(c);
         if (c.host === saved?.home) relayAll();
         if (c.host === saved?.home) {
@@ -932,14 +1197,28 @@ function handle(c: Conn, events: EngineEvent[]) {
       case "spaceCreated":
         c.creating.shift()?.resolve(event.space);
         break;
-      case "moveProgress":
       case "moveRefused":
+        if ((elsewhere || c.moving.length === 0) && c.moveSigned) {
+          // The community's own move, signed here, was refused.
+          c.moveSigned({ message: event.message, again: event.again });
+          c.moveSigned = null;
+          break;
+        }
+        c.moving.shift()?.(event);
+        break;
+      case "moveProgress":
         c.moving.shift()?.(event);
         break;
       case "replicaProgress":
-      case "replicaRefused":
-        replicaAnswered(c, event);
+      case "replicaRefused": {
+        const asked = c.keeping.findIndex((k) => k.from === event.from && k.space === event.space);
+        if (asked >= 0) {
+          c.keeping.splice(asked, 1)[0].done(event);
+          break;
+        }
+        if (!copyAnswered(c, event)) replicaAnswered(c, event);
         break;
+      }
       case "wakeRefused":
         wakeRefused.add(c.host);
         changed = true;
@@ -1037,8 +1316,10 @@ function handle(c: Conn, events: EngineEvent[]) {
         break;
     }
   }
-  if (!changed || !c.session) return;
-  screen.view = JSON.parse(c.session.view(Date.now())) as View;
+  const engine = engineOf(c);
+  if (!changed || !engine) return;
+  screen.view = JSON.parse(engine.view(Date.now())) as View;
+  if (c.community) c.community.screen.view = screen.view;
   showKept(c.host, c);
   judgeHeld(c);
   learnAddresses(screen.view.community?.members ?? []);
@@ -1049,7 +1330,7 @@ function handle(c: Conn, events: EngineEvent[]) {
     delete kept.inherit;
     void persist();
   }
-  if (kept?.setup && screen.view.member && c.session.is_set_up(kept.setup)) {
+  if (kept?.setup && screen.view.member && engine.is_set_up(kept.setup)) {
     delete kept.setup;
     void persist();
   }
@@ -1512,6 +1793,9 @@ function newConn(host: string): Conn {
     moving: [],
     keptFor: null,
     dropped: new Set(),
+    community: null,
+    keeping: [],
+    moveSigned: null,
   };
   conns.set(host, c);
   return c;
@@ -1524,6 +1808,10 @@ function open(host: string): Conn {
   c.session?.free();
   c.session = null;
   const kept = saved!.servers[host];
+  if (kept.at) {
+    hostCommunity(c, kept.at, kept.snapshot ? restore(kept.snapshot, kept.at.host) : null, kept.intent);
+    return c;
+  }
   if (kept.snapshot) {
     start(c, restore(kept.snapshot, host), true);
   } else {
@@ -1578,6 +1866,7 @@ function connFor(host: string): Conn {
 /// Stops `c` for good.
 function close(c: Conn) {
   c.closed = true;
+  stopCommunity(c);
   for (const s of c.spaces.values()) {
     if (s.wakeTimer) clearTimeout(s.wakeTimer);
     s.session?.free();
@@ -1609,7 +1898,8 @@ function fail(c: Conn, message: string) {
 /// its community session gives way to one that only signs in.
 function dropCommunity(c: Conn) {
   forgetKept(c.host);
-  if (c.spaces.size === 0 || !saved) {
+  stopCommunity(c);
+  if (c.spaces.size === 0 || !saved || !parseHost(c.host)) {
     close(c);
     return;
   }
@@ -1634,6 +1924,227 @@ function forget(host: string) {
   void persist();
   void syncList();
   push();
+}
+
+// -- Communities hosted at another server ------------------------------------------
+
+/// The session following `c`'s community: where it is hosted elsewhere
+/// (`Conn.community`), that one's; else `c`'s own.
+function engineOf(c: Conn): Session | null {
+  return c.community ? c.community.session : c.session;
+}
+
+/// Sends and shows what `c`'s community session produced.
+function flush(c: Conn) {
+  const s = c.community;
+  if (!s) {
+    after(c);
+    return;
+  }
+  const at = conns.get(s.host);
+  if (at) afterSpace(at, s);
+}
+
+/// A session for `host` that signs in only, for its conversations, while
+/// its community is followed at another server.
+function signingInOnly(host: string): Session {
+  const session = new Session(saved!.identity, serverName(host), "{}");
+  session.sign_in_only();
+  return session;
+}
+
+/// Follows `c`'s community at `at` (its hub's host and the space there),
+/// on that server's connection: from `restored`, or a session made from
+/// `intent`, or (`moving`) the session that followed it until now. `c`
+/// keeps a connection that only signs in where it has conversations or is
+/// the account's home; otherwise none.
+function hostCommunity(
+  c: Conn,
+  at: { host: string; space: string },
+  restored: Session | null,
+  intent: string | null,
+  moving: Session | null = null,
+) {
+  stopCommunity(c);
+  const s: Space = {
+    key: c.host,
+    host: at.host,
+    space: at.space,
+    session: null,
+    restored: false,
+    wakeTimer: null,
+    screen: {
+      key: c.host,
+      view: null,
+      messages: {},
+      pending: [],
+      uploads: [],
+      ready: [],
+      earlier: [],
+      notice: null,
+      banner: null,
+      failures: 0,
+    },
+    keptFor: null,
+    dropped: new Set(),
+    moving: null,
+    of: c.host,
+    reading: null,
+    relayed: false,
+    relayFailedAt: 0,
+    placementFailed: new Set(),
+  };
+  c.community = s;
+  if (parseHost(c.host) && (c.spaces.size > 0 || c.host === saved?.home || at.host === c.host)) {
+    if (c.session !== moving) c.session?.free();
+    start(c, signingInOnly(c.host));
+  } else {
+    if (c.session !== moving) c.session?.free();
+    c.session = null;
+    c.signedIn = false;
+    const ws = c.socket;
+    c.socket = null;
+    ws?.close();
+  }
+  const hub = connFor(at.host);
+  hub.spaces.set(s.key, s);
+  if (moving) {
+    s.session = moving;
+    s.screen.view = JSON.parse(moving.view(Date.now())) as View;
+    if (hub.signedIn) {
+      moving.open_space(Date.now());
+      afterSpace(hub, s);
+    }
+  } else {
+    startSpace(hub, s, restored, intent);
+  }
+  c.screen.view = s.screen.view;
+  push();
+}
+
+/// Stops the session of `c`'s community hosted at another server, if any.
+function stopCommunity(c: Conn) {
+  const s = c.community;
+  if (!s) return;
+  c.community = null;
+  if (s.wakeTimer) clearTimeout(s.wakeTimer);
+  const at = conns.get(s.host);
+  at?.spaces.delete(s.key);
+  s.session?.free();
+  s.session = null;
+  if (at && at !== c) closeIfIdle(at);
+}
+
+/// `c`'s community's log names `domain` as its hub now, as `space` there:
+/// its session follows it there, keeping its log, groups and keys, and is
+/// kept there from now on.
+function followCommunity(c: Conn, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.servers[c.host];
+  const session = engineOf(c);
+  if (!host || !kept || !session) return;
+  const s = c.community;
+  if (s?.relayed) return;
+  try {
+    session.move_to(domain, space);
+  } catch (e) {
+    console.error("comvoip: couldn't follow a community's move:", e);
+    return;
+  }
+  kept.at = { host, space };
+  kept.snapshot = b64(session.snapshot());
+  void persist();
+  c.moveSigned?.(null);
+  c.moveSigned = null;
+  if (s) {
+    // Read from a copy, it follows a failover to that copy, now the hub.
+    readCopies.delete(s.key);
+    s.reading = null;
+    conns.get(s.host)?.spaces.delete(s.key);
+    s.host = host;
+    s.space = space;
+    s.moving?.(null);
+    s.moving = null;
+    const to = connFor(host);
+    to.spaces.set(s.key, s);
+    if (to.signedIn) {
+      session.open_space(Date.now());
+      afterSpace(to, s);
+    }
+    push();
+    return;
+  }
+  // Taken from `c`, which keeps only signing in.
+  c.session = null;
+  hostCommunity(c, kept.at, null, null, session);
+}
+
+/// `c`'s community gave way to the side of a split that won against the
+/// server it was followed at (its session, rebuilt on that side's log,
+/// follows `domain`'s space `space` already): it is kept there from now
+/// on, or, where that is `c`'s own space 0 (a failover its founding
+/// server refused), returns to `c`; what the losing side showed is read
+/// again from the winner.
+function giveWayCommunity(c: Conn, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.servers[c.host];
+  const session = engineOf(c);
+  if (!host || !kept || !session) return;
+  const s = c.community;
+  kept.snapshot = b64(session.snapshot());
+  if (s) {
+    // Kept from `stopCommunity`, which frees the session it stops.
+    s.session = null;
+    readCopies.delete(s.key);
+  }
+  if (host === c.host && space === "0") {
+    delete kept.at;
+    void persist();
+    stopCommunity(c);
+    if (c.session !== session) c.session?.free();
+    start(c, session);
+    return;
+  }
+  kept.at = { host, space };
+  void persist();
+  c.screen.messages = {};
+  c.screen.ready = [];
+  c.screen.earlier = [];
+  hostCommunity(c, kept.at, null, null, session);
+}
+
+/// The community `c` is joining moved before this device joined: the
+/// join goes on at its hub, `domain`'s space `space`, with the same
+/// invite, and the community is kept by the key that names the hub and
+/// space (`communityKey`), as one joined there by a new invite is, so the
+/// shared list leads the account's other devices there too: the founding
+/// server serves a device that isn't a member none of the log.
+function joinAt(c: Conn, domain: string, space: string) {
+  const host = hostFor(domain);
+  const kept = saved?.servers[c.host];
+  if (!saved || !host || !kept?.intent) return;
+  const key = communityKey(host, space);
+  const joining = c.joining;
+  c.joining = null;
+  delete saved.servers[c.host];
+  if (active === c.host) active = key;
+  dropCommunity(c);
+  if (saved.servers[key]) {
+    // Already kept there: shown.
+    void persist();
+    joining?.resolve();
+    push();
+    return;
+  }
+  saved.servers[key] = {
+    snapshot: null,
+    intent: kept.intent,
+    inviteLink: null,
+    at: { host, space },
+    ...(kept.inherit ? { inherit: kept.inherit } : {}),
+  };
+  void persist();
+  open(key).joining = joining;
 }
 
 function addToList(host: string, root?: string) {
@@ -1969,8 +2480,9 @@ function sessionOf(where: string): {
     return { session: s.session, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
   }
   const c = conns.get(where);
-  if (!c?.session) return null;
-  return { session: c.session, host: c.host, screen: c.screen, flush: () => after(c) };
+  const session = c && engineOf(c);
+  if (!c || !session) return null;
+  return { session, host: c.community?.host ?? c.host, screen: c.screen, flush: () => flush(c) };
 }
 
 function uploadAnswered(
@@ -2111,8 +2623,16 @@ function spaceKey(host: string, space: string): string {
 }
 
 function findSpace(key: string): Space | null {
+  // A community hosted at another server is kept by its tab's key.
+  if (!key.includes("/")) return conns.get(key)?.community ?? null;
   const replica = saved?.spaces[key]?.replica;
-  return conns.get(hostOf(key))?.spaces.get(key) ?? (replica && conns.get(replica.host)?.spaces.get(key)) ?? null;
+  const copy = readCopies.get(key);
+  return (
+    conns.get(hostOf(key))?.spaces.get(key) ??
+    (replica && conns.get(replica.host)?.spaces.get(key)) ??
+    (copy && conns.get(copy.host)?.spaces.get(key)) ??
+    null
+  );
 }
 
 /// Starts the session of conversation `key` from what this device keeps.
@@ -2145,6 +2665,7 @@ function openSpace(key: string) {
     keptFor: null,
     dropped: new Set(),
     moving: null,
+    of: null,
     reading: null,
     relayed: false,
     relayFailedAt: 0,
@@ -2191,14 +2712,19 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
 function afterSpace(c: Conn, s: Space) {
   const session = s.session;
   if (!session) return;
-  const { frames, events } = session.take() as { frames: Uint8Array<ArrayBuffer>[]; events: string };
+  const { frames, events: json, logMoved } = session.take() as {
+    frames: Uint8Array<ArrayBuffer>[];
+    events: string;
+    logMoved: boolean;
+  };
+  const events = JSON.parse(json) as EngineEvent[];
   const ws = c.socket;
-  if (frames.length > 0) {
+  if (frames.length > 0 || logMoved) {
     const snapshot = b64(session.snapshot());
     saving = saving
       .then(async () => {
-        const kept = saved?.spaces[s.key];
-        if (!saved || !store || !kept) return;
+        const kept = s.of === null ? saved?.spaces[s.key] : saved?.servers[s.of];
+        if (!saved || !store || !kept || session !== s.session) return;
         kept.snapshot = snapshot;
         await store.save(saved);
       })
@@ -2214,7 +2740,7 @@ function afterSpace(c: Conn, s: Space) {
         },
       );
   }
-  handleSpace(c, s, JSON.parse(events) as EngineEvent[]);
+  handleSpace(c, s, events);
   if (s.wakeTimer) clearTimeout(s.wakeTimer);
   s.wakeTimer = null;
   const at = s.session?.next_wakeup();
@@ -2230,6 +2756,11 @@ function afterSpace(c: Conn, s: Space) {
 }
 
 function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
+  if (s.of !== null) {
+    const owner = conns.get(s.of);
+    if (owner?.community === s) handle(owner, events, true);
+    return;
+  }
   const screen = s.screen;
   const kept = saved?.spaces[s.key];
   let changed = false;
@@ -2493,6 +3024,7 @@ function homeScreen(): HomeScreen | null {
       network: readOnly(s) ? [] : networkOf(hubOf(s).host),
       reading: readOnly(s) ? serverName(hubOf(s).host) : null,
       keyChange: keyChangeIn(shown.conversation),
+      readFrom: readOnly(s) && s.host !== saved.home ? serverName(s.host) : null,
     };
   }
   return {
@@ -2566,7 +3098,7 @@ function movedTo(): { address: string; host: string } | null {
   const address = info(keysOf(saved).document).address;
   const domain = domainOf(address);
   if (!domain || domain === serverName(saved.home)) return null;
-  const host = present(saved.list).find((e) => serverName(e.server) === domain)?.server ?? domain;
+  const host = hostNaming(present(saved.list).map((e) => e.server), domain) ?? domain;
   return { address, host };
 }
 
@@ -3095,9 +3627,9 @@ function otherHomes(s: Space): string[] {
 
 /// The host this app reaches server `domain` at: one it already uses for
 /// that server (a development server answers at a port), else the domain.
+/// A community key naming a community hosted there is no such host.
 function hostFor(domain: string): string | null {
-  const known = [...conns.keys(), ...Object.keys(saved?.servers ?? {})].find((h) => serverName(h) === domain);
-  return known ?? parseHost(domain);
+  return hostNaming([...conns.keys(), ...Object.keys(saved?.servers ?? {})], domain) ?? parseHost(domain);
 }
 
 /// Follows conversation `s`, whose log names `domain` as its hub now, as
@@ -3270,16 +3802,19 @@ const loads = new Map<string, { readAt: number; load: Load | null }>();
 let placing = false;
 
 /// The servers conversation `s` may move to by placement: its members'
-/// homes, and each server whose community, as this device's copy of its
-/// log says, every member belongs to; but the one it is on. A server of
-/// the second kind takes it only if its card says it hosts for its
-/// community's members.
+/// homes, and each server whose own community, still hosted there, every
+/// member belongs to, as this device's copy of its log says; but the one
+/// it is on. A server of the second kind takes it only if its card says
+/// it hosts for its community's members.
 function placementCandidates(s: Space): string[] {
   const members = s.screen.view?.community?.members ?? [];
   const here = serverName(hubOf(s).host);
   const homes = members.map((m) => domainOf(m.address)).filter((d): d is string => d !== null);
   const shared = [...conns.values()]
     .filter((c) => {
+      // A community key names a community hosted there, not the server's
+      // own; a server's own community that moved away admits nobody.
+      if (c.host.includes("!") || saved?.servers[c.host]?.at) return false;
       const community = c.screen.view?.community;
       return community && members.every((m) => community.members.some((n) => n.id === m.id));
     })
@@ -3465,31 +4000,59 @@ function replicaAnswered(home: Conn, event: Extract<EngineEvent, { type: "replic
   }
 }
 
-/// Whether the app fails a conversation over to this account's home when
-/// its server has been out of reach for 15 minutes (on unless the app is
-/// built with `VITE_COMVOIP_FAILOVER=0`).
+/// Whether the app fails a conversation over to the copy it reads (this
+/// account's home's, or one a server keeps for the hub's network, which
+/// it reads only with this on) when its server has been out of reach for
+/// 15 minutes (on unless the app is built with `VITE_COMVOIP_FAILOVER=0`).
+/// A community, read from a copy a server keeps for its network, fails
+/// over the same way, but only with `VITE_COMVOIP_COMMUNITY_COPIES=1` as
+/// well, and only by a member who may manage its server.
 const FAILOVER = import.meta.env.VITE_COMVOIP_FAILOVER !== "0";
 /// How long a conversation's server stays out of reach before the app
-/// fails it over to the home's replica, as the home itself waits.
+/// fails it over to the copy it reads, as that copy's server itself
+/// waits.
 const FAILOVER_AFTER_MS = 15 * 60 * 1000;
 /// How long after a failover was signed it is signed again, if it didn't
 /// land (the home may not yet have waited as long).
 const FAILOVER_AGAIN_MS = 5 * 60 * 1000;
 /// When each conversation's failover was last signed, by key.
 const failedOver = new Map<string, number>();
+/// How often a device reading a copy leaves its member's report with the
+/// copy's server again: each is kept there an hour.
+const REPORT_AGAIN_MS = 5 * 60 * 1000;
+/// When this device last left its member's report of each conversation's
+/// hub out of reach, by key.
+const reportsLeft = new Map<string, number>();
 
-/// Fails each conversation read from this account's home's replica over
-/// to it once its server has been out of reach for 15 minutes, so its
-/// members can send again.
+/// Fails each conversation or community read from a copy (its home's
+/// replica, or one a server keeps for the hub's network) over to that copy
+/// once its server has been out of reach for 15 minutes, so its members
+/// can send again; from then on, leaves this member's report of it with
+/// that copy's server every 5 minutes, for a failover signed elsewhere to
+/// carry.
 function failOver() {
   if (!FAILOVER || !saved) return;
   const now = Date.now();
   for (const c of [...conns.values()]) {
-    if (!c.signedIn || c.host !== saved.home) continue;
+    if (!c.signedIn) continue;
     for (const s of [...c.spaces.values()]) {
+      // A community's reports and failover are written only with the app
+      // flag that writes its copies and moves (design 0002, "Older apps").
+      if (s.of !== null && !COMMUNITY_COPIES) continue;
       const since = s.reading && saved.unreachable?.[s.reading.host];
       if (!s.session || !readOnly(s) || s.moving || since === undefined || since === null) continue;
-      if (now - since < FAILOVER_AFTER_MS || now - (failedOver.get(s.key) ?? 0) < FAILOVER_AGAIN_MS) continue;
+      if (now - since < FAILOVER_AFTER_MS) continue;
+      // Left first, so a member failing over elsewhere meanwhile counts it.
+      if (now - (reportsLeft.get(s.key) ?? 0) >= REPORT_AGAIN_MS && s.session.leave_report(since, now)) {
+        reportsLeft.set(s.key, now);
+        afterSpace(c, s);
+      }
+      // A community fails over only by a member who may manage its server.
+      if (s.of !== null) {
+        const community = conns.get(s.of)?.screen.view?.community;
+        if (!community || (BigInt(community.permissions) & MANAGE_SERVER) === 0n) continue;
+      }
+      if (now - (failedOver.get(s.key) ?? 0) < FAILOVER_AGAIN_MS) continue;
       if (!s.session.fail_over(since, now)) continue;
       failedOver.set(s.key, now);
       afterSpace(c, s);
@@ -3500,33 +4063,173 @@ function failOver() {
 setInterval(failOver, PLACEMENT_TICK_MS);
 
 /// Once `c` has stayed unreachable a while, reads each conversation it
-/// hosts from this account's home's replica of it, read-only.
+/// hosts from a copy of it, read-only (`readReplica`).
 function readReplicasLater(c: Conn) {
   setTimeout(() => {
     if (c.signedIn || c.closed) return;
     for (const s of [...c.spaces.values()]) readReplica(c, s);
+    readCommunityFromCopy(c);
   }, READ_REPLICA_AFTER_MS);
 }
 
+/// Reads `c`'s own community, which it hosts, from a copy a server its
+/// log names keeps (`seekCopy`), while `c` can't be reached: its session
+/// becomes `c.community`, on `c` as its hub, and `c` signs in only, so
+/// that `backToHub` hands it back once `c` is reached.
+function readCommunityFromCopy(c: Conn) {
+  const engine = c.session;
+  const community = c.screen.view?.community;
+  if (!FAILOVER || !engine || c.community || !c.screen.view?.member || !community || !saved?.servers[c.host]) return;
+  if (!community.replicaServers.some((d) => d !== serverName(c.host))) return;
+  c.session = null;
+  hostCommunity(c, { host: c.host, space: "0" }, null, null, engine);
+  seekCopy(c.community!);
+}
+
+/// `c` is reached again while its community was read from a copy: its
+/// session goes back to `c`, signing in there as before.
+function returnCommunity(c: Conn, s: Space) {
+  if (c.community !== s || !s.session || c.closed) return;
+  c.spaces.delete(s.key);
+  c.community = null;
+  const engine = s.session;
+  s.session = null;
+  c.session?.free();
+  start(c, engine);
+}
+
+/// Reads conversation `s`, whose hub `hub` can't be reached, from this
+/// account's home's replica of it; where the home keeps none, or can't be
+/// reached either, from the first server its log names to keep copies
+/// that serves one (with the app's failover on).
 function readReplica(hub: Conn, s: Space) {
+  if (!s.session || s.reading || s.moving) return;
   const replica = saved?.spaces[s.key]?.replica;
-  if (!replica || !s.session || s.reading || s.moving) return;
+  const onHomes = s.screen.view?.community?.replicasOnHomes !== false;
+  if (replica && onHomes && saved?.unreachable?.[replica.host] === undefined) {
+    readFrom(hub, s, replica);
+  } else if (FAILOVER) {
+    seekCopy(s);
+  }
+}
+
+/// Reads conversation `s` from the copy `copy` (a server's host, and the
+/// copy's space there) in place of its hub `hub`, read-only.
+function readFrom(hub: Conn, s: Space, copy: { host: string; space: string }) {
+  if (!s.session) return;
   try {
-    s.session.read_at(serverName(replica.host), replica.space);
+    s.session.read_at(serverName(copy.host), copy.space);
   } catch {
     return;
   }
   hub.spaces.delete(s.key);
   s.reading = { host: s.host, space: s.space };
-  s.host = replica.host;
-  s.space = replica.space;
-  const home = connFor(replica.host);
-  home.spaces.set(s.key, s);
-  if (home.signedIn) {
+  s.host = copy.host;
+  s.space = copy.space;
+  const at = connFor(copy.host);
+  at.spaces.set(s.key, s);
+  if (at.signedIn) {
     s.session.open_space(Date.now());
-    afterSpace(home, s);
+    afterSpace(at, s);
   }
   push();
+}
+
+// -- Copies kept for the hub's network ----------------------------------------------
+
+/// Looks for a copy of conversation `s` on the servers its log names to
+/// keep copies, in the log's order (past the hub, and the home where it
+/// can't be reached): asks each in turn, by a connection that only signs
+/// in, to keep one (`KeepReplica`), which a server keeping one for the
+/// network answers with where it is.
+function seekCopy(s: Space) {
+  if (!saved || seeking.has(s.key)) return;
+  const hub = serverName(s.host);
+  const left = (s.screen.view?.community?.replicaServers ?? [])
+    .filter((d) => d !== hub)
+    .map(hostFor)
+    .filter((h): h is string => h !== null && !(h === saved!.home && saved!.unreachable?.[h] !== undefined));
+  nextCopy(s.key, left);
+}
+
+/// Asks the next of `left` for conversation `key`'s copy; stops looking
+/// once none is left.
+function nextCopy(key: string, left: string[]) {
+  const [at, ...rest] = left;
+  if (at === undefined) {
+    seeking.delete(key);
+    return;
+  }
+  seeking.set(key, { at, left: rest });
+  if (!conns.has(at)) copyConns.add(at);
+  const c = connFor(at);
+  if (c.signedIn) askForCopies(c);
+}
+
+/// `c`'s connection closed before it signed in: each conversation whose
+/// copy was looked for there, while its hub still can't be reached, is
+/// looked for on the next server instead. Once none is left the search
+/// ends, and the hub's next failed reconnect starts it again from the
+/// first (`readReplicasLater`). `c` closes if it was opened only for that.
+function copyUnreached(c: Conn) {
+  for (const [key, sought] of [...seeking]) {
+    if (sought.at !== c.host) continue;
+    const s = findSpace(key);
+    const hub = s && conns.get(s.host);
+    if (s && hub && !hub.signedIn && !s.reading) {
+      nextCopy(key, sought.left);
+    } else {
+      seeking.delete(key);
+    }
+  }
+  closeIfIdle(c);
+}
+
+/// Asks `c`, signed in, for the copy of each conversation looked for
+/// there.
+function askForCopies(c: Conn) {
+  for (const [key, sought] of seeking) {
+    const s = sought.at === c.host ? findSpace(key) : null;
+    const root = s?.screen.view?.community?.root;
+    if (!s || !root || !c.session || s.reading) continue;
+    c.session.ask_replica(serverName(s.host), s.space, root, Date.now());
+  }
+  // Sent once the events being shown, the sign-in among them, are done.
+  queueMicrotask(() => after(c));
+}
+
+/// Closes `c` once nothing uses it, if it was opened only to look for or
+/// read a copy.
+function closeIfIdle(c: Conn) {
+  if (!copyConns.has(c.host) || c.spaces.size > 0 || c.host === saved?.home || saved?.servers[c.host]) return;
+  if ([...seeking.values()].some((x) => x.at === c.host)) return;
+  copyConns.delete(c.host);
+  close(c);
+}
+
+/// A server asked for a copy answered: the conversation is read there
+/// when it keeps a complete one, and the next server is asked otherwise.
+/// False when the answer is to no question of this kind.
+function copyAnswered(c: Conn, event: Extract<EngineEvent, { type: "replicaProgress" | "replicaRefused" }>): boolean {
+  const entry = [...seeking].find(([key]) => {
+    const s = findSpace(key);
+    return s && !s.reading && seeking.get(key)!.at === c.host && serverName(s.host) === event.from && s.space === event.space;
+  });
+  if (!entry) return false;
+  const [key, sought] = entry;
+  const s = findSpace(key)!;
+  const hub = conns.get(s.host);
+  if (event.type === "replicaProgress" && event.stage === "ready" && hub && !hub.signedIn) {
+    seeking.delete(key);
+    readCopies.set(key, { host: c.host, space: event.to });
+    readFrom(hub, s, { host: c.host, space: event.to });
+  } else if (hub && !hub.signedIn) {
+    nextCopy(key, sought.left);
+  } else {
+    seeking.delete(key);
+  }
+  closeIfIdle(c);
+  return true;
 }
 
 /// `hub` signed in again: the conversations read from replicas meanwhile
@@ -3536,13 +4239,21 @@ function backToHub(hub: Conn) {
     for (const s of [...c.spaces.values()]) {
       if (s.reading?.host !== hub.host || s.relayed || !s.session?.back_to_hub()) continue;
       c.spaces.delete(s.key);
+      readCopies.delete(s.key);
       s.host = s.reading.host;
       s.space = s.reading.space;
       s.reading = null;
       hub.spaces.set(s.key, s);
+      if (s.of === hub.host && s.space === "0") {
+        // Its own community, signed in on `hub`'s connection itself, once
+        // the sign-in being shown is done.
+        queueMicrotask(() => returnCommunity(hub, s));
+        continue;
+      }
       s.session.open_space(Date.now());
       afterSpace(hub, s);
     }
+    if (c !== hub) closeIfIdle(c);
   }
   push();
 }
@@ -4187,12 +4898,18 @@ function apply(list: ListEntry[]) {
   saved.list = list;
   for (const e of list) {
     const present = e.addedAt > (e.removedAt ?? 0);
-    if (e.server === saved.home || parseHost(e.server) !== e.server) continue;
+    const named = parseCommunityKey(e.server);
+    if (e.server === saved.home || !named) continue;
     const c = conns.get(e.server);
     if (present && !saved.servers[e.server]) {
       // Signed in only, and only to the community the list names.
       const intent = e.root ? JSON.stringify({ root: e.root }) : null;
-      saved.servers[e.server] = { snapshot: null, intent, inviteLink: null };
+      saved.servers[e.server] = {
+        snapshot: null,
+        intent,
+        inviteLink: null,
+        ...(named.space === "0" ? {} : { at: named }),
+      };
       open(e.server);
     } else if (!present && saved.servers[e.server] && !saved.servers[e.server].intent && !c?.joining) {
       if (c) dropCommunity(c);
@@ -4533,7 +5250,9 @@ async function takeNewKeys(change: KeptKeyChange) {
   const keys = new Map<string, string>();
   for (const c of conns.values()) {
     roots.set(c.host, c.screen.view?.community?.root);
-    if (c.session) keys.set(c.host, c.session.epoch_keys());
+    // One whose community is followed elsewhere only signs in: that
+    // session (among `spaces`) holds its keys.
+    if (c.session && !c.community) keys.set(c.host, c.session.epoch_keys());
     for (const space of c.spaces.values()) {
       roots.set(space.key, space.screen.view?.community?.root);
       if (space.session) keys.set(space.key, space.session.epoch_keys());
@@ -4550,7 +5269,7 @@ async function takeNewKeys(change: KeptKeyChange) {
       // Unreadable: its history goes with it.
     }
   };
-  for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, host, kept.snapshot);
+  for (const [host, kept] of Object.entries(s.servers)) fromSnapshot(host, kept.at?.host ?? host, kept.snapshot);
   for (const [key, kept] of Object.entries(s.spaces)) fromSnapshot(key, kept.at?.host ?? key.slice(0, key.lastIndexOf("/")), kept.snapshot);
   for (const c of [...conns.values()]) close(c);
   const rotate = (root: string | undefined) =>
@@ -5027,6 +5746,8 @@ async function signInWith(
     ? (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "profile", profileItem.ciphertext))) as { key: string })
         .key
     : undefined;
+  // An invite to a community hosted here that isn't its own.
+  const hosted = inviteCode ? hostedJoin(host, inviteCode) : null;
   const state: Saved = {
     ...(profileKey ? { profileKey } : {}),
     home: host,
@@ -5036,8 +5757,6 @@ async function signInWith(
       document,
       certificate,
     }),
-    // An account in no community here (made by open sign-up) has no
-    // home tab: its list doesn't name the home.
     servers:
       inviteCode || !list || present(entries).some((e) => e.server === host)
         ? {
@@ -5045,9 +5764,10 @@ async function signInWith(
               snapshot: null,
               // Signed in only, to the community the list names; or, from
               // this server's invite page, joining with that invite.
-              intent: JSON.stringify(inviteCode ? joinIntent(inviteCode) : root ? { root } : {}),
+              intent: JSON.stringify(inviteCode && !hosted ? joinIntent(inviteCode) : root ? { root } : {}),
               inviteLink: null,
             },
+            ...(hosted && !entries.some((e) => e.server === hosted[0]) ? Object.fromEntries([hosted]) : {}),
           }
         : {},
     list: [],
@@ -5080,14 +5800,42 @@ async function vaultItems(token: string): Promise<{ item: string; ciphertext: st
 
 /// An invite link's secret: its code, then after a dot the community's
 /// root (its founding entry's hash), which links made before roots were
-/// pinned don't carry. A root is 32 bytes in unpadded base64url: 43
+/// pinned don't carry, then after another the community's space at the
+/// server the link names, for a community hosted there that it didn't
+/// found (none for space 0). A root is 32 bytes in unpadded base64url: 43
 /// characters, the last of which leaves its two spare bits zero.
-function splitInvite(secret: string): { code: string; root: string | null } {
-  const [code, root, ...rest] = secret.split(".");
-  if (!code || rest.length > 0 || (root !== undefined && !/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(root))) {
+function splitInvite(secret: string): { code: string; root: string | null; space: string | null } {
+  const [code, root, space, ...rest] = secret.split(".");
+  if (
+    !code ||
+    rest.length > 0 ||
+    (root !== undefined && !/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(root)) ||
+    (space !== undefined && !/^[1-9]\d{0,18}$/.test(space))
+  ) {
     throw new Problem("That invite link is incomplete. Copy the whole link and try again.");
   }
-  return { code, root: root ?? null };
+  return { code, root: root ?? null, space: space ?? null };
+}
+
+/// The saved state of a community joined at `host` by `secret`, hosted
+/// there as another space than its own community's, by its key; null
+/// for `host`'s own community.
+function hostedJoin(host: string, secret: string): [string, SavedServer] | null {
+  const { space } = splitInvite(secret);
+  if (space === null) return null;
+  return [
+    communityKey(host, space),
+    { snapshot: null, intent: JSON.stringify(joinIntent(secret)), inviteLink: null, at: { host, space } },
+  ];
+}
+
+/// The invite link at `domain`'s space `space`, where the community the
+/// invite `secret` is for moved, with the same code.
+function movedInvite(secret: string, moved: { domain: string; space: number }): string | null {
+  const host = hostFor(moved.domain);
+  const { code, root } = splitInvite(secret);
+  if (!host || !root) return null;
+  return `${originOf(host)}/invite#${code}.${root}${moved.space === 0 ? "" : `.${moved.space}`}`;
 }
 
 /// The intent that joins with `secret`, pinned to its root when it names
@@ -5180,6 +5928,7 @@ function newAccount(
   let intent: unknown = {};
   let inviteLink: string | null = null;
   let setup: string | undefined;
+  let hosted: [string, SavedServer] | null = null;
   if ("claimToken" in admission) {
     const code = b64(crypto.getRandomValues(new Uint8Array(16)));
     const found = { name: communityName || "My community", inviteCode: code };
@@ -5187,7 +5936,8 @@ function newAccount(
     setup = JSON.stringify({ found });
     inviteLink = `${location.origin}/invite#${code}`;
   } else if (!("open" in admission)) {
-    intent = joinIntent(admission.inviteCode);
+    hosted = hostedJoin(host, admission.inviteCode);
+    intent = hosted ? {} : joinIntent(admission.inviteCode);
   }
   const keys = {
     identitySeed: identity.identitySeed,
@@ -5210,8 +5960,9 @@ function newAccount(
               inviteLink,
               ...("claimToken" in admission ? { callCheck: true, setup } : {}),
             },
+            ...(hosted ? Object.fromEntries([hosted]) : {}),
           },
-    list: "open" in admission ? [] : [{ server: host, addedAt }],
+    list: "open" in admission ? [] : [{ server: host, addedAt }, ...(hosted ? [{ server: hosted[0], addedAt }] : [])],
     vaultKey,
     token: null,
     recovery: identity.recovery,
@@ -5696,6 +6447,12 @@ async function finishAccount(state: Saved, session: { token: string }) {
   await persist();
   active = state.home;
   openHome();
+  for (const key of Object.keys(state.servers)) {
+    if (key === state.home) continue;
+    // A community hosted at the home that the invite was for, shown.
+    active = key;
+    open(key);
+  }
 }
 
 /// The home's connection: its community, or, for an account in none
@@ -5757,7 +6514,7 @@ async function openAccount(): Promise<{ account: boolean }> {
 /// The shown server's connection, once it has a session.
 function shown(): Conn {
   const c = conns.get(active);
-  if (!c?.session) throw new Problem("Not connected yet.");
+  if (!c || !engineOf(c)) throw new Problem("Not connected yet.");
   return c;
 }
 
@@ -5772,12 +6529,12 @@ async function serve(request: Request): Promise<unknown> {
       const via = request.op === "joinCall" ? await chooseCallServer(request.where, request.channel) : "";
       const c = conns.get(request.where);
       const s = c ? null : findSpace(request.where);
-      const session = c ? c.session : s?.session;
+      const session = c ? engineOf(c) : s?.session;
       if (!session) throw new Problem("Not connected yet. Try again in a moment.");
       if (request.op === "joinCall") session.join_call(request.channel, via, Date.now());
       else if (request.op === "callRoom") session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else session.leave_call(request.channel, Date.now());
-      if (c) after(c);
+      if (c) flush(c);
       else if (s) afterSpace(conns.get(hostOf(request.where))!, s);
       return null;
     }
@@ -5857,31 +6614,46 @@ async function serve(request: Request): Promise<unknown> {
     case "preview": {
       const host = request.host ? parseHost(request.host) : location.host;
       if (!host) throw new Problem("That isn't an invite link.");
-      return api(
-        `${originOf(host)}/v1/invite`,
-        // The code, not its hash: servers before this release know an
-        // invite only by its code, and its own server holds it anyway.
-        { invite_code: splitInvite(request.inviteCode).code },
-        `${serverName(host)} can't be reached right now. Check the link, or try again later.`,
-      );
+      const ask = (at: string) =>
+        api<{ name: string; member_count: number }>(
+          `${originOf(at)}/v1/invite`,
+          // The code, not its hash: servers before this release know an
+          // invite only by its code, and its own server holds it anyway.
+          { invite_code: splitInvite(request.inviteCode).code },
+          `${serverName(at)} can't be reached right now. Check the link, or try again later.`,
+        );
+      try {
+        return await ask(host);
+      } catch (e) {
+        // The community moved: shown as its hub has it, with the invite
+        // link there, which a person without an account here opens.
+        const moved = e instanceof Problem && e.code === "SPACE_MOVED" && e.movedTo;
+        const link = moved ? movedInvite(request.inviteCode, moved) : null;
+        if (!moved || !link) throw e;
+        return { ...(await ask(new URL(link).host)), movedTo: link };
+      }
     }
     case "join": {
       if (!saved) throw new Problem("Make an account first.");
       const host = parseHost(request.host);
       if (!host) throw new Problem("That isn't an invite link.");
-      active = host;
-      if (saved.servers[host]) {
+      // A community hosted there that it didn't found is kept by its own
+      // key.
+      const hosted = hostedJoin(host, request.inviteCode);
+      const key = hosted?.[0] ?? host;
+      active = key;
+      if (saved.servers[key]) {
         // Already here, or already joining: show it.
         push();
         return null;
       }
-      saved.servers[host] = {
+      saved.servers[key] = hosted?.[1] ?? {
         snapshot: null,
         intent: JSON.stringify(joinIntent(request.inviteCode)),
         inviteLink: null,
       };
       await persist();
-      const c = open(host);
+      const c = open(key);
       await new Promise<void>((resolve, reject) => {
         c.joining = { resolve, reject };
       });
@@ -5896,13 +6668,12 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "leave": {
-      const c = conns.get(active);
-      if (!c?.session) throw new Problem("Not connected yet.");
+      const c = shown();
       c.screen.notice = null;
       const failures = c.screen.failures;
       c.leaving = true;
-      c.session.act(JSON.stringify({ kind: "leave" }), Date.now());
-      after(c);
+      engineOf(c)!.act(JSON.stringify({ kind: "leave" }), Date.now());
+      flush(c);
       // Refused here (an owner can't leave): say why and stay.
       if (c.screen.failures !== failures) c.leaving = false;
       push();
@@ -6309,6 +7080,25 @@ async function serve(request: Request): Promise<unknown> {
       push();
       return null;
     }
+    case "setCommunityCopies": {
+      setCommunityCopies(request.on);
+      push();
+      return null;
+    }
+    case "moveCommunity":
+      await moveCommunity(request.to);
+      push();
+      return null;
+    case "revokeRevealingInvites": {
+      const c = shown();
+      if (!communityCopies(c)) throw new Problem("Copies of this community can't be kept on other servers from this app.");
+      c.screen.notice = null;
+      const revoked = engineOf(c)!.revoke_revealing_invites(Date.now());
+      flush(c);
+      push();
+      if (!revoked) throw new Problem(c.screen.notice ?? "The invite links couldn't be revoked.");
+      return null;
+    }
     case "removeConversation": {
       if (!saved) return null;
       const entry = present(saved.conversations).find((e) => e.conversation === request.key);
@@ -6349,8 +7139,8 @@ async function serve(request: Request): Promise<unknown> {
     case "act": {
       const c = shown();
       c.screen.notice = null;
-      c.session!.act(JSON.stringify(request.action), Date.now());
-      after(c);
+      engineOf(c)!.act(JSON.stringify(request.action), Date.now());
+      flush(c);
       push();
       return null;
     }
@@ -6381,18 +7171,25 @@ async function serve(request: Request): Promise<unknown> {
       c.screen.notice = null;
       let code: string | null = null;
       try {
-        code = c.session!.create_invite(request.hours, request.maxUses, Date.now());
+        // Where servers keep copies, a join proves the code rather than
+        // revealing it to them; the log already holds what apps before
+        // 0.3.0 refuse, so this needs no flag.
+        const keyed = (c.screen.view?.community?.replicaServers.length ?? 0) > 0;
+        code = engineOf(c)!.create_invite(request.hours, request.maxUses, Date.now(), keyed);
       } catch {
         // Refused: the engine says why in a failed event, handled below.
       }
-      after(c);
+      flush(c);
       push();
       if (code === null) throw new Problem(c.screen.notice ?? "The invite couldn't be made.");
       const root = c.screen.view?.community?.root;
+      // At a hub the community moved to, the link names its space there.
+      const at = c.community;
+      if (at) return `${originOf(at.host)}/invite#${code}.${root ?? ""}.${at.space}`;
       return `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
     }
     case "audit":
-      return JSON.parse(shown().session!.audit()) as unknown;
+      return JSON.parse(engineOf(shown())!.audit()) as unknown;
     case "signInPasskeyStart": {
       const started = await api<{ ceremony: string; options: unknown }>("/v1/account/passkey/login/start", {});
       signInCeremony = started.ceremony;

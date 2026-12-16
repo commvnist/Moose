@@ -62,6 +62,8 @@ message ClientFrame {
     GetReports get_reports = 63;
     CloseReport close_report = 64;
     GetWebhookPosts get_webhook_posts = 80;
+    LeaveReport leave_report = 90;
+    GatherReports gather_reports = 91;
   }
 }
 
@@ -187,9 +189,15 @@ message Head {
   bytes root_hash = 1;
   uint64 sequence = 2;
   bytes hash = 3;
+  // Whether the invite GetHead named has a code key (CreateInvite.code_key),
+  // so a joiner proves its code rather than showing it. False from servers
+  // before this field, which a joiner reads as no key.
+  bool invite_keyed = 90;
 }
 
-message GetHead {}
+message GetHead {
+  bytes invite_code_hash = 90; // optional: the invite a joiner will use
+}
 
 // Members only.
 message GetEntries {
@@ -627,6 +635,7 @@ message Response {
     ReportKeys report_keys = 60;
     Reports reports = 61;
     WebhookPosts webhook_posts = 80;
+    GatheredReports gathered_reports = 90;
   }
 }
 
@@ -667,6 +676,10 @@ message Error {
   ErrorCode code = 1;
   string message = 2;   // shown to people; says what to do next
   string reference = 3; // matches the server's log line
+  // With SPACE_MOVED: the server and space its log names as the hub now,
+  // for one who can't read the log (a joiner, an invite's preview).
+  string moved_domain = 90;
+  uint64 moved_space = 91;
 }
 
 enum ErrorCode {
@@ -826,6 +839,30 @@ message ReplicaState {
   }
   State state = 1;
   uint64 space = 2;   // its id here
+}
+
+// On a replica's space (a copy this server keeps of a conversation hosted
+// elsewhere), by a member whose device reads it because the hub is out of
+// reach: leaves `report`, a Reachability the member signed naming the hub
+// that replica follows and made within 5 minutes of now, for the server a
+// failover goes to to gather (GatherReports). Kept an hour, one per member
+// and conversation; a newer replaces it. Answered `ok`; NOT_PERMITTED for
+// another member's report, ENTRY_REFUSED for one that doesn't verify or
+// names another hub, CLOCK for one made more than 5 minutes from now.
+message LeaveReport {
+  Signed report = 1;
+}
+
+// On a replica's space, by a member: the reachability reports left within
+// the hour, here and at each other server its log names as a member's
+// home or among those keeping copies (asked by GET /v1/peer/reach, 5
+// seconds each), that verify against this copy's log and name the hub it
+// follows, the newest of each member; answered `gathered_reports`. The
+// member's app carries those it takes in its failover.
+message GatherReports {}
+
+message GatheredReports {
+  repeated Signed reports = 1;
 }
 
 message Online {

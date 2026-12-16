@@ -260,6 +260,10 @@ pub enum Event {
     /// space `space`. Nothing more is taken from this server; follow it
     /// with [`Engine::move_to`] and open it there.
     Moved { domain: String, space: u64 },
+    /// The community this device is joining moved to another hub:
+    /// `domain`, where it is space `space`, which takes its invites.
+    /// Nothing more is sent here; join again there, with the same intent.
+    JoinMoved { domain: String, space: u64 },
     /// The server this conversation was followed at gave way to the side
     /// of a split a failover settled: the engine now follows `domain`,
     /// where it is space `space`, with that side's log, and sends again
@@ -567,6 +571,12 @@ enum Pending {
         from: String,
         space: u64,
     },
+    /// Other members' reachability reports, for a failover reporting the
+    /// hub out of reach since `since` (Unix seconds).
+    GatherReports {
+        since: u64,
+    },
+    LeaveReport,
     Head,
     Entries,
     Submit(Signed),
@@ -987,6 +997,10 @@ pub struct Engine {
     /// written as well as read.
     relaying: bool,
     intent: Intent,
+    /// Signs in for the other spaces on its connection, and follows no log
+    /// of its own: the server's community moved away, and its engine
+    /// follows it at its hub ([`Engine::sign_in_only`]).
+    only_signs_in: bool,
     signed_in: bool,
     member: bool,
     /// Was a member and no longer is: kicked, banned or left.
@@ -1090,6 +1104,10 @@ pub struct Engine {
     now_ms: u64,
     out: Vec<Vec<u8>>,
     events: Vec<Event>,
+    /// An entry joined the log since [`Engine::take_log_moved`] last
+    /// answered: the app saves the engine then, so a reload while the
+    /// community's servers can't be reached finds the log it showed.
+    log_moved: bool,
 }
 
 impl Engine {
@@ -1116,6 +1134,7 @@ impl Engine {
             relaying: false,
             space: 0,
             intent,
+            only_signs_in: false,
             signed_in: false,
             member: false,
             removed: false,
@@ -1169,6 +1188,7 @@ impl Engine {
             now_ms: 0,
             out: Vec::new(),
             events: Vec::new(),
+            log_moved: false,
         })
     }
 
@@ -1188,6 +1208,13 @@ impl Engine {
 
     pub fn space(&self) -> u64 {
         self.space
+    }
+
+    /// Makes this space 0 engine sign in only, for the other spaces on its
+    /// connection: it reads and writes nothing of the server's community,
+    /// whose log moved it to another hub, where another engine follows it.
+    pub fn sign_in_only(&mut self) {
+        self.only_signs_in = true;
     }
 
     /// Opens this engine's space on a connection space 0's engine has
@@ -1236,17 +1263,18 @@ impl Engine {
         (here.as_ref() != Some(&hub.domain) || hub.space != space).then_some(hub)
     }
 
-    /// Reads this conversation from a replica, `space` on `server_name`
-    /// (a member's home that keeps one, [`Engine::ask_replica`]), while
-    /// its hub can't be reached: call [`Engine::open_space`] on that
-    /// server's connection next. Everything read is checked as it is from
-    /// the hub (entries against the log held, messages by their groups);
-    /// nothing is written, and a text sent meanwhile fails at once.
-    /// [`Engine::back_to_hub`] returns. Refused for a community, for a log
-    /// not yet held, and while reading.
+    /// Reads this conversation or community from a replica, `space` on
+    /// `server_name` (a member's home or a server its log names that
+    /// keeps one, [`Engine::ask_replica`]), while its hub can't be
+    /// reached: call [`Engine::open_space`] on that server's connection
+    /// next. Everything read is checked as it is from the hub (entries
+    /// against the log held, messages by their groups); nothing is
+    /// written, and a text sent meanwhile fails at once.
+    /// [`Engine::back_to_hub`] returns, to space 0 for a community at its
+    /// founding server, signed in on its connection again. Refused for a
+    /// log not yet held, and while reading.
     pub fn read_at(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        if self.space == 0
-            || self.reading.is_some()
+        if self.reading.is_some()
             || self.community.is_none()
             || self.moved_away().is_some()
             || comvoip_core::address::Host::parse(server_name).is_err()
@@ -1269,6 +1297,11 @@ impl Engine {
     /// ends, and [`Engine::back_to_hub`] returns. Refused as
     /// [`Engine::read_at`] is.
     pub fn relay_through(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
+        // A home relays conversations it keeps replicas of, never a
+        // community at its founding server.
+        if self.space == 0 {
+            return Err(ClientError::Malformed);
+        }
         self.read_at(server_name, space)?;
         self.relaying = true;
         Ok(())
@@ -1465,61 +1498,156 @@ impl Engine {
         )
     }
 
-    /// While reading this conversation's replica at this device's home
-    /// ([`Engine::read_at`]) because its hub can't be reached: signs this
-    /// member's report that the hub has been out of reach since
-    /// `since_ms`, and the failover move to the replica, and submits it to
-    /// the replica's server, which takes it once it too has found the hub
-    /// out of reach for 15 minutes. Once it lands, [`Event::Moved`]
-    /// follows to the replica, now the hub; a refusal raises
-    /// [`Event::Failed`]. False, sending nothing, unless reading a replica
-    /// as a member with the whole log, or with the report under 15 minutes.
+    /// While reading a copy of this conversation ([`Engine::read_at`]: the
+    /// replica at this device's home, or one a server keeps for the hub's
+    /// network) because its hub can't be reached: asks the copy's server
+    /// for the reports other members left there and at the other servers
+    /// the log names (`GatherReports`), then signs this member's report
+    /// that the hub has been out of reach since `since_ms`, and the
+    /// failover move to the copy carrying it and the gathered reports that
+    /// verify and the move takes (its own alone where the server gathers
+    /// none, or the move takes none of them), and submits it to the copy's server, which
+    /// takes it once it too has found the hub out of reach for 15 minutes.
+    /// Once it lands, [`Event::Moved`] follows to the copy, now the hub; a
+    /// refusal raises [`Event::Failed`]. False, sending nothing, unless
+    /// reading a copy as a member with the whole log, or with the report
+    /// under 15 minutes.
     pub fn fail_over(&mut self, since_ms: u64, now_ms: u64) -> bool {
         self.set_time(now_ms);
         let since = since_ms / 1000;
-        let Some(c) = self
-            .community
-            .clone()
-            .filter(|_| self.member && self.is_reading())
-        else {
-            return false;
-        };
-        let Ok(hub) = comvoip_core::address::Host::parse(self.hub_name()) else {
-            return false;
-        };
-        if self.now.saturating_sub(since) < comvoip_core::community::FAILOVER_AFTER_SECONDS
-            || self.fetching_entries
-        {
+        if !self.may_report(since) || self.fetching_entries {
             return false;
         }
-        let report = comvoip_core::community::sign_reachability(
+        self.request(
+            Pending::GatherReports { since },
+            Request::GatherReports(pb::GatherReports {}),
+        );
+        self.pump();
+        true
+    }
+
+    /// While reading a copy of this conversation because its hub has been
+    /// out of reach since `since_ms`, 15 minutes or more: signs this
+    /// member's report of it and leaves it with the copy's server
+    /// (`LeaveReport`), which keeps it an hour, so a member failing over
+    /// elsewhere can carry it. False, sending nothing, unless reading a
+    /// copy as a member, or with the report under 15 minutes.
+    pub fn leave_report(&mut self, since_ms: u64, now_ms: u64) -> bool {
+        self.set_time(now_ms);
+        let since = since_ms / 1000;
+        let Some(report) = self.own_report(since) else {
+            return false;
+        };
+        self.request(
+            Pending::LeaveReport,
+            Request::LeaveReport(pb::LeaveReport {
+                report: Some(report),
+            }),
+        );
+        self.pump();
+        true
+    }
+
+    /// Whether this member, reading a copy, may report its hub out of
+    /// reach since `since` (Unix seconds).
+    fn may_report(&self, since: u64) -> bool {
+        self.community.is_some()
+            && self.member
+            && self.is_reading()
+            && comvoip_core::address::Host::parse(self.hub_name()).is_ok()
+            && self.now.saturating_sub(since) >= comvoip_core::community::FAILOVER_AFTER_SECONDS
+    }
+
+    /// This member's report that the hub has been out of reach since
+    /// `since` until now, where [`Engine::may_report`].
+    fn own_report(&self, since: u64) -> Option<Signed> {
+        if !self.may_report(since) {
+            return None;
+        }
+        let c = self.community.as_ref()?;
+        let hub = comvoip_core::address::Host::parse(self.hub_name()).ok()?;
+        Some(comvoip_core::community::sign_reachability(
             &self.keys.identity,
-            &c,
+            c,
             &hub,
             since,
             self.now,
-        );
-        let entry = sign_entry(
-            &self.keys.identity,
-            c.head_sequence + 1,
-            Some(c.head_hash),
-            self.now,
-            Change::HubMove(pb::HubMove {
-                space: self.space,
-                to_domain: self.server_name.clone(),
-                reason: pb::MoveReason::Failover as i32,
-                base_sequence: c.head_sequence,
-                reachability: vec![report],
-            }),
-        );
+        ))
+    }
+
+    /// Signs and submits the failover move to the copy read, carrying this
+    /// member's report since `since` and those of `gathered` that verify
+    /// against the log, name its hub and come from other members (the
+    /// newest of each); where the move refuses them together, those it
+    /// takes one at a time beside its own, else its own alone.
+    fn sign_failover(&mut self, since: u64, gathered: Vec<Signed>) {
+        if self.fetching_entries {
+            return;
+        }
+        let (Some(own), Some(c)) = (self.own_report(since), self.community.clone()) else {
+            return;
+        };
+        let hub = self.hub_name().to_owned();
+        let me = self.keys.identity.public();
+        let mut others: BTreeMap<PublicKey, (u64, Signed)> = BTreeMap::new();
+        for signed in gathered {
+            let Ok(report) = comvoip_core::community::verify_reachability(&c, &signed) else {
+                continue;
+            };
+            if report.member == me || report.hub.to_string() != hub {
+                continue;
+            }
+            if others
+                .get(&report.member)
+                .is_none_or(|(at, _)| *at < report.at)
+            {
+                others.insert(report.member, (report.at, signed));
+            }
+        }
+        let move_with = |reports: Vec<Signed>| {
+            sign_entry(
+                &self.keys.identity,
+                c.head_sequence + 1,
+                Some(c.head_hash),
+                self.now,
+                Change::HubMove(pb::HubMove {
+                    space: self.space,
+                    to_domain: self.server_name.clone(),
+                    reason: pb::MoveReason::Failover as i32,
+                    base_sequence: c.head_sequence,
+                    reachability: reports,
+                }),
+            )
+        };
+        let others: Vec<Signed> = others.into_values().map(|(_, s)| s).collect();
+        let with_own = |reports: &[Signed]| -> Vec<Signed> {
+            std::iter::once(own.clone())
+                .chain(reports.iter().cloned())
+                .collect()
+        };
+        let mut entry = move_with(with_own(&others));
+        if c.clone().apply(&entry).is_err() {
+            // A gathered report the move refuses (out of date by now, say)
+            // costs only itself: each is tried alone beside the signer's,
+            // and those the move takes are kept.
+            let takes = |report: &Signed| {
+                c.clone()
+                    .apply(&move_with(with_own(std::slice::from_ref(report))))
+                    .is_ok()
+            };
+            let kept: Vec<Signed> = others.into_iter().filter(|r| takes(r)).collect();
+            entry = move_with(with_own(&kept));
+            if !kept.is_empty() && c.clone().apply(&entry).is_err() {
+                entry = move_with(vec![own]);
+            }
+        }
         if let Err(e) = c.clone().apply(&entry) {
             self.fail(None, change_refused(&e));
-            return false;
+            return;
         }
         // Nothing else is submitted while reading, so nothing is in flight.
         self.submit(entry, String::new());
         self.pump();
-        true
     }
 
     // -- Placement ------------------------------------------------------------
@@ -2074,6 +2202,13 @@ impl Engine {
             std::mem::take(&mut self.out),
             std::mem::take(&mut self.events),
         )
+    }
+
+    /// Whether an entry joined the log since the last call. A
+    /// [`Event::CommunityChanged`] also follows presence and voice, which
+    /// change nothing the engine keeps.
+    pub fn take_log_moved(&mut self) -> bool {
+        std::mem::take(&mut self.log_moved)
     }
 
     /// The community as this device's log replays, once known.
@@ -2854,6 +2989,8 @@ impl Engine {
                     None => Err(ClientError::Malformed),
                 }
             }
+            // Nothing of the community is followed here.
+            Some(Frame::Event(_)) if self.only_signs_in => Ok(()),
             Some(Frame::Event(e)) => {
                 // A server the log no longer names as the hub is followed
                 // only for log entries: messages, commits and the rest
@@ -2875,7 +3012,7 @@ impl Engine {
     /// Queues a request; [`Engine::pump`] sends it within the rate.
     fn request(&mut self, pending: Pending, request: Request) {
         // A replica serves reads only, and is no place to write to, but
-        // for a failover to it.
+        // for a failover to it and the reports one gathers.
         let failover = matches!(&request, Request::SubmitEntry(s)
             if s.entry.as_ref().is_some_and(is_failover));
         if self.is_reading()
@@ -2893,6 +3030,8 @@ impl Engine {
                     | Request::GetHistory(_)
                     | Request::GetPresence(_)
                     | Request::GetVoice(_)
+                    | Request::GatherReports(_)
+                    | Request::LeaveReport(_)
             )
         {
             if let Pending::Upload { handle } = pending {
@@ -3115,6 +3254,10 @@ impl Engine {
                     to: r.space,
                 })
             }
+            (Pending::GatherReports { since }, Reply::GatheredReports(g)) => {
+                self.sign_failover(since, g.reports);
+            }
+            (Pending::LeaveReport, Reply::Ok(_)) => {}
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
                 self.events.push(Event::SpaceCreated {
                     space: created.space,
@@ -3362,6 +3505,12 @@ impl Engine {
                 space,
                 message: e.message,
             }),
+            // A server that gathers none (an older version, say): the
+            // failover carries this member's report alone.
+            Pending::GatherReports { since } => self.sign_failover(since, Vec::new()),
+            // Left again with the next round; a failover elsewhere then
+            // counts this member's report only if it was left before.
+            Pending::LeaveReport => {}
             // The home or the hub refused the relay: the app reaches the
             // hub another way.
             Pending::Auth if self.relaying => self.relay_ended(e.message),
@@ -3401,6 +3550,17 @@ impl Engine {
                 self.fetching_entries = false;
                 self.events.push(Event::DeviceRevoked);
                 self.fail(None, e.message);
+            }
+            // A community moved before this device joined it: joined at
+            // its hub instead, with the same invite.
+            Pending::Head | Pending::Submit(_)
+                if code == ErrorCode::SpaceMoved && !self.member && !e.moved_domain.is_empty() =>
+            {
+                self.submitting = false;
+                self.events.push(Event::JoinMoved {
+                    domain: e.moved_domain,
+                    space: e.moved_space,
+                });
             }
             Pending::Auth | Pending::Head | Pending::Publish => {
                 self.fetching_entries = false;
@@ -3449,7 +3609,7 @@ impl Engine {
                     // Another entry landed between the head and the join:
                     // sign it once more on the new head.
                     self.retried = true;
-                    self.request(Pending::Head, Request::GetHead(pb::GetHead {}));
+                    self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
                     self.retried = false;
                     self.changes.clear();
@@ -3619,6 +3779,11 @@ impl Engine {
     // -- Signing in and the log ---------------------------------------------
 
     fn ready(&mut self, ready: pb::Ready) {
+        if self.only_signs_in {
+            self.signed_in = true;
+            self.events.push(Event::SignedIn { member: false });
+            return;
+        }
         if let Some(side) = ready.superseded
             && self.give_way(side)
         {
@@ -3706,9 +3871,20 @@ impl Engine {
                 message: "This conversation was already set up.".into(),
             }),
             Intent::Join { .. } | Intent::Rotate { .. } => {
-                self.request(Pending::Head, Request::GetHead(pb::GetHead {}))
+                self.request(Pending::Head, Request::GetHead(self.head_request()))
             }
             Intent::SignIn => {}
+        }
+    }
+
+    /// The head request before a join names the invite, so the server
+    /// says whether its code is to be proven rather than shown.
+    fn head_request(&self) -> pb::GetHead {
+        match &self.intent {
+            Intent::Join { invite_code } if !invite_code.is_empty() => pb::GetHead {
+                invite_code_hash: comvoip_core::community::invite_code_hash(invite_code).to_vec(),
+            },
+            _ => pb::GetHead::default(),
         }
     }
 
@@ -3726,7 +3902,38 @@ impl Engine {
     /// Signs the Join, or the RotateIdentity, on top of the head the
     /// server gave.
     fn admit_at(&mut self, head: pb::Head) {
+        if !matches!(self.intent, Intent::Join { .. } | Intent::Rotate { .. }) {
+            return;
+        }
+        if self.wrong_root(&head.root_hash) {
+            self.wrong_community = true;
+            return self.events.push(Event::AdmissionRefused {
+                message: WRONG_COMMUNITY.into(),
+            });
+        }
+        let (Ok(previous), Ok(root)) = (
+            <[u8; 32]>::try_from(head.hash.as_slice()),
+            <[u8; 32]>::try_from(head.root_hash.as_slice()),
+        ) else {
+            return self.fail(None, "The server sent an invalid log head.");
+        };
         let change = match self.intent.clone() {
+            // The code of an invite with a code key, as the server's head
+            // says, is proven, so the log never holds it; any other is
+            // shown, as apps before 0.3.0 need (they read no proof).
+            Intent::Join { invite_code } if head.invite_keyed && !invite_code.is_empty() => {
+                Change::Join(pb::Join {
+                    code_proof: comvoip_core::community::invite_proof(
+                        &invite_code,
+                        &root,
+                        &self.keys.identity.public(),
+                        &previous,
+                    ),
+                    code_hash: comvoip_core::community::invite_code_hash(&invite_code).to_vec(),
+                    identity_document: Some(self.keys.document.clone()),
+                    ..Default::default()
+                })
+            }
             Intent::Join { invite_code } => Change::Join(pb::Join {
                 invite_code,
                 identity_document: Some(self.keys.document.clone()),
@@ -3737,15 +3944,6 @@ impl Engine {
                 new_document: Some(self.keys.document.clone()),
             }),
             _ => return,
-        };
-        if self.wrong_root(&head.root_hash) {
-            self.wrong_community = true;
-            return self.events.push(Event::AdmissionRefused {
-                message: WRONG_COMMUNITY.into(),
-            });
-        }
-        let Ok(previous) = head.hash.try_into() else {
-            return self.fail(None, "The server sent an invalid log head.");
         };
         let entry = sign_entry(
             &self.keys.identity,
@@ -4375,6 +4573,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        self.log_moved = true;
         self.offer_logged_document(&decoded);
         if let Effect::IdentityRotated { old, new } = &effect
             && *old != self.identity()
@@ -6578,6 +6777,7 @@ mod tests {
         assert_eq!(engine.verification_wait(), 540);
         let ends = (joined + 600) * 1000;
         assert!(engine.next_wakeup().is_some_and(|at| at <= ends));
+        assert!(engine.take_log_moved(), "the restored log was replayed");
         engine.events.clear();
         engine.tick(ends);
         assert_eq!(engine.verification_wait(), 0);
@@ -6586,6 +6786,8 @@ mod tests {
             "{:?}",
             engine.events
         );
+        // A change shown without a new entry leaves nothing to save.
+        assert!(!engine.take_log_moved());
     }
 
     /// `cargo test --release -p comvoip-client join_benchmark -- --ignored --nocapture`
@@ -6675,6 +6877,110 @@ mod tests {
             certificate,
         };
         Engine::new(keys, "chat.example", Intent::SignIn).unwrap()
+    }
+
+    /// An old invite redeemed at a community's founding server once it
+    /// moved: the server refuses the Join naming the hub, and the joiner is
+    /// told to join there with the same invite rather than given up.
+    #[test]
+    fn a_join_at_a_community_that_moved_is_sent_on_to_its_hub() {
+        let mut e = engine();
+        e.intent = Intent::Join {
+            invite_code: b"code".to_vec(),
+        };
+        e.take();
+        e.admit_at(pb::Head {
+            root_hash: vec![1; 32],
+            sequence: 4,
+            hash: vec![2; 32],
+            invite_keyed: false,
+        });
+        e.pump();
+        let (frames, _) = e.take();
+        let asked = frames
+            .iter()
+            .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+            .find(|f| matches!(f.request, Some(Request::SubmitEntry(_))))
+            .expect("the join is submitted");
+        let moved = pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: asked.request_id,
+                result: Some(Reply::Error(pb::Error {
+                    code: ErrorCode::SpaceMoved as i32,
+                    message: "This community moved to b.example.".into(),
+                    moved_domain: "b.example".into(),
+                    moved_space: 7,
+                    ..Default::default()
+                })),
+            })),
+            space: 0,
+        };
+        e.receive(&moved.encode_to_vec(), 1_800_000_000_000)
+            .unwrap();
+        let (frames, events) = e.take();
+        assert!(frames.is_empty(), "nothing more is sent here");
+        assert!(
+            events.iter().any(
+                |ev| matches!(ev, Event::JoinMoved { domain, space: 7 } if domain == "b.example")
+            ),
+            "{events:?}"
+        );
+        assert!(!events.iter().any(|ev| matches!(ev, Event::Failed { .. })));
+    }
+
+    #[test]
+    fn a_join_proves_a_keyed_invites_code_and_shows_any_other() {
+        use comvoip_core::community::{invite_code_hash, invite_proof, new_invite_code};
+        let code = new_invite_code();
+        for keyed in [true, false] {
+            let mut e = engine();
+            e.intent = Intent::Join {
+                invite_code: code.clone(),
+            };
+            e.take();
+            e.request(Pending::Head, Request::GetHead(e.head_request()));
+            e.pump();
+            let (frames, _) = e.take();
+            let asked = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
+            assert_eq!(
+                asked.request,
+                Some(Request::GetHead(pb::GetHead {
+                    invite_code_hash: invite_code_hash(&code).to_vec(),
+                }))
+            );
+            e.admit_at(pb::Head {
+                root_hash: vec![1; 32],
+                sequence: 4,
+                hash: vec![2; 32],
+                invite_keyed: keyed,
+            });
+            e.pump();
+            let (frames, _) = e.take();
+            let join = frames
+                .iter()
+                .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+                .find_map(|f| match f.request {
+                    Some(Request::SubmitEntry(s)) => match decode_entry(&s.entry?)?.change {
+                        Some(Change::Join(j)) => Some(j),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("a join is submitted");
+            if keyed {
+                assert!(join.invite_code.is_empty());
+                assert_eq!(join.code_hash, invite_code_hash(&code));
+                assert_eq!(
+                    join.code_proof,
+                    invite_proof(&code, &[1; 32], &e.keys.identity.public(), &[2; 32])
+                );
+            } else {
+                // A code of the keyed form, for an invite without a key, is
+                // shown: apps before 0.3.0 replay no proof.
+                assert_eq!(join.invite_code, code);
+                assert!(join.code_proof.is_empty() && join.code_hash.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -7645,6 +7951,49 @@ mod tests {
         e.take();
         assert!(!e.fail_over(since + 1000, now));
         assert!(e.fail_over(since, now));
+        // Other members' reports are gathered at the replica's server
+        // first: one for another conversation is left out.
+        let (frames, _) = e.take();
+        let gather = frames
+            .iter()
+            .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+            .find(|f| matches!(f.request, Some(Request::GatherReports(_))))
+            .expect("reports are gathered first");
+        assert_eq!(gather.space, 9);
+        let elsewhere = {
+            let other = sign_entry(
+                &e.keys.identity,
+                0,
+                None,
+                T0 / 1000 + 1,
+                Change::Found(pb::Found {
+                    name: "Another".into(),
+                    owner_document: Some(e.keys.document.clone()),
+                    kind: pb::SpaceKind::Group.into(),
+                }),
+            );
+            comvoip_core::community::sign_reachability(
+                &e.keys.identity,
+                &Community::found(&other).unwrap().0,
+                &comvoip_core::address::Host::parse("chat.example").unwrap(),
+                since / 1000,
+                now / 1000,
+            )
+        };
+        e.receive(
+            &pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id: gather.request_id,
+                    result: Some(Reply::GatheredReports(pb::GatheredReports {
+                        reports: vec![elsewhere],
+                    })),
+                })),
+                space: 9,
+            }
+            .encode_to_vec(),
+            now,
+        )
+        .unwrap();
         let (frames, _) = e.take();
         let submitted = frames
             .iter()
@@ -7655,6 +8004,10 @@ mod tests {
             })
             .expect("the failover is sent to the replica");
         assert_eq!(submitted.0, 9);
+        match decode_entry(&submitted.1).and_then(|d| d.change) {
+            Some(Change::HubMove(m)) => assert_eq!(m.reachability.len(), 1),
+            other => panic!("not a move: {other:?}"),
+        }
         let mut c = e.community.clone().unwrap();
         c.apply(&submitted.1).unwrap();
         assert_eq!(
@@ -7666,9 +8019,121 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_failover_keeps_the_gathered_reports_it_can_carry_past_one_out_of_date() {
+        let mut e = engine();
+        let (bob, carol) = (engine().keys, engine().keys);
+        let t = T0 / 1000;
+        let mut log = vec![sign_entry(
+            &e.keys.identity,
+            0,
+            None,
+            t,
+            Change::Found(pb::Found {
+                name: "Chat".into(),
+                owner_document: Some(e.keys.document.clone()),
+                kind: pb::SpaceKind::Group.into(),
+            }),
+        )];
+        for keys in [&bob, &carol] {
+            let code = keys.identity.public().as_bytes().to_vec();
+            for (by, change) in [
+                (
+                    &e.keys.identity,
+                    Change::CreateInvite(pb::CreateInvite {
+                        code_hash: comvoip_core::community::invite_code_hash(&code).to_vec(),
+                        ..Default::default()
+                    }),
+                ),
+                (
+                    &keys.identity,
+                    Change::Join(pb::Join {
+                        invite_code: code.clone(),
+                        identity_document: Some(keys.document.clone()),
+                        ..Default::default()
+                    }),
+                ),
+            ] {
+                let previous = entry_hash(log.last().unwrap());
+                log.push(sign_entry(by, log.len() as u64, Some(previous), t, change));
+            }
+        }
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        state.log = log;
+        state.space = 3;
+        e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        e.member = true;
+        let now = T0 + 10_000;
+        let since = now - comvoip_core::community::FAILOVER_AFTER_SECONDS * 1000;
+        e.read_at("home.example", 9).unwrap();
+        e.take();
+        assert!(e.fail_over(since, now));
+        let (frames, _) = e.take();
+        let gather = frames
+            .iter()
+            .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+            .find(|f| matches!(f.request, Some(Request::GatherReports(_))))
+            .expect("reports are gathered first");
+        let c = e.community.clone().unwrap();
+        let hub = comvoip_core::address::Host::parse("chat.example").unwrap();
+        let report = |keys: &Keys, at: u64| {
+            comvoip_core::community::sign_reachability(
+                &keys.identity,
+                &c,
+                &hub,
+                at - comvoip_core::community::FAILOVER_AFTER_SECONDS,
+                at,
+            )
+        };
+        // Bob's report is fresh; Carol's, from over an hour ago, is one the
+        // move refuses.
+        let gathered = vec![report(&carol, now / 1000 - 3601), report(&bob, now / 1000)];
+        e.receive(
+            &pb::ServerFrame {
+                frame: Some(Frame::Response(pb::Response {
+                    request_id: gather.request_id,
+                    result: Some(Reply::GatheredReports(pb::GatheredReports {
+                        reports: gathered,
+                    })),
+                })),
+                space: 9,
+            }
+            .encode_to_vec(),
+            now,
+        )
+        .unwrap();
+        let (frames, _) = e.take();
+        let entry = frames
+            .iter()
+            .filter_map(|f| pb::ClientFrame::decode(f.as_slice()).ok())
+            .find_map(|f| match f.request {
+                Some(Request::SubmitEntry(s)) => s.entry,
+                _ => None,
+            })
+            .expect("the failover is sent to the replica");
+        let Some(Change::HubMove(m)) = decode_entry(&entry).and_then(|d| d.change) else {
+            panic!("not a move");
+        };
+        let reporters: std::collections::BTreeSet<_> = m
+            .reachability
+            .iter()
+            .map(|r| {
+                comvoip_core::community::verify_reachability(&c, r)
+                    .unwrap()
+                    .member
+            })
+            .collect();
+        // The core counts which members reported, in any order.
+        assert_eq!(
+            reporters,
+            [e.keys.identity.public(), bob.identity.public()].into()
+        );
+        c.clone().apply(&entry).unwrap();
+    }
+
     fn head_requests(engine: &mut Engine, n: usize) {
         for _ in 0..n {
-            engine.request(Pending::Head, Request::GetHead(pb::GetHead {}));
+            engine.request(Pending::Head, Request::GetHead(pb::GetHead::default()));
         }
     }
 
@@ -7691,7 +8156,7 @@ mod tests {
                 slot: 1,
                 hash: [0; 32],
             },
-            Request::GetHead(pb::GetHead {}),
+            Request::GetHead(pb::GetHead::default()),
         );
         e.stop_sending();
         let mut failed = BTreeMap::new();
@@ -7724,7 +8189,7 @@ mod tests {
                 slot: 1,
                 hash: [0; 32],
             },
-            Request::GetHead(pb::GetHead {}),
+            Request::GetHead(pb::GetHead::default()),
         );
         e.pump();
         let request_id = *e.requests.keys().next().expect("the send is in flight");
@@ -7793,6 +8258,7 @@ mod tests {
                     code: ErrorCode::RateLimited.into(),
                     message: "Slow down.".into(),
                     reference: String::new(),
+                    ..Default::default()
                 })),
             })),
             space: 0,
@@ -7834,6 +8300,7 @@ mod tests {
                         code: ErrorCode::NotFound.into(),
                         message: "Not there yet.".into(),
                         reference: String::new(),
+                        ..Default::default()
                     })),
                 })),
                 space: 0,
@@ -7894,8 +8361,23 @@ mod tests {
                 kind: pb::SpaceKind::Group.into(),
             }),
         );
+        let (mut conversation, founded) = Community::found(&found).unwrap();
+        // Ann names keep.example to keep copies of it.
+        conversation
+            .apply(&sign_entry(
+                &ann,
+                1,
+                Some(founded.hash),
+                2,
+                Change::ReplicaSet(pb::ReplicaSet {
+                    add: vec!["keep.example".into()],
+                    remove: vec![],
+                    homes: pb::ReplicaHomes::On.into(),
+                }),
+            ))
+            .unwrap();
         let mut e = engine();
-        e.community = Some(Community::found(&found).unwrap().0);
+        e.community = Some(conversation);
         let mut issue = |via: &str| {
             e.calls.entry(2).or_default();
             e.call_answered(
@@ -7916,6 +8398,11 @@ mod tests {
         let sent = issue("near.example");
         assert!(
             matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "near.example"),
+            "{sent:?}"
+        );
+        let sent = issue("keep.example");
+        assert!(
+            matches!(&sent[..], [Event::CallTicket { channel: 2, via, .. }] if via == "keep.example"),
             "{sent:?}"
         );
     }

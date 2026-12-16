@@ -136,6 +136,7 @@ impl ServerIdentity {
                 replicas: config.replicas,
                 calls: config.federated_calls && config.livekit.is_some(),
                 members: config.hub_moves && config.host_for_members,
+                community_copies: config.replicas,
             }),
         };
         let card = key

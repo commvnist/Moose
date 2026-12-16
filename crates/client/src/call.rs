@@ -293,8 +293,9 @@ impl Engine {
     }
 
     /// Whether this space's calls may be held at `via`: this server, or
-    /// in a conversation the home of one of its members, as this device's
-    /// copy of the log says.
+    /// in a conversation the home of one of its members or a server its
+    /// members named to keep copies, as this device's copy of the log
+    /// says.
     fn may_hold_call(&self, via: &str) -> bool {
         if via == self.server_name {
             return true;
@@ -304,9 +305,10 @@ impl Engine {
         };
         self.community.as_ref().is_some_and(|c| {
             c.is_conversation()
-                && c.members
-                    .values()
-                    .any(|m| m.identity.document().address.host() == &via)
+                && (c.replica_servers.contains(&via)
+                    || c.members
+                        .values()
+                        .any(|m| m.identity.document().address.host() == &via))
         })
     }
 
@@ -468,7 +470,7 @@ impl Engine {
                     self.leave_with(
                         channel,
                         &format!(
-                            "This call was sent to {}, which no one here calls home, so this device didn't go.",
+                            "This call was sent to {}, which no one here calls home or keeps copies on, so this device didn't go.",
                             issued.via
                         ),
                     );

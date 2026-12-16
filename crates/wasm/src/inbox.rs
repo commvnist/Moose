@@ -138,9 +138,10 @@ pub fn open_inbox_item(item: &str) -> Result<String, JsError> {
 }
 
 /// A server card as `/.well-known/comvoip/server` serves it, signed by the
-/// key it gives, as JSON `{domain, calls, members}`: the server's name,
-/// whether it runs calls for spaces hosted elsewhere, and whether it hosts
-/// conversations for the members of its community.
+/// key it gives, as JSON `{domain, calls, members, communityCopies}`: the
+/// server's name, whether it runs calls for spaces hosted elsewhere,
+/// whether it hosts conversations for the members of its community, and
+/// whether it keeps and serves copies of communities.
 #[wasm_bindgen]
 pub fn server_card(card: &[u8]) -> Result<String, JsError> {
     use comvoip_core::keys::Purpose;
@@ -152,6 +153,7 @@ pub fn server_card(card: &[u8]) -> Result<String, JsError> {
         "domain": body.domain,
         "calls": body.accepts.is_some_and(|a| a.calls),
         "members": body.accepts.is_some_and(|a| a.members),
+        "communityCopies": body.accepts.is_some_and(|a| a.community_copies),
     })
     .to_string())
 }

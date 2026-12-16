@@ -160,6 +160,51 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   verified person's keys change, their conversation says so; for someone
   verified, the mark goes and sending there waits until the notice is
   read.
+- **Calls on a network's servers.** A conversation that keeps copies on
+  its server's network (the "Keep copies on …'s network" switch) can run
+  its call on one of those servers when it answers its callers sooner
+  than the server hosting the conversation, as it can on a member's home
+  server. A server runs such calls for a server in its network that
+  vouches for the caller, whether or not the caller has an account there.
+  Operators can turn calls for other servers off with
+  `COMVOIP_FEDERATED_CALLS=false`.
+- **History from a network's copies.** While a conversation's server
+  can't be reached, a member whose home server keeps no copy of it reads
+  its history from a server in its server's network that keeps one, and
+  after 15 minutes can move the conversation there, as members already
+  could to a copy on their home server.
+- **Failover with most members' word.** A member's app reading a
+  conversation's copy because its server is out of reach leaves a signed
+  report of it with the copy's server; a member moving the conversation
+  away gathers those reports from the servers its members' homes and
+  copies are on. A move carrying reports from most members may happen
+  within a week of the last one.
+- **Communities ready to keep copies.** Servers now keep and serve
+  copies of a community for the servers in its network that its log
+  names, read only by its members. While a community keeps copies, its
+  invite links for anyone carry a proof rather than the raw code (see
+  Security), so a server keeping a copy can't join through one. Apps
+  don't yet turn a community's copies on; the next release does, once
+  members' apps read them.
+- **Communities that can move.** A member with "Manage server" can move
+  a community to a server in its server's network that keeps its copy,
+  and everyone's app follows it there; the old server keeps serving its
+  history and its accounts, and sends people with an old invite link on
+  to the new server, where they can make an account. While a community's
+  server can't be reached, members read it from such a copy. Servers
+  make accounts for people invited to communities that moved to them,
+  unless their operator sets `COMVOIP_ACCOUNTS_FOR_HOSTED=false`. Apps
+  read moved communities now; moving one is offered from the next
+  release.
+- **Communities that outlive their server.** When a community's server
+  has been out of reach for 15 minutes, a member with "Manage server"
+  reading it from a network server's copy can move it there, and its
+  members' apps follow, as a conversation already could. Such a move
+  counts against the one-move-a-week limit unless more than half of its
+  members (not counting bots) reported the server out of reach.
+  Once back, the old server gives way to it, or refuses it where it was
+  reached meanwhile, as for conversations. Servers take these moves now
+  (`COMVOIP_FAILOVER`); apps make them from the next release.
 
 ### Security
 

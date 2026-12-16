@@ -208,7 +208,7 @@ pub(crate) async fn start(
 ) -> Result<Asked, Failure> {
     let from = Host::parse(from).map_err(|_| ApiError::malformed())?;
     let root: [u8; 32] = root.try_into().map_err(|_| ApiError::malformed())?;
-    if from == app.config.domain || space == 0 || i64::try_from(space).is_err() {
+    if from == app.config.domain || i64::try_from(space).is_err() {
         return Err(ApiError::malformed().into());
     }
     // Only the asker's own grant, to copy this conversation here.
@@ -217,6 +217,14 @@ pub(crate) async fn start(
         .filter(|g| own_grant(g, &session.identity, &from, space, &app.config.domain));
     if let Some(state) = current(app, &from, space, &root).await? {
         return Ok(state);
+    }
+    // Space 0 is `from`'s community, which only the servers its log names
+    // copy (`keep_for_network`): a member is told of such a copy above.
+    if space == 0 {
+        return Err(refused(
+            ErrorCode::NotPermitted,
+            "This server keeps no copy of that community.",
+        ));
     }
     refused_lately(app, &from, space, REFUSAL_KEPT_SECONDS).await?;
     // First asking: the log is read and judged now, so a refusal reaches
@@ -297,7 +305,8 @@ pub(crate) async fn keep_for_network(
     space: u64,
     root: [u8; 32],
 ) -> Result<Asked, Failure> {
-    if space == 0 || i64::try_from(space).is_err() {
+    // Space 0 is the peer's own community.
+    if i64::try_from(space).is_err() {
         return Err(ApiError::malformed().into());
     }
     if let Some(state) = current(app, peer, space, &root).await? {
@@ -480,10 +489,11 @@ fn own_grant(grant: &Signed, identity: &PublicKey, from: &Host, space: u64, here
 }
 
 /// Whether this server hosts the conversation `state` for members of its
-/// community: its operator allows it, a member `granted` the copy, and
-/// every member belongs to this server's community.
+/// community: its operator allows it, a member `granted` the copy, its
+/// community is still hosted here (once moved, the members it lists are
+/// frozen, and its hub keeps them), and every member belongs to it.
 async fn hosts_for_members(app: &App, granted: bool, state: &Community) -> bool {
-    if !app.config.host_for_members || !granted {
+    if !app.config.host_for_members || !granted || app.community.community_moved().await.is_some() {
         return false;
     }
     for member in state.members.keys() {
@@ -577,7 +587,9 @@ async fn insert(
     state: &Community,
     entries: &[Signed],
 ) -> Result<Option<u64>, Failure> {
-    let mut id = source.space;
+    // The hub's id where it is free here; never 0, this server's own
+    // community, which a copy of another server's has as its id there.
+    let mut id = source.space.max(1);
     loop {
         let mut tx = app.pool.begin().await.map_err(ServerError::from)?;
         let inserted: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
@@ -613,7 +625,7 @@ async fn insert(
         };
         if inserted.is_none() {
             // The id is another space's here: any free one does.
-            id = u64::from_be_bytes(crate::random_bytes::<8>()) >> 1;
+            id = (u64::from_be_bytes(crate::random_bytes::<8>()) >> 1).max(1);
             continue;
         }
         for (sequence, signed) in entries.iter().enumerate() {
@@ -691,7 +703,8 @@ pub(crate) async fn read_log(
     }
     let (mut state, _) = Community::found(founding)
         .map_err(|e| Copying::Unreplayable(format!("the founding entry doesn't replay: {e}")))?;
-    if !state.is_conversation() {
+    // A community is copied only for a network peer that hosts it.
+    if !state.is_conversation() && !source.replica {
         return Err(Copying::Invalid("only conversations move".into()));
     }
     let mut entries = vec![founding.clone()];
@@ -1820,13 +1833,18 @@ pub async fn ready(
 /// Whether this server would still copy the conversation its copy `id`
 /// holds, as of entry `head`: one of its members has an account here, or
 /// it hosts it for members of its community (`granted`: a member granted
-/// the copy).
+/// the copy); for a community, its log names this server to keep a copy.
 async fn still_hosts(app: &App, id: u64, head: i64, granted: bool) -> Result<bool, ServerError> {
     let Some(state) = replay(app, id, head).await? else {
         return Err(ServerError::Corrupt(format!(
             "copied space {id}: the copy holds no log"
         )));
     };
+    if !state.is_conversation() {
+        // A community moves only to a server keeping its copy for the
+        // network, which its log names.
+        return Ok(state.replica_servers.contains(&app.config.domain));
+    }
     let members: Vec<&[u8]> = state
         .members
         .keys()
@@ -1867,15 +1885,24 @@ pub(crate) async fn once_a_week(
     .fetch_optional(&app.pool)
     .await
     .map_err(ServerError::from)?;
+    let what = kind(conversation.state().await.as_ref());
     match left {
         Some(left) if left > 0.0 => Err(refused(
             ErrorCode::NotPermitted,
             &format!(
-                "This conversation moved less than a week ago. It can move again {}.",
+                "This {what} moved less than a week ago. It can move again {}.",
                 in_time_to_come(left)
             ),
         )),
         _ => Ok(()),
+    }
+}
+
+/// What a log is, for people: a "community" or a "conversation".
+fn kind(state: Option<&Community>) -> &'static str {
+    match state {
+        Some(c) if !c.is_conversation() => "community",
+        _ => "conversation",
     }
 }
 
@@ -1890,49 +1917,69 @@ fn in_time_to_come(seconds: f64) -> String {
     format!("in {days} days")
 }
 
-/// At the old hub, before it takes `entry`, a move of `conversation`:
-/// whether the server it names is the home of one of its members, or one
-/// a member granted a copy to, and holds a complete copy up to the entry
-/// before it.
+/// At the old hub, before it takes `entry`, a move of `conversation` (or
+/// of a community): whether the server it names is the home of one of its
+/// members, or one a member granted a copy to (for a community, one its
+/// log names to keep copies, which the log's replay checks), and holds a
+/// complete copy up to the entry before it.
 pub async fn check_ready(
     app: &App,
     conversation: &crate::community::CommunityService,
-    entry: &Signed,
+    entry_signed: &Signed,
 ) -> Result<(), Failure> {
     let space = conversation.space();
-    let Ok((entry, _)) = community::open_entry(entry) else {
+    let Ok((entry, _)) = community::open_entry(entry_signed) else {
         // Refused as it is when submitted.
         return Ok(());
     };
     let Some(pb::community_entry::Change::HubMove(m)) = entry.change else {
         return Ok(());
     };
+    let state = conversation.state().await;
+    let what = kind(state.as_ref());
     if !app.config.hub_moves {
         return Err(refused(
             ErrorCode::NotPermitted,
-            "Moving conversations is turned off on this server.",
+            if what == "community" {
+                "Moving communities is turned off on this server."
+            } else {
+                "Moving conversations is turned off on this server."
+            },
         ));
     }
     if m.reason == pb::MoveReason::Failover as i32 {
         return Err(refused(
             ErrorCode::NotPermitted,
-            "This conversation's server can be reached, so it doesn't fail over. Move it instead.",
+            &format!(
+                "This {what}'s server can be reached, so it doesn't fail over. Move it instead."
+            ),
         ));
     }
     let Ok(to) = Host::parse(&m.to_domain) else {
         return Ok(());
     };
-    if to == app.config.domain {
+    let Some(state) = state else {
+        return Ok(());
+    };
+    if to == app.config.domain && state.is_conversation() {
         return Err(refused(
             ErrorCode::NotPermitted,
             "This conversation is already on this server.",
         ));
     }
+    // Refused as it is when submitted, before anything is fetched: a
+    // community moves only by those its log entitles, to a server it
+    // names to keep its copy.
+    if !state.is_conversation()
+        && let Err(e) = state.clone().apply(entry_signed)
+    {
+        return Err(crate::community::refused(&e).into());
+    }
     // Checked before anything is fetched from the server the move names.
     once_a_week(app, conversation, crate::gateway::now_seconds()).await?;
     let path = format!("/v1/peer/moves/{}?from={space}", m.space);
     let ready = peer::pull::<pb::PeerMoveReady>(app, &to, &path, PULL_TIMEOUT, 4096).await;
-    if !conversation.is_member_home(&to).await {
+    if state.is_conversation() && !conversation.is_member_home(&to).await {
         let granted = match &ready {
             Ok(pb::PeerMoveReady {
                 grant: Some(grant), ..
@@ -1949,7 +1996,9 @@ pub async fn check_ready(
     let not_ready = || {
         refused(
             ErrorCode::SpaceMoving,
-            "The new server hasn't finished copying this conversation yet. The app will try again.",
+            &format!(
+                "The new server hasn't finished copying this {what} yet. The app will try again."
+            ),
         )
     };
     match ready {

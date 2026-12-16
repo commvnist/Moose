@@ -2,18 +2,24 @@
 //!
 //! The ticket says that the server hosting a space (its issuer) admits a
 //! device to one call there. This server gives that device a token for its
-//! own LiveKit only when all of these hold, cheapest first, so nothing is
-//! fetched for a request that fails a local check, and only for a client
+//! own LiveKit only when all of these hold, in this order, so nothing is
+//! fetched for a request that fails steps 1-3, and only for a client
 //! network within its rate limit:
 //!
 //! 1. the device signed the presentation, naming this server, within 5
 //!    minutes of now, with a nonce not seen before;
 //! 2. the ticket names this server and hasn't expired;
-//! 3. its identity is one this server serves: a home account here or a
-//!    member of its community;
-//! 4. that identity's document lists the device;
-//! 5. the issuer's key, from the card at the issuer's own domain, signed
-//!    the ticket.
+//! 3. its identity is one this server serves (a home account here or a
+//!    member of its community), or its issuer is a network peer of this
+//!    server;
+//! 4. the issuer's key, from the card at the issuer's own domain, signed
+//!    the ticket;
+//! 5. that identity's document lists the device.
+//!
+//! The issuer's signature comes before the document though it costs a
+//! fetch: accepting a document stores it, and step 3 lets a network
+//! issuer's tickets through for identities this server knows nothing of,
+//! so only a ticket the issuer signed may leave one behind.
 //!
 //! The token admits to a room named by the issuer, the space and the
 //! channel, so a ticket can never reach one of this server's own rooms or
@@ -155,30 +161,22 @@ pub async fn redeem(
     if ticket.expires < now {
         return Err(expired("an expired ticket"));
     }
-    // 3. An identity this server serves.
+    // 3. An identity this server serves, or an issuer in its network.
     let home: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
             .bind(identity.as_bytes().as_slice())
             .fetch_one(&app.pool)
             .await?;
     let known = app.community.member_identity(&identity).await;
-    if !home && known.is_none() {
+    if !home
+        && known.is_none()
+        && app.network.shares(&app, &issuer).await != crate::network::Shared::Yes
+    {
         return Err(not_served(
-            "a ticket for an identity neither at home nor a member here",
+            "a ticket for an identity neither at home nor a member here, from an issuer outside this server's network",
         ));
     }
-    // 4. Whose document lists the device.
-    let document = redeem
-        .identity_document
-        .as_ref()
-        .ok_or_else(|| forged("no identity document"))?;
-    let (document, _) = crate::identity::accept_document(&app.pool, document, known)
-        .await
-        .map_err(|_| forged("an identity document that doesn't verify"))?;
-    if document.identity_key != identity || document.device(&device).is_err() {
-        return Err(forged("a device its identity's document doesn't list"));
-    }
-    // 5. Signed by the issuer, as its card says.
+    // 4. Signed by the issuer, as its card says.
     let key = app
         .peers
         .key(&issuer, false)
@@ -194,6 +192,17 @@ pub async fn redeem(
         again
             .verify(Purpose::CallTicket, &signed_ticket)
             .map_err(|_| forged("a ticket its issuer's key didn't sign"))?;
+    }
+    // 5. Whose document lists the device.
+    let document = redeem
+        .identity_document
+        .as_ref()
+        .ok_or_else(|| forged("no identity document"))?;
+    let (document, _) = crate::identity::accept_document(&app.pool, document, known)
+        .await
+        .map_err(|_| forged("an identity document that doesn't verify"))?;
+    if document.identity_key != identity || document.device(&device).is_err() {
+        return Err(forged("a device its identity's document doesn't list"));
     }
     // Each presentation once: kept past the time it could be accepted.
     let fresh = sqlx::query(
