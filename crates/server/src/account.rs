@@ -667,9 +667,17 @@ async fn admit_member(
         // Not a member by its identity: perhaps by a member key the proof
         // binds to it.
         Err(refused) if proof.member_profile.is_some() => {
+            // A member key's community that moved away says where it went;
+            // any other refusal answers as the identity's did.
             return admit_member_key(app, proof, &signed, &document, name)
                 .await
-                .map_err(|_| refused);
+                .map_err(|e| {
+                    if e.error.code == ErrorCode::SpaceMoved {
+                        e
+                    } else {
+                        refused
+                    }
+                });
         }
         Err(refused) => return Err(refused),
     };
@@ -700,9 +708,7 @@ async fn admit_member_key(
     };
     let (member_key, behind) =
         comvoip_core::member::read_profile(&decode_b64(profile)?).map_err(|_| not_a_member())?;
-    if behind.identity_key != document.identity_key
-        || app.community.member_identity(&member_key).await.is_none()
-    {
+    if behind.identity_key != document.identity_key {
         return Err(not_a_member());
     }
     comvoip_core::account::verify_move_proof(
@@ -713,6 +719,9 @@ async fn admit_member_key(
         proof.time,
     )
     .map_err(|_| not_a_member())?;
+    // Admitted as the identity would be: by this server's community while
+    // it is the hub, else by one hosted here, as its operator allows.
+    admitting_member(app, &member_key).await?;
     let known = KnownIdentity::first_seen(signed).map_err(|_| Failure::malformed())?;
     Ok(Admitted::Member {
         known: Box::new(known),

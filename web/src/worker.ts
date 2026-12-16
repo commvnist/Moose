@@ -1923,7 +1923,7 @@ function open(host: string): Conn {
   c.session?.free();
   c.session = null;
   const kept = saved!.servers[host];
-  if (kept.at) {
+  if (kept.at && !c.member) {
     hostCommunity(c, kept.at, kept.snapshot ? restore(kept.snapshot, kept.at.host) : null, kept.intent);
     return c;
   }
@@ -2164,6 +2164,19 @@ function stopCommunity(c: Conn) {
   if (at && at !== c) closeIfIdle(at);
 }
 
+/// Whether `c`'s community knows this account by a member key. Such a
+/// community stays where it is when its log names another hub: that hub
+/// would be reached signed in with the account, showing the server who the
+/// member is (decision record 0006), so following it waits for a release
+/// that signs in there with the member key.
+function stayingForMemberKey(c: Conn): boolean {
+  if (!c.member && communityKeys(c.host).profile === null) return false;
+  c.screen.notice =
+    "This community moved to another server. This version of the app stays where it was rather than show that server who you are; update it to follow the community there.";
+  push();
+  return true;
+}
+
 /// `c`'s community's log names `domain` as its hub now, as `space` there:
 /// its session follows it there, keeping its log, groups and keys, and is
 /// kept there from now on.
@@ -2174,6 +2187,7 @@ function followCommunity(c: Conn, domain: string, space: string) {
   if (!host || !kept || !session) return;
   const s = c.community;
   if (s?.relayed) return;
+  if (stayingForMemberKey(c)) return;
   try {
     session.move_to(domain, space);
   } catch (e) {
@@ -2219,6 +2233,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   const kept = saved?.servers[c.host];
   const session = engineOf(c);
   if (!host || !kept || !session) return;
+  if (!(host === c.host && space === "0") && stayingForMemberKey(c)) return;
   const s = c.community;
   kept.snapshot = b64(session.snapshot());
   if (s) {

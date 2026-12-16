@@ -70,7 +70,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   separate connection under your account. Moving home to such a server
   works by showing the link there, and changing your keys with your
   recovery key replaces your member keys too. Communities joined before
-  this change, and your own home's, keep using your account.
+  this change, and your own home's, keep using your account. So do
+  communities joined by a link to a server that took one in after it
+  moved; a community you're in by a member key that moves stays where it
+  was in this release, saying so, rather than show its new server who you
+  are.
 - **Servers don't learn who sent a community message.** Texts in
   community channels go without signing in, paid for with anonymous
   tokens the app fetches each hour for every channel it may send in, so

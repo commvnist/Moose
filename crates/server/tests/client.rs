@@ -5698,6 +5698,11 @@ async fn a_text_the_server_moves_to_another_channel_or_sends_again_is_shown_once
     alongside(&mut owner_peer, async {
         bob_peer.ready(general).await;
         bob_peer.ready(random).await;
+        // #random's history read before the text below is sent, which it
+        // would otherwise hold, rightly shown there.
+        bob_peer
+            .until(|e| matches!(e, Event::HistoryRead { channel, .. } if *channel == random))
+            .await;
     })
     .await;
     let shown = |peer: &Peer, body: &str| -> Vec<u64> {
