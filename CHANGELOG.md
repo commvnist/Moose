@@ -6,6 +6,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Added
+
+- `comvoipd help` lists the server's commands, and `comvoipd version`
+  prints its version.
+
 ### Fixed
 
 - **Profile and settings layout on computers.** Profile pictures, member
@@ -33,11 +40,6 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   composer; a voice channel's settings button stays beside its name; the
   desktop app's start page shows the current logo and colours, and its
   screen picker the app's own accent.
-
-### Added
-
-- `comvoipd help` lists the server's commands, and `comvoipd version`
-  prints its version.
 
 ### Security
 
@@ -96,7 +98,20 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   which servers count against the hourly message allowance). Apps now also open files padded to a few
   percent above their size, and servers allow them; apps start padding
   files in the next release, once every app can read them.
-- **Deploying this release deletes data it no longer keeps.** At its
+
+### Upgrade and operation notes
+
+- **Update the desktop and Android apps.** The web app updates with the
+  server, but desktop and Android apps from 0.3.0 show names sealed by
+  this release as "…" and members who joined with a member key by an
+  `m-…@member.invalid` address, and the next release writes invite links
+  and files they can't open.
+- **Back up before updating.** The database gains two changes:
+  `0120_privacy_tokens` adds the tables for anonymous send tokens, and
+  `0027_forget_deleted_inbox_senders` clears senders as below. A server
+  already on 0.3.0 applies 0027 too, though its number is lower than
+  0.3.0's last.
+- **Updating deletes data this release no longer keeps.** At its
   first start the server deletes the network addresses kept for bans and
   presence (unless `COMVOIP_NETWORK_BANS=true`), and its database update
   clears the sender of inbox items already deleted. Neither can be
@@ -594,6 +609,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.4.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.4.0
 [0.3.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.3.0
 [0.2.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.2.0
 [0.1.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.1.0
