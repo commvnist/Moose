@@ -1339,6 +1339,12 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
 
 // -- Servers ------------------------------------------------------------------
 
+/// The chime of a message arriving, unless this device is deafened in a
+/// call: deafened hears nothing.
+function chime() {
+  if (!calls.snapshot().call?.deafened) play("messageIn");
+}
+
 /// How recent a message must be to chime: older ones arriving are history
 /// being caught up on, not news.
 const FRESH_SECONDS = 60;
@@ -1352,7 +1358,7 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
   useEffect(() => {
     const before = newest.current;
     const now = new Map<number, number>();
-    let chime = false;
+    let arrived = false;
     for (const [key, list] of Object.entries(messages)) {
       const m = list.at(-1);
       if (!m) continue;
@@ -1360,10 +1366,10 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
       now.set(channel, m.id);
       if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit) continue;
       if (Date.now() / 1000 - m.serverTime > FRESH_SECONDS) continue;
-      if (channel !== shown || document.hidden || !document.hasFocus()) chime = true;
+      if (channel !== shown || document.hidden || !document.hasFocus()) arrived = true;
     }
     newest.current = now;
-    if (chime) play("messageIn");
+    if (arrived) chime();
   }, [messages, me, shown]);
 }
 
@@ -1397,7 +1403,7 @@ function useUnreadSound(screen: Screen) {
   const marked = (screen.servers.filter((s) => s.unread).length) + (screen.home?.conversations.filter((c) => c.unread).length ?? 0);
   const before = useRef(marked);
   useEffect(() => {
-    if (marked > before.current) play("messageIn");
+    if (marked > before.current) chime();
     before.current = marked;
   }, [marked]);
 }
