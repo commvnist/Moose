@@ -33,7 +33,7 @@ or run the `curl … | sudo sh -s -- --update` form of the command above.
 
 ## Checking what you run
 
-Releases from v0.4.0 on are signed, and rebuild from source to the same
+Releases from v0.3.0 on are signed, and rebuild from source to the same
 bytes. [releases.md](releases.md) says how to check a release's signature,
 rebuild it yourself, and compare the server in your image with it.
 

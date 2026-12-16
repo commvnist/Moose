@@ -6,8 +6,64 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+### Changed
+
+- **A password first.** Signing up asks for a password, which works in
+  every browser and in the desktop and Android apps; **Use a passkey
+  instead** makes a passkey where the browser supports one. Signing in
+  shows the password form first, with **Sign in with a passkey instead**.
+
+- **A more refined app.** One consistent set of line icons
+  ([Lucide](https://lucide.dev), ISC License) replaces the app's
+  hand-drawn icons and text symbols. The call controls are round icon
+  buttons that show mute, deafen and camera at a glance; the composer is
+  one box with attach and send inside it; conversations name each day
+  above its first message, and every message's full time shows on hover.
+  Colours, spacing, focus rings, switches, dialogs and the logo are
+  refreshed, in light and dark themes, and things that appear ease in
+  unless the device asks for reduced motion. The desktop and Android
+  app icons show the new logo too.
+
+- **A faster app that fits the device.** Typing stays quick in a long
+  conversation (on a phone-speed processor, 16 to 32 ms a key where it
+  took 70 to 260 ms), the app's script is less than half the size on
+  first load since the call library loads only when a call starts, and
+  the engine downloads a sixth smaller. On a phone, upright or on its
+  side, the channel or conversation list and the chat take turns at the
+  screen, with a back button between them, instead of sharing it. On
+  touch screens buttons are bigger to tap, text fields no longer make an
+  iPhone zoom in, and Chrome on Android fits the page above the keyboard.
+
 ### Added
 
+- **Profiles.** Settings › **Edit profile…** sets a picture, a status
+  line, a description and your display name. The picture, status and
+  description are end-to-end encrypted: your server stores them sealed,
+  padded to one size, under a key that travels only inside your encrypted
+  messages, so the people who read them (and your own devices) can open
+  your profile and no server can. The member list, friends and messages
+  show pictures and status lines; a member's card shows their description.
+- **A new recovery key.** Settings › **New recovery key…** replaces the
+  account's recovery key, signed by the current one, and shows the new
+  one for saving. Identity documents carry the signed change, so every
+  server and member follows it. Without the current key no one can make
+  a new one, so a stolen device can't lock its owner out once the recovery key
+  has been saved and is no longer kept on it.
+  Servers on releases before this one don't follow the change: until they
+  update, they refuse the account's sign-in once its recovery key is
+  replaced.
+- **Open sign-up.** A server's owner can let anyone make an account
+  without an invite (`COMVOIP_OPEN_SIGNUP=true`, off by default), from
+  the front page. Such an account joins no community; at most 3 are made
+  an hour from one network, per server process.
+- **Sound effects.** Soft sounds, drawn by the app as they play (no sound
+  files), for a message arriving while you're elsewhere, sending one,
+  joining and leaving a call, others joining and leaving it, mute and
+  deafen, and a gentler ring for incoming calls. Settings (the gear beside
+  your name) turns the effects and the ring off separately, on that
+  device.
 - **Notifications and push.** Settings turns notifications on (they are
   off until you do): direct messages and groups always notify, and each
   server notifies for mentions only (the default), every message, or
@@ -205,6 +261,20 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   Once back, the old server gives way to it, or refuses it where it was
   reached meanwhile, as for conversations. Servers take these moves now
   (`COMVOIP_FAILOVER`); apps make them from the next release.
+- **Pinned messages, threads and forum channels.** Hover a message (or
+  tap it on a touch screen) to **Reply in thread** or, with Manage
+  Messages, **Pin message**. A thread opens in the channel's place, and
+  the channel shows how many replies each message has. The pin button in
+  a channel's header lists its pinned messages, up to 50. **Create
+  channel** offers **Forum** beside Text and Voice: a forum lists posts,
+  each with a title and its own thread, newest activity first. Titles,
+  replies and pin lists are end-to-end encrypted. The server sees which
+  thread a reply belongs to (to list it), how many replies a thread has,
+  and when a pin list changes and who changed it; it can't put a reply
+  under another message or pin another message, since each names its
+  message by a hash of its sealed content. Desktop and Android apps from
+  before this release show a reply that arrives while open as an
+  ordinary message, and no pins.
 
 ### Security
 
@@ -227,79 +297,23 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   scripts/verify-release.sh checks them, and with --rebuild builds the
   same commit and compares it byte for byte (docs/releases.md).
 
-- **Pinned messages, threads and forum channels.** Hover a message (or
-  tap it on a touch screen) to **Reply in thread** or, with Manage
-  Messages, **Pin message**. A thread opens in the channel's place, and
-  the channel shows how many replies each message has. The pin button in
-  a channel's header lists its pinned messages, up to 50. **Create
-  channel** offers **Forum** beside Text and Voice: a forum lists posts,
-  each with a title and its own thread, newest activity first. Titles,
-  replies and pin lists are end-to-end encrypted. The server sees which
-  thread a reply belongs to (to list it), how many replies a thread has,
-  and when a pin list changes and who changed it; it can't put a reply
-  under another message or pin another message, since each names its
-  message by a hash of its sealed content. Desktop and Android apps take
-  these with their next release; until then they show a reply that
-  arrives while open as an ordinary message, and no pins.
+### Upgrade and operation notes
 
-## [0.3.0] - 2026-12-15
-
-### Changed
-
-- **A password first.** Signing up asks for a password, which works in
-  every browser and in the desktop and Android apps; **Use a passkey
-  instead** makes a passkey where the browser supports one. Signing in
-  shows the password form first, with **Sign in with a passkey instead**.
-
-- **A more refined app.** One consistent set of line icons
-  ([Lucide](https://lucide.dev), ISC License) replaces the app's
-  hand-drawn icons and text symbols. The call controls are round icon
-  buttons that show mute, deafen and camera at a glance; the composer is
-  one box with attach and send inside it; conversations name each day
-  above its first message, and every message's full time shows on hover.
-  Colours, spacing, focus rings, switches, dialogs and the logo are
-  refreshed, in light and dark themes, and things that appear ease in
-  unless the device asks for reduced motion. The desktop and Android
-  app icons show the new logo too.
-
-- **A faster app that fits the device.** Typing stays quick in a long
-  conversation (on a phone-speed processor, 16 to 32 ms a key where it
-  took 70 to 260 ms), the app's script is less than half the size on
-  first load since the call library loads only when a call starts, and
-  the engine downloads a sixth smaller. On a phone, upright or on its
-  side, the channel or conversation list and the chat take turns at the
-  screen, with a back button between them, instead of sharing it. On
-  touch screens buttons are bigger to tap, text fields no longer make an
-  iPhone zoom in, and Chrome on Android fits the page above the keyboard.
-
-### Added
-
-- **Profiles.** Settings › **Edit profile…** sets a picture, a status
-  line, a description and your display name. The picture, status and
-  description are end-to-end encrypted: your server stores them sealed,
-  padded to one size, under a key that travels only inside your encrypted
-  messages, so the people who read them (and your own devices) can open
-  your profile and no server can. The member list, friends and messages
-  show pictures and status lines; a member's card shows their description.
-- **A new recovery key.** Settings › **New recovery key…** replaces the
-  account's recovery key, signed by the current one, and shows the new
-  one for saving. Identity documents carry the signed change, so every
-  server and member follows it. Without the current key no one can make
-  a new one, so a stolen device can't lock its owner out once the recovery key
-  has been saved and is no longer kept on it.
-  Servers on releases before this one don't follow the change: until they
-  update, they refuse the account's sign-in once its recovery key is
-  replaced.
-- **Open sign-up.** A server's owner can let anyone make an account
-  without an invite (`COMVOIP_OPEN_SIGNUP=true`, off by default), from
-  the front page. Such an account joins no community; at most 3 are made
-  an hour from one network, per server process.
-- **Sound effects.** Soft sounds, drawn by the app as they play (no sound
-  files), for a message arriving while you're elsewhere, sending one,
-  joining and leaving a call, others joining and leaving it, mute and
-  deafen, and a gentler ring for incoming calls. Settings (the gear beside
-  your name) turns the effects and the ring off separately, on that
-  device.
+- **Back up before updating.** The server updates its database when it
+  starts (new tables for profiles, push, moderation reports, threads,
+  device locks, webhook posts and network copies of communities, and a
+  `created_at` column on sessions). Each change adds tables, columns or
+  indexes, or widens a check, and 0.2.0 skips the ones it doesn't know,
+  so pinning 0.2.0 again starts; anything written meanwhile through the
+  new features stays unused there.
+- **Bots and webhooks are off** unless `COMVOIP_BOTS=true` is set in
+  `/opt/comvoip/.env`. Leave them off until members' desktop and Android
+  apps are on this release.
+- **Sessions made before this release** count their 90 days from the
+  update, so nobody is signed out by it.
+- **A replaced recovery key** is followed only by servers on this release
+  or later: update every server of a network before members replace
+  their recovery keys.
 
 ## [0.2.0] - 2026-12-14
 
