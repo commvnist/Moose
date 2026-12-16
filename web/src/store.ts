@@ -354,7 +354,8 @@ export interface Remote {
 
 /// The home counted a wrong proof: `triesLeft` remain.
 export class RemoteWrong extends Error {
-  constructor(public triesLeft: number) {
+  /// `triesLeft` is the home's count, or null when its answer gave none.
+  constructor(public triesLeft: number | null) {
     super("That isn't right.");
   }
 }
@@ -699,9 +700,10 @@ export class Store {
         ({ share, failures } = await remote.open(this.lock.server.id, await authOf(proof.secret)));
       } catch (error) {
         if (!(error instanceof RemoteWrong)) throw error;
-        throw new WrongUnlock(
-          error.triesLeft <= 5 ? `${wrong} ${error.triesLeft} ${error.triesLeft === 1 ? "try" : "tries"} left.` : wrong,
-        );
+        const left = error.triesLeft;
+        // The last wrong try: the home has deleted its share.
+        if (left === 0) throw new LockGone();
+        throw new WrongUnlock(left !== null && left <= 5 ? `${wrong} ${left} ${left === 1 ? "try" : "tries"} left.` : wrong);
       }
     }
     try {

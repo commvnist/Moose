@@ -217,7 +217,8 @@ pub async fn open(
             message: if tries_left == 0 {
                 "That PIN isn't right, and this device's data can't be opened any more.".into()
             } else {
-                format!("That PIN isn't right. {tries_left} tries left.")
+                let tries = if tries_left == 1 { "try" } else { "tries" };
+                format!("That PIN isn't right. {tries_left} {tries} left.")
             },
             tries_left,
         }),

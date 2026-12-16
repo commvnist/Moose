@@ -6132,8 +6132,9 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     expect(asked.length).toBe(before);
     await expect.poll(shares, { timeout: 30_000 }).toBe(0);
 
-    // On again, then the home drops the share (as when the device is
-    // removed): the right PIN opens nothing, and erasing is the way on.
+    // On again, then the home drops the share (after too many wrong tries,
+    // or as when the device is removed): the right PIN opens nothing, and
+    // erasing is the way on.
     await openSettings();
     await settings.getByRole("button", { name: "Turn on remote wipe…" }).click();
     await settings.getByLabel("Current PIN or passphrase").fill("246810");
@@ -6150,7 +6151,15 @@ test("a device with remote wipe unlocks through its home, counts wrong tries the
     await tryPin("246810");
     await opened();
     await expect.poll(shares, { timeout: 30_000 }).toBe(1);
-    execFileSync("psql", [databaseUrl(db), "-qc", "DELETE FROM device_locks"]);
+    // The last wrong try the home allows deletes its share: the app says
+    // so at once, rather than counting "0 tries left".
+    execFileSync("psql", [databaseUrl(db), "-qc", "UPDATE device_locks SET failures = 9"]);
+    await locked();
+    await tryPin("111111");
+    await expect(page.getByRole("heading", { name: "This device's data can't be opened" })).toBeVisible({
+      timeout: 30_000,
+    });
+    expect(shares()).toBe(0);
     await locked();
     await tryPin("246810");
     await expect(page.getByRole("heading", { name: "This device's data can't be opened" })).toBeVisible({

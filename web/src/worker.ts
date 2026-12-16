@@ -351,7 +351,7 @@ function homeLock(): Remote {
       }
       if (response.status === 403) {
         const body = (await response.json().catch(() => ({}))) as { tries_left?: number };
-        throw new RemoteWrong(body.tries_left ?? 0);
+        throw new RemoteWrong(typeof body.tries_left === "number" ? body.tries_left : null);
       }
       if (response.status === 404) {
         // Only the home's own answer means the share is gone; any other
