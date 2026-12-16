@@ -2280,12 +2280,13 @@ function notifySettings(): SavedNotify | null {
 /// Asks the page to show a notification for message `m` at `place`, when
 /// notifications are on, the message is new and from someone else, and
 /// the place's level asks for it: every message of a conversation, and in
-/// a community every message or only those that mention this member. The
-/// page shows it only while it isn't looked at.
+/// a community every message or only those that mention this member. A
+/// message automod holds back notifies no one: it shows hidden. The page
+/// shows it only while it isn't looked at.
 function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
   const notify = saved?.notify;
   const view = k.screen.view;
-  if (!notify?.on || !view || m.sender === view.me) return;
+  if (!notify?.on || !view || m.sender === view.me || m.held) return;
   if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = conversation ? "all" : (notify.levels[place] ?? "mentions");
   if (level === "none") return;
