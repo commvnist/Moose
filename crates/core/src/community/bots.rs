@@ -271,6 +271,7 @@ impl Community {
             Member {
                 roles: BTreeSet::new(),
                 nickname: String::new(),
+                sealed_nickname: Vec::new(),
                 joined_at: cx.time,
                 joined_sequence: cx.sequence,
                 timeout_until: 0,

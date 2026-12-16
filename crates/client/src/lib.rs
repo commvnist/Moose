@@ -16,6 +16,7 @@ pub mod mentions;
 mod moderation;
 mod placement;
 pub mod rich;
+mod sealed;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
@@ -32,7 +33,10 @@ use comvoip_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, KeyringSecret,
     Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
 };
+use comvoip_core::identity::Document;
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
+use comvoip_core::member;
+use comvoip_core::names::{self, NamesKey};
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::COMMIT_PART_BYTES;
 use comvoip_proto::Message as _;
@@ -166,6 +170,7 @@ const LOST_PART_BYTES: usize = 12 * 1024;
 
 /// A text or change sent while reading a replica ([`Engine::read_at`]).
 const READING: &str = "This conversation's server can't be reached, so its history is read from a copy and nothing can be sent. Try again once it is back.";
+const NO_NAMES_KEY: &str = "Names here are sealed, and this device hasn't got their key yet. It comes with the next message anyone sends here; try again then.";
 /// Why nothing is sent once the server refuses changes other members hold.
 const HIDING: &str = "This server may be hiding changes, so sending is paused. Reconnect later, or ask the server's owner.";
 
@@ -405,6 +410,11 @@ pub enum Notice {
     /// its place: "This server may be hiding changes." Nothing more is sent
     /// on this connection.
     HidingChanges,
+    /// Another member's message named a different token key than the
+    /// server gave this device, so the server may tell sealed senders
+    /// apart by their keys (decision record 0006): "This server may be
+    /// tracking who sends."
+    TrackingSenders,
     /// The message was sent with a community state neither the server nor
     /// its sender could show: "Sent with an invalid community state."
     InvalidState { channel: Id, id: u64 },
@@ -611,6 +621,8 @@ enum Pending {
         slot: Id,
         /// The SHA-256 of the envelope sent.
         hash: [u8; 32],
+        /// Sent sealed, paid with tokens.
+        sealed: bool,
     },
     Segments {
         slot: Id,
@@ -682,6 +694,9 @@ enum Pending {
     },
     /// Webhook posts this device may relay.
     WebhookPosts,
+    /// Send tokens (decision record 0006); the blinded inputs wait in
+    /// [`sealed::Sealing`].
+    Tokens,
 }
 
 impl Pending {
@@ -1009,6 +1024,27 @@ pub struct Engine {
     /// starts anywhere else is serving another community, and nothing of
     /// it is taken.
     pinned_root: Option<comvoip_core::community::Hash>,
+    /// Names keys offered (made here, carried by a message, an invite or a
+    /// link); the one whose id the log names opens its names.
+    names_keys: Vec<NamesKey>,
+    /// A key was made for a log that names none, on this connection.
+    naming_sent: bool,
+    /// State a reload must keep changed with nothing sent for it, so
+    /// nothing else would save it: a names key or profile a received
+    /// message carried, or a text queued while nothing goes out for it yet
+    /// (its tokens still being fetched, or the channel busy).
+    unsaved: bool,
+    /// This member's own profile (comvoip-core `member::profile`), when it
+    /// takes part under a member key: plain, sealed under the names key
+    /// when sent.
+    own_profile: Vec<u8>,
+    /// The epoch each channel was at when a text carrying `own_profile`
+    /// went to it: sent again once the epoch moves, so members added since
+    /// (who can't open older messages) learn it.
+    profile_sent: BTreeMap<Id, u64>,
+    /// Who stands behind each member key, from profiles members' messages
+    /// carried: the plain profile and the identity document it shows.
+    member_profiles: BTreeMap<PublicKey, (Vec<u8>, Document)>,
     /// The server's log started elsewhere: nothing more is fetched.
     wrong_community: bool,
     /// Members with a device connected, as the server last said.
@@ -1025,6 +1061,8 @@ pub struct Engine {
     /// Who is online was asked on this connection.
     presence_asked: bool,
     moderation: moderation::Moderation,
+    /// Sealed sending: tokens and requests posted with no session.
+    sealing: sealed::Sealing,
     /// The log, entry `i` at sequence `i`, and its replay.
     log: Vec<Signed>,
     community: Option<Community>,
@@ -1139,6 +1177,12 @@ impl Engine {
             member: false,
             removed: false,
             pinned_root: None,
+            names_keys: Vec::new(),
+            naming_sent: false,
+            unsaved: false,
+            own_profile: Vec::new(),
+            profile_sent: BTreeMap::new(),
+            member_profiles: BTreeMap::new(),
             wrong_community: false,
             online: BTreeSet::new(),
             voice: BTreeMap::new(),
@@ -1146,6 +1190,7 @@ impl Engine {
             voice_known: false,
             presence_asked: false,
             moderation: Default::default(),
+            sealing: Default::default(),
             log: Vec::new(),
             community: None,
             // Readers matter only once this device is one: a device
@@ -1924,6 +1969,12 @@ impl Engine {
                 .collect(),
             groups,
             pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
+            names_keys: self.names_keys.iter().map(|k| k.to_vec()).collect(),
+            member_profiles: self
+                .member_profiles
+                .values()
+                .map(|(plain, _)| plain.clone())
+                .collect(),
             // Never a replica's: a reload follows the hub again.
             space: self
                 .reading
@@ -2025,6 +2076,14 @@ impl Engine {
                 .map_err(|_| ClientError::Malformed)?;
             engine.pin_root(root);
         }
+        engine.names_keys = state
+            .names_keys
+            .iter()
+            .filter_map(|k| k.as_slice().try_into().ok())
+            .collect();
+        for plain in &state.member_profiles {
+            engine.keep_profile(plain);
+        }
         engine
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
@@ -2052,6 +2111,7 @@ impl Engine {
         engine.queue.clear();
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
+        engine.carry_names_key();
         let epoch_keys = |keys: Vec<pb::EpochKey>| {
             keys.into_iter()
                 .map(|k| {
@@ -2216,6 +2276,133 @@ impl Engine {
         self.community.as_ref()
     }
 
+    /// The community with its names as members see them: sealed names
+    /// opened with the names key, placeholders where they don't open.
+    pub fn shown_community(&self) -> Option<Community> {
+        let key = self.names_key();
+        self.community
+            .as_ref()
+            .map(|c| names::shown(c, key.as_ref()))
+    }
+
+    /// The names key the log names, if this device was given it.
+    pub fn names_key(&self) -> Option<NamesKey> {
+        let id = self.community.as_ref()?.names_key_id?;
+        self.names_keys
+            .iter()
+            .find(|k| names::names(&id, k))
+            .copied()
+    }
+
+    /// Offers a names key (from an invite or a link): kept, and used once
+    /// the log names its id.
+    pub fn offer_names_key(&mut self, key: NamesKey) {
+        self.keep_names_key(key);
+        self.carry_names_key();
+    }
+
+    fn keep_names_key(&mut self, key: NamesKey) {
+        if !self.names_keys.contains(&key) {
+            // A handful at most: one real key, and whatever a link or a
+            // message carried before the log was known.
+            if self.names_keys.len() >= 8 {
+                self.names_keys.remove(0);
+            }
+            self.names_keys.push(key);
+            self.unsaved = true;
+        }
+    }
+
+    /// Whether the state holds what a reload must keep and no save has
+    /// taken since the last call (a names key, a profile, a queued text):
+    /// the app saves the state then even with nothing to send.
+    pub fn take_unsaved(&mut self) -> bool {
+        std::mem::take(&mut self.unsaved)
+    }
+
+    /// Sets this member's own profile, sent in its next text in each
+    /// channel; empty sends none (a member under its identity key).
+    pub fn set_member_profile(&mut self, profile: Vec<u8>) {
+        if self.own_profile != profile {
+            // Shown for this member here too, as others see it.
+            self.keep_profile(&profile);
+            self.own_profile = profile;
+            self.profile_sent.clear();
+        }
+    }
+
+    /// The identity document behind `member`, as the newest profile a
+    /// member's message carried showed it.
+    pub fn member_profile(&self, member: &PublicKey) -> Option<&Document> {
+        self.member_profiles
+            .get(member)
+            .map(|(_, document)| document)
+    }
+
+    /// A profile a message from `member` carried, sealed under the names
+    /// key: kept when it opens, binds `member` and is no older than the one
+    /// held.
+    fn offer_profile(&mut self, member: &PublicKey, sealed: &[u8]) {
+        if sealed.is_empty() {
+            return;
+        }
+        let Some(plain) = self
+            .names_key()
+            .and_then(|key| names::open(&key, names::Field::Profile, sealed))
+        else {
+            return;
+        };
+        if member::open_profile(&plain, member).is_ok() {
+            self.keep_profile(&plain);
+        }
+    }
+
+    /// Keeps a checked profile in place of an older one for its member key;
+    /// a profile that doesn't check is dropped.
+    fn keep_profile(&mut self, plain: &[u8]) {
+        let Ok((member, document)) = member::read_profile(plain) else {
+            return;
+        };
+        if let Some((held, current)) = self.member_profiles.get(&member)
+            && (held.as_slice() == plain || current.version > document.version)
+        {
+            return;
+        }
+        self.member_profiles
+            .insert(member, (plain.to_vec(), document));
+        self.unsaved = true;
+    }
+
+    /// A names key a member's message carried: taken only when the log
+    /// names its id and this device holds no key it names, so a member
+    /// can't swap in another key.
+    fn offer_carried_names_key(&mut self, key: NamesKey) {
+        let named = self
+            .community
+            .as_ref()
+            .and_then(|c| c.names_key_id)
+            .is_some_and(|id| names::names(&id, &key));
+        if named && self.names_key().is_none() {
+            self.offer_names_key(key);
+        }
+    }
+
+    /// Every body sealed from now on carries the log's names key, once
+    /// known.
+    fn carry_names_key(&mut self) {
+        if self.names_key().is_none() {
+            // A key this identity named is derived again here, so it
+            // outlives the device that made it.
+            let id = self.community.as_ref().and_then(|c| c.names_key_id);
+            if let Some(key) = id.and_then(|id| names::recover(&self.keys.identity, &id)) {
+                self.keep_names_key(key);
+            }
+        }
+        if let Some(key) = self.names_key() {
+            self.device.carry_names_key(key);
+        }
+    }
+
     /// The community's log as replayed so far, oldest first.
     pub fn log(&self) -> &[Signed] {
         &self.log
@@ -2292,6 +2479,7 @@ impl Engine {
         let Some(c) = &self.community else {
             return Vec::new();
         };
+        let key = self.names_key();
         let me = self.identity();
         let mut list: Vec<_> = c
             .channels
@@ -2301,7 +2489,15 @@ impl Engine {
                     && c.channel_permissions(&me, **id, self.now)
                         .contains(Permissions::VIEW_CHANNEL)
             })
-            .map(|(id, ch)| (ch.position, *id, ch.name.clone()))
+            .map(|(id, ch)| {
+                let name = names::show(
+                    key.as_ref(),
+                    names::Field::ChannelName,
+                    &ch.name,
+                    &ch.sealed_name,
+                );
+                (ch.position, *id, name)
+            })
             .collect();
         list.sort();
         list.into_iter().map(|(_, id, name)| (id, name)).collect()
@@ -2337,6 +2533,7 @@ impl Engine {
         self.voice_known = false;
         self.presence_asked = false;
         self.moderation.disconnected();
+        self.sealing_disconnected();
         self.submitting = false;
         self.retried = false;
         self.fetching_entries = false;
@@ -2521,6 +2718,7 @@ impl Engine {
             .or_default()
             .outbox
             .push_back(Outgoing::Text(text));
+        self.unsaved = true;
         self.sync_channel(channel);
         self.pump();
     }
@@ -2753,6 +2951,7 @@ impl Engine {
                 channel,
                 size,
                 read_hash,
+                payment: None,
             }),
         );
         self.pump();
@@ -2767,6 +2966,7 @@ impl Engine {
                 Pending::RemoveUpload,
                 Request::RemoveUpload(pb::RemoveUpload {
                     blob: a.blob.clone(),
+                    attach_secret: Vec::new(),
                 }),
             );
         }
@@ -2793,7 +2993,10 @@ impl Engine {
         self.set_time(now_ms);
         self.request(
             Pending::RemoveUpload,
-            Request::RemoveUpload(pb::RemoveUpload { blob }),
+            Request::RemoveUpload(pb::RemoveUpload {
+                blob,
+                attach_secret: Vec::new(),
+            }),
         );
         self.pump();
     }
@@ -2813,6 +3016,16 @@ impl Engine {
         if self.is_reading() {
             self.fail(None, READING);
             return false;
+        }
+        // A name written while the log seals names but this device holds
+        // no key would reach the server plain: it waits for the key.
+        if c.names_key_id.is_some() && self.names_key().is_none() {
+            let mut probe = change.clone();
+            names::seal_change(&mut probe, &[0; 32], c.kind == pb::SpaceKind::Community);
+            if probe != change {
+                self.fail(None, NO_NAMES_KEY);
+                return false;
+            }
         }
         let entry = sign_entry(
             &self.keys.identity,
@@ -2852,6 +3065,7 @@ impl Engine {
             .chain(self.names_retry_at)
             .chain(self.slots.values().filter_map(|s| s.turn_at))
             .chain(self.verification_wakeup())
+            .chain(self.sealing_wakeup())
             .min()
     }
 
@@ -3047,6 +3261,7 @@ impl Engine {
 
     /// Sends queued requests, oldest first, as the rate allows.
     fn pump(&mut self) {
+        self.sealing_tick();
         let elapsed = self.now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
         self.refilled_ms = self.now_ms;
@@ -3075,14 +3290,16 @@ impl Engine {
             }
             let id = self.next_id;
             self.next_id += 1;
-            self.out.push(
-                pb::ClientFrame {
-                    request_id: id,
-                    space: self.space,
-                    request: Some(request.clone()),
-                }
-                .encode_to_vec(),
-            );
+            if !self.route_sealed(id, &request) {
+                self.out.push(
+                    pb::ClientFrame {
+                        request_id: id,
+                        space: self.space,
+                        request: Some(request.clone()),
+                    }
+                    .encode_to_vec(),
+                );
+            }
             self.requests.insert(id, (pending, request));
         }
     }
@@ -3334,10 +3551,18 @@ impl Engine {
                     channel,
                     slot,
                     hash,
+                    sealed,
                 },
                 Reply::MessageAccepted(a),
             ) => {
                 self.slots.entry(slot).or_default().busy = false;
+                if sealed
+                    && let Some(Outgoing::Text(text)) =
+                        self.channels.get(&channel).and_then(|ch| ch.outbox.front())
+                {
+                    let send_id = text.send_id;
+                    self.sealed_accepted(&send_id);
+                }
                 if self
                     .channels
                     .get(&channel)
@@ -3399,6 +3624,7 @@ impl Engine {
                 self.sync_slot(slot);
             }
             (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
+            (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
             (Pending::Segments { slot }, Reply::Segments(list)) => {
                 self.segments(slot, list.segments)?;
             }
@@ -3695,10 +3921,23 @@ impl Engine {
                     }
                 }
             }
-            Pending::Send { channel, slot, .. } => {
+            Pending::Tokens => self.tokens_refused(code),
+            Pending::Send {
+                channel,
+                slot,
+                sealed,
+                ..
+            } => {
+                // Tokens that went stale, or a message the server takes
+                // only signed in: the text stays queued and goes again.
+                let again = sealed && self.sealed_refused(channel, code);
                 let s = self.slots.entry(slot).or_default();
                 s.busy = false;
                 match code {
+                    _ if again => {
+                        s.again = true;
+                        self.sync_slot(slot);
+                    }
                     // The group moved or must follow the log first; the
                     // text stays queued and is sealed again.
                     ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
@@ -3835,33 +4074,24 @@ impl Engine {
             Intent::Found {
                 claim_token, name, ..
             } if ready.needs_founding => {
-                let found = sign_entry(
-                    &self.keys.identity,
-                    0,
-                    None,
-                    self.now,
-                    Change::Found(pb::Found {
-                        name,
-                        owner_document: Some(self.keys.document.clone()),
-                        ..Default::default()
-                    }),
-                );
+                let found = self.found_change(pb::Found {
+                    name,
+                    owner_document: Some(self.keys.document.clone()),
+                    ..Default::default()
+                });
+                let found = sign_entry(&self.keys.identity, 0, None, self.now, found);
                 self.submit(found, claim_token);
             }
             // Its channel and invites follow once the founding lands
             // (caught_up).
             Intent::Start { kind, name, .. } if ready.needs_founding => {
-                let found = sign_entry(
-                    &self.keys.identity,
-                    0,
-                    None,
-                    self.now,
-                    Change::Found(pb::Found {
-                        name,
-                        owner_document: Some(self.keys.document.clone()),
-                        kind: kind.into(),
-                    }),
-                );
+                let found = self.found_change(pb::Found {
+                    name,
+                    owner_document: Some(self.keys.document.clone()),
+                    kind: kind.into(),
+                    ..Default::default()
+                });
+                let found = sign_entry(&self.keys.identity, 0, None, self.now, found);
                 self.submit(found, String::new());
             }
             Intent::Found { .. } => self.events.push(Event::AdmissionRefused {
@@ -4000,6 +4230,25 @@ impl Engine {
     }
 
     /// Signs and submits the next queued change on top of the log.
+    /// A founding change naming a new names key, which seals a
+    /// conversation's name (a community's stays plain for its invite
+    /// page); the key is kept, so the setup after it is sealed too.
+    fn found_change(&mut self, mut found: pb::Found) -> Change {
+        let named = <names::KeyId>::try_from(found.names_key_id.as_slice())
+            .ok()
+            .and_then(|id| names::recover(&self.keys.identity, &id));
+        let key = named.unwrap_or_else(|| {
+            let (key, id) = names::new_key(&self.keys.identity);
+            found.names_key_id = id.to_vec();
+            key
+        });
+        self.offer_names_key(key);
+        let community = found.kind == pb::SpaceKind::Community as i32;
+        let mut change = Change::Found(found);
+        names::seal_change(&mut change, &key, community);
+        change
+    }
+
     fn submit_next(&mut self) {
         if self.submitting || self.fetching_entries {
             return;
@@ -4030,6 +4279,24 @@ impl Engine {
             }),
             other => other,
         };
+        let mut change = change;
+        if let Some(key) = self.names_key() {
+            names::seal_change(&mut change, &key, c.kind == pb::SpaceKind::Community);
+        }
+        // Apps from before sealed names compare plain nicknames alone, and
+        // refuse one equal to the member's current one as changing
+        // nothing: a sealed nickname's placeholder differs from it.
+        if let Change::SetNickname(n) = &mut change
+            && !n.sealed_nickname.is_empty()
+        {
+            let current = PublicKey::from_bytes(&n.member)
+                .ok()
+                .and_then(|m| c.members.get(&m))
+                .map(|m| m.nickname.as_str());
+            if current == Some(n.nickname.as_str()) {
+                n.nickname = names::other_placeholder(&n.nickname).to_owned();
+            }
+        }
         let carrying = matches!(change, Change::LostBranch(_));
         let entry = sign_entry(
             &self.keys.identity,
@@ -4330,6 +4597,7 @@ impl Engine {
     fn caught_up(&mut self) {
         let me = self.identity();
         let Some(c) = &self.community else { return };
+        let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
         self.member = c.is_member(&me);
         if !self.member {
             return;
@@ -4349,6 +4617,14 @@ impl Engine {
             self.publish_report_key();
         }
         self.fetch_reports(false);
+        // A log founded before names were sealed gets a key from its
+        // owner's device, once a session.
+        if unnamed && !self.naming_sent {
+            self.naming_sent = true;
+            let (key, id) = names::new_key(&self.keys.identity);
+            self.offer_names_key(key);
+            self.changes.push_back(names::naming(&id));
+        }
         if !self.presence_asked && self.signed_in {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
@@ -4573,6 +4849,7 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        self.carry_names_key();
         self.log_moved = true;
         self.offer_logged_document(&decoded);
         if let Effect::IdentityRotated { old, new } = &effect
@@ -5796,10 +6073,31 @@ impl Engine {
             self.fail(Some(channel), why);
             return self.send_next(slot);
         }
+        // A text with no files goes sealed where the wallet pays for it;
+        // one waiting for tokens goes once they come. A relayed webhook
+        // post goes signed in: the server checks who may relay it. So does
+        // an @everyone or a mention of a role not everyone may mention:
+        // the server wakes for those only from a sender it knows may.
+        let plain = matches!(self.channels[&channel].outbox.front(),
+            Some(Outgoing::Text(t)) if t.files().is_empty()
+                && t.relay.is_none()
+                && !self.mentions_need_sender(t));
+        let seal = if plain && !self.gossip.hiding {
+            match self.sealed_plan(channel) {
+                Some(seal) => seal,
+                None => {
+                    self.idle(slot);
+                    return Ok(());
+                }
+            }
+        } else {
+            false
+        };
         let gossip = self.log.last().cloned();
         let held = self.sending_held();
         let paused = self.paused_for_moderator(channel);
         let awaiting = self.awaiting_trust(channel);
+        let names_key = self.names_key();
         let group = self.slots[&slot].group.as_ref().expect("checked above");
         let ch = self.channels.get_mut(&channel).expect("checked above");
         let next = ch.outbox.front().expect("checked above");
@@ -5850,6 +6148,20 @@ impl Engine {
             Outgoing::Text(text) => mentions::wake_hints(text.body()),
             Outgoing::Control(_) | Outgoing::Pins(_) => None,
         };
+        // A member key's profile rides its first text in each channel at
+        // each epoch, sealed under the names key.
+        let epoch = group.channel_epoch(channel).expect("checked above");
+        let profile = match (next, names_key) {
+            (Outgoing::Text(_), Some(key))
+                if !self.own_profile.is_empty()
+                    && self.profile_sent.get(&channel) != Some(&epoch) =>
+            {
+                names::seal(&key, names::Field::Profile, &self.own_profile)
+            }
+            _ => Vec::new(),
+        };
+        let carries_profile = !profile.is_empty();
+        self.device.carry_profile(profile);
         // Every try of a person's message seals its send id as the body's
         // nonce, so its reference is the same whichever try is stored.
         let sealed = match next {
@@ -5861,6 +6173,10 @@ impl Engine {
                 .device
                 .seal_in(group, channel, content, gossip, self.now),
         };
+        self.device.carry_profile(Vec::new());
+        if carries_profile && sealed.is_ok() {
+            self.profile_sent.insert(channel, epoch);
+        }
         let envelope = match sealed {
             Ok(envelope) => envelope,
             Err(EncryptionError::TooLarge) => {
@@ -5874,13 +6190,19 @@ impl Engine {
             }
             Err(e) => return Err(e.into()),
         };
-        let epoch = group.channel_epoch(channel).expect("checked above");
         let hash = comvoip_core::encryption::envelope_hash(&envelope);
+        // One too long for the tokens held goes signed in.
+        let payment = if seal {
+            self.pay(channel, envelope.len())
+        } else {
+            None
+        };
         self.request(
             Pending::Send {
                 channel,
                 slot,
                 hash,
+                sealed: payment.is_some(),
             },
             Request::SendMessage(pb::SendMessage {
                 pins,
@@ -5893,6 +6215,8 @@ impl Engine {
                 attachments,
                 wake: wake_hints,
                 webhook_post,
+                payment,
+                attach_secrets: Vec::new(),
             }),
         );
         Ok(())
@@ -6076,6 +6400,13 @@ impl Engine {
                 if !ch.opened.insert(opened.body_id) {
                     return;
                 }
+                if let Some(key) = opened.names_key {
+                    self.offer_carried_names_key(key);
+                }
+                self.offer_profile(&opened.identity, &opened.profile);
+                if opened.identity != self.identity() {
+                    self.token_key_heard(opened.token_key);
+                }
                 // A control message may come from a reader who may not
                 // send, so it carries keys only, never text; keyring
                 // contents travel only as control messages.
@@ -6222,6 +6553,8 @@ impl Engine {
         let mut answered = BTreeSet::new();
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
+        let mut carried_keys = Vec::new();
+        let mut profiles = Vec::new();
         for m in messages {
             if ch.seen.contains(&m.id) {
                 continue;
@@ -6277,6 +6610,12 @@ impl Engine {
             if !ch.opened.insert(o.body_id) {
                 continue;
             }
+            if let Some(key) = o.names_key {
+                carried_keys.push(key);
+            }
+            if !o.profile.is_empty() {
+                profiles.push((o.identity, o.profile.clone()));
+            }
             if let Some(gossip) = o.gossip.clone() {
                 heads.push((m.id, o.device, gossip, m.server_time));
             }
@@ -6296,6 +6635,12 @@ impl Engine {
                     self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
                 self.events.push(Event::Message(Box::new(message)));
             }
+        }
+        for key in carried_keys {
+            self.offer_carried_names_key(key);
+        }
+        for (member, sealed) in profiles {
+            self.offer_profile(&member, &sealed);
         }
         self.events.push(Event::HistoryRead {
             channel,
@@ -6704,6 +7049,7 @@ mod tests {
             let sealed = pb::Sealed {
                 body: Some(signed.clone()),
                 device_certificate: Some(issue_device_certificate(by, device.public(), "", 1)),
+                padding: Vec::new(),
             };
             let (_, seal_key) = report::verify_report_key(&report::report_key(device)).unwrap();
             pb::Report {
@@ -6723,6 +7069,7 @@ mod tests {
                 ),
                 sender_device: device.public().to_vec(),
                 epoch: 3,
+                envelope: Vec::new(),
             }
         };
         engine.events.clear();
@@ -7534,6 +7881,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7608,6 +7957,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7702,6 +8053,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(base.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7832,6 +8185,8 @@ mod tests {
             None,
             at,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7933,6 +8288,8 @@ mod tests {
             None,
             T0 / 1000,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
                 kind: pb::SpaceKind::Group.into(),
@@ -7970,6 +8327,8 @@ mod tests {
                     name: "Another".into(),
                     owner_document: Some(e.keys.document.clone()),
                     kind: pb::SpaceKind::Group.into(),
+                    names_key_id: Default::default(),
+                    sealed_name: Default::default(),
                 }),
             );
             comvoip_core::community::sign_reachability(
@@ -8032,6 +8391,8 @@ mod tests {
             Change::Found(pb::Found {
                 name: "Chat".into(),
                 owner_document: Some(e.keys.document.clone()),
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 kind: pb::SpaceKind::Group.into(),
             }),
         )];
@@ -8155,6 +8516,7 @@ mod tests {
                 channel: 1,
                 slot: 1,
                 hash: [0; 32],
+                sealed: false,
             },
             Request::GetHead(pb::GetHead::default()),
         );
@@ -8188,6 +8550,7 @@ mod tests {
                 channel: 1,
                 slot: 1,
                 hash: [0; 32],
+                sealed: false,
             },
             Request::GetHead(pb::GetHead::default()),
         );
@@ -8356,6 +8719,8 @@ mod tests {
             None,
             1,
             Change::Found(pb::Found {
+                names_key_id: Default::default(),
+                sealed_name: Default::default(),
                 name: "Chat".into(),
                 owner_document: Some(document),
                 kind: pb::SpaceKind::Group.into(),

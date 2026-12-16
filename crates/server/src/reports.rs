@@ -26,6 +26,8 @@ use crate::limits::Limiter;
 const REPORTS_PER_HOUR: f64 = 10.0;
 /// The most open reports one listing holds.
 const MAX_LISTED: i64 = 200;
+/// The most envelope bytes of sealed messages one listing carries.
+const MAX_LISTED_ENVELOPES: usize = 4 << 20;
 /// Days an open report is kept before it is removed unclosed.
 const KEPT_DAYS: i64 = 30;
 
@@ -239,7 +241,8 @@ impl Reports {
             return Ok(pb::Reports::default());
         }
         let rows = sqlx::query(
-            "SELECT r.id, r.channel, r.message, r.created_at, c.sealed, m.sender_device, m.epoch
+            "SELECT r.id, r.channel, r.message, r.created_at, c.sealed, m.sender_device, m.epoch,
+                    CASE WHEN m.sender_device = '' THEN m.envelope END
              FROM report_copies c
              JOIN reports r ON r.space = c.space AND r.id = c.report
              JOIN messages m ON m.space = r.space AND m.id = r.message
@@ -253,10 +256,20 @@ impl Reports {
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
-        Ok(pb::Reports {
-            reports: rows
-                .iter()
-                .map(|r| pb::Report {
+        // A sealed message's envelope rides along, up to a cap that keeps
+        // the answer within a frame.
+        let mut envelopes = 0;
+        let reports = rows
+            .iter()
+            .map(|r| {
+                let mut envelope: Option<Vec<u8>> = r.get(7);
+                // Past the cap a report is still listed, without the
+                // envelope: its moderators see it, unconfirmed.
+                envelopes += envelope.as_ref().map_or(0, Vec::len);
+                if envelopes > MAX_LISTED_ENVELOPES {
+                    envelope = None;
+                }
+                pb::Report {
                     id: u(r.get(0)),
                     channel: u(r.get(1)),
                     message: u(r.get(2)),
@@ -264,9 +277,11 @@ impl Reports {
                     sealed: r.get(4),
                     sender_device: r.get(5),
                     epoch: u(r.get(6)),
-                })
-                .collect(),
-        })
+                    envelope: envelope.unwrap_or_default(),
+                }
+            })
+            .collect();
+        Ok(pb::Reports { reports })
     }
 
     /// Closes a report for every moderator.

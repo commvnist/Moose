@@ -30,6 +30,7 @@ pub mod push;
 pub mod relay;
 pub mod replicas;
 pub mod reports;
+pub mod sealed;
 pub mod servers;
 pub mod spaces;
 pub mod tickets;
@@ -260,6 +261,8 @@ pub struct App {
     pub network: network::Network,
     /// Content-free pushes to this server's account's devices.
     pub push: push::Push,
+    /// The token key and free batches for sealed sending.
+    pub tokens: sealed::Tokens,
     /// Reports other servers gave for each replica here, shared by the
     /// members gathering there (failover.rs).
     pub gathered: failover::Gathered,
@@ -313,6 +316,9 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         None => (None, bus::Events::local(EVENTS)),
     };
     events.set_group_mode(config.group_mode);
+    if !config.network_bans {
+        CommunityService::forget_networks(&pool).await?;
+    }
     let community =
         CommunityService::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     let claim_token = if community.is_founded().await {
@@ -330,6 +336,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let peers = servers::Peers::new(config.peer_origins.clone());
     let network = network::Network::load(&pool, &config, &server).await?;
     let push = push::Push::load(&pool, &config).await?;
+    let tokens = sealed::Tokens::load(&pool).await?;
     let media = media::Media::open(
         pool.clone(),
         config.media_dir.clone(),
@@ -378,6 +385,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         copies: Arc::new(tokio::sync::Semaphore::new(moves::COPIES_AT_ONCE)),
         network,
         push,
+        tokens,
         gathered: failover::Gathered::default(),
     });
     Ok(Started { app, claim_token })
@@ -514,6 +522,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/v1/probe",
             get(servers::probe).layer(axum::middleware::map_response(account::any_origin)),
+        )
+        // Sealed sending: community requests paid with tokens, no session,
+        // from the app at any origin.
+        .route(
+            "/v1/sealed",
+            post(sealed::post)
+                .options(account::invite_preflight)
+                .layer(axum::extract::DefaultBodyLimit::max(sealed::MAX_BODY_BYTES))
+                .layer(axum::middleware::map_response(account::any_origin)),
         )
         // Apps redeem call tickets from whichever server's page they run.
         .route(
@@ -663,6 +680,9 @@ pub async fn serve(
             }
             if let Err(e) = relay::expire(&expiring.pool).await {
                 tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
+            }
+            if let Err(e) = sealed::expire(&expiring.pool, gateway::now_seconds()).await {
+                tracing::warn!(error = %e, "forgetting spent send tokens failed; retrying in an hour");
             }
             if let Err(e) = reports::expire(&expiring.pool, gateway::now_seconds()).await {
                 tracing::warn!(error = %e, "expiring old reports failed; retrying in an hour");

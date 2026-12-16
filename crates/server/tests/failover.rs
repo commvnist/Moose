@@ -346,6 +346,20 @@ async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_wa
     })
     .await;
 
+    // A member still at a writes sealed after the failover was signed: no
+    // device on record, and past the failover's time, so someone else's.
+    sqlx::query(
+        "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES (1000001, $1, $2, '', 0, $3, $4, false)",
+    )
+    .bind(chat.space as i64)
+    .bind(chat.channel as i64)
+    .bind(vec![1u8])
+    .bind((now() + 3600) as i64)
+    .execute(&a.pool)
+    .await
+    .unwrap();
+
     // The link is back: the old hub learns of the failover, and the
     // failover wins against its kick.
     cut.send_replace(false);
@@ -491,15 +505,20 @@ async fn a_failover_by_a_member_kicked_on_the_cut_off_side_gives_way_to_that_sid
     .await;
 }
 
-/// A message from Bob's device that a took just now, in `chat`.
-async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation) {
+/// A message from Bob's device that a took just now, in `chat`: sealed,
+/// with no sending device on record, where `sealed`.
+async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation, sealed: bool) {
     sqlx::query(
         "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time, control)
          VALUES (1000000, $1, $2, $3, 0, $4, $5, false)",
     )
     .bind(chat.space as i64)
     .bind(chat.channel as i64)
-    .bind(chat.bob.device.public().to_vec())
+    .bind(if sealed {
+        vec![]
+    } else {
+        chat.bob.device.public().to_vec()
+    })
     .bind(vec![1u8])
     .bind(now() as i64)
     .execute(&a.pool)
@@ -514,6 +533,18 @@ async fn bob_wrote_to_a(a: &TestServer, chat: &Conversation) {
 /// keeps following it.
 #[tokio::test]
 async fn an_old_hub_refuses_a_failover_whose_reporter_wrote_to_it_since() {
+    refuses_a_failover_after_a_message_since(false).await;
+}
+
+/// A message stored sealed (here a conversation's row standing in for a
+/// community's, where sealed texts are stored) may be any member's, the
+/// reporter's included, so it refuses the failover too.
+#[tokio::test]
+async fn an_old_hub_refuses_a_failover_once_anyone_wrote_to_it_sealed_since() {
+    refuses_a_failover_after_a_message_since(true).await;
+}
+
+async fn refuses_a_failover_after_a_message_since(sealed: bool) {
     let (all, cut) = three_linking(&[B]).await;
     let (a, b, c) = (&all[0], &all[1], &all[2]);
     let Split {
@@ -525,7 +556,7 @@ async fn an_old_hub_refuses_a_failover_whose_reporter_wrote_to_it_since() {
     } = split_conversation(&all).await;
 
     cut.send_replace(true);
-    bob_wrote_to_a(a, &chat).await;
+    bob_wrote_to_a(a, &chat, sealed).await;
     at_b_bob.open_space(at_b).await.unwrap();
     until_out_of_reach(b, at_b).await;
     let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
@@ -569,7 +600,7 @@ async fn a_replica_that_followed_a_failover_the_old_hub_refused_is_deleted() {
     } = split_conversation(&all).await;
 
     cut.send_replace(true);
-    bob_wrote_to_a(a, &chat).await;
+    bob_wrote_to_a(a, &chat, false).await;
     at_b_bob.open_space(at_b).await.unwrap();
     until_out_of_reach(b, at_b).await;
     until_out_of_reach(c, at_c).await;

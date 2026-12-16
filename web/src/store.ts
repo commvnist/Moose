@@ -65,6 +65,22 @@ export interface ListEntry {
   root?: string;
 }
 
+/// A member key the account takes part in one community under (decision
+/// record 0006), as the vault item `members` every device of the account
+/// shares holds it, by the community's root.
+export interface MemberEntry {
+  /// The community's root (founding entry's hash), base64url.
+  root: string;
+  /// The member key's seed, base64url.
+  seed: string;
+  /// The member recovery key's public half (encoded), base64url.
+  recovery: string;
+  /// The member recovery key's seed, sealed to the identity's recovery key.
+  sealedRecovery: string;
+  addedAt: number;
+  removedAt?: number;
+}
+
 /// A friend, as the vault item `friends` every device of the account
 /// shares holds it: listed while `addedAt` is later than `removedAt`.
 export interface FriendEntry {
@@ -221,6 +237,8 @@ export interface Saved {
   /// A new recovery key sent to the home and not yet seen there: shown
   /// once the home's document names it, dropped otherwise.
   recoveryChange?: { fresh: string; at: number };
+  /// Member keys, as the vault item `members` last merged here.
+  members?: MemberEntry[];
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
   notify?: SavedNotify;
@@ -253,6 +271,10 @@ export interface KeptKeyChange {
   identity: string;
   statement: string;
   vaultKey: string;
+  /// The member keys after the change, and for each community whose member
+  /// key it replaces, the statement moving the membership, by root.
+  members?: MemberEntry[];
+  memberStatements?: Record<string, string>;
   earlier?: KeptKeyChange;
 }
 
@@ -1071,7 +1093,9 @@ function bound(place: unknown): { additionalData?: BufferSource } {
 /// A message as this device received it: what it showed, and what opens
 /// its files.
 export type KeptMessage = Omit<ChatMessage, "attachments"> & {
-  attachments: (FileInfo & { readSecret: string; key: string })[];
+  /// paddedSize: what the file was padded to before sealing, absent or 0
+  /// for a file sent unpadded.
+  attachments: (FileInfo & { readSecret: string; key: string; paddedSize?: number })[];
   /// The text the message's newest edit gives it (one from its own sender
   /// naming its ref, as web/src/rich.ts applies edits), and that edit's id:
   /// what search finds it by.

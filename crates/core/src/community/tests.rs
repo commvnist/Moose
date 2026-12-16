@@ -55,6 +55,8 @@ impl Log {
 
     fn found_kind(owner: &Person, kind: pb::SpaceKind) -> Self {
         let change = PbChange::Found(pb::Found {
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
             name: "Friends".into(),
             owner_document: Some(owner.document()),
             kind: kind as i32,
@@ -121,6 +123,7 @@ fn join(person: &Person, code: &[u8]) -> PbChange {
 
 fn role(name: &str, permissions: Permissions) -> PbChange {
     PbChange::CreateRole(pb::CreateRole {
+        sealed_name: Default::default(),
         name: name.into(),
         color: 0,
         permissions: permissions.0,
@@ -139,6 +142,8 @@ fn set_roles(member: &Person, roles: &[Id]) -> PbChange {
 fn channel(name: &str, category: Id) -> PbChange {
     PbChange::CreateChannel(pb::CreateChannel {
         forum: false,
+        sealed_name: Default::default(),
+        sealed_topic: Default::default(),
         kind: pb::ChannelKind::Text as i32,
         name: name.into(),
         category,
@@ -150,6 +155,7 @@ fn channel(name: &str, category: Id) -> PbChange {
 
 fn category(name: &str) -> PbChange {
     PbChange::CreateCategory(pb::CreateCategory {
+        sealed_name: Default::default(),
         name: name.into(),
         position: 0,
     })
@@ -180,6 +186,7 @@ fn kick(member: &Person) -> PbChange {
 
 fn ban(member: &Person) -> PbChange {
     PbChange::Ban(pb::Ban {
+        sealed_reason: Default::default(),
         member: member.id().to_vec(),
         reason: String::new(),
     })
@@ -1184,6 +1191,7 @@ fn entries_that_change_nothing_are_refused() {
     ));
     let nickname = || {
         PbChange::SetNickname(pb::SetNickname {
+            sealed_nickname: Default::default(),
             member: alice.id().to_vec(),
             nickname: "Al".into(),
         })
@@ -2986,6 +2994,147 @@ fn a_webhook_needs_manage_channels_and_send_in_its_channel() {
         PbChange::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
     );
     assert!(log.state.webhooks.is_empty());
+}
+
+// -- Sealed names ---------------------------------------------------------------
+
+#[test]
+fn sealed_names_replay_beside_placeholders_and_show_only_under_the_named_key() {
+    use crate::names::{self, PLACEHOLDER};
+    let owner = Person::new();
+    let bob = Person::new();
+    let (key, id) = names::new_key(&owner.key);
+    let mut found = PbChange::Found(pb::Found {
+        name: "Friends".into(),
+        owner_document: Some(owner.document()),
+        names_key_id: id.to_vec(),
+        ..Default::default()
+    });
+    names::seal_change(&mut found, &key, false);
+    let first = sign_entry(&owner.key, 0, None, 1000, found);
+    let (state, _) = Community::found(&first).unwrap();
+    let mut log = Log {
+        entries: vec![first],
+        state,
+        time: 1000,
+    };
+    log.admit(&owner, &bob);
+    let sealed = |log: &mut Log, mut change: PbChange| {
+        names::seal_change(&mut change, &key, false);
+        log.by(&owner, change);
+    };
+    sealed(
+        &mut log,
+        PbChange::CreateChannel(pb::CreateChannel {
+            name: "plans".into(),
+            topic: "the trip".into(),
+            ..Default::default()
+        }),
+    );
+    let channel = log.state.head_sequence;
+    sealed(
+        &mut log,
+        PbChange::SetNickname(pb::SetNickname {
+            member: bob.id().to_vec(),
+            nickname: "B".into(),
+            ..Default::default()
+        }),
+    );
+    // As in replays from before sealed names, the plain value alone decides
+    // whether a nickname changes: the same placeholder sealed again is
+    // refused (writers use the other placeholder).
+    let mut again = PbChange::SetNickname(pb::SetNickname {
+        member: bob.id().to_vec(),
+        nickname: "C".into(),
+        ..Default::default()
+    });
+    names::seal_change(&mut again, &key, false);
+    assert!(matches!(
+        log.try_by(&owner, again),
+        Err(EntryError::Invalid("the nickname changes nothing"))
+    ));
+    // A plain rename by an app without the key drops the sealed name.
+    log.by(
+        &owner,
+        PbChange::CreateRole(pb::CreateRole {
+            name: "Mods".into(),
+            ..Default::default()
+        }),
+    );
+
+    let c = &log.state;
+    assert_eq!(c.names_key_id, Some(id));
+    assert_eq!(
+        (c.name.as_str(), c.channels[&channel].name.as_str()),
+        (PLACEHOLDER, PLACEHOLDER)
+    );
+    let shown = names::shown(c, Some(&key));
+    assert_eq!(shown.name, "Friends");
+    assert_eq!(shown.channels[&channel].name, "plans");
+    assert_eq!(shown.channels[&channel].topic, "the trip");
+    assert_eq!(shown.members[&bob.id()].nickname, "B");
+    assert!(shown.roles.values().any(|r| r.name == "Mods"));
+    // Another key, or none: placeholders, plain names still shown.
+    for other in [None, Some(&names::new_key(&owner.key).0)] {
+        let shown = names::shown(c, other);
+        assert_eq!(shown.channels[&channel].name, PLACEHOLDER);
+        assert!(shown.roles.values().any(|r| r.name == "Mods"));
+    }
+}
+
+#[test]
+fn a_names_key_named_once_is_never_replaced() {
+    use crate::names;
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    assert_eq!(log.state.names_key_id, None);
+    let (first, second) = (names::new_key(&owner.key).1, names::new_key(&owner.key).1);
+    log.by(&owner, names::naming(&first));
+    log.by(&owner, names::naming(&second));
+    assert_eq!(log.state.names_key_id, Some(first));
+}
+
+#[test]
+fn the_rights_sequence_moves_only_with_entries_that_may_narrow_sending() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let bob = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    log.admit(&owner, &bob);
+    log.by(&owner, category("Talk"));
+    assert_eq!(log.state.rights, 0);
+    let kicked = log.by(&owner, kick(&bob)).sequence;
+    assert_eq!(log.state.rights, kicked);
+    // A document that only adds to what it lists widens nothing...
+    let update = |document: Signed| {
+        PbChange::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document),
+        })
+    };
+    let document = |revoked: Vec<PublicKey>, version: u64| {
+        sign_document(
+            &alice.key,
+            &DocumentContent {
+                recovery: alice.recovery.public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Alice".into(),
+                devices: vec![],
+                revoked,
+                version,
+            },
+        )
+    };
+    log.by(&alice, update(document(vec![], 2)));
+    assert_eq!(log.state.rights, kicked);
+    // ...and one that removes a device moves it.
+    let removed = log
+        .by(
+            &alice,
+            update(document(vec![SigningKey::generate().public()], 3)),
+        )
+        .sequence;
+    assert_eq!(log.state.rights, removed);
 }
 
 fn community_copies(add: &[&str], remove: &[&str]) -> PbChange {

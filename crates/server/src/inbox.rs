@@ -196,7 +196,9 @@ pub async fn post(
         ));
     }
     let repeat: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM inbox_items WHERE recipient = $1 AND sender = $2 AND item_id = $3)",
+        // A deleted item keeps only its id: a retry of it is known by the id.
+        "SELECT EXISTS (SELECT 1 FROM inbox_items
+                        WHERE recipient = $1 AND item_id = $3 AND (sender = $2 OR deleted))",
     )
     .bind(&name)
     .bind(sender.as_bytes().as_slice())
@@ -332,12 +334,16 @@ pub async fn delete(
     // The account's identity, if an item was taken away: its other
     // devices are told, so none shows or answers it again.
     let changed: Option<Vec<u8>> = sqlx::query_scalar(
-        "UPDATE inbox_items i SET deleted = true, item = NULL FROM home_accounts a
+        // The sender is forgotten: random bytes keep the row's unique key
+        // apart from any other.
+        "UPDATE inbox_items i SET deleted = true, item = NULL, sender = $3
+         FROM home_accounts a
          WHERE i.id = $1 AND i.recipient = $2 AND NOT i.deleted AND a.name = i.recipient
          RETURNING a.identity_key",
     )
     .bind(id)
     .bind(&name)
+    .bind(comvoip_core::keys::random_bytes::<32>().as_slice())
     .fetch_optional(&app.pool)
     .await?;
     if let Some(identity) = changed.and_then(|k| PublicKey::from_bytes(&k).ok()) {

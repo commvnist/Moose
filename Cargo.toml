@@ -33,6 +33,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
 tokio-tungstenite = "0.29"
 opaque-ke = { version = "4.0", default-features = false, features = ["ristretto255", "argon2", "serde"] }
+# The same POPRF opaque-ke runs on, for anonymous send tokens.
+voprf = { version = "0.5", default-features = false, features = ["ristretto255-ciphersuite", "alloc"] }
 argon2 = "0.5"
 chacha20poly1305 = "0.10"
 webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation", "conditional-ui"] }

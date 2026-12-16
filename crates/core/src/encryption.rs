@@ -110,6 +110,57 @@ const KEYRING_LABEL: &[u8] = b"comvoip.v1 keyring";
 pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
 /// The AEAD tag added to every ciphertext.
 const TAG_BYTES: usize = 16;
+/// The smallest ciphertext a message seals to: short messages all look alike.
+pub const MIN_CIPHERTEXT_BYTES: usize = 512;
+
+/// The ciphertext length a message of `len` plaintext bytes is padded to:
+/// the next power of two of at least [`MIN_CIPHERTEXT_BYTES`], at most
+/// [`MAX_CIPHERTEXT_BYTES`]. `None` when it does not fit at all.
+pub fn padded_len(len: usize) -> Option<usize> {
+    let sealed = len.checked_add(TAG_BYTES)?;
+    (sealed <= MAX_CIPHERTEXT_BYTES).then(|| {
+        sealed
+            .next_power_of_two()
+            .clamp(MIN_CIPHERTEXT_BYTES, MAX_CIPHERTEXT_BYTES)
+    })
+}
+
+/// The padding field's length for an encoded `Sealed` of `base` bytes
+/// (without padding): one that lands its ciphertext on its bucket, else on
+/// the next one up; in the largest bucket, where neither lands, one that
+/// leaves it at most 2 bytes short. `None` when it is too large to seal.
+fn padding(base: usize) -> Option<usize> {
+    let target = padded_len(base)?;
+    Some(
+        padding_for(base, target - TAG_BYTES)
+            .or_else(|| padding_for(base, (2 * target).min(MAX_CIPHERTEXT_BYTES) - TAG_BYTES))
+            .or_else(|| (1..=2).find_map(|short| padding_for(base, target - TAG_BYTES - short)))
+            .unwrap_or(0),
+    )
+}
+
+/// The length of the `padding` field's bytes that brings an encoded
+/// `Sealed` of `base` bytes (without padding) to exactly `target` bytes,
+/// counting the field's tag and length prefix. `None` when no length lands
+/// exactly (a gap of one or two bytes, or a length prefix that changes
+/// size at the boundary).
+fn padding_for(base: usize, target: usize) -> Option<usize> {
+    let gap = target.checked_sub(base)?;
+    if gap == 0 {
+        return Some(0);
+    }
+    // One tag byte (field 3, length-delimited), then the varint length.
+    (1..=3).find_map(|prefix| {
+        // An empty field is not encoded at all, so padding is never empty.
+        let len = gap.checked_sub(1 + prefix).filter(|&len| len > 0)?;
+        let varint = match len {
+            0..128 => 1,
+            128..16_384 => 2,
+            _ => 3,
+        };
+        (varint == prefix).then_some(len)
+    })
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EncryptionError {
@@ -564,6 +615,14 @@ pub struct Device {
     certificate: Signed,
     identity: PublicKey,
     verified: Verified,
+    /// The names key every sealed body carries, once set.
+    names_key: Option<crate::names::NamesKey>,
+    /// A sealed member profile the next sealed body carries, once set.
+    profile: Vec<u8>,
+    /// The token key the server gave for sealed sending, carried in every
+    /// body once set, so readers can see a server giving out different
+    /// keys (decision record 0006).
+    token_key: Option<[u8; 32]>,
 }
 
 impl Device {
@@ -579,7 +638,27 @@ impl Device {
             certificate,
             identity,
             verified: Verified::default(),
+            names_key: None,
+            profile: Vec::new(),
+            token_key: None,
         })
+    }
+
+    /// Carries `key`, the log's names key, in every body sealed from now on.
+    pub fn carry_names_key(&mut self, key: crate::names::NamesKey) {
+        self.names_key = Some(key);
+    }
+
+    /// Carries `profile`, a member profile sealed under the names key, in
+    /// bodies sealed from now on; empty carries none.
+    pub fn carry_profile(&mut self, profile: Vec<u8>) {
+        self.profile = profile;
+    }
+
+    /// Carries `key`, the server's token key, in every body sealed from
+    /// now on.
+    pub fn carry_token_key(&mut self, key: [u8; 32]) {
+        self.token_key = Some(key);
     }
 
     pub fn identity(&self) -> PublicKey {
@@ -1033,14 +1112,17 @@ impl Device {
             content: Some(content),
             gossip,
             nonce: nonce.to_vec(),
+            names_key: self.names_key.map(|k| k.to_vec()).unwrap_or_default(),
+            profile: self.profile.clone(),
+            token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
         };
-        let sealed = pb::Sealed {
+        let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
             device_certificate: Some(self.certificate.clone()),
+            padding: Vec::new(),
         };
-        if sealed.encoded_len() + TAG_BYTES > MAX_CIPHERTEXT_BYTES {
-            return Err(EncryptionError::TooLarge);
-        }
+        let padding = padding(sealed.encoded_len()).ok_or(EncryptionError::TooLarge)?;
+        sealed.padding = vec![0; padding];
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
         let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
@@ -1441,6 +1523,12 @@ pub struct Opened {
     pub body_id: [u8; 32],
     /// The body's nonce, which every try of one send shares.
     pub nonce: Vec<u8>,
+    /// The names key the sender's body carried, if 32 bytes.
+    pub names_key: Option<crate::names::NamesKey>,
+    /// The sender's member profile, sealed under the names key; empty for none.
+    pub profile: Vec<u8>,
+    /// The token key the sender's server gave it, if 32 bytes.
+    pub token_key: Option<[u8; 32]>,
 }
 
 /// How a later message names message `nonce` of `identity`, so that a
@@ -1819,6 +1907,9 @@ impl Group {
             id,
             body_id: checked.body_id,
             nonce: checked.nonce,
+            names_key: checked.names_key,
+            profile: checked.profile,
+            token_key: checked.token_key,
         })
     }
 
@@ -1873,6 +1964,12 @@ pub struct VerifiedSealed {
     pub body_id: [u8; 32],
     /// The body's nonce, which every try of one send shares.
     pub nonce: Vec<u8>,
+    /// The log's names key, where the sender's device carried it.
+    pub names_key: Option<crate::names::NamesKey>,
+    /// The sender's member profile, sealed under the names key; empty for none.
+    pub profile: Vec<u8>,
+    /// The token key the sender's server gave it, if 32 bytes.
+    pub token_key: Option<[u8; 32]>,
 }
 
 /// Checks a message's `Sealed` (its plaintext) on its own: the device
@@ -1904,6 +2001,9 @@ pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
         gossip: body.gossip,
         body_id,
         nonce: body.nonce,
+        names_key: body.names_key.as_slice().try_into().ok(),
+        profile: body.profile,
+        token_key: body.token_key.as_slice().try_into().ok(),
     })
 }
 

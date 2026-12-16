@@ -201,6 +201,7 @@ async fn a_device_reaches_its_conversation_through_its_home() {
         Some(head.hash.as_slice().try_into().unwrap()),
         now(),
         Change::SetNickname(pb::SetNickname {
+            sealed_nickname: Default::default(),
             member: chat.bob.id().to_vec(),
             nickname: "Bobby".into(),
         }),

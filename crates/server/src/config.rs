@@ -79,6 +79,12 @@ pub struct Config {
     /// claimed it. Such an account joins no community: joining one still
     /// takes its invite. Sign-ups are limited to 3 an hour per network.
     pub open_signup: bool,
+    /// Whether a ban extends to the network the banned member last
+    /// connected from (`COMVOIP_NETWORK_BANS`, default off): on, the
+    /// server keeps each member's network prefix for 30 days, and joins
+    /// from a banned network need an invite made after the ban. Off, it
+    /// keeps no member's address and deletes those it kept at start.
+    pub network_bans: bool,
     /// Whether this server makes accounts, and takes home moves, for the
     /// communities whose hub it is besides its own, by their invites and
     /// their members, as it does for its own community
@@ -247,6 +253,7 @@ impl Config {
         let replicas = switch(&lookup, "COMVOIP_REPLICAS", true)?;
         let host_for_members = switch(&lookup, "COMVOIP_HOST_FOR_MEMBERS", false)?;
         let open_signup = switch(&lookup, "COMVOIP_OPEN_SIGNUP", false)?;
+        let network_bans = switch(&lookup, "COMVOIP_NETWORK_BANS", false)?;
         let accounts_for_hosted = switch(&lookup, "COMVOIP_ACCOUNTS_FOR_HOSTED", true)?;
         let relay = switch(&lookup, "COMVOIP_RELAY", true)?;
         let failover = switch(&lookup, "COMVOIP_FAILOVER", true)?;
@@ -282,6 +289,7 @@ impl Config {
             replicas,
             host_for_members,
             open_signup,
+            network_bans,
             accounts_for_hosted,
             relay,
             failover,

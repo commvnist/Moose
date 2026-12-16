@@ -70,6 +70,14 @@ pub const KEYRING_CLAIM_MINUTES: i32 = 5;
 pub const ONE_TIME_CLAIMS_PER_CLAIMER: f64 = 4.0;
 pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
 
+/// Who sends a message: a signed-in device, or (decision record 0006) an
+/// unnamed member paying with tokens over `POST /v1/sealed`.
+#[derive(Clone, Copy)]
+pub enum Sender<'a> {
+    Signed(&'a Session),
+    Sealed(&'a crate::sealed::Tokens),
+}
+
 pub struct Delivery {
     pool: PgPool,
     events: Arc<Events>,
@@ -1021,6 +1029,13 @@ impl Delivery {
 
     /// Charges `bytes` about to be stored to the member's budget: 64 MiB at
     /// once, refilled at 64 MiB an hour, for commits and messages together.
+    /// Charges `bytes` to `member`'s store allowance, if it holds them.
+    pub(crate) fn charge_bytes(&self, member: &PublicKey, bytes: usize) -> bool {
+        self.stored_bytes
+            .take_amount(member, std::time::Instant::now(), bytes as f64)
+            .is_ok()
+    }
+
     fn charge(&self, session: &Session, bytes: usize) -> Result<(), Failure> {
         self.stored_bytes
             .take_amount(&session.identity, std::time::Instant::now(), bytes as f64)
@@ -1088,13 +1103,38 @@ impl Delivery {
     pub async fn send(
         &self,
         community: &CommunityService,
-        session: &Session,
+        sender: Sender<'_>,
         m: &pb::SendMessage,
         now: u64,
     ) -> Result<pb::MessageAccepted, Failure> {
         if !(m.send_id.is_empty() || m.send_id.len() == 16) {
             return Err(ApiError::malformed().into());
         }
+        // A sealed message is stored with no sender device, attaches only
+        // uploads whose secrets it shows, and pays in tokens; pins and
+        // slow mode are judged by who sends, so those go signed in.
+        let (sender_device, uploaders) = match sender {
+            Sender::Signed(session) => {
+                if m.payment.is_some() || !m.attach_secrets.is_empty() {
+                    return Err(ApiError::malformed().into());
+                }
+                (
+                    session.device.to_vec(),
+                    vec![*session.identity.as_bytes(); m.attachments.len()],
+                )
+            }
+            Sender::Sealed(_) => {
+                if community.space() != 0 || m.attach_secrets.len() != m.attachments.len() {
+                    return Err(ApiError::malformed().into());
+                }
+                let uploaders = m
+                    .attach_secrets
+                    .iter()
+                    .map(|secret| crate::sealed::uploader_of(secret))
+                    .collect::<Result<Vec<_>, _>>()?;
+                (Vec::new(), uploaders)
+            }
+        };
         if m.envelope.is_empty() || m.envelope.len() > MAX_ENVELOPE_BYTES {
             return Err(if m.envelope.is_empty() {
                 ApiError::malformed()
@@ -1117,8 +1157,81 @@ impl Delivery {
         }
         let _gate = community.write_gate().await?;
         community.catch_up().await?;
+        let paid = match sender {
+            Sender::Signed(_) => None,
+            Sender::Sealed(tokens) => {
+                // A retry of a message stored before is answered before
+                // its tokens are looked at, so it is stored once.
+                if let Some(accepted) = self.sent_before(community, &sender_device, m).await? {
+                    return Ok(accepted);
+                }
+                if m.pins
+                    || m.webhook_post != 0
+                    || (!m.control && community.slowmode_on(m.channel).await)
+                {
+                    return Err(crate::sealed::signed_in_only().into());
+                }
+                let class = if m.control {
+                    comvoip_core::tokens::Class::Control
+                } else if files.is_empty() {
+                    comvoip_core::tokens::Class::Send
+                } else {
+                    comvoip_core::tokens::Class::SendFiles
+                };
+                Some(
+                    crate::sealed::check(
+                        tokens,
+                        community,
+                        m.payment.as_ref(),
+                        class,
+                        m.channel,
+                        comvoip_core::tokens::tokens_for_message(m.envelope.len()),
+                        now,
+                    )
+                    .await?,
+                )
+            }
+        };
+        // A sealed sender's tokens stand for its right to send: issued for
+        // this class and channel, under the rights in force now.
+        if let Sender::Signed(session) = sender {
+            if !self
+                .may_send_signed(community, session, m, files, now)
+                .await
+                || (m.webhook_post != 0 && m.control)
+            {
+                return Err(ApiError::not_permitted().into());
+            }
+            // A bot's texts count against its own allowance; its keyring
+            // traffic doesn't, so it never falls behind for having talked.
+            if !m.control
+                && community.is_bot(&session.identity).await
+                && let Err(wait) = self
+                    .bot_sends
+                    .take(&session.identity, std::time::Instant::now())
+            {
+                return Err(ApiError::new(
+                    ErrorCode::RateLimited,
+                    format!("This bot is sending too fast. Try again in {wait} seconds."),
+                )
+                .into());
+            }
+        }
+        self.store(community, sender, &sender_device, &uploaders, paid, m, now)
+            .await
+    }
+
+    /// Whether `session` may send `m`, with `files`, in its channel now.
+    async fn may_send_signed(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        m: &pb::SendMessage,
+        files: &[Vec<u8>],
+        now: u64,
+    ) -> bool {
         // Control messages carry keys, never text, so reading is enough.
-        let allowed = if m.control {
+        if m.control {
             community.is_reader(m.channel, &session.device)
         } else {
             let needs = Permissions::NONE
@@ -1138,24 +1251,23 @@ impl Delivery {
                         .channel_permissions(&session.identity, m.channel, now)
                         .await
                         .contains(needs))
-        };
-        if !allowed || (m.webhook_post != 0 && m.control) {
-            return Err(ApiError::not_permitted().into());
         }
-        // A bot's texts count against its own allowance; its keyring
-        // traffic doesn't, so it never falls behind for having talked.
-        if !m.control
-            && community.is_bot(&session.identity).await
-            && let Err(wait) = self
-                .bot_sends
-                .take(&session.identity, std::time::Instant::now())
-        {
-            return Err(ApiError::new(
-                ErrorCode::RateLimited,
-                format!("This bot is sending too fast. Try again in {wait} seconds."),
-            )
-            .into());
-        }
+    }
+
+    /// Stores `m` from `sender`, spending `paid` with it, and announces
+    /// it to its channel's readers.
+    #[allow(clippy::too_many_arguments)]
+    async fn store(
+        &self,
+        community: &CommunityService,
+        sender: Sender<'_>,
+        sender_device: &[u8],
+        uploaders: &[[u8; 32]],
+        paid: Option<crate::sealed::Paid>,
+        m: &pb::SendMessage,
+        now: u64,
+    ) -> Result<pb::MessageAccepted, Failure> {
+        let files = &m.attachments;
         let _order = self.order.lock().await;
         // Shared with other senders, exclusive of a commit to the group in
         // any process, until the message is stored.
@@ -1192,11 +1304,15 @@ impl Delivery {
         // A repeat is answered from the stored message and costs nothing;
         // anything else is charged once stored with its files, and a refused
         // charge rolls the row back.
-        if let Some(accepted) = self.sent_before(community, session, m).await? {
+        if let Some(accepted) = self.sent_before(community, sender_device, m).await? {
             return Ok(accepted);
         }
         // A relayed webhook post isn't the relaying member's own words.
-        if !m.control && !m.pins && m.webhook_post == 0 {
+        if let Sender::Signed(session) = sender
+            && !m.control
+            && !m.pins
+            && m.webhook_post == 0
+        {
             slow_mode(&mut tx, community, session, m.channel, now).await?;
         }
         if m.thread != 0 {
@@ -1221,6 +1337,9 @@ impl Delivery {
         }
         if m.webhook_post != 0 {
             use crate::webhooks::Relay;
+            let Sender::Signed(session) = sender else {
+                return Err(crate::sealed::signed_in_only().into());
+            };
             match crate::webhooks::check(
                 &mut tx,
                 community,
@@ -1249,7 +1368,7 @@ impl Delivery {
              RETURNING id",
         )
         .bind(i(m.channel))
-        .bind(session.device.as_bytes().as_slice())
+        .bind(sender_device)
         .bind(i(epoch))
         .bind(&m.envelope)
         .bind(i(now))
@@ -1265,7 +1384,7 @@ impl Delivery {
             // An earlier try of it was stored meanwhile, by another process.
             drop(tx);
             return self
-                .sent_before(community, session, m)
+                .sent_before(community, sender_device, m)
                 .await?
                 .ok_or_else(|| ServerError::Corrupt("a repeated message vanished".into()).into());
         };
@@ -1274,19 +1393,27 @@ impl Delivery {
                 &mut tx,
                 community.space(),
                 m.channel,
-                &session.identity,
+                uploaders,
                 files,
                 id,
                 now,
             )
             .await?;
         }
-        self.charge(session, m.envelope.len())?;
+        match (sender, &paid) {
+            (Sender::Signed(session), _) => self.charge(session, m.envelope.len())?,
+            (Sender::Sealed(_), Some(paid)) => paid.spend(&mut tx).await?,
+            (Sender::Sealed(_), None) => {
+                return Err(
+                    ServerError::Corrupt("a sealed message without its tokens".into()).into(),
+                );
+            }
+        }
         tx.commit().await.map_err(ServerError::from)?;
         let stored = pb::StoredMessage {
             id: u(id),
             channel: m.channel,
-            sender_device: session.device.to_vec(),
+            sender_device: sender_device.to_vec(),
             epoch,
             envelope: m.envelope.clone(),
             server_time: now,
@@ -1316,12 +1443,13 @@ impl Delivery {
         })
     }
 
-    /// The acceptance of the message this device already stored here with
-    /// `m`'s send id, if any.
+    /// The acceptance of the message this device (or, for an empty
+    /// `sender_device`, a sealed sender) already stored here with `m`'s
+    /// send id, if any.
     async fn sent_before(
         &self,
         community: &CommunityService,
-        session: &Session,
+        sender_device: &[u8],
         m: &pb::SendMessage,
     ) -> Result<Option<pb::MessageAccepted>, Failure> {
         if m.send_id.is_empty() {
@@ -1331,7 +1459,7 @@ impl Delivery {
             "SELECT id, server_time FROM messages WHERE space = $1 AND sender_device = $2 AND send_id = $3",
         )
         .bind(sp(community))
-        .bind(session.device.as_bytes().as_slice())
+        .bind(sender_device)
         .bind(m.send_id.as_slice())
         .fetch_optional(&self.pool)
         .await

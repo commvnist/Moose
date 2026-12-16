@@ -433,6 +433,8 @@ fn a_pause_applies_only_where_everyone_cannot_view() {
             &owner,
             Change::CreateChannel(pb::CreateChannel {
                 forum: false,
+                sealed_name: Default::default(),
+                sealed_topic: Default::default(),
                 kind: pb::ChannelKind::Text as i32,
                 name: name.into(),
                 category: 0,
@@ -530,6 +532,7 @@ fn an_attestation_counts_from_a_member_holding_only_one_moderation_permission() 
     log.by(
         &owner,
         Change::CreateRole(pb::CreateRole {
+            sealed_name: Default::default(),
             name: "Kickers".into(),
             color: 0,
             permissions: Permissions::KICK_MEMBERS.0,
@@ -583,6 +586,8 @@ fn a_group_conversation_pauses_even_where_everyone_may_view() {
         &owner,
         Change::CreateChannel(pb::CreateChannel {
             forum: false,
+            sealed_name: Default::default(),
+            sealed_topic: Default::default(),
             kind: pb::ChannelKind::Text as i32,
             name: "chat".into(),
             category: 0,

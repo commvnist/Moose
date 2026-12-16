@@ -87,6 +87,12 @@ impl RecoveryKey {
         out
     }
 
+    /// The 32-byte seed, for sealing a member recovery key to its
+    /// identity's recovery key.
+    pub(crate) fn seed(&self) -> &Zeroizing<[u8; 32]> {
+        &self.seed
+    }
+
     pub fn signing_key(&self) -> SigningKey {
         SigningKey::from_seed(&self.derive(b"comvoip.v1 recovery sign"))
     }

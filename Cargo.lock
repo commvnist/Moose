@@ -649,6 +649,7 @@ dependencies = [
  "rqrr",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "voprf",
  "x25519-dalek 2.0.1",
  "zeroize",
 ]

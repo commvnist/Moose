@@ -61,3 +61,18 @@ message RecoveryChange {
   RecoveryPublic new_recovery = 2;
   uint64 issued_at = 3;
 }
+
+// Signed by an identity key: names the member key it joined one community
+// as. Sealed inside a `MemberProfile`, so only the community's members see
+// it.
+message MemberBinding {
+  bytes identity_key = 1;
+  bytes member_key = 2;
+}
+
+// Who is behind a member key: the identity's own document and its binding
+// to the member key. Sealed under the community's names key.
+message MemberProfile {
+  Signed identity_document = 1;
+  Signed binding = 2; // a MemberBinding
+}

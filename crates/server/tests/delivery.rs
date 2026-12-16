@@ -101,6 +101,8 @@ impl Client {
         control: bool,
     ) -> Result<u64, pb::Error> {
         let request = Request::SendMessage(pb::SendMessage {
+            payment: None,
+            attach_secrets: vec![],
             pins: false,
             thread: 0,
             channel,
@@ -127,6 +129,8 @@ impl Client {
         send_id: Vec<u8>,
     ) -> Result<pb::MessageAccepted, pb::Error> {
         let request = Request::SendMessage(pb::SendMessage {
+            payment: None,
+            attach_secrets: vec![],
             pins: false,
             thread: 0,
             channel,
@@ -1140,6 +1144,7 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
         .entry(
             &alice.identity,
             Change::SetNickname(pb::SetNickname {
+                sealed_nickname: Default::default(),
                 member: alice.id().to_vec(),
                 nickname: "Al".into(),
             }),
@@ -1666,6 +1671,7 @@ impl File {
 
     fn create(&self, channel: u64) -> pb::CreateUpload {
         pb::CreateUpload {
+            payment: None,
             channel,
             size: self.sealed.len() as u64,
             read_hash: Sha256::digest(self.secret).to_vec(),
@@ -1690,6 +1696,7 @@ impl Client {
 
     async fn remove_upload(&mut self, blob: &[u8]) -> Result<(), pb::Error> {
         self.request(Request::RemoveUpload(pb::RemoveUpload {
+            attach_secret: vec![],
             blob: blob.to_vec(),
         }))
         .await
@@ -1703,6 +1710,8 @@ impl Client {
         files: Vec<Vec<u8>>,
     ) -> Result<u64, pb::Error> {
         self.request(Request::SendMessage(pb::SendMessage {
+            payment: None,
+            attach_secrets: vec![],
             pins: false,
             thread: 0,
             channel,
@@ -1911,21 +1920,22 @@ async fn a_file_stops_being_served_when_its_message_is_deleted_and_the_sweep_del
 }
 
 #[tokio::test]
-async fn the_file_limit_admits_a_file_of_exactly_the_limit_and_refuses_a_byte_more() {
+async fn the_file_limit_admits_a_file_of_exactly_the_limit_padded_and_refuses_a_byte_more() {
     let (_server, owner, mut client) = founded_with(|c| c.max_file_mb = 1).await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let read_hash = vec![0; 32];
     let at = |size| pb::CreateUpload {
+        payment: None,
         channel,
         size,
         read_hash: read_hash.clone(),
     };
     client
-        .create_upload(at(attachment::sealed_len(1_000_000)))
+        .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000))))
         .await
         .unwrap();
     let err = client
-        .create_upload(at(attachment::sealed_len(1_000_001)))
+        .create_upload(at(attachment::sealed_len(attachment::padme(1_000_000)) + 1))
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::TooLarge);
@@ -1948,6 +1958,7 @@ async fn an_upload_takes_exactly_its_size_once_with_its_token() {
     assert_eq!(put(&server, &ready, longer).await, 413);
     assert_eq!(put(&server, &ready, file.sealed[1..].to_vec()).await, 400);
     let wrong = pb::UploadReady {
+        attach_secret: vec![],
         blob: ready.blob.clone(),
         token: "not-the-token".into(),
     };
@@ -2173,6 +2184,7 @@ async fn the_media_cap_counts_uploads_until_removed_or_swept_and_a_late_upload_l
     .await;
     let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
     let big = |n: u8| pb::CreateUpload {
+        payment: None,
         channel,
         size: 350_000_000,
         read_hash: vec![n; 32],
@@ -2269,6 +2281,13 @@ async fn the_server_refuses_to_start_with_a_file_limit_over_the_cap_or_an_unwrit
     .await
     .unwrap_err();
     assert!(over.contains("COMVOIP_MAX_FILE_MB (2000)"), "{over}");
+    // A limit that fits the cap unpadded starts, as it did before padding.
+    TestServer::try_start(|c| {
+        c.max_file_mb = 999;
+        c.media_max_gb = 1;
+    })
+    .await
+    .unwrap();
     let missing = TestServer::try_start(|c| c.media_dir = "/nonexistent/media".into())
         .await
         .unwrap_err();
@@ -3284,6 +3303,8 @@ impl Client {
         control: bool,
     ) -> Result<u64, pb::Error> {
         self.request(Request::SendMessage(pb::SendMessage {
+            payment: None,
+            attach_secrets: vec![],
             channel,
             epoch,
             envelope,
@@ -3755,4 +3776,586 @@ async fn a_reply_sent_while_its_root_is_being_deleted_waits_and_is_refused() {
         .await
         .unwrap();
     assert_eq!(replies, 0);
+}
+
+// -- Sealed sending (decision record 0006) -----------------------------------
+
+use comvoip_core::tokens::{Blinded, Class, Token};
+
+/// Tokens fetched for each `(class, channel, count)`, unblinded against
+/// the key the answer names; an empty list where none were issued.
+async fn fetch_tokens(
+    client: &mut Client,
+    batches: &[(Class, u64, usize)],
+) -> (pb::SendTokens, Vec<Vec<Token>>) {
+    let blinded: Vec<Blinded> = batches.iter().map(|&(_, _, n)| Blinded::new(n)).collect();
+    let reply = client
+        .request(Request::GetSendTokens(pb::GetSendTokens {
+            batches: batches
+                .iter()
+                .zip(&blinded)
+                .map(|(&(class, channel, _), b)| pb::TokenBatch {
+                    class: class.to_u32(),
+                    channel,
+                    blinded: b.blinded.clone(),
+                })
+                .collect(),
+        }))
+        .await
+        .unwrap();
+    let Reply::SendTokens(answer) = reply else {
+        panic!("unexpected reply {reply:?}");
+    };
+    let key: [u8; 32] = answer.key.as_slice().try_into().unwrap();
+    let tokens = batches
+        .iter()
+        .zip(blinded)
+        .zip(&answer.batches)
+        .map(|((&(class, channel, _), b), issued)| {
+            if issued.evaluated.is_empty() {
+                return vec![];
+            }
+            let info = comvoip_core::tokens::info(0, class, channel, answer.rights, answer.period);
+            b.finish(&key, &info, &issued.evaluated, &issued.proof)
+                .unwrap()
+        })
+        .collect();
+    (answer, tokens)
+}
+
+fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
+    pb::TokenPayment {
+        rights: answer.rights,
+        period: answer.period,
+        tokens: tokens
+            .iter()
+            .map(|t| pb::SendToken {
+                input: t.input.to_vec(),
+                output: t.output.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Posts `request` to `/v1/sealed` with no session.
+async fn sealed(server: &TestServer, request: Request) -> Result<Reply, pb::Error> {
+    let frame = pb::ClientFrame {
+        request_id: 5,
+        space: 0,
+        request: Some(request),
+    };
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/sealed", server.addr))
+        .body(frame.encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+    let frame = pb::ServerFrame::decode(response.bytes().await.unwrap()).unwrap();
+    let Some(Frame::Response(r)) = frame.frame else {
+        panic!("unexpected frame {frame:?}");
+    };
+    match r.result.unwrap() {
+        Reply::Error(e) => Err(e),
+        other => Ok(other),
+    }
+}
+
+fn sealed_text(
+    channel: u64,
+    epoch: u64,
+    envelope: Vec<u8>,
+    send_id: Vec<u8>,
+    payment: pb::TokenPayment,
+) -> Request {
+    Request::SendMessage(pb::SendMessage {
+        channel,
+        epoch,
+        envelope,
+        send_id,
+        payment: Some(payment),
+        ..Default::default()
+    })
+}
+
+async fn spent_tokens(server: &TestServer) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM spent_tokens")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_sealed_message_is_paid_once_with_tokens_and_stored_with_no_sender() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let (answer, mut tokens) = fetch_tokens(
+        &mut client,
+        &[(Class::Send, channel, 4), (Class::Control, channel, 2)],
+    )
+    .await;
+    let (mut send, control) = (tokens.remove(0), tokens.remove(0));
+    assert_eq!((send.len(), control.len()), (4, 2));
+
+    // Stored with an empty sender device, and delivered to readers.
+    let pay = payment(&answer, &send[..1]);
+    let Reply::MessageAccepted(first) = sealed(
+        &server,
+        sealed_text(channel, epoch, vec![1; 100], vec![7; 16], pay.clone()),
+    )
+    .await
+    .unwrap() else {
+        panic!("not accepted");
+    };
+    let delivered = client
+        .event_where(|e| match e {
+            pb::event::Event::Message(m) if m.id == first.id => Some(m),
+            _ => None,
+        })
+        .await;
+    assert!(delivered.sender_device.is_empty());
+    let stored = client.history(channel).await.unwrap();
+    let row = stored.iter().find(|m| m.id == first.id).unwrap();
+    assert!(row.sender_device.is_empty());
+    assert_eq!(spent_tokens(&server).await, 1);
+
+    // A retry (same send id) gets the stored acceptance though its token
+    // is spent; the spent token is refused for any other message.
+    let again = sealed(
+        &server,
+        sealed_text(channel, epoch, vec![2; 100], vec![7; 16], pay.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(again, Reply::MessageAccepted(a) if a == first));
+    let err = sealed(
+        &server,
+        sealed_text(channel, epoch, vec![2; 100], vec![8; 16], pay),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+
+    // A refused send spends nothing: the same token pays once the epoch
+    // is right.
+    let next = payment(&answer, &send[1..2]);
+    let err = sealed(
+        &server,
+        sealed_text(channel, epoch + 1, vec![3; 100], vec![9; 16], next.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleEpoch);
+    assert_eq!(spent_tokens(&server).await, 1);
+    sealed(
+        &server,
+        sealed_text(channel, epoch, vec![3; 100], vec![9; 16], next),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spent_tokens(&server).await, 2);
+
+    // A message pays one token per 4 KiB begun: two for 4 KiB and a byte,
+    // and neither one nor three will do.
+    let two = &send[2..4];
+    for wrong in [
+        &two[..1],
+        &[two[0].clone(), two[1].clone(), control[0].clone()][..],
+    ] {
+        let err = sealed(
+            &server,
+            sealed_text(
+                channel,
+                epoch,
+                vec![4; 4097],
+                vec![10; 16],
+                payment(&answer, wrong),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+    // Tokens of another class, or a token shown twice, don't pay.
+    let err = sealed(
+        &server,
+        sealed_text(
+            channel,
+            epoch,
+            vec![4; 100],
+            vec![10; 16],
+            payment(&answer, &control[..1]),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let err = sealed(
+        &server,
+        sealed_text(
+            channel,
+            epoch,
+            vec![4; 4097],
+            vec![10; 16],
+            payment(&answer, &[two[0].clone(), two[0].clone()]),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    sealed(
+        &server,
+        sealed_text(
+            channel,
+            epoch,
+            vec![4; 4097],
+            vec![10; 16],
+            payment(&answer, two),
+        ),
+    )
+    .await
+    .unwrap();
+    send.clear();
+
+    // A control message pays with control tokens; pins go signed in.
+    let control_message = Request::SendMessage(pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![5; 10],
+        control: true,
+        payment: Some(payment(&answer, &control[..1])),
+        ..Default::default()
+    });
+    sealed(&server, control_message).await.unwrap();
+    let pins = Request::SendMessage(pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![6; 10],
+        pins: true,
+        payment: Some(payment(&answer, &control[1..2])),
+        ..Default::default()
+    });
+    let err = sealed(&server, pins).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+    // Signed-in requests carry no payment.
+    let err = client
+        .request(sealed_text(
+            channel,
+            epoch,
+            vec![1; 10],
+            vec![],
+            payment(&answer, &[]),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+}
+
+#[tokio::test]
+async fn tokens_go_stale_when_rights_narrow_or_their_period_passes_and_name_one_channel() {
+    // Per-channel groups, so a second channel leaves the first's alone.
+    let (server, owner, mut client) = founded_per_channel().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let other = client
+        .submit_change(
+            &owner.identity,
+            Change::CreateChannel(pb::CreateChannel {
+                name: "other".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let (answer, mut tokens) = fetch_tokens(
+        &mut client,
+        &[(Class::Send, channel, 3), (Class::Send, other, 1)],
+    )
+    .await;
+    let (send, elsewhere) = (tokens.remove(0), tokens.remove(0));
+
+    // Another channel's token doesn't pay; one claiming a period not open
+    // now (the next, or two back) is stale.
+    let err = sealed(
+        &server,
+        sealed_text(
+            channel,
+            epoch,
+            vec![1; 10],
+            vec![1; 16],
+            payment(&answer, &elsewhere),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotPermitted);
+    let mut later = payment(&answer, &send[..1]);
+    later.period += 1;
+    let err = sealed(
+        &server,
+        sealed_text(channel, epoch, vec![1; 10], vec![1; 16], later),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleToken);
+    let mut old = payment(&answer, &send[..1]);
+    old.period -= 2;
+    let err = sealed(
+        &server,
+        sealed_text(channel, epoch, vec![1; 10], vec![1; 16], old),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleToken);
+    // An edit to a channel may narrow rights: tokens from before it are
+    // stale everywhere, and new ones pay.
+    client
+        .submit_change(
+            &owner.identity,
+            Change::EditChannel(pb::EditChannel {
+                channel: other,
+                name: Some("renamed".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let err = sealed(
+        &server,
+        sealed_text(
+            channel,
+            epoch,
+            vec![1; 10],
+            vec![1; 16],
+            payment(&answer, &send[..1]),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::StaleToken);
+    assert_eq!(spent_tokens(&server).await, 0);
+    let (fresh, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
+    assert!(fresh.rights > answer.rights);
+    sealed(
+        &server,
+        sealed_text(
+            channel,
+            epoch,
+            vec![1; 10],
+            vec![1; 16],
+            payment(&fresh, &tokens[0]),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Slow mode is judged by sender, so a channel with it takes texts
+    // signed in only.
+    client
+        .submit_change(
+            &owner.identity,
+            Change::EditChannel(pb::EditChannel {
+                channel,
+                slowmode_seconds: Some(30),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let (slow, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 1)]).await;
+    let err = sealed(
+        &server,
+        sealed_text(
+            channel,
+            epoch,
+            vec![1; 10],
+            vec![2; 16],
+            payment(&slow, &tokens[0]),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::SendSignedIn);
+}
+
+#[tokio::test]
+async fn tokens_are_issued_only_where_a_signed_in_request_would_be_taken() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut owner_client).await;
+    owner_client
+        .submit_change(&owner.identity, invite(b"welcome"))
+        .await;
+    let (carol, outsider) = (Person::new(), Person::new());
+    let (mut carol_client, _) = Client::login(&server, &carol).await;
+    let carol_join = carol_client
+        .entry(&carol.identity, join(&carol, b"welcome"))
+        .await;
+    carol_client.submit(carol_join).await.unwrap();
+    owner_client
+        .submit_change(
+            &owner.identity,
+            Change::Timeout(pb::Timeout {
+                member: carol.id().to_vec(),
+                until: now() + 600,
+                ..Default::default()
+            }),
+        )
+        .await;
+    // Timed out: she reads (control tokens) but may not send, nor upload.
+    let asked = [
+        (Class::Send, channel, 2),
+        (Class::SendFiles, channel, 2),
+        (Class::Control, channel, 2),
+        (Class::Upload, 0, 2),
+    ];
+    let (_, tokens) = fetch_tokens(&mut carol_client, &asked).await;
+    assert_eq!(
+        tokens.iter().map(Vec::len).collect::<Vec<_>>(),
+        [0, 0, 2, 0]
+    );
+    // Someone who isn't a member gets none.
+    let (mut outsider_client, _) = Client::login(&server, &outsider).await;
+    let (_, tokens) = fetch_tokens(&mut outsider_client, &asked).await;
+    assert!(tokens.iter().all(Vec::is_empty));
+    // The owner gets every batch.
+    let (_, tokens) = fetch_tokens(&mut owner_client, &asked).await;
+    assert_eq!(
+        tokens.iter().map(Vec::len).collect::<Vec<_>>(),
+        [2, 2, 2, 2]
+    );
+
+    // Malformed asks: an upload batch naming a channel, a channel batch
+    // naming none, an unknown class, too many batches or inputs.
+    for batches in [
+        vec![(4, channel, 1)],
+        vec![(1, 0, 1)],
+        vec![(9, channel, 1)],
+        vec![(1, channel, 1); 9],
+        vec![(1, channel, 65)],
+        vec![(1, channel, 0)],
+    ] {
+        let err = owner_client
+            .request(Request::GetSendTokens(pb::GetSendTokens {
+                batches: batches
+                    .into_iter()
+                    .map(|(class, channel, n)| pb::TokenBatch {
+                        class,
+                        channel,
+                        blinded: Blinded::new(n).blinded,
+                    })
+                    .collect(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&err), ErrorCode::Malformed);
+    }
+}
+
+#[tokio::test]
+async fn tokens_past_the_free_batches_spend_the_store_allowance() {
+    let (_server, owner, mut client) = founded().await;
+    let (channel, _me, _group, _) = channel_with_group(&owner, &mut client).await;
+    // 64 MiB an hour is 16,384 tokens of 4 KiB; the first 4 are free.
+    let batch = [(Class::Send, channel, 64); 8];
+    let mut issued = 0;
+    for _ in 0..33 {
+        let (_, tokens) = fetch_tokens(&mut client, &batch).await;
+        issued += tokens.iter().map(Vec::len).sum::<usize>();
+    }
+    assert!(issued >= 16_384, "{issued}");
+    assert!(issued < 33 * 8 * 64, "{issued}");
+    // Spent: the next batch is refused.
+    let (_, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 64)]).await;
+    assert!(tokens[0].is_empty());
+}
+
+#[tokio::test]
+async fn a_sealed_upload_is_attached_and_removed_only_with_its_attach_secret() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let (answer, mut tokens) = fetch_tokens(
+        &mut client,
+        &[(Class::Upload, 0, 4), (Class::SendFiles, channel, 3)],
+    )
+    .await;
+    let (upload, files) = (tokens.remove(0), tokens.remove(0));
+    let plain: Vec<u8> = (0..1_200_000u32).map(|i| (i % 251) as u8).collect();
+    let file = File::of(&plain);
+    let create = |tokens: &[Token]| {
+        Request::CreateUpload(pb::CreateUpload {
+            payment: Some(payment(&answer, tokens)),
+            ..file.create(channel)
+        })
+    };
+    // 1.2 MB sealed takes two upload tokens.
+    let err = sealed(&server, create(&upload[..1])).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::Malformed);
+    let Reply::UploadReady(ready) = sealed(&server, create(&upload[..2])).await.unwrap() else {
+        panic!("no upload");
+    };
+    assert_eq!(ready.attach_secret.len(), 32);
+    assert_eq!(put(&server, &ready, file.sealed.clone()).await, 204);
+    let uploader: Vec<u8> = sqlx::query_scalar("SELECT uploader FROM blobs WHERE id = $1")
+        .bind(&ready.blob)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_ne!(uploader, owner.id().to_vec());
+
+    let with_files = |secret: Vec<u8>, send_id: u8| {
+        Request::SendMessage(pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![1; 64],
+            send_id: vec![send_id; 16],
+            attachments: vec![ready.blob.clone()],
+            attach_secrets: vec![secret],
+            payment: Some(payment(
+                &answer,
+                &files[usize::from(send_id)..usize::from(send_id) + 1],
+            )),
+            ..Default::default()
+        })
+    };
+    // Another secret attaches nothing, and spends nothing; the signed-in
+    // owner can't attach or remove it either.
+    let err = sealed(&server, with_files(vec![9; 32], 0))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    let err = client
+        .send_files(channel, epoch, vec![ready.blob.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    let err = client.remove_upload(&ready.blob).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    // Its secret attaches it, and the file is served.
+    sealed(&server, with_files(ready.attach_secret.clone(), 0))
+        .await
+        .unwrap();
+    let (status, body, _) = fetch(&server, &ready.blob, &file.secret(), None).await;
+    assert_eq!((status, body), (200, file.sealed.clone()));
+
+    // Another sealed upload is removed with its secret alone.
+    let Reply::UploadReady(second) = sealed(&server, create(&upload[2..4])).await.unwrap() else {
+        panic!("no upload");
+    };
+    let remove = |secret: Vec<u8>| {
+        Request::RemoveUpload(pb::RemoveUpload {
+            blob: second.blob.clone(),
+            attach_secret: secret,
+        })
+    };
+    let err = sealed(&server, remove(vec![9; 32])).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::NotFound);
+    sealed(&server, remove(second.attach_secret.clone()))
+        .await
+        .unwrap();
+    let removed: bool = sqlx::query_scalar("SELECT removed FROM blobs WHERE id = $1")
+        .bind(&second.blob)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(removed);
 }

@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 
 use comvoip_core::community::{Id, VERIFICATION_WAIT_SECONDS, Verification};
+use comvoip_core::encryption::{VerifiedSealed, verify_sealed};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_core::report::{self, Listed, MAX_COMMENT, MAX_COPIES};
@@ -411,7 +412,14 @@ impl Engine {
                         })
                     })
                 };
-                match report::verify(&body, &listed) {
+                // A message stored sealed has no sending device on record:
+                // this device opens the stored envelope itself.
+                let verified = if r.sender_device.is_empty() {
+                    self.verify_sealed_report(&body, &r)
+                } else {
+                    report::verify(&body, &listed).map_err(|e| e.to_string())
+                };
+                match verified {
                     // The certificate needs only its own identity's
                     // signature, so the author is the one this community's
                     // log shows holding that device, never the certificate's
@@ -447,11 +455,50 @@ impl Engine {
                             edits,
                         });
                     }
-                    Err(e) => report.problem = Some(e.to_string()),
+                    Err(e) => report.problem = Some(e),
                 }
                 report
             })
             .collect();
         self.events.push(Event::Reports(reports));
+    }
+
+    /// Checks a report of a message stored sealed (decision record 0006):
+    /// the body names the listed message, and its copy is the message this
+    /// device opens from the stored envelope, word for word, from the same
+    /// device at the same epoch.
+    fn verify_sealed_report(
+        &self,
+        body: &pb::ReportBody,
+        listed: &pb::Report,
+    ) -> Result<VerifiedSealed, String> {
+        if body.channel != listed.channel || body.message != listed.message {
+            return Err(report::ReportError::Mismatch.to_string());
+        }
+        let copy = verify_sealed(&body.sealed_message).map_err(|e| e.to_string())?;
+        let group = self
+            .slot_of(listed.channel)
+            .and_then(|slot| self.slots.get(&slot))
+            .and_then(|s| s.group.as_ref());
+        if listed.envelope.is_empty() {
+            return Err(
+                "The server didn't send the reported message with this report (too many large ones are open), so who sent it can't be confirmed. Close older reports to see it."
+                    .into(),
+            );
+        }
+        let opened = group.and_then(|g| g.open(&listed.envelope).ok()).ok_or(
+            "This device can't read the reported message, so who sent it can't be confirmed.",
+        )?;
+        let same = opened.channel == listed.channel
+            && copy.channel == listed.channel
+            && opened.identity == copy.identity
+            && opened.device == copy.device
+            && opened.epoch == copy.epoch
+            && opened.sent_at == copy.sent_at
+            && opened.content == copy.content;
+        if !same {
+            return Err(report::ReportError::Mismatch.to_string());
+        }
+        Ok(copy)
     }
 }

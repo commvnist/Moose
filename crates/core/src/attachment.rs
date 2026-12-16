@@ -37,6 +37,38 @@ pub fn sealed_len(plain: u64) -> u64 {
     plain + TAG as u64 * chunks(plain)
 }
 
+/// The length a file of `len` bytes is padded to before sealing (Padmé,
+/// Nikitin et al., PETS 2019): the low bits below the top
+/// `floor(log2(floor(log2 len))) + 1` bits are rounded up, so a padded
+/// length leaks O(log log len) bits and adds at most about 12%.
+pub fn padme(len: u64) -> u64 {
+    if len < 2 {
+        return len;
+    }
+    let e = u64::from(len.ilog2());
+    let s = u64::from(e.ilog2()) + 1;
+    let mask = (1u64 << (e - s)) - 1;
+    // Lengths within `mask` of u64::MAX don't round up; they stay as they
+    // are (no file is near that size, and fetch_len refuses them).
+    len.checked_add(mask).map_or(len, |up| up & !mask)
+}
+
+/// The sealed length a reader fetches for a file of `size` bytes padded to
+/// `padded_size` (0 for a file sent unpadded); `None` when the padded size
+/// is not `padme(size)`, or the sealed length overflows, so a sender can't make a reader fetch more than
+/// the file's size allows.
+pub fn fetch_len(size: u64, padded_size: u64) -> Option<u64> {
+    match padded_size {
+        0 => checked_sealed_len(size),
+        p if p == padme(size) => checked_sealed_len(p),
+        _ => None,
+    }
+}
+
+fn checked_sealed_len(plain: u64) -> Option<u64> {
+    plain.checked_add(TAG as u64 * chunks(plain))
+}
+
 fn nonce(index: u64, last: bool) -> Nonce {
     let mut n = [0u8; 12];
     n[..8].copy_from_slice(&index.to_be_bytes());

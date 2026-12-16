@@ -1215,6 +1215,39 @@ impl CommunityService {
         Some(at)
     }
 
+    /// The sequence of the log's newest entry that may narrow what members
+    /// may send or read, which send tokens name ([`comvoip_core::tokens`]);
+    /// 0 before the community is founded.
+    pub async fn rights(&self) -> u64 {
+        self.state.read().await.as_ref().map_or(0, |c| c.rights)
+    }
+
+    /// Whether `channel` has slow mode on, for anyone: a sealed text there
+    /// is refused, since its sender's wait can't be judged.
+    pub async fn slowmode_on(&self, channel: Id) -> bool {
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        held.as_ref()
+            .map(|h| &h.access)
+            .or(guard.as_ref())
+            .and_then(|c| c.channels.get(&channel))
+            .is_some_and(|c| c.slowmode_seconds > 0)
+    }
+
+    /// Whether `member` may attach files in some channel now.
+    pub async fn may_attach_somewhere(&self, member: &PublicKey, now: u64) -> bool {
+        use comvoip_core::permissions::Permissions;
+        let guard = self.state.read().await;
+        let held = self.held.read().expect("held lock");
+        let Some(c) = held.as_ref().map(|h| &h.access).or(guard.as_ref()) else {
+            return false;
+        };
+        c.channels.keys().any(|&ch| {
+            c.channel_permissions(member, ch, now)
+                .contains(Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES)
+        })
+    }
+
     /// Seconds `member` must still wait to send text in `channel` under
     /// its slow mode, their last text there stored at `last_sent`.
     pub async fn slowmode_wait(
@@ -1306,12 +1339,13 @@ impl CommunityService {
     /// Who a message from `sender` in `channel` mentions, by the wake
     /// hints it carries (design 0011): the identities named, members of
     /// the roles named that are mentionable or that `sender` may mention,
-    /// and everyone when `sender` may mention @everyone there. Readers are
+    /// and everyone when `sender` may mention @everyone there; a sealed
+    /// message (no `sender`) mentions only mentionable roles and names. Readers are
     /// not checked here; the caller wakes readers only. `None` for a
     /// conversation, whose every message wakes.
     pub async fn mentioned(
         &self,
-        sender: &PublicKey,
+        sender: Option<&PublicKey>,
         channel: Id,
         wake: &pb::Wake,
         now: u64,
@@ -1322,9 +1356,11 @@ impl CommunityService {
         if c.is_conversation() {
             return None;
         }
-        let may = c
-            .channel_permissions(sender, channel, now)
-            .contains(Permissions::MENTION_EVERYONE);
+        // A sealed sender (none named) may mention only what anyone may.
+        let may = sender.is_some_and(|sender| {
+            c.channel_permissions(sender, channel, now)
+                .contains(Permissions::MENTION_EVERYONE)
+        });
         if wake.everyone && may {
             return Some(Mentioned::Everyone);
         }
@@ -1646,6 +1682,7 @@ impl CommunityService {
             icon: c.icon.clone(),
             member_count: c.members.len() as u32,
             root_hash: c.root_hash.to_vec(),
+            sealed_name: c.sealed_name.clone(),
         })
     }
 
@@ -1781,7 +1818,10 @@ impl CommunityService {
         claim_token: &str,
         relay: Option<&pb::Relay>,
         packages: Option<&pb::PublishKeyPackages>,
-        ip: IpAddr,
+        // The author's address while bans extend to networks
+        // (`COMVOIP_NETWORK_BANS`), else `None`: nothing is recorded or
+        // checked by network.
+        ip: Option<IpAddr>,
         now: u64,
     ) -> Result<pb::EntryAccepted, Failure> {
         if let Some(p) = packages {
@@ -1878,7 +1918,7 @@ impl CommunityService {
                 .into()),
             };
         }
-        if let (true, Some(Change::Join(join))) = (own, &entry.change) {
+        if let (true, Some(Change::Join(join)), Some(ip)) = (own, &entry.change, ip) {
             self.check_ban_prefix(c, join, ip).await?;
         }
         // Limits on moderation settings bind entries made now; a relayed
@@ -2075,14 +2115,13 @@ impl CommunityService {
         let Ok(applied) = next.apply(signed) else {
             return Ok(false);
         };
-        let unspecified = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
         self.store_entry(
             signed,
             &applied,
             &next.replica_servers,
             &applied.author,
             None,
-            unspecified,
+            None,
         )
         .await?;
         let event = Outgoing::to_members(
@@ -2116,7 +2155,7 @@ impl CommunityService {
         replica_servers: &std::collections::BTreeSet<Host>,
         author: &PublicKey,
         packages: Option<(&PublicKey, &pb::PublishKeyPackages)>,
-        ip: IpAddr,
+        ip: Option<IpAddr>,
     ) -> Result<(), Failure> {
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
@@ -2153,7 +2192,9 @@ impl CommunityService {
                     .await?;
             }
             Effect::MemberJoined(member) if member == author => {
-                record_presence(&mut tx, self.space, member, ip).await?;
+                if let Some(ip) = ip {
+                    record_presence(&mut tx, self.space, member, ip).await?;
+                }
             }
             Effect::IdentityRotated { old, new } => {
                 // The member's network and attestations go with the key:
@@ -2179,7 +2220,7 @@ impl CommunityService {
                     .bind(self.sql_space())
                     .execute(&mut *tx)
                     .await?;
-                if new == author.as_bytes().as_slice() {
+                if let (true, Some(ip)) = (new == author.as_bytes().as_slice(), ip) {
                     record_presence(&mut tx, self.space, author, ip).await?;
                 }
             }
@@ -2506,6 +2547,21 @@ impl CommunityService {
             pb::event::Event::Attestation(event),
         ));
         drop(guard);
+        Ok(())
+    }
+
+    /// Deletes every member's network prefix and every ban's extension to
+    /// networks, in every space: what a server keeps while bans don't
+    /// extend to networks (`COMVOIP_NETWORK_BANS` off).
+    pub async fn forget_networks(pool: &PgPool) -> Result<(), ServerError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("DELETE FROM ban_prefixes")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM member_presence")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 

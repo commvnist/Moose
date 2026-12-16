@@ -16,7 +16,7 @@ use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use comvoip_core::attachment::sealed_len;
+use comvoip_core::attachment::{padme, sealed_len};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_proto::v1::{self as pb, ErrorCode};
@@ -49,6 +49,15 @@ const ALLOWANCE_BYTES: f64 = 1024.0 * 1024.0 * 1024.0;
 
 const OUT_OF_SPACE: &str = "This server is out of space for files.";
 const GONE: &str = "That file is already gone.";
+
+/// Who starts an upload: a signed-in device, or (decision record 0006) an
+/// unnamed member paying with UPLOAD tokens, who attaches or removes it
+/// with the attach secret it is given.
+#[derive(Clone, Copy)]
+pub enum Uploader<'a> {
+    Signed(&'a Session),
+    Sealed(&'a crate::sealed::Tokens),
+}
 
 pub struct Media {
     pool: PgPool,
@@ -120,9 +129,15 @@ impl Media {
         max_file_mb: u64,
         cap_gb: u64,
     ) -> Result<Self, ServerError> {
-        let max_sealed = sealed_len(max_file_mb.saturating_mul(1_000_000));
+        let max_file = max_file_mb.saturating_mul(1_000_000);
+        // Apps pad a file to its Padmé length before sealing, so a file of
+        // exactly the limit is allowed at its padded length. The start
+        // check stays on the unpadded limit, so a configuration that
+        // started before still does; a padded file the cap can't hold is
+        // refused as out of space.
+        let max_sealed = sealed_len(padme(max_file));
         let cap = cap_gb.saturating_mul(1_000_000_000);
-        if max_sealed > cap {
+        if sealed_len(max_file) > cap {
             return Err(ServerError::Config(format!(
                 "COMVOIP_MAX_FILE_MB ({max_file_mb}) is larger than COMVOIP_MEDIA_MAX_GB ({cap_gb}) allows; \
                  lower the first or raise the second"
@@ -163,56 +178,97 @@ impl Media {
         self.dir.join(format!("{}.part", hex(id)))
     }
 
-    /// Starts an upload: checks the member may attach files in the channel,
-    /// the size, the cap, the member's unattached uploads and allowance.
+    /// Charges `amount` bytes to `member`'s upload allowance, if it holds
+    /// them.
+    pub(crate) fn charge(&self, member: &PublicKey, amount: f64) -> bool {
+        self.allowance
+            .take_amount(member, std::time::Instant::now(), amount)
+            .is_ok()
+    }
+
+    /// Starts an upload: checks the member may attach files in the channel
+    /// (a sealed one: its tokens pay for its size), the size, the cap, and
+    /// a signed-in member's unattached uploads and allowance.
     pub async fn create(
         &self,
         delivery: &crate::delivery::Delivery,
         community: &CommunityService,
-        session: &Session,
+        who: Uploader<'_>,
         c: &pb::CreateUpload,
         now: u64,
     ) -> Result<pb::UploadReady, Failure> {
         if c.read_hash.len() != 32 || c.size == 0 {
             return Err(ApiError::malformed().into());
         }
-        let may = delivery.may_send(community, session, c.channel, now).await
-            && community
-                .channel_permissions(&session.identity, c.channel, now)
-                .await
-                .contains(Permissions::ATTACH_FILES);
-        if !may {
-            return Err(ApiError::not_permitted().into());
-        }
+        let paid = match who {
+            Uploader::Signed(session) => {
+                let may = c.payment.is_none()
+                    && delivery.may_send(community, session, c.channel, now).await
+                    && community
+                        .channel_permissions(&session.identity, c.channel, now)
+                        .await
+                        .contains(Permissions::ATTACH_FILES);
+                if !may {
+                    return Err(ApiError::not_permitted().into());
+                }
+                None
+            }
+            Uploader::Sealed(tokens) => {
+                if community.space() != 0 {
+                    return Err(ApiError::malformed().into());
+                }
+                if c.size > self.max_sealed {
+                    return Err(self.too_large().into());
+                }
+                Some(
+                    crate::sealed::check(
+                        tokens,
+                        community,
+                        c.payment.as_ref(),
+                        comvoip_core::tokens::Class::Upload,
+                        0,
+                        comvoip_core::tokens::tokens_for_upload(c.size),
+                        now,
+                    )
+                    .await?,
+                )
+            }
+        };
         if c.size > self.max_sealed {
-            return Err(ApiError::new(
-                ErrorCode::TooLarge,
-                format!("Files can be up to {} MB here.", self.max_file_mb),
-            )
-            .into());
+            return Err(self.too_large().into());
         }
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
             .fetch_one(&mut *tx)
             .await
             .map_err(ServerError::from)?;
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM blobs
-             WHERE uploader = $1 AND attached_at IS NULL AND NOT removed AND NOT doomed
-               AND (complete OR token_expires > $2)",
-        )
-        .bind(session.identity.as_bytes().as_slice())
-        .bind(i(now))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(ServerError::from)?;
-        if waiting >= MAX_UNATTACHED {
-            return Err(ApiError::new(
-                ErrorCode::RateLimited,
-                "Send or remove the files you've added first.",
-            )
-            .into());
-        }
+        // A sealed upload was paid for in full; its uploader is its secret.
+        let (uploader, attach_secret) = match who {
+            Uploader::Signed(session) => {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM blobs
+                     WHERE uploader = $1 AND attached_at IS NULL AND NOT removed AND NOT doomed
+                       AND (complete OR token_expires > $2)",
+                )
+                .bind(session.identity.as_bytes().as_slice())
+                .bind(i(now))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(ServerError::from)?;
+                if waiting >= MAX_UNATTACHED {
+                    return Err(ApiError::new(
+                        ErrorCode::RateLimited,
+                        "Send or remove the files you've added first.",
+                    )
+                    .into());
+                }
+                (*session.identity.as_bytes(), Vec::new())
+            }
+            Uploader::Sealed(_) => {
+                let secret: [u8; 32] = crate::random_bytes();
+                (crate::sealed::uploader_of(&secret)?, secret.to_vec())
+            }
+        };
         if (used as u64).saturating_add(c.size) > self.cap {
             tracing::warn!(
                 used,
@@ -221,14 +277,16 @@ impl Media {
             );
             return Err(ApiError::new(ErrorCode::Unavailable, OUT_OF_SPACE).into());
         }
-        self.allowance
-            .take_amount(&session.identity, std::time::Instant::now(), c.size as f64)
-            .map_err(|wait| {
-                ApiError::new(
-                    ErrorCode::RateLimited,
-                    format!("That's a lot to upload at once. Try again in {wait} seconds."),
-                )
-            })?;
+        if let Uploader::Signed(session) = who {
+            self.allowance
+                .take_amount(&session.identity, std::time::Instant::now(), c.size as f64)
+                .map_err(|wait| {
+                    ApiError::new(
+                        ErrorCode::RateLimited,
+                        format!("That's a lot to upload at once. Try again in {wait} seconds."),
+                    )
+                })?;
+        }
         let blob: [u8; 16] = crate::random_bytes();
         let token =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::random_bytes::<32>());
@@ -239,7 +297,7 @@ impl Media {
         .bind(blob.as_slice())
         .bind(i(community.space()))
         .bind(i(c.channel))
-        .bind(session.identity.as_bytes().as_slice())
+        .bind(uploader.as_slice())
         .bind(i(c.size))
         .bind(sha256(token.as_bytes()))
         .bind(i(now + TOKEN_SECONDS))
@@ -253,15 +311,27 @@ impl Media {
             .execute(&mut *tx)
             .await
             .map_err(ServerError::from)?;
+        if let Some(paid) = paid {
+            paid.spend(&mut tx).await?;
+        }
         tx.commit().await.map_err(ServerError::from)?;
         Ok(pb::UploadReady {
             blob: blob.to_vec(),
             token,
+            attach_secret,
         })
     }
 
-    /// Gives up an upload of the asker's own that isn't attached.
-    pub async fn remove(&self, session: &Session, r: &pb::RemoveUpload) -> Result<(), Failure> {
+    fn too_large(&self) -> ApiError {
+        ApiError::new(
+            ErrorCode::TooLarge,
+            format!("Files can be up to {} MB here.", self.max_file_mb),
+        )
+    }
+
+    /// Gives up an upload of `uploader`'s (an identity's key, or a sealed
+    /// upload's [`crate::sealed::uploader_of`]) that isn't attached.
+    pub async fn remove(&self, uploader: &[u8; 32], r: &pb::RemoveUpload) -> Result<(), Failure> {
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         sqlx::query("SELECT bytes FROM media_usage FOR UPDATE")
             .execute(&mut *tx)
@@ -272,7 +342,7 @@ impl Media {
              WHERE id = $1 AND uploader = $2 FOR UPDATE",
         )
         .bind(&r.blob)
-        .bind(session.identity.as_bytes().as_slice())
+        .bind(uploader.as_slice())
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -304,26 +374,29 @@ impl Media {
     }
 
     /// Attaches `blobs` to message `message`, inside the transaction that
-    /// stores it.
+    /// stores it, each only if `uploaders` (in the same order) uploaded it.
     pub async fn attach(
         tx: &mut sqlx::PgConnection,
         space: u64,
         channel: u64,
-        uploader: &PublicKey,
+        uploaders: &[[u8; 32]],
         blobs: &[Vec<u8>],
         message: i64,
         now: u64,
     ) -> Result<(), Failure> {
+        let uploaders: Vec<&[u8]> = uploaders.iter().map(|u| u.as_slice()).collect();
         let attached = sqlx::query(
             "UPDATE blobs SET message = $1, attached_at = $2
-             WHERE id = ANY($3) AND uploader = $4 AND space = $5 AND channel = $6
+             FROM unnest($3::bytea[], $4::bytea[]) AS a(id, uploader)
+             WHERE blobs.id = a.id AND blobs.uploader = a.uploader
+               AND space = $5 AND channel = $6
                AND complete AND attached_at IS NULL AND NOT removed AND NOT doomed
                AND created_at > $7",
         )
         .bind(message)
         .bind(i(now))
         .bind(blobs)
-        .bind(uploader.as_bytes().as_slice())
+        .bind(&uploaders)
         .bind(i(space))
         .bind(i(channel))
         .bind(i(now.saturating_sub(ATTACH_WITHIN_SECONDS)))

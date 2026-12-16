@@ -138,11 +138,15 @@ async fn home(server: &TestServer, person: &Person, name: &str) -> (Client, Stri
 }
 
 /// An item from `sender` to `recipient`, sent at `sent_at`.
+/// Item `id` of `sender`: as the apps' random ids, no two senders'
+/// items share an id.
 fn item_at(sender: &Person, recipient: &Person, id: u8, sent_at: u64, kind: Kind) -> Signed {
+    let mut item_id = [id; 16];
+    item_id[..8].copy_from_slice(&sender.id().as_bytes()[..8]);
     sign_item(
         &sender.identity,
         sender.document(1, vec![]),
-        [id; 16],
+        item_id,
         recipient.id(),
         sent_at,
         kind,
@@ -221,6 +225,13 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
     let path = format!("/v1/inbox/{}", waiting[0].0);
     assert_eq!(http.delete(&path, &bob_token).await.status, 204);
     assert!(http.inbox(&bob_token).await.is_empty());
+    // The server keeps no record of who sent a handled item.
+    let senders: Vec<Vec<u8>> = sqlx::query_scalar("SELECT sender FROM inbox_items")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(senders.len(), 1);
+    assert_ne!(senders[0], alice.id().to_vec());
     // Handled, then retried: not shown again.
     assert_eq!(http.post_item("bob", &retry).await.status, 204);
     assert!(http.inbox(&bob_token).await.is_empty());

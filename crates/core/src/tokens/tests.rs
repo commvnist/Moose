@@ -1,0 +1,106 @@
+use super::*;
+
+fn fetched(key: &TokenKey, info: &[u8], count: usize) -> Vec<Token> {
+    let blinded = Blinded::new(count);
+    let issued = key.issue(info, &blinded.blinded).unwrap();
+    blinded
+        .finish(&key.public(), info, &issued.evaluated, &issued.proof)
+        .unwrap()
+}
+
+#[test]
+fn a_token_spends_only_for_what_it_was_issued_for() {
+    let key = TokenKey::generate();
+    let issued = info(0, Class::Send, 7, 40, 500);
+    let tokens = fetched(&key, &issued, 3);
+    assert_eq!(tokens.len(), 3);
+    for token in &tokens {
+        assert!(key.check(&issued, token));
+    }
+    // Inputs are random: no two tokens are alike.
+    assert_ne!(tokens[0].input, tokens[1].input);
+    // Another channel, class, rights, period or space refuses it.
+    let token = &tokens[0];
+    for other in [
+        info(0, Class::Send, 8, 40, 500),
+        info(0, Class::SendFiles, 7, 40, 500),
+        info(0, Class::Send, 7, 41, 500),
+        info(0, Class::Send, 7, 40, 501),
+        info(1, Class::Send, 7, 40, 500),
+    ] {
+        assert!(!key.check(&other, token));
+    }
+    // So does another server's key, and a changed output.
+    assert!(!TokenKey::generate().check(&issued, token));
+    let mut forged = token.clone();
+    forged.output[0] ^= 1;
+    assert!(!key.check(&issued, &forged));
+}
+
+#[test]
+fn a_stored_key_issues_what_the_original_checks() {
+    let key = TokenKey::generate();
+    let again = TokenKey::from_secret(&key.secret()).unwrap();
+    assert_eq!(again.public(), key.public());
+    let issued = info(0, Class::Upload, 0, 1, 2);
+    let token = &fetched(&again, &issued, 1)[0];
+    assert!(key.check(&issued, token));
+    assert!(TokenKey::from_secret(&[0u8; 7]).is_err());
+}
+
+#[test]
+fn an_answer_under_another_key_or_info_than_published_is_refused() {
+    let key = TokenKey::generate();
+    let published = TokenKey::generate().public();
+    let issued = info(0, Class::Send, 7, 40, 500);
+    let blinded = Blinded::new(2);
+    let answer = key.issue(&issued, &blinded.blinded).unwrap();
+    assert_eq!(
+        blinded.finish(&published, &issued, &answer.evaluated, &answer.proof),
+        Err(TokenError::BadProof)
+    );
+    // Evaluated for a narrower info than the member asked for (a tagging
+    // server): the proof fails too.
+    let blinded = Blinded::new(2);
+    let answer = key
+        .issue(&info(0, Class::Send, 7, 39, 500), &blinded.blinded)
+        .unwrap();
+    assert_eq!(
+        blinded.finish(&key.public(), &issued, &answer.evaluated, &answer.proof),
+        Err(TokenError::BadProof)
+    );
+    // Too few answers.
+    let blinded = Blinded::new(2);
+    let answer = key.issue(&issued, &blinded.blinded).unwrap();
+    assert_eq!(
+        blinded.finish(
+            &key.public(),
+            &issued,
+            &answer.evaluated[..1],
+            &answer.proof
+        ),
+        Err(TokenError::Malformed)
+    );
+}
+
+#[test]
+fn batches_are_bounded_and_counted_by_size() {
+    let key = TokenKey::generate();
+    let issued = info(0, Class::Send, 7, 40, 500);
+    assert!(key.issue(&issued, &[]).is_err());
+    assert!(
+        key.issue(&issued, &Blinded::new(MAX_BATCH + 1).blinded)
+            .is_err()
+    );
+    assert!(key.issue(&issued, &[vec![1; 32]]).is_err());
+    assert_eq!(tokens_for_message(0), 1);
+    assert_eq!(tokens_for_message(4096), 1);
+    assert_eq!(tokens_for_message(4097), 2);
+    assert_eq!(tokens_for_message(65536), 16);
+    assert_eq!(tokens_for_upload(1), 1);
+    assert_eq!(tokens_for_upload(3 << 20), 3);
+    assert!(period_open(10, 10 * 3600 + 5));
+    assert!(period_open(9, 10 * 3600 + 5));
+    assert!(!period_open(8, 10 * 3600 + 5));
+    assert!(!period_open(11, 10 * 3600 + 5));
+}

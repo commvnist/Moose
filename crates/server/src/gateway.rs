@@ -342,7 +342,9 @@ pub async fn upgrade(
             .into_response();
     };
     let Some(allowance) = app.allowances.of(&peer) else {
-        tracing::error!(%peer, "gateway connection has no read allowance: serve the router with comvoip_server::serve");
+        tracing::error!(
+            "gateway connection has no read allowance: serve the router with comvoip_server::serve"
+        );
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     // From here, before the socket is handed over, so bytes sent right
@@ -356,7 +358,7 @@ pub async fn upgrade(
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
             if let Err(reason) = run(app, socket, ip, unsigned).await {
-                tracing::debug!(%ip, reason, "gateway connection closed");
+                tracing::debug!(reason, "gateway connection closed");
             }
         })
 }
@@ -718,7 +720,9 @@ async fn run(
     let Unsigned { place, allowance } = unsigned;
     drop(place);
     allowance.lift();
-    if let Err(e) = app.community.seen(&session.identity, ip).await {
+    if app.config.network_bans
+        && let Err(e) = app.community.seen(&session.identity, ip).await
+    {
         tracing::warn!(error = %e, "could not record presence");
     }
     let session_id: [u8; 16] = random_bytes();
@@ -1228,7 +1232,7 @@ async fn handle(
                     &s.claim_token,
                     s.relay.as_ref(),
                     s.key_packages.as_ref(),
-                    ip,
+                    app.config.network_bans.then_some(ip),
                     now_seconds(),
                 )
                 .await;
@@ -1311,11 +1315,23 @@ async fn handle(
         Request::SendMessage(m) => {
             match app
                 .delivery
-                .send(community, session, &m, now_seconds())
+                .send(
+                    community,
+                    crate::delivery::Sender::Signed(session),
+                    &m,
+                    now_seconds(),
+                )
                 .await
             {
                 Ok(accepted) => {
-                    crate::push::after_message(app, community, session, &m, now_seconds()).await;
+                    crate::push::after_message(
+                        app,
+                        community,
+                        Some(&session.identity),
+                        &m,
+                        now_seconds(),
+                    )
+                    .await;
                     to.reply(id, Reply::MessageAccepted(accepted))
                 }
                 Err(f) => to.failure(id, f),
@@ -1328,14 +1344,20 @@ async fn handle(
         Request::CreateUpload(c) => {
             match app
                 .media
-                .create(&app.delivery, community, session, &c, now_seconds())
+                .create(
+                    &app.delivery,
+                    community,
+                    crate::media::Uploader::Signed(session),
+                    &c,
+                    now_seconds(),
+                )
                 .await
             {
                 Ok(ready) => to.reply(id, Reply::UploadReady(ready)),
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::RemoveUpload(r) => match app.media.remove(session, &r).await {
+        Request::RemoveUpload(r) => match app.media.remove(session.identity.as_bytes(), &r).await {
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
@@ -1388,6 +1410,12 @@ async fn handle(
                 .await
             {
                 Ok(keys) => to.reply(id, Reply::ReportKeys(keys)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::GetSendTokens(g) => {
+            match crate::sealed::issue(app, community, session, &g, now_seconds()).await {
+                Ok(tokens) => to.reply(id, Reply::SendTokens(tokens)),
                 Err(f) => to.failure(id, f),
             }
         }

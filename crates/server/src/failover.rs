@@ -1259,7 +1259,18 @@ async fn reached_meanwhile(
     }
     for report in reports {
         let after = report.since.saturating_add(WROTE_AFTER_MARGIN_SECONDS);
-        if wrote_after(app, service, &split.at_fork, &report.member, after).await? {
+        let signed_by = decoded
+            .created_at
+            .saturating_add(WROTE_AFTER_MARGIN_SECONDS);
+        if wrote_after(
+            app,
+            service,
+            &split.at_fork,
+            &report.member,
+            (after, signed_by),
+        )
+        .await?
+        {
             tracing::info!(
                 space = service.space(),
                 since = report.since,
@@ -1379,13 +1390,16 @@ async fn server_reached(
 
 /// Whether `member` of `at_fork`, the state at the split, wrote to the copy
 /// `service` after `after` (Unix seconds): an entry after the split they
-/// signed, or a message from one of their devices.
+/// signed, a message from one of their devices, or one stored sealed, with
+/// no device on record, which may be theirs, until `signed_by` (the
+/// failover's time and the margin): sealed writes after it are other
+/// members' while the old hub hasn't heard of the failover yet.
 async fn wrote_after(
     app: &App,
     service: &CommunityService,
     at_fork: &Community,
     member: &PublicKey,
-    after: u64,
+    (after, signed_by): (u64, u64),
 ) -> Result<bool, ServerError> {
     let space = service.space() as i64;
     let entries: Vec<Vec<u8>> = sqlx::query_scalar(
@@ -1420,11 +1434,13 @@ async fn wrote_after(
         .unwrap_or_default();
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM messages
-         WHERE space = $1 AND sender_device = ANY($2) AND server_time > $3)",
+         WHERE space = $1 AND server_time > $3
+           AND (sender_device = ANY($2) OR (sender_device = '' AND server_time <= $4)))",
     )
     .bind(space)
     .bind(&devices)
     .bind(after as i64)
+    .bind(signed_by as i64)
     .fetch_one(&app.pool)
     .await?)
 }

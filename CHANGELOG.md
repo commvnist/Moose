@@ -39,6 +39,67 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - `comvoipd help` lists the server's commands, and `comvoipd version`
   prints its version.
 
+### Security
+
+- **Servers keep less about people.** By default a server keeps no
+  member's network address: bans hold the banned person and no longer
+  their network, unless the operator sets `COMVOIP_NETWORK_BANS=true`
+  (turning it off deletes the addresses kept before, at the next start).
+  No log line names a client's address, and a deleted inbox item no
+  longer records who sent it.
+- **Servers no longer see what things are called.** Conversation,
+  category, channel and role names, channel topics, nicknames and ban
+  reasons are sealed under a names key that only members hold; the
+  server's log keeps "…" in their place, which apps from before this
+  change show. Every message carries the key, so a member's other
+  devices and new members get it from the first message they open; the
+  devices of whoever made it can always derive it again. A group's invite
+  no longer carries its name: the invited see it once the first message
+  arrives. A community's own name stays visible to its server for now, since its
+  invite page shows it to people who hold no key yet; invite links carry
+  the key from the next release. Communities founded before this change
+  get a key the next time their owner opens them; names written before
+  stay readable to the server.
+- **Member keys, built and off for now.** Apps built with
+  `VITE_COMVOIP_MEMBER_KEYS=1` join a community on a server other than
+  your home under a member key made for it alone, kept with your account
+  so all your devices use it: that server sees the member key and its
+  devices, never your account, name or address. Other members see who you
+  are from a profile your messages carry, sealed under the names key;
+  until your first message they see "Member" and the start of the key.
+  Conversations on that server keep a separate connection under your
+  account. Moving home to such a server works by showing the link there,
+  and changing your keys with your recovery key replaces your member keys
+  too. They are off by default because a community known by a member key
+  can't yet follow a move to another server or be read from a copy: it
+  stays at its old server, saying so, where nothing new shows or can be
+  sent.
+- **Servers don't learn who sent a community message.** Texts in
+  community channels go without signing in, paid for with anonymous
+  tokens the app fetches each hour for every channel it may send in, so
+  the server stores them knowing only that some member who may send there
+  did. Every limit still holds: a kick, ban, timeout or role change makes
+  earlier tokens worthless at once, tokens beyond a few free ones each
+  hour come out of the same hourly allowance as signed-in messages, and
+  pins, texts in slow-mode channels and texts with files still go signed
+  in. Moderators check reports of such messages by opening the message
+  themselves. A server a community failed over from refuses the failover
+  once anyone wrote a sealed message to it between the reporter's report
+  and the failover, since it can't tell who wrote it. Anyone watching the
+  network can still match sends to a device's address; a VPN or Tor hides
+  that.
+- **Message sizes give less away.** Every message is padded to a power
+  of two of at least 512 bytes before it is encrypted, so the server
+  sees only a size bucket (each message now stores at least 512 bytes,
+  which servers count against the hourly message allowance). Apps now also open files padded to a few
+  percent above their size, and servers allow them; apps start padding
+  files in the next release, once every app can read them.
+- **Deploying this release deletes data it no longer keeps.** At its
+  first start the server deletes the network addresses kept for bans and
+  presence (unless `COMVOIP_NETWORK_BANS=true`), and its database update
+  clears the sender of inbox items already deleted. Neither can be
+  brought back: back up first if they may be needed.
+
 ## [0.3.0] - 2026-12-16
 
 ### Changed

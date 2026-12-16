@@ -294,6 +294,14 @@ pub struct MemberProof {
     pub document: String,
     pub signature: String,
     pub time: u64,
+    /// For a member who took part here under a member key (decision record
+    /// 0006): the profile binding the member key to the identity (encoded
+    /// `MemberProfile`), and the member key's own signature on the same
+    /// move proof, both base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_signature: Option<String>,
 }
 
 /// How far a move proof's time may be from this server's clock.
@@ -470,6 +478,10 @@ fn named_invite(code: Option<&str>, hash: Option<&str>) -> Result<Option<Hash>, 
 pub struct InvitePreview {
     pub name: String,
     pub member_count: u32,
+    /// The name sealed under the community's names key, base64url; empty
+    /// when not sealed (`name` is then a placeholder).
+    #[serde(default)]
+    pub sealed_name: String,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -650,7 +662,26 @@ async fn admit_member(
             "This device's clock is more than 5 minutes out. Correct it, then try again.",
         ));
     }
-    let mut known = admitting_member(app, &document.identity_key).await?;
+    let mut known = match admitting_member(app, &document.identity_key).await {
+        Ok(known) => known,
+        // Not a member by its identity: perhaps by a member key the proof
+        // binds to it.
+        Err(refused) if proof.member_profile.is_some() => {
+            // Refused as the identity is unless the proof shows the key.
+            let Some(member_key) = shown_member_key(app, proof, &document, name) else {
+                return Err(refused);
+            };
+            // Then admitted as an identity would be: by this server's
+            // community while it is the hub, else by one hosted here, as
+            // its operator allows; a refusal says why.
+            admitting_member(app, &member_key).await?;
+            let known = KnownIdentity::first_seen(&signed).map_err(|_| Failure::malformed())?;
+            return Ok(Admitted::Member {
+                known: Box::new(known),
+            });
+        }
+        Err(refused) => return Err(refused),
+    };
     match known.offer_document(&signed) {
         Ok(_) | Err(IdentityError::StaleVersion) | Err(IdentityError::VersionConflict) => {}
         // Rotated away, another recovery key, or disputed: the log's member
@@ -660,6 +691,35 @@ async fn admit_member(
     Ok(Admitted::Member {
         known: Box::new(known),
     })
+}
+
+/// The member key `proof` shows `document`'s identity holds: its profile
+/// binds the key to that identity, and the key signed the same move proof
+/// for `name` here. Showing the link to this server is what becoming its
+/// home does anyway. None where any of it is missing or doesn't hold.
+fn shown_member_key(
+    app: &App,
+    proof: &MemberProof,
+    document: &comvoip_core::identity::Document,
+    name: &str,
+) -> Option<PublicKey> {
+    let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
+        return None;
+    };
+    let (member_key, behind) =
+        comvoip_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
+    if behind.identity_key != document.identity_key {
+        return None;
+    }
+    comvoip_core::account::verify_move_proof(
+        &member_key,
+        &decode_b64(signature).ok()?,
+        &app.config.domain,
+        name,
+        proof.time,
+    )
+    .ok()?;
+    Some(member_key)
 }
 
 /// The communities other than its own whose hub this server is: it shows
@@ -1610,6 +1670,7 @@ pub async fn invite_preview(
         Ok(p) => Ok(Json(InvitePreview {
             name: p.name,
             member_count: p.member_count,
+            sealed_name: B64.encode(&p.sealed_name),
         })),
         Err(error) => Err(Failure {
             status: StatusCode::FORBIDDEN,

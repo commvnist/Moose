@@ -72,6 +72,8 @@ async fn conversation(a: &TestServer) -> (u64, Person, Client) {
         None,
         now(),
         Change::Found(pb::Found {
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
             name: "Chat".into(),
             owner_document: Some(alice.document_at("alice@a.example", 1)),
             kind: pb::SpaceKind::Group.into(),
@@ -749,6 +751,38 @@ fn member_admission(member: &Person, domain: &str, name: &str) -> serde_json::Va
     }})
 }
 
+/// A home move's admission to `domain` for `person`, a member there only
+/// by the member key `key`: the move proof with the profile binding the
+/// key to `person`, and the key's signature on the same proof.
+fn member_key_admission(
+    person: &Person,
+    key: &Person,
+    domain: &str,
+    name: &str,
+) -> serde_json::Value {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let current = person.document(1, vec![]);
+    let profile = comvoip_core::member::profile(&person.identity, &current, &key.id());
+    let mut admission = member_admission(person, domain, name);
+    let signature = comvoip_core::account::sign_move_proof(
+        &key.identity,
+        &host(domain),
+        name,
+        admission["member_proof"]["time"].as_u64().unwrap(),
+    );
+    let proof = admission["member_proof"].as_object_mut().unwrap();
+    proof.insert(
+        "member_profile".into(),
+        serde_json::json!(b64.encode(profile)),
+    );
+    proof.insert(
+        "member_signature".into(),
+        serde_json::json!(b64.encode(signature)),
+    );
+    admission
+}
+
 fn create_webhook(channel: u64, token: &[u8]) -> Change {
     use sha2::Digest;
     Change::CreateWebhook(pb::CreateWebhook {
@@ -806,6 +840,18 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
     let (status, body) =
         start_account(&all[0], "alice", member_admission(&alice, A, "alice")).await;
     assert_eq!(status, 200, "{body}");
+    // Bob is a member under a member key only.
+    let bob = Person::new();
+    let bob_key = Person::new();
+    let entry = client
+        .entry(&owner.identity, invite_for(b"bob's", &bob_key))
+        .await;
+    client.submit(entry).await.unwrap();
+    let (mut at_a_bob, _) = Client::login(&all[0], &bob_key).await;
+    let entry = at_a_bob
+        .entry(&bob_key.identity, join(&bob_key, b"bob's"))
+        .await;
+    at_a_bob.submit(entry).await.unwrap();
 
     let entry = client.entry(&owner.identity, community_copies(&[B])).await;
     client.submit(entry).await.unwrap();
@@ -889,6 +935,7 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
     for (name, admission) in [
         ("carol", invite_admission(b"old")),
         ("alice", member_admission(&alice, A, "alice")),
+        ("bob", member_key_admission(&bob, &bob_key, A, "bob")),
     ] {
         let (status, body) = start_account(a, name, admission).await;
         assert_eq!(
@@ -933,6 +980,9 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
     assert_eq!(status, 200, "{body}");
     let (status, body) = start_account(b, "alice", member_admission(&alice, B, "alice")).await;
     assert_eq!(status, 200, "{body}");
+    let (status, body) =
+        start_account(b, "bob", member_key_admission(&bob, &bob_key, B, "bob")).await;
+    assert_eq!(status, 200, "{body}");
     let (mut at_b_carol, _) = Client::login(b, &carol).await;
     at_b_carol.open_space(copy).await.unwrap();
     let head = at_b_carol.head().await;
@@ -964,6 +1014,7 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
     for (name, admission) in [
         ("dave", invite_admission(b"new")),
         ("alice", member_admission(&alice, B, "alice")),
+        ("bob", member_key_admission(&bob, &bob_key, B, "bob")),
     ] {
         let (status, body) = start_account(&b, name, admission).await;
         assert_eq!(
@@ -971,6 +1022,16 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
             (403, Some("NOT_PERMITTED")),
             "{body}"
         );
+        // A member, by identity or member key, is told why.
+        if name != "dave" {
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("makes no accounts for communities that moved to it"),
+                "{body}"
+            );
+        }
     }
 
     // A founding server whose community moved hosts no conversation for
@@ -993,6 +1054,8 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
             name: "Chat".into(),
             owner_document: Some(document.clone()),
             kind: pb::SpaceKind::Group.into(),
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
         }),
     );
     let root = entry_hash(&found).to_vec();

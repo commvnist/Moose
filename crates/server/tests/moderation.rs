@@ -20,6 +20,8 @@ impl Client {
         send_id: Vec<u8>,
     ) -> Result<pb::MessageAccepted, pb::Error> {
         let request = Request::SendMessage(pb::SendMessage {
+            payment: None,
+            attach_secrets: vec![],
             channel,
             epoch,
             envelope,
