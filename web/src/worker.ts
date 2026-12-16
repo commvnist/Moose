@@ -1336,9 +1336,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.member) void wake(c.host, c, false);
         askForCopies(c);
         backToHub(c);
-        // The account's own work at home, done once, on its own sign-in.
-        if (!c.member && c.host === saved?.home) relayAll();
-        if (!c.member && c.host === saved?.home) {
+        // The account's work at home. A member key's connection reaching
+        // another community there doesn't start it; the home's own
+        // connection does, even one signed in with a member key (after a
+        // move home to a community known by one, there may be no other).
+        if (c.via === null && c.host === saved?.home) relayAll();
+        if (c.via === null && c.host === saved?.home) {
           void syncInbox();
           void startDms();
         }
