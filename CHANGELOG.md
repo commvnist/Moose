@@ -104,13 +104,18 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   that opens only its own sender's messages is kept beside the others,
   never in their place, and only one such key per member is kept; once
   another member's message confirms a key, only confirmed keys are passed
-  on. A key stays unconfirmed when the app restarts, when a channel moves
-  between groups and when your account's keys change. Keys your device
+  on. A member running a modified app can still make a wrong key look
+  confirmed by sealing another member's signed message again under it;
+  a follow-up closes that. A key stays unconfirmed when the app
+  restarts, when a channel moves between groups and when your account's
+  keys change. Keys your device
   already held from an earlier version are checked the same way: until
   messages from two members open with one, a message that fails makes your
-  device ask again. When the keys you were sent fail, your device asks
-  again, and another member answers, never the ones whose keys failed, so
-  a member who answers first can't keep the right keys out.
+  device ask again, and going back to version 0.4.0 still keeps them.
+  When the keys you were sent fail, your device asks again, and another
+  member answers, never the ones whose keys failed, so a member who
+  answers first can't keep the right keys out, even with an app changed to
+  claim every request first: up to two other members then answer anyway.
 - **A message sent again after a reload is still shown once.** A server
   that sent a message you had already read again under another id could
   make it appear twice once the app had reloaded. The app now remembers

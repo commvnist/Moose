@@ -4296,6 +4296,9 @@ fn a_request_asked_again_after_keys_fail_is_answered_by_another_reader_only() {
             .answer_keyring(&n.owner_group, &at_owner, &n.readers, head)
             .is_ok()
     );
+    // Carol may claim it anyway; the owner, the one reader it doesn't
+    // name, answers it all the same.
+    assert!(n.owner.answers_claimed_request(&at_owner, &n.readers));
 }
 
 #[test]

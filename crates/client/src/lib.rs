@@ -650,10 +650,13 @@ enum Pending {
         channel: Id,
         page: u8,
     },
-    /// Claiming a keyring request this device can answer with `answer`.
+    /// Claiming a keyring request this device can answer with `answer`;
+    /// `unclaimed`: answered even if another device holds the claim
+    /// ([`Device::answers_claimed_request`]).
     KeyringClaim {
         channel: Id,
         answer: pb::Content,
+        unclaimed: bool,
     },
     CallPublish {
         channel: Id,
@@ -1891,15 +1894,21 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        // The first confirmed key of each epoch, which a version that
-        // knows no other kind reads too, and every other key.
+        // Each epoch's first confirmed key, else its first unchecked key,
+        // in epoch_keys, the only keys a version that knows no other kind
+        // reads; every key but a confirmed one written there in more_keys,
+        // so an unchecked key stays unchecked here.
         let keys = |keys: &[HeldKey]| -> (Vec<pb::EpochKey>, Vec<pb::HeldKey>) {
             let mut first = BTreeMap::new();
+            for k in keys.iter().filter(|k| k.is_confirmed()) {
+                first.entry(k.epoch).or_insert(k.key);
+            }
+            for k in keys.iter().filter(|k| k.unchecked) {
+                first.entry(k.epoch).or_insert(k.key);
+            }
             let mut more = Vec::new();
             for k in keys {
-                if k.is_confirmed() && !first.contains_key(&k.epoch) {
-                    first.insert(k.epoch, k.key);
-                } else {
+                if !(k.is_confirmed() && first.get(&k.epoch) == Some(&k.key)) {
                     more.push(pb::HeldKey {
                         epoch: k.epoch,
                         key: k.key.to_vec(),
@@ -2169,18 +2178,24 @@ impl Engine {
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
         // Kept keys as `snapshot` splits them: each epoch's first confirmed
-        // key, and every other. A state saved before keys recorded who
-        // vouched for them (`checked` false) may hold a key a member's
-        // keyring offered as its first: unchecked.
+        // key, else its first unchecked key, which more_keys lists too (read
+        // as listed there), and every other. A state saved before keys
+        // recorded who vouched for them (`checked` false) may hold a key a
+        // member's keyring offered as its first: unchecked.
         let held_keys = |first: Vec<pb::EpochKey>, more: Vec<pb::HeldKey>, checked: bool| {
-            let first = first.into_iter().map(|k| {
-                let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
-                Ok(if checked {
-                    HeldKey::confirmed(k.epoch, key)
-                } else {
-                    HeldKey::unchecked(k.epoch, key)
-                })
-            });
+            let listed: BTreeSet<(u64, Vec<u8>)> =
+                more.iter().map(|k| (k.epoch, k.key.clone())).collect();
+            let first = first
+                .into_iter()
+                .filter(move |k| !listed.contains(&(k.epoch, k.key.clone())))
+                .map(|k| {
+                    let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
+                    Ok(if checked {
+                        HeldKey::confirmed(k.epoch, key)
+                    } else {
+                        HeldKey::unchecked(k.epoch, key)
+                    })
+                });
             let more = more.into_iter().map(|k| {
                 Ok(HeldKey {
                     epoch: k.epoch,
@@ -3789,7 +3804,12 @@ impl Engine {
                     }
                 }
             }
-            (Pending::KeyringClaim { channel, answer }, Reply::Ok(_)) => {
+            (
+                Pending::KeyringClaim {
+                    channel, answer, ..
+                },
+                Reply::Ok(_),
+            ) => {
                 let ch = self.channels.entry(channel).or_default();
                 ch.outbox.push_back(Outgoing::Control(answer));
                 self.sync_channel(channel);
@@ -3975,8 +3995,19 @@ impl Engine {
             // log's entries; a refused push loses nothing.
             Pending::PublishIdentity => {}
             // Another reader answers it (ALREADY_DONE), or the request is
-            // gone: nothing for this device to do.
-            Pending::KeyringClaim { .. } => {}
+            // gone: nothing for this device to do, unless the request was
+            // asked again and the claim may be held by a member it names.
+            Pending::KeyringClaim {
+                channel,
+                answer,
+                unclaimed,
+            } => {
+                if unclaimed && code == ErrorCode::AlreadyDone {
+                    let ch = self.channels.entry(channel).or_default();
+                    ch.outbox.push_back(Outgoing::Control(answer));
+                    self.sync_channel(channel);
+                }
+            }
             Pending::Claim { slot, device } => self.claimed(slot, device, None)?,
             p @ (Pending::CallPublish { .. }
             | Pending::CallToken { .. }
@@ -6553,8 +6584,9 @@ impl Engine {
     }
 
     /// A keyring request from another device, which this device answers
-    /// if it may, claiming it first so one reader answers, or the answer
-    /// to one of this device's own requests.
+    /// if it may, claiming it first so one reader answers (a request asked
+    /// again, also a few more: [`Device::answers_claimed_request`]), or the
+    /// answer to one of this device's own requests.
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
@@ -6575,8 +6607,13 @@ impl Engine {
                 // asks again later.
                 if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
                     ch.keyring_claimed.insert(id);
+                    let unclaimed = self.device.answers_claimed_request(opened, &readers);
                     self.request(
-                        Pending::KeyringClaim { channel, answer },
+                        Pending::KeyringClaim {
+                            channel,
+                            answer,
+                            unclaimed,
+                        },
                         Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
                             channel,
                             message_id: id,
@@ -7915,6 +7952,28 @@ mod tests {
         let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         assert_eq!(
             restored.epoch_keys(),
+            BTreeMap::from([(3, vec![HeldKey::unchecked(4, [7; 32])])])
+        );
+    }
+
+    #[test]
+    fn an_unchecked_key_stays_where_an_earlier_version_reads_it() {
+        let mut e = engine();
+        e.inherit_keys(BTreeMap::from([(3, vec![HeldKey::confirmed(4, [7; 32])])]));
+        // Saved by an earlier version, which reads only epoch_keys.
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        for g in &mut state.groups {
+            g.keys_checked = false;
+        }
+        let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        let state = pb::ClientState::decode(restored.snapshot().as_slice()).unwrap();
+        let g = state.groups.iter().find(|g| g.channel == 3).unwrap();
+        let epochs: Vec<u64> = g.epoch_keys.iter().map(|k| k.epoch).collect();
+        assert_eq!(epochs, [4]);
+        // Read back as itself, not as a confirmed key beside it.
+        let again = Engine::restore(&restored.snapshot(), "chat.example").unwrap();
+        assert_eq!(
+            again.epoch_keys(),
             BTreeMap::from([(3, vec![HeldKey::unchecked(4, [7; 32])])])
         );
     }

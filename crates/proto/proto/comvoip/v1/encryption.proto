@@ -241,7 +241,11 @@ message KeyringRequest {
   // Asked again after a keyring's keys failed to open history: the
   // identity keys of the members whose keyrings offered the keys that
   // failed. Their devices neither claim nor answer it, so another reader
-  // claims and answers it, as any request.
+  // claims and answers it, as any request. The server can't see these
+  // names, so a named member's modified client may claim it first: a
+  // reader whose claim is refused answers it anyway if it ranks among the
+  // first two reader devices not named, by SHA-256(seal_key || device
+  // key).
   repeated bytes not_from = 91;
 }
 

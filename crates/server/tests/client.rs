@@ -8135,7 +8135,33 @@ async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_
 }
 
 #[tokio::test]
-async fn a_request_asked_again_after_keys_fail_is_answered_once_by_another_reader() {
+async fn a_reader_that_claims_every_request_first_does_not_keep_out_the_right_key() {
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
+    owner_peer.send(general, "old").await;
+    let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
+    let wrong = vec![comvoip_core::encryption::HeldKey::confirmed(
+        old_epoch, [7; 32],
+    )];
+    let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
+
+    // Carol's client claims every request first, also those that name
+    // her, which only she can tell: the owner's device finds each one
+    // claimed, and answers the one asked again anyway.
+    owner_peer.double.refuse_keyring_claims = usize::MAX;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut carol_peer, async {
+            bob_peer.ready(general).await;
+            bob_peer.text(general, "old").await;
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_request_asked_again_after_keys_fail_is_answered_by_two_other_readers_at_most() {
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     owner_peer.send(general, "old").await;
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
@@ -8144,35 +8170,42 @@ async fn a_request_asked_again_after_keys_fail_is_answered_once_by_another_reade
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
     let right = owner_peer.engine.epoch_keys().remove(&general).unwrap();
-    let mut dave_peer = reader_holding(&server, &mut owner_peer, general, right).await;
+    let mut dave_peer = reader_holding(&server, &mut owner_peer, general, right.clone()).await;
+    let mut eve_peer = reader_holding(&server, &mut owner_peer, general, right).await;
 
-    // Carol claims Bob's request and sends her key; Bob asks again, and of
-    // the owner and Dave, who both hold the right key, one answers.
-    owner_peer.double.refuse_keyring_claims = 1;
-    dave_peer.double.refuse_keyring_claims = 1;
-    let sent = |peers: [&Peer; 3]| peers.map(|p| p.double.sent_control);
-    let before = sent([&owner_peer, &carol_peer, &dave_peer]);
+    // Carol claims Bob's request and sends her key; Bob asks again, naming
+    // her. Every other claim is refused, as when a member it names claims
+    // it first: of the owner, Dave and Eve, who all hold the right key, two
+    // answer it anyway, not all three.
+    for peer in [&mut owner_peer, &mut dave_peer, &mut eve_peer] {
+        peer.double.refuse_keyring_claims = usize::MAX;
+    }
+    let sent = |peers: [&Peer; 4]| peers.map(|p| p.double.sent_control);
+    let before = sent([&owner_peer, &carol_peer, &dave_peer, &eve_peer]);
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(
         &mut owner_peer,
         alongside(
             &mut carol_peer,
-            alongside(&mut dave_peer, async {
-                bob_peer.ready(general).await;
-                bob_peer.text(general, "old").await;
-                bob_peer.run_for(Duration::from_secs(3)).await;
-            }),
+            alongside(
+                &mut dave_peer,
+                alongside(&mut eve_peer, async {
+                    bob_peer.ready(general).await;
+                    bob_peer.text(general, "old").await;
+                    bob_peer.run_for(Duration::from_secs(3)).await;
+                }),
+            ),
         ),
     )
     .await;
-    let after = sent([&owner_peer, &carol_peer, &dave_peer]);
-    let answers: Vec<usize> = (0..3).map(|i| after[i] - before[i]).collect();
+    let after = sent([&owner_peer, &carol_peer, &dave_peer, &eve_peer]);
+    let answers: Vec<usize> = (0..4).map(|i| after[i] - before[i]).collect();
     assert_eq!(answers[1], 1, "Carol answers only the first request");
     assert_eq!(
-        answers[0] + answers[2],
-        1,
-        "one reader answers the request asked again"
+        answers[0] + answers[2] + answers[3],
+        2,
+        "two readers answer the request asked again"
     );
 }
 
