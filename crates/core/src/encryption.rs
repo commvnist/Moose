@@ -1572,7 +1572,8 @@ enum KeyUsed {
 }
 
 /// The most keys held for one epoch, and offered by one sender for one
-/// epoch: the right key, and a few that members vouched for.
+/// epoch: the right key, and a few that members vouched for, at most one
+/// unconfirmed key per member.
 const MAX_HELD: usize = 4;
 
 /// The most keys held as candidates for one epoch: a newcomer's request
@@ -1655,7 +1656,10 @@ impl Carried {
     }
 
     /// A message of `epoch` signed by `signer` opened with key `used`. A
-    /// candidate is held from then on, and a held key is confirmed once a
+    /// candidate is held from then on (unconfirmed, only while the member
+    /// who offered it holds no other unconfirmed key for the epoch; when
+    /// [`MAX_HELD`] are held, only if this message confirms it, in an
+    /// unconfirmed key's place), and a held key is confirmed once a
     /// message signed by anyone but who vouched for it opens, but only by
     /// a message stored at the epoch its envelope names
     /// (`in_its_epoch`): one a member sends later naming an old epoch
@@ -1667,14 +1671,31 @@ impl Carried {
         let index = match used {
             KeyUsed::Held(index) => index,
             KeyUsed::Candidate(index) => {
-                let full = self.keys.get(&epoch).is_some_and(|h| h.len() >= MAX_HELD);
-                let Some(candidates) = self.candidates.get_mut(&epoch) else {
+                let Some(from) = self
+                    .candidates
+                    .get(&epoch)
+                    .and_then(|c| c.get(index))
+                    .map(|c| c.from)
+                else {
                     return;
                 };
-                if full || index >= candidates.len() {
-                    // Still tried, as a candidate.
-                    return;
+                let held = self.keys.get(&epoch).map(Vec::as_slice).unwrap_or_default();
+                let full = held.len() >= MAX_HELD;
+                if from == *signer {
+                    // Held unconfirmed: at most one such key per member, so
+                    // keys one member vouches for never crowd out another's.
+                    if full || held.iter().any(|h| h.vouched_by == [from]) {
+                        // Still tried, as a candidate.
+                        return;
+                    }
+                } else if full {
+                    // Confirmed at once: takes an unconfirmed key's place.
+                    let Some(last) = held.iter().rposition(|h| !h.is_confirmed()) else {
+                        return;
+                    };
+                    self.keys.get_mut(&epoch).expect("full").remove(last);
                 }
+                let candidates = self.candidates.get_mut(&epoch).expect("looked up above");
                 let candidate = candidates.remove(index);
                 if candidates.is_empty() {
                     self.candidates.remove(&epoch);

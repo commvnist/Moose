@@ -4128,3 +4128,99 @@ fn time_opening_1000_texts_from_one_sender() {
         );
     }
 }
+
+#[test]
+fn keys_one_member_planted_hold_one_place_and_never_keep_the_right_key_unheld() {
+    // Carol seals four texts under four wrong keys while the epoch is
+    // current, then answers Bob's request with those four keys.
+    let wrongs = [[7u8; 32], [8; 32], [9; 32], [10; 32]];
+    let (mut n, sealed) = Newcomers::new(|carol, group| {
+        let epoch = group.channel_epoch(group.name()).unwrap();
+        let mut v: Vec<Vec<u8>> = wrongs
+            .iter()
+            .map(|k| sealed_under(carol, group.name(), epoch, *k, "planted"))
+            .collect();
+        v.push(carol.seal(group, text("carol then"), None, 2).unwrap());
+        v
+    });
+    let carol_then = sealed.last().unwrap().clone();
+    let old_epoch = n.old_epoch;
+    let (secret, ask, request) = n.bob_asks();
+    let forged = forged_keyring(
+        &n.bob_person,
+        &ask,
+        wrongs
+            .iter()
+            .map(|k| pb::EpochKey {
+                epoch: old_epoch,
+                key: k.to_vec(),
+            })
+            .collect(),
+    );
+    let forged = n
+        .bob_group
+        .open(&n.carol.seal(&n.carol_group, forged, None, 3).unwrap())
+        .unwrap();
+    n.bob
+        .accept_keyring(&mut n.bob_group, &secret, &forged, &n.readers)
+        .unwrap();
+    n.owner_answers(&secret, &request);
+    // Bob reads newest first: Carol's four planted texts, then the rest.
+    for p in &sealed[..4] {
+        n.bob_group.open_history(p, old_epoch).unwrap();
+    }
+    assert_eq!(
+        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
+    assert_eq!(
+        body(&n.bob_group.open_history(&carol_then, old_epoch).unwrap()),
+        "carol then"
+    );
+    let right = n.owner_group.epoch_keys()[&old_epoch];
+    let held = held_keys(&n.bob_group, old_epoch);
+    assert!(held.contains(&right), "right key not held: {held:?}");
+    assert_eq!(
+        held.iter().filter(|k| wrongs.contains(k)).count(),
+        1,
+        "one place for Carol's keys"
+    );
+    assert!(
+        n.bob_group
+            .holds_confirmed_key(n.bob_group.name(), old_epoch)
+    );
+    assert_eq!(n.keys_bob_serves(old_epoch), vec![right]);
+    n.dave_asks_bob(10);
+    assert_eq!(
+        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
+}
+
+#[test]
+fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_epoch() {
+    // Four members each have a key of their own held for epoch 5, as
+    // keys only they vouch for; a fifth offers the right one.
+    let members: Vec<PublicKey> = (0..5).map(|_| SigningKey::generate().public()).collect();
+    let mut carried = Carried {
+        channel_start: 0,
+        group_start: 0,
+        keys: BTreeMap::new(),
+        candidates: BTreeMap::new(),
+    };
+    for (i, m) in members[..4].iter().enumerate() {
+        carried.keep_more(5, [i as u8; 32], vec![*m]);
+    }
+    assert!(carried.offer(5, members[4], [9; 32]));
+    // Its own text opening with it proves nothing: still a candidate.
+    carried.opened_with(5, KeyUsed::Candidate(0), &members[4], true);
+    assert_eq!(carried.keys[&5].len(), MAX_HELD);
+    assert!(!carried.keys[&5].iter().any(|h| *h.key == [9; 32]));
+    // Another member's text opening with it confirms it, in a place an
+    // unconfirmed key held.
+    carried.opened_with(5, KeyUsed::Candidate(0), &members[0], true);
+    let held = &carried.keys[&5];
+    assert_eq!(held.len(), MAX_HELD);
+    assert_eq!(*held[0].key, [9; 32]);
+    assert!(held[0].is_confirmed());
+}

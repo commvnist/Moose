@@ -24,7 +24,7 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   newcomer. Every answer's keys are now tried, and a key is kept only once
   it opens a message the server stored while that key was in use. A key
   that opens only its own sender's messages is kept beside the others,
-  never in their place; once another member's message confirms a key,
+  never in their place, and only one such key per member is kept; once another member's message confirms a key,
   only confirmed keys are passed on. When the keys you were sent fail,
   your device asks again, and every member who holds them answers, so a
   member who answers first can't keep the right keys out.
