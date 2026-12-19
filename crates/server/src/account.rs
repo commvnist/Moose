@@ -1017,7 +1017,7 @@ async fn create_account(
         // account is then refused: the gateway stores the documents of
         // everyone who signs in. A move's is stored below, only once its
         // checks pass, since it names this server as the identity's home.
-        accept_document(&app.pool, &signed, None).await?;
+        accept_document(&app.pool, &app.events, &signed, None).await?;
     }
     let mut tx = app.pool.begin().await?;
     // One account creation at a time, so the counts below cannot race.
@@ -2053,6 +2053,14 @@ pub async fn identity_put(
             .await?;
     }
     tx.commit().await?;
+    app.events.devices_revoked(
+        document.identity_key,
+        document
+            .revoked
+            .difference(&current.revoked)
+            .copied()
+            .collect(),
+    );
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

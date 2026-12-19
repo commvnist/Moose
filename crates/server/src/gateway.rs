@@ -767,8 +767,12 @@ async fn run(
         Some(d) => app.community.member_identity(&d.identity_key).await,
         None => None,
     };
+    // Before the device is checked, so a removal stored from then on
+    // closes this connection.
+    let mut revocations = app.events.revocations();
     let session = match identity::login(
         &app.pool,
+        &app.events,
         &app.config.domain.to_string(),
         &nonce,
         &auth,
@@ -1020,6 +1024,23 @@ async fn run(
                     Err(broadcast::error::RecvError::Closed) => return Err("server stopping"),
                 }
             }
+            // This device was removed from its identity: it signs in no
+            // more, so it acts no more on the connection it has open.
+            revoked = revocations.recv() => {
+                let removed = match revoked {
+                    Ok(revoked) => revoked.names(&session.identity, &session.device),
+                    Err(broadcast::error::RecvError::Lagged(_)) => !still_listed(&app, &session).await,
+                    Err(broadcast::error::RecvError::Closed) => return Err("server stopping"),
+                };
+                if removed {
+                    let close = axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::POLICY,
+                        reason: "This device was removed from your account.".into(),
+                    };
+                    let _ = tx.send(WsMessage::Close(Some(close))).await;
+                    return Err("device removed");
+                }
+            }
             // Events from other processes were lost: the client reconnects
             // and catches up, as when it falls behind.
             _ = resets.changed() => {
@@ -1039,6 +1060,21 @@ async fn run(
                 let _ = tx.send(WsMessage::Close(None)).await;
                 return Err("idle");
             }
+        }
+    }
+}
+
+/// Whether the stored document of `session`'s identity still lists its
+/// device, for a connection that missed removals. Unknown (the database
+/// failing) counts as removed: the client reconnects and signs in again.
+async fn still_listed(app: &App, session: &Session) -> bool {
+    match identity::stored_document(&app.pool, &session.identity).await {
+        Ok(Some(signed)) => comvoip_core::identity::verify_document(&signed)
+            .is_ok_and(|document| document.device(&session.device).is_ok()),
+        Ok(None) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "checking a device after missed removals failed; closing its connection");
+            false
         }
     }
 }
@@ -1640,7 +1676,9 @@ async fn handle(
             let Some(known) = community.member_identity(&session.identity).await else {
                 return to.error(id, &ApiError::not_a_member(), "publish by non-member");
             };
-            match identity::publish(&app.pool, &session.identity, &document, known).await {
+            match identity::publish(&app.pool, &app.events, &session.identity, &document, known)
+                .await
+            {
                 Ok(Some(newest)) => {
                     let event = pb::event::Event::IdentityUpdated(newest);
                     announce_where_member(app, session.identity, event).await;

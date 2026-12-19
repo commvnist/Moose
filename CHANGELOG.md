@@ -15,6 +15,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   site (an IPv6 /56, or one IPv4 address) may have only 32 connections
   waiting to sign in, and when every place is taken the connection that
   has waited longest makes room, so others still connect at once.
+- **Removing a device disconnects it at once.** A device removed from
+  your account loses its open connection right away; it used to keep it
+  until it next signed in.
 
 ## [0.4.0] - 2026-12-16
 

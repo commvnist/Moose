@@ -1028,6 +1028,69 @@ async fn sockets_not_signed_in_from_a_few_sites_leave_room_for_everyone_else() {
     );
 }
 
+/// The next message on `socket` other than frames and pings, within 5 s:
+/// how the server closed it.
+async fn closing(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(WsMessage::Binary(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the socket is closed within 5 s")
+}
+
+#[tokio::test]
+async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let server = TestServer::start().await;
+    let phone = Person::new();
+    let v1 = phone.document(1, vec![]);
+    let (mut phone_client, ready) = Client::login_with(&server, &phone, v1.clone()).await;
+    ready.unwrap();
+    // Another identity's document naming the phone's key as revoked
+    // removes nothing of this one's.
+    let stranger = Person::new();
+    let (_s, ready) = Client::login_with(
+        &server,
+        &stranger,
+        stranger.document(1, vec![phone.device.public()]),
+    )
+    .await;
+    ready.unwrap();
+    // Two requests: a removal taken as the phone's would close its socket
+    // by the second.
+    phone_client.head().await;
+    phone_client.head().await;
+    // The laptop of the same identity signs in with a document removing
+    // the phone.
+    let laptop = SigningKey::generate();
+    let v2 = comvoip_core::identity::next_document(&phone.identity, &v1, |c| {
+        let certificate = issue_device_certificate(&phone.identity, laptop.public(), "Laptop", 2);
+        comvoip_core::identity::add_device(c, &certificate);
+        comvoip_core::identity::revoke_device(c, &phone.device.public());
+    })
+    .unwrap();
+    let as_laptop = Person {
+        identity: SigningKey::generate(),
+        device: laptop,
+        recovery: RecoveryKey::generate(),
+    };
+    let (_l, ready) = Client::login_with(&server, &as_laptop, v2).await;
+    ready.unwrap();
+    match closing(&mut phone_client.socket).await {
+        Some(Ok(WsMessage::Close(Some(close)))) => assert_eq!(close.code, CloseCode::Policy),
+        other => panic!("expected the removed device's socket closed, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn sockets_not_signed_in_are_limited_per_network() {
     let server =
