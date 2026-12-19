@@ -31,6 +31,28 @@ sudo sh /opt/comvoip/install.sh --update
 
 or run the `curl … | sudo sh -s -- --update` form of the command above.
 
+Before it changes anything, an update backs up the server to
+`/opt/comvoip/backups/<time>`: the database (`postgres.dump`, from
+`pg_dump`), members' files (`media.tar`), `compose.yaml`, `Caddyfile`,
+`livekit.yaml`, `.env`, and which server image was running (`image`). The
+three newest backups are kept. If the database can't be dumped, or the disk
+hasn't room for the files and 1 GB more, the update stops with nothing
+changed.
+
+If the updated server doesn't start, or misbehaves, go back:
+
+```sh
+sudo sh /opt/comvoip/install.sh --rollback
+```
+
+This puts back the newest backup's `compose.yaml`, `Caddyfile` and
+`livekit.yaml`, pins `COMVOIP_IMAGE` in `.env` to the image that ran before
+(updates then keep it, until you delete that line), and starts the server.
+It leaves the database as the update left it, since restoring it loses
+everything written since the backup. If the earlier version doesn't run
+on the updated database, it prints the commands that restore the
+database and files from the backup too.
+
 ## Checking what you run
 
 Releases from v0.3.0 on are signed, and rebuild from source to the same
@@ -65,14 +87,15 @@ the update command without `COMVOIP_SOURCE`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
 A server updated past 0.1.0 can't move back to 0.1.0: its database no
 longer has a key 0.1.0 needs to store members' key requests. To go back,
-restore the backup of `comvoip_postgres` and `comvoip_media` taken before
-the update, which loses everything written since.
+run `install.sh --rollback` and restore the database and files it names
+(see "Updating"), which loses everything written since.
 
 ## Where things live
 
 Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
-and `.env` with the generated database password and LiveKit key (readable
-only by root). The data is in
+`.env` with the generated database password and LiveKit key (readable
+only by root), and `backups`, the backups updates take (also readable only
+by root). The data is in
 Docker volumes: `comvoip_postgres` holds the server's database,
 `comvoip_media` the files members attach, and `comvoip_caddy_data` its HTTPS
 certificates. Back up `comvoip_postgres` and `comvoip_media` together, so a

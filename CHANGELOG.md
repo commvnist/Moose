@@ -6,6 +6,21 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Added
+
+- **Updates back up first, and can be undone.** `install.sh --update` now
+  saves the database, members' files, the stack's settings and the server
+  image it replaces in `/opt/comvoip/backups` before changing anything
+  (the three newest are kept), and stops with nothing changed if it can't.
+  `install.sh --rollback` goes back to the image that ran before and
+  prints how to restore the database and files too.
+
+### Fixed
+
+- **A cut-off install download runs nothing.** The installer runs only
+  once it has been downloaded whole, so a connection dropped part way
+  through `curl … | sh` can't leave a half-done install.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

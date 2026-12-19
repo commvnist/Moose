@@ -11,6 +11,7 @@ cleanup() {
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
     docker rm -f comvoip-dns-check comvoip-port-check comvoip-test-port >/dev/null 2>&1 || true
+    docker images -q comvoip-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
     sed -i "/ $DOMAIN\$/d; / away.comvoip.test\$/d" /etc/hosts
     rm -rf "$WORK"
 }
@@ -170,4 +171,15 @@ check "update keeps a call address set in .env" "grep -qx 'COMVOIP_PUBLIC_IP=198
 COMVOIP_DIR="$WORK/stack" COMVOIP_PUBLIC_IP=203.0.113.9 sh "$WORK/stack/install.sh" --update > "$WORK/out6" 2>&1 || { cat "$WORK/out6"; exit 1; }
 check "a given call address replaces the kept one" "grep -qx 'COMVOIP_PUBLIC_IP=203.0.113.9' '$WORK/stack/.env'"
 check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
+
+# Each update first backs up the database, members' files and the image
+# it replaces; --rollback runs that image again.
+check "an update backs up the database and the image first" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ -f \"\$b/media.tar\" ] && [ -s \"\$b/image\" ]"
+check "backups are readable only by root" "[ \"\$(stat -c %a '$WORK/stack/backups')\" = 700 ]"
+check "the three newest backups are kept" "[ \"\$(ls '$WORK/stack/backups' | wc -l)\" = 3 ]"
+before="$(cat "$(ls -d "$WORK/stack/backups"/*Z | tail -n 1)/image")"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out7" 2>&1 || { cat "$WORK/out7"; exit 1; }
+check "rollback pins the image the update replaced" "grep -qx 'COMVOIP_IMAGE=$before' '$WORK/stack/.env'"
+check "rollback says how to restore the database" "grep -q 'pg_restore' '$WORK/out7'"
+check "healthz after rollback" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 echo "install test passed"
