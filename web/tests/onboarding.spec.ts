@@ -6461,3 +6461,49 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     rmSync(state, { recursive: true, force: true });
   }
 });
+
+test.describe.serial("reading and writing in a busy channel", () => {
+  // A server of its own, so the chain above keeps its messages to itself.
+  const port = PORT + 17;
+  const domain = "s.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_s`;
+  let server: ChildProcess;
+  let owner: Page;
+  const general = (page: Page) => page.getByRole("log", { name: "Messages in general" });
+
+  test.beforeAll(async () => {
+    freshDatabase(db);
+    server = await startServer(db, domain, port);
+  });
+  test.afterAll(async () => {
+    await owner?.context().close();
+    await stop(server);
+  });
+
+  test("a new password must be long, uncommon and not the person's name", async ({ browser }) => {
+    owner = (await person(browser)).page;
+    await owner.goto(setupLink(db, domain, origin));
+    await owner.getByLabel("Community name").fill("Reading room");
+    await owner.getByLabel("What should people call you?").fill("Rosalind");
+    const instead = owner.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    const password = owner.getByLabel("Choose a password");
+    const create = owner.getByRole("button", { name: "Create community" });
+    for (const [weak, why] of [
+      ["hunter2", "Use at least 12 characters"],
+      ["password1234", "one of the most common passwords"],
+      ["qwertyuiop!!", "one of the most common passwords"],
+      ["rosalind-at-home", "Don't use your name"],
+    ]) {
+      await password.fill(weak);
+      await expect(owner.locator("#new-password-hint")).toContainText(why);
+      await create.click();
+      await expect(owner.getByRole("alert")).toContainText(why);
+    }
+    await password.fill("correct horse battery");
+    await expect(owner.locator("#new-password-hint")).toHaveText("Strong enough: long, and not a common password.");
+    await create.click();
+    await expect(general(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+  });
+});

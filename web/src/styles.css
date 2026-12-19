@@ -2881,3 +2881,14 @@ label.button-like:focus-within {
   min-width: 12rem;
   flex: 1;
 }
+
+/* Under a new password: why it won't do yet, or that it will. */
+.password-hint {
+  display: block;
+  min-height: 1.2em;
+  color: var(--danger);
+}
+
+.password-hint.ok {
+  color: var(--success);
+}

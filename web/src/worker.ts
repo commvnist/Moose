@@ -142,6 +142,7 @@ import {
   type SavedSpace,
   type VerifiedEntry,
 } from "./store";
+import { passwordProblem } from "./password";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
 const ready = init({ module_or_path: wasmUrl });
@@ -7136,6 +7137,8 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "passwordRegister": {
+      const problem = await passwordProblem(request.password, [request.displayName]);
+      if (problem) throw new Problem(problem);
       const registration = new PasswordRegistration(request.password);
       try {
         const admission = request.admission;
@@ -7712,7 +7715,11 @@ async function serve(request: Request): Promise<unknown> {
       if (!request.passkey && request.password === null) {
         throw new Problem("Make a new passkey or a new password to change keys.");
       }
-      if (request.password !== null && request.password.length < 8) throw new Problem("Use at least 8 characters.");
+      if (request.password !== null) {
+        const { address, displayName } = info(keysOf(saved).document);
+        const problem = await passwordProblem(request.password, [address.slice(0, address.lastIndexOf("@")), displayName]);
+        if (problem) throw new Problem(problem);
+      }
       keyChange?.password?.registration.free();
       keyChange = null;
       const own = keysOf(saved).document;

@@ -15,6 +15,8 @@ import {
 import { Calls, canShareScreens, type CallState } from "./call";
 import { desktop } from "./desktop";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { passwordProblem } from "./password";
+import { PasswordHint } from "./PasswordHint";
 import { Client, WorkerError } from "./client";
 import {
   Cancelled,
@@ -967,8 +969,9 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     setError(null);
     const extra = founding ? { communityName: community } : {};
     if (usePassword || stage.step === "password") {
-      if (password.length < 8) {
-        setError("Use at least 8 characters.");
+      const problem = await passwordProblem(password, [name]);
+      if (problem) {
+        setError(problem);
         return;
       }
       setStage({ step: "working" });
@@ -1093,13 +1096,16 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 8 characters"
+              placeholder="At least 12 characters"
               autoComplete="new-password"
+              aria-describedby="new-password-hint"
               disabled={busy}
             />
+            <PasswordHint id="new-password-hint" password={password} names={[name]} />
             <small className="muted">
               {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
               It unlocks your account on other devices; nobody else can see it, not even the server.
+              {passkeyOffered && " A passkey is stronger still, and there's nothing to remember."}
             </small>
           </label>
         )}
@@ -5913,8 +5919,9 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
     event.preventDefault();
     if (!needs) return;
     setError(null);
-    if (needs.password && password.length < 8) {
-      setError("Use at least 8 characters.");
+    const problem = needs.password ? await passwordProblem(password, []) : null;
+    if (problem) {
+      setError(problem);
       return;
     }
     setStage("working");
@@ -5983,10 +5990,12 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 8 characters"
+              placeholder="At least 12 characters"
               autoComplete="new-password"
+              aria-describedby="changed-password-hint"
               disabled={busy}
             />
+            <PasswordHint id="changed-password-hint" password={password} names={[]} />
           </label>
         )}
         {error && (
