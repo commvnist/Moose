@@ -20,10 +20,10 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { draftKey, keepDraft, keptDraft } from "./drafts";
 import { Keyboard, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useLogScroll } from "./logScroll";
-import { unreadCount, useTitle } from "./title";
+import { useTitle } from "./title";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
-import { showUnreadOnIcon } from "./appBadge";
+import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { Client, WorkerError } from "./client";
 import {
   Cancelled,
