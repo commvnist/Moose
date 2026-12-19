@@ -15,7 +15,7 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   File › Open at Login starts the app in the tray when you log in.
 - **Invite links open the apps.** Links of the form
   `comvoip://chat.example/invite#…` open the desktop or Android app at
-  that invite; over a call, the desktop app asks first.
+  that invite; over a call, the apps ask first.
 - **Unread count on the desktop app's icon.** The app can show how many
   conversations are unread on its icon (macOS and Linux docks) and in its
   tray tooltip (Windows).
