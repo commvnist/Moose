@@ -14,6 +14,7 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  powerMonitor,
   protocol,
   session,
   shell,
@@ -526,6 +527,9 @@ if (!app.requestSingleInstanceLock()) {
         win?.hide();
       }
     });
+    // A shutdown or log-off closes it for good (Windows; Linux and macOS
+    // below), so the tray doesn't hold the session open.
+    win.on("session-end", () => (quitting = true));
     win.on("closed", () => (win = null));
     win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`));
   };
@@ -635,6 +639,7 @@ if (!app.requestSingleInstanceLock()) {
       // Windows takes the scheme at run time; macOS and Linux from the
       // installed app's description (electron-builder.yml `protocols`).
       if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("comvoip");
+      powerMonitor.on("shutdown", () => (quitting = true));
       if (TRAY) {
         tray = new Tray(path.join(here, "..", "build", "icons", "32x32.png"));
         tray.setToolTip(unread > 0 ? `ComVOIP: ${unread} unread` : "ComVOIP");
