@@ -31,9 +31,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   already held from an earlier version are checked the same way: until
   messages from two members open with one, a message that fails makes your
   device ask again, and going back to version 0.4.0 still keeps them.
-  When the keys you were sent fail, your device asks
-  again, and another member answers, never the ones whose keys failed, so
-  a member who answers first can't keep the right keys out.
+  When the keys you were sent fail, your device asks again, and another
+  member answers, never the ones whose keys failed, so a member who
+  answers first can't keep the right keys out, even with an app changed to
+  claim every request first: up to two other members then answer anyway.
 - **A message sent again after a reload is still shown once.** A server
   that sent a message you had already read again under another id could
   make it appear twice once the app had reloaded. The app now remembers

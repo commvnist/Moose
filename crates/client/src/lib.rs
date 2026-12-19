@@ -650,10 +650,13 @@ enum Pending {
         channel: Id,
         page: u8,
     },
-    /// Claiming a keyring request this device can answer with `answer`.
+    /// Claiming a keyring request this device can answer with `answer`;
+    /// `unclaimed`: answered even if another device holds the claim
+    /// ([`Device::answers_claimed_request`]).
     KeyringClaim {
         channel: Id,
         answer: pb::Content,
+        unclaimed: bool,
     },
     CallPublish {
         channel: Id,
@@ -3801,7 +3804,12 @@ impl Engine {
                     }
                 }
             }
-            (Pending::KeyringClaim { channel, answer }, Reply::Ok(_)) => {
+            (
+                Pending::KeyringClaim {
+                    channel, answer, ..
+                },
+                Reply::Ok(_),
+            ) => {
                 let ch = self.channels.entry(channel).or_default();
                 ch.outbox.push_back(Outgoing::Control(answer));
                 self.sync_channel(channel);
@@ -3987,8 +3995,19 @@ impl Engine {
             // log's entries; a refused push loses nothing.
             Pending::PublishIdentity => {}
             // Another reader answers it (ALREADY_DONE), or the request is
-            // gone: nothing for this device to do.
-            Pending::KeyringClaim { .. } => {}
+            // gone: nothing for this device to do, unless the request was
+            // asked again and the claim may be held by a member it names.
+            Pending::KeyringClaim {
+                channel,
+                answer,
+                unclaimed,
+            } => {
+                if unclaimed && code == ErrorCode::AlreadyDone {
+                    let ch = self.channels.entry(channel).or_default();
+                    ch.outbox.push_back(Outgoing::Control(answer));
+                    self.sync_channel(channel);
+                }
+            }
             Pending::Claim { slot, device } => self.claimed(slot, device, None)?,
             p @ (Pending::CallPublish { .. }
             | Pending::CallToken { .. }
@@ -6565,8 +6584,9 @@ impl Engine {
     }
 
     /// A keyring request from another device, which this device answers
-    /// if it may, claiming it first so one reader answers, or the answer
-    /// to one of this device's own requests.
+    /// if it may, claiming it first so one reader answers (a request asked
+    /// again, also a few more: [`Device::answers_claimed_request`]), or the
+    /// answer to one of this device's own requests.
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
@@ -6587,8 +6607,13 @@ impl Engine {
                 // asks again later.
                 if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
                     ch.keyring_claimed.insert(id);
+                    let unclaimed = self.device.answers_claimed_request(opened, &readers);
                     self.request(
-                        Pending::KeyringClaim { channel, answer },
+                        Pending::KeyringClaim {
+                            channel,
+                            answer,
+                            unclaimed,
+                        },
                         Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
                             channel,
                             message_id: id,

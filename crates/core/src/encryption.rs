@@ -1272,6 +1272,48 @@ impl Device {
         })
     }
 
+    /// Whether this device answers `request`, opened and answerable by
+    /// [`Device::answer_keyring`], though another device holds its claim.
+    /// Only a request asked again after keys failed, naming members in
+    /// `not_from`, is: the server can't see the names inside the sealed
+    /// request, so a member named there whose client ignores them can
+    /// claim it first. Then the [`UNCLAIMED_ANSWERS`] devices ranked first
+    /// by SHA-256(seal key ‖ device key), among the devices `readers` lets
+    /// read history other than the requester's and those of the members
+    /// named, answer it anyway, rather than every reader.
+    pub fn answers_claimed_request(&self, request: &Opened, readers: &Readers) -> bool {
+        let Some(pb::content::Kind::KeyringRequest(ask)) = &request.content.kind else {
+            return false;
+        };
+        if ask.not_from.is_empty() {
+            return false;
+        }
+        let rank = |device: &PublicKey| -> [u8; 32] {
+            Sha256::new()
+                .chain_update(&ask.seal_key)
+                .chain_update(device.as_bytes())
+                .finalize()
+                .into()
+        };
+        let mine = self.key.public();
+        let my_rank = rank(&mine);
+        let ahead = readers
+            .devices
+            .iter()
+            .filter(|(device, identity)| {
+                **device != request.device
+                    && **device != mine
+                    && readers.history.contains(*identity)
+                    && !ask
+                        .not_from
+                        .iter()
+                        .any(|m| m.as_slice() == identity.as_bytes())
+            })
+            .filter(|(device, _)| rank(device) < my_rank)
+            .count();
+        ahead < UNCLAIMED_ANSWERS
+    }
+
     /// Takes the epoch keys from a delivery answering this device's
     /// request, sent by a device whose identity `readers` (this device's
     /// replay) lets read history, as candidates: each is tried when a
@@ -2829,6 +2871,12 @@ impl ReaderTracker {
 /// The most epoch keys one keyring carries: with the largest gossiped
 /// entry and the sealing around it, a keyring always fits a sealed message.
 pub const MAX_KEYRING_KEYS: usize = 800;
+
+/// The most devices that answer a keyring request asked again whose claim
+/// another device holds ([`Device::answers_claimed_request`]): more than
+/// one, so a device offline doesn't leave it unanswered, and never every
+/// reader.
+pub const UNCLAIMED_ANSWERS: usize = 2;
 
 /// The keys of the newest epochs below `before` (none: no bound), at most
 /// [`MAX_KEYRING_KEYS`], no epoch split across pages. For each epoch, its
