@@ -6,6 +6,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Opening a channel's history is faster.** Each sender's device
+  certificate is checked once rather than with every message, which
+  halves the time to open a page of history from the same few people.
+
 ### Fixed
 
 - **A wrong key from one member no longer hides history from a new

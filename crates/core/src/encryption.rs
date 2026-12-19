@@ -433,7 +433,30 @@ impl Signer for DeviceSigner<'_> {
 #[derive(Default)]
 struct Verified(std::cell::RefCell<std::collections::HashMap<[u8; 32], (PublicKey, PublicKey)>>);
 
+/// The most certificates a group's [`Verified`] keeps for opening
+/// messages; past this it starts again. A member can sign any number of
+/// device certificates for its own identity.
+const MAX_VERIFIED_SENDERS: usize = 4096;
+
 impl Verified {
+    /// Who a message's device certificate belongs to, verified once per
+    /// distinct certificate: [`certificate_owner`] depends on nothing but
+    /// the certificate's fields, so the same encoding always gives the same
+    /// answer. Only certificates that verify are kept.
+    fn sender(&self, certificate: &Signed) -> Result<(PublicKey, PublicKey), EncryptionError> {
+        let digest: [u8; 32] = Sha256::digest(certificate.encode_to_vec()).into();
+        if let Some(owner) = self.0.borrow().get(&digest).copied() {
+            return Ok(owner);
+        }
+        let owner = certificate_owner(certificate)?;
+        let mut known = self.0.borrow_mut();
+        if known.len() >= MAX_VERIFIED_SENDERS {
+            known.clear();
+        }
+        known.insert(digest, owner);
+        Ok(owner)
+    }
+
     /// Who a leaf belongs to: its credential is a device certificate for
     /// the leaf's signature key.
     fn leaf_owner(
@@ -1467,6 +1490,8 @@ pub struct Group {
     /// epoch, which seals nothing.
     epoch_key: Option<Zeroizing<[u8; 32]>>,
     channels: BTreeMap<Id, Carried>,
+    /// Device certificates of the messages opened so far.
+    senders: Verified,
     /// The log head the group was last committed under: set by the last
     /// commit, from its group context or, for an add-only commit, its
     /// authenticated data. Kept beside the MLS state.
@@ -1615,6 +1640,7 @@ impl Group {
             call,
             epoch_key: None,
             channels: BTreeMap::new(),
+            senders: Verified::default(),
             head: group_head(mls.extensions()),
             pending_head: None,
             mls,
@@ -1978,7 +2004,7 @@ impl Group {
     fn open_with(&self, envelope: &[u8]) -> Result<(Opened, Option<usize>), EncryptionError> {
         let id = envelope_hash(envelope);
         let (envelope, channel, plaintext, candidate) = self.decrypt(envelope)?;
-        let checked = verify_sealed(&plaintext)?;
+        let checked = verify_sealed_by(&plaintext, &self.senders)?;
         // The signature covers the group and epoch, so a member cannot
         // replay another's message into another group or epoch.
         if checked.channel != channel || checked.epoch != envelope.epoch {
@@ -2089,11 +2115,16 @@ pub struct VerifiedSealed {
 /// signature by that device. Says nothing of whether the identity is a
 /// member; the caller judges that by its replay.
 pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
+    verify_sealed_by(sealed, &Verified::default())
+}
+
+/// [`verify_sealed`], with the certificates `senders` verified already.
+fn verify_sealed_by(sealed: &[u8], senders: &Verified) -> Result<VerifiedSealed, EncryptionError> {
     let sealed = pb::Sealed::decode(sealed).map_err(|_| EncryptionError::Malformed)?;
     let certificate = sealed
         .device_certificate
         .ok_or(EncryptionError::Malformed)?;
-    let (identity, device) = certificate_owner(&certificate)?;
+    let (identity, device) = senders.sender(&certificate)?;
     let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
     let body_id: [u8; 32] = Sha256::digest(&signed.body).into();
     let body = device
