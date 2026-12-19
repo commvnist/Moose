@@ -6612,9 +6612,10 @@ impl Engine {
         // Some text was sealed before this device's oldest key, so only
         // another member's keyring opens it.
         let mut missing_older = false;
-        // The newest past epoch whose key this device holds or was offered
-        // but that failed to open a text: a keyring may have carried a
-        // wrong key, so the keys up to it are asked for again.
+        // The newest past epoch whose keys, held or offered, none
+        // confirmed, failed to open a text stored at that epoch: a keyring
+        // may have carried a wrong key, so the keys up to it are asked for
+        // again.
         let mut wrong_key: Option<u64> = None;
         // Keyring requests in this page, and the requests already answered
         // in it (by the seal key each answer names).
@@ -6669,8 +6670,14 @@ impl Engine {
                     continue;
                 }
                 Err(EncryptionError::BadMessage) => {
+                    // Only a text stored at the epoch its envelope names
+                    // can be one a member sealed then, and only a key no
+                    // other member's text has confirmed can be wrong: any
+                    // other text that fails is no reason to ask.
                     if let Ok(envelope) = pb::Envelope::decode(m.envelope.as_slice())
+                        && envelope.epoch == m.epoch
                         && now_epoch.is_some_and(|now| envelope.epoch < now)
+                        && !group.holds_confirmed_key(channel, envelope.epoch)
                     {
                         wrong_key = wrong_key.max(Some(envelope.epoch));
                     }
