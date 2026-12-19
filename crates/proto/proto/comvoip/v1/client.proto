@@ -113,7 +113,7 @@ message CarriedChannel {
   uint64 channel_start = 2;
   uint64 group_start = 3;
   // The first confirmed key held for each epoch that has one, else its
-  // first unchecked key (which more_keys lists too), so that a version
+  // first key held (which more_keys lists too), so that a version
   // reading only epoch_keys keeps the keys it saved.
   repeated EpochKey epoch_keys = 4;
   // Every other key held: more keys for an epoch, keys only the members
