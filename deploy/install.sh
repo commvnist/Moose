@@ -3,12 +3,13 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 #   sudo sh /opt/comvoip/install.sh --update
-#   sudo sh /opt/comvoip/install.sh --rollback
+#   sudo sh /opt/comvoip/install.sh --rollback [<backup>]
 #
 # An update first backs up the database, members' files, the stack's files
 # and the server image running now, in /opt/comvoip/backups (the newest
 # three are kept); --rollback runs that image again and says how to restore
-# the rest.
+# the rest. An update that brings the image already running keeps no image
+# in its backup, so --rollback goes back past it.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
@@ -263,6 +264,7 @@ backup() {
             docker tag "$image" "$digest" || backup_fail "Couldn't keep the image the server runs."
         fi
         printf '%s\n' "$digest" > "$dest/image"
+        replaced="$image"
     else
         say "Warning: no server container was found, so --rollback won't have an image to go back to."
     fi
@@ -298,13 +300,34 @@ backup_fail() {
     fail "$1 Nothing was changed."
 }
 
-# Runs the server image (and the stack's files) the newest backup holds,
-# keeping .env's settings, and says how to restore its database and files.
-rollback() {
+# After pulling: a backup of the image the update runs again holds no
+# version to go back to, so it keeps none.
+drop_unchanged_image() {
+    [ -f "$dest/image" ] || return 0
+    next="$(compose config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1)"
+    [ -n "$next" ] && [ "$(docker image inspect -f '{{.Id}}' "$next" 2>/dev/null)" = "$replaced" ] || return 0
+    rm -f "$dest/image"
+    docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
+}
+
+# Runs the server image (and the stack's files) a backup holds, keeping
+# .env's settings, and says how to restore its database and files: the
+# backup named (its folder's name in $DIR/backups), else the newest that
+# holds an image.
+rollback() { # rollback [<backup>]
     need_docker
     [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
-    last="$(backups | tail -n 1)"
-    [ -n "$last" ] || fail "There's no backup in $DIR/backups to go back to. An update makes one before it changes anything."
+    if [ -n "${1:-}" ]; then
+        last="$(basename "$1")"
+        backups | grep -qxF "$last" \
+            || fail "There's no backup $1 in $DIR/backups. Its backups: $(backups | tr '\n' ' ')"
+    else
+        last=""
+        for b in $(backups); do
+            if [ -f "$DIR/backups/$b/image" ]; then last="$b"; fi
+        done
+        [ -n "$last" ] || fail "There's no backup in $DIR/backups with an earlier server image to go back to. An update makes one before it changes anything."
+    fi
     from="$DIR/backups/$last"
     image="$(sed -n 1p "$from/image" 2>/dev/null)" || image=""
     case "$image" in
@@ -354,7 +377,9 @@ main() {
         "" | -h | --help)
             say "Usage: install.sh <domain>    install a ComVOIP server at https://<domain>"
             say "       install.sh --update    back up, then update an installed server"
-            say "       install.sh --rollback  go back to the server image the last update replaced"
+            say "       install.sh --rollback [<backup>]"
+            say "                              go back to the server image the last update replaced,"
+            say "                              or the one a backup in backups/ holds"
             exit 0
             ;;
         --update)
@@ -370,13 +395,14 @@ main() {
             domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
             ensure_env "$domain"
             pull || fail "Couldn't download the update. The server keeps running its current version; try again later."
+            drop_unchanged_image
             start "To go back to the version before the update, run: sudo sh $DIR/install.sh --rollback"
             say "Updated. The server is running at https://$domain"
             say "If something is wrong with it, run: sudo sh $DIR/install.sh --rollback"
             exit 0
             ;;
         --rollback)
-            rollback
+            rollback "${2:-}"
             exit 0
             ;;
     esac
