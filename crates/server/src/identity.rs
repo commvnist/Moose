@@ -106,8 +106,8 @@ pub async fn publish(
 /// stores it if it is newer. Returns the newest document known, which may
 /// be the stored one when the presented one is older, and the signed
 /// document if storing it changed the stored row. A stored change closes
-/// the open connections of the devices the document revokes, wherever
-/// they are.
+/// the open connections of the devices it newly revokes, wherever they
+/// are.
 pub async fn accept_document(
     pool: &PgPool,
     events: &Events,
@@ -117,6 +117,13 @@ pub async fn accept_document(
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
     let stored = stored_document(pool, &document.identity_key).await?;
+    // What the stored document revokes; all is new against one that no
+    // longer verifies.
+    let was_revoked = stored.as_ref().map(|s| {
+        identity::verify_document(s)
+            .map(|d| d.revoked)
+            .unwrap_or_default()
+    });
     let mut known = match (known, &stored) {
         (Some(mut k), Some(s)) => {
             // Either may be newer; the community's view pins the recovery key.
@@ -162,10 +169,14 @@ pub async fn accept_document(
     if let Some(signed) = newest_signed
         && store(pool, &newest, &signed).await?
     {
-        events.devices_revoked(
-            newest.identity_key,
-            newest.revoked.iter().copied().collect(),
-        );
+        // Only removals new against the stored document: a first-seen
+        // identity has no open connections here yet, and the rest were
+        // closed when their removal was stored.
+        let newly_revoked = match &was_revoked {
+            Some(was) => newest.revoked.difference(was).copied().collect(),
+            None => Vec::new(),
+        };
+        events.devices_revoked(newest.identity_key, newly_revoked);
         changed = Some(signed);
     }
     Ok((newest, changed))

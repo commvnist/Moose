@@ -1150,6 +1150,31 @@ async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected(
 }
 
 #[tokio::test]
+async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
+    use comvoip_server::identity::accept_document;
+    let server = TestServer::start().await;
+    let events = &server.app.events;
+    let alice = Person::new();
+    let (lost, sold) = (Person::new().device.public(), Person::new().device.public());
+    let mut revocations = events.revocations();
+    // First seen, already revoking one: nothing of it is open here.
+    accept_document(&server.pool, events, &alice.document(1, vec![lost]), None)
+        .await
+        .unwrap();
+    accept_document(
+        &server.pool,
+        events,
+        &alice.document(2, vec![lost, sold]),
+        None,
+    )
+    .await
+    .unwrap();
+    let revoked = revocations.try_recv().expect("no removal published");
+    assert_eq!(revoked.devices, vec![sold]);
+    assert!(revocations.try_recv().is_err(), "a removal published twice");
+}
+
+#[tokio::test]
 async fn sockets_not_signed_in_are_limited_per_network() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
