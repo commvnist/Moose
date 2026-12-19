@@ -6565,6 +6565,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.getByRole("button", { name: "Create channel" }).last().click();
     const notes = owner.getByRole("button", { name: "notes", exact: true });
     await expect(notes).toBeVisible({ timeout: 30_000 });
+    await expect(owner).toHaveTitle("#general · Reading room – ComVOIP");
 
     await box(owner).fill("half a thought about @Max");
     await notes.click();

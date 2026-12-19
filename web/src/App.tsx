@@ -19,6 +19,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { draftKey, keepDraft, keptDraft } from "./drafts";
 import { Keyboard, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useLogScroll } from "./logScroll";
+import { unreadCount, useTitle } from "./title";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { Client, WorkerError } from "./client";
@@ -1736,6 +1737,7 @@ function Chat({ screen }: { screen: Screen }) {
     setThread(null);
   };
   useWantedChannel(screen.host, showChannel);
+  useTitle(community ? (channel ? `#${channel.name} · ${community.name}` : community.name) : null, unreadCount(screen));
   useChannelKeys(
     useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
     channel?.id ?? null,
@@ -5237,6 +5239,7 @@ function alertSaved(where: string) {
 function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [grouping, setGrouping] = useState(false);
   const open = home.conversation;
+  useTitle(open?.name ?? "Home", unreadCount(screen));
   const [pane, setPane] = useState<Pane>(open ? "main" : "list");
   const paneApp = usePaneFocus(pane);
   // A conversation opened from elsewhere (joining a call that rings) shows.

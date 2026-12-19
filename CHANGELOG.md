@@ -12,6 +12,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   conversation or community by a few letters of its name; Alt+↑ and Alt+↓
   move between channels, with Shift between unread ones; Ctrl+/ lists the
   shortcuts.
+- **Unread count outside the app.** The browser tab names what is open and
+  starts with the unread count, such as "(3) #general · Book club –
+  ComVOIP". The web app can be installed from the browser, and once
+  installed shows the count on its icon where the system supports it.
 
 ### Fixed
 
