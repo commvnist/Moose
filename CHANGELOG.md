@@ -17,6 +17,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   ComVOIP". The web app can be installed from the browser, and once
   installed shows the count on its icon where the system supports it.
 
+### Changed
+
+- **Quicker saves.** Saving the app's encrypted state after each change
+  spends a fraction of the time it did turning it into text (about 15 ms
+  instead of 110 ms per megabyte).
+
 ### Fixed
 
 - **One message that can't be shown no longer blanks the app.** It shows

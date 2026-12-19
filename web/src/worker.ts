@@ -150,8 +150,13 @@ const ready = init({ module_or_path: wasmUrl });
 // -- Small helpers ----------------------------------------------------------
 
 function b64(bytes: Uint8Array): string {
+  // In chunks: a string grown a character at a time made this most of the
+  // cost of saving an engine's state.
+  const CHUNK = 0x8000;
   let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]);
+  }
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
