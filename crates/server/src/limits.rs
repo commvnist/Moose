@@ -5,10 +5,11 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Buckets a [`Limiter`] keeps per generation. Past this within one refill
-/// time (a flood from as many networks), the older generation is dropped
-/// early: memory stays bounded, at the cost of restarting the partly spent
-/// limits in it.
+/// Buckets a [`Limiter`]'s current generation holds before it turns early,
+/// within one refill time (a flood from as many networks). An early turn
+/// drops only the older generation's full buckets and carries the rest, so
+/// no partly spent limit restarts; memory follows the keys active within
+/// the last two refill times.
 const KEYS_PER_GENERATION: usize = 65_536;
 
 /// Allows `burst` requests at once, refilled at `per_second`.
@@ -56,6 +57,13 @@ impl Bucket {
         self.tokens = (self.tokens + 1.0).min(self.burst);
     }
 
+    /// Whether the bucket has refilled to its burst by `now`, the same as
+    /// a new one.
+    fn is_full(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens + elapsed * self.per_second >= self.burst
+    }
+
     fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + elapsed * self.per_second).min(self.burst);
@@ -69,10 +77,13 @@ impl Bucket {
 /// either, moving it to the current one; once a refill time has passed
 /// since the last turn, the older generation is dropped and the current
 /// one becomes it. A bucket dropped so went untouched for a whole refill
-/// time, so it was full, the same as the new bucket its key gets next. So
-/// every take costs a few hash lookups however many keys are held, and
-/// memory follows the keys active within the last two refill times (at
-/// most two generations of `KEYS_PER_GENERATION`).
+/// time, so it was full, the same as the new bucket its key gets next.
+/// Before then, a current generation of `KEYS_PER_GENERATION` keys, and at
+/// least as many as the older one, turns early: the older one's full
+/// buckets are dropped and the rest carried. That scan is paid for by as
+/// many new keys, so every take costs a few hash lookups however many
+/// keys are held, and memory follows the keys active within the last two
+/// refill times.
 pub struct Limiter<K> {
     buckets: Mutex<Generations<K>>,
     per_second: f64,
@@ -86,6 +97,9 @@ struct Generations<K> {
     previous: HashMap<K, Bucket>,
     /// When `current` was started; unset until the first take.
     turned: Option<Instant>,
+    /// Buckets looked at by early turns, for tests of their cost.
+    #[cfg(test)]
+    scanned: usize,
 }
 
 impl<K: Eq + Hash + Clone> Generations<K> {
@@ -93,25 +107,36 @@ impl<K: Eq + Hash + Clone> Generations<K> {
     /// buckets it drops, to be freed once the lock is let go.
     fn turn(&mut self, now: Instant, refill: Duration) -> Vec<HashMap<K, Bucket>> {
         let since = now.saturating_duration_since(*self.turned.get_or_insert(now));
-        let crowded = self.current.len() >= KEYS_PER_GENERATION;
-        if since < refill && !crowded {
+        if since >= refill {
+            self.turned = Some(now);
+            let older = std::mem::replace(&mut self.previous, std::mem::take(&mut self.current));
+            return if since >= refill.saturating_mul(2) {
+                // Idle a whole generation too: what it holds is full as well.
+                vec![older, std::mem::take(&mut self.previous)]
+            } else {
+                vec![older]
+            };
+        }
+        if self.current.len() < KEYS_PER_GENERATION.max(self.previous.len()) {
             return Vec::new();
         }
-        if crowded && since < refill {
-            tracing::warn!(
-                keys = self.current.len(),
-                "a rate limit saw more networks or accounts than it keeps within one refill time; \
-                 dropping its older buckets early, which restarts their limits"
-            );
-        }
+        // Crowded within one refill time: the older generation may still
+        // hold partly spent buckets, which are carried so their limits hold.
         self.turned = Some(now);
-        let older = std::mem::replace(&mut self.previous, std::mem::take(&mut self.current));
-        if since >= refill.saturating_mul(2) {
-            // Idle a whole generation too: what it holds is full as well.
-            vec![older, std::mem::take(&mut self.previous)]
-        } else {
-            vec![older]
+        let mut older = std::mem::replace(&mut self.previous, std::mem::take(&mut self.current));
+        #[cfg(test)]
+        {
+            self.scanned += older.len();
         }
+        let mut full = HashMap::new();
+        for (key, bucket) in older.drain() {
+            if bucket.is_full(now) {
+                full.insert(key, bucket);
+            } else {
+                self.previous.insert(key, bucket);
+            }
+        }
+        vec![older, full]
     }
 
     fn bucket(&mut self, key: &K, new: impl FnOnce() -> Bucket) -> &mut Bucket {
@@ -143,11 +168,13 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
                 current: HashMap::new(),
                 previous: HashMap::new(),
                 turned: None,
+                #[cfg(test)]
+                scanned: 0,
             }),
             per_second,
             burst,
             // A rate of 0 never refills: such buckets are dropped only
-            // when a generation fills.
+            // while full. Every limit here refills.
             refill: Duration::try_from_secs_f64(burst / per_second).unwrap_or(Duration::MAX),
         }
     }
@@ -159,6 +186,11 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.buckets.lock().expect("limiter lock").len()
+    }
+
+    #[cfg(test)]
+    fn scanned(&self) -> usize {
+        self.buckets.lock().expect("limiter lock").scanned
     }
 
     /// Takes `amount` from `key`'s bucket, as [`Bucket::take_amount`].
@@ -316,25 +348,26 @@ mod tests {
 
     #[test]
     fn many_keys_cost_little_each_and_memory_stays_bounded() {
-        // Every take comes from a new network within one refill time, so
-        // no bucket is full and none may be forgotten by age.
+        // Every take comes from a new network within one refill time (2
+        // minutes), so no bucket is full and none may be forgotten.
         let now = Instant::now();
         let limiter = Limiter::new(10.0 / 60.0, 20.0);
-        let keys = 3 * KEYS_PER_GENERATION as u32;
-        let started = Instant::now();
+        let keys = 6 * KEYS_PER_GENERATION as u32;
         for key in 0..keys {
             limiter.take(&key, now).unwrap();
-            // A whole-map scan per take needs minutes here; a few hash
-            // lookups each, well under a second even unoptimised.
-            assert!(
-                started.elapsed() < Duration::from_secs(10),
-                "{key} takes ran past 10 seconds"
-            );
         }
-        let held = limiter.len();
+        // Early turns look at no more buckets in all than there were new
+        // keys, not every bucket at every turn: a few hash lookups a take,
+        // however many keys are held.
+        let scanned = limiter.scanned();
         assert!(
-            held <= 2 * KEYS_PER_GENERATION,
-            "{held} buckets held, past two generations"
+            scanned <= keys as usize,
+            "{scanned} buckets looked at for {keys} takes"
+        );
+        assert_eq!(
+            limiter.len(),
+            keys as usize,
+            "a partly spent bucket was dropped"
         );
         // The newest keys are still counted.
         let last = keys - 1;
@@ -342,6 +375,26 @@ mod tests {
             limiter.take(&last, now).unwrap();
         }
         assert_eq!(limiter.take(&last, now), Err(6));
+        // Memory follows the keys active within the last two refill times.
+        limiter.take(&0, now + Duration::from_secs(241)).unwrap();
+        assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn a_spent_bucket_outlasts_a_flood_of_other_keys() {
+        // As account.rs failed_by_name: 100 an hour, 100 at once.
+        let now = Instant::now();
+        let limiter = Limiter::new(100.0 / 3600.0, 100.0);
+        for _ in 0..100 {
+            limiter.take(&0u32, now).unwrap();
+        }
+        for key in 1..=(2 * KEYS_PER_GENERATION as u32) {
+            let _ = limiter.take(&key, now);
+        }
+        assert!(
+            limiter.take(&0u32, now).is_err(),
+            "a flood of other keys restarted a spent limit"
+        );
     }
 
     #[test]
