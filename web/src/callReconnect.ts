@@ -27,6 +27,10 @@ export function rejoins(reason: number | undefined, names: Record<number, string
   return reason === undefined || !MEANT.has(names[reason]);
 }
 
+/// A rejoined call that stays connected this long starts its tries afresh
+/// on its next drop.
+export const STEADY_MS = 30_000;
+
 /// How long a dropped call waits offline for the network before it ends.
 export const OFFLINE_LIMIT_MS = 120_000;
 

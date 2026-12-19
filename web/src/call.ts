@@ -19,7 +19,7 @@ import type {
 } from "livekit-client";
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
-import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, rejoins, waitToRejoin } from "./callReconnect";
+import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, rejoins, STEADY_MS, waitToRejoin } from "./callReconnect";
 import { onPersonVolumes, personVolume, Playback } from "./callVolume";
 import type { Client } from "./client";
 import { LevelMeter } from "./micLevel";
@@ -291,6 +291,11 @@ interface Live {
   mutedBeforeDeafen: boolean | null;
   /// Set while this call is an automatic rejoin not yet connected.
   rejoin: Rejoin | null;
+  /// Automatic rejoins since the call last stayed connected for
+  /// STEADY_MS, so one that connects and drops again and again still
+  /// runs out of tries.
+  tries: number;
+  steadyTimer: ReturnType<typeof setTimeout> | null;
   noticeTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -451,6 +456,8 @@ export class Calls {
       releaseTimer: null,
       mutedBeforeDeafen: rejoin?.mutedBeforeDeafen ?? null,
       rejoin,
+      tries: rejoin?.attempt ?? 0,
+      steadyTimer: null,
       noticeTimer: null,
     };
     this.live = live;
@@ -485,7 +492,7 @@ export class Calls {
   private async dropped(live: Live, message: string) {
     // LiveKit's Disconnected and a failed connect can both report one drop.
     if (this.live !== live) return;
-    const attempt = (live.rejoin?.attempt ?? 0) + 1;
+    const attempt = live.tries + 1;
     if (attempt > REJOIN_DELAYS_MS.length) {
       await this.end(`${message} Rejoining didn't work; join again when you're back online.`);
       return;
@@ -733,6 +740,7 @@ export class Calls {
     if (live.meterTimer) clearInterval(live.meterTimer);
     if (live.releaseTimer) clearTimeout(live.releaseTimer);
     if (live.noticeTimer) clearTimeout(live.noticeTimer);
+    if (live.steadyTimer) clearTimeout(live.steadyTimer);
     for (const { playback } of live.meters.values()) playback.stop();
     for (const { element } of live.screenSounds.values()) element.remove();
     this.stopOwnLevel(live);
@@ -863,6 +871,7 @@ export class Calls {
       live.rejoin = null;
       live.state.rejoin = null;
       this.notice(live, "Reconnected.");
+      live.steadyTimer = setTimeout(() => (live.tries = 0), STEADY_MS);
     }
     await live.keys.connected();
     report();
