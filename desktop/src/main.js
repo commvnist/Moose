@@ -1,8 +1,8 @@
 // @ts-check
 // The ComVOIP desktop app. It shows the web app from its own files under
 // the address of the server it talks to, so the page works exactly as on
-// the website while its code comes from this signed package, never from a
-// server (docs/adr/0001-technology-stack.md, "the end-to-end guarantee").
+// the website while its code comes from this package, never from a server
+// (docs/adr/0001-technology-stack.md, "the end-to-end guarantee").
 // Everything else (the API, other servers, the WebSocket) goes to the
 // network unchanged.
 
@@ -14,15 +14,20 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  powerMonitor,
   protocol,
   session,
   shell,
+  Tray,
   webContents,
 } from "electron";
-import { readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isAppOrigin, isAppPage, mayNavigate } from "./setup/routes.js";
+import { autostartEntry, LOGIN_ARG } from "./login.js";
+import { isAppOrigin, isAppPage, linkFromAppLink, mayNavigate } from "./setup/routes.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 
@@ -98,19 +103,27 @@ async function respond(/** @type {string} */ file, /** @type {Record<string, str
 /// The latest opens at start; File lists them all.
 /** @type {string[]} */
 let servers = [];
+/// Windows and Linux keep the app in the tray (a call goes on, and
+/// notifications come) when its window closes; macOS keeps it in the Dock.
+const TRAY = process.platform !== "darwin";
+/// Whether closing the window keeps the app running in the tray, which
+/// the person can turn off (File menu, and the tray's).
+let closeToTray = TRAY;
 const statePath = () => path.join(app.getPath("userData"), "state.json");
 
-async function loadServers() {
+async function loadState() {
   let saved;
   try {
-    saved = JSON.parse(await readFile(statePath(), "utf8")).servers;
+    saved = JSON.parse(await readFile(statePath(), "utf8"));
   } catch (error) {
     if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") {
       console.error(`couldn't read the saved servers (${statePath()}), starting without them: ${error}`);
     }
     return;
   }
-  servers = (Array.isArray(saved) ? saved : []).flatMap((origin) => {
+  if (typeof saved?.closeToTray === "boolean") closeToTray = saved.closeToTray && TRAY;
+  const list = saved?.servers;
+  servers = (Array.isArray(list) ? list : []).flatMap((origin) => {
     try {
       const url = new URL(origin);
       return isAppOrigin(url) && url.origin === origin ? [origin] : [];
@@ -125,14 +138,54 @@ async function loadServers() {
 /// then renamed over it, so a crash mid-write keeps the previous list.
 let saving = Promise.resolve();
 
-function rememberServer(/** @type {string} */ origin) {
-  if (servers[0] === origin) return;
-  servers = [origin, ...servers.filter((o) => o !== origin)];
-  const text = JSON.stringify({ servers });
+function saveState() {
+  const text = JSON.stringify({ servers, closeToTray });
   saving = saving
     .then(() => writeFile(`${statePath()}.tmp`, text))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
-    .catch((error) => console.error(`couldn't save the servers to open next time (${statePath()}): ${error}`));
+    .catch((error) => console.error(`couldn't save the servers and settings (${statePath()}): ${error}`));
+}
+
+function rememberServer(/** @type {string} */ origin) {
+  if (servers[0] === origin) return;
+  servers = [origin, ...servers.filter((o) => o !== origin)];
+  saveState();
+  menu();
+}
+
+function setCloseToTray(/** @type {boolean} */ on) {
+  closeToTray = on && TRAY;
+  saveState();
+  menu();
+}
+
+/// Where Linux looks for programs to start at login.
+const autostartPath = () =>
+  path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "autostart", "comvoip.desktop");
+
+/// Whether the app opens (in the tray) when the person logs in.
+function opensAtLogin() {
+  if (process.platform === "linux") return existsSync(autostartPath());
+  return app.getLoginItemSettings({ args: [LOGIN_ARG] }).openAtLogin;
+}
+
+async function setOpenAtLogin(/** @type {boolean} */ on) {
+  try {
+    if (process.platform !== "linux") {
+      app.setLoginItemSettings({ openAtLogin: on, args: [LOGIN_ARG] });
+    } else if (!on) {
+      await rm(autostartPath(), { force: true });
+    } else {
+      // An AppImage runs from a temporary mount; APPIMAGE names the file.
+      const entry = autostartEntry(process.env.APPIMAGE || process.execPath);
+      if (!entry) throw new Error("the app's path can't be written in an autostart entry");
+      await mkdir(path.dirname(autostartPath()), { recursive: true });
+      await writeFile(autostartPath(), entry);
+    }
+  } catch (error) {
+    console.error(`couldn't ${on ? "add the app to" : "remove the app from"} the programs opened at login: ${error}`);
+    dialog.showErrorBox("ComVOIP", `Couldn't change whether ComVOIP opens at login: ${error}`);
+  }
   menu();
 }
 
@@ -302,6 +355,22 @@ function releaseMuteKey() {
   muteKey = null;
 }
 
+/// The number on the app's icon: unread conversations, as the page counts
+/// them. Windows has no count on its taskbar icon; the tray's tooltip
+/// says it there.
+ipcMain.handle("comvoip:badge", (event, /** @type {unknown} */ count) => {
+  const origin = event.senderFrame?.origin;
+  if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false;
+  unread = count;
+  tray?.setToolTip(count > 0 ? `ComVOIP: ${count} unread` : "ComVOIP");
+  return process.platform === "win32" || app.setBadgeCount(count);
+});
+
+/** @type {Tray | null} */
+let tray = null;
+let unread = 0;
+
 ipcMain.handle("mute-key", (event, /** @type {unknown} */ hotkey) => {
   const origin = event.senderFrame?.origin;
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
@@ -324,6 +393,10 @@ ipcMain.handle("mute-key", (event, /** @type {unknown} */ hotkey) => {
 /// running without windows).
 /** @type {(url: string) => void} */
 let show = () => {};
+/// Brings the window to the front, opening it if there is none.
+let reveal = () => {};
+/// Toggles the microphone in a call, as the mute key does.
+let toggleMute = () => {};
 
 function menu() {
   /** @type {Electron.MenuItemConstructorOptions[]} */
@@ -336,6 +409,8 @@ function menu() {
       submenu: [
         { label: "Open Invite Link…", accelerator: "CmdOrCtrl+O", click: () => show(SETUP_URL) },
         ...(serverItems.length ? [{ type: /** @type {const} */ ("separator") }, ...serverItems] : []),
+        { type: "separator" },
+        ...settingItems(),
         { type: "separator" },
         process.platform === "darwin" ? { role: "close" } : { role: "quit" },
       ],
@@ -357,6 +432,54 @@ function menu() {
     { role: "windowMenu" },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  tray?.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: "Open ComVOIP", click: () => reveal() },
+      { label: "Mute or Unmute", click: () => toggleMute() },
+      { type: "separator" },
+      ...settingItems(),
+      { type: "separator" },
+      { label: "Quit ComVOIP", click: () => app.quit() },
+    ]),
+  );
+}
+
+/// The app's own settings, in the File menu and the tray's.
+/** @returns {Electron.MenuItemConstructorOptions[]} */
+function settingItems() {
+  return [
+    ...(TRAY
+      ? [
+          {
+            label: "Keep Running in the Tray When Closed",
+            type: /** @type {const} */ ("checkbox"),
+            checked: closeToTray,
+            click: (/** @type {Electron.MenuItem} */ item) => setCloseToTray(item.checked),
+          },
+        ]
+      : []),
+    // Only the installed app: unpackaged, the program is Electron itself.
+    ...(app.isPackaged
+      ? [
+          {
+            label: "Open at Login",
+            type: /** @type {const} */ ("checkbox"),
+            checked: opensAtLogin(),
+            click: (/** @type {Electron.MenuItem} */ item) => void setOpenAtLogin(item.checked),
+          },
+        ]
+      : []),
+  ];
+}
+
+/// The invite or setup link among a launch's arguments (a comvoip:// link
+/// the system passes on Windows and Linux), or null.
+function linkIn(/** @type {readonly string[]} */ argv) {
+  for (const arg of argv) {
+    const link = linkFromAppLink(arg);
+    if (link) return link;
+  }
+  return null;
 }
 
 protocol.registerSchemesAsPrivileged([{ scheme: "comvoip", privileges: { standard: true, secure: true } }]);
@@ -367,6 +490,13 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   /** @type {BrowserWindow | null} */
   let win = null;
+  let quitting = false;
+  /// A link that arrived before the app was ready (macOS's open-url).
+  /** @type {URL | null} */
+  let pending = linkIn(process.argv.slice(1));
+  // Started at login: in the tray only, until the person opens it.
+  let hidden = TRAY && process.argv.includes(LOGIN_ARG);
+  let ready = false;
   const open = (/** @type {string} */ url) => {
     win = new BrowserWindow({
       width: 1200,
@@ -386,12 +516,68 @@ if (!app.requestSingleInstanceLock()) {
         safeDialogs: true,
       },
     });
-    win.once("ready-to-show", () => win?.show());
+    const stayHidden = hidden;
+    hidden = false;
+    win.once("ready-to-show", () => stayHidden || win?.show());
+    // Closing hides the window into the tray, unless the app is quitting
+    // or the person turned that off.
+    win.on("close", (event) => {
+      if (closeToTray && tray && !quitting) {
+        event.preventDefault();
+        win?.hide();
+      }
+    });
+    // A shutdown or log-off closes it for good (Windows; Linux and macOS
+    // below), so the tray doesn't hold the session open.
+    win.on("session-end", () => (quitting = true));
     win.on("closed", () => (win = null));
     win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`));
   };
   show = (url) => (win ? win.loadURL(url).catch((error) => console.error(`couldn't open ${url}: ${error}`)) : open(url));
   const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
+  reveal = () => {
+    if (!win) return open(start());
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  };
+  toggleMute = () => win?.webContents.send("mute-key-pressed");
+
+  /// Opens an invite or setup link the system handed the app. Over a
+  /// page of the app (a call, say), only once the person agrees.
+  const openLink = async (/** @type {URL} */ link) => {
+    let onApp = false;
+    try {
+      onApp = !!win && isAppPage(new URL(win.webContents.getURL()));
+    } catch {
+      onApp = false;
+    }
+    if (win && onApp) {
+      reveal();
+      const { response } = await dialog.showMessageBox(win, {
+        type: "question",
+        buttons: ["Open", "Cancel"],
+        defaultId: 0,
+        cancelId: 1,
+        message: `Open the link to ${link.host}?`,
+        detail: "This leaves the page you're on, and ends a call you're in.",
+      });
+      if (response !== 0) return;
+    }
+    // The link's server runs the app's own pages, as when the setup page opens it.
+    appOrigins.add(link.origin);
+    if (win) {
+      show(link.href);
+      reveal();
+    } else {
+      open(link.href);
+    }
+  };
+  const take = (/** @type {URL | null} */ link) => {
+    if (!link) return;
+    if (ready) openLink(link).catch((error) => console.error(`couldn't open the link to ${link.host}: ${error}`));
+    else pending = link;
+  };
 
   app.on("web-contents-created", (_event, contents) => guard(contents));
   // Spell checking can download its dictionaries from Google on Linux and
@@ -412,10 +598,17 @@ if (!app.requestSingleInstanceLock()) {
       else item.cancel();
     });
   });
-  app.on("second-instance", () => {
-    if (win?.isMinimized()) win.restore();
-    win?.focus();
+  app.on("second-instance", (_event, argv) => {
+    const link = linkIn(argv.slice(1));
+    if (link) take(link);
+    else if (ready) reveal();
   });
+  // macOS hands comvoip:// links over here, before or after start.
+  app.on("open-url", (event, url) => {
+    event.preventDefault();
+    take(linkFromAppLink(url));
+  });
+  app.on("before-quit", () => (quitting = true));
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
@@ -442,9 +635,25 @@ if (!app.requestSingleInstanceLock()) {
         };
         return makePreview(direct, link);
       });
-      await loadServers();
+      await loadState();
+      // Windows takes the scheme at run time; macOS and Linux from the
+      // installed app's description (electron-builder.yml `protocols`).
+      if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("comvoip");
+      powerMonitor.on("shutdown", () => (quitting = true));
+      if (TRAY) {
+        tray = new Tray(path.join(here, "..", "build", "icons", "32x32.png"));
+        tray.setToolTip(unread > 0 ? `ComVOIP: ${unread} unread` : "ComVOIP");
+        tray.on("click", () => reveal());
+      }
       menu();
-      open(start());
+      ready = true;
+      if (pending) {
+        appOrigins.add(pending.origin);
+        open(pending.href);
+        pending = null;
+      } else {
+        open(start());
+      }
     })
     .catch((error) => {
       console.error(error);

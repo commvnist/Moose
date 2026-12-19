@@ -7,10 +7,20 @@
 # docker compose up -d). Updates keep the count.
 name: comvoip
 
+# Every container's log is kept by Docker's local driver and bounded, so
+# logs never fill the disk the database writes to (Docker's default driver
+# keeps them all).
+x-logging: &logging
+  driver: local
+  options:
+    max-size: 10m
+    max-file: "5"
+
 services:
   postgres:
     image: postgres:18-alpine
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: comvoip
       POSTGRES_DB: comvoip
@@ -28,6 +38,7 @@ services:
   valkey:
     image: valkey/valkey:9-alpine
     restart: unless-stopped
+    logging: *logging
     command: ["valkey-server", "--save", "", "--appendonly", "no"]
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
@@ -38,6 +49,7 @@ services:
   comvoipd:
     image: ${COMVOIP_IMAGE:-ghcr.io/commvnist/comvoip:latest}
     restart: unless-stopped
+    logging: *logging
     scale: ${COMVOIP_PROCESSES:-1}
     depends_on:
       postgres:
@@ -114,12 +126,7 @@ services:
       - "7882:7882/udp"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
-    # LiveKit's own log: bounded, as it may name calls.
-    logging:
-      driver: local
-      options:
-        max-size: 10m
-        max-file: "7"
+    logging: *logging
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7880/"]
       interval: 5s
@@ -129,6 +136,7 @@ services:
   caddy:
     image: caddy:2
     restart: unless-stopped
+    logging: *logging
     depends_on:
       - comvoipd
       - livekit

@@ -247,6 +247,9 @@ The design and its threat model are in
 [docs/design/0001-architecture-services-and-ux.md](docs/design/0001-architecture-services-and-ux.md),
 and the decisions behind it in [docs/adr](docs/adr).
 
+To report a vulnerability, see [SECURITY.md](SECURITY.md): reports go
+privately to the maintainers, not to public issues.
+
 ## Changes
 
 See [CHANGELOG.md](CHANGELOG.md).

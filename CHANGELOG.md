@@ -57,6 +57,55 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   message naming more than 500 changes past your server's is marked as
   sent with an invalid community state rather than followed.
 
+### Added
+
+- **The desktop app stays in the tray.** On Windows and Linux, closing
+  the window keeps the app running in the tray, so calls go on and
+  notifications still come; the tray opens the app, mutes or unmutes, and
+  quits. File › Keep Running in the Tray When Closed turns it off, and
+  File › Open at Login starts the app in the tray when you log in.
+- **Invite links open the apps.** Links of the form
+  `comvoip://chat.example/invite#…` open the desktop or Android app at
+  that invite; over a call, the desktop app asks first.
+- **Unread count on the desktop app's icon.** The app can show how many
+  conversations are unread on its icon (macOS and Linux docks) and in its
+  tray tooltip (Windows).
+- **Calls over TURN, opt in.** The self-hosting guide says how to turn on
+  LiveKit's built-in TURN server on UDP port 3478, for networks that block
+  the usual call ports, in a way updates keep.
+- **A private way to report vulnerabilities.** `SECURITY.md` says how to
+  report one privately through GitHub, and what happens next.
+- **Updates back up first, and can be undone.** `install.sh --update` now
+  saves the database, members' files, the stack's settings and the server
+  image it replaces in `/opt/comvoip/backups` before changing anything
+  (the three newest are kept), and stops with nothing changed if it can't.
+  `install.sh --rollback` goes back to the image that ran before and
+  prints how to restore the database and files too.
+
+### Changed
+
+- The Android app is built with Capacitor 9.2.0 (from 9.1.1), whose
+  command line no longer uses a version of `tar` with known advisories.
+
+### Fixed
+
+- **Link previews skip more addresses that aren't public sites.** The
+  desktop app no longer fetches a preview from benchmarking, documentation,
+  reserved or multicast addresses, or from IPv6 addresses that tunnel to a
+  private network (6to4, Teredo).
+- **The app READMEs no longer call the apps signed.** No signed desktop or
+  Android builds are published yet; the READMEs now say so, and that the
+  end-to-end guarantee holds for an app built from source.
+- **Full screen works in the desktop app.** "Full screen" on a shared
+  screen did nothing in the desktop app; it now fills the screen as in a
+  browser.
+- **Server logs can't fill the disk.** Every container in the stack now
+  keeps at most 50 MB of logs (five files of 10 MB); only LiveKit's were
+  bounded before. Run `install.sh --update` to apply it.
+- **A cut-off install download runs nothing.** The installer runs only
+  once it has been downloaded whole, so a connection dropped part way
+  through `curl … | sh` can't leave a half-done install.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

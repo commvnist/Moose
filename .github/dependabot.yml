@@ -1,0 +1,29 @@
+# Weekly update pull requests for every dependency the repository pins:
+# CI actions (pinned by commit), the Rust workspace, each npm project,
+# the Android build and the server image's base images.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directories:
+      - /web
+      - /desktop
+      - /android
+      - /sdk/bot
+    schedule:
+      interval: weekly
+  - package-ecosystem: gradle
+    directory: /android/native
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: weekly

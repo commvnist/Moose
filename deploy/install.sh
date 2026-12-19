@@ -3,6 +3,12 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 #   sudo sh /opt/comvoip/install.sh --update
+#   sudo sh /opt/comvoip/install.sh --rollback
+#
+# An update first backs up the database, members' files, the stack's files
+# and the server image running now, in /opt/comvoip/backups (the newest
+# three are kept); --rollback runs that image again and says how to restore
+# the rest.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
@@ -218,70 +224,197 @@ pull() { # pull [--policy missing]
     compose pull --quiet "$@" >/dev/null 2>&1
 }
 
-start() {
+start() { # start [what to tell on failure]
     compose up -d --wait --wait-timeout 180 >/dev/null \
-        || fail "The server didn't start. See 'cd $DIR && docker compose logs'."
+        || fail "The server didn't start. See 'cd $DIR && docker compose logs'.${1:+ $1}"
 }
 
-case "${1:-}" in
-    "" | -h | --help)
-        say "Usage: install.sh <domain>    install a ComVOIP server at https://<domain>"
-        say "       install.sh --update    update an installed server"
-        exit 0
-        ;;
-    --update)
-        need_docker
-        [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
-        # A server installed before calls holds nothing on their ports yet.
-        [ -n "$(compose ps -q livekit 2>/dev/null)" ] || check_call_ports
-        fetch compose.yaml
-        fetch Caddyfile
-        fetch livekit.yaml
-        fetch install.sh
-        domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-        ensure_env "$domain"
-        pull || fail "Couldn't download the update. The server keeps running its current version; try again later."
-        start
-        say "Updated. The server is running at https://$domain"
-        exit 0
-        ;;
-esac
+# The backups updates take, oldest first: $DIR/backups/<UTC time>.
+backups() { ls -1 "$DIR/backups" 2>/dev/null | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort; }
 
-domain="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
-case "$domain" in
-    *[!a-z0-9.-]* | .* | *. | *..* | "" ) fail "'$1' isn't a domain name. Use the name people will reach the server at, like chat.example.org." ;;
-esac
+# Before an update changes anything: the database (pg_dump), members' files
+# (a tar of the media volume), compose.yaml, Caddyfile, livekit.yaml, .env,
+# and the server image running now, so --rollback can bring it back. Stops
+# the update, with nothing changed, if any part can't be saved.
+backup() {
+    # Readable only by root, as .env is; the files the update fetches
+    # afterwards keep the usual mode.
+    old_umask="$(umask)"
+    umask 077
+    mkdir -p "$DIR/backups" || fail "Couldn't make $DIR/backups for the backup an update takes first."
+    chmod 700 "$DIR/backups"
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    dest="$DIR/backups/$stamp"
+    mkdir "$dest" || fail "Couldn't make $dest for the backup an update takes first."
+    say "Backing up the server before updating, to $dest..."
+    for f in compose.yaml Caddyfile livekit.yaml .env; do
+        [ -f "$DIR/$f" ] || continue
+        cp -p "$DIR/$f" "$dest/$f" || backup_fail "Couldn't copy $f into the backup."
+    done
+    # The image by its registry digest, which can be pulled again once
+    # pruned; else (an image built here) by a tag that keeps it.
+    running="$(compose ps -aq comvoipd 2>/dev/null | head -n 1)"
+    if [ -n "$running" ]; then
+        image="$(docker inspect -f '{{.Image}}' "$running")" \
+            || backup_fail "Couldn't read which image the server runs."
+        digest="$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$image" 2>/dev/null | sed -n 1p)"
+        if [ -z "$digest" ]; then
+            digest="comvoip-backup:$stamp"
+            docker tag "$image" "$digest" || backup_fail "Couldn't keep the image the server runs."
+        fi
+        printf '%s\n' "$digest" > "$dest/image"
+    else
+        say "Warning: no server container was found, so --rollback won't have an image to go back to."
+    fi
+    compose up -d --wait --wait-timeout 120 postgres >/dev/null 2>&1 \
+        || backup_fail "The database didn't start, so it couldn't be backed up. See 'cd $DIR && docker compose logs postgres'."
+    compose exec -T postgres pg_dump -U comvoip -d comvoip --format=custom > "$dest/postgres.dump" \
+        || backup_fail "Couldn't back up the database. See 'cd $DIR && docker compose logs postgres'."
+    if docker volume inspect comvoip_media >/dev/null 2>&1; then
+        tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)")" \
+            || backup_fail "Couldn't find the database's image, which backs up members' files."
+        used_kb="$(docker run --rm -v comvoip_media:/media:ro "$tools" du -sk /media | awk '{ print $1 }')"
+        free_kb="$(df -Pk "$dest" | awk 'NR == 2 { print $4 }')"
+        case "$used_kb$free_kb" in ''|*[!0-9]*) backup_fail "Couldn't measure members' files or the free space in $DIR/backups." ;; esac
+        # The archive must leave 1 GB free, for the database.
+        [ "$free_kb" -gt $((used_kb + 1048576)) ] \
+            || backup_fail "Members' files take $((used_kb / 1048576 + 1)) GB, and $DIR/backups has $((free_kb / 1048576)) GB free: not enough to back them up and leave 1 GB. Free some space (older backups in $DIR/backups can go), then run this again."
+        docker run --rm -v comvoip_media:/media:ro "$tools" tar -cf - -C /media . > "$dest/media.tar" \
+            || backup_fail "Couldn't back up members' files."
+    fi
+    # The newest three are kept.
+    set -- $(backups)
+    while [ "$#" -gt 3 ]; do
+        rm -rf "${DIR:?}/backups/$1"
+        docker rmi "comvoip-backup:$1" >/dev/null 2>&1 || true
+        shift
+    done
+    umask "$old_umask"
+}
 
-need_docker
-if [ -f "$DIR/.env" ]; then
-    installed="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-    [ "$installed" = "$domain" ] \
-        || fail "A server for $installed is already installed in $DIR. Use COMVOIP_DIR for another one."
-    # A run after an install that stopped part way finishes it.
-    ensure_env "$domain"
-    say "Starting the server..."
-    # Only what's missing: a newer image may need a newer compose.yaml,
-    # which only --update brings.
-    pull --policy missing || fail "Couldn't download the server. Check this machine's internet connection, then run this again."
+backup_fail() {
+    rm -rf "$dest"
+    docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
+    fail "$1 Nothing was changed."
+}
+
+# Runs the server image (and the stack's files) the newest backup holds,
+# keeping .env's settings, and says how to restore its database and files.
+rollback() {
+    need_docker
+    [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
+    last="$(backups | tail -n 1)"
+    [ -n "$last" ] || fail "There's no backup in $DIR/backups to go back to. An update makes one before it changes anything."
+    from="$DIR/backups/$last"
+    image="$(sed -n 1p "$from/image" 2>/dev/null)" || image=""
+    case "$image" in
+        '' | *[!A-Za-z0-9./:@_-]*) fail "The backup in $from names no server image to go back to." ;;
+    esac
+    for f in compose.yaml Caddyfile livekit.yaml; do
+        [ -f "$from/$f" ] || continue
+        cp "$from/$f" "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f" || fail "Couldn't put back $f."
+    done
+    (
+        umask 077
+        {
+            grep -v '^COMVOIP_IMAGE=' "$DIR/.env"
+            printf 'COMVOIP_IMAGE=%s\n' "$image"
+        } > "$DIR/.env.new"
+    ) && mv "$DIR/.env.new" "$DIR/.env" || fail "Couldn't set COMVOIP_IMAGE in $DIR/.env."
+    say "Going back to $image, from the backup taken $last..."
     start
+    domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
+    say "The server is running the image it ran before the update, at https://$domain."
+    say "COMVOIP_IMAGE in $DIR/.env now pins it: updates keep it until you delete that line."
+    say ""
+    say "If it doesn't work with the database as the update left it, restore the"
+    say "database and files from the backup too. This loses everything written since:"
+    say ""
+    say "    cd $DIR"
+    say "    docker compose stop comvoipd"
+    # A fresh database, so tables the update added don't stay behind.
+    say "    docker compose exec -T postgres dropdb -U comvoip --force comvoip"
+    say "    docker compose exec -T postgres createdb -U comvoip comvoip"
+    say "    docker compose exec -T postgres pg_restore -U comvoip -d comvoip --single-transaction < $from/postgres.dump"
+    if [ -f "$from/media.tar" ]; then
+        tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)" 2>/dev/null)" || tools=postgres:18-alpine
+        say "    docker run --rm -v comvoip_media:/media -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
+    fi
+    say "    docker compose up -d"
+}
+
+# All in one function, called on the last line, so that a download cut
+# off part way (curl ... | sh) runs nothing.
+main() {
+    case "${1:-}" in
+        "" | -h | --help)
+            say "Usage: install.sh <domain>    install a ComVOIP server at https://<domain>"
+            say "       install.sh --update    back up, then update an installed server"
+            say "       install.sh --rollback  go back to the server image the last update replaced"
+            exit 0
+            ;;
+        --update)
+            need_docker
+            [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
+            # A server installed before calls holds nothing on their ports yet.
+            [ -n "$(compose ps -q livekit 2>/dev/null)" ] || check_call_ports
+            backup
+            fetch compose.yaml
+            fetch Caddyfile
+            fetch livekit.yaml
+            fetch install.sh
+            domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
+            ensure_env "$domain"
+            pull || fail "Couldn't download the update. The server keeps running its current version; try again later."
+            start "To go back to the version before the update, run: sudo sh $DIR/install.sh --rollback"
+            say "Updated. The server is running at https://$domain"
+            say "If something is wrong with it, run: sudo sh $DIR/install.sh --rollback"
+            exit 0
+            ;;
+        --rollback)
+            rollback
+            exit 0
+            ;;
+    esac
+
+    domain="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+    case "$domain" in
+        *[!a-z0-9.-]* | .* | *. | *..* | "" ) fail "'$1' isn't a domain name. Use the name people will reach the server at, like chat.example.org." ;;
+    esac
+
+    need_docker
+    if [ -f "$DIR/.env" ]; then
+        installed="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
+        [ "$installed" = "$domain" ] \
+            || fail "A server for $installed is already installed in $DIR. Use COMVOIP_DIR for another one."
+        # A run after an install that stopped part way finishes it.
+        ensure_env "$domain"
+        say "Starting the server..."
+        # Only what's missing: a newer image may need a newer compose.yaml,
+        # which only --update brings.
+        pull --policy missing || fail "Couldn't download the server. Check this machine's internet connection, then run this again."
+        start
+        wait_https "$domain"
+        show_claim_link "$domain"
+        exit 0
+    fi
+
+    say "Checking that $domain points at this machine..."
+    check_dns "$domain"
+
+    mkdir -p "$DIR"
+    fetch compose.yaml
+    fetch Caddyfile
+    fetch livekit.yaml
+    fetch install.sh
+    ensure_env "$domain"
+
+    say "Downloading and starting the server..."
+    pull || fail "Couldn't download the server. Check this machine's internet connection, then run this again."
+    start
+    say "Waiting for its HTTPS certificate..."
     wait_https "$domain"
     show_claim_link "$domain"
-    exit 0
-fi
+}
 
-say "Checking that $domain points at this machine..."
-check_dns "$domain"
-
-mkdir -p "$DIR"
-fetch compose.yaml
-fetch Caddyfile
-fetch livekit.yaml
-fetch install.sh
-ensure_env "$domain"
-
-say "Downloading and starting the server..."
-pull || fail "Couldn't download the server. Check this machine's internet connection, then run this again."
-start
-say "Waiting for its HTTPS certificate..."
-wait_https "$domain"
-show_claim_link "$domain"
+main "$@"

@@ -83,7 +83,7 @@ fix** (makes failure likelier), **Suggestion**.
 - Android release builds are debuggable and debug-signed; desktop installers are unsigned.
 - Server text is shown as the app's own words in some errors.
 - Header read timeouts rely on the reverse proxy (Caddy).
-- Build-time `tar` advisories (GHSA, `tar` <= 8.0.1) under the desktop's electron-builder and Android's Capacitor CLI: no fix within their version ranges; they only unpack the tools' own packages.
+- Build-time `tar` advisories (GHSA, `tar` <= 8.0.1) under the desktop's electron-builder: no fix within its version range as of 2026-12-19 (`app-builder-lib` 26.18.0, the newest, still asks for `tar` ^7.5.7); it only unpacks the tool's own packages. Android's Capacitor CLI was in the same state until 2026-12-19, when Capacitor 9.2.0 (`tar` ^8.0.2) cleared it; `npm audit` for `android/` finds nothing.
 - Other dependency advisories, judged not reachable: `libcrux-hmac-drbg` 0.0.1 (no output length that is a multiple of 65,536 is asked for), `crypto-bigint` 0.5.5 (pulled in by `opaque-ke`'s generic curve code; the ristretto255 suite doesn't use it), `libcrux-kem` 0.0.9's RUSTSEC-2026-0330 (a short encapsulation seed; seeds come from the device's own random generator), `curve25519-dalek` 4.1.3 (only its AVX-512 backend, which stable builds don't use), `libsqlite3-sys` (in the lock file only; never built).
 - GitHub Actions don't run (billing), so no tests, scans or provenance run on pushes.
 

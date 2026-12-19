@@ -69,6 +69,23 @@ final class Routes {
     }
 
     /**
+     * The invite or setup link a `comvoip://` link stands for, the scheme the
+     * app is registered for: `comvoip://chat.example/invite#…` is
+     * `https://chat.example/invite#…`. Null for anything else.
+     */
+    static String linkFromAppLink(String text) {
+        URI uri = parse(text);
+        if (uri == null || !"comvoip".equalsIgnoreCase(uri.getScheme())) return null;
+        String authority = uri.getRawAuthority();
+        if (authority == null || uri.getRawQuery() != null) return null;
+        String path = uri.getRawPath() == null ? "" : uri.getRawPath();
+        String fragment = uri.getRawFragment() == null ? "" : "#" + uri.getRawFragment();
+        // Parsed again as HTTPS, which checks the host as a web address does
+        // and refuses a user name in it.
+        return linkToOpen("https://" + authority + path + fragment);
+    }
+
+    /**
      * Whether a page at `from` may move the view to `to`. The setup page opens
      * links and the servers this device holds an account on; an app page
      * opens other app pages, and another server's root only as part of a link.

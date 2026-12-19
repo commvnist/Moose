@@ -54,4 +54,18 @@ public class RoutesTest {
         assertFalse(Routes.mayNavigate(SETUP, "https://news.example/", SAVED));
         assertFalse(Routes.mayNavigate(SETUP, "https://chat.example/v1/x", SAVED));
     }
+
+    @Test
+    public void aComvoipLinkOpensOnlyTheInviteOrSetupLinkItStandsFor() {
+        assertEquals("https://chat.example/invite#AbC", Routes.linkFromAppLink("comvoip://chat.example/invite#AbC"));
+        assertEquals("https://chat.example:8443/claim#tok", Routes.linkFromAppLink("comvoip://chat.example:8443/claim#tok"));
+        for (String text : new String[] {
+            "comvoip://chat.example/", "comvoip://chat.example/invite", "comvoip://chat.example/join#code",
+            "comvoip://chat.example/invite?x=1#AbC", "comvoip://user:pw@chat.example/invite#AbC",
+            "comvoip://evil.example%2fchat.example/invite#AbC", "comvoip:invite#AbC", "comvoip:///invite#AbC",
+            "comvoip://localhost/invite#AbC", "https://chat.example/invite#AbC", "", null,
+        }) {
+            assertNull(text, Routes.linkFromAppLink(text));
+        }
+    }
 }
