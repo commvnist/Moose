@@ -107,8 +107,10 @@ let servers = [];
 /// notifications come) when its window closes; macOS keeps it in the Dock.
 const TRAY = process.platform !== "darwin";
 /// Whether closing the window keeps the app running in the tray, which
-/// the person can turn off (File menu, and the tray's).
-let closeToTray = TRAY;
+/// the person can change (File menu, and the tray's): on at first on
+/// Windows; off on Linux, where some desktops (GNOME's) show no tray to
+/// bring the window back from.
+let closeToTray = process.platform === "win32";
 const statePath = () => path.join(app.getPath("userData"), "state.json");
 
 async function loadState() {

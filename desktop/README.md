@@ -28,12 +28,14 @@ scheme with the system when installed, and takes only invite and setup
 links that way (`src/setup/routes.js` `linkFromAppLink`). Over a page of
 the app, such as a call, it asks before leaving it.
 
-On Windows and Linux, closing the window keeps the app running in the
-tray, so a call goes on and notifications still come; the tray's menu
-opens the app, mutes or unmutes the microphone, and quits.
-File › Keep Running in the Tray When Closed turns that off, and the
-installed app's File › Open at Login starts it in the tray when the person
-logs in (an XDG autostart entry on Linux). On Linux the tray needs a
+On Windows, closing the window keeps the app running in the tray, so a
+call goes on and notifications still come; the tray's menu opens the app,
+mutes or unmutes the microphone, and quits. On Linux the tray icon is
+there too, but closing quits until the person turns on
+File › Keep Running in the Tray When Closed (which turns it off on
+Windows), since some desktops show no tray to bring the window back
+from. The installed app's File › Open at Login starts it in the tray
+when the person logs in (an XDG autostart entry on Linux). On Linux the tray needs a
 desktop that shows tray icons (some GNOME setups need an extension);
 opening the app again brings its window back. The number of unread
 conversations shows on the app's icon on macOS and on Linux docks that

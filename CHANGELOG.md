@@ -8,11 +8,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
-- **The desktop app stays in the tray.** On Windows and Linux, closing
-  the window keeps the app running in the tray, so calls go on and
-  notifications still come; the tray opens the app, mutes or unmutes, and
-  quits. File › Keep Running in the Tray When Closed turns it off, and
-  File › Open at Login starts the app in the tray when you log in.
+- **The desktop app stays in the tray.** On Windows, closing the window
+  keeps the app running in the tray, so calls go on and notifications
+  still come; the tray opens the app, mutes or unmutes, and quits.
+  File › Keep Running in the Tray When Closed turns it off (and, on Linux,
+  where it starts off, on), and File › Open at Login starts the app in
+  the tray when you log in.
 - **Invite links open the apps.** Links of the form
   `comvoip://chat.example/invite#…` open the desktop or Android app at
   that invite; over a call, the apps ask first.
