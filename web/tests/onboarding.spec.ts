@@ -5576,7 +5576,14 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
         }),
     );
     away = [];
-    await page.reload();
+    // Opened from Home by a notification naming Locksmiths: Locksmiths
+    // opens, however long the unlock took.
+    await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
+    await expect(page.getByRole("heading", { name: "Locksmiths" })).toHaveCount(0);
+    await page.clock.install();
+    await page.goto(`${origin}/?open=${domain}&c=0`);
+    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
+    await page.clock.fastForward(20_000);
     await page.getByLabel("Your PIN").fill("482913");
     await page.getByRole("button", { name: "Unlock" }).click();
     await expect(page.getByRole("heading", { name: "Locksmiths" })).toBeVisible({ timeout: 30_000 });

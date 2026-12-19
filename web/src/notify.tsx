@@ -30,18 +30,20 @@ function open(client: Client, place: string, conversation: boolean) {
 
 /// The place a notification clicked while the app was closed names
 /// (sw/sw.js `openApp`): read once from the address the app opened at,
-/// and taken out of it so a reload doesn't open it again.
-let openedFor: { place: string; conversation: boolean; at: number } | null = (() => {
+/// and taken out of it so a reload doesn't open it again. `since` is when
+/// the app first showed a screen, after unlocking on a locked device.
+let openedFor: { place: string; conversation: boolean; since: number | null } | null = (() => {
   if (typeof location === "undefined" || location.pathname !== "/") return null;
   const params = new URLSearchParams(location.search);
   const place = params.get("open");
   if (!place) return null;
   history.replaceState(null, "", "/");
-  return { place, conversation: params.get("c") === "1", at: Date.now() };
+  return { place, conversation: params.get("c") === "1", since: null };
 })();
 
-/// How long after the app opens the place a notification named is still
-/// opened, once the app has loaded it.
+/// How long after the app first shows a screen the place a notification
+/// named is still opened, once the app has loaded it: the time an unlock
+/// takes doesn't count.
 const OPENED_FOR_MS = 15_000;
 
 /// Opens the place the app was opened for by a notification, once the
@@ -50,7 +52,8 @@ const OPENED_FOR_MS = 15_000;
 export function useOpenedFor(client: Client, screen: Screen | null) {
   useEffect(() => {
     if (!openedFor || !screen) return;
-    if (Date.now() - openedFor.at > OPENED_FOR_MS) {
+    openedFor.since ??= Date.now();
+    if (Date.now() - openedFor.since > OPENED_FOR_MS) {
       openedFor = null;
       return;
     }
