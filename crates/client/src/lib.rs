@@ -20,6 +20,7 @@ mod sealed;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
+pub use catch_up::MAX_MEMBER_ENTRIES;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -59,6 +60,9 @@ const KEY_PACKAGES: usize = 10;
 const ENTRIES_PAGE: u32 = 500;
 /// Messages of history loaded when a channel opens.
 const HISTORY_PAGE: u32 = 50;
+/// The most recently opened messages whose body ids a snapshot keeps
+/// (about 200 KiB), so a reload still shows a message once.
+const OPENED_KEPT: usize = 4096;
 /// Requests sent per second at most, and in a burst: below the server's
 /// per-connection limit (20 a second, bursts of 60), so a sign-in to a
 /// community with many channels is paced rather than refused.
@@ -964,8 +968,9 @@ struct Channel {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first.
     outbox: VecDeque<Outgoing>,
-    /// The secret that opens the answer to this device's keyring request,
-    /// while one is out.
+    /// The secret that opens the answers to this device's latest keyring
+    /// request. Kept for this connection, since the first answer may hold
+    /// a wrong key and a later one the right one.
     keyring: Option<KeyringSecret>,
     /// A keyring was asked for on this connection; asked again only after
     /// an answer brings keys, or on the next connection.
@@ -980,9 +985,10 @@ struct Channel {
     ready: bool,
     /// Message ids already shown.
     seen: BTreeSet<u64>,
-    /// The ids of the texts opened ([`Opened::body_id`]), so one the server
+    /// The ids of the messages opened ([`Opened::body_id`]), each with the
+    /// stored message's id it was first opened as, so one the server
     /// stores or sends again under another id is shown once.
-    opened: BTreeSet<[u8; 32]>,
+    opened: BTreeMap<[u8; 32], u64>,
     /// The pin list shown: its message id and its pins.
     pins: Option<(u64, Vec<ThreadRef>)>,
 }
@@ -1131,6 +1137,9 @@ pub struct Engine {
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
+    /// The messages opened lately, by channel and body id, newest last, at
+    /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
+    opened_recent: VecDeque<(Id, [u8; 32])>,
     /// The entries of a side this log lost to a failover, still to be
     /// carried over as `LostBranch` parts once the log is caught up.
     lost_branch: Vec<Signed>,
@@ -1227,6 +1236,7 @@ impl Engine {
             attestations: Attestations::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
+            opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
             pending_side: None,
             now: 0,
@@ -1997,6 +2007,17 @@ impl Engine {
                     text: Some(t.text.saved()),
                 })
                 .collect(),
+            opened: self
+                .opened_recent
+                .iter()
+                .filter_map(|&(channel, body)| {
+                    Some(pb::OpenedBody {
+                        channel,
+                        body_id: body.to_vec(),
+                        message_id: *self.channels.get(&channel)?.opened.get(&body)?,
+                    })
+                })
+                .collect(),
         }
         .encode_to_vec()
     }
@@ -2092,6 +2113,18 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.measured = placement::Measured::restore(state.measurements, 0);
+        for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
+            let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
+                continue;
+            };
+            first_opening(
+                engine.channels.entry(o.channel).or_default(),
+                &mut engine.opened_recent,
+                o.channel,
+                body,
+                o.message_id,
+            );
+        }
         engine.sent = state
             .sent
             .into_iter()
@@ -6397,7 +6430,7 @@ impl Engine {
         match opened {
             Ok(opened) => {
                 ch.seen.insert(m.id);
-                if !ch.opened.insert(opened.body_id) {
+                if !first_opening(ch, &mut self.opened_recent, channel, opened.body_id, m.id) {
                     return;
                 }
                 if let Some(key) = opened.names_key {
@@ -6497,26 +6530,25 @@ impl Engine {
             }
             Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
                 let Some(secret) = &ch.keyring else { return };
-                if let Ok(added) = self.device.accept_keyring(group, secret, opened, &readers) {
-                    ch.keyring = None;
-                    if added > 0 {
-                        // Older messages open now; a later page of keys, if
-                        // any is still missing, is asked for from there.
-                        ch.asked_keyring = false;
-                        self.request(
-                            Pending::History { channel },
-                            Request::GetHistory(pb::GetHistory {
-                                ids: vec![],
-                                pins: false,
-                                thread: 0,
-                                channel,
-                                before: 0,
-                                limit: HISTORY_PAGE,
-                            }),
-                        );
-                        // Pin lists sealed before this device's keys open now too.
-                        self.ask_pins(channel, 0, 1);
-                    }
+                if let Ok(added) = self.device.accept_keyring(group, secret, opened, &readers)
+                    && added > 0
+                {
+                    // Older messages may open now; a later page of keys, if
+                    // any is still missing or wrong, is asked for from there.
+                    ch.asked_keyring = false;
+                    self.request(
+                        Pending::History { channel },
+                        Request::GetHistory(pb::GetHistory {
+                            ids: vec![],
+                            pins: false,
+                            thread: 0,
+                            channel,
+                            before: 0,
+                            limit: HISTORY_PAGE,
+                        }),
+                    );
+                    // Pin lists sealed before this device's keys open now too.
+                    self.ask_pins(channel, 0, 1);
                 }
             }
             _ => {}
@@ -6533,13 +6565,14 @@ impl Engine {
             .is_some_and(|r| r.history.contains(&me));
         let slot = self.slot_of(channel);
         let Some(group) = slot
-            .and_then(|slot| self.slots.get(&slot))
-            .and_then(|s| s.group.as_ref())
+            .and_then(|slot| self.slots.get_mut(&slot))
+            .and_then(|s| s.group.as_mut())
         else {
             return (false, !messages.is_empty());
         };
         let community = self.community.as_ref();
         let newest_stored = messages.iter().map(|m| m.id).max();
+        let now_epoch = group.channel_epoch(channel);
         let ch = self.channels.entry(channel).or_default();
         let mut unopened = false;
         // Opened texts and pin lists, shown once the page is read.
@@ -6547,6 +6580,10 @@ impl Engine {
         // Some text was sealed before this device's oldest key, so only
         // another member's keyring opens it.
         let mut missing_older = false;
+        // The newest past epoch whose key this device holds or was offered
+        // but that failed to open a text: a keyring may have carried a
+        // wrong key, so the keys up to it are asked for again.
+        let mut wrong_key: Option<u64> = None;
         // Keyring requests in this page, and the requests already answered
         // in it (by the seal key each answer names).
         let mut requests = Vec::new();
@@ -6583,7 +6620,7 @@ impl Engine {
                 }
                 continue;
             }
-            let o = match group.open(&m.envelope) {
+            let o = match group.open_history(&m.envelope) {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel => continue,
@@ -6591,12 +6628,19 @@ impl Engine {
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
-                        .channel_keys(channel)
-                        .keys()
-                        .next()
-                        .is_none_or(|&oldest| epoch < oldest)
+                        .oldest_key_epoch(channel)
+                        .is_none_or(|oldest| epoch < oldest)
                     {
                         missing_older = true;
+                    }
+                    unopened = true;
+                    continue;
+                }
+                Err(EncryptionError::BadMessage) => {
+                    if let Ok(envelope) = pb::Envelope::decode(m.envelope.as_slice())
+                        && now_epoch.is_some_and(|now| envelope.epoch < now)
+                    {
+                        wrong_key = wrong_key.max(Some(envelope.epoch));
                     }
                     unopened = true;
                     continue;
@@ -6607,7 +6651,7 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
-            if !ch.opened.insert(o.body_id) {
+            if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, m.id) {
                 continue;
             }
             if let Some(key) = o.names_key {
@@ -6662,11 +6706,18 @@ impl Engine {
             return (pins_counted, unopened);
         };
         let ch = self.channels.entry(channel).or_default();
-        if missing_older && may_read_history && !ch.asked_keyring {
+        if (missing_older || wrong_key.is_some()) && may_read_history && !ch.asked_keyring {
             ch.asked_keyring = true;
-            let oldest = group.channel_keys(channel).keys().next().copied();
-            let (secret, request) = match oldest {
-                Some(oldest) => self.device.keyring_request_before(oldest),
+            // Keys below the oldest held, or up to the newest epoch a
+            // wrong key may hold, whichever reaches further.
+            let oldest = group.oldest_key_epoch(channel);
+            let below = match (missing_older, wrong_key) {
+                (true, _) if oldest.is_none() => None,
+                (true, wrong) => oldest.max(wrong.map(|e| e + 1)),
+                (false, wrong) => wrong.map(|e| e + 1),
+            };
+            let (secret, request) = match below {
+                Some(below) => self.device.keyring_request_before(below),
                 None => self.device.keyring_request(),
             };
             ch.keyring = Some(secret);
@@ -6768,6 +6819,32 @@ fn sent_by_listed_device(community: Option<&Community>, opened: &Opened) -> bool
     community
         .and_then(|c| c.members.get(&opened.identity))
         .is_none_or(|m| m.identity.document().device(&opened.device).is_ok())
+}
+
+/// Whether message `id` of `channel`, whose signed body is `body`, is
+/// shown: unless that body was opened before as another stored message.
+/// The same stored message again is shown again, as when a reload reads
+/// it anew; within one run of the engine `seen` keeps it from coming here
+/// twice.
+/// Notes it among the recent openings a snapshot keeps.
+fn first_opening(
+    ch: &mut Channel,
+    recent: &mut VecDeque<(Id, [u8; 32])>,
+    channel: Id,
+    body: [u8; 32],
+    id: u64,
+) -> bool {
+    match ch.opened.entry(body) {
+        std::collections::btree_map::Entry::Occupied(first) => *first.get() == id,
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(id);
+            if recent.len() == OPENED_KEPT {
+                recent.pop_front();
+            }
+            recent.push_back((channel, body));
+            true
+        }
+    }
 }
 
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {

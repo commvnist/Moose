@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use common::*;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust, rich,
+    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, ThreadRef, Trust,
+    rich,
 };
 use tokio::sync::mpsc;
 
@@ -145,6 +146,9 @@ struct Double {
     captured: std::cell::RefCell<Vec<pb::StoredMessage>>,
     /// Stored messages added to every page of history.
     page_extra: Vec<pb::StoredMessage>,
+    /// Stored messages left out of every page of history, as messages
+    /// older than the pages read.
+    page_omits: Vec<u64>,
     /// Texts the device sends are kept here rather than sent.
     swallow_sends: bool,
     swallowed: Vec<pb::SendMessage>,
@@ -205,7 +209,10 @@ impl Double {
                 Reply::Messages(page) if self.drop_control => {
                     page.messages.retain(|m| !m.control);
                 }
-                Reply::Messages(page) if !self.page_extra.is_empty() => {
+                Reply::Messages(page)
+                    if !self.page_extra.is_empty() || !self.page_omits.is_empty() =>
+                {
+                    page.messages.retain(|m| !self.page_omits.contains(&m.id));
                     page.messages.extend(self.page_extra.iter().cloned());
                 }
                 _ => {}
@@ -7906,5 +7913,95 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
     assert_eq!(
         (shown.sender, shown.text.as_str()),
         (owner.id(), "sealed spam")
+    );
+}
+
+#[tokio::test]
+async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "once").await;
+    bob_peer.text(general, "once").await;
+    let stored = bob_peer
+        .double
+        .captured
+        .borrow()
+        .iter()
+        .rfind(|m| m.channel == general)
+        .cloned()
+        .unwrap();
+
+    // Reloaded, Bob reads only history newer than the text.
+    let double = Double {
+        page_omits: vec![stored.id],
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, 0, double).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer
+            .until(|e| matches!(e, Event::HistoryRead { channel, .. } if *channel == general))
+            .await;
+    })
+    .await;
+
+    // The server sends it again, live, under another id and framing.
+    let mut again = stored;
+    again.id += 1_000_000;
+    again.envelope.extend_from_slice(&[0x78, 0x01]);
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event {
+            event: Some(pb::event::Event::Message(again)),
+        })),
+        space: 0,
+    };
+    bob_peer
+        .engine
+        .receive(&frame.encode_to_vec(), now_ms())
+        .unwrap();
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let shown = bob_peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Message(m) if m.text == "once"))
+        .count();
+    assert_eq!(shown, 0);
+}
+
+#[tokio::test]
+async fn a_head_too_far_past_the_servers_is_marked_without_asking_the_sender() {
+    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    // The owner's client holds a chain of renames longer than a sender's
+    // chain is followed for, which the server never took.
+    let server_head = owner_peer.engine.community().unwrap().head_sequence;
+    for i in 0..=MAX_MEMBER_ENTRIES {
+        let c = owner_peer.engine.community().unwrap().clone();
+        let rename = sign_entry(
+            &owner.identity,
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            now_ms() / 1000,
+            Change::SetCommunity(pb::SetCommunity {
+                name: Some(format!("Friends {i}")),
+                ..Default::default()
+            }),
+        );
+        announce(&mut owner_peer, &rename);
+    }
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+    assert_eq!(head - server_head, MAX_MEMBER_ENTRIES + 1);
+
+    owner_peer.send(general, "far ahead").await;
+    let text = alongside(&mut owner_peer, bob_peer.text(general, "far ahead")).await;
+    let marked = Event::Notice(Notice::InvalidState {
+        channel: general,
+        id: text.id,
+    });
+    alongside(&mut owner_peer, bob_peer.until(|e| *e == marked)).await;
+    // Bob never asked the owner for the chain, nor replayed it.
+    assert_eq!(bob_peer.double.sent_control, 0);
+    assert_eq!(bob_peer.double.relays, 0);
+    assert_eq!(
+        bob_peer.engine.community().unwrap().head_sequence,
+        server_head
     );
 }

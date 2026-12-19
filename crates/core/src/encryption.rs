@@ -433,7 +433,30 @@ impl Signer for DeviceSigner<'_> {
 #[derive(Default)]
 struct Verified(std::cell::RefCell<std::collections::HashMap<[u8; 32], (PublicKey, PublicKey)>>);
 
+/// The most certificates a group's [`Verified`] keeps for opening
+/// messages; past this it starts again. A member can sign any number of
+/// device certificates for its own identity.
+const MAX_VERIFIED_SENDERS: usize = 4096;
+
 impl Verified {
+    /// Who a message's device certificate belongs to, verified once per
+    /// distinct certificate: [`certificate_owner`] depends on nothing but
+    /// the certificate's fields, so the same encoding always gives the same
+    /// answer. Only certificates that verify are kept.
+    fn sender(&self, certificate: &Signed) -> Result<(PublicKey, PublicKey), EncryptionError> {
+        let digest: [u8; 32] = Sha256::digest(certificate.encode_to_vec()).into();
+        if let Some(owner) = self.0.borrow().get(&digest).copied() {
+            return Ok(owner);
+        }
+        let owner = certificate_owner(certificate)?;
+        let mut known = self.0.borrow_mut();
+        if known.len() >= MAX_VERIFIED_SENDERS {
+            known.clear();
+        }
+        known.insert(digest, owner);
+        Ok(owner)
+    }
+
     /// Who a leaf belongs to: its credential is a device certificate for
     /// the leaf's signature key.
     fn leaf_owner(
@@ -1227,9 +1250,11 @@ impl Device {
 
     /// Takes the epoch keys from a delivery answering this device's
     /// request, sent by a device whose identity `readers` (this device's
-    /// replay) lets read history. Keys for epochs the group already holds
-    /// are kept as they are, so a delivery cannot replace a key this device
-    /// derived.
+    /// replay) lets read history, as candidates: each is tried when a
+    /// message of its epoch is opened, and held for good only once
+    /// [`Group::open_history`] opens one with it, since any reader can
+    /// send a wrong key. A delivery never replaces a key the group holds.
+    /// Answers how many keys were new.
     pub fn accept_keyring(
         &self,
         group: &mut Group,
@@ -1258,14 +1283,13 @@ impl Device {
             pb::Keyring::decode(keyring.as_slice()).map_err(|_| EncryptionError::Malformed)?;
         // Only history: a key for the channel's current epoch or a later
         // one is this device's own to derive. Before the channel's segment
-        // starts, keys are taken, and each is replaced as its epoch is
+        // starts, keys are taken, and each gives way as its epoch is
         // derived.
         let now = group.channel_epoch(delivery.channel);
-        let keys = &mut group
+        let carried = group
             .channels
             .get_mut(&delivery.channel)
-            .ok_or(EncryptionError::NotCarried(delivery.channel))?
-            .keys;
+            .ok_or(EncryptionError::NotCarried(delivery.channel))?;
         let mut added = 0;
         for k in keyring.keys {
             let key: [u8; 32] = k
@@ -1276,8 +1300,7 @@ impl Device {
             if now.is_some_and(|now| k.epoch >= now) {
                 continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) = keys.entry(k.epoch) {
-                slot.insert(Zeroizing::new(key));
+            if carried.offer(k.epoch, delivery.identity, key) {
                 added += 1;
             }
         }
@@ -1467,6 +1490,8 @@ pub struct Group {
     /// epoch, which seals nothing.
     epoch_key: Option<Zeroizing<[u8; 32]>>,
     channels: BTreeMap<Id, Carried>,
+    /// Device certificates of the messages opened so far.
+    senders: Verified,
     /// The log head the group was last committed under: set by the last
     /// commit, from its group context or, for an add-only commit, its
     /// authenticated data. Kept beside the MLS state.
@@ -1480,10 +1505,67 @@ pub struct Group {
 struct Carried {
     channel_start: u64,
     group_start: u64,
+    /// Keys this device derived, or that opened a message of their epoch:
+    /// the only ones it seals under, keeps or passes on.
     keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+    /// Keys other members' keyrings offered for epochs, not yet shown to
+    /// open anything, each with the identity that offered it: tried after
+    /// any held key, never kept across a restart or passed on. A member
+    /// may offer a wrong key, so each sender's offer stands beside the
+    /// others' rather than ahead of them.
+    candidates: BTreeMap<u64, Vec<Candidate>>,
 }
 
+/// A key a keyring offered for an epoch, and who offered it.
+struct Candidate {
+    from: PublicKey,
+    key: Zeroizing<[u8; 32]>,
+}
+
+/// The most senders whose keys are held as candidates for one epoch: a
+/// newcomer's request is answered by a few readers, and each sender's
+/// later offer replaces its own earlier one.
+const MAX_CANDIDATES: usize = 8;
+
 impl Carried {
+    /// Holds `key`, offered by `from`, as a candidate for `epoch`: in place
+    /// of `from`'s earlier offer for it, beside up to [`MAX_CANDIDATES`]
+    /// senders' in all. True if the key is new here.
+    fn offer(&mut self, epoch: u64, from: PublicKey, key: [u8; 32]) -> bool {
+        if self.keys.get(&epoch).is_some_and(|held| **held == key) {
+            return false;
+        }
+        let candidates = self.candidates.entry(epoch).or_default();
+        if candidates.iter().any(|c| *c.key == key) {
+            return false;
+        }
+        let key = Zeroizing::new(key);
+        if let Some(own) = candidates.iter_mut().find(|c| c.from == from) {
+            own.key = key;
+        } else if candidates.len() < MAX_CANDIDATES {
+            candidates.push(Candidate { from, key });
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// The candidate key at `index` for `epoch` opened a message: it is
+    /// held for good unless a key is held already, and the epoch's other
+    /// candidates go.
+    fn promote(&mut self, epoch: u64, index: usize) {
+        let Some(mut candidates) = self.candidates.remove(&epoch) else {
+            return;
+        };
+        if index < candidates.len() && !self.keys.contains_key(&epoch) {
+            self.keys.insert(epoch, candidates.swap_remove(index).key);
+        } else {
+            // A held key failed where a candidate opened: keep them all to
+            // try again.
+            self.candidates.insert(epoch, candidates);
+        }
+    }
+
     /// The channel's epoch at group epoch `epoch`; `None` before the
     /// segment starts.
     fn epoch_at(&self, epoch: u64) -> Option<u64> {
@@ -1558,6 +1640,7 @@ impl Group {
             call,
             epoch_key: None,
             channels: BTreeMap::new(),
+            senders: Verified::default(),
             head: group_head(mls.extensions()),
             pending_head: None,
             mls,
@@ -1588,6 +1671,7 @@ impl Group {
             channel_start,
             group_start,
             keys: BTreeMap::new(),
+            candidates: BTreeMap::new(),
         });
         carried.channel_start = channel_start;
         carried.group_start = group_start;
@@ -1649,6 +1733,7 @@ impl Group {
                 channel_epoch,
                 Zeroizing::new(channel_key(epoch_key, channel)),
             );
+            carried.candidates.remove(&channel_epoch);
         }
     }
 
@@ -1795,6 +1880,15 @@ impl Group {
             .unwrap_or_default()
     }
 
+    /// The oldest epoch of `channel` this device holds a key for or was
+    /// offered one for: where a request for older keys starts.
+    pub fn oldest_key_epoch(&self, channel: Id) -> Option<u64> {
+        let c = self.channels.get(&channel)?;
+        let held = c.keys.keys().next();
+        let offered = c.candidates.keys().next();
+        held.into_iter().chain(offered).min().copied()
+    }
+
     /// Applies this device's own commit once the server has ordered it.
     pub fn merge_own_commit(&mut self, device: &Device) -> Result<(), EncryptionError> {
         self.mls
@@ -1886,17 +1980,37 @@ impl Group {
     }
 
     /// Opens a stored message sealed at any epoch this device holds the key
-    /// of, as history.
+    /// of, as history. A key a keyring offered is tried too, but is held
+    /// for good only by [`Group::open_history`].
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
+        self.open_with(envelope).map(|(opened, _)| opened)
+    }
+
+    /// As [`Group::open`], and a key a keyring offered that opens the
+    /// message, its signature verifying, is held for good from then on:
+    /// kept across a restart and passed on to newcomers.
+    pub fn open_history(&mut self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
+        let (opened, candidate) = self.open_with(envelope)?;
+        if let Some(index) = candidate
+            && let Some(carried) = self.channels.get_mut(&opened.channel)
+        {
+            carried.promote(opened.epoch, index);
+        }
+        Ok(opened)
+    }
+
+    /// The opened message, and the candidate key that opened it, if no
+    /// held key did.
+    fn open_with(&self, envelope: &[u8]) -> Result<(Opened, Option<usize>), EncryptionError> {
         let id = envelope_hash(envelope);
-        let (envelope, channel, plaintext) = self.decrypt(envelope)?;
-        let checked = verify_sealed(&plaintext)?;
+        let (envelope, channel, plaintext, candidate) = self.decrypt(envelope)?;
+        let checked = verify_sealed_by(&plaintext, &self.senders)?;
         // The signature covers the group and epoch, so a member cannot
         // replay another's message into another group or epoch.
         if checked.channel != channel || checked.epoch != envelope.epoch {
             return Err(EncryptionError::BadMessage);
         }
-        Ok(Opened {
+        let opened = Opened {
             channel,
             identity: checked.identity,
             device: checked.device,
@@ -1910,7 +2024,8 @@ impl Group {
             names_key: checked.names_key,
             profile: checked.profile,
             token_key: checked.token_key,
-        })
+        };
+        Ok((opened, candidate))
     }
 
     /// A stored message's plaintext, its `Sealed` exactly as sealed, for a
@@ -1919,31 +2034,54 @@ impl Group {
         Ok(self.decrypt(envelope)?.2)
     }
 
-    fn decrypt(&self, envelope: &[u8]) -> Result<(pb::Envelope, Id, Vec<u8>), EncryptionError> {
+    /// The envelope, its channel and plaintext, opened with the key held
+    /// for its epoch or else with each candidate in turn; and the index of
+    /// the candidate that opened it, if one did. With neither held nor
+    /// candidate key for the epoch, [`EncryptionError::NoEpochKey`]; with
+    /// keys that all fail, [`EncryptionError::BadMessage`].
+    fn decrypt(
+        &self,
+        envelope: &[u8],
+    ) -> Result<(pb::Envelope, Id, Vec<u8>, Option<usize>), EncryptionError> {
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
         let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
             .map(u64::from_be_bytes)
             .map_err(|_| EncryptionError::BadMessage)?;
-        let key = self
+        let carried = self
             .channels
             .get(&channel)
-            .ok_or(EncryptionError::BadMessage)?
-            .keys
+            .ok_or(EncryptionError::BadMessage)?;
+        let held = carried.keys.get(&envelope.epoch);
+        let candidates = carried
+            .candidates
             .get(&envelope.epoch)
-            .ok_or(EncryptionError::NoEpochKey(envelope.epoch))?;
+            .map_or(&[][..], Vec::as_slice);
+        if held.is_none() && candidates.is_empty() {
+            return Err(EncryptionError::NoEpochKey(envelope.epoch));
+        }
         if envelope.nonce.len() != 24 {
             return Err(EncryptionError::Malformed);
         }
-        let plaintext = XChaCha20Poly1305::new(key.as_ref().into())
-            .decrypt(
-                XNonce::from_slice(&envelope.nonce),
-                Payload {
-                    msg: &envelope.ciphertext,
-                    aad: &envelope_aad(&envelope.group_id, envelope.epoch),
-                },
-            )
-            .map_err(|_| EncryptionError::BadMessage)?;
-        Ok((envelope, channel, plaintext))
+        let aad = envelope_aad(&envelope.group_id, envelope.epoch);
+        let open = |key: &[u8; 32]| {
+            XChaCha20Poly1305::new(key.into())
+                .decrypt(
+                    XNonce::from_slice(&envelope.nonce),
+                    Payload {
+                        msg: &envelope.ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .ok()
+        };
+        let opened = held.and_then(|k| open(k).map(|p| (p, None))).or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| open(&c.key).map(|p| (p, Some(i))))
+        });
+        let (plaintext, candidate) = opened.ok_or(EncryptionError::BadMessage)?;
+        Ok((envelope, channel, plaintext, candidate))
     }
 }
 
@@ -1977,11 +2115,16 @@ pub struct VerifiedSealed {
 /// signature by that device. Says nothing of whether the identity is a
 /// member; the caller judges that by its replay.
 pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
+    verify_sealed_by(sealed, &Verified::default())
+}
+
+/// [`verify_sealed`], with the certificates `senders` verified already.
+fn verify_sealed_by(sealed: &[u8], senders: &Verified) -> Result<VerifiedSealed, EncryptionError> {
     let sealed = pb::Sealed::decode(sealed).map_err(|_| EncryptionError::Malformed)?;
     let certificate = sealed
         .device_certificate
         .ok_or(EncryptionError::Malformed)?;
-    let (identity, device) = certificate_owner(&certificate)?;
+    let (identity, device) = senders.sender(&certificate)?;
     let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
     let body_id: [u8; 32] = Sha256::digest(&signed.body).into();
     let body = device

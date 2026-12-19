@@ -30,6 +30,33 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   your account loses its open connection right away; it used to keep it
   until it next signed in.
 
+### Changed
+
+- **Opening a channel's history is faster.** Each sender's device
+  certificate is checked once rather than with every message, which
+  halves the time to open a page of history from the same few people.
+
+### Fixed
+
+- **A wrong key from one member no longer hides history from a new
+  member.** When you join a channel, the older messages' keys come from
+  members who already hold them. A member could answer first with wrong
+  keys, and the older messages then never opened, even once others sent
+  the right ones, and your device passed the wrong keys on to the next
+  newcomer. Every answer's keys are now tried, a key is kept only once it
+  opens a message, only kept keys are passed on, and keys are asked for
+  again when a held one fails.
+- **A message sent again after a reload is still shown once.** A server
+  that sent a message you had already read again under another id could
+  make it appear twice once the app had reloaded. The app now remembers
+  the last 4,096 messages it opened across reloads.
+- **A long chain of changes from one member can't stall the app.** When
+  a message names community changes your server doesn't have yet, the
+  app asks the sender for them. Each part of the sender's answer is now
+  checked once, rather than the whole chain again with every part, and a
+  message naming more than 500 changes past your server's is marked as
+  sent with an invalid community state rather than followed.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

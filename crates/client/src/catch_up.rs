@@ -14,8 +14,8 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use comvoip_core::community::{Community, Hash, Id, sign_vouch};
-use comvoip_core::gossip::{self, Heard, Need, Outcome};
+use comvoip_core::community::{Hash, Id, sign_vouch};
+use comvoip_core::gossip::{self, Heard, MemberChain, Need};
 use comvoip_core::keys::PublicKey;
 use comvoip_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
@@ -36,6 +36,12 @@ const MAX_HEARD: usize = 64;
 /// of being caught, and only a device whose clock runs over 5 minutes fast
 /// can mistake such a refusal for hiding.
 const MAX_AHEAD_SECONDS: u64 = 300;
+/// How many entries past the server's head a sender's chain is followed.
+/// Past this a sender's message is marked rather than its chain asked for
+/// and replayed: the server's own log is seldom more than a few entries
+/// behind a member's, and a longer chain is one a member signed to make
+/// every receiver replay and give back.
+pub const MAX_MEMBER_ENTRIES: u64 = 500;
 /// Requests for entries answered per connection; past this, requests are
 /// left unanswered (each answer is a stored message of up to 40 KiB).
 const MAX_ANSWERS: usize = 256;
@@ -65,8 +71,8 @@ pub(crate) struct HeardHead {
 pub(crate) struct CatchingUp {
     head: HeardHead,
     stage: Stage,
-    /// Entries the sender supplied so far, in order.
-    from_member: Vec<Signed>,
+    /// The sender's chain as replayed so far, once it is asked for.
+    from_member: Option<MemberChain>,
     /// Where the last request to the sender started: it is asked again
     /// only from further on.
     asked_after: Option<u64>,
@@ -195,7 +201,7 @@ impl Engine {
                 self.gossip.current = Some(CatchingUp {
                     head,
                     stage: Stage::Server,
-                    from_member: Vec::new(),
+                    from_member: None,
                     asked_after: None,
                     resubmit: VecDeque::new(),
                     refused_at: None,
@@ -281,8 +287,10 @@ impl Engine {
                 self.equivocated(equivocator);
                 self.next_catch_up();
             }
-            Need::Entries { .. }
-                if current.stage == Stage::Server && self.gossip.silent.contains(&head.device) =>
+            Need::Entries { after, through }
+                if current.stage == Stage::Server
+                    && (self.gossip.silent.contains(&head.device)
+                        || through.saturating_sub(after) > MAX_MEMBER_ENTRIES) =>
             {
                 self.unreached();
             }
@@ -377,43 +385,37 @@ impl Engine {
             return;
         }
         let got_any = !d.entries.is_empty();
-        current.from_member.extend(d.entries);
         let heard = Heard {
             sequence: current.head.sequence,
             hash: current.head.hash,
             entry: Some(&current.head.entry),
         };
-        let result = gossip::catch_up(community, &heard, &[], &current.from_member);
-        match result.outcome {
-            Outcome::Reached
-                if result
-                    .resubmit
-                    .iter()
-                    .any(|e| ahead(e, current.head.server_time.max(self.now))) =>
-            {
+        // Each answer replays only its own entries, on top of the ones
+        // before it.
+        let chain = current
+            .from_member
+            .get_or_insert_with(|| MemberChain::new(community));
+        chain.extend(&heard, &d.entries);
+        if chain.reaches(&heard) {
+            let now = current.head.server_time.max(self.now);
+            if chain.entries().iter().any(|e| ahead(e, now)) {
                 // Dated past what the server takes: this sender's chain
                 // can't be the community's.
-                self.unreached();
+                return self.unreached();
             }
-            Outcome::Reached => {
-                current.stage = Stage::Resubmitting;
-                current.resubmit = result.resubmit.into();
-                self.resubmit_next();
-            }
-            // No server entries were given, so the server's chain can't
-            // be followed here.
-            Outcome::FollowedServer | Outcome::Unreached => {
-                // An answer holds at most 40 KiB of entries: ask again
-                // from where the chain the sender supplied ends, only if
-                // the answer moved it on.
-                let reached = replays_through(community, &current.from_member);
-                let through = current.head.sequence;
-                if got_any && reached < through && Some(reached) > current.asked_after {
-                    self.ask_member(reached, through);
-                } else {
-                    self.unreached();
-                }
-            }
+            current.stage = Stage::Resubmitting;
+            current.resubmit = chain.entries().iter().cloned().collect();
+            return self.resubmit_next();
+        }
+        // An answer holds at most 40 KiB of entries: ask again from where
+        // the chain the sender supplied ends, only if the answer moved it
+        // on.
+        let reached = chain.head_sequence();
+        let through = current.head.sequence;
+        if got_any && reached < through && Some(reached) > current.asked_after {
+            self.ask_member(reached, through);
+        } else {
+            self.unreached();
         }
     }
 
@@ -562,16 +564,4 @@ impl Engine {
 fn ahead(entry: &Signed, now: u64) -> bool {
     comvoip_core::community::open_entry(entry)
         .is_ok_and(|(e, _)| e.created_at > now.saturating_add(MAX_AHEAD_SECONDS))
-}
-
-/// The sequence a chain of `entries` replays through on top of
-/// `community`, in order from its head.
-fn replays_through(community: &Community, entries: &[Signed]) -> u64 {
-    let mut state = community.clone();
-    for entry in entries {
-        if state.apply(entry).is_err() {
-            break;
-        }
-    }
-    state.head_sequence
 }
