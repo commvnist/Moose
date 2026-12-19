@@ -14,6 +14,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Calls, type CallState } from "./call";
+import { callSounds } from "./callSounds";
 import { ActiveCall, CallPerson } from "./CallControls";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -1424,27 +1425,7 @@ function useCallSounds() {
   useEffect(() => {
     const was = before.current;
     before.current = call;
-    // A connection being got back counts as connected: a moment's blip
-    // plays no sound.
-    const connected = call?.status === "connected" || call?.status === "reconnecting";
-    const wasConnected = was?.status === "connected" || was?.status === "reconnecting";
-    if (connected && !wasConnected) {
-      play("callJoin");
-      return;
-    }
-    if (!connected && wasConnected) {
-      play("callLeave");
-      return;
-    }
-    if (!call || !was || !connected) return;
-    if (call.muted !== was.muted) play(call.muted ? "mute" : "unmute");
-    if (call.deafened !== was.deafened) play(call.deafened ? "deafen" : "undeafen");
-    if (call.deafened) return;
-    const others = (c: CallState) => new Set(c.participants.filter((p) => !p.me && !p.joining).map((p) => p.device));
-    const then = others(was);
-    const nowIn = others(call);
-    if ([...nowIn].some((d) => !then.has(d))) play("peerJoin");
-    else if ([...then].some((d) => !nowIn.has(d))) play("peerLeave");
+    for (const sound of callSounds(was, call)) play(sound);
   }, [call]);
 }
 
