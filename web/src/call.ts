@@ -387,7 +387,9 @@ export class Calls {
   async join(where: string, channel: number, title: string, rights: CallRights, rejoin: Rejoin | null = null) {
     const { canSpeak, canVideo, canShareScreen } = rights;
     const attempt = ++this.joins;
-    await this.end(null);
+    // A rejoin keeps showing the dropped call until the new one is made,
+    // so the call bar stays and no leave or join sound plays.
+    await this.end(null, false, !rejoin);
     this.error = null;
     let lk: LiveKit;
     try {
@@ -506,7 +508,10 @@ export class Calls {
   async leave() {
     // A join still waiting on LiveKit doesn't go on.
     this.joins += 1;
-    await this.end(null);
+    // Between a rejoin ending the dropped call and making the new one,
+    // nothing is live, but the dropped call is still shown.
+    if (this.live) await this.end(null);
+    else this.changed();
   }
 
   async setMuted(muted: boolean) {
@@ -707,8 +712,9 @@ export class Calls {
   }
 
   /// Ends the call here. The engine leaves its call too, unless it was the
-  /// engine that left (`byEngine`).
-  private async end(message: string | null, byEngine = false) {
+  /// engine that left (`byEngine`). Unless `shown` is false, the app is
+  /// told that no call is under way.
+  private async end(message: string | null, byEngine = false, shown = true) {
     const live = this.live;
     if (!live) return;
     this.live = null;
@@ -727,7 +733,7 @@ export class Calls {
     this.stopOwnLevel(live);
     await live.room?.disconnect().catch(() => {});
     await live.context?.close().catch(() => {});
-    this.changed();
+    if (shown) this.changed();
   }
 
   private async event(where: string, event: CallEvent) {
