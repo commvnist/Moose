@@ -106,6 +106,48 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   once it has been downloaded whole, so a connection dropped part way
   through `curl … | sh` can't leave a half-done install.
 
+### Added
+
+- **Calls reconnect by themselves.** The call bar says "Reconnecting…"
+  while the connection comes back, and a call that drops is joined again
+  on its own (up to five tries over about half a minute, at once when the
+  network returns), keeping you muted or deafened as you were.
+- **Your own volume for each person.** Click a name in a call to set how
+  loud they play for you, from silent to 200%, or mute them for you alone.
+  The choice is kept on your device.
+- **Push to talk.** Choose push to talk in Settings › Voice and video and
+  set a talk key: you're heard while you hold it, and for a fifth of a
+  second after you let go. It works while ComVOIP is in front.
+- **Choose your microphone, speaker and camera**, and test your
+  microphone with a live level bar. A change applies in a call at once.
+- **Better sound and screens.** Voice is sent at 64 kbps by default (it
+  was 48), or 96 or 128 kbps if you choose. Screens can be shared at 720p
+  or 1080p at 60 frames a second, or at their own size, kept sharp for
+  text or smooth for motion.
+- **See who's muted and how well they're connected.** Each person in a
+  call shows a muted mark and connection bars; your own bars open your
+  round trip, jitter and bitrate, and each person's menu shows theirs.
+  Your own name lights up as you speak, and "You're muted" shows if you
+  talk while muted.
+- **Sound a browser held back plays at a click.** When a browser refuses
+  to play a call's sound until you click, the call bar says so with a
+  button that starts it.
+
+### Fixed
+
+- **Undeafening puts your microphone back.** Undeafen and you're unmuted
+  again if you were before deafening; unmuting while deafened undeafens.
+- **No clicks when strong noise suppression starts.** The first moments
+  of your voice through the strong noise filter no longer drop two tiny
+  slices of sound.
+
+### Security
+
+- **A removed device's old call keys stop working sooner.** After someone
+  is removed from a call, the previous keys of everyone still in it are
+  forgotten one second later instead of five, so the removed device can't
+  pass off sound or video as another member's in the meantime.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

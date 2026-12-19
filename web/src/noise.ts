@@ -13,6 +13,9 @@ const RATE = 48_000;
 export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions> {
   name = "rnnoise";
   processedTrack?: MediaStreamTrack;
+  /// The microphone as captured, before the filter: what a level meter
+  /// reads, since LiveKit mutes by disabling it.
+  input?: MediaStreamTrack;
   private context: AudioContext | null = null;
   private node: AudioWorkletNode | null = null;
 
@@ -37,6 +40,7 @@ export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProces
   }
 
   private async build(track: MediaStreamTrack) {
+    this.input = track;
     const context = new AudioContext({ sampleRate: RATE, latencyHint: "interactive" });
     this.context = context;
     await context.audioWorklet.addModule(workletUrl);

@@ -47,7 +47,9 @@ the call's own voices too); other systems share the picture only. The mute key s
 computer while a call is on, the app in the background too: the main
 process holds it as a global shortcut, and only a letter or digit with
 Ctrl or the Windows/⌘ key (not Ctrl+Alt, which is AltGr), or a function
-key, is accepted, so it never takes what someone types.
+key, is accepted, so it never takes what someone types. The push-to-talk
+key works only while the app is in front: a global shortcut reports a
+key's press but not its release.
 
 Hardening: context isolation, the Chromium sandbox for every page, no Node
 in pages, a preload (`src/preload.cjs`) that gives pages only the mute key,
