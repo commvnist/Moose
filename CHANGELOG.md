@@ -6,57 +6,6 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
-### Fixed
-
-- **Everyone behind one address reconnects together.** After a server
-  restart or a network change, up to 256 devices sharing one address (an
-  office, school or carrier network) sign in again at once, instead of 20
-  and then one every 6 seconds.
-- **Clearer "try again" answers.** Rate-limited answers carry
-  `Retry-After`, a request body the server can't read gets the usual error
-  (code, message and reference) instead of parser text, and the app waits
-  as long as the server asks before reconnecting.
-
-### Security
-
-- **Rate limits stay quick under a flood.** A flood of requests from
-  many networks at once no longer slows every request on the server, and
-  the memory rate limits use stays bounded.
-- **A few networks can't keep everyone else from connecting.** Each
-  site (an IPv6 /56, or one IPv4 address) may have only 32 connections
-  waiting to sign in, and when every place is taken the connection that
-  has waited longest makes room, so others still connect at once.
-- **Removing a device disconnects it at once.** A device removed from
-  your account loses its open connection right away; it used to keep it
-  until it next signed in.
-
-### Changed
-
-- **Opening a channel's history is faster.** Each sender's device
-  certificate is checked once rather than with every message, which
-  halves the time to open a page of history from the same few people.
-
-### Fixed
-
-- **A wrong key from one member no longer hides history from a new
-  member.** When you join a channel, the older messages' keys come from
-  members who already hold them. A member could answer first with wrong
-  keys, and the older messages then never opened, even once others sent
-  the right ones, and your device passed the wrong keys on to the next
-  newcomer. Every answer's keys are now tried, a key is kept only once it
-  opens a message, only kept keys are passed on, and keys are asked for
-  again when a held one fails.
-- **A message sent again after a reload is still shown once.** A server
-  that sent a message you had already read again under another id could
-  make it appear twice once the app had reloaded. The app now remembers
-  the last 4,096 messages it opened across reloads.
-- **A long chain of changes from one member can't stall the app.** When
-  a message names community changes your server doesn't have yet, the
-  app asks the sender for them. Each part of the sender's answer is now
-  checked once, rather than the whole chain again with every part, and a
-  message naming more than 500 changes past your server's is marked as
-  sent with an invalid community state rather than followed.
-
 ### Added
 
 - **The desktop app stays in the tray.** On Windows and Linux, closing
@@ -81,33 +30,6 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   (the three newest are kept), and stops with nothing changed if it can't.
   `install.sh --rollback` goes back to the image that ran before and
   prints how to restore the database and files too.
-
-### Changed
-
-- The Android app is built with Capacitor 9.2.0 (from 9.1.1), whose
-  command line no longer uses a version of `tar` with known advisories.
-
-### Fixed
-
-- **Link previews skip more addresses that aren't public sites.** The
-  desktop app no longer fetches a preview from benchmarking, documentation,
-  reserved or multicast addresses, or from IPv6 addresses that tunnel to a
-  private network (6to4, Teredo).
-- **The app READMEs no longer call the apps signed.** No signed desktop or
-  Android builds are published yet; the READMEs now say so, and that the
-  end-to-end guarantee holds for an app built from source.
-- **Full screen works in the desktop app.** "Full screen" on a shared
-  screen did nothing in the desktop app; it now fills the screen as in a
-  browser.
-- **Server logs can't fill the disk.** Every container in the stack now
-  keeps at most 50 MB of logs (five files of 10 MB); only LiveKit's were
-  bounded before. Run `install.sh --update` to apply it.
-- **A cut-off install download runs nothing.** The installer runs only
-  once it has been downloaded whole, so a connection dropped part way
-  through `curl … | sh` can't leave a half-done install.
-
-### Added
-
 - **Calls reconnect by themselves.** The call bar says "Reconnecting…"
   while the connection comes back, and a call that drops is joined again
   on its own (up to five tries over about half a minute, at once when the
@@ -132,24 +54,6 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Sound a browser held back plays at a click.** When a browser refuses
   to play a call's sound until you click, the call bar says so with a
   button that starts it.
-
-### Fixed
-
-- **Undeafening puts your microphone back.** Undeafen and you're unmuted
-  again if you were before deafening; unmuting while deafened undeafens.
-- **No clicks when strong noise suppression starts.** The first moments
-  of your voice through the strong noise filter no longer drop two tiny
-  slices of sound.
-
-### Security
-
-- **A removed device's old call keys stop working sooner.** After someone
-  is removed from a call, the previous keys of everyone still in it are
-  forgotten one second later instead of five, so the removed device can't
-  pass off sound or video as another member's in the meantime.
-
-### Added
-
 - **Keyboard shortcuts.** Ctrl+K (⌘K on a Mac) jumps to a channel,
   conversation or community by a few letters of its name; Alt+↑ and Alt+↓
   move between channels, with Shift between unread ones; Ctrl+/ lists the
@@ -161,6 +65,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Changed
 
+- **Opening a channel's history is faster.** Each sender's device
+  certificate is checked once rather than with every message, which
+  halves the time to open a page of history from the same few people.
+- The Android app is built with Capacitor 9.2.0 (from 9.1.1), whose
+  command line no longer uses a version of `tar` with known advisories.
 - **Smaller download.** The app's engine downloads about a sixth smaller
   (1.46 MB compressed instead of 1.75 MB), so the app opens sooner on a
   slow connection; its cryptography runs as fast as before.
@@ -170,6 +79,53 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Fixed
 
+- **Everyone behind one address reconnects together.** After a server
+  restart or a network change, up to 256 devices sharing one address (an
+  office, school or carrier network) sign in again at once, instead of 20
+  and then one every 6 seconds.
+- **Clearer "try again" answers.** Rate-limited answers carry
+  `Retry-After`, a request body the server can't read gets the usual error
+  (code, message and reference) instead of parser text, and the app waits
+  as long as the server asks before reconnecting.
+- **A wrong key from one member no longer hides history from a new
+  member.** When you join a channel, the older messages' keys come from
+  members who already hold them. A member could answer first with wrong
+  keys, and the older messages then never opened, even once others sent
+  the right ones, and your device passed the wrong keys on to the next
+  newcomer. Every answer's keys are now tried, a key is kept only once it
+  opens a message, only kept keys are passed on, and keys are asked for
+  again when a held one fails.
+- **A message sent again after a reload is still shown once.** A server
+  that sent a message you had already read again under another id could
+  make it appear twice once the app had reloaded. The app now remembers
+  the last 4,096 messages it opened across reloads.
+- **A long chain of changes from one member can't stall the app.** When
+  a message names community changes your server doesn't have yet, the
+  app asks the sender for them. Each part of the sender's answer is now
+  checked once, rather than the whole chain again with every part, and a
+  message naming more than 500 changes past your server's is marked as
+  sent with an invalid community state rather than followed.
+- **Link previews skip more addresses that aren't public sites.** The
+  desktop app no longer fetches a preview from benchmarking, documentation,
+  reserved or multicast addresses, or from IPv6 addresses that tunnel to a
+  private network (6to4, Teredo).
+- **The app READMEs no longer call the apps signed.** No signed desktop or
+  Android builds are published yet; the READMEs now say so, and that the
+  end-to-end guarantee holds for an app built from source.
+- **Full screen works in the desktop app.** "Full screen" on a shared
+  screen did nothing in the desktop app; it now fills the screen as in a
+  browser.
+- **Server logs can't fill the disk.** Every container in the stack now
+  keeps at most 50 MB of logs (five files of 10 MB); only LiveKit's were
+  bounded before. Run `install.sh --update` to apply it.
+- **A cut-off install download runs nothing.** The installer runs only
+  once it has been downloaded whole, so a connection dropped part way
+  through `curl … | sh` can't leave a half-done install.
+- **Undeafening puts your microphone back.** Undeafen and you're unmuted
+  again if you were before deafening; unmuting while deafened undeafens.
+- **No clicks when strong noise suppression starts.** The first moments
+  of your voice through the strong noise filter no longer drop two tiny
+  slices of sound.
 - **One message that can't be shown no longer blanks the app.** It shows
   "This message can't be shown" in its place, and a problem anywhere else
   offers Reload instead of leaving an empty page.
@@ -192,6 +148,20 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Security
 
+- **Rate limits stay quick under a flood.** A flood of requests from
+  many networks at once no longer slows every request on the server, and
+  the memory rate limits use stays bounded.
+- **A few networks can't keep everyone else from connecting.** Each
+  site (an IPv6 /56, or one IPv4 address) may have only 32 connections
+  waiting to sign in, and when every place is taken the connection that
+  has waited longest makes room, so others still connect at once.
+- **Removing a device disconnects it at once.** A device removed from
+  your account loses its open connection right away; it used to keep it
+  until it next signed in.
+- **A removed device's old call keys stop working sooner.** After someone
+  is removed from a call, the previous keys of everyone still in it are
+  forgotten one second later instead of five, so the removed device can't
+  pass off sound or video as another member's in the meantime.
 - **Stronger new passwords.** A new password, at sign-up or when changing
   keys, needs at least 12 characters and can't be one of the 10,000 most
   common passwords (digits or symbols added at the end included) or hold
