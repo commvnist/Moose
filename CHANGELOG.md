@@ -6,6 +6,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **One message that can't be shown no longer blanks the app.** It shows
+  "This message can't be shown" in its place, and a problem anywhere else
+  offers Reload instead of leaving an empty page.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

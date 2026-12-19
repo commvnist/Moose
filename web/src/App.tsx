@@ -14,6 +14,7 @@ import {
 } from "react";
 import { Calls, canShareScreens, type CallState } from "./call";
 import { desktop } from "./desktop";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { Client, WorkerError } from "./client";
 import {
   Cancelled,
@@ -4623,6 +4624,7 @@ const MessageList = memo(function MessageList({
             <span aria-hidden="true">{day(message.serverTime)}</span>
           </div>
         )}
+        <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
         <MessageRow
           shown={m}
           name={webhook ? webhook.name : label(sender)}
@@ -4647,10 +4649,20 @@ const MessageList = memo(function MessageList({
           names={names}
           actions={actions}
         />
+        </ErrorBoundary>
       </Fragment>
     );
   });
 });
+
+/// Shown in place of a message whose row couldn't be made.
+function rowFailed() {
+  return (
+    <div className="message unshown" role="note">
+      <p className="muted">This message can't be shown.</p>
+    </div>
+  );
+}
 
 /// Whether two renderings of a message row would differ. The worker sends
 /// every message afresh with each update, and the fold makes each row

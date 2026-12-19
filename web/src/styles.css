@@ -758,6 +758,17 @@ textarea:focus-visible {
   margin-bottom: 0.5rem;
 }
 
+.message.unshown p {
+  margin: 0;
+  font-style: italic;
+}
+
+.app-failed {
+  max-width: 32rem;
+  margin: 15vh auto;
+  padding: 0 1.25rem;
+}
+
 .empty {
   margin: auto;
   color: var(--muted);
