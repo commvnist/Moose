@@ -1168,23 +1168,38 @@ impl Device {
     /// Asks for history: returns the request to seal and send, and the
     /// secret that opens the answer.
     pub fn keyring_request(&self) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(None)
+        self.keyring_request_page(None, false)
     }
 
     /// Asks for the epoch keys below `before_epoch`: the next page after a
     /// keyring whose oldest epoch was `before_epoch`. A keyring reaching
     /// epoch 0 is the last.
     pub fn keyring_request_before(&self, before_epoch: u64) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(Some(before_epoch))
+        self.keyring_request_page(Some(before_epoch), false)
     }
 
-    fn keyring_request_page(&self, before_epoch: Option<u64>) -> (KeyringSecret, pb::Content) {
+    /// Asks again, after a keyring's keys failed to open history, for the
+    /// keys below `before_epoch` (none: the newest): every reader that
+    /// sees the request answers it, rather than the first to claim it.
+    pub fn keyring_request_from_every_reader(
+        &self,
+        before_epoch: Option<u64>,
+    ) -> (KeyringSecret, pb::Content) {
+        self.keyring_request_page(before_epoch, true)
+    }
+
+    fn keyring_request_page(
+        &self,
+        before_epoch: Option<u64>,
+        from_every_reader: bool,
+    ) -> (KeyringSecret, pb::Content) {
         let secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
         let public = x25519_dalek::PublicKey::from(&secret);
         let content = pb::Content {
             kind: Some(pb::content::Kind::KeyringRequest(pb::KeyringRequest {
                 seal_key: public.as_bytes().to_vec(),
                 before_epoch,
+                from_every_reader,
             })),
         };
         (KeyringSecret(secret), content)

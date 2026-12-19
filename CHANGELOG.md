@@ -23,8 +23,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   it opens a message the server stored while that key was in use. A key
   that opens only its own sender's messages is kept beside the others,
   never in their place; once another member's message confirms a key,
-  only confirmed keys are passed on. Keys are asked for again when held
-  ones fail.
+  only confirmed keys are passed on. When the keys you were sent fail,
+  your device asks again, and every member who holds them answers, so a
+  member who answers first can't keep the right keys out.
 - **A message sent again after a reload is still shown once.** A server
   that sent a message you had already read again under another id could
   make it appear twice once the app had reloaded. The app now remembers

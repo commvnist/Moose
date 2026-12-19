@@ -151,6 +151,9 @@ struct Double {
     page_omits: Vec<u64>,
     /// Texts the device sends are kept here rather than sent.
     swallow_sends: bool,
+    /// Claims of keyring requests are answered as claimed by another
+    /// device, without reaching the server.
+    refuse_keyring_claims: bool,
     swallowed: Vec<pb::SendMessage>,
     /// Sends and history requests lose their thread, pin-list and id
     /// fields on the way, as a server from before them ignores them.
@@ -408,6 +411,15 @@ impl Peer {
                     continue;
                 }
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::ClaimKeyringRequest(_)) if self.double.refuse_keyring_claims => {
+                    self.engine
+                        .receive(
+                            &refuse(ErrorCode::AlreadyDone).encode_to_vec(),
+                            self.clock(),
+                        )
+                        .unwrap();
+                    continue;
+                }
                 Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
                 Some(Request::ClaimCommit(_)) => {
@@ -8068,6 +8080,42 @@ async fn an_unreadable_text_asks_for_no_keys_unless_stored_in_its_epoch_without_
             .any(|e| matches!(e, Event::Message(m) if m.text == "old"))
     );
     assert_eq!(bob_peer.double.sent_control, 0);
+}
+
+#[tokio::test]
+async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_the_right_one() {
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
+    owner_peer.send(general, "old").await;
+    let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
+    // Carol's device holds a wrong key for the epoch of "old", and passes
+    // it on as any reader passes on the keys it holds.
+    let carol = Person::new();
+    let mut engine = Engine::new(
+        keys_for(&carol, &carol.device, carol.document(1, vec![])),
+        DOMAIN,
+        joining(),
+    )
+    .unwrap();
+    engine.inherit_keys(std::collections::BTreeMap::from([(
+        general,
+        std::collections::BTreeMap::from([(old_epoch, [7; 32])]),
+    )]));
+    let mut carol_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+
+    // Bob joins. Carol claims his request first and answers it with her
+    // key; the owner's device finds the request claimed.
+    owner_peer.double.refuse_keyring_claims = true;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut carol_peer, async {
+            bob_peer.ready(general).await;
+            bob_peer.text(general, "old").await;
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
