@@ -923,7 +923,8 @@ impl Newcomers {
 }
 
 /// A text `device` signs as sent in `channel` at `epoch`, sealed under
-/// `key`: what a member who chose a key itself can seal, at any time.
+/// `key`: what a member who chose a key itself can seal, at any time. Its
+/// body commits to no key, as 0.4.0 and earlier sealed.
 fn sealed_under(device: &Device, channel: Id, epoch: u64, key: [u8; 32], body: &str) -> Vec<u8> {
     let group_id = channel.to_be_bytes().to_vec();
     let signed = pb::SealedBody {
@@ -939,12 +940,20 @@ fn sealed_under(device: &Device, channel: Id, epoch: u64, key: [u8; 32], body: &
         device_certificate: Some(device.certificate.clone()),
         padding: Vec::new(),
     };
+    enveloped(&sealed.encode_to_vec(), channel, epoch, key)
+}
+
+/// A message's `Sealed`, `sealed`, put in an envelope of `channel` at
+/// `epoch` under `key`: what a member who holds a message's plaintext can
+/// seal again under a key of its choosing.
+fn enveloped(sealed: &[u8], channel: Id, epoch: u64, key: [u8; 32]) -> Vec<u8> {
+    let group_id = channel.to_be_bytes().to_vec();
     let nonce = [5u8; 24];
     let ciphertext = XChaCha20Poly1305::new((&key).into())
         .encrypt(
             XNonce::from_slice(&nonce),
             Payload {
-                msg: &sealed.encode_to_vec(),
+                msg: sealed,
                 aad: &envelope_aad(&group_id, epoch),
             },
         )
@@ -1004,6 +1013,47 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
         body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
         "before bob"
     );
+}
+
+#[test]
+fn another_members_text_sealed_again_under_a_wrong_key_confirms_nothing_and_does_not_open() {
+    let wrong = [7; 32];
+    let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+    let (old_epoch, channel) = (n.old_epoch, n.bob_group.name());
+    // Carol, who holds the old epoch's key, takes the owner's signed text
+    // and seals it again under a key of her choosing; the server stores it
+    // at that epoch. She offers Bob that key.
+    let plaintext = n.carol_group.sealed_plaintext(&n.before).unwrap();
+    let resealed = enveloped(&plaintext, channel, old_epoch, wrong);
+    let (secret, ask, _) = n.bob_asks();
+    n.carol_answers(&secret, &ask, wrong);
+    // The owner's signature commits to the owner's key, not Carol's.
+    assert!(n.bob_group.open_history(&resealed, old_epoch).is_err());
+    assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
+    assert!(held_keys(&n.bob_group, old_epoch).is_empty());
+}
+
+#[test]
+fn a_text_from_a_version_without_key_commitments_opens_but_confirms_no_key() {
+    let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+    let (old_epoch, channel) = (n.old_epoch, n.bob_group.name());
+    let right = confirmed(n.owner_group.epoch_keys())[&old_epoch];
+    // The owner's text as an earlier version sealed it: its body names no key.
+    let legacy = sealed_under(&n.owner, channel, old_epoch, right, "from 0.4.0");
+    let (secret, ask, _) = n.bob_asks();
+    n.carol_answers(&secret, &ask, right);
+    assert_eq!(
+        body(&n.bob_group.open_history(&legacy, old_epoch).unwrap()),
+        "from 0.4.0"
+    );
+    assert_eq!(held_keys(&n.bob_group, old_epoch), vec![right]);
+    assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
+    // A text whose body commits to the key confirms it.
+    assert_eq!(
+        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
+    assert!(n.bob_group.holds_confirmed_key(channel, old_epoch));
 }
 
 #[test]
@@ -1791,6 +1841,7 @@ fn envelope_by(
         names_key: Default::default(),
         profile: Vec::new(),
         token_key: Vec::new(),
+        key_commitment: Vec::new(),
         group_id: group_id.to_vec(),
         epoch,
         sent_at: 1,
@@ -4223,12 +4274,15 @@ fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_ep
     }
     assert!(carried.offer(5, members[4], [9; 32]));
     // Its own text opening with it proves nothing: still a candidate.
-    carried.opened_with(5, KeyUsed::Candidate(0), &members[4], true);
+    carried.opened_with(5, KeyUsed::Candidate(0), &members[4], true, true);
     assert_eq!(carried.keys[&5].len(), MAX_HELD);
+    assert!(!carried.keys[&5].iter().any(|h| *h.key == [9; 32]));
+    // Nor does another member's text whose body commits to no key.
+    carried.opened_with(5, KeyUsed::Candidate(0), &members[0], true, false);
     assert!(!carried.keys[&5].iter().any(|h| *h.key == [9; 32]));
     // Another member's text opening with it confirms it, in a place an
     // unconfirmed key held.
-    carried.opened_with(5, KeyUsed::Candidate(0), &members[0], true);
+    carried.opened_with(5, KeyUsed::Candidate(0), &members[0], true, true);
     let held = &carried.keys[&5];
     assert_eq!(held.len(), MAX_HELD);
     assert_eq!(*held[0].key, [9; 32]);
@@ -4318,11 +4372,11 @@ fn a_key_kept_before_vouchers_were_recorded_needs_texts_of_two_members_to_be_con
     assert!(!confirmed(&carried));
     // Carol's text opens with it first: she vouches for it, as if her
     // keyring had offered it.
-    carried.opened_with(5, KeyUsed::Held(0), &carol, true);
+    carried.opened_with(5, KeyUsed::Held(0), &carol, true, true);
     assert!(!confirmed(&carried));
-    carried.opened_with(5, KeyUsed::Held(0), &carol, true);
+    carried.opened_with(5, KeyUsed::Held(0), &carol, true, true);
     assert!(!confirmed(&carried));
     assert_eq!(carried.held_keys()[0].vouched_by, vec![carol]);
-    carried.opened_with(5, KeyUsed::Held(0), &dave, true);
+    carried.opened_with(5, KeyUsed::Held(0), &dave, true, true);
     assert!(confirmed(&carried));
 }

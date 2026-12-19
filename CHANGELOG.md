@@ -104,9 +104,14 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   that opens only its own sender's messages is kept beside the others,
   never in their place, and only one such key per member is kept; once
   another member's message confirms a key, only confirmed keys are passed
-  on. A member running a modified app can still make a wrong key look
-  confirmed by sealing another member's signed message again under it;
-  a follow-up closes that. A key stays unconfirmed when the app
+  on. Each message now names, under its sender's signature, the key it
+  was sealed under, and only such a message confirms a key, so a member
+  running a modified app can't make a wrong key look confirmed by sealing
+  another member's signed message again under it; that message doesn't
+  open. Messages from earlier versions still open but confirm no key, so
+  for conversations from before this update a device keeps passing on
+  every key it holds (up to four a key period), as it does while none is
+  confirmed. A key stays unconfirmed when the app
   restarts, when a channel moves between groups and when your account's
   keys change. Keys your device
   already held from an earlier version are checked the same way: until

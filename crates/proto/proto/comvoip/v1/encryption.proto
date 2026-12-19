@@ -52,6 +52,14 @@ message SealedBody {
   // a sealed message: readers given another key are told the server may be
   // telling members apart. Empty when sent signed in.
   bytes token_key = 32;
+  // HKDF-Expand(the channel key sealed under, "comvoip.v1 key-commitment",
+  // 32) (comvoip-core `key_commitment`): the signature covers which key
+  // the message was sealed under, so a member can't seal another member's
+  // signed body again under a wrong key and have it confirm that key.
+  // Empty from 0.4.0 and earlier, whose messages confirm no key. Numbered
+  // from 100, the range kept for encryption.proto fields after 0.4.0, so
+  // parallel work in 30-99 doesn't collide.
+  bytes key_commitment = 100;
 }
 
 message Content {
