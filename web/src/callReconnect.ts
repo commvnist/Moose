@@ -27,18 +27,25 @@ export function rejoins(reason: number | undefined, names: Record<number, string
   return reason === undefined || !MEANT.has(names[reason]);
 }
 
-/// Resolves after `ms` while the browser is online; offline, it waits for
-/// the network to come back. Coming back online ends the wait at once.
-export function waitToRejoin(ms: number): Promise<void> {
+/// How long a dropped call waits offline for the network before it ends.
+export const OFFLINE_LIMIT_MS = 120_000;
+
+/// Resolves true after `ms` while the browser is online; offline, it waits
+/// for the network to come back, which ends the wait at once. Resolves
+/// false if the network isn't back within `limit` of the start.
+export function waitToRejoin(ms: number, limit: number = OFFLINE_LIMIT_MS): Promise<boolean> {
   return new Promise((done) => {
-    const finish = () => {
+    const finish = (online: boolean) => {
       clearTimeout(timer);
-      removeEventListener("online", finish);
-      done();
+      clearTimeout(giveUp);
+      removeEventListener("online", back);
+      done(online);
     };
+    const back = () => finish(true);
     const timer = setTimeout(() => {
-      if (navigator.onLine) finish();
+      if (navigator.onLine) finish(true);
     }, ms);
-    addEventListener("online", finish);
+    const giveUp = setTimeout(() => finish(false), limit);
+    addEventListener("online", back);
   });
 }

@@ -11,7 +11,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Calls reconnect by themselves.** The call bar says "Reconnecting…"
   while the connection comes back, and a call that drops is joined again
   on its own (up to five tries over about half a minute, at once when the
-  network returns), keeping you muted or deafened as you were.
+  network returns), keeping you muted or deafened as you were. After two
+  minutes offline the call ends and says so.
 - **Your own volume for each person.** Click a name in a call to set how
   loud they play for you, from silent to 200%, or mute them for you alone.
   The choice is kept on your device.

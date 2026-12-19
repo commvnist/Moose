@@ -19,7 +19,7 @@ import type {
 } from "livekit-client";
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
-import { REJOIN_DELAYS_MS, rejoins, waitToRejoin } from "./callReconnect";
+import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, rejoins, waitToRejoin } from "./callReconnect";
 import { onPersonVolumes, personVolume, Playback } from "./callVolume";
 import type { Client } from "./client";
 import { LevelMeter } from "./micLevel";
@@ -456,8 +456,13 @@ export class Calls {
     this.live = live;
     this.changed();
     if (rejoin) {
-      await waitToRejoin(REJOIN_DELAYS_MS[rejoin.attempt - 1]);
+      const online = await waitToRejoin(REJOIN_DELAYS_MS[rejoin.attempt - 1]);
       if (this.live !== live) return;
+      if (!online) {
+        const minutes = OFFLINE_LIMIT_MS / 60_000;
+        await this.end(`The call ended: this device was offline for ${minutes} minutes. Join again when you're back online.`);
+        return;
+      }
     }
     try {
       await this.client.request({ op: "joinCall", where, channel });
