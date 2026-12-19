@@ -6559,7 +6559,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(jump).toHaveCount(0);
   });
 
-  test("a draft stays with its channel", async () => {
+  test("a draft stays with its channel, and the keyboard moves between channels", async () => {
     await owner.getByRole("button", { name: "Create channel", exact: true }).click();
     await owner.getByLabel("Channel name").fill("notes");
     await owner.getByRole("button", { name: "Create channel" }).last().click();
@@ -6573,5 +6573,26 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await notesBox.fill("for the notes channel");
     await owner.getByRole("button", { name: "general", exact: true }).click();
     await expect(box(owner)).toHaveValue("half a thought about @Max");
+
+    // Ctrl+K finds a channel by a few of its letters.
+    await owner.keyboard.press("Control+k");
+    const switcher = owner.getByRole("dialog", { name: "Jump to a channel or conversation" });
+    await expect(switcher).toBeVisible();
+    await switcher.getByRole("combobox").fill("nts");
+    await expect(switcher.getByRole("option").first()).toContainText("#notes");
+    await screen(owner, "quick-switcher");
+    await owner.keyboard.press("Enter");
+    await expect(switcher).toHaveCount(0);
+    await expect(notesBox).toHaveValue("for the notes channel");
+    // Alt+Up and Alt+Down step through the channels in the list's order.
+    await owner.keyboard.press("Alt+ArrowUp");
+    await expect(box(owner)).toBeVisible();
+    await owner.keyboard.press("Alt+ArrowDown");
+    await expect(notesBox).toBeVisible();
+    await owner.keyboard.press("Control+/");
+    await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible();
+    await screen(owner, "keyboard-shortcuts");
+    await owner.keyboard.press("Escape");
+    await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0);
   });
 });

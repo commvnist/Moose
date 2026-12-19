@@ -6,6 +6,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Added
+
+- **Keyboard shortcuts.** Ctrl+K (⌘K on a Mac) jumps to a channel,
+  conversation or community by a few letters of its name; Alt+↑ and Alt+↓
+  move between channels, with Shift between unread ones; Ctrl+/ lists the
+  shortcuts.
+
 ### Fixed
 
 - **One message that can't be shown no longer blanks the app.** It shows

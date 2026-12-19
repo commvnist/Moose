@@ -2928,6 +2928,85 @@ label.button-like:focus-within {
   flex: 1;
 }
 
+/* The quick switcher (Ctrl or Cmd K) and the list of shortcuts. */
+.quick-switcher input {
+  width: 100%;
+  font-size: 1rem;
+}
+
+.quick-switcher ul {
+  list-style: none;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  max-height: min(24rem, 60vh);
+  overflow-y: auto;
+}
+
+.quick-switcher li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.quick-switcher li.active {
+  background: var(--accent-soft);
+}
+
+/* Muted text is too faint on the highlight. */
+.quick-switcher li.active .detail {
+  color: var(--text);
+}
+
+.quick-switcher .name {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-switcher .name.unread {
+  font-weight: 700;
+}
+
+.quick-switcher .detail {
+  flex: 1;
+  font-size: 0.8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shortcuts {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.shortcuts th,
+.shortcuts td {
+  text-align: left;
+  padding: 0.4rem 0.25rem;
+  border-bottom: 1px solid var(--line);
+  font-weight: normal;
+}
+
+.shortcuts th {
+  white-space: nowrap;
+  padding-right: 1rem;
+}
+
+kbd {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  padding: 0.1rem 0.35rem;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--bg-soft);
+}
+
 /* Under a new password: why it won't do yet, or that it will. */
 .password-hint {
   display: block;

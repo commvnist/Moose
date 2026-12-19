@@ -17,6 +17,7 @@ import { Calls, canShareScreens, type CallState } from "./call";
 import { desktop } from "./desktop";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { draftKey, keepDraft, keptDraft } from "./drafts";
+import { Keyboard, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useLogScroll } from "./logScroll";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
@@ -1516,6 +1517,7 @@ function Shell({
       {adding && <AddServer onClose={() => setAdding(false)} />}
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
+      <Keyboard client={client} screen={screen} />
     </div>
   );
 }
@@ -1727,6 +1729,19 @@ function Chat({ screen }: { screen: Screen }) {
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
   useIncomingSound(screen.messages, screen.view?.me, channel?.id ?? null);
   useViewing(screen.host, channel?.id ?? null);
+  const showChannel = (id: number) => {
+    setSelected(id);
+    setPane("main");
+    setFocus(null);
+    setThread(null);
+  };
+  useWantedChannel(screen.host, showChannel);
+  useChannelKeys(
+    useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
+    channel?.id ?? null,
+    (id) => !!screen.badges[id],
+    showChannel,
+  );
 
   if (!community && screen.halted) {
     const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
@@ -1858,12 +1873,7 @@ function Chat({ screen }: { screen: Screen }) {
                     {c.kind === "text" ? (
                       <button
                         className={`channel${c.id === channel?.id ? " active" : ""}${screen.badges[c.id] && c.id !== channel?.id ? " unread" : ""}`}
-                        onClick={() => {
-                          setSelected(c.id);
-                          setPane("main");
-                          setFocus(null);
-                          setThread(null);
-                        }}
+                        onClick={() => showChannel(c.id)}
                         aria-current={c.id === channel?.id ? "page" : undefined}
                       >
                         <span className="sigil" aria-hidden="true">
