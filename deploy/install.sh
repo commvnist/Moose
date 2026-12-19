@@ -61,6 +61,7 @@ ensure_env() {
     if [ -n "${COMVOIP_PUBLIC_IP:-}" ] || [ -z "$ip" ]; then
         ip="$(public_ip "$1")" || exit 1
     fi
+    env_umask="$(umask)"
     umask 077
     touch "$DIR/.env"
     has() { grep -q "^$1=" "$DIR/.env"; }
@@ -79,6 +80,7 @@ ensure_env() {
     } | grep -v '^COMVOIP_PUBLIC_IP=' > "$DIR/.env.new"
     printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip" >> "$DIR/.env.new"
     mv "$DIR/.env.new" "$DIR/.env"
+    umask "$env_umask"
 }
 
 # How many gigabytes of files members may store: half the space free now
@@ -242,16 +244,18 @@ backup() {
     # afterwards keep the usual mode.
     old_umask="$(umask)"
     umask 077
-    mkdir -p "$DIR/backups" || fail "Couldn't make $DIR/backups for the backup an update takes first."
+    mkdir -p "$DIR/backups" || { put_back_env; fail "Couldn't make $DIR/backups for the backup an update takes first. Nothing was changed."; }
     chmod 700 "$DIR/backups"
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     dest="$DIR/backups/$stamp"
-    mkdir "$dest" || fail "Couldn't make $dest for the backup an update takes first."
+    mkdir "$dest" || { put_back_env; fail "Couldn't make $dest for the backup an update takes first. Nothing was changed."; }
     say "Backing up the server before updating, to $dest..."
-    for f in compose.yaml Caddyfile livekit.yaml .env; do
+    for f in compose.yaml Caddyfile livekit.yaml; do
         [ -f "$DIR/$f" ] || continue
         cp -p "$DIR/$f" "$dest/$f" || backup_fail "Couldn't copy $f into the backup."
     done
+    # .env as it was before the update added any setting.
+    cp -p "$DIR/.env.before" "$dest/.env" || backup_fail "Couldn't copy .env into the backup."
     # The image by its registry digest, which can be pulled again once
     # pruned; else (an image built here) by a tag that keeps it.
     running="$(compose ps -aq comvoipd 2>/dev/null | head -n 1)"
@@ -284,6 +288,7 @@ backup() {
         docker run --rm -v comvoip_media:/media:ro "$tools" tar -cf - -C /media . > "$dest/media.tar" \
             || backup_fail "Couldn't back up members' files."
     fi
+    rm -f "$DIR/.env.before"
     # The newest three are kept.
     set -- $(backups)
     while [ "$#" -gt 3 ]; do
@@ -294,7 +299,11 @@ backup() {
     umask "$old_umask"
 }
 
+# .env as it was before the update, after a backup that failed.
+put_back_env() { mv "$DIR/.env.before" "$DIR/.env" 2>/dev/null || true; }
+
 backup_fail() {
+    put_back_env
     rm -rf "$dest"
     docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
     fail "$1 Nothing was changed."
@@ -387,13 +396,17 @@ main() {
             [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
             # A server installed before calls holds nothing on their ports yet.
             [ -n "$(compose ps -q livekit 2>/dev/null)" ] || check_call_ports
+            # Compose needs every setting compose.yaml requires, also to
+            # back up, and a server installed before one was added lacks it
+            # until ensure_env adds it. A backup that fails puts .env back.
+            cp -p "$DIR/.env" "$DIR/.env.before" || fail "Couldn't copy $DIR/.env before updating. Nothing was changed."
+            domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
+            ensure_env "$domain"
             backup
             fetch compose.yaml
             fetch Caddyfile
             fetch livekit.yaml
             fetch install.sh
-            domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-            ensure_env "$domain"
             pull || fail "Couldn't download the update. The server keeps running its current version; try again later."
             drop_unchanged_image
             start "To go back to the version before the update, run: sudo sh $DIR/install.sh --rollback"
