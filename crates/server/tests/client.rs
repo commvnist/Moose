@@ -145,6 +145,9 @@ struct Double {
     captured: std::cell::RefCell<Vec<pb::StoredMessage>>,
     /// Stored messages added to every page of history.
     page_extra: Vec<pb::StoredMessage>,
+    /// Stored messages left out of every page of history, as messages
+    /// older than the pages read.
+    page_omits: Vec<u64>,
     /// Texts the device sends are kept here rather than sent.
     swallow_sends: bool,
     swallowed: Vec<pb::SendMessage>,
@@ -205,7 +208,10 @@ impl Double {
                 Reply::Messages(page) if self.drop_control => {
                     page.messages.retain(|m| !m.control);
                 }
-                Reply::Messages(page) if !self.page_extra.is_empty() => {
+                Reply::Messages(page)
+                    if !self.page_extra.is_empty() || !self.page_omits.is_empty() =>
+                {
+                    page.messages.retain(|m| !self.page_omits.contains(&m.id));
                     page.messages.extend(self.page_extra.iter().cloned());
                 }
                 _ => {}
@@ -7907,4 +7913,55 @@ async fn a_report_of_a_message_sent_sealed_is_checked_against_the_stored_envelop
         (shown.sender, shown.text.as_str()),
         (owner.id(), "sealed spam")
     );
+}
+
+#[tokio::test]
+async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    owner_peer.send(general, "once").await;
+    bob_peer.text(general, "once").await;
+    let stored = bob_peer
+        .double
+        .captured
+        .borrow()
+        .iter()
+        .rfind(|m| m.channel == general)
+        .cloned()
+        .unwrap();
+
+    // Reloaded, Bob reads only history newer than the text.
+    let double = Double {
+        page_omits: vec![stored.id],
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, 0, double).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer
+            .until(|e| matches!(e, Event::HistoryRead { channel, .. } if *channel == general))
+            .await;
+    })
+    .await;
+
+    // The server sends it again, live, under another id and framing.
+    let mut again = stored;
+    again.id += 1_000_000;
+    again.envelope.extend_from_slice(&[0x78, 0x01]);
+    let frame = pb::ServerFrame {
+        frame: Some(Frame::Event(pb::Event {
+            event: Some(pb::event::Event::Message(again)),
+        })),
+        space: 0,
+    };
+    bob_peer
+        .engine
+        .receive(&frame.encode_to_vec(), now_ms())
+        .unwrap();
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let shown = bob_peer
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::Message(m) if m.text == "once"))
+        .count();
+    assert_eq!(shown, 0);
 }

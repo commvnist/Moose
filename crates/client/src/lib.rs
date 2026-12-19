@@ -59,6 +59,9 @@ const KEY_PACKAGES: usize = 10;
 const ENTRIES_PAGE: u32 = 500;
 /// Messages of history loaded when a channel opens.
 const HISTORY_PAGE: u32 = 50;
+/// The most recently opened messages whose body ids a snapshot keeps
+/// (about 200 KiB), so a reload still shows a message once.
+const OPENED_KEPT: usize = 4096;
 /// Requests sent per second at most, and in a burst: below the server's
 /// per-connection limit (20 a second, bursts of 60), so a sign-in to a
 /// community with many channels is paced rather than refused.
@@ -981,9 +984,10 @@ struct Channel {
     ready: bool,
     /// Message ids already shown.
     seen: BTreeSet<u64>,
-    /// The ids of the texts opened ([`Opened::body_id`]), so one the server
+    /// The ids of the messages opened ([`Opened::body_id`]), each with the
+    /// stored message's id it was first opened as, so one the server
     /// stores or sends again under another id is shown once.
-    opened: BTreeSet<[u8; 32]>,
+    opened: BTreeMap<[u8; 32], u64>,
     /// The pin list shown: its message id and its pins.
     pins: Option<(u64, Vec<ThreadRef>)>,
 }
@@ -1132,6 +1136,9 @@ pub struct Engine {
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
+    /// The messages opened lately, by channel and body id, newest last, at
+    /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
+    opened_recent: VecDeque<(Id, [u8; 32])>,
     /// The entries of a side this log lost to a failover, still to be
     /// carried over as `LostBranch` parts once the log is caught up.
     lost_branch: Vec<Signed>,
@@ -1228,6 +1235,7 @@ impl Engine {
             attestations: Attestations::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
+            opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
             pending_side: None,
             now: 0,
@@ -1998,6 +2006,17 @@ impl Engine {
                     text: Some(t.text.saved()),
                 })
                 .collect(),
+            opened: self
+                .opened_recent
+                .iter()
+                .filter_map(|&(channel, body)| {
+                    Some(pb::OpenedBody {
+                        channel,
+                        body_id: body.to_vec(),
+                        message_id: *self.channels.get(&channel)?.opened.get(&body)?,
+                    })
+                })
+                .collect(),
         }
         .encode_to_vec()
     }
@@ -2093,6 +2112,18 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.measured = placement::Measured::restore(state.measurements, 0);
+        for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
+            let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
+                continue;
+            };
+            first_opening(
+                engine.channels.entry(o.channel).or_default(),
+                &mut engine.opened_recent,
+                o.channel,
+                body,
+                o.message_id,
+            );
+        }
         engine.sent = state
             .sent
             .into_iter()
@@ -6398,7 +6429,7 @@ impl Engine {
         match opened {
             Ok(opened) => {
                 ch.seen.insert(m.id);
-                if !ch.opened.insert(opened.body_id) {
+                if !first_opening(ch, &mut self.opened_recent, channel, opened.body_id, m.id) {
                     return;
                 }
                 if let Some(key) = opened.names_key {
@@ -6619,7 +6650,7 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
-            if !ch.opened.insert(o.body_id) {
+            if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, m.id) {
                 continue;
             }
             if let Some(key) = o.names_key {
@@ -6787,6 +6818,31 @@ fn sent_by_listed_device(community: Option<&Community>, opened: &Opened) -> bool
     community
         .and_then(|c| c.members.get(&opened.identity))
         .is_none_or(|m| m.identity.document().device(&opened.device).is_ok())
+}
+
+/// Whether message `id` of `channel`, whose signed body is `body`, is
+/// shown: unless that body was opened before as another stored message.
+/// The same stored message again is shown again, as when a reload reads
+/// it anew; within one connection `seen` keeps it from coming here twice.
+/// Notes it among the recent openings a snapshot keeps.
+fn first_opening(
+    ch: &mut Channel,
+    recent: &mut VecDeque<(Id, [u8; 32])>,
+    channel: Id,
+    body: [u8; 32],
+    id: u64,
+) -> bool {
+    match ch.opened.entry(body) {
+        std::collections::btree_map::Entry::Occupied(first) => *first.get() == id,
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(id);
+            if recent.len() == OPENED_KEPT {
+                recent.pop_front();
+            }
+            recent.push_back((channel, body));
+            true
+        }
+    }
 }
 
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {

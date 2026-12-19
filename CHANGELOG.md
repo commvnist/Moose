@@ -16,6 +16,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   newcomer. Every answer's keys are now tried, a key is kept only once it
   opens a message, only kept keys are passed on, and keys are asked for
   again when a held one fails.
+- **A message sent again after a reload is still shown once.** A server
+  that sent a message you had already read again under another id could
+  make it appear twice once the app had reloaded. The app now remembers
+  the last 4,096 messages it opened across reloads.
 
 ## [0.4.0] - 2026-12-16
 
