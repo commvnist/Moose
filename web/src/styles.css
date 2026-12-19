@@ -3017,3 +3017,29 @@ kbd {
 .password-hint.ok {
   color: var(--success);
 }
+
+/* On a phone the offers above a channel stay small, and only one shows at
+   a time (the server check once the recovery key's offer is put off), so
+   the conversation keeps most of the screen. */
+@media (max-width: 600px) {
+  .banner {
+    padding: 0.45rem 0.75rem;
+    gap: 0.35rem 0.5rem;
+    font-size: 0.82rem;
+    line-height: 1.35;
+  }
+  .banner > p {
+    flex: 1 1 100%;
+    margin: 0;
+  }
+  .banner .row {
+    gap: 0.4rem;
+  }
+  .banner .row button {
+    padding: 0.3rem 0.75rem;
+    font-size: 0.82rem;
+  }
+  .banner.recovery ~ .banner.call-check {
+    display: none;
+  }
+}

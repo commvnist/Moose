@@ -36,6 +36,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Notifications open the right place.** Clicking a notification while
   ComVOIP is closed opens the community or conversation it names, not
   just the app.
+- **More room on phones.** On narrow screens the setup offers above a
+  channel are compact and show one at a time.
 
 ### Security
 
