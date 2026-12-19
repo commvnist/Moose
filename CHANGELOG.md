@@ -17,6 +17,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Fixed
 
+- **Server logs can't fill the disk.** Every container in the stack now
+  keeps at most 50 MB of logs (five files of 10 MB); only LiveKit's were
+  bounded before. Run `install.sh --update` to apply it.
 - **A cut-off install download runs nothing.** The installer runs only
   once it has been downloaded whole, so a connection dropped part way
   through `curl … | sh` can't leave a half-done install.
