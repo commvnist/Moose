@@ -279,13 +279,17 @@ backup() {
     if docker volume inspect comvoip_media >/dev/null 2>&1; then
         tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)")" \
             || backup_fail "Couldn't find the database's image, which backs up members' files."
-        used_kb="$(docker run --rm -v comvoip_media:/media:ro "$tools" du -sk /media | awk '{ print $1 }')"
+        # volume-nocopy: an empty volume would otherwise take the owner of
+        # the tools image's own /media (root), and the server, which runs
+        # as another user, could no longer write files there.
+        media=type=volume,src=comvoip_media,dst=/media,volume-nocopy
+        used_kb="$(docker run --rm --mount "$media,readonly" "$tools" du -sk /media | awk '{ print $1 }')"
         free_kb="$(df -Pk "$dest" | awk 'NR == 2 { print $4 }')"
         case "$used_kb$free_kb" in ''|*[!0-9]*) backup_fail "Couldn't measure members' files or the free space in $DIR/backups." ;; esac
         # The archive must leave 1 GB free, for the database.
         [ "$free_kb" -gt $((used_kb + 1048576)) ] \
             || backup_fail "Members' files take $((used_kb / 1048576 + 1)) GB, and $DIR/backups has $((free_kb / 1048576)) GB free: not enough to back them up and leave 1 GB. Free some space (older backups in $DIR/backups can go), then run this again."
-        docker run --rm -v comvoip_media:/media:ro "$tools" tar -cf - -C /media . > "$dest/media.tar" \
+        docker run --rm --mount "$media,readonly" "$tools" tar -cf - -C /media . > "$dest/media.tar" \
             || backup_fail "Couldn't back up members' files."
     fi
     rm -f "$DIR/.env.before"
@@ -369,7 +373,7 @@ rollback() { # rollback [<backup>]
     say "    docker compose exec -T postgres pg_restore -U comvoip -d comvoip --single-transaction < $from/postgres.dump"
     if [ -f "$from/media.tar" ]; then
         tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)" 2>/dev/null)" || tools=postgres:18-alpine
-        say "    docker run --rm -v comvoip_media:/media -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
+        say "    docker run --rm --mount type=volume,src=comvoip_media,dst=/media,volume-nocopy -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
     fi
     say "    docker compose up -d"
     say ""
