@@ -2360,16 +2360,14 @@ impl Group {
     }
 
     /// The envelope, its channel and plaintext, opened with each key held
-    /// for its epoch in turn, then each candidate; and which key opened
-    /// it. With neither held nor candidate key for the epoch,
-    /// [`EncryptionError::NoEpochKey`]; with keys that all fail,
-    /// [`EncryptionError::BadMessage`].
-    /// An envelope's plaintext, the key of its epoch that opened it, and
+    /// for its epoch in turn, then each candidate; which key opened it; and
     /// whether the body inside commits to that key. A key that opens the
     /// envelope while the body commits to another is passed over: the
     /// cipher does not bind its key, so one ciphertext can be made to open
     /// under two keys, and the signed commitment says which one is the
-    /// sender's.
+    /// sender's. With neither held nor candidate key for the epoch,
+    /// [`EncryptionError::NoEpochKey`]; with keys that all fail,
+    /// [`EncryptionError::BadMessage`].
     fn decrypt(
         &self,
         envelope: &[u8],

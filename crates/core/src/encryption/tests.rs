@@ -4277,6 +4277,9 @@ fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_ep
     carried.opened_with(5, KeyUsed::Candidate(0), &members[4], true, true);
     assert_eq!(carried.keys[&5].len(), MAX_HELD);
     assert!(!carried.keys[&5].iter().any(|h| *h.key == [9; 32]));
+    // Nor does another member's text whose body commits to no key.
+    carried.opened_with(5, KeyUsed::Candidate(0), &members[0], true, false);
+    assert!(!carried.keys[&5].iter().any(|h| *h.key == [9; 32]));
     // Another member's text opening with it confirms it, in a place an
     // unconfirmed key held.
     carried.opened_with(5, KeyUsed::Candidate(0), &members[0], true, true);
