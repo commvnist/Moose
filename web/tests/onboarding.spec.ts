@@ -6553,10 +6553,8 @@ test.describe.serial("reading and writing in a busy channel", () => {
     const wasFirst = general(owner).locator(`[data-message="${firstShown}"]`);
     const earlier = general(owner).getByRole("button", { name: "Show earlier messages" });
     await expect(earlier).toBeVisible({ timeout: 30_000 });
+    // Near the top they load by themselves, with no click on the button.
     await general(owner).evaluate((el) => (el.scrollTop = 0));
-    // Where earlier messages don't load by themselves, the button does it.
-    await owner.waitForTimeout(500);
-    if (await earlier.isVisible()) await earlier.click();
     await expect(general(owner).getByText("note 1", { exact: true })).toBeAttached({ timeout: 30_000 });
     await expect(wasFirst).toBeInViewport();
     expect(await atEnd(owner)).toBe(false);
