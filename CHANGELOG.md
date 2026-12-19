@@ -6,6 +6,17 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A wrong key from one member no longer hides history from a new
+  member.** When you join a channel, the older messages' keys come from
+  members who already hold them. A member could answer first with wrong
+  keys, and the older messages then never opened, even once others sent
+  the right ones, and your device passed the wrong keys on to the next
+  newcomer. Every answer's keys are now tried, a key is kept only once it
+  opens a message, only kept keys are passed on, and keys are asked for
+  again when a held one fails.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

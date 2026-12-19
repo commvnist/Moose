@@ -964,8 +964,9 @@ struct Channel {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first.
     outbox: VecDeque<Outgoing>,
-    /// The secret that opens the answer to this device's keyring request,
-    /// while one is out.
+    /// The secret that opens the answers to this device's latest keyring
+    /// request. Kept for this connection, since the first answer may hold
+    /// a wrong key and a later one the right one.
     keyring: Option<KeyringSecret>,
     /// A keyring was asked for on this connection; asked again only after
     /// an answer brings keys, or on the next connection.
@@ -6497,26 +6498,25 @@ impl Engine {
             }
             Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
                 let Some(secret) = &ch.keyring else { return };
-                if let Ok(added) = self.device.accept_keyring(group, secret, opened, &readers) {
-                    ch.keyring = None;
-                    if added > 0 {
-                        // Older messages open now; a later page of keys, if
-                        // any is still missing, is asked for from there.
-                        ch.asked_keyring = false;
-                        self.request(
-                            Pending::History { channel },
-                            Request::GetHistory(pb::GetHistory {
-                                ids: vec![],
-                                pins: false,
-                                thread: 0,
-                                channel,
-                                before: 0,
-                                limit: HISTORY_PAGE,
-                            }),
-                        );
-                        // Pin lists sealed before this device's keys open now too.
-                        self.ask_pins(channel, 0, 1);
-                    }
+                if let Ok(added) = self.device.accept_keyring(group, secret, opened, &readers)
+                    && added > 0
+                {
+                    // Older messages may open now; a later page of keys, if
+                    // any is still missing or wrong, is asked for from there.
+                    ch.asked_keyring = false;
+                    self.request(
+                        Pending::History { channel },
+                        Request::GetHistory(pb::GetHistory {
+                            ids: vec![],
+                            pins: false,
+                            thread: 0,
+                            channel,
+                            before: 0,
+                            limit: HISTORY_PAGE,
+                        }),
+                    );
+                    // Pin lists sealed before this device's keys open now too.
+                    self.ask_pins(channel, 0, 1);
                 }
             }
             _ => {}
@@ -6533,13 +6533,14 @@ impl Engine {
             .is_some_and(|r| r.history.contains(&me));
         let slot = self.slot_of(channel);
         let Some(group) = slot
-            .and_then(|slot| self.slots.get(&slot))
-            .and_then(|s| s.group.as_ref())
+            .and_then(|slot| self.slots.get_mut(&slot))
+            .and_then(|s| s.group.as_mut())
         else {
             return (false, !messages.is_empty());
         };
         let community = self.community.as_ref();
         let newest_stored = messages.iter().map(|m| m.id).max();
+        let now_epoch = group.channel_epoch(channel);
         let ch = self.channels.entry(channel).or_default();
         let mut unopened = false;
         // Opened texts and pin lists, shown once the page is read.
@@ -6547,6 +6548,10 @@ impl Engine {
         // Some text was sealed before this device's oldest key, so only
         // another member's keyring opens it.
         let mut missing_older = false;
+        // The newest past epoch whose key this device holds or was offered
+        // but that failed to open a text: a keyring may have carried a
+        // wrong key, so the keys up to it are asked for again.
+        let mut wrong_key: Option<u64> = None;
         // Keyring requests in this page, and the requests already answered
         // in it (by the seal key each answer names).
         let mut requests = Vec::new();
@@ -6583,7 +6588,7 @@ impl Engine {
                 }
                 continue;
             }
-            let o = match group.open(&m.envelope) {
+            let o = match group.open_history(&m.envelope) {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel => continue,
@@ -6591,12 +6596,19 @@ impl Engine {
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
                     if group
-                        .channel_keys(channel)
-                        .keys()
-                        .next()
-                        .is_none_or(|&oldest| epoch < oldest)
+                        .oldest_key_epoch(channel)
+                        .is_none_or(|oldest| epoch < oldest)
                     {
                         missing_older = true;
+                    }
+                    unopened = true;
+                    continue;
+                }
+                Err(EncryptionError::BadMessage) => {
+                    if let Ok(envelope) = pb::Envelope::decode(m.envelope.as_slice())
+                        && now_epoch.is_some_and(|now| envelope.epoch < now)
+                    {
+                        wrong_key = wrong_key.max(Some(envelope.epoch));
                     }
                     unopened = true;
                     continue;
@@ -6662,11 +6674,18 @@ impl Engine {
             return (pins_counted, unopened);
         };
         let ch = self.channels.entry(channel).or_default();
-        if missing_older && may_read_history && !ch.asked_keyring {
+        if (missing_older || wrong_key.is_some()) && may_read_history && !ch.asked_keyring {
             ch.asked_keyring = true;
-            let oldest = group.channel_keys(channel).keys().next().copied();
-            let (secret, request) = match oldest {
-                Some(oldest) => self.device.keyring_request_before(oldest),
+            // Keys below the oldest held, or up to the newest epoch a
+            // wrong key may hold, whichever reaches further.
+            let oldest = group.oldest_key_epoch(channel);
+            let below = match (missing_older, wrong_key) {
+                (true, _) if oldest.is_none() => None,
+                (true, wrong) => oldest.max(wrong.map(|e| e + 1)),
+                (false, wrong) => wrong.map(|e| e + 1),
+            };
+            let (secret, request) = match below {
+                Some(below) => self.device.keyring_request_before(below),
                 None => self.device.keyring_request(),
             };
             ch.keyring = Some(secret);

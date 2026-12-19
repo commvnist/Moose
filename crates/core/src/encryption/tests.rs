@@ -696,6 +696,140 @@ fn a_new_reader_entitled_to_history_gets_the_keyring_and_reads_older_messages() 
     assert_eq!(body(&bob_group.open(&before).unwrap()), "before bob");
 }
 
+/// A keyring delivery to `request` from whoever seals it, carrying `keys`
+/// as given: what a member who chooses the keys itself sends.
+fn forged_keyring(requester: &Person, ask: &pb::Content, keys: Vec<pb::EpochKey>) -> pb::Content {
+    let Some(pb::content::Kind::KeyringRequest(ask)) = &ask.kind else {
+        unreachable!()
+    };
+    let seal_key: [u8; 32] = ask.seal_key.as_slice().try_into().unwrap();
+    pb::Content {
+        kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
+            device_key: requester.device_key().to_vec(),
+            request_seal_key: ask.seal_key.clone(),
+            sealed_keyring: sealed_box::seal(
+                KEYRING_LABEL,
+                &seal_key,
+                &pb::Keyring { keys }.encode_to_vec(),
+            ),
+        })),
+    }
+}
+
+#[test]
+fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() {
+    let (owner, carol, bob, dave) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&carol], &readers);
+    let (carol_device, mut carol_group) = joined.pop().unwrap();
+    let old_epoch = owner_group.epoch();
+    let before = owner_device
+        .seal(&owner_group, text("before bob"), None, 1)
+        .unwrap();
+
+    log.admit(&owner, &bob);
+    log.admit(&owner, &dave);
+    let after = log.readers(channel);
+    let (bob_device, dave_device) = (bob.device(), dave.device());
+    let packages: BTreeMap<PublicKey, Vec<u8>> = [&bob_device, &dave_device]
+        .iter()
+        .map(|d| (d.device_key(), d.key_package().unwrap()))
+        .collect();
+    let commit = owner_device
+        .reconcile(
+            &mut owner_group,
+            &after,
+            &|d| packages.get(d).cloned(),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    owner_group.merge_own_commit(&owner_device).unwrap();
+    carol_device
+        .process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()))
+        .unwrap();
+    let join = |d: &Device| {
+        d.join_at(
+            commit.welcome.as_ref().unwrap(),
+            commit.tree.as_deref().unwrap(),
+            commit_head_hint(&commit.commit),
+            |_| Ok(after.clone()),
+        )
+        .unwrap()
+    };
+    let (mut bob_group, mut dave_group) = (join(&bob_device), join(&dave_device));
+
+    let (secret, ask) = bob_device.keyring_request();
+    let request = owner_group
+        .open(&bob_device.seal(&bob_group, ask.clone(), None, 2).unwrap())
+        .unwrap();
+    // Carol answers first, with a key of her choosing for the old epoch.
+    let forged = forged_keyring(
+        &bob,
+        &ask,
+        vec![pb::EpochKey {
+            epoch: old_epoch,
+            key: vec![0; 32],
+        }],
+    );
+    let forged = bob_group
+        .open(&carol_device.seal(&carol_group, forged, None, 3).unwrap())
+        .unwrap();
+    bob_device
+        .accept_keyring(&mut bob_group, &secret, &forged, &after)
+        .unwrap();
+    // Unproven, her key is passed on to no one.
+    let mut dave_asks = |bob_device: &Device, bob_group: &Group, at: u64| {
+        let (dave_secret, dave_ask) = dave_device.keyring_request();
+        let request = bob_group
+            .open(&dave_device.seal(&dave_group, dave_ask, None, at).unwrap())
+            .unwrap();
+        let answer = bob_device
+            .answer_keyring(bob_group, &request, &after, after.head.sequence)
+            .unwrap();
+        let delivery = dave_group
+            .open(&bob_device.seal(bob_group, answer, None, at + 1).unwrap())
+            .unwrap();
+        dave_device
+            .accept_keyring(&mut dave_group, &dave_secret, &delivery, &after)
+            .unwrap();
+        dave_group.oldest_key_epoch(dave_group.name())
+    };
+    assert_ne!(dave_asks(&bob_device, &bob_group, 10), Some(old_epoch));
+
+    // The owner's honest answer still counts, and the old text opens.
+    let answer = owner_device
+        .answer_keyring(&owner_group, &request, &after, after.head.sequence)
+        .unwrap();
+    let delivery = bob_group
+        .open(&owner_device.seal(&owner_group, answer, None, 5).unwrap())
+        .unwrap();
+    assert!(
+        bob_device
+            .accept_keyring(&mut bob_group, &secret, &delivery, &after)
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(
+        body(&bob_group.open_history(&before).unwrap()),
+        "before bob"
+    );
+    // Proven by the text it opened, the owner's key is the one held and
+    // passed on.
+    assert_eq!(
+        bob_group.epoch_keys().get(&old_epoch),
+        owner_group.epoch_keys().get(&old_epoch)
+    );
+    assert_eq!(dave_asks(&bob_device, &bob_group, 20), Some(old_epoch));
+    assert_eq!(
+        body(&dave_group.open_history(&before).unwrap()),
+        "before bob"
+    );
+}
+
 #[test]
 fn a_keyring_goes_only_to_a_reader_entitled_to_history_and_opens_only_for_its_requester() {
     let (owner, bob, carol) = (Person::new(), Person::new(), Person::new());
