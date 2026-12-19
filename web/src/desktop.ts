@@ -13,6 +13,11 @@ export interface DesktopBridge {
   /// (desktop/src/preview.js), or null. Absent from desktop apps from
   /// before link previews.
   preview?(url: string): Promise<LinkPage | null>;
+  /// Shows `count` (unread, a whole number; 0 clears it) on the app's icon
+  /// and in its tray. False where the system has no count on its icon
+  /// (Windows still shows it in the tray). Absent from desktop apps from
+  /// before the tray.
+  setBadge?(count: number): Promise<boolean>;
 }
 
 /// A page's title, description, site name and image, as a link preview

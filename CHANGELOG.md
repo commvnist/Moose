@@ -17,9 +17,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Invite links open the apps.** Links of the form
   `comvoip://chat.example/invite#…` open the desktop or Android app at
   that invite; over a call, the apps ask first.
-- **Unread count on the desktop app's icon.** The app can show how many
-  conversations are unread on its icon (macOS and Linux docks) and in its
-  tray tooltip (Windows).
+- **Unread count on the desktop app's icon.** The app shows how many
+  mentions and conversation messages are unread on its icon (macOS and
+  Linux docks) and in its tray tooltip (Windows).
 - **Calls over TURN, opt in.** The self-hosting guide says how to turn on
   LiveKit's built-in TURN server on UDP port 3478, for networks that block
   the usual call ports, in a way updates keep.

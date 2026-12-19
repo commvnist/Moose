@@ -214,6 +214,27 @@ test.describe.serial("the desktop app", () => {
     await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
   });
 
+  test("a mention that arrives while the app isn't looked at is counted on its icon until read", async () => {
+    // Not looked at, as when its window is behind another.
+    await erin.page.evaluate(() => {
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+    });
+    const box = owner.page.getByRole("textbox", { name: "Message #general" });
+    await box.pressSequentially("@er");
+    await box.press("Enter");
+    await box.pressSequentially("chapter two is up");
+    await box.press("Enter");
+    const badge = () => erin.app.evaluate(({ app }) => app.getBadgeCount());
+    await expect.poll(badge, { timeout: 30_000 }).toBe(1);
+    // Looked at again: read, and the count goes.
+    await erin.page.evaluate(() => {
+      document.hasFocus = () => true;
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect.poll(badge, { timeout: 30_000 }).toBe(0);
+  });
+
   test("a file sent in a message is saved where the person picks in the save dialog", async () => {
     const bytes = Buffer.alloc(150_000);
     for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 13 + (i >> 9)) & 0xff;

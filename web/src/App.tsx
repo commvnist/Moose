@@ -14,6 +14,7 @@ import {
 } from "react";
 import { Calls, canShareScreens, type CallState } from "./call";
 import { desktop } from "./desktop";
+import { showUnreadOnIcon } from "./appBadge";
 import { Client, WorkerError } from "./client";
 import {
   Cancelled,
@@ -135,6 +136,7 @@ import type {
 } from "./protocol";
 
 const client = new Client();
+showUnreadOnIcon(client);
 const calls = new Calls(client);
 const profiles = new Profiles(client);
 

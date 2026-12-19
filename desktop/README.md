@@ -38,7 +38,7 @@ from. The installed app's File › Open at Login starts it in the tray
 when the person logs in (an XDG autostart entry on Linux). On Linux the tray needs a
 desktop that shows tray icons (some GNOME setups need an extension);
 opening the app again brings its window back. The number of unread
-conversations shows on the app's icon on macOS and on Linux docks that
+mentions and conversation messages shows on the app's icon on macOS and on Linux docks that
 show counts, and in the tray's tooltip on Windows; the page passes it
 through `setBadge` (`src/preload.cjs`).
 
