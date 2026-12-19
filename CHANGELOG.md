@@ -19,6 +19,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Changed
 
+- **Smaller download.** The app's engine downloads about a sixth smaller
+  (1.46 MB compressed instead of 1.75 MB), so the app opens sooner on a
+  slow connection; its cryptography runs as fast as before.
 - **Quicker saves.** Saving the app's encrypted state after each change
   spends a fraction of the time it did turning it into text (about 15 ms
   instead of 110 ms per megabyte).

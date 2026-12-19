@@ -59,9 +59,106 @@ opt-level = 2
 
 # The web app's engine (scripts/wasm.sh): whole-program optimisation makes
 # it a fifth smaller (a sixth once compressed), so browsers download and
-# compile less, and it runs as fast. The server keeps the faster-building
-# release profile.
+# compile less, and it runs as fast. Optimised for size, which takes a
+# further sixth off the compressed download (1.75 to 1.46 MB), but with the
+# cryptography below at full speed: Argon2id and MLS run as fast as at
+# opt-level 3, and replaying or restoring a large community's log takes
+# 5 to 9% longer. The server keeps the faster-building release profile.
 [profile.wasm]
 inherits = "release"
 lto = true
 codegen-units = 1
+opt-level = "s"
+
+[profile.wasm.package.argon2]
+opt-level = 3
+
+[profile.wasm.package.blake2]
+opt-level = 3
+
+[profile.wasm.package.curve25519-dalek]
+opt-level = 3
+
+[profile.wasm.package.ed25519-dalek]
+opt-level = 3
+
+[profile.wasm.package.x25519-dalek]
+opt-level = 3
+
+[profile.wasm.package.sha2]
+opt-level = 3
+
+[profile.wasm.package.chacha20]
+opt-level = 3
+
+[profile.wasm.package.chacha20poly1305]
+opt-level = 3
+
+[profile.wasm.package.poly1305]
+opt-level = 3
+
+[profile.wasm.package.aes]
+opt-level = 3
+
+[profile.wasm.package.aes-gcm]
+opt-level = 3
+
+[profile.wasm.package.ghash]
+opt-level = 3
+
+[profile.wasm.package.p256]
+opt-level = 3
+
+[profile.wasm.package.elliptic-curve]
+opt-level = 3
+
+[profile.wasm.package.libcrux-hacl-rs]
+opt-level = 3
+
+[profile.wasm.package.libcrux-curve25519]
+opt-level = 3
+
+[profile.wasm.package.libcrux-ml-kem]
+opt-level = 3
+
+[profile.wasm.package.libcrux-sha3]
+opt-level = 3
+
+[profile.wasm.package.libcrux-sha2]
+opt-level = 3
+
+[profile.wasm.package.libcrux-chacha20poly1305]
+opt-level = 3
+
+[profile.wasm.package.libcrux-poly1305]
+opt-level = 3
+
+[profile.wasm.package.libcrux-aead]
+opt-level = 3
+
+[profile.wasm.package.libcrux-aes]
+opt-level = 3
+
+[profile.wasm.package.libcrux-ed25519]
+opt-level = 3
+
+[profile.wasm.package.libcrux-ecdh]
+opt-level = 3
+
+[profile.wasm.package.libcrux-hkdf]
+opt-level = 3
+
+[profile.wasm.package.libcrux-hmac]
+opt-level = 3
+
+[profile.wasm.package.libcrux-p256]
+opt-level = 3
+
+[profile.wasm.package.libcrux-kem]
+opt-level = 3
+
+[profile.wasm.package.libcrux-intrinsics]
+opt-level = 3
+
+[profile.wasm.package.libcrux-secrets]
+opt-level = 3
