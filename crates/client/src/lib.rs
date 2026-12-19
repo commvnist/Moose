@@ -31,8 +31,8 @@ use trust::Attestations;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
 use comvoip_core::encryption::{
-    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, KeyringSecret,
-    Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
+    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
+    KeyringSecret, Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
 };
 use comvoip_core::identity::Document;
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
@@ -1901,6 +1901,19 @@ impl Engine {
                     channel_start: c.channel_start,
                     group_start: c.group_start,
                     epoch_keys: keys(&c.keys),
+                    more_keys: c
+                        .more_keys
+                        .iter()
+                        .map(|k| pb::HeldKey {
+                            epoch: k.epoch,
+                            key: k.key.to_vec(),
+                            vouched_by: k
+                                .vouched_by
+                                .iter()
+                                .map(|v| v.as_bytes().to_vec())
+                                .collect(),
+                        })
+                        .collect(),
                 })
                 .collect()
         };
@@ -2153,6 +2166,21 @@ impl Engine {
                 })
                 .collect::<Result<BTreeMap<_, _>, ClientError>>()
         };
+        let more_keys = |keys: Vec<pb::HeldKey>| {
+            keys.into_iter()
+                .map(|k| {
+                    Ok(HeldKey {
+                        epoch: k.epoch,
+                        key: k.key.try_into().map_err(|_| ClientError::Malformed)?,
+                        vouched_by: k
+                            .vouched_by
+                            .iter()
+                            .map(|v| PublicKey::from_bytes(v).map_err(|_| ClientError::Malformed))
+                            .collect::<Result<_, _>>()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, ClientError>>()
+        };
         for g in state.saved_groups {
             let saved_head = |sequence: u64, hash: &[u8]| {
                 <[u8; 32]>::try_from(hash)
@@ -2170,6 +2198,7 @@ impl Engine {
                             channel_start: c.channel_start,
                             group_start: c.group_start,
                             keys: epoch_keys(c.epoch_keys)?,
+                            more_keys: more_keys(c.more_keys)?,
                         })
                     })
                     .collect::<Result<Vec<_>, ClientError>>()?;
@@ -2210,6 +2239,7 @@ impl Engine {
                         channel_start: start,
                         group_start: start,
                         keys: keys.clone(),
+                        more_keys: Vec::new(),
                     }],
                     None,
                 )
@@ -5609,6 +5639,7 @@ impl Engine {
             for c in previous.carried() {
                 let epoch = c.channel_start + at.saturating_sub(c.group_start);
                 group.carry(c.channel, epoch + 1, at + 1, c.keys);
+                group.hold_more_keys(c.channel, c.more_keys);
             }
         } else {
             group.adopt_keys(previous.epoch_keys());
@@ -6620,7 +6651,7 @@ impl Engine {
                 }
                 continue;
             }
-            let o = match group.open_history(&m.envelope) {
+            let o = match group.open_history(&m.envelope, m.epoch) {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel => continue,

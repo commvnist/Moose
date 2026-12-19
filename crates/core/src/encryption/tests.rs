@@ -716,118 +716,376 @@ fn forged_keyring(requester: &Person, ask: &pb::Content, keys: Vec<pb::EpochKey>
     }
 }
 
+/// The owner and Carol share a channel; the owner seals `before` at
+/// `old_epoch`; then Bob and Dave join, too late to derive its key.
+struct Newcomers {
+    owner: Device,
+    owner_group: Group,
+    carol: Device,
+    carol_group: Group,
+    bob_person: Person,
+    bob: Device,
+    bob_group: Group,
+    dave: Device,
+    dave_group: Group,
+    old_epoch: u64,
+    before: Vec<u8>,
+    readers: Readers,
+}
+
+impl Newcomers {
+    /// `plant` runs while `old_epoch` is current, with Carol's device and
+    /// group: what a member seals then.
+    fn new(plant: impl FnOnce(&Device, &Group) -> Vec<Vec<u8>>) -> (Self, Vec<Vec<u8>>) {
+        let (owner, carol, bob, dave) =
+            (Person::new(), Person::new(), Person::new(), Person::new());
+        let mut log = Log::found(&owner);
+        log.admit(&owner, &carol);
+        let channel = log.channel(&owner);
+        let readers = log.readers(channel);
+        let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&carol], &readers);
+        let (carol_device, mut carol_group) = joined.pop().unwrap();
+        let old_epoch = owner_group.epoch();
+        let before = owner_device
+            .seal(&owner_group, text("before bob"), None, 1)
+            .unwrap();
+        let planted = plant(&carol_device, &carol_group);
+
+        log.admit(&owner, &bob);
+        log.admit(&owner, &dave);
+        let after = log.readers(channel);
+        let (bob_device, dave_device) = (bob.device(), dave.device());
+        let packages: BTreeMap<PublicKey, Vec<u8>> = [&bob_device, &dave_device]
+            .iter()
+            .map(|d| (d.device_key(), d.key_package().unwrap()))
+            .collect();
+        let commit = owner_device
+            .reconcile(
+                &mut owner_group,
+                &after,
+                &|d| packages.get(d).cloned(),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        owner_group.merge_own_commit(&owner_device).unwrap();
+        carol_device
+            .process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()))
+            .unwrap();
+        let join = |d: &Device| {
+            d.join_at(
+                commit.welcome.as_ref().unwrap(),
+                commit.tree.as_deref().unwrap(),
+                commit_head_hint(&commit.commit),
+                |_| Ok(after.clone()),
+            )
+            .unwrap()
+        };
+        let (bob_group, dave_group) = (join(&bob_device), join(&dave_device));
+        let newcomers = Self {
+            owner: owner_device,
+            owner_group,
+            carol: carol_device,
+            carol_group,
+            bob_person: bob,
+            bob: bob_device,
+            bob_group,
+            dave: dave_device,
+            dave_group,
+            old_epoch,
+            before,
+            readers: after,
+        };
+        (newcomers, planted)
+    }
+
+    /// Bob's keyring request: its secret, its content, and the request as
+    /// the owner opens it.
+    fn bob_asks(&self) -> (KeyringSecret, pb::Content, Opened) {
+        let (secret, ask) = self.bob.keyring_request();
+        let request = self
+            .owner_group
+            .open(
+                &self
+                    .bob
+                    .seal(&self.bob_group, ask.clone(), None, 2)
+                    .unwrap(),
+            )
+            .unwrap();
+        (secret, ask, request)
+    }
+
+    /// Carol answers Bob's request with `key` for the old epoch.
+    fn carol_answers(&mut self, secret: &KeyringSecret, ask: &pb::Content, key: [u8; 32]) {
+        let forged = forged_keyring(
+            &self.bob_person,
+            ask,
+            vec![pb::EpochKey {
+                epoch: self.old_epoch,
+                key: key.to_vec(),
+            }],
+        );
+        let forged = self
+            .bob_group
+            .open(&self.carol.seal(&self.carol_group, forged, None, 3).unwrap())
+            .unwrap();
+        self.bob
+            .accept_keyring(&mut self.bob_group, secret, &forged, &self.readers)
+            .unwrap();
+    }
+
+    /// The owner answers Bob's request honestly; how many keys were new.
+    fn owner_answers(&mut self, secret: &KeyringSecret, request: &Opened) -> usize {
+        let answer = self
+            .owner
+            .answer_keyring(
+                &self.owner_group,
+                request,
+                &self.readers,
+                self.readers.head.sequence,
+            )
+            .unwrap();
+        let delivery = self
+            .bob_group
+            .open(&self.owner.seal(&self.owner_group, answer, None, 5).unwrap())
+            .unwrap();
+        self.bob
+            .accept_keyring(&mut self.bob_group, secret, &delivery, &self.readers)
+            .unwrap()
+    }
+
+    /// The keys for `epoch` that Bob's answer to a request from Dave
+    /// carries, in order.
+    fn keys_bob_serves(&self, epoch: u64) -> Vec<[u8; 32]> {
+        let (secret, ask) = self.dave.keyring_request();
+        let request = self
+            .bob_group
+            .open(&self.dave.seal(&self.dave_group, ask, None, 30).unwrap())
+            .unwrap();
+        let answer = self
+            .bob
+            .answer_keyring(
+                &self.bob_group,
+                &request,
+                &self.readers,
+                self.readers.head.sequence,
+            )
+            .unwrap();
+        let Some(pb::content::Kind::KeyringDelivery(d)) = answer.kind else {
+            unreachable!()
+        };
+        let keyring = sealed_box::open(KEYRING_LABEL, &secret.0, &d.sealed_keyring).unwrap();
+        pb::Keyring::decode(keyring.as_slice())
+            .unwrap()
+            .keys
+            .into_iter()
+            .filter(|k| k.epoch == epoch)
+            .map(|k| k.key.try_into().unwrap())
+            .collect()
+    }
+
+    /// Dave asks Bob for keys, and takes Bob's answer; the oldest epoch
+    /// Dave then holds or was offered a key for.
+    fn dave_asks_bob(&mut self, at: u64) -> Option<u64> {
+        let (dave_secret, dave_ask) = self.dave.keyring_request();
+        let request = self
+            .bob_group
+            .open(
+                &self
+                    .dave
+                    .seal(&self.dave_group, dave_ask, None, at)
+                    .unwrap(),
+            )
+            .unwrap();
+        let answer = self
+            .bob
+            .answer_keyring(
+                &self.bob_group,
+                &request,
+                &self.readers,
+                self.readers.head.sequence,
+            )
+            .unwrap();
+        let delivery = self
+            .dave_group
+            .open(
+                &self
+                    .bob
+                    .seal(&self.bob_group, answer, None, at + 1)
+                    .unwrap(),
+            )
+            .unwrap();
+        self.dave
+            .accept_keyring(&mut self.dave_group, &dave_secret, &delivery, &self.readers)
+            .unwrap();
+        self.dave_group.oldest_key_epoch(self.dave_group.name())
+    }
+}
+
+/// A text `device` signs as sent in `channel` at `epoch`, sealed under
+/// `key`: what a member who chose a key itself can seal, at any time.
+fn sealed_under(device: &Device, channel: Id, epoch: u64, key: [u8; 32], body: &str) -> Vec<u8> {
+    let group_id = channel.to_be_bytes().to_vec();
+    let signed = pb::SealedBody {
+        group_id: group_id.clone(),
+        epoch,
+        sent_at: 4,
+        content: Some(text(body)),
+        nonce: vec![9; 16],
+        ..Default::default()
+    };
+    let sealed = pb::Sealed {
+        body: Some(device.key.sign(Purpose::Message, signed.encode_to_vec())),
+        device_certificate: Some(device.certificate.clone()),
+        padding: Vec::new(),
+    };
+    let nonce = [5u8; 24];
+    let ciphertext = XChaCha20Poly1305::new((&key).into())
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &sealed.encode_to_vec(),
+                aad: &envelope_aad(&group_id, epoch),
+            },
+        )
+        .unwrap();
+    pb::Envelope {
+        group_id,
+        epoch,
+        nonce: nonce.to_vec(),
+        ciphertext,
+    }
+    .encode_to_vec()
+}
+
+/// The keys `group` holds for its channel's `epoch`, confirmed or not.
+fn held_keys(group: &Group, epoch: u64) -> Vec<[u8; 32]> {
+    group.carried()[0]
+        .keys
+        .get(&epoch)
+        .copied()
+        .into_iter()
+        .chain(
+            group.carried()[0]
+                .more_keys
+                .iter()
+                .filter(|k| k.epoch == epoch)
+                .map(|k| k.key),
+        )
+        .collect()
+}
+
 #[test]
 fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() {
-    let (owner, carol, bob, dave) = (Person::new(), Person::new(), Person::new(), Person::new());
-    let mut log = Log::found(&owner);
-    log.admit(&owner, &carol);
-    let channel = log.channel(&owner);
-    let readers = log.readers(channel);
-    let (owner_device, mut owner_group, mut joined) = group_of(&owner, &[&carol], &readers);
-    let (carol_device, mut carol_group) = joined.pop().unwrap();
-    let old_epoch = owner_group.epoch();
-    let before = owner_device
-        .seal(&owner_group, text("before bob"), None, 1)
-        .unwrap();
-
-    log.admit(&owner, &bob);
-    log.admit(&owner, &dave);
-    let after = log.readers(channel);
-    let (bob_device, dave_device) = (bob.device(), dave.device());
-    let packages: BTreeMap<PublicKey, Vec<u8>> = [&bob_device, &dave_device]
-        .iter()
-        .map(|d| (d.device_key(), d.key_package().unwrap()))
-        .collect();
-    let commit = owner_device
-        .reconcile(
-            &mut owner_group,
-            &after,
-            &|d| packages.get(d).cloned(),
-            false,
-        )
-        .unwrap()
-        .unwrap();
-    owner_group.merge_own_commit(&owner_device).unwrap();
-    carol_device
-        .process_commit(&mut carol_group, &commit.commit, |_| Ok(after.clone()))
-        .unwrap();
-    let join = |d: &Device| {
-        d.join_at(
-            commit.welcome.as_ref().unwrap(),
-            commit.tree.as_deref().unwrap(),
-            commit_head_hint(&commit.commit),
-            |_| Ok(after.clone()),
-        )
-        .unwrap()
-    };
-    let (mut bob_group, mut dave_group) = (join(&bob_device), join(&dave_device));
-
-    let (secret, ask) = bob_device.keyring_request();
-    let request = owner_group
-        .open(&bob_device.seal(&bob_group, ask.clone(), None, 2).unwrap())
-        .unwrap();
+    let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+    let old_epoch = n.old_epoch;
+    let (secret, ask, request) = n.bob_asks();
     // Carol answers first, with a key of her choosing for the old epoch.
-    let forged = forged_keyring(
-        &bob,
-        &ask,
-        vec![pb::EpochKey {
-            epoch: old_epoch,
-            key: vec![0; 32],
-        }],
-    );
-    let forged = bob_group
-        .open(&carol_device.seal(&carol_group, forged, None, 3).unwrap())
-        .unwrap();
-    bob_device
-        .accept_keyring(&mut bob_group, &secret, &forged, &after)
-        .unwrap();
+    n.carol_answers(&secret, &ask, [0; 32]);
     // Unproven, her key is passed on to no one.
-    let mut dave_asks = |bob_device: &Device, bob_group: &Group, at: u64| {
-        let (dave_secret, dave_ask) = dave_device.keyring_request();
-        let request = bob_group
-            .open(&dave_device.seal(&dave_group, dave_ask, None, at).unwrap())
-            .unwrap();
-        let answer = bob_device
-            .answer_keyring(bob_group, &request, &after, after.head.sequence)
-            .unwrap();
-        let delivery = dave_group
-            .open(&bob_device.seal(bob_group, answer, None, at + 1).unwrap())
-            .unwrap();
-        dave_device
-            .accept_keyring(&mut dave_group, &dave_secret, &delivery, &after)
-            .unwrap();
-        dave_group.oldest_key_epoch(dave_group.name())
-    };
-    assert_ne!(dave_asks(&bob_device, &bob_group, 10), Some(old_epoch));
+    assert_ne!(n.dave_asks_bob(10), Some(old_epoch));
 
     // The owner's honest answer still counts, and the old text opens.
-    let answer = owner_device
-        .answer_keyring(&owner_group, &request, &after, after.head.sequence)
-        .unwrap();
-    let delivery = bob_group
-        .open(&owner_device.seal(&owner_group, answer, None, 5).unwrap())
-        .unwrap();
-    assert!(
-        bob_device
-            .accept_keyring(&mut bob_group, &secret, &delivery, &after)
-            .unwrap()
-            >= 1
-    );
+    assert!(n.owner_answers(&secret, &request) >= 1);
     assert_eq!(
-        body(&bob_group.open_history(&before).unwrap()),
+        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
         "before bob"
     );
     // Proven by the text it opened, the owner's key is the one held and
     // passed on.
     assert_eq!(
-        bob_group.epoch_keys().get(&old_epoch),
-        owner_group.epoch_keys().get(&old_epoch)
+        n.bob_group.epoch_keys().get(&old_epoch),
+        n.owner_group.epoch_keys().get(&old_epoch)
     );
-    assert_eq!(dave_asks(&bob_device, &bob_group, 20), Some(old_epoch));
+    assert_eq!(n.dave_asks_bob(20), Some(old_epoch));
     assert_eq!(
-        body(&dave_group.open_history(&before).unwrap()),
+        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
         "before bob"
     );
+}
+
+#[test]
+fn a_text_sent_later_under_a_wrong_key_for_an_old_epoch_makes_that_key_held_nowhere() {
+    let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+    let (old_epoch, now) = (n.old_epoch, n.bob_group.epoch());
+    let wrong = [7; 32];
+    let (secret, ask, request) = n.bob_asks();
+    n.carol_answers(&secret, &ask, wrong);
+    n.owner_answers(&secret, &request);
+    // Carol sends, now, a text naming the old epoch sealed under her key;
+    // the server stores it at the epoch now. Bob reads newest first.
+    let channel = n.bob_group.name();
+    let planted = sealed_under(&n.carol, channel, old_epoch, wrong, "planted");
+    assert_eq!(
+        body(&n.bob_group.open_history(&planted, now).unwrap()),
+        "planted"
+    );
+    assert_eq!(
+        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
+    assert_eq!(
+        held_keys(&n.bob_group, old_epoch),
+        vec![n.owner_group.epoch_keys()[&old_epoch]]
+    );
+    // What Bob passes on opens the old text, and holds no key of Carol's.
+    n.dave_asks_bob(10);
+    assert_eq!(
+        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
+    assert!(!held_keys(&n.dave_group, old_epoch).contains(&wrong));
+}
+
+#[test]
+fn a_wrong_key_planted_in_its_epoch_stands_beside_the_right_one_until_that_is_confirmed() {
+    let wrong = [7; 32];
+    let (mut n, sealed) = Newcomers::new(|carol, group| {
+        let epoch = group.channel_epoch(group.name()).unwrap();
+        vec![
+            sealed_under(carol, group.name(), epoch, wrong, "planted"),
+            carol.seal(group, text("carol then"), None, 2).unwrap(),
+        ]
+    });
+    let [planted, carol_then] = <[Vec<u8>; 2]>::try_from(sealed).unwrap();
+    let old_epoch = n.old_epoch;
+    let (secret, ask, request) = n.bob_asks();
+    n.carol_answers(&secret, &ask, wrong);
+    n.owner_answers(&secret, &request);
+    // Stored while its epoch was current, the planted text opens with
+    // Carol's key, which she alone vouches for; so does the owner's text
+    // with the owner's key.
+    assert_eq!(
+        body(&n.bob_group.open_history(&planted, old_epoch).unwrap()),
+        "planted"
+    );
+    assert_eq!(
+        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
+    assert!(
+        !n.bob_group
+            .holds_confirmed_key(n.bob_group.name(), old_epoch)
+    );
+    // Bob passes on both, so Dave opens the owner's text.
+    n.dave_asks_bob(10);
+    assert_eq!(
+        body(&n.dave_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
+
+    // Carol's honest text of the time opens with the owner's key, which
+    // she did not vouch for: it is confirmed, and only it is passed on.
+    assert_eq!(
+        body(&n.bob_group.open_history(&carol_then, old_epoch).unwrap()),
+        "carol then"
+    );
+    assert!(
+        n.bob_group
+            .holds_confirmed_key(n.bob_group.name(), old_epoch)
+    );
+    let right = n.owner_group.epoch_keys()[&old_epoch];
+    assert_eq!(n.keys_bob_serves(old_epoch), vec![right]);
 }
 
 #[test]
@@ -1871,9 +2129,12 @@ fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
 
 #[test]
 fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_largest_entry() {
-    let keys: BTreeMap<u64, Zeroizing<[u8; 32]>> = (1..=MAX_KEYRING_KEYS as u64 + 5)
-        .map(|e| (e, Zeroizing::new([e as u8; 32])))
-        .collect();
+    let held = |epochs: std::ops::RangeInclusive<u64>| -> BTreeMap<u64, Vec<Held>> {
+        epochs
+            .map(|e| (e, vec![Held::confirmed([e as u8; 32])]))
+            .collect()
+    };
+    let keys = held(1..=MAX_KEYRING_KEYS as u64 + 5);
     let newest = keyring_page(&keys, None);
     assert_eq!(newest.keys.len(), MAX_KEYRING_KEYS);
     assert_eq!(newest.keys[0].epoch, MAX_KEYRING_KEYS as u64 + 5);
@@ -1885,8 +2146,7 @@ fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_large
         vec![5, 4, 3, 2, 1]
     );
     assert!(keyring_page(&keys, Some(1)).keys.is_empty());
-    let mut with_zero = keys.clone();
-    with_zero.insert(0, Zeroizing::new([0; 32]));
+    let with_zero = held(0..=MAX_KEYRING_KEYS as u64 + 5);
     assert!(keyring_page(&with_zero, Some(0)).keys.is_empty());
 
     // The largest page, sealed to a request key and delivered beside the

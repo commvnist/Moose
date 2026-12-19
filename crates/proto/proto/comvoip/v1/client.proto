@@ -112,7 +112,19 @@ message CarriedChannel {
   uint64 channel = 1;
   uint64 channel_start = 2;
   uint64 group_start = 3;
+  // The first confirmed key held for each epoch that has one.
   repeated EpochKey epoch_keys = 4;
+  // Every other key held: more keys for an epoch, and keys only the
+  // members who sent them vouch for (comvoip-core `HeldKey`).
+  repeated HeldKey more_keys = 91;
+}
+
+message HeldKey {
+  uint64 epoch = 1;
+  bytes key = 2; // 32 bytes
+  // Identity keys of the members whose keyring offered it, while no
+  // message signed by anyone else has opened with it; empty: confirmed.
+  repeated bytes vouched_by = 3;
 }
 
 message StoreEntry {
