@@ -47,10 +47,14 @@ public class MainActivity extends BridgeActivity {
         open(intent);
     }
 
-    /** Shows what `intent` asks for: a shared invite link, the servers, else the latest server. */
+    /**
+     * Shows what `intent` asks for: a shared invite link, a comvoip:// link,
+     * the servers, else the latest server.
+     */
     private void open(Intent intent) {
         String link = null;
         if (Intent.ACTION_SEND.equals(intent.getAction())) link = sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT));
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) link = Routes.linkFromAppLink(intent.getDataString());
         List<String> saved = servers.list();
         String url;
         if (link != null) {

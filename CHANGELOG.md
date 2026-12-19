@@ -13,9 +13,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   notifications still come; the tray opens the app, mutes or unmutes, and
   quits. File › Keep Running in the Tray When Closed turns it off, and
   File › Open at Login starts the app in the tray when you log in.
-- **Invite links open the desktop app.** Links of the form
-  `comvoip://chat.example/invite#…` open the app at that invite; over a
-  call, it asks first.
+- **Invite links open the apps.** Links of the form
+  `comvoip://chat.example/invite#…` open the desktop or Android app at
+  that invite; over a call, the desktop app asks first.
 - **Unread count on the desktop app's icon.** The app can show how many
   conversations are unread on its icon (macOS and Linux docks) and in its
   tray tooltip (Windows).
