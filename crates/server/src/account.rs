@@ -12,7 +12,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Json;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -43,6 +42,7 @@ use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
 use crate::gateway::{client_ip, now_seconds};
 use crate::identity::{LoginError, accept_document};
+use crate::json::Json;
 use crate::limits::Limiter;
 use crate::spaces::Lookup;
 use crate::{App, community, db, random_bytes};
@@ -134,6 +134,9 @@ pub struct Failure {
     status: StatusCode,
     error: ApiError,
     cause: String,
+    /// Whole seconds until a refused request may be made again, sent as
+    /// `Retry-After`.
+    retry_after: Option<u64>,
 }
 
 impl Failure {
@@ -142,6 +145,7 @@ impl Failure {
             status,
             error: ApiError::new(code, message),
             cause: String::new(),
+            retry_after: None,
         }
     }
 
@@ -160,6 +164,7 @@ impl Failure {
             status: StatusCode::BAD_REQUEST,
             error: ApiError::malformed(),
             cause: String::new(),
+            retry_after: None,
         }
     }
 
@@ -180,11 +185,14 @@ impl Failure {
     }
 
     pub(crate) fn limited(wait: u64) -> Self {
-        Self::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            ErrorCode::RateLimited,
-            &format!("Slow down. Try again in {wait} seconds."),
-        )
+        Self {
+            retry_after: Some(wait),
+            ..Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RateLimited,
+                &format!("Slow down. Try again in {wait} seconds."),
+            )
+        }
     }
 }
 
@@ -194,6 +202,7 @@ impl From<ServerError> for Failure {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             error: ApiError::internal(),
             cause: e.to_string(),
+            retry_after: None,
         }
     }
 }
@@ -211,6 +220,7 @@ impl From<LoginError> for Failure {
                 status: StatusCode::BAD_REQUEST,
                 error,
                 cause: String::new(),
+                retry_after: None,
             },
             LoginError::Server(e) => e.into(),
         }
@@ -234,7 +244,13 @@ impl IntoResponse for Failure {
                 space: hub.space,
             }),
         };
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(wait) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(wait));
+        }
+        response
     }
 }
 
@@ -856,6 +872,7 @@ async fn admitting_member(app: &App, identity: &PublicKey) -> Result<KnownIdenti
             status: StatusCode::FORBIDDEN,
             error: e,
             cause: String::new(),
+            retry_after: None,
         },
         _ => not_a_member(),
     })
@@ -892,6 +909,7 @@ async fn admit(
                 status: StatusCode::FORBIDDEN,
                 error,
                 cause: String::new(),
+                retry_after: None,
             }),
         };
     }
@@ -1017,7 +1035,7 @@ async fn create_account(
         // account is then refused: the gateway stores the documents of
         // everyone who signs in. A move's is stored below, only once its
         // checks pass, since it names this server as the identity's home.
-        accept_document(&app.pool, &signed, None).await?;
+        accept_document(&app.pool, &app.events, &signed, None).await?;
     }
     let mut tx = app.pool.begin().await?;
     // One account creation at a time, so the counts below cannot race.
@@ -1676,6 +1694,7 @@ pub async fn invite_preview(
             status: StatusCode::FORBIDDEN,
             error,
             cause: String::new(),
+            retry_after: None,
         }),
     }
 }
@@ -2053,6 +2072,14 @@ pub async fn identity_put(
             .await?;
     }
     tx.commit().await?;
+    app.events.devices_revoked(
+        document.identity_key,
+        document
+            .revoked
+            .difference(&current.revoked)
+            .copied()
+            .collect(),
+    );
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

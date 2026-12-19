@@ -8,7 +8,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::Json;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -20,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account::{Failure, bearer_hash, decode_b64, lock_account, signed_in};
 use crate::gateway::client_ip;
+use crate::json::Json;
 use crate::{App, community};
 
 /// Wrong proofs a share takes before it is deleted.

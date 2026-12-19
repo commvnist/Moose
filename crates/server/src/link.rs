@@ -9,7 +9,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -21,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::{Failure, decode_b64};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
+use crate::json::Json;
 use crate::limits::{Limiter, Places};
 use crate::{App, community, random_bytes};
 

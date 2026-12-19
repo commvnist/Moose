@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { AppFailed, ErrorBoundary } from "./ErrorBoundary";
 import { startOffline } from "./offline";
 import "./styles.css";
 
@@ -21,7 +22,9 @@ function UpdatePrompt() {
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary what="the app" fallback={(retry) => <AppFailed retry={retry} />}>
+      <App />
+    </ErrorBoundary>
     <UpdatePrompt />
   </StrictMode>,
 );

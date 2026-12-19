@@ -6,6 +6,7 @@ use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
 use sqlx::PgPool;
 
+use crate::bus::Events;
 use crate::error::{ApiError, ServerError};
 
 /// A device that proved it holds a key certified by an identity.
@@ -28,6 +29,7 @@ fn bad_signature() -> ApiError {
 /// is a member, since its log can carry newer recovery changes.
 pub async fn login(
     pool: &PgPool,
+    events: &Events,
     server_name: &str,
     nonce: &[u8],
     auth: &pb::Auth,
@@ -51,7 +53,7 @@ pub async fn login(
     if challenge.nonce != nonce || challenge.server_name != server_name {
         return Err(LoginError::Api(bad_signature()));
     }
-    let (document, _) = accept_document(pool, presented, known).await?;
+    let (document, _) = accept_document(pool, events, presented, known).await?;
     match document.device(&device) {
         Ok(_) => Ok(Session {
             identity: document.identity_key,
@@ -83,6 +85,7 @@ impl From<sqlx::Error> for LoginError {
 /// `None`.
 pub async fn publish(
     pool: &PgPool,
+    events: &Events,
     publisher: &PublicKey,
     presented: &Signed,
     known: KnownIdentity,
@@ -95,22 +98,32 @@ pub async fn publish(
             "You can only publish your own identity.",
         )));
     }
-    let (_, changed) = accept_document(pool, presented, Some(known)).await?;
+    let (_, changed) = accept_document(pool, events, presented, Some(known)).await?;
     Ok(changed)
 }
 
 /// Verifies a presented document against what is known of its identity and
 /// stores it if it is newer. Returns the newest document known, which may
 /// be the stored one when the presented one is older, and the signed
-/// document if storing it changed the stored row.
+/// document if storing it changed the stored row. A stored change closes
+/// the open connections of the devices it newly revokes, wherever they
+/// are.
 pub async fn accept_document(
     pool: &PgPool,
+    events: &Events,
     presented: &Signed,
     known: Option<KnownIdentity>,
 ) -> Result<(Document, Option<Signed>), LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
     let stored = stored_document(pool, &document.identity_key).await?;
+    // What the stored document revokes; all is new against one that no
+    // longer verifies.
+    let was_revoked = stored.as_ref().map(|s| {
+        identity::verify_document(s)
+            .map(|d| d.revoked)
+            .unwrap_or_default()
+    });
     let mut known = match (known, &stored) {
         (Some(mut k), Some(s)) => {
             // Either may be newer; the community's view pins the recovery key.
@@ -156,6 +169,15 @@ pub async fn accept_document(
     if let Some(signed) = newest_signed
         && store(pool, &newest, &signed).await?
     {
+        // Removals new against the stored document; the rest were closed
+        // when their removal was stored. With none stored, every removal:
+        // a device may have signed in on the community's copy, which is
+        // not stored, or alongside another first sign-in.
+        let newly_revoked = match &was_revoked {
+            Some(was) => newest.revoked.difference(was).copied().collect(),
+            None => newest.revoked.iter().copied().collect(),
+        };
+        events.devices_revoked(newest.identity_key, newly_revoked);
         changed = Some(signed);
     }
     Ok((newest, changed))

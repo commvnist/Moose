@@ -19,12 +19,14 @@ const MAX_REDIRECTS = 3;
 const TIMEOUT_MS = 5000;
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-/// Whether `address` (an IP address as text) is on this machine or a
-/// private, shared or link-local network.
+/// Whether `address` (an IP address as text) is on this machine, a
+/// private, shared or link-local network, or anywhere else no public site
+/// is: reserved, documentation, benchmarking and multicast ranges, and
+/// IPv6 addresses that carry such an IPv4 address or tunnel to one.
 export function isPrivateAddress(/** @type {string} */ address) {
   const v4 = address.startsWith("::ffff:") ? address.slice(7) : address;
   if (isIP(v4) === 4) {
-    const [a, b] = v4.split(".").map(Number);
+    const [a, b, c] = v4.split(".").map(Number);
     return (
       a === 0 ||
       a === 10 ||
@@ -32,19 +34,48 @@ export function isPrivateAddress(/** @type {string} */ address) {
       (a === 100 && b >= 64 && b <= 127) ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+      (a === 192 && b === 88 && c === 99) ||
       (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      (a === 198 && b === 51 && c === 100) ||
+      (a === 203 && b === 0 && c === 113) ||
+      // Multicast, reserved and broadcast: 224.0.0.0 and up.
       a >= 224
     );
   }
-  const v6 = address.toLowerCase();
-  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v6);
-  if (mapped) {
-    const [high, low] = [parseInt(mapped[1], 16), parseInt(mapped[2], 16)];
-    return isPrivateAddress(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+  const groups = ipv6Groups(address);
+  if (!groups) return true;
+  const [g0, g1, g2] = groups;
+  const v4At = (/** @type {number} */ high, /** @type {number} */ low) => `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+  // IPv4-mapped: as the IPv4 address it maps.
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) return isPrivateAddress(v4At(groups[6], groups[7]));
+  // 6to4 (2002::/16): as the IPv4 address it tunnels to.
+  if (g0 === 0x2002) return isPrivateAddress(v4At(g1, g2));
+  // Teredo (2001::/32) and documentation (2001:db8::/32).
+  if (g0 === 0x2001 && (g1 === 0 || g1 === 0xdb8)) return true;
+  // Only global unicast (2000::/3) is public: this leaves out loopback,
+  // IPv4-compatible and NAT64 (64:ff9b::/96) addresses, discard-only,
+  // unique-local, link- and site-local, and multicast.
+  return (g0 & 0xe000) !== 0x2000;
+}
+
+/// The eight 16-bit groups of an IPv6 address as text (an IPv4 address
+/// in its last 32 bits too), or null if it isn't one.
+function ipv6Groups(/** @type {string} */ address) {
+  if (isIP(address) !== 6) return null;
+  let text = address.toLowerCase();
+  const dotted = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (dotted) {
+    const [a, b, c, d] = dotted[2].split(".").map(Number);
+    text = `${dotted[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
   }
-  // Other addresses that embed IPv4 ones (compatible, NAT64) count as
-  // private, as do loopback, unique-local, link-local and multicast.
-  return v6.startsWith("::") || v6.startsWith("64:ff9b:") || /^f[cd]/.test(v6) || /^fe[89ab]/.test(v6) || /^ff/.test(v6);
+  const [head, tail] = text.split("::");
+  const part = (/** @type {string | undefined} */ s) => (s ? s.split(":").map((g) => parseInt(g, 16)) : []);
+  const front = part(head);
+  const back = part(tail);
+  const groups = tail === undefined ? front : [...front, ...Array(8 - front.length - back.length).fill(0), ...back];
+  return groups.length === 8 ? groups : null;
 }
 
 /// The link as a URL that may be previewed, or null: http(s) on the
@@ -64,13 +95,14 @@ export function previewable(/** @type {string} */ text) {
   return url;
 }
 
-/// Looks a host name up as Node's connections do, refusing it unless
-/// every address it has is public. The connection goes to an address this
-/// checked, so a name that answers differently a moment later (DNS
-/// rebinding) can't lead it onto this machine's network.
-/** @type {import("node:net").LookupFunction} */
-export const publicLookup = (hostname, options, callback) => {
-  lookup(hostname, { ...options, all: true }, (error, addresses) => {
+/// A lookup that asks `resolve` (Node's `dns.lookup`, or a stand-in) as
+/// Node's connections do, refusing a name unless every address it has is
+/// public. The connection goes to an address this checked, so a name that
+/// answers differently a moment later (DNS rebinding) can't lead it onto
+/// this machine's network.
+/** @returns {import("node:net").LookupFunction} */
+export function makePublicLookup(/** @type {typeof lookup} */ resolve) {
+  return (hostname, options, callback) => resolve(hostname, { ...options, all: true }, (error, addresses) => {
     if (error) return callback(error, "", 4);
     if (addresses.length === 0 || addresses.some((a) => isPrivateAddress(a.address))) {
       return callback(Object.assign(new Error(`${hostname} has an address on a private network`), { code: "EPRIVATE" }), "", 4);
@@ -78,7 +110,9 @@ export const publicLookup = (hostname, options, callback) => {
     if (options.all) return /** @type {any} */ (callback)(null, addresses);
     callback(null, addresses[0].address, addresses[0].family);
   });
-};
+}
+
+export const publicLookup = makePublicLookup(lookup);
 
 /// A fetch for previews: Node's own requests, connecting only to the
 /// addresses `publicLookup` allowed, never following a redirect, sending

@@ -46,6 +46,25 @@ export function linkToOpen(text) {
 }
 
 /**
+ * The invite or setup link a `comvoip://` link stands for, the scheme the
+ * app is registered for: `comvoip://chat.example/invite#…` is
+ * `https://chat.example/invite#…`. Null for anything else.
+ * @param {string} text
+ * @returns {URL | null}
+ */
+export function linkFromAppLink(text) {
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "comvoip:" || url.username || url.password || url.search || !url.host) return null;
+  // Parsed again as HTTPS, which checks the host as a web address does.
+  return linkToOpen(`https://${url.host}${url.pathname}${url.hash}`);
+}
+
+/**
  * Whether a page at `from` may move the window to `to`. The setup page
  * opens only invite and setup links; an app page opens other app pages,
  * and another server's root only as part of a link (never a bare

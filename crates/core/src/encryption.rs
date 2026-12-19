@@ -433,7 +433,30 @@ impl Signer for DeviceSigner<'_> {
 #[derive(Default)]
 struct Verified(std::cell::RefCell<std::collections::HashMap<[u8; 32], (PublicKey, PublicKey)>>);
 
+/// The most certificates a group's [`Verified`] keeps for opening
+/// messages; past this it starts again. A member can sign any number of
+/// device certificates for its own identity.
+const MAX_VERIFIED_SENDERS: usize = 4096;
+
 impl Verified {
+    /// Who a message's device certificate belongs to, verified once per
+    /// distinct certificate: [`certificate_owner`] depends on nothing but
+    /// the certificate's fields, so the same encoding always gives the same
+    /// answer. Only certificates that verify are kept.
+    fn sender(&self, certificate: &Signed) -> Result<(PublicKey, PublicKey), EncryptionError> {
+        let digest: [u8; 32] = Sha256::digest(certificate.encode_to_vec()).into();
+        if let Some(owner) = self.0.borrow().get(&digest).copied() {
+            return Ok(owner);
+        }
+        let owner = certificate_owner(certificate)?;
+        let mut known = self.0.borrow_mut();
+        if known.len() >= MAX_VERIFIED_SENDERS {
+            known.clear();
+        }
+        known.insert(digest, owner);
+        Ok(owner)
+    }
+
     /// Who a leaf belongs to: its credential is a device certificate for
     /// the leaf's signature key.
     fn leaf_owner(
@@ -716,7 +739,7 @@ impl Device {
         head: Head,
     ) -> Result<Group, EncryptionError> {
         let mut group = self.build_group(&group_id(channel, start), head)?;
-        group.carry(channel, start, start, BTreeMap::new());
+        group.carry(channel, start, start, Vec::new());
         Ok(group)
     }
 
@@ -784,7 +807,7 @@ impl Device {
         let mut group = self.join_shared_at(welcome, tree, hint, readers)?;
         if !group.call {
             let (name, start) = (group.name, group.start);
-            group.carry(name, start, start, BTreeMap::new());
+            group.carry(name, start, start, Vec::new());
         }
         Ok(group)
     }
@@ -1099,8 +1122,7 @@ impl Device {
             .epoch_at(group.epoch())
             .ok_or(EncryptionError::NotCarried(channel))?;
         let key = carried
-            .keys
-            .get(&epoch)
+            .first_key(epoch)
             .ok_or(EncryptionError::NoEpochKey(epoch))?;
         // Messages name the channel, not the group, so they open with the
         // keys of whichever group carried the channel when they were sealed.
@@ -1146,23 +1168,40 @@ impl Device {
     /// Asks for history: returns the request to seal and send, and the
     /// secret that opens the answer.
     pub fn keyring_request(&self) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(None)
+        self.keyring_request_page(None, &[])
     }
 
     /// Asks for the epoch keys below `before_epoch`: the next page after a
     /// keyring whose oldest epoch was `before_epoch`. A keyring reaching
     /// epoch 0 is the last.
     pub fn keyring_request_before(&self, before_epoch: u64) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(Some(before_epoch))
+        self.keyring_request_page(Some(before_epoch), &[])
     }
 
-    fn keyring_request_page(&self, before_epoch: Option<u64>) -> (KeyringSecret, pb::Content) {
+    /// Asks again, after a keyring's keys failed to open history, for the
+    /// keys below `before_epoch` (none: the newest), from any reader but
+    /// the members in `not_from`, whose keyrings offered the keys that
+    /// failed ([`Group::vouchers`]).
+    pub fn keyring_request_not_from(
+        &self,
+        before_epoch: Option<u64>,
+        not_from: &[PublicKey],
+    ) -> (KeyringSecret, pb::Content) {
+        self.keyring_request_page(before_epoch, not_from)
+    }
+
+    fn keyring_request_page(
+        &self,
+        before_epoch: Option<u64>,
+        not_from: &[PublicKey],
+    ) -> (KeyringSecret, pb::Content) {
         let secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
         let public = x25519_dalek::PublicKey::from(&secret);
         let content = pb::Content {
             kind: Some(pb::content::Kind::KeyringRequest(pb::KeyringRequest {
                 seal_key: public.as_bytes().to_vec(),
                 before_epoch,
+                not_from: not_from.iter().map(|m| m.as_bytes().to_vec()).collect(),
             })),
         };
         (KeyringSecret(secret), content)
@@ -1173,9 +1212,10 @@ impl Device {
     /// the request's `before_epoch`, if `readers` (this device's own replay) lets
     /// the requester's identity read history and lists its device, and lets
     /// this device's own identity read history (the requester refuses keys
-    /// from anyone else). A device holding no key below `before_epoch`
-    /// answers nothing ([`EncryptionError::NothingToShare`]), so a reader
-    /// who holds them answers instead. As with
+    /// from anyone else). A device holding no key below `before_epoch`, or
+    /// whose identity the request names in `not_from`, answers nothing
+    /// ([`EncryptionError::NothingToShare`]), so another reader answers
+    /// instead. As with
     /// [`Group::open_live`], nothing is answered while the group's head is
     /// older than `newest`, the newest replayed entry that changes who can
     /// view the channel.
@@ -1197,6 +1237,13 @@ impl Device {
             || !readers.history.contains(&self.identity())
         {
             return Err(EncryptionError::NotEntitled);
+        }
+        if ask
+            .not_from
+            .iter()
+            .any(|m| m.as_slice() == self.identity().as_bytes())
+        {
+            return Err(EncryptionError::NothingToShare);
         }
         let seal_key: [u8; 32] = ask
             .seal_key
@@ -1225,11 +1272,55 @@ impl Device {
         })
     }
 
+    /// Whether this device answers `request`, opened and answerable by
+    /// [`Device::answer_keyring`], though another device holds its claim.
+    /// Only a request asked again after keys failed, naming members in
+    /// `not_from`, is: the server can't see the names inside the sealed
+    /// request, so a member named there whose client ignores them can
+    /// claim it first. Then the [`UNCLAIMED_ANSWERS`] devices ranked first
+    /// by SHA-256(seal key ‖ device key), among the devices `readers` lets
+    /// read history other than the requester's and those of the members
+    /// named, answer it anyway, rather than every reader.
+    pub fn answers_claimed_request(&self, request: &Opened, readers: &Readers) -> bool {
+        let Some(pb::content::Kind::KeyringRequest(ask)) = &request.content.kind else {
+            return false;
+        };
+        if ask.not_from.is_empty() {
+            return false;
+        }
+        let rank = |device: &PublicKey| -> [u8; 32] {
+            Sha256::new()
+                .chain_update(&ask.seal_key)
+                .chain_update(device.as_bytes())
+                .finalize()
+                .into()
+        };
+        let mine = self.key.public();
+        let my_rank = rank(&mine);
+        let ahead = readers
+            .devices
+            .iter()
+            .filter(|(device, identity)| {
+                **device != request.device
+                    && **device != mine
+                    && readers.history.contains(*identity)
+                    && !ask
+                        .not_from
+                        .iter()
+                        .any(|m| m.as_slice() == identity.as_bytes())
+            })
+            .filter(|(device, _)| rank(device) < my_rank)
+            .count();
+        ahead < UNCLAIMED_ANSWERS
+    }
+
     /// Takes the epoch keys from a delivery answering this device's
     /// request, sent by a device whose identity `readers` (this device's
-    /// replay) lets read history. Keys for epochs the group already holds
-    /// are kept as they are, so a delivery cannot replace a key this device
-    /// derived.
+    /// replay) lets read history, as candidates: each is tried when a
+    /// message of its epoch is opened, and held for good only once
+    /// [`Group::open_history`] opens one with it, since any reader can
+    /// send a wrong key. A delivery never replaces a key the group holds.
+    /// Answers how many keys were new.
     pub fn accept_keyring(
         &self,
         group: &mut Group,
@@ -1258,14 +1349,13 @@ impl Device {
             pb::Keyring::decode(keyring.as_slice()).map_err(|_| EncryptionError::Malformed)?;
         // Only history: a key for the channel's current epoch or a later
         // one is this device's own to derive. Before the channel's segment
-        // starts, keys are taken, and each is replaced as its epoch is
+        // starts, keys are taken, and each gives way as its epoch is
         // derived.
         let now = group.channel_epoch(delivery.channel);
-        let keys = &mut group
+        let carried = group
             .channels
             .get_mut(&delivery.channel)
-            .ok_or(EncryptionError::NotCarried(delivery.channel))?
-            .keys;
+            .ok_or(EncryptionError::NotCarried(delivery.channel))?;
         let mut added = 0;
         for k in keyring.keys {
             let key: [u8; 32] = k
@@ -1276,8 +1366,7 @@ impl Device {
             if now.is_some_and(|now| k.epoch >= now) {
                 continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(slot) = keys.entry(k.epoch) {
-                slot.insert(Zeroizing::new(key));
+            if carried.offer(k.epoch, delivery.identity, key) {
                 added += 1;
             }
         }
@@ -1467,6 +1556,8 @@ pub struct Group {
     /// epoch, which seals nothing.
     epoch_key: Option<Zeroizing<[u8; 32]>>,
     channels: BTreeMap<Id, Carried>,
+    /// Device certificates of the messages opened so far.
+    senders: Verified,
     /// The log head the group was last committed under: set by the last
     /// commit, from its group context or, for an add-only commit, its
     /// authenticated data. Kept beside the MLS state.
@@ -1480,10 +1571,250 @@ pub struct Group {
 struct Carried {
     channel_start: u64,
     group_start: u64,
-    keys: BTreeMap<u64, Zeroizing<[u8; 32]>>,
+    /// The keys held for each epoch, never an empty list, confirmed ones
+    /// first: the one this device derived, or keys that opened a message
+    /// of their epoch. The first is the one sealed under and kept when
+    /// the channel moves. A member answering a keyring may send a wrong
+    /// key and seal a message of its own under it while the epoch is
+    /// current, so a key it vouches for stands beside the right one
+    /// rather than in its place.
+    keys: BTreeMap<u64, Vec<Held>>,
+    /// Keys other members' keyrings offered for epochs, not yet shown to
+    /// open a message of their epoch, each with the identity that offered
+    /// it: tried after the held keys, never kept across a restart or
+    /// passed on.
+    candidates: BTreeMap<u64, Vec<Candidate>>,
 }
 
+/// A key held for an epoch.
+struct Held {
+    key: Zeroizing<[u8; 32]>,
+    /// The members whose keyring offered the key, while only messages they
+    /// signed have opened with it; empty (confirmed) once a message signed
+    /// by anyone else has, and for a key this device derived.
+    vouched_by: Vec<PublicKey>,
+    /// Kept from a version that didn't record who vouched for a key
+    /// ([`HeldKey::unchecked`]): the member whose message first opens with
+    /// it then vouches for it.
+    unchecked: bool,
+}
+
+impl Held {
+    fn confirmed(key: [u8; 32]) -> Self {
+        Self {
+            key: Zeroizing::new(key),
+            vouched_by: Vec::new(),
+            unchecked: false,
+        }
+    }
+
+    fn is_confirmed(&self) -> bool {
+        self.vouched_by.is_empty() && !self.unchecked
+    }
+}
+
+/// A key a keyring offered for an epoch, and who offered it.
+struct Candidate {
+    from: PublicKey,
+    key: Zeroizing<[u8; 32]>,
+}
+
+/// Which of an epoch's keys opened a message.
+#[derive(Clone, Copy)]
+enum KeyUsed {
+    Held(usize),
+    Candidate(usize),
+}
+
+/// The most keys held for one epoch, and offered by one sender for one
+/// epoch: the right key, and a few that members vouched for, at most one
+/// unconfirmed key per member.
+const MAX_HELD: usize = 4;
+
+/// The most keys held as candidates for one epoch: a newcomer's request
+/// is answered by a few readers, each sending up to [`MAX_HELD`] keys.
+const MAX_CANDIDATES: usize = 8;
+
 impl Carried {
+    /// The key sealed under at `epoch`, and kept when the channel moves.
+    fn first_key(&self, epoch: u64) -> Option<&Zeroizing<[u8; 32]>> {
+        self.keys
+            .get(&epoch)
+            .and_then(|held| held.first())
+            .map(|h| &h.key)
+    }
+
+    /// Holds `k` as kept elsewhere: a key held already is confirmed if `k`
+    /// is. An unconfirmed key is held only while fewer than [`MAX_HELD`]
+    /// are and no other unconfirmed key the same member vouches for is; a
+    /// confirmed one, when [`MAX_HELD`] are, takes an unconfirmed key's
+    /// place.
+    fn keep(&mut self, k: HeldKey) {
+        let confirmed = k.is_confirmed();
+        let held = self.keys.entry(k.epoch).or_default();
+        let new = Held {
+            key: Zeroizing::new(k.key),
+            vouched_by: k.vouched_by,
+            unchecked: k.unchecked,
+        };
+        if let Some(h) = held.iter_mut().find(|h| h.key == new.key) {
+            if confirmed {
+                *h = new;
+            }
+        } else if !confirmed {
+            let crowded =
+                !new.vouched_by.is_empty() && held.iter().any(|h| h.vouched_by == new.vouched_by);
+            if held.len() < MAX_HELD && !crowded {
+                held.push(new);
+            }
+        } else if held.len() < MAX_HELD {
+            held.push(new);
+        } else if let Some(last) = held.iter().rposition(|h| !h.is_confirmed()) {
+            held[last] = new;
+        }
+        held.sort_by_key(|h| !h.is_confirmed());
+        if held.is_empty() {
+            self.keys.remove(&k.epoch);
+        }
+    }
+
+    /// Holds each of `keys` as [`Carried::keep`] does.
+    fn keep_all(&mut self, keys: Vec<HeldKey>) {
+        for k in keys {
+            self.keep(k);
+        }
+    }
+
+    /// Every key held, confirmed ones first within each epoch.
+    fn held_keys(&self) -> Vec<HeldKey> {
+        self.keys
+            .iter()
+            .flat_map(|(&epoch, held)| {
+                held.iter().map(move |h| HeldKey {
+                    epoch,
+                    key: *h.key,
+                    vouched_by: h.vouched_by.clone(),
+                    unchecked: h.unchecked,
+                })
+            })
+            .collect()
+    }
+
+    /// Holds `key`, offered by `from`, as a candidate for `epoch`, beside
+    /// others' up to [`MAX_CANDIDATES`] in all and [`MAX_HELD`] from one
+    /// sender. Room is made from the sender's own oldest offer, else from
+    /// the oldest offer of whoever offered most, never by taking a
+    /// sender's only one. True if the key is new here.
+    fn offer(&mut self, epoch: u64, from: PublicKey, key: [u8; 32]) -> bool {
+        if self
+            .keys
+            .get(&epoch)
+            .is_some_and(|held| held.iter().any(|h| *h.key == key))
+        {
+            return false;
+        }
+        let candidates = self.candidates.entry(epoch).or_default();
+        if candidates.iter().any(|c| *c.key == key) {
+            return false;
+        }
+        let count = |of: &PublicKey| candidates.iter().filter(|c| c.from == *of).count();
+        let evict = if count(&from) >= MAX_HELD {
+            Some(from)
+        } else if candidates.len() >= MAX_CANDIDATES {
+            candidates
+                .iter()
+                .map(|c| (count(&c.from), c.from))
+                .max_by_key(|(n, _)| *n)
+                .filter(|(n, _)| *n > 1)
+                .map(|(_, sender)| sender)
+        } else {
+            None
+        };
+        if let Some(sender) = evict {
+            let oldest = candidates
+                .iter()
+                .position(|c| c.from == sender)
+                .expect("a sender counted holds an offer");
+            candidates.remove(oldest);
+        } else if candidates.len() >= MAX_CANDIDATES {
+            return false;
+        }
+        candidates.push(Candidate {
+            from,
+            key: Zeroizing::new(key),
+        });
+        true
+    }
+
+    /// A message of `epoch` signed by `signer` opened with key `used`. A
+    /// candidate is held from then on (unconfirmed, only while the member
+    /// who offered it holds no other unconfirmed key for the epoch; when
+    /// [`MAX_HELD`] are held, only if this message confirms it, in an
+    /// unconfirmed key's place), and a held key is confirmed once a
+    /// message signed by anyone but who vouched for it opens (an unchecked
+    /// key is vouched for by the signer of the first that opens), but only by
+    /// a message stored at the epoch its envelope names
+    /// (`in_its_epoch`): one a member sends later naming an old epoch
+    /// proves nothing.
+    fn opened_with(&mut self, epoch: u64, used: KeyUsed, signer: &PublicKey, in_its_epoch: bool) {
+        if !in_its_epoch {
+            return;
+        }
+        let index = match used {
+            KeyUsed::Held(index) => index,
+            KeyUsed::Candidate(index) => {
+                let Some(from) = self
+                    .candidates
+                    .get(&epoch)
+                    .and_then(|c| c.get(index))
+                    .map(|c| c.from)
+                else {
+                    return;
+                };
+                let held = self.keys.get(&epoch).map(Vec::as_slice).unwrap_or_default();
+                let full = held.len() >= MAX_HELD;
+                if from == *signer {
+                    // Held unconfirmed: at most one such key per member, so
+                    // keys one member vouches for never crowd out another's.
+                    if full || held.iter().any(|h| h.vouched_by == [from]) {
+                        // Still tried, as a candidate.
+                        return;
+                    }
+                } else if full {
+                    // Confirmed at once: takes an unconfirmed key's place.
+                    let Some(last) = held.iter().rposition(|h| !h.is_confirmed()) else {
+                        return;
+                    };
+                    self.keys.get_mut(&epoch).expect("full").remove(last);
+                }
+                let candidates = self.candidates.get_mut(&epoch).expect("looked up above");
+                let candidate = candidates.remove(index);
+                if candidates.is_empty() {
+                    self.candidates.remove(&epoch);
+                }
+                let held = self.keys.entry(epoch).or_default();
+                held.push(Held {
+                    key: candidate.key,
+                    vouched_by: vec![candidate.from],
+                    unchecked: false,
+                });
+                held.len() - 1
+            }
+        };
+        let Some(held) = self.keys.get_mut(&epoch) else {
+            return;
+        };
+        if let Some(h) = held.get_mut(index) {
+            if h.unchecked {
+                h.unchecked = false;
+                h.vouched_by = vec![*signer];
+            } else if !h.vouched_by.contains(signer) {
+                h.vouched_by.clear();
+            }
+        }
+        held.sort_by_key(|h| !h.is_confirmed());
+    }
+
     /// The channel's epoch at group epoch `epoch`; `None` before the
     /// segment starts.
     fn epoch_at(&self, epoch: u64) -> Option<u64> {
@@ -1499,7 +1830,50 @@ pub struct CarriedChannel {
     pub channel: Id,
     pub channel_start: u64,
     pub group_start: u64,
-    pub keys: BTreeMap<u64, [u8; 32]>,
+    /// Every key held, confirmed ones first within each epoch.
+    pub keys: Vec<HeldKey>,
+}
+
+/// A key held for a channel epoch, and the members who vouched for it:
+/// none once confirmed. Keys move between groups, devices and restarts in
+/// this form, so a key only its sender vouched for is never taken as
+/// confirmed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldKey {
+    pub epoch: u64,
+    pub key: [u8; 32],
+    pub vouched_by: Vec<PublicKey>,
+    /// Kept by a version that didn't record who vouched for a key, which
+    /// may have taken a member's wrong key as its own: not confirmed until
+    /// messages signed by two members open with it.
+    pub unchecked: bool,
+}
+
+impl HeldKey {
+    /// `key` for `epoch`, confirmed: one this device derived, or that
+    /// opened a message of its epoch signed by someone who didn't vouch
+    /// for it.
+    pub fn confirmed(epoch: u64, key: [u8; 32]) -> Self {
+        Self {
+            epoch,
+            key,
+            vouched_by: Vec::new(),
+            unchecked: false,
+        }
+    }
+
+    /// `key` for `epoch`, kept by a version that didn't record who vouched
+    /// for it.
+    pub fn unchecked(epoch: u64, key: [u8; 32]) -> Self {
+        Self {
+            unchecked: true,
+            ..Self::confirmed(epoch, key)
+        }
+    }
+
+    pub fn is_confirmed(&self) -> bool {
+        self.vouched_by.is_empty() && !self.unchecked
+    }
 }
 
 /// A message that opened and whose signature verified.
@@ -1558,6 +1932,7 @@ impl Group {
             call,
             epoch_key: None,
             channels: BTreeMap::new(),
+            senders: Verified::default(),
             head: group_head(mls.extensions()),
             pending_head: None,
             mls,
@@ -1570,17 +1945,11 @@ impl Group {
     }
 
     /// Carries `channel` from group epoch `group_start` on, where its
-    /// epoch is `channel_start`, with `keys` it held before (by channel
-    /// epoch; a key already held is kept). Its key at the current epoch is
-    /// derived at once if the segment has started. Carrying a channel
-    /// again replaces its segment and keeps its keys.
-    pub fn carry(
-        &mut self,
-        channel: Id,
-        channel_start: u64,
-        group_start: u64,
-        keys: BTreeMap<u64, [u8; 32]>,
-    ) {
+    /// epoch is `channel_start`, with `keys` it held before (a key already
+    /// held is kept). Its key at the current epoch is derived at once if
+    /// the segment has started. Carrying a channel again replaces its
+    /// segment and keeps its keys.
+    pub fn carry(&mut self, channel: Id, channel_start: u64, group_start: u64, keys: Vec<HeldKey>) {
         if self.call {
             return;
         }
@@ -1588,24 +1957,18 @@ impl Group {
             channel_start,
             group_start,
             keys: BTreeMap::new(),
+            candidates: BTreeMap::new(),
         });
         carried.channel_start = channel_start;
         carried.group_start = group_start;
-        for (epoch, key) in keys {
-            carried
-                .keys
-                .entry(epoch)
-                .or_insert_with(|| Zeroizing::new(key));
-        }
+        carried.keep_all(keys);
         self.derive_channel_keys();
     }
 
-    /// Stops carrying `channel` (it moved to another group): returns the
-    /// keys held for it, for the group that carries it next.
-    pub fn uncarry(&mut self, channel: Id) -> Option<BTreeMap<u64, [u8; 32]>> {
-        self.channels
-            .remove(&channel)
-            .map(|c| c.keys.iter().map(|(e, k)| (*e, **k)).collect())
+    /// Stops carrying `channel` (it moved to another group): returns
+    /// every key held for it, for the group that carries it next.
+    pub fn uncarry(&mut self, channel: Id) -> Option<Vec<HeldKey>> {
+        self.channels.remove(&channel).map(|c| c.held_keys())
     }
 
     /// The channels the group carries.
@@ -1628,7 +1991,7 @@ impl Group {
                 channel,
                 channel_start: c.channel_start,
                 group_start: c.group_start,
-                keys: c.keys.iter().map(|(e, k)| (*e, **k)).collect(),
+                keys: c.held_keys(),
             })
             .collect()
     }
@@ -1647,8 +2010,9 @@ impl Group {
             };
             carried.keys.insert(
                 channel_epoch,
-                Zeroizing::new(channel_key(epoch_key, channel)),
+                vec![Held::confirmed(channel_key(epoch_key, channel))],
             );
+            carried.candidates.remove(&channel_epoch);
         }
     }
 
@@ -1737,23 +2101,18 @@ impl Group {
     /// Takes the keys of an earlier group of the channel the group is
     /// named by, keeping any this group holds already: for a group of one
     /// channel.
-    pub fn adopt_keys(&mut self, keys: BTreeMap<u64, [u8; 32]>) {
+    pub fn adopt_keys(&mut self, keys: Vec<HeldKey>) {
         self.adopt_channel_keys(self.name, keys);
     }
 
     /// Takes keys of `channel` held elsewhere (an earlier group, a key
     /// change), keeping any this group holds already. Nothing, unless the
     /// group carries the channel.
-    pub fn adopt_channel_keys(&mut self, channel: Id, keys: BTreeMap<u64, [u8; 32]>) {
+    pub fn adopt_channel_keys(&mut self, channel: Id, keys: Vec<HeldKey>) {
         let Some(carried) = self.channels.get_mut(&channel) else {
             return;
         };
-        for (epoch, key) in keys {
-            carried
-                .keys
-                .entry(epoch)
-                .or_insert_with(|| Zeroizing::new(key));
-        }
+        carried.keep_all(keys);
     }
 
     /// The log head the group was last committed under.
@@ -1783,16 +2142,51 @@ impl Group {
 
     /// The keys of the channel the group is named by: for a group of one
     /// channel.
-    pub fn epoch_keys(&self) -> BTreeMap<u64, [u8; 32]> {
+    pub fn epoch_keys(&self) -> Vec<HeldKey> {
         self.channel_keys(self.name)
     }
 
-    /// The keys held for `channel`, by channel epoch.
-    pub fn channel_keys(&self, channel: Id) -> BTreeMap<u64, [u8; 32]> {
+    /// Every key held for `channel`, confirmed ones first within each
+    /// epoch, each with who vouched for it.
+    pub fn channel_keys(&self, channel: Id) -> Vec<HeldKey> {
         self.channels
             .get(&channel)
-            .map(|c| c.keys.iter().map(|(e, k)| (*e, **k)).collect())
+            .map(Carried::held_keys)
             .unwrap_or_default()
+    }
+
+    /// Whether a confirmed key of `channel` is held for `epoch`
+    /// ([`HeldKey::vouched_by`]): a message of that epoch that fails to
+    /// open with it is no sign of a wrong key.
+    pub fn holds_confirmed_key(&self, channel: Id, epoch: u64) -> bool {
+        self.channels
+            .get(&channel)
+            .and_then(|c| c.keys.get(&epoch))
+            .is_some_and(|held| held.iter().any(Held::is_confirmed))
+    }
+
+    /// The members whose keyrings offered the keys of `channel` held or
+    /// offered for `epoch` that no message signed by anyone else has
+    /// confirmed: who a request asked again after they fail names, so
+    /// that another reader answers it.
+    pub fn vouchers(&self, channel: Id, epoch: u64) -> BTreeSet<PublicKey> {
+        let Some(c) = self.channels.get(&channel) else {
+            return BTreeSet::new();
+        };
+        let held = c.keys.get(&epoch).into_iter().flatten();
+        let offered = c.candidates.get(&epoch).into_iter().flatten();
+        held.flat_map(|h| h.vouched_by.iter().copied())
+            .chain(offered.map(|c| c.from))
+            .collect()
+    }
+
+    /// The oldest epoch of `channel` this device holds a key for or was
+    /// offered one for: where a request for older keys starts.
+    pub fn oldest_key_epoch(&self, channel: Id) -> Option<u64> {
+        let c = self.channels.get(&channel)?;
+        let held = c.keys.keys().next();
+        let offered = c.candidates.keys().next();
+        held.into_iter().chain(offered).min().copied()
     }
 
     /// Applies this device's own commit once the server has ordered it.
@@ -1885,18 +2279,48 @@ impl Group {
         Ok(opened)
     }
 
-    /// Opens a stored message sealed at any epoch this device holds the key
-    /// of, as history.
+    /// Opens a stored message sealed at any epoch this device holds a key
+    /// of, as history. A key a keyring offered is tried too, but is held
+    /// only by [`Group::open_history`].
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
+        self.open_with(envelope).map(|(opened, _)| opened)
+    }
+
+    /// As [`Group::open`], for a message the server stored at channel
+    /// epoch `stored_epoch`, which it stamps itself: a key a keyring
+    /// offered that opens a message stored at the epoch its envelope
+    /// names, the signature verifying, is held from then on (kept across
+    /// a restart and passed on), and a held key is confirmed by such a
+    /// message signed by someone other than who vouched for it
+    /// ([`HeldKey::vouched_by`]).
+    pub fn open_history(
+        &mut self,
+        envelope: &[u8],
+        stored_epoch: u64,
+    ) -> Result<Opened, EncryptionError> {
+        let (opened, used) = self.open_with(envelope)?;
+        if let Some(carried) = self.channels.get_mut(&opened.channel) {
+            carried.opened_with(
+                opened.epoch,
+                used,
+                &opened.identity,
+                stored_epoch == opened.epoch,
+            );
+        }
+        Ok(opened)
+    }
+
+    /// The opened message, and which of its epoch's keys opened it.
+    fn open_with(&self, envelope: &[u8]) -> Result<(Opened, KeyUsed), EncryptionError> {
         let id = envelope_hash(envelope);
-        let (envelope, channel, plaintext) = self.decrypt(envelope)?;
-        let checked = verify_sealed(&plaintext)?;
+        let (envelope, channel, plaintext, used) = self.decrypt(envelope)?;
+        let checked = verify_sealed_by(&plaintext, &self.senders)?;
         // The signature covers the group and epoch, so a member cannot
         // replay another's message into another group or epoch.
         if checked.channel != channel || checked.epoch != envelope.epoch {
             return Err(EncryptionError::BadMessage);
         }
-        Ok(Opened {
+        let opened = Opened {
             channel,
             identity: checked.identity,
             device: checked.device,
@@ -1910,7 +2334,8 @@ impl Group {
             names_key: checked.names_key,
             profile: checked.profile,
             token_key: checked.token_key,
-        })
+        };
+        Ok((opened, used))
     }
 
     /// A stored message's plaintext, its `Sealed` exactly as sealed, for a
@@ -1919,31 +2344,61 @@ impl Group {
         Ok(self.decrypt(envelope)?.2)
     }
 
-    fn decrypt(&self, envelope: &[u8]) -> Result<(pb::Envelope, Id, Vec<u8>), EncryptionError> {
+    /// The envelope, its channel and plaintext, opened with each key held
+    /// for its epoch in turn, then each candidate; and which key opened
+    /// it. With neither held nor candidate key for the epoch,
+    /// [`EncryptionError::NoEpochKey`]; with keys that all fail,
+    /// [`EncryptionError::BadMessage`].
+    fn decrypt(
+        &self,
+        envelope: &[u8],
+    ) -> Result<(pb::Envelope, Id, Vec<u8>, KeyUsed), EncryptionError> {
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
         let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
             .map(u64::from_be_bytes)
             .map_err(|_| EncryptionError::BadMessage)?;
-        let key = self
+        let carried = self
             .channels
             .get(&channel)
-            .ok_or(EncryptionError::BadMessage)?
+            .ok_or(EncryptionError::BadMessage)?;
+        let held = carried
             .keys
             .get(&envelope.epoch)
-            .ok_or(EncryptionError::NoEpochKey(envelope.epoch))?;
+            .map_or(&[][..], Vec::as_slice);
+        let candidates = carried
+            .candidates
+            .get(&envelope.epoch)
+            .map_or(&[][..], Vec::as_slice);
+        if held.is_empty() && candidates.is_empty() {
+            return Err(EncryptionError::NoEpochKey(envelope.epoch));
+        }
         if envelope.nonce.len() != 24 {
             return Err(EncryptionError::Malformed);
         }
-        let plaintext = XChaCha20Poly1305::new(key.as_ref().into())
-            .decrypt(
-                XNonce::from_slice(&envelope.nonce),
-                Payload {
-                    msg: &envelope.ciphertext,
-                    aad: &envelope_aad(&envelope.group_id, envelope.epoch),
-                },
-            )
-            .map_err(|_| EncryptionError::BadMessage)?;
-        Ok((envelope, channel, plaintext))
+        let aad = envelope_aad(&envelope.group_id, envelope.epoch);
+        let open = |key: &[u8; 32]| {
+            XChaCha20Poly1305::new(key.into())
+                .decrypt(
+                    XNonce::from_slice(&envelope.nonce),
+                    Payload {
+                        msg: &envelope.ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .ok()
+        };
+        let opened = held
+            .iter()
+            .enumerate()
+            .find_map(|(i, h)| open(&h.key).map(|p| (p, KeyUsed::Held(i))))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, c)| open(&c.key).map(|p| (p, KeyUsed::Candidate(i))))
+            });
+        let (plaintext, used) = opened.ok_or(EncryptionError::BadMessage)?;
+        Ok((envelope, channel, plaintext, used))
     }
 }
 
@@ -1977,11 +2432,16 @@ pub struct VerifiedSealed {
 /// signature by that device. Says nothing of whether the identity is a
 /// member; the caller judges that by its replay.
 pub fn verify_sealed(sealed: &[u8]) -> Result<VerifiedSealed, EncryptionError> {
+    verify_sealed_by(sealed, &Verified::default())
+}
+
+/// [`verify_sealed`], with the certificates `senders` verified already.
+fn verify_sealed_by(sealed: &[u8], senders: &Verified) -> Result<VerifiedSealed, EncryptionError> {
     let sealed = pb::Sealed::decode(sealed).map_err(|_| EncryptionError::Malformed)?;
     let certificate = sealed
         .device_certificate
         .ok_or(EncryptionError::Malformed)?;
-    let (identity, device) = certificate_owner(&certificate)?;
+    let (identity, device) = senders.sender(&certificate)?;
     let signed = sealed.body.ok_or(EncryptionError::Malformed)?;
     let body_id: [u8; 32] = Sha256::digest(&signed.body).into();
     let body = device
@@ -2412,22 +2872,40 @@ impl ReaderTracker {
 /// entry and the sealing around it, a keyring always fits a sealed message.
 pub const MAX_KEYRING_KEYS: usize = 800;
 
-/// The newest [`MAX_KEYRING_KEYS`] keys below `before` (none: no bound).
-fn keyring_page(keys: &BTreeMap<u64, Zeroizing<[u8; 32]>>, before: Option<u64>) -> pb::Keyring {
+/// The most devices that answer a keyring request asked again whose claim
+/// another device holds ([`Device::answers_claimed_request`]): more than
+/// one, so a device offline doesn't leave it unanswered, and never every
+/// reader.
+pub const UNCLAIMED_ANSWERS: usize = 2;
+
+/// The keys of the newest epochs below `before` (none: no bound), at most
+/// [`MAX_KEYRING_KEYS`], no epoch split across pages. For each epoch, its
+/// confirmed keys, else every key held: a requester tries each, so a
+/// wrong one a member vouched for is passed on only beside the right one,
+/// until the right one is confirmed. The first for each epoch is the one
+/// a requester that takes one key per epoch keeps.
+fn keyring_page(keys: &BTreeMap<u64, Vec<Held>>, before: Option<u64>) -> pb::Keyring {
     let range = match before {
         Some(below) => keys.range(..below),
         None => keys.range(..),
     };
-    pb::Keyring {
-        keys: range
-            .rev()
-            .take(MAX_KEYRING_KEYS)
-            .map(|(epoch, key)| pb::EpochKey {
-                epoch: *epoch,
-                key: key.to_vec(),
+    let mut page = Vec::new();
+    for (&epoch, held) in range.rev() {
+        let confirmed = held.iter().any(Held::is_confirmed);
+        let served: Vec<_> = held
+            .iter()
+            .filter(|h| !confirmed || h.is_confirmed())
+            .map(|h| pb::EpochKey {
+                epoch,
+                key: h.key.to_vec(),
             })
-            .collect(),
+            .collect();
+        if page.len() + served.len() > MAX_KEYRING_KEYS {
+            break;
+        }
+        page.extend(served);
     }
+    pb::Keyring { keys: page }
 }
 
 /// A channel's key at a group epoch: HKDF-Expand(epoch key,

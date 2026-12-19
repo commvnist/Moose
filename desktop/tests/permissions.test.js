@@ -44,6 +44,15 @@ test("the app's pages may show notifications, and no other page may", () => {
   }
 });
 
+test("the app's pages may go full screen (a shared screen, say), and no other page may", () => {
+  assert.equal(mayRequest("fullscreen", { requestingUrl: page, securityOrigin: page }, APP), true);
+  assert.equal(mayCheck("fullscreen", "https://chat.example", { securityOrigin: page }, APP), true);
+  for (const url of ["https://other.example/", "http://chat.example/", "comvoip://setup/index.html"]) {
+    assert.equal(mayRequest("fullscreen", { requestingUrl: url, securityOrigin: url }, APP), false, url);
+    assert.equal(mayCheck("fullscreen", url, { securityOrigin: url }, APP), false, url);
+  }
+});
+
 test("the clipboard is open to every page, and nothing else to any", () => {
   assert.equal(mayRequest("clipboard-sanitized-write", { requestingUrl: "comvoip://setup/index.html" }, APP), true);
   assert.equal(mayCheck("clipboard-sanitized-write", "comvoip://setup", {}, APP), true);

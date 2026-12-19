@@ -1541,6 +1541,109 @@ async fn storing_a_removal_ends_the_removed_device_s_sessions_and_those_naming_n
 }
 
 #[tokio::test]
+async fn a_removed_device_s_open_connection_is_closed() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let (server, _, _admin) = founded_with_invite(b"x", 0).await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, invite_admission(b"x")).await;
+    let laptop_token = made.body["token"].as_str().unwrap().to_string();
+    let phone = SigningKey::generate().public();
+    let phone_token =
+        password_login_naming(&http, "owner", "pw", Some(B64.encode(phone.as_bytes())))
+            .await
+            .body["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let address = format!("owner@{DOMAIN}");
+    let listing = document_listing(&owner, &address, 2, &[phone], &owner.recovery);
+    assert_eq!(
+        put_identity(&http, &laptop_token, &listing).await.status,
+        204
+    );
+    // The laptop (the owner's device) has the gateway open.
+    let (mut laptop, ready) = Client::login_with(&server, &owner, listing.clone()).await;
+    ready.unwrap();
+    // The phone removes it.
+    let without_laptop = comvoip_core::identity::next_document(&owner.identity, &listing, |c| {
+        comvoip_core::identity::revoke_device(c, &owner.device.public())
+    })
+    .unwrap();
+    assert_eq!(
+        put_identity(&http, &phone_token, &without_laptop)
+            .await
+            .status,
+        204
+    );
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match laptop.socket.next().await {
+                Some(Ok(WsMessage::Binary(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the removed device's socket is closed within 5 s");
+    assert!(
+        matches!(&closed, Some(Ok(WsMessage::Close(Some(f)))) if f.code == CloseCode::Policy),
+        "expected the removed device's socket closed, got {closed:?}"
+    );
+}
+
+#[tokio::test]
+async fn refusals_say_when_to_try_again_and_keep_the_error_form() {
+    let server = server().await;
+    let http = reqwest::Client::new();
+    // A body of the wrong shape: the usual error body, not parser text.
+    let wrong = http
+        .post(format!(
+            "http://{}/v1/account/password/login/start",
+            server.addr
+        ))
+        .header("content-type", "application/json")
+        .body(r#"{"name":1}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 422);
+    let body: Value = wrong.json().await.unwrap();
+    assert_eq!(body["code"], "MALFORMED", "{body}");
+    assert!(!body["reference"].as_str().unwrap().is_empty());
+    // Past the limit, the answer says how long to wait, in its header as
+    // in its words.
+    for _ in 0..100 {
+        let r = http
+            .post(format!(
+                "http://{}/v1/account/passkey/login/start",
+                server.addr
+            ))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            let wait: u64 = r.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body: Value = r.json().await.unwrap();
+            assert!(wait >= 1, "Retry-After {wait}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{wait} seconds")),
+                "{body}"
+            );
+            return;
+        }
+    }
+    panic!("no request was limited");
+}
+
+#[tokio::test]
 async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     let (server, _, _admin) = founded_with_invite(b"x", 0).await;
     let http = Http::new(&server);

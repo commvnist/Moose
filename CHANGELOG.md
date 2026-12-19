@@ -6,6 +6,194 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Added
+
+- **The desktop app stays in the tray.** On Windows, closing the window
+  keeps the app running in the tray, so calls go on and notifications
+  still come; the tray opens the app, mutes or unmutes, and quits.
+  File › Keep Running in the Tray When Closed turns it off (and, on Linux,
+  where it starts off, on), and File › Open at Login starts the app in
+  the tray when you log in.
+- **Invite links open the apps.** Links of the form
+  `comvoip://chat.example/invite#…` open the desktop or Android app at
+  that invite; over a call, the apps ask first.
+- **Unread count on the desktop app's icon.** The app shows how many
+  mentions and conversation messages are unread on its icon (macOS and
+  Linux docks) and in its tray tooltip (Windows).
+- **Calls over TURN, opt in.** The self-hosting guide says how to turn on
+  LiveKit's built-in TURN server on UDP port 3478, for networks that block
+  the usual call ports, in a way updates keep.
+- **A private way to report vulnerabilities.** `SECURITY.md` says how to
+  report one privately through GitHub, and what happens next.
+- **Updates back up first, and can be undone.** `install.sh --update` now
+  saves the database, members' files, the stack's settings and the server
+  image it replaces in `/opt/comvoip/backups` before changing anything
+  (the three newest are kept, and the newest that holds an image), and stops with nothing changed if it can't.
+  `install.sh --rollback` goes back to the image that ran before and
+  prints how to restore the database and files too; `--rollback <backup>`
+  goes back to a backup you name. Updates still take
+  their files from `main` and the newest server image without checking a
+  signature; the self-hosting guide says so, and how to pin a release.
+- **Calls reconnect by themselves.** The call bar says "Reconnecting…"
+  while the connection comes back, and a call that drops is joined again
+  on its own (up to five tries over about half a minute, at once when the
+  network returns), keeping you muted or deafened as you were. After two
+  minutes offline the call ends and says so.
+- **Your own volume for each person.** Click a name in a call to set how
+  loud they play for you, from silent to 200%, or mute them for you alone.
+  The choice is kept on your device.
+- **Push to talk.** Choose push to talk in Settings › Voice and video and
+  set a talk key: you're heard while you hold it, and for a fifth of a
+  second after you let go. It works while ComVOIP is in front.
+- **Choose your microphone, speaker and camera**, and test your
+  microphone with a live level bar. A change applies in a call at once.
+- **Better sound and screens.** Voice is sent at 64 kbps by default (it
+  was 48), or 96 or 128 kbps if you choose. Screens can be shared at 720p
+  or 1080p at 60 frames a second, or at their own size, kept sharp for
+  text or smooth for motion.
+- **See who's muted and how well they're connected.** Each person in a
+  call shows a muted mark and connection bars; your own bars open your
+  round trip, jitter and bitrate, and each person's menu shows theirs.
+  Your own name lights up as you speak, and "You're muted" shows if you
+  talk while muted.
+- **Sound a browser held back plays at a click.** When a browser refuses
+  to play a call's sound until you click, the call bar says so with a
+  button that starts it.
+- **Keyboard shortcuts.** Ctrl+K (⌘K on a Mac) jumps to a channel,
+  conversation or community by a few letters of its name; Alt+↑ and Alt+↓
+  move between channels, with Shift between unread ones; Ctrl+/ lists the
+  shortcuts.
+- **Unread count outside the app.** The browser tab names what is open and
+  starts with the unread count, such as "(3) #general · Book club –
+  ComVOIP". The web app can be installed from the browser, and once
+  installed shows the count on its icon where the system supports it.
+
+### Changed
+
+- **Opening a channel's history is faster.** Each sender's device
+  certificate is checked once rather than with every message, which
+  halves the time the app spends decrypting and checking messages from
+  the same few people (1,000 messages from one sender: about 55 ms
+  rather than 120 ms).
+- The Android app is built with Capacitor 9.2.0 (from 9.1.1), whose
+  command line no longer uses a version of `tar` with known advisories.
+- **Smaller download.** The app's engine downloads almost a third smaller
+  (1.21 MB compressed instead of 1.75 MB), so the app opens sooner on a
+  slow connection; its cryptography runs as fast as before.
+- **Quicker saves.** Saving the app's encrypted state after each change
+  spends a fraction of the time it did turning it into text (about 15 ms
+  instead of 110 ms per megabyte).
+
+### Fixed
+
+- **Everyone behind one address reconnects together.** After a server
+  restart or a network change, up to 256 devices sharing one address (an
+  office, school or carrier network) sign in again at once, instead of 20
+  and then one every 6 seconds.
+- **Clearer "try again" answers.** A rate-limited answer that says how
+  long to wait carries `Retry-After`, a request body the server can't read
+  gets the usual error (code, message and reference) instead of parser
+  text, and the app waits as long as the server asks before reconnecting.
+- **A wrong key from one member no longer hides history from a new
+  member.** When you join a channel, the older messages' keys come from
+  members who already hold them. A member could answer first with wrong
+  keys, and the older messages then never opened, even once others sent
+  the right ones, and your device passed the wrong keys on to the next
+  newcomer. Every answer's keys are now tried, and a key is kept only once
+  it opens a message the server stored while that key was in use. A key
+  that opens only its own sender's messages is kept beside the others,
+  never in their place, and only one such key per member is kept; once
+  another member's message confirms a key, only confirmed keys are passed
+  on. A member running a modified app can still make a wrong key look
+  confirmed by sealing another member's signed message again under it;
+  a follow-up closes that. A key stays unconfirmed when the app
+  restarts, when a channel moves between groups and when your account's
+  keys change. Keys your device
+  already held from an earlier version are checked the same way: until
+  messages from two members open with one, a message that fails makes your
+  device ask again, and going back to version 0.4.0 still keeps them.
+  When the keys you were sent fail, your device asks again, and another
+  member answers, never the ones whose keys failed, so a member who
+  answers first with wrong keys can't keep the right keys out, even with an
+  app changed to claim every request asked again: up to two other members
+  then answer it anyway. A member whose app claims a first request and
+  never answers it still keeps that request unanswered.
+- **A message sent again after a reload is still shown once.** A server
+  that sent a message you had already read again under another id could
+  make it appear twice once the app had reloaded. The app now remembers
+  the last 4,096 messages it opened across reloads.
+- **A long chain of changes from one member can't stall the app.** When
+  a message names community changes your server doesn't have yet, the
+  app asks the sender for them. Each part of the sender's answer is now
+  checked once, rather than the whole chain again with every part, and a
+  message naming more than 500 changes past your server's is marked as
+  sent with an invalid community state rather than followed.
+- **Link previews skip more addresses that aren't public sites.** The
+  desktop app no longer fetches a preview from benchmarking, documentation,
+  reserved or multicast addresses, or from IPv6 addresses that tunnel to a
+  private network (6to4, Teredo).
+- **The app READMEs no longer call the apps signed.** No signed desktop or
+  Android builds are published yet; the READMEs now say so, and that the
+  end-to-end guarantee holds for an app built from source.
+- **Full screen works in the desktop app.** "Full screen" on a shared
+  screen did nothing in the desktop app; it now fills the screen as in a
+  browser.
+- **Server logs can't fill the disk.** Every container in the stack now
+  keeps at most 50 MB of logs (five files of 10 MB); only LiveKit's were
+  bounded before. Run `install.sh --update` to apply it.
+- **A cut-off install download runs nothing.** The installer runs only
+  once it has been downloaded whole, so a connection dropped part way
+  through `curl … | sh` can't leave a half-done install.
+- **Undeafening puts your microphone back.** Undeafen and you're unmuted
+  again if you were before deafening; unmuting while deafened undeafens.
+- **No clicks when strong noise suppression starts.** The first moments
+  of your voice through the strong noise filter no longer drop two tiny
+  slices of sound.
+- **One message that can't be shown no longer blanks the app.** It shows
+  "This message can't be shown" in its place, and a problem anywhere else
+  offers Reload instead of leaving an empty page.
+- **Reading back keeps your place.** Earlier messages load by themselves
+  as you scroll to the top (Show earlier messages still works), and the
+  messages you were reading stay where they were instead of the list
+  jumping to the newest. Messages that arrive while you read back no
+  longer pull you down: a "Jump to present" bar counts them. Opening a
+  channel with unread messages marks where they start with a "New" line,
+  and Esc takes you back to the newest.
+- **Drafts stay with their channel.** A message you haven't sent stays in
+  its channel, thread or conversation while you look at another, and is
+  there when you come back. Drafts are kept only in the open tab, never
+  written to the device.
+- **Notifications open the right place.** Clicking a notification while
+  ComVOIP is closed opens the community or conversation it names, not
+  just the app.
+- **More room on phones.** On narrow screens the setup offers above a
+  channel are compact and show one at a time.
+
+### Security
+
+- **Rate limits stay quick under a flood.** A flood of requests from
+  many networks at once no longer slows every request on the server or
+  restarts anyone's limits, and the memory rate limits use follows the
+  networks and accounts they are still counting.
+- **A few networks can't keep everyone else from connecting.** Each
+  site (an IPv6 /56, or one IPv4 address) may have only 32 connections
+  waiting to sign in, and when every place is taken the connection that
+  has waited longest makes room, so others still connect at once.
+- **Removing a device disconnects it at once.** A device removed from
+  your account loses its open connection right away; it used to keep it
+  until it next signed in.
+- **A removed device's old call keys stop working sooner.** After someone
+  is removed from a call, the previous keys of everyone still in it are
+  forgotten one second later instead of five, so the removed device can't
+  pass off sound or video as another member's in the meantime.
+- **Stronger new passwords.** A new password, at sign-up or when changing
+  keys, needs at least 12 characters and can't be one of the 10,000 most
+  common passwords (digits or symbols added at the end included) or hold
+  your name (a name of three letters only as a word of its own), since the server that keeps your account could try guessing
+  it. A hint under the field says whether a password will do as you type,
+  and where a passkey is on offer the form says it is stronger still.
+  Passwords chosen before still sign in.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

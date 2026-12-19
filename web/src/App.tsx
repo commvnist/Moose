@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,8 +13,18 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Calls, canShareScreens, type CallState } from "./call";
-import { desktop } from "./desktop";
+import { Calls, type CallState } from "./call";
+import { callSounds } from "./callSounds";
+import { ActiveCall, CallPerson } from "./CallControls";
+import { useMuteKey, useTalkKey } from "./callHotkeys";
+import { ErrorBoundary } from "./ErrorBoundary";
+import { draftKey, keepDraft, keptDraft } from "./drafts";
+import { Keyboard, useChannelKeys, useWantedChannel } from "./Keyboard";
+import { useLogScroll } from "./logScroll";
+import { useTitle } from "./title";
+import { passwordProblem } from "./password";
+import { PasswordHint } from "./PasswordHint";
+import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { Client, WorkerError } from "./client";
 import {
   Cancelled,
@@ -52,14 +63,10 @@ import {
   FolderPlusIcon,
   ForumIcon,
   HashIcon,
-  HeadphonesIcon,
-  HeadphonesOffIcon,
   HomeIcon,
   LockIcon,
   LogOutIcon,
   MaximizeIcon,
-  MicIcon,
-  MicOffIcon,
   PaperclipIcon,
   PencilIcon,
   PhoneIcon,
@@ -68,8 +75,6 @@ import {
   PinOffIcon,
   PlusIcon,
   SearchIcon,
-  ScreenShareIcon,
-  ScreenShareOffIcon,
   ReplyIcon,
   SendIcon,
   SettingsIcon,
@@ -80,12 +85,10 @@ import {
   ThreadIcon,
   TrashIcon,
   UsersIcon,
-  VideoIcon,
-  VideoOffIcon,
 } from "./icons";
 import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
-import { hotkeyName, hotkeyOf, setVoiceSettings, useVoiceSettings, type NoiseSuppression } from "./voice";
+import { VoiceSettingsSection } from "./VoiceSettings";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { onlyEmoji, plain } from "./markdown";
 import { fold, type Reacted, type Shown } from "./rich";
@@ -106,7 +109,7 @@ import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames,
   mentionsShown, mentionOptions, useMentions } from "./mentions";
-import { NotificationSettings, useNotifications } from "./notify";
+import { NotificationSettings, useNotifications, useOpenedFor } from "./notify";
 import { MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, topLevel } from "./threads";
 import type {
@@ -135,6 +138,7 @@ import type {
 } from "./protocol";
 
 const client = new Client();
+showUnreadOnIcon(client);
 const calls = new Calls(client);
 const profiles = new Profiles(client);
 
@@ -219,6 +223,7 @@ export function App() {
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
   useNotifications(client, screen?.notify);
+  useOpenedFor(client, screen);
 
   useEffect(() => {
     const stop = client.onScreen(setScreen);
@@ -966,8 +971,9 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     setError(null);
     const extra = founding ? { communityName: community } : {};
     if (usePassword || stage.step === "password") {
-      if (password.length < 8) {
-        setError("Use at least 8 characters.");
+      const problem = await passwordProblem(password, [name]);
+      if (problem) {
+        setError(problem);
         return;
       }
       setStage({ step: "working" });
@@ -1092,13 +1098,16 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 8 characters"
+              placeholder="At least 12 characters"
               autoComplete="new-password"
+              aria-describedby="new-password-hint"
               disabled={busy}
             />
+            <PasswordHint id="new-password-hint" password={password} names={[name]} />
             <small className="muted">
               {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
               It unlocks your account on other devices; nobody else can see it, not even the server.
+              {passkeyOffered && " A passkey is stronger still, and there's nothing to remember."}
             </small>
           </label>
         )}
@@ -1416,53 +1425,8 @@ function useCallSounds() {
   useEffect(() => {
     const was = before.current;
     before.current = call;
-    const connected = call?.status === "connected";
-    const wasConnected = was?.status === "connected";
-    if (connected && !wasConnected) {
-      play("callJoin");
-      return;
-    }
-    if (!connected && wasConnected) {
-      play("callLeave");
-      return;
-    }
-    if (!call || !was || !connected) return;
-    if (call.muted !== was.muted) play(call.muted ? "mute" : "unmute");
-    if (call.deafened !== was.deafened) play(call.deafened ? "deafen" : "undeafen");
-    if (call.deafened) return;
-    const others = (c: CallState) => new Set(c.participants.filter((p) => !p.me && !p.joining).map((p) => p.device));
-    const then = others(was);
-    const nowIn = others(call);
-    if ([...nowIn].some((d) => !then.has(d))) play("peerJoin");
-    else if ([...then].some((d) => !nowIn.has(d))) play("peerLeave");
+    for (const sound of callSounds(was, call)) play(sound);
   }, [call]);
-}
-
-/// The mute key (Settings), while this device is in a call: across the
-/// whole computer in the desktop app, else while the page has the focus.
-function useMuteKey() {
-  const { muteKey } = useVoiceSettings();
-  const inCall = useCall().call !== null;
-  const key = inCall ? muteKey : null;
-  useEffect(() => {
-    return desktop?.onMuteKey(() => calls.toggleMuted());
-  }, []);
-  useEffect(() => {
-    if (desktop) {
-      void desktop.setMuteKey(key).then((held) => {
-        if (!held && key) console.error(`the system refused the mute key ${key}: another app may hold it`);
-      });
-      return;
-    }
-    if (!key) return;
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.repeat || hotkeyOf(e) !== key) return;
-      e.preventDefault();
-      calls.toggleMuted();
-    };
-    addEventListener("keydown", onKey);
-    return () => removeEventListener("keydown", onKey);
-  }, [key]);
 }
 
 /// The server rail beside the shown server's community, and a join the
@@ -1481,7 +1445,9 @@ function Shell({
   const [linkingFrom, setLinkingFrom] = useState(link);
   useUnreadSound(screen);
   useCallSounds();
-  useMuteKey();
+  const inCall = useCall().call !== null;
+  useMuteKey(calls, inCall);
+  useTalkKey(calls, inCall);
   useIdleLock();
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
@@ -1506,6 +1472,7 @@ function Shell({
       {adding && <AddServer onClose={() => setAdding(false)} />}
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
       {screen.home && <Ringing conversations={screen.home.conversations} />}
+      <Keyboard client={client} screen={screen} />
     </div>
   );
 }
@@ -1717,6 +1684,20 @@ function Chat({ screen }: { screen: Screen }) {
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
   useIncomingSound(screen.messages, screen.view?.me, channel?.id ?? null);
   useViewing(screen.host, channel?.id ?? null);
+  const showChannel = (id: number) => {
+    setSelected(id);
+    setPane("main");
+    setFocus(null);
+    setThread(null);
+  };
+  useWantedChannel(screen.host, showChannel);
+  useTitle(community ? (channel ? `#${channel.name} · ${community.name}` : community.name) : null, unreadCount(screen));
+  useChannelKeys(
+    useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
+    channel?.id ?? null,
+    (id) => !!screen.badges[id],
+    showChannel,
+  );
 
   if (!community && screen.halted) {
     const home = screen.servers.find((s) => s.host === screen.host)?.home ?? true;
@@ -1848,12 +1829,7 @@ function Chat({ screen }: { screen: Screen }) {
                     {c.kind === "text" ? (
                       <button
                         className={`channel${c.id === channel?.id ? " active" : ""}${screen.badges[c.id] && c.id !== channel?.id ? " unread" : ""}`}
-                        onClick={() => {
-                          setSelected(c.id);
-                          setPane("main");
-                          setFocus(null);
-                          setThread(null);
-                        }}
+                        onClick={() => showChannel(c.id)}
                         aria-current={c.id === channel?.id ? "page" : undefined}
                       >
                         <span className="sigil" aria-hidden="true">
@@ -1924,6 +1900,8 @@ function Chat({ screen }: { screen: Screen }) {
             backLabel="Channels"
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
+            // The count is the channel's; a thread shows only some of it.
+            unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
             community={{
               pins: screen.pins[channel.id] ?? null,
               loaded: screen.loaded[channel.id] ?? [],
@@ -2155,14 +2133,8 @@ function Initial({ name, large }: { name: string; large?: boolean }) {
 function VoiceChannel({ channel, host, members }: { channel: Channel; host: string; members: Map<string, Member> }) {
   const { call } = useCall();
   const here = call?.where === host && call.channel === channel.id ? call : null;
-  const people: { key: string; name: string; speaking: boolean; joining: boolean }[] = here
-    ? here.participants.map((p) => ({
-        key: p.device,
-        name: p.identity ? label(members.get(p.identity)) : "Joining…",
-        speaking: p.speaking,
-        joining: p.joining,
-      }))
-    : channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)), speaking: false, joining: false }));
+  // Not in the call: who is in it, by the server's word.
+  const people = channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)) }));
   return (
     <div className="voice-channel">
       <button
@@ -2179,17 +2151,24 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         </span>
         {channel.name}
       </button>
-      {people.length > 0 && (
+      {here && here.participants.length > 0 ? (
         <ul className="voice-people" aria-label={`In ${channel.name}`}>
-          {people.map((p) => (
-            <li key={p.key} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
-              <Avatar name={p.name} />
-              <span>{p.name}</span>
-              {p.speaking && <span className="sr-only">, speaking</span>}
-              {p.joining && <small className="muted"> joining</small>}
-            </li>
-          ))}
+          {here.participants.map((p) => {
+            const name = p.identity ? label(members.get(p.identity)) : "Joining…";
+            return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
+          })}
         </ul>
+      ) : (
+        people.length > 0 && (
+          <ul className="voice-people" aria-label={`In ${channel.name}`}>
+            {people.map((p) => (
+              <li key={p.key}>
+                <Avatar name={p.name} />
+                <span>{p.name}</span>
+              </li>
+            ))}
+          </ul>
+        )
       )}
     </div>
   );
@@ -2235,14 +2214,7 @@ function CallPeople({ where, channel, members }: { where: string; channel: numbe
     <ul className="call-people voice-people" aria-label="In this call">
       {call.participants.map((p) => {
         const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-        return (
-          <li key={p.device} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
-            <Avatar name={name} />
-            <span>{name}</span>
-            {p.speaking && <span className="sr-only">, speaking</span>}
-            {p.joining && <small className="muted"> joining</small>}
-          </li>
-        );
+        return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
       })}
     </ul>
   );
@@ -2451,75 +2423,7 @@ function CallBar() {
       </div>
     ) : null;
   }
-  return <ActiveCall call={call} error={error} />;
-}
-
-function ActiveCall({ call, error }: { call: CallState; error: string | null }) {
-  return (
-    <section className="call-bar" aria-label="Call">
-      <div>
-        <strong className={call.status === "connected" ? "connected" : undefined}>
-          {call.status === "connected" ? "Voice connected" : "Connecting…"}
-        </strong>
-        <small className="muted">
-          {call.title}
-          {call.encrypted === true && " · End-to-end encrypted"}
-        </small>
-        {call.encrypted === false && <small className="error">Someone in this call isn't encrypting what they send.</small>}
-        {error && <small className="error">{error}</small>}
-      </div>
-      {/* Each control is named by what it does and shows its state by
-          aria-pressed; the icon changes with it for those who see it. */}
-      <div className="row call-controls">
-        <button
-          className="call-control"
-          aria-label="Mute"
-          aria-pressed={call.muted}
-          onClick={() => void calls.setMuted(!call.muted)}
-          disabled={call.status !== "connected" || !call.canSpeak}
-          title={call.canSpeak ? (call.muted ? "Unmute" : "Mute") : "You can't speak in this channel"}
-        >
-          {call.muted || !call.canSpeak ? <MicOffIcon /> : <MicIcon />}
-        </button>
-        <button
-          className="call-control"
-          aria-label="Deafen"
-          aria-pressed={call.deafened}
-          onClick={() => calls.setDeafened(!call.deafened)}
-          title={call.deafened ? "Undeafen" : "Deafen"}
-        >
-          {call.deafened ? <HeadphonesOffIcon /> : <HeadphonesIcon />}
-        </button>
-        <button
-          className="call-control camera"
-          aria-label="Camera"
-          aria-pressed={call.camera}
-          onClick={() => void calls.setCamera(!call.camera)}
-          disabled={call.status !== "connected" || !call.canVideo}
-          title={call.canVideo ? (call.camera ? "Turn camera off" : "Turn camera on") : "You can't show video here"}
-        >
-          {call.camera ? <VideoIcon /> : <VideoOffIcon />}
-        </button>
-        {canShareScreens && (
-          <button
-            className="call-control camera"
-            aria-label="Share screen"
-            aria-pressed={call.sharing}
-            onClick={() => void calls.setSharing(!call.sharing)}
-            disabled={call.status !== "connected" || !call.canShareScreen}
-            title={
-              call.canShareScreen ? (call.sharing ? "Stop sharing your screen" : "Share your screen") : "You can't share your screen here"
-            }
-          >
-            {call.sharing ? <ScreenShareIcon /> : <ScreenShareOffIcon />}
-          </button>
-        )}
-        <button className="call-control leave" aria-label="Leave call" title="Leave call" onClick={() => void calls.leave()}>
-          <PhoneOffIcon />
-        </button>
-      </div>
-    </section>
-  );
+  return <ActiveCall calls={calls} call={call} error={error} />;
 }
 
 function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
@@ -2657,104 +2561,6 @@ function Settings({ onClose }: { onClose: () => void }) {
         <DeviceLock />
       </div>
     </Dialog>
-  );
-}
-
-const NOISE: { value: NoiseSuppression; name: string; about: string }[] = [
-  { value: "off", name: "Off", about: "Your microphone as it is." },
-  { value: "standard", name: "Standard", about: "Your browser's own noise suppression." },
-  {
-    value: "strong",
-    name: "Strong",
-    about: "Removes typing, fans and other steady noise with RNNoise, run on this device. Uses a little more battery.",
-  },
-];
-
-/// Noise suppression and the mute key.
-function VoiceSettingsSection() {
-  const voice = useVoiceSettings();
-  const [listening, setListening] = useState(false);
-  const [refused, setRefused] = useState(false);
-  useEffect(() => {
-    if (!listening) return;
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      // Escape cancels; Tab moves on as ever.
-      if (e.code === "Tab") return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.code === "Escape") {
-        setListening(false);
-        return;
-      }
-      const key = hotkeyOf(e);
-      if (!key) {
-        setRefused(true);
-        return;
-      }
-      setRefused(false);
-      setListening(false);
-      setVoiceSettings({ muteKey: key });
-    };
-    // Captured before the dialog's own Escape handling closes it.
-    addEventListener("keydown", onKey, true);
-    return () => removeEventListener("keydown", onKey, true);
-  }, [listening]);
-  const about = NOISE.find((n) => n.value === voice.noise)?.about;
-  return (
-    <>
-      <h3 className="dialog-section">Voice</h3>
-      <div className="setting">
-        <span id="noise-label">
-          <strong>Noise suppression</strong>
-          <small className="muted">{about}</small>
-        </span>
-        <div role="radiogroup" aria-labelledby="noise-label" className="segmented">
-          {NOISE.map((n) => (
-            <label key={n.value} className={voice.noise === n.value ? "on chosen" : undefined}>
-              <input
-                type="radio"
-                name="noise"
-                checked={voice.noise === n.value}
-                onChange={() => setVoiceSettings({ noise: n.value })}
-              />
-              {n.name}
-            </label>
-          ))}
-        </div>
-      </div>
-      <div className="setting">
-        <span>
-          <strong id="mute-key-label">Mute key</strong>
-          <small className="muted" aria-live="polite">
-            {listening
-              ? refused
-                ? "Hold Ctrl or ⌘ with a letter or digit, or press a function key. Escape cancels."
-                : "Press the keys to use…"
-              : voice.muteKey
-                ? desktop
-                  ? "Mutes and unmutes you in a call, even while ComVOIP is in the background."
-                  : "Mutes and unmutes you in a call while this page is in front."
-                : "A key that mutes and unmutes you in a call."}
-          </small>
-        </span>
-        <div className="row">
-          <button
-            type="button"
-            id="mute-key"
-            aria-labelledby="mute-key-label mute-key"
-            onClick={() => setListening(true)}
-            disabled={listening}
-          >
-            {listening ? "Listening…" : voice.muteKey ? hotkeyName(voice.muteKey) : "Set key"}
-          </button>
-          {voice.muteKey && !listening && (
-            <button type="button" onClick={() => setVoiceSettings({ muteKey: null })}>
-              Remove
-            </button>
-          )}
-        </div>
-      </div>
-    </>
   );
 }
 
@@ -3462,6 +3268,7 @@ function Conversation({
   reportAs,
   verification,
   verifyWait: verifyWaitLeft = 0,
+  unread = 0,
 }: {
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
@@ -3511,6 +3318,8 @@ function Conversation({
   verification?: Verification;
   /// Seconds until the wait level stops holding this member back.
   verifyWait?: number;
+  /// Messages from others not yet read when it opened: marked "New".
+  unread?: number;
 }) {
   const pages = screen.messages[channel.id] ?? NO_MESSAGES;
   // Each list is kept while what it is made of is, so typing in the
@@ -3589,7 +3398,6 @@ function Conversation({
   const custom = useEmojiLibrary();
   const composer = useRef<HTMLTextAreaElement>(null);
   const [fileProblem, setFileProblem] = useState<string | null>(null);
-  const end = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const ready = screen.ready.includes(channel.id);
   const [verifying, setVerifying] = useState(false);
@@ -3607,19 +3415,74 @@ function Conversation({
     [members, roles, me, conversation, channel.canMentionEveryone],
   );
   const mentions = useMentions(draft, setDraft, options);
+  // The draft stays with its channel or thread while another is shown.
+  const keptAt = draftKey(where, channel.id, rootId);
+  useLayoutEffect(() => {
+    const kept = keptDraft(keptAt);
+    if (kept) setDraft(mentions.restore(kept));
+  }, []);
+  useEffect(() => {
+    if (!editing) keepDraft(keptAt, draft ? mentions.sent(draft) : "");
+  }, [keptAt, draft, editing]);
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
   const nameOf = useCallback((identity: string) => label(members.get(identity)), [members]);
 
+  const log = useRef<HTMLDivElement>(null);
+  // Earlier messages load as the reader nears the top, one page at a time.
+  const asking = useRef(false);
+  const mayEarlier = !root && screen.earlier.includes(channel.id);
+  const earlier = useCallback(() => {
+    if (asking.current) return;
+    asking.current = true;
+    void client
+      .request({ op: "earlier", channel: channel.id, conversation })
+      .finally(() => (asking.current = false));
+  }, [channel.id, conversation]);
+  const scroll = useLogScroll(log, messages[0]?.message.id, messages.length + pending.length, mayEarlier ? earlier : null);
+
+  // Where the messages not yet read start, marked "New" once known: counted
+  // back from the newest over the same messages the unread count counts
+  // (worker.ts `badges`: others', replies in threads included, not
+  // reactions or edits), then marked on the first of those this list shows.
+  const [newFrom, setNewFrom] = useState<number | null>(null);
+  // As it was when opened: the worker counts it read once it is shown.
+  const [unreadAtOpen] = useState(unread);
+  const opened = useRef(false);
+  useLayoutEffect(() => {
+    if (opened.current || messages.length === 0) return;
+    opened.current = true;
+    let left = unreadAtOpen;
+    for (let i = pages.length - 1; i >= 0 && left > 0; i--) {
+      const m = pages[i];
+      if (m.sender === me || m.reaction || m.edit) continue;
+      left -= 1;
+      if (left === 0) {
+        const from = m.id;
+        setNewFrom(messages.find((s) => s.message.id >= from)?.message.id ?? null);
+      }
+    }
+  }, [messages.length]);
+  useLayoutEffect(() => {
+    if (newFrom !== null && !focus) log.current?.querySelector(".new-divider")?.scrollIntoView({ block: "center" });
+  }, [newFrom]);
+
+  // Esc, as in other chat apps: done with what's new here.
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "end" });
-  }, [messages.length, pending.length]);
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (document.querySelector("dialog[open]")) return;
+      setNewFrom(null);
+      scroll.toPresent();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [scroll.toPresent]);
 
   // A search's match: the kept messages back to it are shown, then it is
-  // scrolled to and marked. Runs after the scroll to the end above.
+  // scrolled to and marked.
   const [focused, setFocused] = useState<number | null>(null);
   const [focusProblem, setFocusProblem] = useState<string | null>(null);
   const asked = useRef<Focus | null>(null);
-  const log = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!focus) return;
     if (messages.some((m) => m.message.id === focus.id)) {
@@ -3694,6 +3557,7 @@ function Conversation({
     setDraft("");
     mentions.reset();
     setFileProblem(null);
+    scroll.sent();
     play("messageOut");
     // "/name args" for a bot here goes to that bot alone, sealed.
     const slash = files.length === 0 && !forum && !root && !replying && /^\/([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(text);
@@ -3927,11 +3791,7 @@ function Conversation({
         onDrop={onDrop}
       >
         {!root && screen.earlier.includes(channel.id) && (
-          <button
-            type="button"
-            className="earlier"
-            onClick={() => void client.request({ op: "earlier", channel: channel.id, conversation })}
-          >
+          <button type="button" className="earlier" onClick={earlier}>
             Show earlier messages
           </button>
         )}
@@ -3983,6 +3843,7 @@ function Conversation({
             where={where}
             canDelete={channel.canManageMessages}
             focused={focused}
+            newFrom={newFrom}
             reportAs={reportAs}
             me={me}
             maySend={maySend}
@@ -4032,8 +3893,13 @@ function Conversation({
             </div>
           </div>
         ))}
-        <div ref={end} />
       </div>
+      {scroll.away && (
+        <button type="button" className="jump-present" onClick={scroll.toPresent}>
+          {scroll.unseen > 0 && `${scroll.unseen} new ${scroll.unseen === 1 ? "message" : "messages"} · `}
+          Jump to present
+        </button>
+      )}
       {peer?.keyChange && <KeyChangeNotice client={client} change={peer.keyChange} />}
       {verifying && peer && (
         <VerifyDialog
@@ -4567,6 +4433,7 @@ const MessageList = memo(function MessageList({
   maySend,
   actions,
   after,
+  newFrom = null,
 }: {
   messages: Shown[];
   members: Map<string, Member>;
@@ -4595,6 +4462,8 @@ const MessageList = memo(function MessageList({
   /// root above its replies): the first row names its day only when
   /// that is another day.
   after?: number;
+  /// The first message not yet read when the list opened, marked "New".
+  newFrom?: number | null;
 }) {
   // Rows compare it, so a time shown without its date gains one at midnight.
   const today = new Date().toDateString();
@@ -4623,6 +4492,12 @@ const MessageList = memo(function MessageList({
             <span aria-hidden="true">{day(message.serverTime)}</span>
           </div>
         )}
+        {message.id === newFrom && (
+          <div className="new-divider" role="separator" aria-label="New messages">
+            <span aria-hidden="true">New</span>
+          </div>
+        )}
+        <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
         <MessageRow
           shown={m}
           name={webhook ? webhook.name : label(sender)}
@@ -4647,10 +4522,20 @@ const MessageList = memo(function MessageList({
           names={names}
           actions={actions}
         />
+        </ErrorBoundary>
       </Fragment>
     );
   });
 });
+
+/// Shown in place of a message whose row couldn't be made.
+function rowFailed() {
+  return (
+    <div className="message unshown" role="note">
+      <p className="muted">This message can't be shown.</p>
+    </div>
+  );
+}
 
 /// Whether two renderings of a message row would differ. The worker sends
 /// every message afresh with each update, and the fold makes each row
@@ -5143,6 +5028,7 @@ function alertSaved(where: string) {
 function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   const [grouping, setGrouping] = useState(false);
   const open = home.conversation;
+  useTitle(open?.name ?? "Home", unreadCount(screen));
   const [pane, setPane] = useState<Pane>(open ? "main" : "list");
   const paneApp = usePaneFocus(pane);
   // A conversation opened from elsewhere (joining a call that rings) shows.
@@ -5267,6 +5153,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           <ConversationPane
             conversation={open}
             call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
+            unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
             onBack={() => setPane("list")}
             contacts={screen.contacts}
           />
@@ -5282,11 +5169,13 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
 function ConversationPane({
   conversation,
   call,
+  unread,
   onBack,
   contacts,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   call: ConversationCall | null;
+  unread: number;
   onBack: () => void;
   contacts: Contacts;
 }) {
@@ -5329,6 +5218,7 @@ function ConversationPane({
       backLabel="Conversations"
       onSearch={() => setSearching(true)}
       focus={focus}
+      unread={unread}
       peer={
         other
           ? { identity: other.id, name: conversation.name, contacts, keyChange: conversation.keyChange }
@@ -5888,12 +5778,12 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
 function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
-  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean } | null>(null);
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
   const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    Promise.all([client.request<{ password: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
-      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey }))
+    Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
       .catch((e: Error) => setError(e.message));
   }, []);
 
@@ -5901,8 +5791,9 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
     event.preventDefault();
     if (!needs) return;
     setError(null);
-    if (needs.password && password.length < 8) {
-      setError("Use at least 8 characters.");
+    const problem = needs.password ? await passwordProblem(password, needs.names) : null;
+    if (problem) {
+      setError(problem);
       return;
     }
     setStage("working");
@@ -5925,7 +5816,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
       setStage("form");
       if (e instanceof NoPrf) {
         // A password replaces the passkey this browser can't use.
-        setNeeds({ password: true, passkey: false });
+        setNeeds({ ...needs, password: true, passkey: false });
         setError("Your browser's passkeys can't protect an encrypted account here. Choose a password instead.");
       } else if (e instanceof Cancelled) {
         setError("The passkey prompt was closed. Try again.");
@@ -5971,10 +5862,12 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 8 characters"
+              placeholder="At least 12 characters"
               autoComplete="new-password"
+              aria-describedby="changed-password-hint"
               disabled={busy}
             />
+            <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
           </label>
         )}
         {error && (

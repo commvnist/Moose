@@ -158,31 +158,76 @@ pub fn catch_up(
     }
     // Fill in from the member, on a copy, so a chain that does not reach
     // the heard head leaves only the server's part applied.
-    let mut filled = state.clone();
-    let mut resubmit = Vec::new();
-    for entry in from_member {
-        let Ok((opened, _)) = crate::community::open_entry(entry) else {
-            continue;
-        };
-        if opened.sequence != filled.head_sequence + 1 || opened.sequence > heard.sequence {
-            continue;
-        }
-        if filled.apply(entry).is_err() {
-            break;
-        }
-        resubmit.push(entry.clone());
-    }
-    if filled.head_sequence == heard.sequence && filled.head_hash == heard.hash {
-        appended.extend(resubmit.iter().cloned());
+    let mut chain = MemberChain::new(&state);
+    chain.extend(heard, from_member);
+    if chain.reaches(heard) {
+        let MemberChain { filled, entries } = chain;
+        appended.extend(entries.iter().cloned());
         return CatchUp {
             community: filled,
             appended,
-            resubmit,
+            resubmit: entries,
             equivocator: None,
             outcome: Outcome::Reached,
         };
     }
     unreached(state, appended)
+}
+
+/// A chain a member supplies toward a heard head, replayed on a copy of
+/// the replay as its parts arrive, so each part costs only its own
+/// entries.
+#[derive(Clone, Debug)]
+pub struct MemberChain {
+    /// The replay with the chain applied so far.
+    filled: Community,
+    /// The entries applied, in order: those to give back to the server.
+    entries: Vec<Signed>,
+}
+
+impl MemberChain {
+    /// An empty chain on top of `community`.
+    pub fn new(community: &Community) -> Self {
+        Self {
+            filled: community.clone(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Applies each of `part`'s entries that comes next in the chain and
+    /// is not past the heard head; an entry that does not decode, is out
+    /// of place or is past the head is skipped, and the part stops at the
+    /// first that does not replay.
+    pub fn extend<'e>(&mut self, heard: &Heard, part: impl IntoIterator<Item = &'e Signed>) {
+        for entry in part {
+            let Ok((opened, _)) = crate::community::open_entry(entry) else {
+                continue;
+            };
+            if opened.sequence != self.filled.head_sequence + 1 || opened.sequence > heard.sequence
+            {
+                continue;
+            }
+            if self.filled.apply(entry).is_err() {
+                break;
+            }
+            self.entries.push(entry.clone());
+        }
+    }
+
+    /// Whether the chain reaches the heard head.
+    pub fn reaches(&self, heard: &Heard) -> bool {
+        self.filled.head_sequence == heard.sequence && self.filled.head_hash == heard.hash
+    }
+
+    /// The sequence the chain replays through.
+    pub fn head_sequence(&self) -> u64 {
+        self.filled.head_sequence
+    }
+
+    /// The entries applied, in order.
+    pub fn entries(&self) -> &[Signed] {
+        &self.entries
+    }
 }
 
 /// The most encoded bytes of entries one answer carries: with the largest

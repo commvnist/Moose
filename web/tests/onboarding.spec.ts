@@ -66,24 +66,28 @@ function sql(statement: string): string {
 /// would.
 async function exhaustSignIns(port = PORT_B) {
   const url = `ws://127.0.0.1:${port}/v1/gateway`;
-  // In batches: a network may have only 16 sockets signing in at once.
-  for (let batch = 0; batch < 5; batch++) {
-    await Promise.all(
+  // Until the server refuses one for its rate (close code 1013), in
+  // batches: a network may have only 16 sockets signing in at once, and
+  // its allowance is sized for every device behind one address.
+  for (let batch = 0; batch < 200; batch++) {
+    const closes = await Promise.all(
       Array.from(
-        { length: 5 },
+        { length: 8 },
         () =>
-          new Promise<void>((done) => {
+          new Promise<number>((done) => {
             const ws = new WebSocket(url);
             ws.binaryType = "arraybuffer";
             // ClientFrame { request_id: 1, auth: {} }
             ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
             ws.onmessage = () => ws.close();
-            ws.onclose = () => done();
-            ws.onerror = () => done();
+            ws.onclose = (event) => done(event.code);
+            ws.onerror = () => done(0);
           }),
       ),
     );
+    if (closes.includes(1013)) return;
   }
+  throw new Error("the server never refused a sign-in for its rate");
 }
 
 /// The version of an account's sealed server list on the first server:
@@ -1429,6 +1433,25 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(owner).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => serverListVersion("ada")).toBe(2);
 
+    // A notification for Go club, clicked while Ada's app was closed, opens
+    // Go club rather than the community at her home, however long the app
+    // takes to show its first screen (as on a locked device, until it is
+    // unlocked).
+    let engineMayLoad = () => {};
+    const held = new Promise<void>((go) => (engineMayLoad = go));
+    await owner.context().route(ENGINE_WORKER, async (route) => {
+      await held;
+      await route.continue();
+    });
+    const tab = await owner.context().newPage();
+    await tab.clock.install();
+    await tab.goto(`${ORIGIN}/?open=${encodeURIComponent(`${DOMAIN_B}:${PORT_B}`)}&c=0`);
+    await tab.clock.fastForward(20_000);
+    engineMayLoad();
+    await expect(tab.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await owner.context().unroute(ENGINE_WORKER);
+    await tab.close();
+
     // Leaving takes Go club off the list, here and in the saved copy, and
     // the messages this browser kept of it go.
     const goClub = `${DOMAIN_B}:${PORT_B}`;
@@ -2121,6 +2144,7 @@ test.describe.serial("a community from its setup link", () => {
   });
 
   test("two members talk in a voice channel, each hearing only what the call's keys decrypt", async () => {
+    test.setTimeout(240_000);
     const enter = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
       await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -2158,6 +2182,24 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 5_000 });
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await screen(owner, "14-voice");
+
+    // Ada turns Erin down for herself alone: Erin's voice goes silent on
+    // Ada's device and comes back, and Erin's own device is untouched.
+    const audibleFor = (page: Page) => () =>
+      page.evaluate(() => [...document.querySelectorAll("audio")].filter((audio) => !audio.muted).length);
+    const erinMenu = inLounge(owner).getByRole("button", { name: "Erin, volume and more" });
+    await erinMenu.click();
+    const erinPanel = owner.getByRole("dialog", { name: "Erin, in this call" });
+    await expect(erinPanel.getByRole("slider", { name: /Volume/ })).toBeFocused();
+    await screen(owner, "14a-call-person");
+    await erinPanel.getByRole("checkbox", { name: /Mute for me/ }).check();
+    await expect.poll(audibleFor(owner), { timeout: 5_000 }).toBe(0);
+    expect(await audibleFor(erin)()).toBe(1);
+    await erinPanel.getByRole("checkbox", { name: /Mute for me/ }).uncheck();
+    await expect.poll(audibleFor(owner), { timeout: 5_000 }).toBe(1);
+    await owner.keyboard.press("Escape");
+    await expect(erinPanel).toHaveCount(0);
+    await expect(erinMenu).toBeFocused();
 
     // Ada shows her camera: Erin's browser shows it once the call's group
     // holds Ada's device and the track is sent encrypted (callMedia.ts),
@@ -2293,9 +2335,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
 
-    // Deafened, Erin plays nothing and is muted too.
+    // Deafened, Erin plays nothing and is muted too; undeafened, her
+    // microphone is back as it was.
     await erin.getByRole("button", { name: "Deafen" }).click();
     await expect(erin.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-pressed", "true");
+    await erin.getByRole("button", { name: "Deafen" }).click();
+    await expect(erin.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-pressed", "false");
 
     // Erin leaves: the call's group drops her once her grace is over.
     await erin.getByRole("button", { name: "Leave call" }).click();
@@ -2303,6 +2348,49 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(owner).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
     await owner.getByRole("button", { name: "Leave call" }).click();
     await expect(inLounge(erin)).toHaveCount(0, { timeout: 30_000 });
+  });
+
+  test("the voice settings choose devices and test the microphone", async () => {
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    const voiceSettings = erin.getByRole("dialog", { name: "Settings" });
+    await voiceSettings.getByRole("button", { name: "Choose devices…" }).click();
+    await expect(voiceSettings.getByLabel("Microphone", { exact: true })).toBeVisible();
+    await voiceSettings.getByRole("button", { name: "Test microphone" }).click();
+    await expect
+      .poll(() => voiceSettings.getByRole("meter", { name: "Microphone level" }).getAttribute("aria-valuenow"), { timeout: 10_000 })
+      .not.toBe("0");
+    await screen(erin, "14b-voice-settings");
+    await voiceSettings.getByRole("button", { name: "Stop test" }).click();
+
+    // Settings closed while the browser is still opening the microphone:
+    // once it opens, it is let go at once, not left capturing.
+    await erin.evaluate(() => {
+      const devices = navigator.mediaDevices;
+      const open = devices.getUserMedia.bind(devices);
+      const held = globalThis as unknown as { __release?: () => void; __opened?: MediaStream };
+      devices.getUserMedia = (constraints) => {
+        devices.getUserMedia = open;
+        return new Promise((resolve, reject) => {
+          held.__release = () =>
+            open(constraints).then((stream) => {
+              held.__opened = stream;
+              resolve(stream);
+            }, reject);
+        });
+      };
+    });
+    await voiceSettings.getByRole("button", { name: "Test microphone" }).click();
+    await voiceSettings.getByRole("button", { name: "Close" }).click();
+    await expect(voiceSettings).toHaveCount(0);
+    await erin.evaluate(() => (globalThis as unknown as { __release: () => void }).__release());
+    await expect
+      .poll(() =>
+        erin.evaluate(() => {
+          const opened = (globalThis as unknown as { __opened?: MediaStream }).__opened;
+          return opened?.getTracks().map((track) => track.readyState);
+        }),
+      )
+      .toEqual(["ended"]);
   });
 
   test("a call in a group rings friends on another server, who join it from wherever they are", async () => {
@@ -2442,6 +2530,9 @@ test.describe.serial("a community from its setup link", () => {
     const dialog = bea.getByRole("dialog", { name: "Change keys" });
     // Her account has a password, so she makes a new one, beside a passkey.
     await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
+    // The hint, as the change itself, refuses her own name.
+    await dialog.getByLabel("New password").fill("bea staple horses");
+    await expect(dialog.locator("#changed-password-hint")).toContainText("Don't use your name");
     await dialog.getByLabel("Recovery key").fill("not my recovery key");
     await dialog.getByLabel("New password").fill("staple horse battery");
     await dialog.getByRole("button", { name: "Change keys" }).click();
@@ -6460,4 +6551,168 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     await stop(server);
     rmSync(state, { recursive: true, force: true });
   }
+});
+
+test.describe.serial("reading and writing in a busy channel", () => {
+  // A server of its own, so the chain above keeps its messages to itself.
+  const port = PORT + 17;
+  const domain = "s.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_s`;
+  let server: ChildProcess;
+  let owner: Page;
+  let reader: Page;
+  const general = (page: Page) => page.getByRole("log", { name: "Messages in general" });
+  const atEnd = (page: Page) =>
+    general(page).evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 64);
+
+  test.beforeAll(async () => {
+    freshDatabase(db);
+    server = await startServer(db, domain, port);
+  });
+  test.afterAll(async () => {
+    await owner?.context().close();
+    await reader?.context().close();
+    await stop(server);
+  });
+
+  test("a new password must be long, uncommon and not the person's name", async ({ browser }) => {
+    owner = (await person(browser)).page;
+    await owner.goto(setupLink(db, domain, origin));
+    await owner.getByLabel("Community name").fill("Reading room");
+    await owner.getByLabel("What should people call you?").fill("Rosalind");
+    const instead = owner.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    const password = owner.getByLabel("Choose a password");
+    const create = owner.getByRole("button", { name: "Create community" });
+    for (const [weak, why] of [
+      ["hunter2", "Use at least 12 characters"],
+      ["password1234", "one of the most common passwords"],
+      ["qwertyuiop!!", "one of the most common passwords"],
+      ["1234567890!!", "one of the most common passwords"],
+      ["rosalind-at-home", "Don't use your name"],
+    ]) {
+      await password.fill(weak);
+      await expect(owner.locator("#new-password-hint")).toContainText(why);
+      await create.click();
+      await expect(owner.getByRole("alert")).toContainText(why);
+    }
+    await password.fill("correct horse battery");
+    await expect(owner.locator("#new-password-hint")).toHaveText("Strong enough: long, and not a common password.");
+    await create.click();
+    await expect(general(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+  });
+
+  test("the message list keeps the reader's place as earlier and newer messages arrive", async ({ browser }) => {
+    test.setTimeout(240_000);
+    // More than a reload shows at first (50 kept messages), so earlier ones load.
+    for (let i = 1; i <= 70; i++) await send(owner, `note ${i}`);
+    await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 60_000 });
+
+    // Someone else joins to write while Rosalind reads back.
+    await owner.getByRole("button", { name: "Invite people" }).click();
+    const invite = await owner.getByLabel("Community invite link").inputValue();
+    await owner.getByRole("button", { name: "Close" }).click();
+    reader = (await person(browser)).page;
+    await reader.goto(invite);
+    await reader.getByLabel("What should people call you?").fill("Max");
+    const instead = reader.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    // A short name counts only as a word of its own: "maximum" isn't "Max".
+    await reader.getByLabel("Choose a password").fill("maximum effort horses");
+    await expect(reader.locator("#new-password-hint")).toHaveText("Strong enough: long, and not a common password.");
+    await reader.getByRole("button", { name: "Join Reading room" }).click();
+    await expect(general(reader).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+
+    await owner.reload();
+    await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+    expect(await atEnd(owner)).toBe(true);
+    // Reaching the top loads earlier messages above, and the rows read stay
+    // where they were rather than the list jumping to the newest.
+    const firstShown = await general(owner).locator("[data-message]").first().getAttribute("data-message");
+    const wasFirst = general(owner).locator(`[data-message="${firstShown}"]`);
+    const earlier = general(owner).getByRole("button", { name: "Show earlier messages" });
+    await expect(earlier).toBeVisible({ timeout: 30_000 });
+    // Near the top they load by themselves, with no click on the button.
+    await general(owner).evaluate((el) => (el.scrollTop = 0));
+    await expect(general(owner).getByText("note 1", { exact: true })).toBeAttached({ timeout: 30_000 });
+    await expect(wasFirst).toBeInViewport();
+    expect(await atEnd(owner)).toBe(false);
+
+    // A message arriving meanwhile doesn't move the list; a bar offers it.
+    await send(reader, "anyone still reading?");
+    const jump = owner.getByRole("button", { name: /1 new message · Jump to present/ });
+    await expect(jump).toBeVisible({ timeout: 30_000 });
+    await expect(wasFirst).toBeInViewport();
+    await screen(owner, "jump-to-present");
+    await jump.click();
+    await expect(general(owner).getByText("anyone still reading?")).toBeInViewport();
+    await expect(jump).toHaveCount(0);
+  });
+
+  test("a draft stays with its channel, and the keyboard moves between channels", async () => {
+    await owner.getByRole("button", { name: "Create channel", exact: true }).click();
+    await owner.getByLabel("Channel name").fill("notes");
+    await owner.getByRole("button", { name: "Create channel" }).last().click();
+    const notes = owner.getByRole("button", { name: "notes", exact: true });
+    await expect(notes).toBeVisible({ timeout: 30_000 });
+    await expect(owner).toHaveTitle("#general · Reading room – ComVOIP");
+
+    await box(owner).fill("half a thought about @Max");
+    await notes.click();
+    const notesBox = owner.getByRole("textbox", { name: "Message #notes" });
+    await expect(notesBox).toHaveValue("");
+    await notesBox.fill("for the notes channel");
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    await expect(box(owner)).toHaveValue("half a thought about @Max");
+
+    // Ctrl+K finds a channel by a few of its letters.
+    await owner.keyboard.press("Control+k");
+    const switcher = owner.getByRole("dialog", { name: "Jump to a channel or conversation" });
+    await expect(switcher).toBeVisible();
+    await switcher.getByRole("combobox").fill("nts");
+    await expect(switcher.getByRole("option").first()).toContainText("#notes");
+    await screen(owner, "quick-switcher");
+    await owner.keyboard.press("Enter");
+    await expect(switcher).toHaveCount(0);
+    await expect(notesBox).toHaveValue("for the notes channel");
+    // Alt+Up and Alt+Down step through the channels in the list's order.
+    await owner.keyboard.press("Alt+ArrowUp");
+    await expect(box(owner)).toBeVisible();
+    await owner.keyboard.press("Alt+ArrowDown");
+    await expect(notesBox).toBeVisible();
+    await owner.keyboard.press("Control+/");
+    await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible();
+    await screen(owner, "keyboard-shortcuts");
+    await owner.keyboard.press("Escape");
+    await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0);
+  });
+
+  test("the New line counts replies in threads but marks only the first unread message shown", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    await send(reader, "probe top 0");
+    await expect(general(owner).getByText("probe top 0", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "notes", exact: true }).click();
+    // Read while shown: general is not unread once Rosalind leaves it.
+    await expect(owner.getByRole("button", { name: "general", exact: true })).toBeVisible();
+    await send(reader, "probe top 1");
+    await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await general(reader).locator(".message", { hasText: "probe top 0" }).getByRole("button", { name: "Reply in thread" }).click();
+    const reply = reader.getByRole("textbox", { name: "Reply in thread" });
+    await reply.fill("probe reply 1");
+    await reply.press("Enter");
+    await reply.fill("probe reply 2");
+    await reply.press("Enter");
+    await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    // Replies change no label Rosalind can see until general opens, and
+    // opening it fixes the count the New line starts from.
+    await owner.waitForTimeout(3000);
+    await owner.getByRole("button", { name: "general , unread", exact: true }).click();
+    await expect(general(owner).getByText("probe top 1", { exact: true })).toBeVisible({ timeout: 30_000 });
+    // Three unread (a message and two replies), of which the list shows one.
+    await expect
+      .poll(() => owner.evaluate(() => document.querySelector(".new-divider")?.nextElementSibling?.textContent ?? "NO DIVIDER"))
+      .toContain("probe top 1");
+  });
 });

@@ -142,6 +142,7 @@ import {
   type SavedSpace,
   type VerifiedEntry,
 } from "./store";
+import { passwordProblem } from "./password";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
 const ready = init({ module_or_path: wasmUrl });
@@ -149,8 +150,13 @@ const ready = init({ module_or_path: wasmUrl });
 // -- Small helpers ----------------------------------------------------------
 
 function b64(bytes: Uint8Array): string {
+  // In chunks: a string grown a character at a time made this most of the
+  // cost of saving an engine's state.
+  const CHUNK = 0x8000;
   let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]);
+  }
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
@@ -850,9 +856,6 @@ function push() {
   wantProfiles(c?.screen.view ?? null);
   const servers = tabs();
   const home = homeScreen();
-  setBadge(
-    servers.reduce((n, s) => n + s.mentions, 0) + (home?.conversations.reduce((n, t) => n + t.count, 0) ?? 0),
-  );
   postMessage({
     type: "screen",
     screen: {
@@ -905,7 +908,7 @@ function connect(c: Conn) {
     }
     after(c);
   };
-  ws.onclose = () => {
+  ws.onclose = (closed) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
     c.socket = null;
@@ -932,8 +935,12 @@ function connect(c: Conn) {
     readReplicasLater(c);
     unrelayLater(c);
     // Back off, with jitter, so a restarted server isn't met by every
-    // client at once.
-    const wait = c.backoff * (0.5 + Math.random());
+    // client at once; at least as long as a server that turned this
+    // sign-in away asked (close 1013, its reason starting with the whole
+    // seconds to wait), up to an hour.
+    const asked = closed.code === 1013 ? Number.parseInt(closed.reason, 10) : NaN;
+    const floor = Number.isFinite(asked) ? Math.min(Math.max(asked, 0), 3600) * 1000 : 0;
+    const wait = Math.max(c.backoff * (0.5 + Math.random()), floor * (1 + Math.random() / 2));
     c.backoff = Math.min(c.backoff * 2, 30_000);
     c.retryTimer = setTimeout(() => connect(c), wait);
   };
@@ -2420,7 +2427,6 @@ let viewing: { place: string | null; channel: number | null; visible: boolean } 
 /// Read marks moved since they were last saved: saved a little later, so
 /// a busy channel shown doesn't save the account at every message.
 let readTimer: ReturnType<typeof setTimeout> | null = null;
-let appBadge = -1;
 
 function readSoon() {
   readTimer ??= setTimeout(() => {
@@ -2640,15 +2646,6 @@ function wakeAll() {
     if (c.screen.view?.member) void wake(c.host, c, false);
     for (const s of c.spaces.values()) if (s.screen.view?.member) void wake(s.key, s, true);
   }
-}
-
-/// The app icon's badge, where the platform has one: unread mentions and
-/// unread messages of conversations.
-function setBadge(count: number) {
-  if (count === appBadge || !("setAppBadge" in navigator)) return;
-  appBadge = count;
-  const n = navigator as Navigator & { setAppBadge(n?: number): Promise<void>; clearAppBadge(): Promise<void> };
-  void (count > 0 ? n.setAppBadge(count) : n.clearAppBadge()).catch(() => {});
 }
 
 // -- Files ----------------------------------------------------------------------
@@ -5659,6 +5656,12 @@ function homeName(state: Saved): string {
   return address.slice(0, address.lastIndexOf("@"));
 }
 
+/// The account's names a new password mustn't hold: its name at its home
+/// and its display name.
+function ownNames(state: Saved): string[] {
+  return [homeName(state), info(keysOf(state).document).displayName];
+}
+
 /// This browser's name in the device list, such as "Chrome on Linux".
 function deviceLabel(): string {
   const agent = navigator.userAgent;
@@ -7136,6 +7139,8 @@ async function serve(request: Request): Promise<unknown> {
       return null;
     }
     case "passwordRegister": {
+      const problem = await passwordProblem(request.password, [request.displayName]);
+      if (problem) throw new Problem(problem);
       const registration = new PasswordRegistration(request.password);
       try {
         const admission = request.admission;
@@ -7705,14 +7710,17 @@ async function serve(request: Request): Promise<unknown> {
     case "keyChangeNeeds": {
       if (!saved?.token) throw new Problem("Sign in again on this device to change keys.");
       const items = await vaultItems(saved.token);
-      return { password: items.some((i) => i.item === "wrap/password") };
+      return { password: items.some((i) => i.item === "wrap/password"), names: ownNames(saved) };
     }
     case "changeKeysStart": {
       if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change keys.");
       if (!request.passkey && request.password === null) {
         throw new Problem("Make a new passkey or a new password to change keys.");
       }
-      if (request.password !== null && request.password.length < 8) throw new Problem("Use at least 8 characters.");
+      if (request.password !== null) {
+        const problem = await passwordProblem(request.password, ownNames(saved));
+        if (problem) throw new Problem(problem);
+      }
       keyChange?.password?.registration.free();
       keyChange = null;
       const own = keysOf(saved).document;

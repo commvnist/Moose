@@ -50,6 +50,18 @@ message ClientState {
   // Member profiles opened from messages (comvoip-core `MemberProfile`),
   // one per member key, checked again when restored.
   repeated bytes member_profiles = 31;
+  // The messages this device opened lately (the newest 4,096), so one the
+  // server sends again under another id after a reload is still shown
+  // once.
+  repeated OpenedBody opened = 90;
+}
+
+// A message opened: the SHA-256 of its signed body, which only its sender
+// can make again, and the stored message it was first opened as.
+message OpenedBody {
+  uint64 channel = 1;
+  bytes body_id = 2;
+  uint64 message_id = 3;
 }
 
 message SentText {
@@ -100,7 +112,32 @@ message CarriedChannel {
   uint64 channel = 1;
   uint64 channel_start = 2;
   uint64 group_start = 3;
+  // The first confirmed key held for each epoch that has one, else its
+  // first key held (which more_keys lists too), so that a version
+  // reading only epoch_keys keeps the keys it saved.
   repeated EpochKey epoch_keys = 4;
+  // Every other key held: more keys for an epoch, keys only the members
+  // who sent them vouch for (comvoip-core `HeldKey`), and each unchecked
+  // key, written in epoch_keys or not. A key listed in both is read as
+  // listed here.
+  repeated HeldKey more_keys = 91;
+  // An epoch_keys key that more_keys doesn't list is confirmed. Unset in
+  // a state saved before keys recorded who vouched for them, whose
+  // epoch_keys may hold a key a member's keyring offered: those are read
+  // as unchecked.
+  bool keys_checked = 92;
+}
+
+message HeldKey {
+  uint64 epoch = 1;
+  bytes key = 2; // 32 bytes
+  // Identity keys of the members whose keyring offered it, while no
+  // message signed by anyone else has opened with it; empty: confirmed,
+  // unless unchecked.
+  repeated bytes vouched_by = 3;
+  // Kept from a state saved before keys recorded who vouched for them:
+  // the member whose message first opens with it vouches for it.
+  bool unchecked = 4;
 }
 
 message StoreEntry {
@@ -143,6 +180,11 @@ message ChannelGroup {
   // not from the channel moving between groups: with shared groups, only
   // then may this device start a group for the channel.
   bool left_out = 12;
+  // Every other kept key, as CarriedChannel.more_keys, whose epoch_keys
+  // and more_keys these are written as.
+  repeated HeldKey more_keys = 91;
+  // As CarriedChannel.keys_checked.
+  bool keys_checked = 92;
 }
 
 message QueuedText {

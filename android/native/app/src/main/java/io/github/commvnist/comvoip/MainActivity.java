@@ -1,5 +1,6 @@
 package io.github.commvnist.comvoip;
 
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -44,13 +45,27 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        // Over a page of the app (a call, say), a link opens only once the
+        // person agrees, as in the desktop app.
+        String link = linkIn(intent);
+        if (link != null && Routes.isAppPage(bridge.getWebView().getUrl())) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Open the link to " + Uri.parse(link).getHost() + "?")
+                    .setMessage("This leaves the page you're on, and ends a call you're in.")
+                    .setPositiveButton("Open", (dialog, which) -> open(intent))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            return;
+        }
         open(intent);
     }
 
-    /** Shows what `intent` asks for: a shared invite link, the servers, else the latest server. */
+    /**
+     * Shows what `intent` asks for: a shared invite link, a comvoip:// link,
+     * the servers, else the latest server.
+     */
     private void open(Intent intent) {
-        String link = null;
-        if (Intent.ACTION_SEND.equals(intent.getAction())) link = sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT));
+        String link = linkIn(intent);
         List<String> saved = servers.list();
         String url;
         if (link != null) {
@@ -62,6 +77,13 @@ public class MainActivity extends BridgeActivity {
         }
         client.allow(url);
         bridge.getWebView().loadUrl(url);
+    }
+
+    /** The invite or setup link `intent` carries (shared text, a comvoip:// link), or null. */
+    private static String linkIn(Intent intent) {
+        if (Intent.ACTION_SEND.equals(intent.getAction())) return sharedLink(intent.getStringExtra(Intent.EXTRA_TEXT));
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) return Routes.linkFromAppLink(intent.getDataString());
+        return null;
     }
 
     /** The first invite or setup link in shared text, or null. */

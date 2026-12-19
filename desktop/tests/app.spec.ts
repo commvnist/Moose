@@ -102,6 +102,15 @@ test.describe.serial("the desktop app", () => {
     owner = await launch(ownerHome);
     const { page } = owner;
     await expect(page.getByRole("heading", { name: "Welcome to ComVOIP" })).toBeVisible();
+    // Closing keeps the app in the tray on Windows from the start; on Linux
+    // only once the person turns it on, as some desktops show no tray.
+    const keptInTray = await owner.app.evaluate(
+      ({ Menu }) =>
+        Menu.getApplicationMenu()
+          ?.items.find((i) => i.label === "File")
+          ?.submenu?.items.find((i) => i.label === "Keep Running in the Tray When Closed")?.checked,
+    );
+    expect(keptInTray).toBe(process.platform === "darwin" ? undefined : process.platform === "win32");
     await page.getByLabel("Invite or setup link").fill("chat.example");
     await page.getByRole("button", { name: "Continue" }).click();
     await expect(page.getByRole("alert")).toContainText("isn't an invite or setup link");
@@ -205,6 +214,27 @@ test.describe.serial("the desktop app", () => {
     await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
   });
 
+  test("a mention that arrives while the app isn't looked at is counted on its icon until read", async () => {
+    // Not looked at, as when its window is behind another.
+    await erin.page.evaluate(() => {
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+    });
+    const box = owner.page.getByRole("textbox", { name: "Message #general" });
+    await box.pressSequentially("@er");
+    await box.press("Enter");
+    await box.pressSequentially("chapter two is up");
+    await box.press("Enter");
+    const badge = () => erin.app.evaluate(({ app }) => app.getBadgeCount());
+    await expect.poll(badge, { timeout: 30_000 }).toBe(1);
+    // Looked at again: read, and the count goes.
+    await erin.page.evaluate(() => {
+      document.hasFocus = () => true;
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect.poll(badge, { timeout: 30_000 }).toBe(0);
+  });
+
   test("a file sent in a message is saved where the person picks in the save dialog", async () => {
     const bytes = Buffer.alloc(150_000);
     for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 13 + (i >> 9)) & 0xff;
@@ -233,12 +263,14 @@ test.describe.serial("the desktop app", () => {
   });
 
   test("a link written in the app is previewed by the writer's device, and readers fetch nothing", async () => {
-    // The page reaches the computer only through the preload's bridge,
+    // The page reaches the computer only through the preload's bridge
+    // (the mute key, previews and the unread count on the app's icon),
     // whose preview call refuses links on this machine.
     expect(await owner.page.evaluate(() => Object.keys((globalThis as { comvoipDesktop?: object }).comvoipDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
       "preview",
+      "setBadge",
     ]);
     const local = await owner.page.evaluate(() =>
       (globalThis as unknown as { comvoipDesktop: { preview(url: string): Promise<unknown> } }).comvoipDesktop.preview(location.href),

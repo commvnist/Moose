@@ -2,8 +2,8 @@
 // overwritten. Kept apart from LiveKit so its timing can be tested alone.
 //
 // Every change runs on one queue, in arrival order, and each timed step
-// checks that its epoch is still the latest when it starts: so a step of
-// an older epoch never puts back a key a newer one took away.
+// reads the latest epoch's keys when it starts: so a step of an older
+// epoch never puts back a key a newer one took away.
 
 /// LiveKit's per-participant keyring: 16 slots per device.
 export interface Keyring {
@@ -17,8 +17,14 @@ export const SLOTS = 16;
 /// A sender moves to a new epoch's key this long after a commit that
 /// removes no one, so receivers that apply it a moment later still hear it.
 export const OWN_KEY_DELAY_MS = 1_000;
-/// Receivers keep the previous epoch's keys this long after a commit.
+/// Receivers keep the previous epoch's keys this long after a commit that
+/// removes no one.
 export const OLD_KEYS_KEPT_MS = 5_000;
+/// And this long after a commit that removes someone: every sender moves
+/// to the new key at once then, so the old keys are needed only for frames
+/// already in flight, while the removed device, which knows them, could
+/// forge any remaining member's frames under them.
+export const OLD_KEYS_KEPT_AFTER_REMOVAL_MS = OWN_KEY_DELAY_MS;
 
 export interface EpochKeys {
   keys: { identity: string; device: string; keyIndex: number; key: string }[];
@@ -34,6 +40,9 @@ export class KeySchedule {
   /// The latest epoch's keys by device.
   current = new Map<string, { slot: number; key: Uint8Array; identity: string }>();
   private epoch = 0;
+  /// Each epoch's slot by device, from the oldest a pending timer may
+  /// still need to the latest.
+  private slots = new Map<number, Map<string, number>>();
   /// Devices the call's group still holds that the log no longer entitles:
   /// no key of theirs is held, and this device's own isn't set, until the
   /// group drops them.
@@ -84,9 +93,9 @@ export class KeySchedule {
     this.cancels.push(this.timer(() => void this.run(job), ms));
   }
 
-  private async scrub(device: string, keep: number | null = null) {
+  private async scrub(device: string, keep: ReadonlySet<number> = new Set()) {
     for (let slot = 0; slot < SLOTS; slot++) {
-      if (slot !== keep) await this.ring.put(device, slot, crypto.getRandomValues(new Uint8Array(16)));
+      if (!keep.has(slot)) await this.ring.put(device, slot, crypto.getRandomValues(new Uint8Array(16)));
     }
   }
 
@@ -100,6 +109,7 @@ export class KeySchedule {
       );
       for (const device of [...this.unentitled]) if (!this.current.has(device)) this.unentitled.delete(device);
       const me = this.me();
+      this.slots.set(epoch, new Map(event.keys.map((k) => [k.device, k.keyIndex])));
       for (const device of event.removed) await this.scrub(device);
       if (event.keys.length === 0) {
         // No group here now: hold no one's key, this device's own included.
@@ -117,13 +127,21 @@ export class KeySchedule {
         if (event.removed.length > 0 || !previous.has(me)) await setOwn();
         else this.later(OWN_KEY_DELAY_MS, setOwn);
       }
-      this.later(OLD_KEYS_KEPT_MS, async () => {
-        if (this.epoch !== epoch) return;
+      const removal = event.removed.length > 0;
+      this.later(removal ? OLD_KEYS_KEPT_AFTER_REMOVAL_MS : OLD_KEYS_KEPT_MS, async () => {
+        for (const older of this.slots.keys()) if (older < epoch) this.slots.delete(older);
+        // A later commit's own timer overwrites this epoch's keys, except
+        // after a removal: the removed device knows the keys of every
+        // epoch before this one, which must go now, not five seconds after
+        // a commit that removes no one. Senders may still use this epoch's
+        // key and those since, so those are kept.
+        if (this.epoch !== epoch && !removal) return;
         const me = this.me();
         for (const [device, k] of this.current) {
           if (device === me || this.unentitled.has(device)) continue;
+          const kept = [...this.slots.values()].flatMap((held) => held.get(device) ?? []);
+          await this.scrub(device, new Set(kept));
           // The live key is set last, so LiveKit's current slot names it.
-          await this.scrub(device, k.slot);
           await this.ring.put(device, k.slot, k.key);
         }
       });

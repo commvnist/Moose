@@ -31,6 +31,42 @@ sudo sh /opt/comvoip/install.sh --update
 
 or run the `curl … | sudo sh -s -- --update` form of the command above.
 
+Before it changes anything, an update backs up the server to
+`/opt/comvoip/backups/<time>`: the database (`postgres.dump`, from
+`pg_dump`), members' files (`media.tar`), `compose.yaml`, `Caddyfile`,
+`livekit.yaml`, `.env`, and which server image was running (`image`; not
+kept when the update brings that same image and the same three files
+again). The three newest
+backups are kept, and also the newest that holds an image, so `--rollback`
+keeps one to go back to. If the database can't be dumped, or the disk
+hasn't room for the files and 1 GB more, the update stops with nothing
+changed.
+
+If the updated server doesn't start, or misbehaves, go back:
+
+```sh
+sudo sh /opt/comvoip/install.sh --rollback
+```
+
+This puts back the `compose.yaml`, `Caddyfile` and `livekit.yaml` of the
+newest backup that holds an image, pins `COMVOIP_IMAGE` in `.env` to the
+image that ran before (updates then keep it, until you delete that line),
+and starts the server. To go back to another backup, name it:
+`install.sh --rollback 20261219T101500Z`.
+It leaves the database as the update left it, since restoring it loses
+everything written since the backup. Before starting the server, it
+prints the commands that restore the database and files from the backup
+too, for when the earlier version doesn't run on the updated database.
+
+Not yet: an update checks no signature. It runs, as root, the
+`install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
+`main` when it runs, and the images their tags name then:
+`ghcr.io/commvnist/comvoip:latest` (the newest build of `main`) and the
+Postgres, Valkey and Caddy images by their tags. The server image isn't
+among the files a release signs (its digest isn't in `SHA256SUMS`), so
+[releases.md](releases.md) can check the server binary inside it, but not
+the image. To choose what runs, pin a release (see "Pinning a release").
+
 ## Checking what you run
 
 Releases from v0.3.0 on are signed, and rebuild from source to the same
@@ -65,14 +101,15 @@ the update command without `COMVOIP_SOURCE`. Read
 [CHANGELOG.md](../CHANGELOG.md) before moving back to an earlier release.
 A server updated past 0.1.0 can't move back to 0.1.0: its database no
 longer has a key 0.1.0 needs to store members' key requests. To go back,
-restore the backup of `comvoip_postgres` and `comvoip_media` taken before
-the update, which loses everything written since.
+run `install.sh --rollback` and restore the database and files it names
+(see "Updating"), which loses everything written since.
 
 ## Where things live
 
 Everything is in `/opt/comvoip`: `compose.yaml`, `Caddyfile`, `livekit.yaml`,
-and `.env` with the generated database password and LiveKit key (readable
-only by root). The data is in
+`.env` with the generated database password and LiveKit key (readable
+only by root), and `backups`, the backups updates take (also readable only
+by root). The data is in
 Docker volumes: `comvoip_postgres` holds the server's database,
 `comvoip_media` the files members attach, and `comvoip_caddy_data` its HTTPS
 certificates. Back up `comvoip_postgres` and `comvoip_media` together, so a
@@ -128,6 +165,49 @@ members each message mentions, so it can wake them; it stores none of it.
 Pushes need outbound HTTPS from the server to the push services, which a
 default install has. The desktop app shows notifications only while it
 runs.
+
+## Calls on restricted networks
+
+Call media goes straight to your server: over UDP 7882, or over TCP 7881
+where UDP is blocked. A network that lets out only HTTPS (port 443),
+as some offices and hotels do, blocks both, and calls from it fail while
+text keeps working.
+
+LiveKit has a TURN server built in that can carry calls over more ports,
+off by default. To turn it on for UDP port 3478, which some networks
+allow when they block 7882, write `/opt/comvoip/compose.turn.yaml`:
+
+```yaml
+services:
+  livekit:
+    environment:
+      LIVEKIT_TURN_ENABLED: "true"
+      LIVEKIT_TURN_DOMAIN: ${COMVOIP_DOMAIN}
+      LIVEKIT_TURN_UDP_PORT: "3478"
+    ports:
+      - "3478:3478/udp"
+```
+
+then add this line to `/opt/comvoip/.env`, open UDP 3478 in any
+firewall in front of the machine, and run the update command:
+
+```sh
+COMPOSE_FILE=compose.yaml:compose.turn.yaml
+```
+
+Updates replace `compose.yaml`, `Caddyfile` and `livekit.yaml`, but not
+this file or `.env`, so the setting stays. Once it runs,
+`cd /opt/comvoip && sudo docker compose logs livekit | grep 'Starting TURN server'`
+shows LiveKit's TURN server started.
+Clients reach TURN at your domain, so its DNS record must point at this
+machine, not at a proxy. To turn it off, delete the `COMPOSE_FILE` line
+and run the update command.
+
+TURN over TLS on port 443, which gets calls through networks that allow
+only HTTPS, isn't available in this stack: Caddy holds port 443, and
+sharing it with TURN needs routing by TLS server name (a Caddy built with
+the layer4 module, and a `turn.` name of its own), or a second public
+address for TURN.
 
 ## Calls for other servers
 

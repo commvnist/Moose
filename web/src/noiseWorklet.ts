@@ -11,9 +11,13 @@ declare class AudioWorkletProcessor {
 declare function registerProcessor(name: string, processor: new () => AudioWorkletProcessor): void;
 
 const FRAME = 480;
-/// Output waits for one whole frame, so a 128-sample render block never
-/// finds the queue short: the noise filter adds 10 ms of delay.
 const QUEUE = 4 * FRAME;
+/// Output starts once one whole frame is queued, led by this much silence:
+/// 480-sample frames arrive unevenly against 128-sample render blocks
+/// (four frames to fifteen blocks), and without the lead two blocks in the
+/// first fifteen would find the queue short and leave a gap. With it no
+/// block ever does, and the filter adds about 10 ms of delay as before.
+const LEAD = 64;
 
 class Denoiser extends AudioWorkletProcessor {
   private module = createRNNWasmModuleSync();
@@ -25,6 +29,8 @@ class Denoiser extends AudioWorkletProcessor {
   private head = 0;
   private queued = 0;
   private started = false;
+  /// Samples of the lead still to play.
+  private lead = 0;
   private stopped = false;
 
   constructor() {
@@ -42,9 +48,15 @@ class Denoiser extends AudioWorkletProcessor {
         if (this.filled === FRAME) this.denoise();
       }
     }
-    if (!this.started && this.queued >= FRAME) this.started = true;
+    if (!this.started && this.queued >= FRAME) {
+      this.started = true;
+      this.lead = LEAD;
+    }
     if (!this.started) return true;
-    for (let i = 0; i < output.length && this.queued > 0; i++, this.queued--) {
+    let i = 0;
+    // The output starts silent; the lead stays so.
+    for (; i < output.length && this.lead > 0; i++) this.lead--;
+    for (; i < output.length && this.queued > 0; i++, this.queued--) {
       output[i] = this.queue[this.head];
       this.head = (this.head + 1) % QUEUE;
     }

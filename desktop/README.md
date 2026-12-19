@@ -10,15 +10,37 @@ server the account lives on: opening `https://chat.example/invite#…` shows
 the app's copy of the invite page at `https://chat.example`. Only the app's
 pages and files are answered this way; the API, other servers and the
 WebSocket go to the network unchanged. So the app behaves exactly like the
-website, while its code comes from this signed package and never from a
-server, which is what lets end-to-end encryption hold even against a
-compromised server (docs/adr/0001-technology-stack.md).
+website, while its code comes from this package and never from a server,
+which is what lets end-to-end encryption hold even against a compromised
+server (docs/adr/0001-technology-stack.md). No signed builds are published
+yet (see the main README): that holds for an app you built from source, as
+below, or got from someone you trust to have done so.
 
 On first start the app asks for an invite link or a server's setup link.
 Once a link has done its job, the app remembers that server and opens it on
 the next start. File › Open Invite Link… (Ctrl+O, ⌘O) opens another link,
 and File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
+
+Links of the form `comvoip://chat.example/invite#…` (or `…/claim#…`) open
+the app at that invite or setup link: the app registers the `comvoip`
+scheme with the system when installed, and takes only invite and setup
+links that way (`src/setup/routes.js` `linkFromAppLink`). Over a page of
+the app, such as a call, it asks before leaving it.
+
+On Windows, closing the window keeps the app running in the tray, so a
+call goes on and notifications still come; the tray's menu opens the app,
+mutes or unmutes the microphone, and quits. On Linux the tray icon is
+there too, but closing quits until the person turns on
+File › Keep Running in the Tray When Closed (which turns it off on
+Windows), since some desktops show no tray to bring the window back
+from. The installed app's File › Open at Login starts it in the tray
+when the person logs in (an XDG autostart entry on Linux). On Linux the tray needs a
+desktop that shows tray icons (some GNOME setups need an extension);
+opening the app again brings its window back. The number of unread
+mentions and conversation messages shows on the app's icon on macOS and on Linux docks that
+show counts, and in the tray's tooltip on Windows; the page passes it
+through `setBadge` (`src/preload.cjs`).
 
 Sharing a screen in a call opens the app's own picker of screens and
 windows (macOS 15 and later use the system's picker instead). On Windows
@@ -27,14 +49,18 @@ the call's own voices too); other systems share the picture only. The mute key s
 computer while a call is on, the app in the background too: the main
 process holds it as a global shortcut, and only a letter or digit with
 Ctrl or the Windows/⌘ key (not Ctrl+Alt, which is AltGr), or a function
-key, is accepted, so it never takes what someone types.
+key, is accepted, so it never takes what someone types. The push-to-talk
+key works only while the app is in front: a global shortcut reports a
+key's press but not its release.
 
 Hardening: context isolation, the Chromium sandbox for every page, no Node
 in pages, a preload (`src/preload.cjs`) that gives pages only the mute key,
+link previews and the unread count, each answered only for the app's own
+pages,
 no `<webview>`, the server's own content security
 policy on every app page, all permissions refused except writing to the
 clipboard and, on the app's own pages only, the microphone, camera and
-screen for calls (`src/permissions.js`), and Electron fuses that stop the program from running as plain
+screen for calls, notifications and full screen (`src/permissions.js`), and Electron fuses that stop the program from running as plain
 Node, taking Node options or an inspector from its environment, or loading
 the app from anywhere but its archive, which on Windows and macOS is also
 checked against a hash built into the program (electron-builder embeds no

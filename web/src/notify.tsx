@@ -5,7 +5,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { Client, Notice } from "./client";
-import type { NotifyState, ServerTab, WakeLevel } from "./protocol";
+import type { NotifyState, Screen, ServerTab, WakeLevel } from "./protocol";
 
 function b64(bytes: ArrayBuffer | Uint8Array | null): string {
   if (!bytes) return "";
@@ -26,6 +26,45 @@ const supported = typeof Notification !== "undefined";
 function open(client: Client, place: string, conversation: boolean) {
   window.focus();
   void client.request(conversation ? { op: "home", conversation: place } : { op: "switch", host: place });
+}
+
+/// The place a notification clicked while the app was closed names
+/// (sw/sw.js `openApp`): read once from the address the app opened at,
+/// and taken out of it so a reload doesn't open it again. `since` is when
+/// the app first showed a screen, after unlocking on a locked device.
+let openedFor: { place: string; conversation: boolean; since: number | null } | null = (() => {
+  if (typeof location === "undefined" || location.pathname !== "/") return null;
+  const params = new URLSearchParams(location.search);
+  const place = params.get("open");
+  if (!place) return null;
+  history.replaceState(null, "", "/");
+  return { place, conversation: params.get("c") === "1", since: null };
+})();
+
+/// How long after the app first shows a screen the place a notification
+/// named is still opened, once the app has loaded it: the time an unlock
+/// takes doesn't count.
+const OPENED_FOR_MS = 15_000;
+
+/// Opens the place the app was opened for by a notification, once the
+/// screen lists it. Anyone can link to the app with a place named, so
+/// only a community or conversation of this account's own is opened.
+export function useOpenedFor(client: Client, screen: Screen | null) {
+  useEffect(() => {
+    if (!openedFor || !screen) return;
+    openedFor.since ??= Date.now();
+    if (Date.now() - openedFor.since > OPENED_FOR_MS) {
+      openedFor = null;
+      return;
+    }
+    const { place, conversation } = openedFor;
+    const ours = conversation
+      ? screen.home?.conversations.some((t) => t.key === place)
+      : screen.servers.some((s) => s.host === place && s.member);
+    if (!ours) return;
+    openedFor = null;
+    open(client, place, conversation);
+  }, [client, screen]);
 }
 
 /// Shows the worker's notices while the page isn't looked at, opens the

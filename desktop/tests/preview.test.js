@@ -4,7 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { describePage, isPrivateAddress, makePreview, pinnedFetch, previewable } from "../src/preview.js";
+import { describePage, isPrivateAddress, makePreview, makePublicLookup, pinnedFetch, previewable } from "../src/preview.js";
 
 test("only public web addresses on default ports are previewed", () => {
   for (const link of ["https://example.com/a?b#c", "http://news.example.org/", "https://93.184.215.14/x", "https://[2606:4700::1]/"]) {
@@ -36,6 +36,50 @@ test("only public web addresses on default ports are previewed", () => {
   }
   assert.equal(isPrivateAddress("172.32.0.1"), false);
   assert.equal(isPrivateAddress("172.31.255.255"), true);
+});
+
+test("addresses no one outside reaches, or that lead to one, are private", () => {
+  for (const address of [
+    "198.18.0.1", // benchmarking, 198.18.0.0/15
+    "198.19.255.255",
+    "192.0.0.8", // protocol assignments
+    "192.0.2.1", // documentation
+    "198.51.100.7",
+    "203.0.113.9",
+    "192.88.99.1", // 6to4 relays
+    "224.0.0.1", // multicast
+    "240.0.0.1", // reserved
+    "255.255.255.255",
+    "2002:7f00:1::", // 6to4 around 127.0.0.1
+    "2002:a00:1::1", // 6to4 around 10.0.0.1
+    "2002:7f00:0001:0000:0000:0000:0000:0001",
+    "2001:0:4136:e378:8000:63bf:3fff:fdd2", // Teredo
+    "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    "2001:db8::1", // documentation
+    "ff02::1", // multicast
+    "fec0::1", // site-local
+    "100::1", // discard
+  ]) {
+    assert.equal(isPrivateAddress(address), true, address);
+  }
+  for (const address of ["198.17.255.255", "198.20.0.1", "223.255.255.255", "2002:5db8:d70e::1", "2001:4860:4860::8888", "2606:4700::1", "::ffff:93.184.215.14"]) {
+    assert.equal(isPrivateAddress(address), false, address);
+  }
+});
+
+test("a name with any private address is refused, though others are public", async () => {
+  /** @param {{ address: string, family: number }[]} answer */
+  const resolving = (answer) =>
+    makePublicLookup(/** @type {any} */ ((/** @type {string} */ _host, /** @type {object} */ _options, /** @type {Function} */ callback) => callback(null, answer)));
+  const ask = (/** @type {import("node:net").LookupFunction} */ lookup) =>
+    new Promise((done) => lookup("mixed.example", { all: false }, (error, address) => done(error ? error.code : address)));
+  const both = [
+    { address: "93.184.215.14", family: 4 },
+    { address: "127.0.0.1", family: 4 },
+  ];
+  assert.equal(await ask(resolving(both)), "EPRIVATE");
+  assert.equal(await ask(resolving([...both].reverse())), "EPRIVATE");
+  assert.equal(await ask(resolving([both[0]])), "93.184.215.14");
 });
 
 test("a page is described by Open Graph first, decoded and cut to the limits", () => {
