@@ -6498,6 +6498,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
       ["hunter2", "Use at least 12 characters"],
       ["password1234", "one of the most common passwords"],
       ["qwertyuiop!!", "one of the most common passwords"],
+      ["1234567890!!", "one of the most common passwords"],
       ["rosalind-at-home", "Don't use your name"],
     ]) {
       await password.fill(weak);

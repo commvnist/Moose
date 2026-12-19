@@ -26,9 +26,13 @@ export async function passwordProblem(password: string, names: string[]): Promis
   const lower = password.toLowerCase();
   const list = await commonPasswords();
   // A common password with digits or symbols added at the end is as easy
-  // to guess as the common one.
-  const stem = lower.replace(/[\d\W_]+$/u, "");
-  if (list.has(lower) || (stem.length >= 4 && list.has(stem))) {
+  // to guess as the common one. Each shorter stem is tried, since a common
+  // password may itself end in digits ("1234567890" with "!!" added).
+  let common = list.has(lower);
+  for (let end = lower.length - 1; !common && end >= 4 && /[\d\W_]/u.test(lower[end]); end--) {
+    common = list.has(lower.slice(0, end));
+  }
+  if (common) {
     return "That's one of the most common passwords. Choose one nobody would guess, such as a few unrelated words.";
   }
   const own = letters(password);
