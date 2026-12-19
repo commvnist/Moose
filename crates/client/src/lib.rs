@@ -1894,16 +1894,16 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        // Each epoch's first confirmed key, else its first unchecked key,
-        // in epoch_keys, the only keys a version that knows no other kind
+        // Each epoch's first confirmed key, else its first key held, in
+        // epoch_keys, the only keys a version that knows no other kind
         // reads; every key but a confirmed one written there in more_keys,
-        // so an unchecked key stays unchecked here.
+        // so a key keeps its vouchers, or stays unchecked, here.
         let keys = |keys: &[HeldKey]| -> (Vec<pb::EpochKey>, Vec<pb::HeldKey>) {
             let mut first = BTreeMap::new();
             for k in keys.iter().filter(|k| k.is_confirmed()) {
                 first.entry(k.epoch).or_insert(k.key);
             }
-            for k in keys.iter().filter(|k| k.unchecked) {
+            for k in keys.iter().filter(|k| !k.is_confirmed()) {
                 first.entry(k.epoch).or_insert(k.key);
             }
             let mut more = Vec::new();
@@ -2178,7 +2178,7 @@ impl Engine {
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
         // Kept keys as `snapshot` splits them: each epoch's first confirmed
-        // key, else its first unchecked key, which more_keys lists too (read
+        // key, else its first key held, which more_keys lists too (read
         // as listed there), and every other. A state saved before keys
         // recorded who vouched for them (`checked` false) may hold a key a
         // member's keyring offered as its first: unchecked.
@@ -7976,6 +7976,34 @@ mod tests {
             again.epoch_keys(),
             BTreeMap::from([(3, vec![HeldKey::unchecked(4, [7; 32])])])
         );
+    }
+
+    #[test]
+    fn a_key_one_member_vouched_for_stays_where_an_earlier_version_reads_it() {
+        // A key carried over from 0.4.0 that one member's message opened
+        // is vouched for, not confirmed: going back to 0.4.0 must still
+        // find it, or that epoch's history no longer opens there.
+        let mut e = engine();
+        let vouched = HeldKey {
+            epoch: 5,
+            key: [7; 32],
+            vouched_by: vec![SigningKey::generate().public()],
+            unchecked: false,
+        };
+        e.inherit_keys(BTreeMap::from([(
+            3,
+            vec![
+                HeldKey::confirmed(4, [6; 32]),
+                vouched.clone(),
+                HeldKey::confirmed(6, [8; 32]),
+            ],
+        )]));
+        let state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        let g = state.groups.iter().find(|g| g.channel == 3).unwrap();
+        let epochs: Vec<u64> = g.epoch_keys.iter().map(|k| k.epoch).collect();
+        assert_eq!(epochs, [4, 5, 6]);
+        let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
+        assert!(restored.epoch_keys()[&3].contains(&vouched));
     }
 
     #[test]
