@@ -905,7 +905,7 @@ function connect(c: Conn) {
     }
     after(c);
   };
-  ws.onclose = () => {
+  ws.onclose = (closed) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
     c.socket = null;
@@ -932,8 +932,12 @@ function connect(c: Conn) {
     readReplicasLater(c);
     unrelayLater(c);
     // Back off, with jitter, so a restarted server isn't met by every
-    // client at once.
-    const wait = c.backoff * (0.5 + Math.random());
+    // client at once; at least as long as a server that turned this
+    // sign-in away asked (close 1013, its reason starting with the whole
+    // seconds to wait), up to an hour.
+    const asked = closed.code === 1013 ? Number.parseInt(closed.reason, 10) : NaN;
+    const floor = Number.isFinite(asked) ? Math.min(Math.max(asked, 0), 3600) * 1000 : 0;
+    const wait = Math.max(c.backoff * (0.5 + Math.random()), floor * (1 + Math.random() / 2));
     c.backoff = Math.min(c.backoff * 2, 30_000);
     c.retryTimer = setTimeout(() => connect(c), wait);
   };

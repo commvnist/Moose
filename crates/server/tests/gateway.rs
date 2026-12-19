@@ -1074,11 +1074,13 @@ async fn closing(
 #[tokio::test]
 async fn devices_behind_one_address_sign_in_together() {
     use comvoip_server::gateway::SOCKETS_PER_NETWORK;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
     // Every device a network may hold signed in reconnects at once, as
-    // after a restart.
-    let (signed_in, _, refused) = sign_in_until_slowed(
+    // after a restart; past that, a sign-in waits, and its socket is
+    // closed saying how long.
+    let (signed_in, mut client, refused) = sign_in_until_slowed(
         &server,
         |_| Some("203.0.113.5".into()),
         2 * SOCKETS_PER_NETWORK,
@@ -1088,6 +1090,19 @@ async fn devices_behind_one_address_sign_in_together() {
         signed_in >= SOCKETS_PER_NETWORK,
         "{signed_in} of {SOCKETS_PER_NETWORK} devices signed in before {refused:?}"
     );
+    match closing(&mut client.socket).await {
+        Some(Ok(WsMessage::Close(Some(close)))) => {
+            assert_eq!(close.code, CloseCode::Again);
+            let wait: u64 = close.reason.split(' ').next().unwrap().parse().unwrap();
+            assert!(
+                refused.message.contains(&format!("in {wait} seconds")),
+                "{:?} against {:?}",
+                close.reason,
+                refused.message
+            );
+        }
+        other => panic!("expected a close to try again, got {other:?}"),
+    }
 }
 
 #[tokio::test]

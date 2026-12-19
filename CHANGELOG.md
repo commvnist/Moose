@@ -12,6 +12,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   restart or a network change, up to 256 devices sharing one address (an
   office, school or carrier network) sign in again at once, instead of 20
   and then one every 6 seconds.
+- **Clearer "try again" answers.** Rate-limited answers carry
+  `Retry-After`, a request body the server can't read gets the usual error
+  (code, message and reference) instead of parser text, and the app waits
+  as long as the server asks before reconnecting.
 
 ### Security
 

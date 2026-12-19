@@ -1593,6 +1593,57 @@ async fn a_removed_device_s_open_connection_is_closed() {
 }
 
 #[tokio::test]
+async fn refusals_say_when_to_try_again_and_keep_the_error_form() {
+    let server = server().await;
+    let http = reqwest::Client::new();
+    // A body of the wrong shape: the usual error body, not parser text.
+    let wrong = http
+        .post(format!(
+            "http://{}/v1/account/password/login/start",
+            server.addr
+        ))
+        .header("content-type", "application/json")
+        .body(r#"{"name":1}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 422);
+    let body: Value = wrong.json().await.unwrap();
+    assert_eq!(body["code"], "MALFORMED", "{body}");
+    assert!(!body["reference"].as_str().unwrap().is_empty());
+    // Past the limit, the answer says how long to wait, in its header as
+    // in its words.
+    for _ in 0..100 {
+        let r = http
+            .post(format!(
+                "http://{}/v1/account/passkey/login/start",
+                server.addr
+            ))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 429 {
+            let wait: u64 = r.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body: Value = r.json().await.unwrap();
+            assert!(wait >= 1, "Retry-After {wait}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{wait} seconds")),
+                "{body}"
+            );
+            return;
+        }
+    }
+    panic!("no request was limited");
+}
+
+#[tokio::test]
 async fn a_removal_ends_sessions_for_devices_the_document_does_not_list() {
     let (server, _, _admin) = founded_with_invite(b"x", 0).await;
     let http = Http::new(&server);

@@ -27,7 +27,6 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
@@ -48,6 +47,7 @@ use crate::error::ApiError;
 use crate::error::ServerError;
 use crate::gateway::client_ip;
 use crate::identity::Session;
+use crate::json::Json;
 use crate::limits::Limiter;
 use crate::{App, random_bytes};
 

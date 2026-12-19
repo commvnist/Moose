@@ -777,6 +777,9 @@ async fn run(
             format!("Slow down. Try again in {wait} seconds."),
         );
         let _ = tx.send(COMMUNITY.error(request_id, &e, "auth rate")).await;
+        let _ = tx
+            .send(try_again(wait, "Too many sign-ins from your network."))
+            .await;
         return Err("auth rate limited");
     }
     let known = match auth

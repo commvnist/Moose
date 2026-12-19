@@ -18,6 +18,7 @@ pub mod failover;
 pub mod gateway;
 pub mod identity;
 pub mod inbox;
+pub mod json;
 pub mod limits;
 pub mod link;
 pub mod media;
