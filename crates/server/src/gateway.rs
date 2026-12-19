@@ -1,5 +1,6 @@
 //! The gateway: one WebSocket per device, carrying protobuf frames.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request, response::Result as Reply};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::App;
 use crate::community::{CommunityService, Failure, prefix, site};
@@ -30,10 +31,13 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// What a socket may read before it signs in: an `Auth` frame holds an
 /// identity document (at most 8 KiB) and two signatures, well under this.
 pub const SIGNING_IN_BYTES: usize = 64 * 1024;
-/// Sockets not yet signed in, per client network and in all: each holds
-/// at most `SIGNING_IN_BYTES` and a socket's buffers for `AUTH_TIMEOUT`.
-/// Clients sign in at once and retry a refusal later.
+/// Sockets not yet signed in, per client network, per site (an IPv6
+/// /56, else the IPv4 address) and in all: each holds at most
+/// `SIGNING_IN_BYTES` and a socket's buffers for `AUTH_TIMEOUT`. Clients
+/// sign in at once and retry a refusal later. With all `SIGNING_IN` held,
+/// the socket waiting longest is closed for a new one (`SigningIn`).
 pub const SIGNING_IN_PER_NETWORK: usize = 16;
+pub const SIGNING_IN_PER_SITE: usize = 32;
 pub const SIGNING_IN: usize = 512;
 /// Signed-in sockets per identity: each of its devices, in a few tabs or
 /// apps, with room to spare. Each may send frames of `MAX_FRAME_BYTES`,
@@ -51,6 +55,79 @@ pub const SOCKETS_PER_SITE: usize = 512;
 /// network's non-members hold at most 128 MiB in frames.
 pub const NON_MEMBER_SOCKETS_PER_NETWORK: usize = 8;
 pub const NON_MEMBER_SOCKETS_PER_SITE: usize = 16;
+
+/// Places for sockets not yet signed in. A network or site that holds
+/// its share is refused. Past `SIGNING_IN` in all, the socket that has
+/// waited longest is closed to make room, so sockets opened only to hold
+/// places (from many sites) shorten one another's wait instead of keeping
+/// everyone else out: a client signs in within moments of connecting.
+pub struct SigningIn {
+    by_network: Arc<Places<String>>,
+    by_site: Arc<Places<String>>,
+    /// Each waiting socket's sender, by when it was opened; dropping one
+    /// tells its socket to close.
+    waiting: std::sync::Mutex<(u64, BTreeMap<u64, oneshot::Sender<()>>)>,
+}
+
+impl Default for SigningIn {
+    fn default() -> Self {
+        Self {
+            by_network: Places::new(SIGNING_IN_PER_NETWORK, usize::MAX),
+            by_site: Places::new(SIGNING_IN_PER_SITE, usize::MAX),
+            waiting: std::sync::Mutex::new((0, BTreeMap::new())),
+        }
+    }
+}
+
+impl SigningIn {
+    /// A place for a socket from `ip` to sign in, unless its network or
+    /// site holds its share. Closes the socket waiting longest if every
+    /// place is held.
+    fn take(self: &Arc<Self>, ip: IpAddr) -> Option<WaitingPlace> {
+        let network = self.by_network.take(prefix(ip))?;
+        let site = self.by_site.take(site(ip))?;
+        let (closed, evicted) = oneshot::channel();
+        let mut waiting = self.waiting.lock().expect("signing-in lock");
+        let (next, by_age) = &mut *waiting;
+        let id = *next;
+        *next += 1;
+        // Dropped here: its socket closes as soon as it is next polled.
+        let oldest = if by_age.len() >= SIGNING_IN {
+            by_age.pop_first()
+        } else {
+            None
+        };
+        by_age.insert(id, closed);
+        drop(waiting);
+        drop(oldest);
+        Some(WaitingPlace {
+            _network: network,
+            _site: site,
+            id,
+            places: self.clone(),
+            evicted,
+        })
+    }
+}
+
+/// A socket's place among those signing in, given back when dropped.
+struct WaitingPlace {
+    _network: Place<String>,
+    _site: Place<String>,
+    id: u64,
+    places: Arc<SigningIn>,
+    /// Ready once the socket must close for a newer one.
+    evicted: oneshot::Receiver<()>,
+}
+
+impl Drop for WaitingPlace {
+    fn drop(&mut self) {
+        let mut waiting = self.places.waiting.lock().expect("signing-in lock");
+        let closed = waiting.1.remove(&self.id);
+        drop(waiting);
+        drop(closed);
+    }
+}
 
 /// Places for signed-in sockets, each held for a socket's life.
 pub struct SocketPlaces {
@@ -334,7 +411,7 @@ pub async fn upgrade(
         )
             .into_response();
     }
-    let Some(signing_in) = app.signing_in.take(prefix(ip)) else {
+    let Some(signing_in) = app.signing_in.take(ip) else {
         return (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "Too many connections are signing in. Try again in a moment.",
@@ -616,10 +693,20 @@ fn not_open() -> ApiError {
     )
 }
 
-/// A socket not yet signed in: it holds a place among those of its
-/// network, and reads no more than a sign-in needs.
+/// Closes a socket whose client should sign in again in `seconds`: code
+/// 1013 (try again later), its reason the whole seconds to wait first,
+/// then a space and `message`, which clients wait for at least.
+fn try_again(seconds: u64, message: &str) -> WsMessage {
+    WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+        code: axum::extract::ws::close_code::AGAIN,
+        reason: format!("{seconds} {message}").into(),
+    }))
+}
+
+/// A socket not yet signed in: it holds a place among those signing in,
+/// and reads no more than a sign-in needs.
 struct Unsigned {
-    place: crate::limits::Place<String>,
+    place: WaitingPlace,
     allowance: Arc<crate::metered::Allowance>,
 }
 
@@ -632,6 +719,10 @@ async fn run(
     // The frame limit is the socket's, set at upgrade: until it signs in,
     // the connection under it reads only what an `Auth` frame needs (its
     // allowance, also set at upgrade).
+    let Unsigned {
+        mut place,
+        allowance,
+    } = unsigned;
     let (mut tx, mut rx) = socket.split();
     let nonce: [u8; 32] = random_bytes();
     let challenge = pb::Challenge {
@@ -643,9 +734,15 @@ async fn run(
         .map_err(|_| "send failed")?;
 
     // Authentication.
-    let first = tokio::time::timeout(AUTH_TIMEOUT, next_frame(&mut rx))
-        .await
-        .map_err(|_| "no auth in time")??;
+    let first = tokio::select! {
+        first = tokio::time::timeout(AUTH_TIMEOUT, next_frame(&mut rx)) => {
+            first.map_err(|_| "no auth in time")??
+        }
+        _ = &mut place.evicted => {
+            let _ = tx.send(try_again(1, "Too many connections are signing in.")).await;
+            return Err("closed for a newer socket signing in");
+        }
+    };
     let request_id = first.request_id;
     let Some(Request::Auth(auth)) = first.request else {
         let e = ApiError::new(ErrorCode::NotAuthenticated, "Sign in first.");
@@ -717,7 +814,6 @@ async fn run(
             return Err("too many sockets for the network");
         }
     };
-    let Unsigned { place, allowance } = unsigned;
     drop(place);
     allowance.lift();
     if app.config.network_bans

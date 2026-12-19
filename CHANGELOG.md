@@ -11,6 +11,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Rate limits stay quick under a flood.** A flood of requests from
   many networks at once no longer slows every request on the server, and
   the memory rate limits use stays bounded.
+- **A few networks can't keep everyone else from connecting.** Each
+  site (an IPv6 /56, or one IPv4 address) may have only 32 connections
+  waiting to sign in, and when every place is taken the connection that
+  has waited longest makes room, so others still connect at once.
 
 ## [0.4.0] - 2026-12-16
 

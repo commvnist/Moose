@@ -947,6 +947,87 @@ async fn a_socket_reads_no_more_than_a_sign_in_before_it_signs_in() {
     );
 }
 
+/// Opens a gateway socket as a proxy would forward it for `address`,
+/// returning the refusal's status if there is one.
+async fn connect_from(
+    server: &TestServer,
+    address: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    u16,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{}/v1/gateway", server.addr)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("x-forwarded-for", address.parse().unwrap());
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(other) => panic!("connecting failed: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn sockets_not_signed_in_from_a_few_sites_leave_room_for_everyone_else() {
+    use comvoip_server::gateway::{SIGNING_IN, SIGNING_IN_PER_NETWORK, SIGNING_IN_PER_SITE};
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    // One /56 opens a full share from more of its /64s than its site's
+    // share holds: that share is all it gets.
+    let mut held = Vec::new();
+    for network in 0..SIGNING_IN_PER_SITE / SIGNING_IN_PER_NETWORK + 1 {
+        for _ in 0..SIGNING_IN_PER_NETWORK {
+            match connect_from(&server, &format!("2001:db8:0:1{network:02x}::1")).await {
+                Ok(socket) => held.push(socket),
+                Err(status) => assert_eq!(status, 429),
+            }
+        }
+    }
+    assert_eq!(held.len(), SIGNING_IN_PER_SITE, "sockets one site holds");
+    // Other sites hold every place left.
+    for site in 0..(SIGNING_IN - SIGNING_IN_PER_SITE) / SIGNING_IN_PER_SITE {
+        for n in 0..SIGNING_IN_PER_SITE {
+            let network = n / SIGNING_IN_PER_NETWORK;
+            let address = format!("2001:db8:{:x}:{network:x}::1", site + 1);
+            held.push(connect_from(&server, &address).await.unwrap());
+        }
+    }
+    assert_eq!(held.len(), SIGNING_IN);
+    // A client elsewhere still signs in, and the socket that waited
+    // longest is closed to make room for it (well before its sign-in
+    // time runs out, which would close it with no code).
+    let alice = Person::new();
+    let (_, ready) = Client::login_from(
+        &server,
+        &alice,
+        alice.document(1, vec![]),
+        Some("198.51.100.7"),
+    )
+    .await;
+    ready.unwrap();
+    let oldest = &mut held[0];
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match oldest.next().await {
+                Some(Ok(WsMessage::Binary(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the oldest socket is closed in time");
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    assert!(
+        matches!(&closed, Some(Ok(WsMessage::Close(Some(f)))) if f.code == CloseCode::Again),
+        "expected the oldest socket closed to try again, got {closed:?}"
+    );
+}
+
 #[tokio::test]
 async fn sockets_not_signed_in_are_limited_per_network() {
     let server =
