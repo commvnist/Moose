@@ -28,6 +28,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Fixed
 
+- **Link previews skip more addresses that aren't public sites.** The
+  desktop app no longer fetches a preview from benchmarking, documentation,
+  reserved or multicast addresses, or from IPv6 addresses that tunnel to a
+  private network (6to4, Teredo).
 - **Full screen works in the desktop app.** "Full screen" on a shared
   screen did nothing in the desktop app; it now fills the screen as in a
   browser.
