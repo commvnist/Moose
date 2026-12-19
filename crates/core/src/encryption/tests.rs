@@ -4097,3 +4097,34 @@ fn a_tree_holding_a_key_not_of_the_suites_length_is_refused_by_joiners_and_membe
     });
     assert_eq!(refused.err(), Some(EncryptionError::Malformed));
 }
+
+/// Times opening 1,000 texts from one sender, a round at a time: what
+/// checking each device certificate once per group saves.
+#[test]
+#[ignore = "timing, run by hand with --release"]
+fn time_opening_1000_texts_from_one_sender() {
+    let (owner, carol) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &carol);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner_device, owner_group, mut joined) = group_of(&owner, &[&carol], &readers);
+    let (_, carol_group) = joined.pop().unwrap();
+    let sealed: Vec<_> = (0..1000u64)
+        .map(|i| {
+            owner_device
+                .seal(&owner_group, text(&format!("t{i}")), None, i)
+                .unwrap()
+        })
+        .collect();
+    for round in 0..7 {
+        let start = std::time::Instant::now();
+        for s in &sealed {
+            carol_group.open(s).unwrap();
+        }
+        eprintln!(
+            "TIMING round={round} ms={:.1}",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
