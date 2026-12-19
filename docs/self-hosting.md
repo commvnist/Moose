@@ -35,7 +35,8 @@ Before it changes anything, an update backs up the server to
 `/opt/comvoip/backups/<time>`: the database (`postgres.dump`, from
 `pg_dump`), members' files (`media.tar`), `compose.yaml`, `Caddyfile`,
 `livekit.yaml`, `.env`, and which server image was running (`image`; not
-kept when the update brings that same image again). The three newest
+kept when the update brings that same image and the same three files
+again). The three newest
 backups are kept. If the database can't be dumped, or the disk
 hasn't room for the files and 1 GB more, the update stops with nothing
 changed.
