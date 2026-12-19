@@ -197,7 +197,8 @@ COMPOSE_FILE=compose.yaml:compose.turn.yaml
 
 Updates replace `compose.yaml`, `Caddyfile` and `livekit.yaml`, but not
 this file or `.env`, so the setting stays. Once it runs,
-`sudo ss -ulpn | grep 3478` on the machine shows LiveKit listening there.
+`cd /opt/comvoip && sudo docker compose logs livekit | grep 'Starting TURN server'`
+shows LiveKit's TURN server started.
 Clients reach TURN at your domain, so its DNS record must point at this
 machine, not at a proxy. To turn it off, delete the `COMPOSE_FILE` line
 and run the update command.
