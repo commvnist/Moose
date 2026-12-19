@@ -1,6 +1,7 @@
-// This device's voice settings: a key that mutes and unmutes the
-// microphone during a call, and how much background noise is removed
-// before anyone hears it. Kept on this device only.
+// This device's voice settings: keys that mute the microphone or hold it
+// open, how much background noise is removed before anyone hears it,
+// which microphone, speaker and camera calls use, and how good the sound
+// and shared screens it sends are. Kept on this device only.
 
 import { localSettings } from "./localSettings";
 
@@ -9,13 +10,48 @@ import { localSettings } from "./localSettings";
 /// device (noise.ts), in place of the browser's.
 export type NoiseSuppression = "off" | "standard" | "strong";
 
+/// Voice activity: the microphone sends whenever unmuted. Push to talk:
+/// only while the talk key is held.
+export type VoiceMode = "voice" | "ptt";
+
+/// The Opus bitrate the microphone is sent at: 64, 96 or 128 kbps.
+export type AudioQuality = "standard" | "high" | "max";
+export const AUDIO_BITRATE: Record<AudioQuality, number> = { standard: 64_000, high: 96_000, max: 128_000 };
+
+/// What a shared screen is captured and sent as. "source" keeps the
+/// screen's own size.
+export type ScreenQuality = "720p60" | "1080p30" | "1080p60" | "source";
+
 export interface VoiceSettings {
   /// The mute key (see `parseHotkey`), or null for none.
   muteKey: string | null;
   noise: NoiseSuppression;
+  mode: VoiceMode;
+  /// The push-to-talk key (see `parseHotkey`), or null for none.
+  talkKey: string | null;
+  /// Device ids from `enumerateDevices`, or null for the system's default.
+  microphone: string | null;
+  speaker: string | null;
+  camera: string | null;
+  quality: AudioQuality;
+  screen: ScreenQuality;
 }
 
-export const DEFAULT_VOICE: VoiceSettings = { muteKey: null, noise: "standard" };
+export const DEFAULT_VOICE: VoiceSettings = {
+  muteKey: null,
+  noise: "standard",
+  mode: "voice",
+  talkKey: null,
+  microphone: null,
+  speaker: null,
+  camera: null,
+  quality: "standard",
+  screen: "1080p30",
+};
+
+/// After the talk key is let go, the microphone stays open this long, so
+/// the end of the last word is still sent.
+export const TALK_RELEASE_MS = 200;
 
 export interface Hotkey {
   ctrl: boolean;
@@ -72,11 +108,31 @@ export function hotkeyName(text: string): string {
     .join(" + ");
 }
 
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return allowed.includes(value as T) ? (value as T) : fallback;
+}
+
+/// A device id as browsers give them: an opaque string, kept short.
+function deviceId(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 ? value : null;
+}
+
+function hotkey(value: unknown): string | null {
+  return typeof value === "string" && parseHotkey(value) ? value : null;
+}
+
 const store = localSettings<VoiceSettings>("comvoip.voice", (saved) => {
   const s = (saved ?? {}) as Partial<Record<keyof VoiceSettings, unknown>>;
   return {
-    muteKey: typeof s.muteKey === "string" && parseHotkey(s.muteKey) ? s.muteKey : DEFAULT_VOICE.muteKey,
-    noise: s.noise === "off" || s.noise === "standard" || s.noise === "strong" ? s.noise : DEFAULT_VOICE.noise,
+    muteKey: hotkey(s.muteKey),
+    noise: oneOf(s.noise, ["off", "standard", "strong"], DEFAULT_VOICE.noise),
+    mode: oneOf(s.mode, ["voice", "ptt"], DEFAULT_VOICE.mode),
+    talkKey: hotkey(s.talkKey),
+    microphone: deviceId(s.microphone),
+    speaker: deviceId(s.speaker),
+    camera: deviceId(s.camera),
+    quality: oneOf(s.quality, ["standard", "high", "max"], DEFAULT_VOICE.quality),
+    screen: oneOf(s.screen, ["720p60", "1080p30", "1080p60", "source"], DEFAULT_VOICE.screen),
   };
 });
 
