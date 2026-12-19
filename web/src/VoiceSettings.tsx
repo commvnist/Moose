@@ -371,10 +371,16 @@ function MicrophoneTest({ deviceId, onNamed }: { deviceId: string | null; onName
         stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, autoGainControl: true, noiseSuppression: true, ...(deviceId ? { deviceId } : {}) },
         });
-        if (stopped) return;
+        // Stopped while the browser was opening it: the cleanup below saw
+        // no stream, so let it go here.
+        if (stopped) {
+          for (const track of stream.getTracks()) track.stop();
+          return;
+        }
         onNamed();
         context = new AudioContext();
         await context.resume();
+        if (stopped) return;
         meter = new LevelMeter(context, stream.getAudioTracks()[0]);
         const tick = () => {
           if (stopped || !meter) return;

@@ -2338,7 +2338,36 @@ test.describe.serial("a community from its setup link", () => {
       .not.toBe("0");
     await screen(erin, "14b-voice-settings");
     await voiceSettings.getByRole("button", { name: "Stop test" }).click();
+
+    // Settings closed while the browser is still opening the microphone:
+    // once it opens, it is let go at once, not left capturing.
+    await erin.evaluate(() => {
+      const devices = navigator.mediaDevices;
+      const open = devices.getUserMedia.bind(devices);
+      const held = globalThis as unknown as { __release?: () => void; __opened?: MediaStream };
+      devices.getUserMedia = (constraints) => {
+        devices.getUserMedia = open;
+        return new Promise((resolve, reject) => {
+          held.__release = () =>
+            open(constraints).then((stream) => {
+              held.__opened = stream;
+              resolve(stream);
+            }, reject);
+        });
+      };
+    });
+    await voiceSettings.getByRole("button", { name: "Test microphone" }).click();
     await voiceSettings.getByRole("button", { name: "Close" }).click();
+    await expect(voiceSettings).toHaveCount(0);
+    await erin.evaluate(() => (globalThis as unknown as { __release: () => void }).__release());
+    await expect
+      .poll(() =>
+        erin.evaluate(() => {
+          const opened = (globalThis as unknown as { __opened?: MediaStream }).__opened;
+          return opened?.getTracks().map((track) => track.readyState);
+        }),
+      )
+      .toEqual(["ended"]);
   });
 
   test("a call in a group rings friends on another server, who join it from wherever they are", async () => {
