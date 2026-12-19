@@ -321,11 +321,10 @@ rollback() {
             printf 'COMVOIP_IMAGE=%s\n' "$image"
         } > "$DIR/.env.new"
     ) && mv "$DIR/.env.new" "$DIR/.env" || fail "Couldn't set COMVOIP_IMAGE in $DIR/.env."
-    say "Going back to $image, from the backup taken $last..."
-    start
+    say "Going back to $image, from the backup taken $last."
     domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-    say "The server is running the image it ran before the update, at https://$domain."
-    say "COMVOIP_IMAGE in $DIR/.env now pins it: updates keep it until you delete that line."
+    # Before starting it: the image that ran before may not start on the
+    # database as the update left it, and these are then what's needed.
     say ""
     say "If it doesn't work with the database as the update left it, restore the"
     say "database and files from the backup too. This loses everything written since:"
@@ -341,6 +340,11 @@ rollback() {
         say "    docker run --rm -v comvoip_media:/media -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
     fi
     say "    docker compose up -d"
+    say ""
+    say "Starting the earlier image..."
+    start "If the earlier image can't run on the updated database, restore the database and files with the commands above."
+    say "The server is running the image it ran before the update, at https://$domain."
+    say "COMVOIP_IMAGE in $DIR/.env now pins it: updates keep it until you delete that line."
 }
 
 # All in one function, called on the last line, so that a download cut

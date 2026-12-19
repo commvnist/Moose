@@ -183,4 +183,14 @@ COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out7" 
 check "rollback pins the image the update replaced" "grep -qx 'COMVOIP_IMAGE=$before' '$WORK/stack/.env'"
 check "rollback says how to restore the database" "grep -q 'pg_restore' '$WORK/out7'"
 check "healthz after rollback" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
+# A backup whose image doesn't start (as an earlier image may not on the
+# updated database): the restore commands are printed all the same.
+broken="$WORK/stack/backups/29991231T000000Z"
+cp -a "$(ls -d "$WORK/stack/backups"/*Z | tail -n 1)" "$broken"
+echo comvoip-missing.invalid/comvoip:none > "$broken/image"
+if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out8" 2>&1; then
+    echo "FAIL a rollback to an image that can't start reported success"; exit 1
+fi
+check "a failed rollback still says how to restore the database" "grep -q \"didn't start\" '$WORK/out8' && grep -q 'pg_restore' '$WORK/out8'"
 echo "install test passed"
