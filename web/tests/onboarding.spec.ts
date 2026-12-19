@@ -6497,3 +6497,139 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     rmSync(state, { recursive: true, force: true });
   }
 });
+
+test.describe.serial("reading and writing in a busy channel", () => {
+  // A server of its own, so the chain above keeps its messages to itself.
+  const port = PORT + 17;
+  const domain = "s.localhost";
+  const origin = `http://${domain}:${port}`;
+  const db = `${DB}_s`;
+  let server: ChildProcess;
+  let owner: Page;
+  let reader: Page;
+  const general = (page: Page) => page.getByRole("log", { name: "Messages in general" });
+  const atEnd = (page: Page) =>
+    general(page).evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 64);
+
+  test.beforeAll(async () => {
+    freshDatabase(db);
+    server = await startServer(db, domain, port);
+  });
+  test.afterAll(async () => {
+    await owner?.context().close();
+    await reader?.context().close();
+    await stop(server);
+  });
+
+  test("a new password must be long, uncommon and not the person's name", async ({ browser }) => {
+    owner = (await person(browser)).page;
+    await owner.goto(setupLink(db, domain, origin));
+    await owner.getByLabel("Community name").fill("Reading room");
+    await owner.getByLabel("What should people call you?").fill("Rosalind");
+    const instead = owner.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    const password = owner.getByLabel("Choose a password");
+    const create = owner.getByRole("button", { name: "Create community" });
+    for (const [weak, why] of [
+      ["hunter2", "Use at least 12 characters"],
+      ["password1234", "one of the most common passwords"],
+      ["qwertyuiop!!", "one of the most common passwords"],
+      ["rosalind-at-home", "Don't use your name"],
+    ]) {
+      await password.fill(weak);
+      await expect(owner.locator("#new-password-hint")).toContainText(why);
+      await create.click();
+      await expect(owner.getByRole("alert")).toContainText(why);
+    }
+    await password.fill("correct horse battery");
+    await expect(owner.locator("#new-password-hint")).toHaveText("Strong enough: long, and not a common password.");
+    await create.click();
+    await expect(general(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+  });
+
+  test("the message list keeps the reader's place as earlier and newer messages arrive", async ({ browser }) => {
+    test.setTimeout(240_000);
+    // More than a reload shows at first (50 kept messages), so earlier ones load.
+    for (let i = 1; i <= 70; i++) await send(owner, `note ${i}`);
+    await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 60_000 });
+
+    // Someone else joins to write while Rosalind reads back.
+    await owner.getByRole("button", { name: "Invite people" }).click();
+    const invite = await owner.getByLabel("Community invite link").inputValue();
+    await owner.getByRole("button", { name: "Close" }).click();
+    reader = (await person(browser)).page;
+    await reader.goto(invite);
+    await reader.getByLabel("What should people call you?").fill("Max");
+    const instead = reader.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await reader.getByLabel("Choose a password").fill("staple horse battery");
+    await reader.getByRole("button", { name: "Join Reading room" }).click();
+    await expect(general(reader).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+
+    await owner.reload();
+    await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+    expect(await atEnd(owner)).toBe(true);
+    // Reaching the top loads earlier messages above, and the rows read stay
+    // where they were rather than the list jumping to the newest.
+    const firstShown = await general(owner).locator("[data-message]").first().getAttribute("data-message");
+    const wasFirst = general(owner).locator(`[data-message="${firstShown}"]`);
+    const earlier = general(owner).getByRole("button", { name: "Show earlier messages" });
+    await expect(earlier).toBeVisible({ timeout: 30_000 });
+    await general(owner).evaluate((el) => (el.scrollTop = 0));
+    // Where earlier messages don't load by themselves, the button does it.
+    await owner.waitForTimeout(500);
+    if (await earlier.isVisible()) await earlier.click();
+    await expect(general(owner).getByText("note 1", { exact: true })).toBeAttached({ timeout: 30_000 });
+    await expect(wasFirst).toBeInViewport();
+    expect(await atEnd(owner)).toBe(false);
+
+    // A message arriving meanwhile doesn't move the list; a bar offers it.
+    await send(reader, "anyone still reading?");
+    const jump = owner.getByRole("button", { name: /1 new message · Jump to present/ });
+    await expect(jump).toBeVisible({ timeout: 30_000 });
+    await expect(wasFirst).toBeInViewport();
+    await screen(owner, "jump-to-present");
+    await jump.click();
+    await expect(general(owner).getByText("anyone still reading?")).toBeInViewport();
+    await expect(jump).toHaveCount(0);
+  });
+
+  test("a draft stays with its channel, and the keyboard moves between channels", async () => {
+    await owner.getByRole("button", { name: "Create channel", exact: true }).click();
+    await owner.getByLabel("Channel name").fill("notes");
+    await owner.getByRole("button", { name: "Create channel" }).last().click();
+    const notes = owner.getByRole("button", { name: "notes", exact: true });
+    await expect(notes).toBeVisible({ timeout: 30_000 });
+    await expect(owner).toHaveTitle("#general · Reading room – ComVOIP");
+
+    await box(owner).fill("half a thought about @Max");
+    await notes.click();
+    const notesBox = owner.getByRole("textbox", { name: "Message #notes" });
+    await expect(notesBox).toHaveValue("");
+    await notesBox.fill("for the notes channel");
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    await expect(box(owner)).toHaveValue("half a thought about @Max");
+
+    // Ctrl+K finds a channel by a few of its letters.
+    await owner.keyboard.press("Control+k");
+    const switcher = owner.getByRole("dialog", { name: "Jump to a channel or conversation" });
+    await expect(switcher).toBeVisible();
+    await switcher.getByRole("combobox").fill("nts");
+    await expect(switcher.getByRole("option").first()).toContainText("#notes");
+    await screen(owner, "quick-switcher");
+    await owner.keyboard.press("Enter");
+    await expect(switcher).toHaveCount(0);
+    await expect(notesBox).toHaveValue("for the notes channel");
+    // Alt+Up and Alt+Down step through the channels in the list's order.
+    await owner.keyboard.press("Alt+ArrowUp");
+    await expect(box(owner)).toBeVisible();
+    await owner.keyboard.press("Alt+ArrowDown");
+    await expect(notesBox).toBeVisible();
+    await owner.keyboard.press("Control+/");
+    await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible();
+    await screen(owner, "keyboard-shortcuts");
+    await owner.keyboard.press("Escape");
+    await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0);
+  });
+});

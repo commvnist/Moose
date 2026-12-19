@@ -148,6 +148,58 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   forgotten one second later instead of five, so the removed device can't
   pass off sound or video as another member's in the meantime.
 
+### Added
+
+- **Keyboard shortcuts.** Ctrl+K (⌘K on a Mac) jumps to a channel,
+  conversation or community by a few letters of its name; Alt+↑ and Alt+↓
+  move between channels, with Shift between unread ones; Ctrl+/ lists the
+  shortcuts.
+- **Unread count outside the app.** The browser tab names what is open and
+  starts with the unread count, such as "(3) #general · Book club –
+  ComVOIP". The web app can be installed from the browser, and once
+  installed shows the count on its icon where the system supports it.
+
+### Changed
+
+- **Smaller download.** The app's engine downloads about a sixth smaller
+  (1.46 MB compressed instead of 1.75 MB), so the app opens sooner on a
+  slow connection; its cryptography runs as fast as before.
+- **Quicker saves.** Saving the app's encrypted state after each change
+  spends a fraction of the time it did turning it into text (about 15 ms
+  instead of 110 ms per megabyte).
+
+### Fixed
+
+- **One message that can't be shown no longer blanks the app.** It shows
+  "This message can't be shown" in its place, and a problem anywhere else
+  offers Reload instead of leaving an empty page.
+- **Reading back keeps your place.** Earlier messages load by themselves
+  as you scroll to the top (Show earlier messages still works), and the
+  messages you were reading stay where they were instead of the list
+  jumping to the newest. Messages that arrive while you read back no
+  longer pull you down: a "Jump to present" bar counts them. Opening a
+  channel with unread messages marks where they start with a "New" line,
+  and Esc takes you back to the newest.
+- **Drafts stay with their channel.** A message you haven't sent stays in
+  its channel, thread or conversation while you look at another, and is
+  there when you come back. Drafts are kept only in the open tab, never
+  written to the device.
+- **Notifications open the right place.** Clicking a notification while
+  ComVOIP is closed opens the community or conversation it names, not
+  just the app.
+- **More room on phones.** On narrow screens the setup offers above a
+  channel are compact and show one at a time.
+
+### Security
+
+- **Stronger new passwords.** A new password, at sign-up or when changing
+  keys, needs at least 12 characters and can't be one of the 10,000 most
+  common passwords (digits or symbols added at the end included) or hold
+  your name, since the server that keeps your account could try guessing
+  it. A hint under the field says whether a password will do as you type,
+  and where a passkey is on offer the form says it is stronger still.
+  Passwords chosen before still sign in.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
