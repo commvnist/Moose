@@ -31,8 +31,8 @@ use trust::Attestations;
 
 use comvoip_core::community::{Community, Effect, EntryError, Id, entry_hash, sign_entry};
 use comvoip_core::encryption::{
-    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, KeyringSecret,
-    Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
+    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
+    KeyringSecret, Opened, ReaderTracker, Readers, commit_frame, group_id, parse_group_id,
 };
 use comvoip_core::identity::Document;
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
@@ -117,6 +117,15 @@ const MAX_EARLY: usize = 500;
 /// the answer only for its connection and asks again on its next one, so
 /// older requests are left.
 const KEYRING_REQUEST_FRESH: u64 = 3_600;
+/// The most keyring requests a device makes for a channel on one
+/// connection: the first, and a few more while answers bring keys that
+/// fail to open history.
+const MAX_KEYRING_ASKS: usize = 4;
+/// Seconds within which a reader answers one device's requests to every
+/// reader ([`pb::KeyringRequest::from_every_reader`]) only once; later
+/// ones it claims first, as any other, so one device's requests can't
+/// make every reader answer each.
+const KEYRING_EVERY_READER_GAP: u64 = 10;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
@@ -968,13 +977,17 @@ struct Channel {
     /// Texts and keyring messages waiting to be sealed and sent, oldest
     /// first.
     outbox: VecDeque<Outgoing>,
-    /// The secret that opens the answers to this device's latest keyring
-    /// request. Kept for this connection, since the first answer may hold
-    /// a wrong key and a later one the right one.
-    keyring: Option<KeyringSecret>,
+    /// The secrets that open the answers to this device's keyring
+    /// requests on this connection, at most [`MAX_KEYRING_ASKS`]: an
+    /// answer to an earlier request may come after a later one is made.
+    keyring: Vec<KeyringSecret>,
     /// A keyring was asked for on this connection; asked again only after
-    /// an answer brings keys, or on the next connection.
+    /// an answer brings keys, up to [`MAX_KEYRING_ASKS`] times, or on the
+    /// next connection.
     asked_keyring: bool,
+    /// When this device last answered each device's request to every
+    /// reader without claiming it.
+    answered_every_reader: BTreeMap<PublicKey, u64>,
     /// Keyring requests this device claimed on this connection, so one
     /// seen again in history isn't answered twice.
     keyring_claimed: BTreeSet<u64>,
@@ -1901,6 +1914,19 @@ impl Engine {
                     channel_start: c.channel_start,
                     group_start: c.group_start,
                     epoch_keys: keys(&c.keys),
+                    more_keys: c
+                        .more_keys
+                        .iter()
+                        .map(|k| pb::HeldKey {
+                            epoch: k.epoch,
+                            key: k.key.to_vec(),
+                            vouched_by: k
+                                .vouched_by
+                                .iter()
+                                .map(|v| v.as_bytes().to_vec())
+                                .collect(),
+                        })
+                        .collect(),
                 })
                 .collect()
         };
@@ -2113,18 +2139,6 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.measured = placement::Measured::restore(state.measurements, 0);
-        for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
-            let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
-                continue;
-            };
-            first_opening(
-                engine.channels.entry(o.channel).or_default(),
-                &mut engine.opened_recent,
-                o.channel,
-                body,
-                o.message_id,
-            );
-        }
         engine.sent = state
             .sent
             .into_iter()
@@ -2153,6 +2167,21 @@ impl Engine {
                 })
                 .collect::<Result<BTreeMap<_, _>, ClientError>>()
         };
+        let more_keys = |keys: Vec<pb::HeldKey>| {
+            keys.into_iter()
+                .map(|k| {
+                    Ok(HeldKey {
+                        epoch: k.epoch,
+                        key: k.key.try_into().map_err(|_| ClientError::Malformed)?,
+                        vouched_by: k
+                            .vouched_by
+                            .iter()
+                            .map(|v| PublicKey::from_bytes(v).map_err(|_| ClientError::Malformed))
+                            .collect::<Result<_, _>>()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, ClientError>>()
+        };
         for g in state.saved_groups {
             let saved_head = |sequence: u64, hash: &[u8]| {
                 <[u8; 32]>::try_from(hash)
@@ -2170,6 +2199,7 @@ impl Engine {
                             channel_start: c.channel_start,
                             group_start: c.group_start,
                             keys: epoch_keys(c.epoch_keys)?,
+                            more_keys: more_keys(c.more_keys)?,
                         })
                     })
                     .collect::<Result<Vec<_>, ClientError>>()?;
@@ -2210,6 +2240,7 @@ impl Engine {
                         channel_start: start,
                         group_start: start,
                         keys: keys.clone(),
+                        more_keys: Vec::new(),
                     }],
                     None,
                 )
@@ -2262,6 +2293,19 @@ impl Engine {
                         .collect(),
                     ..Channel::default()
                 },
+            );
+        }
+        // After the channels the loop above makes anew.
+        for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
+            let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
+                continue;
+            };
+            first_opening(
+                engine.channels.entry(o.channel).or_default(),
+                &mut engine.opened_recent,
+                o.channel,
+                body,
+                o.message_id,
             );
         }
         engine.events.clear();
@@ -2589,7 +2633,7 @@ impl Engine {
             channel
                 .outbox
                 .retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
-            channel.keyring = None;
+            channel.keyring.clear();
             channel.asked_keyring = false;
             channel.keyring_claimed.clear();
         }
@@ -5609,6 +5653,7 @@ impl Engine {
             for c in previous.carried() {
                 let epoch = c.channel_start + at.saturating_sub(c.group_start);
                 group.carry(c.channel, epoch + 1, at + 1, c.keys);
+                group.hold_more_keys(c.channel, c.more_keys);
             }
         } else {
             group.adopt_keys(previous.epoch_keys());
@@ -6498,8 +6543,8 @@ impl Engine {
     }
 
     /// A keyring request from another device, which this device answers
-    /// if it may (claiming it first, so one reader answers), or the answer
-    /// to this device's own request.
+    /// if it may (claiming it first, so one reader answers, unless it asks
+    /// every reader), or the answer to one of this device's own requests.
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
@@ -6512,13 +6557,28 @@ impl Engine {
             return;
         };
         match &opened.content.kind {
-            Some(pb::content::Kind::KeyringRequest(_))
+            Some(pb::content::Kind::KeyringRequest(r))
                 if opened.device != mine && !ch.keyring_claimed.contains(&id) =>
             {
                 // Not entitled, or behind the log: another reader answers,
                 // or the requester asks again later.
                 if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
                     ch.keyring_claimed.insert(id);
+                    let unclaimed = r.from_every_reader
+                        && ch
+                            .answered_every_reader
+                            .get(&opened.device)
+                            .is_none_or(|&at| {
+                                self.now.saturating_sub(at) >= KEYRING_EVERY_READER_GAP
+                            });
+                    if unclaimed {
+                        // The requester's last keys failed, and the reader
+                        // that claimed its request may have sent them.
+                        ch.answered_every_reader.insert(opened.device, self.now);
+                        ch.outbox.push_back(Outgoing::Control(answer));
+                        self.sync_channel(channel);
+                        return;
+                    }
                     self.request(
                         Pending::KeyringClaim { channel, answer },
                         Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
@@ -6529,8 +6589,12 @@ impl Engine {
                 }
             }
             Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
-                let Some(secret) = &ch.keyring else { return };
-                if let Ok(added) = self.device.accept_keyring(group, secret, opened, &readers)
+                let added = ch.keyring.iter().find_map(|secret| {
+                    self.device
+                        .accept_keyring(group, secret, opened, &readers)
+                        .ok()
+                });
+                if let Some(added) = added
                     && added > 0
                 {
                     // Older messages may open now; a later page of keys, if
@@ -6580,14 +6644,17 @@ impl Engine {
         // Some text was sealed before this device's oldest key, so only
         // another member's keyring opens it.
         let mut missing_older = false;
-        // The newest past epoch whose key this device holds or was offered
-        // but that failed to open a text: a keyring may have carried a
-        // wrong key, so the keys up to it are asked for again.
+        // The newest past epoch whose keys, held or offered, none
+        // confirmed, failed to open a text stored at that epoch: a keyring
+        // may have carried a wrong key, so the keys up to it are asked for
+        // again.
         let mut wrong_key: Option<u64> = None;
         // Keyring requests in this page, and the requests already answered
-        // in it (by the seal key each answer names).
+        // in it, and by this device (by the seal key each answer names).
         let mut requests = Vec::new();
         let mut answered = BTreeSet::new();
+        let mut answered_here = BTreeSet::new();
+        let mine = self.keys.device.public();
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
@@ -6610,6 +6677,9 @@ impl Engine {
                             }
                         }
                         Some(pb::content::Kind::KeyringDelivery(d)) => {
+                            if o.device == mine {
+                                answered_here.insert(d.request_seal_key.clone());
+                            }
                             answered.insert(d.request_seal_key.clone());
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
@@ -6620,7 +6690,7 @@ impl Engine {
                 }
                 continue;
             }
-            let o = match group.open_history(&m.envelope) {
+            let o = match group.open_history(&m.envelope, m.epoch) {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel => continue,
@@ -6637,8 +6707,14 @@ impl Engine {
                     continue;
                 }
                 Err(EncryptionError::BadMessage) => {
+                    // Only a text stored at the epoch its envelope names
+                    // can be one a member sealed then, and only a key no
+                    // other member's text has confirmed can be wrong: any
+                    // other text that fails is no reason to ask.
                     if let Ok(envelope) = pb::Envelope::decode(m.envelope.as_slice())
+                        && envelope.epoch == m.epoch
                         && now_epoch.is_some_and(|now| envelope.epoch < now)
+                        && !group.holds_confirmed_key(channel, envelope.epoch)
                     {
                         wrong_key = wrong_key.max(Some(envelope.epoch));
                     }
@@ -6695,7 +6771,14 @@ impl Engine {
         }
         let newest = slot.map_or(0, |s| self.slot_newest(s));
         for (id, seal_key, request) in requests {
-            if !answered.contains(&seal_key) {
+            // A request to every reader is answered by each, whoever
+            // answered it first.
+            let every = matches!(
+                &request.content.kind,
+                Some(pb::content::Kind::KeyringRequest(r)) if r.from_every_reader
+            );
+            let done = if every { &answered_here } else { &answered };
+            if !done.contains(&seal_key) {
                 self.keyring_content(channel, id, &request, newest);
             }
         }
@@ -6706,7 +6789,11 @@ impl Engine {
             return (pins_counted, unopened);
         };
         let ch = self.channels.entry(channel).or_default();
-        if (missing_older || wrong_key.is_some()) && may_read_history && !ch.asked_keyring {
+        if (missing_older || wrong_key.is_some())
+            && may_read_history
+            && !ch.asked_keyring
+            && ch.keyring.len() < MAX_KEYRING_ASKS
+        {
             ch.asked_keyring = true;
             // Keys below the oldest held, or up to the newest epoch a
             // wrong key may hold, whichever reaches further.
@@ -6716,11 +6803,14 @@ impl Engine {
                 (true, wrong) => oldest.max(wrong.map(|e| e + 1)),
                 (false, wrong) => wrong.map(|e| e + 1),
             };
-            let (secret, request) = match below {
-                Some(below) => self.device.keyring_request_before(below),
-                None => self.device.keyring_request(),
+            // Keys that failed may have come from the reader that claimed
+            // the last request, so every reader is asked.
+            let (secret, request) = match (below, wrong_key) {
+                (below, Some(_)) => self.device.keyring_request_from_every_reader(below),
+                (Some(below), None) => self.device.keyring_request_before(below),
+                (None, None) => self.device.keyring_request(),
             };
-            ch.keyring = Some(secret);
+            ch.keyring.push(secret);
             ch.outbox.push_back(Outgoing::Control(request));
             self.sync_channel(channel);
         }

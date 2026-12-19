@@ -151,6 +151,9 @@ struct Double {
     page_omits: Vec<u64>,
     /// Texts the device sends are kept here rather than sent.
     swallow_sends: bool,
+    /// Claims of keyring requests are answered as claimed by another
+    /// device, without reaching the server.
+    refuse_keyring_claims: bool,
     swallowed: Vec<pb::SendMessage>,
     /// Sends and history requests lose their thread, pin-list and id
     /// fields on the way, as a server from before them ignores them.
@@ -408,6 +411,15 @@ impl Peer {
                     continue;
                 }
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
+                Some(Request::ClaimKeyringRequest(_)) if self.double.refuse_keyring_claims => {
+                    self.engine
+                        .receive(
+                            &refuse(ErrorCode::AlreadyDone).encode_to_vec(),
+                            self.clock(),
+                        )
+                        .unwrap();
+                    continue;
+                }
                 Some(Request::PublishKeyPackages(p)) if !p.call => self.double.publishes += 1,
                 Some(Request::GetCommits(g)) if g.call => self.double.call_syncs += 1,
                 Some(Request::ClaimCommit(_)) => {
@@ -7929,6 +7941,11 @@ async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once()
         .rfind(|m| m.channel == general)
         .cloned()
         .unwrap();
+    // A text still queued at the reload: the snapshot keeps the channel's
+    // outbox beside its openings.
+    bob_peer.double.swallow_sends = true;
+    bob_peer.engine.send_text(general, "queued", now_ms());
+    bob_peer.run_for(Duration::from_secs(1)).await;
 
     // Reloaded, Bob reads only history newer than the text.
     let double = Double {
@@ -7965,6 +7982,140 @@ async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once()
         .filter(|e| matches!(e, Event::Message(m) if m.text == "once"))
         .count();
     assert_eq!(shown, 0);
+}
+
+/// Stored messages of `channel` in its history, oldest first, as the
+/// server holds them.
+async fn stored_texts(
+    server: &TestServer,
+    member: &Person,
+    channel: u64,
+) -> Vec<pb::StoredMessage> {
+    let (mut raw, _) = Client::login(server, member).await;
+    let Reply::Messages(page) = raw
+        .request(Request::GetHistory(pb::GetHistory {
+            ids: vec![],
+            pins: false,
+            thread: 0,
+            channel,
+            before: 0,
+            limit: 100,
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("no history")
+    };
+    let mut texts: Vec<_> = page.messages.into_iter().filter(|m| !m.control).collect();
+    texts.sort_by_key(|m| m.id);
+    texts
+}
+
+#[tokio::test]
+async fn an_unreadable_text_asks_for_no_keys_unless_stored_in_its_epoch_without_a_confirmed_key() {
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
+    owner_peer.send(general, "old").await;
+    // Bob reads "old" by the owner's keyring: a key only the owner, who
+    // sealed it, vouches for.
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    let old = alongside(&mut owner_peer, bob_peer.text(general, "old")).await;
+    owner_peer.send(general, "bob in").await;
+    let bob_in = alongside(&mut owner_peer, bob_peer.text(general, "bob in")).await;
+    // Carol's join moves the channel on, past the epoch Bob derived.
+    let carol = Person::new();
+    let mut carol_peer = Peer::of(&server, &carol, joining()).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut bob_peer, carol_peer.ready(general)),
+    )
+    .await;
+    owner_peer.send(general, "carol in").await;
+    let carol_in = alongside(&mut owner_peer, bob_peer.text(general, "carol in")).await;
+    let texts = stored_texts(&server, &owner, general).await;
+    let epoch_of = |id: u64| texts.iter().find(|m| m.id == id).unwrap().epoch;
+    let (keyring_epoch, derived_epoch, now) =
+        (epoch_of(old.id), epoch_of(bob_in.id), epoch_of(carol_in.id));
+    assert!(keyring_epoch < derived_epoch && derived_epoch < now);
+
+    // Texts no key opens: one naming the keyring's epoch but stored now,
+    // as a member can send any time; one stored at the epoch Bob derived.
+    let unreadable = |id: u64, named: u64, stored: u64| pb::StoredMessage {
+        id,
+        channel: general,
+        sender_device: vec![0; 32],
+        epoch: stored,
+        envelope: pb::Envelope {
+            group_id: general.to_be_bytes().to_vec(),
+            epoch: named,
+            nonce: vec![0; 24],
+            ciphertext: vec![1; 64],
+        }
+        .encode_to_vec(),
+        server_time: now_ms() / 1000,
+        ..Default::default()
+    };
+    let double = Double {
+        page_extra: vec![
+            unreadable(1 << 40, keyring_epoch, now),
+            unreadable((1 << 40) + 1, derived_epoch, derived_epoch),
+        ],
+        ..Double::default()
+    };
+    let mut bob_peer = reconnect(&server, bob_peer, 0, double).await;
+    alongside(&mut owner_peer, async {
+        bob_peer.ready(general).await;
+        bob_peer
+            .until(|e| matches!(e, Event::HistoryRead { channel, .. } if *channel == general))
+            .await;
+        bob_peer.run_for(Duration::from_secs(2)).await;
+    })
+    .await;
+    // The keyring's key outlasted the reload, and no keys were asked for.
+    assert!(
+        bob_peer
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::Message(m) if m.text == "old"))
+    );
+    assert_eq!(bob_peer.double.sent_control, 0);
+}
+
+#[tokio::test]
+async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_the_right_one() {
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
+    owner_peer.send(general, "old").await;
+    let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
+    // Carol's device holds a wrong key for the epoch of "old", and passes
+    // it on as any reader passes on the keys it holds.
+    let carol = Person::new();
+    let mut engine = Engine::new(
+        keys_for(&carol, &carol.device, carol.document(1, vec![])),
+        DOMAIN,
+        joining(),
+    )
+    .unwrap();
+    engine.inherit_keys(std::collections::BTreeMap::from([(
+        general,
+        std::collections::BTreeMap::from([(old_epoch, [7; 32])]),
+    )]));
+    let mut carol_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+
+    // Bob joins. Carol claims his request first and answers it with her
+    // key; the owner's device finds the request claimed.
+    owner_peer.double.refuse_keyring_claims = true;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(
+        &mut owner_peer,
+        alongside(&mut carol_peer, async {
+            bob_peer.ready(general).await;
+            bob_peer.text(general, "old").await;
+        }),
+    )
+    .await;
 }
 
 #[tokio::test]
