@@ -28,7 +28,7 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Updates back up first, and can be undone.** `install.sh --update` now
   saves the database, members' files, the stack's settings and the server
   image it replaces in `/opt/comvoip/backups` before changing anything
-  (the three newest are kept), and stops with nothing changed if it can't.
+  (the three newest are kept, and the newest that holds an image), and stops with nothing changed if it can't.
   `install.sh --rollback` goes back to the image that ran before and
   prints how to restore the database and files too; `--rollback <backup>`
   goes back to a backup you name. Updates still take

@@ -179,6 +179,13 @@ check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev
 # it replaces; --rollback runs that image again. The updates above ran the
 # same image again, so their backups keep none.
 check "an update to the image running keeps no image to go back to" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ ! -e \"\$b/image\" ]"
+# The same image with a changed Caddyfile keeps the image: the files it
+# ran with may be what --rollback needs to go back to.
+cp -r deploy "$WORK/src"
+echo '# changed' >> "$WORK/src/Caddyfile"
+sleep 1 # a backup's name is its second
+COMVOIP_SOURCE="$WORK/src" COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6a" 2>&1 || { cat "$WORK/out6a"; exit 1; }
+check "an update to the image running with changed files keeps the image" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/image\" ]"
 # An update to another image (the test image, relabelled).
 printf 'FROM %s\nLABEL comvoip.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
 sed -i 's/^COMVOIP_IMAGE=.*/COMVOIP_IMAGE=comvoip:test-next/' "$WORK/stack/.env"

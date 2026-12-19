@@ -7,9 +7,10 @@
 #
 # An update first backs up the database, members' files, the stack's files
 # and the server image running now, in /opt/comvoip/backups (the newest
-# three are kept); --rollback runs that image again and says how to restore
-# the rest. An update that brings the image already running keeps no image
-# in its backup, so --rollback goes back past it.
+# three are kept, and the newest that holds an image); --rollback runs that
+# image again and says how to restore the rest. An update that brings the
+# image already running, and the same compose.yaml, Caddyfile and
+# livekit.yaml, keeps no image in its backup, so --rollback goes back past it.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
@@ -293,11 +294,19 @@ backup() {
             || backup_fail "Couldn't back up members' files."
     fi
     rm -f "$DIR/.env.before"
-    # The newest three are kept.
+    # The newest three are kept, and the newest earlier one that holds an
+    # image, however old: --rollback's default, since this one may yet
+    # keep none (drop_unchanged_image).
+    keep=""
+    for b in $(backups); do
+        if [ "$b" != "$stamp" ] && [ -f "$DIR/backups/$b/image" ]; then keep="$b"; fi
+    done
     set -- $(backups)
     while [ "$#" -gt 3 ]; do
-        rm -rf "${DIR:?}/backups/$1"
-        docker rmi "comvoip-backup:$1" >/dev/null 2>&1 || true
+        if [ "$1" != "$keep" ]; then
+            rm -rf "${DIR:?}/backups/$1"
+            docker rmi "comvoip-backup:$1" >/dev/null 2>&1 || true
+        fi
         shift
     done
     umask "$old_umask"
@@ -313,9 +322,10 @@ backup_fail() {
     fail "$1 Nothing was changed."
 }
 
-# After pulling: a backup of the image the update runs again holds no
-# version to go back to, so it keeps none.
+# After pulling: a backup of the image the update runs again, with the
+# same stack files, holds no version to go back to, so it keeps none.
 drop_unchanged_image() {
+    for f in compose.yaml Caddyfile livekit.yaml; do cmp -s "$dest/$f" "$DIR/$f" || return 0; done
     [ -f "$dest/image" ] || return 0
     next="$(compose config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1)"
     [ -n "$next" ] && [ "$(docker image inspect -f '{{.Id}}' "$next" 2>/dev/null)" = "$replaced" ] || return 0
@@ -405,7 +415,10 @@ main() {
             # until ensure_env adds it. A backup that fails puts .env back.
             cp -p "$DIR/.env" "$DIR/.env.before" || fail "Couldn't copy $DIR/.env before updating. Nothing was changed."
             domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
+            # ensure_env exits on what it can't do, before changing .env.
+            trap 'rm -f "$DIR/.env.before"' EXIT
             ensure_env "$domain"
+            trap - EXIT
             backup
             fetch compose.yaml
             fetch Caddyfile
