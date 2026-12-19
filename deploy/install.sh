@@ -7,10 +7,10 @@
 #
 # An update first backs up the database, members' files, the stack's files
 # and the server image running now, in /opt/comvoip/backups (the newest
-# three are kept); --rollback runs that image again and says how to restore
-# the rest. An update that brings the image already running, and the same
-# compose.yaml, Caddyfile and livekit.yaml, keeps no image in its backup,
-# so --rollback goes back past it.
+# three are kept, and the newest that holds an image); --rollback runs that
+# image again and says how to restore the rest. An update that brings the
+# image already running, and the same compose.yaml, Caddyfile and
+# livekit.yaml, keeps no image in its backup, so --rollback goes back past it.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
@@ -294,11 +294,19 @@ backup() {
             || backup_fail "Couldn't back up members' files."
     fi
     rm -f "$DIR/.env.before"
-    # The newest three are kept.
+    # The newest three are kept, and the newest earlier one that holds an
+    # image, however old: --rollback's default, since this one may yet
+    # keep none (drop_unchanged_image).
+    keep=""
+    for b in $(backups); do
+        if [ "$b" != "$stamp" ] && [ -f "$DIR/backups/$b/image" ]; then keep="$b"; fi
+    done
     set -- $(backups)
     while [ "$#" -gt 3 ]; do
-        rm -rf "${DIR:?}/backups/$1"
-        docker rmi "comvoip-backup:$1" >/dev/null 2>&1 || true
+        if [ "$1" != "$keep" ]; then
+            rm -rf "${DIR:?}/backups/$1"
+            docker rmi "comvoip-backup:$1" >/dev/null 2>&1 || true
+        fi
         shift
     done
     umask "$old_umask"

@@ -37,7 +37,8 @@ Before it changes anything, an update backs up the server to
 `livekit.yaml`, `.env`, and which server image was running (`image`; not
 kept when the update brings that same image and the same three files
 again). The three newest
-backups are kept. If the database can't be dumped, or the disk
+backups are kept, and also the newest that holds an image, so `--rollback`
+always has one to go back to. If the database can't be dumped, or the disk
 hasn't room for the files and 1 GB more, the update stops with nothing
 changed.
 
