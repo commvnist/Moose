@@ -182,9 +182,11 @@ COMPOSE_FILE=compose.yaml:compose.turn.yaml
 ```
 
 Updates replace `compose.yaml`, `Caddyfile` and `livekit.yaml`, but not
-this file or `.env`, so the setting stays. Clients reach TURN at your
-domain, so its DNS record must point at this machine, not at a proxy. To
-turn it off, delete the `COMPOSE_FILE` line and run the update command.
+this file or `.env`, so the setting stays. Once it runs,
+`sudo ss -ulpn | grep 3478` on the machine shows LiveKit listening there.
+Clients reach TURN at your domain, so its DNS record must point at this
+machine, not at a proxy. To turn it off, delete the `COMPOSE_FILE` line
+and run the update command.
 
 TURN over TLS on port 443, which gets calls through networks that allow
 only HTTPS, isn't available in this stack: Caddy holds port 443, and
