@@ -233,12 +233,14 @@ test.describe.serial("the desktop app", () => {
   });
 
   test("a link written in the app is previewed by the writer's device, and readers fetch nothing", async () => {
-    // The page reaches the computer only through the preload's bridge,
+    // The page reaches the computer only through the preload's bridge
+    // (the mute key, previews and the unread count on the app's icon),
     // whose preview call refuses links on this machine.
     expect(await owner.page.evaluate(() => Object.keys((globalThis as { comvoipDesktop?: object }).comvoipDesktop ?? {}))).toEqual([
       "setMuteKey",
       "onMuteKey",
       "preview",
+      "setBadge",
     ]);
     const local = await owner.page.evaluate(() =>
       (globalThis as unknown as { comvoipDesktop: { preview(url: string): Promise<unknown> } }).comvoipDesktop.preview(location.href),
