@@ -66,24 +66,28 @@ function sql(statement: string): string {
 /// would.
 async function exhaustSignIns(port = PORT_B) {
   const url = `ws://127.0.0.1:${port}/v1/gateway`;
-  // In batches: a network may have only 16 sockets signing in at once.
-  for (let batch = 0; batch < 5; batch++) {
-    await Promise.all(
+  // Until the server refuses one for its rate (close code 1013), in
+  // batches: a network may have only 16 sockets signing in at once, and
+  // its allowance is sized for every device behind one address.
+  for (let batch = 0; batch < 200; batch++) {
+    const closes = await Promise.all(
       Array.from(
-        { length: 5 },
+        { length: 8 },
         () =>
-          new Promise<void>((done) => {
+          new Promise<number>((done) => {
             const ws = new WebSocket(url);
             ws.binaryType = "arraybuffer";
             // ClientFrame { request_id: 1, auth: {} }
             ws.onopen = () => ws.send(new Uint8Array([0x08, 0x01, 0x52, 0x00]));
             ws.onmessage = () => ws.close();
-            ws.onclose = () => done();
-            ws.onerror = () => done();
+            ws.onclose = (event) => done(event.code);
+            ws.onerror = () => done(0);
           }),
       ),
     );
+    if (closes.includes(1013)) return;
   }
+  throw new Error("the server never refused a sign-in for its rate");
 }
 
 /// The version of an account's sealed server list on the first server:
