@@ -121,11 +121,6 @@ const KEYRING_REQUEST_FRESH: u64 = 3_600;
 /// connection: the first, and a few more while answers bring keys that
 /// fail to open history.
 const MAX_KEYRING_ASKS: usize = 4;
-/// Seconds within which a reader answers one device's requests to every
-/// reader ([`pb::KeyringRequest::from_every_reader`]) only once; later
-/// ones it claims first, as any other, so one device's requests can't
-/// make every reader answer each.
-const KEYRING_EVERY_READER_GAP: u64 = 10;
 /// Why nothing is sent in a restricted channel after a week without a
 /// moderator's attestation.
 const PAUSED: &str = "Sending is paused here until a moderator is online.";
@@ -963,7 +958,7 @@ struct Channel {
     /// carrying the channel holds this device; or, when `inherited`, the
     /// keys this browser held under the account's keys before a key
     /// change, kept until a group holds this device.
-    kept_keys: BTreeMap<u64, [u8; 32]>,
+    kept_keys: Vec<HeldKey>,
     /// `kept_keys` came from before a key change: they open history, but
     /// don't make this device start a group of its own, since the members
     /// add it as they would any new device.
@@ -985,9 +980,6 @@ struct Channel {
     /// an answer brings keys, up to [`MAX_KEYRING_ASKS`] times, or on the
     /// next connection.
     asked_keyring: bool,
-    /// When this device last answered each device's request to every
-    /// reader without claiming it.
-    answered_every_reader: BTreeMap<PublicKey, u64>,
     /// Keyring requests this device claimed on this connection, so one
     /// seen again in history isn't answered twice.
     keyring_claimed: BTreeSet<u64>,
@@ -1847,15 +1839,17 @@ impl Engine {
         self.pump();
     }
 
-    /// Every epoch key this device holds, by channel: what a key change
-    /// hands to the engine of this browser's new device with
-    /// [`Engine::inherit_keys`], so history it could read stays readable.
-    /// Secret: the caller sends it nowhere.
-    pub fn epoch_keys(&self) -> BTreeMap<Id, BTreeMap<u64, [u8; 32]>> {
-        let mut all: BTreeMap<Id, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+    /// Every epoch key this device holds, by channel, each with who
+    /// vouched for it: what a key change hands to the engine of this
+    /// browser's new device with [`Engine::inherit_keys`], so history it
+    /// could read stays readable. Secret: the caller sends it nowhere.
+    pub fn epoch_keys(&self) -> BTreeMap<Id, Vec<HeldKey>> {
+        let mut all: BTreeMap<Id, Vec<HeldKey>> = BTreeMap::new();
         for (&channel, ch) in &self.channels {
             if !ch.kept_keys.is_empty() {
-                all.entry(channel).or_default().extend(&ch.kept_keys);
+                all.entry(channel)
+                    .or_default()
+                    .extend(ch.kept_keys.iter().cloned());
             }
         }
         for group in self.slots.values().filter_map(|s| s.group.as_ref()) {
@@ -1874,7 +1868,7 @@ impl Engine {
     /// engine holds carries yet: once a member adds this device, or it
     /// starts the group as the channel's only reader, they open the
     /// history they sealed.
-    pub fn inherit_keys(&mut self, keys: BTreeMap<Id, BTreeMap<u64, [u8; 32]>>) {
+    pub fn inherit_keys(&mut self, keys: BTreeMap<Id, Vec<HeldKey>>) {
         for (channel, keys) in keys {
             let carried = self
                 .slot_of(channel)
@@ -1897,36 +1891,46 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        let keys = |keys: &BTreeMap<u64, [u8; 32]>| -> Vec<pb::EpochKey> {
-            keys.iter()
-                .map(|(&epoch, key)| pb::EpochKey {
+        // The first confirmed key of each epoch, which a version that
+        // knows no other kind reads too, and every other key.
+        let keys = |keys: &[HeldKey]| -> (Vec<pb::EpochKey>, Vec<pb::HeldKey>) {
+            let mut first = BTreeMap::new();
+            let mut more = Vec::new();
+            for k in keys {
+                if k.is_confirmed() && !first.contains_key(&k.epoch) {
+                    first.insert(k.epoch, k.key);
+                } else {
+                    more.push(pb::HeldKey {
+                        epoch: k.epoch,
+                        key: k.key.to_vec(),
+                        vouched_by: k.vouched_by.iter().map(|v| v.as_bytes().to_vec()).collect(),
+                        unchecked: k.unchecked,
+                    });
+                }
+            }
+            let first = first
+                .into_iter()
+                .map(|(epoch, key)| pb::EpochKey {
                     epoch,
                     key: key.to_vec(),
                 })
-                .collect()
+                .collect();
+            (first, more)
         };
         let carried = |group: &Group| -> Vec<pb::CarriedChannel> {
             group
                 .carried()
                 .into_iter()
-                .map(|c| pb::CarriedChannel {
-                    channel: c.channel,
-                    channel_start: c.channel_start,
-                    group_start: c.group_start,
-                    epoch_keys: keys(&c.keys),
-                    more_keys: c
-                        .more_keys
-                        .iter()
-                        .map(|k| pb::HeldKey {
-                            epoch: k.epoch,
-                            key: k.key.to_vec(),
-                            vouched_by: k
-                                .vouched_by
-                                .iter()
-                                .map(|v| v.as_bytes().to_vec())
-                                .collect(),
-                        })
-                        .collect(),
+                .map(|c| {
+                    let (epoch_keys, more_keys) = keys(&c.keys);
+                    pb::CarriedChannel {
+                        channel: c.channel,
+                        channel_start: c.channel_start,
+                        group_start: c.group_start,
+                        epoch_keys,
+                        more_keys,
+                        keys_checked: true,
+                    }
                 })
                 .collect()
         };
@@ -1934,23 +1938,28 @@ impl Engine {
             .channels
             .iter()
             .filter(|(_, ch)| !ch.outbox.is_empty() || !ch.kept_keys.is_empty())
-            .map(|(&channel, ch)| pb::ChannelGroup {
-                channel,
-                epoch_keys: keys(&ch.kept_keys),
-                // Keyring messages aren't kept: a restored device asks again.
-                queued: ch
-                    .outbox
-                    .iter()
-                    .filter_map(|o| match o {
-                        Outgoing::Text(text) => Some(text.saved()),
-                        // A pin change still queued isn't kept across a
-                        // restart: the moderator makes it again.
-                        Outgoing::Control(_) | Outgoing::Pins(_) => None,
-                    })
-                    .collect(),
-                inherited: ch.inherited,
-                left_out: ch.left_out,
-                ..Default::default()
+            .map(|(&channel, ch)| {
+                let (epoch_keys, more_keys) = keys(&ch.kept_keys);
+                pb::ChannelGroup {
+                    channel,
+                    epoch_keys,
+                    more_keys,
+                    keys_checked: true,
+                    // Keyring messages aren't kept: a restored device asks again.
+                    queued: ch
+                        .outbox
+                        .iter()
+                        .filter_map(|o| match o {
+                            Outgoing::Text(text) => Some(text.saved()),
+                            // A pin change still queued isn't kept across a
+                            // restart: the moderator makes it again.
+                            Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                        })
+                        .collect(),
+                    inherited: ch.inherited,
+                    left_out: ch.left_out,
+                    ..Default::default()
+                }
             })
             .collect();
         let saved_groups = self
@@ -2159,28 +2168,32 @@ impl Engine {
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
-        let epoch_keys = |keys: Vec<pb::EpochKey>| {
-            keys.into_iter()
-                .map(|k| {
-                    let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
-                    Ok((k.epoch, key))
+        // Kept keys as `snapshot` splits them: each epoch's first confirmed
+        // key, and every other. A state saved before keys recorded who
+        // vouched for them (`checked` false) may hold a key a member's
+        // keyring offered as its first: unchecked.
+        let held_keys = |first: Vec<pb::EpochKey>, more: Vec<pb::HeldKey>, checked: bool| {
+            let first = first.into_iter().map(|k| {
+                let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
+                Ok(if checked {
+                    HeldKey::confirmed(k.epoch, key)
+                } else {
+                    HeldKey::unchecked(k.epoch, key)
                 })
-                .collect::<Result<BTreeMap<_, _>, ClientError>>()
-        };
-        let more_keys = |keys: Vec<pb::HeldKey>| {
-            keys.into_iter()
-                .map(|k| {
-                    Ok(HeldKey {
-                        epoch: k.epoch,
-                        key: k.key.try_into().map_err(|_| ClientError::Malformed)?,
-                        vouched_by: k
-                            .vouched_by
-                            .iter()
-                            .map(|v| PublicKey::from_bytes(v).map_err(|_| ClientError::Malformed))
-                            .collect::<Result<_, _>>()?,
-                    })
+            });
+            let more = more.into_iter().map(|k| {
+                Ok(HeldKey {
+                    epoch: k.epoch,
+                    key: k.key.try_into().map_err(|_| ClientError::Malformed)?,
+                    vouched_by: k
+                        .vouched_by
+                        .iter()
+                        .map(|v| PublicKey::from_bytes(v).map_err(|_| ClientError::Malformed))
+                        .collect::<Result<_, _>>()?,
+                    unchecked: k.unchecked,
                 })
-                .collect::<Result<Vec<_>, ClientError>>()
+            });
+            first.chain(more).collect::<Result<Vec<_>, ClientError>>()
         };
         for g in state.saved_groups {
             let saved_head = |sequence: u64, hash: &[u8]| {
@@ -2198,8 +2211,7 @@ impl Engine {
                             channel: c.channel,
                             channel_start: c.channel_start,
                             group_start: c.group_start,
-                            keys: epoch_keys(c.epoch_keys)?,
-                            more_keys: more_keys(c.more_keys)?,
+                            keys: held_keys(c.epoch_keys, c.more_keys, c.keys_checked)?,
                         })
                     })
                     .collect::<Result<Vec<_>, ClientError>>()?;
@@ -2229,7 +2241,7 @@ impl Engine {
             );
         }
         for g in state.groups {
-            let keys = epoch_keys(g.epoch_keys)?;
+            let keys = held_keys(g.epoch_keys, g.more_keys, g.keys_checked)?;
             // Saved before groups were kept apart: the channel's own group,
             // whose epochs are the channel's.
             let load = |start: u64| {
@@ -2240,7 +2252,6 @@ impl Engine {
                         channel_start: start,
                         group_start: start,
                         keys: keys.clone(),
-                        more_keys: Vec::new(),
                     }],
                     None,
                 )
@@ -2260,7 +2271,7 @@ impl Engine {
                 );
             }
             let (kept_keys, inherited, left_out) = if g.has_group {
-                (BTreeMap::new(), false, false)
+                (Vec::new(), false, false)
             } else {
                 (keys, g.inherited, g.left_out)
             };
@@ -5653,7 +5664,6 @@ impl Engine {
             for c in previous.carried() {
                 let epoch = c.channel_start + at.saturating_sub(c.group_start);
                 group.carry(c.channel, epoch + 1, at + 1, c.keys);
-                group.hold_more_keys(c.channel, c.more_keys);
             }
         } else {
             group.adopt_keys(previous.epoch_keys());
@@ -6543,8 +6553,8 @@ impl Engine {
     }
 
     /// A keyring request from another device, which this device answers
-    /// if it may (claiming it first, so one reader answers, unless it asks
-    /// every reader), or the answer to one of this device's own requests.
+    /// if it may, claiming it first so one reader answers, or the answer
+    /// to one of this device's own requests.
     fn keyring_content(&mut self, channel: Id, id: u64, opened: &Opened, newest: u64) {
         let readers = self.current_readers(channel);
         let mine = self.keys.device.public();
@@ -6557,28 +6567,14 @@ impl Engine {
             return;
         };
         match &opened.content.kind {
-            Some(pb::content::Kind::KeyringRequest(r))
+            Some(pb::content::Kind::KeyringRequest(_))
                 if opened.device != mine && !ch.keyring_claimed.contains(&id) =>
             {
-                // Not entitled, or behind the log: another reader answers,
-                // or the requester asks again later.
+                // Not entitled, behind the log, or named as a member whose
+                // keys failed: another reader answers, or the requester
+                // asks again later.
                 if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
                     ch.keyring_claimed.insert(id);
-                    let unclaimed = r.from_every_reader
-                        && ch
-                            .answered_every_reader
-                            .get(&opened.device)
-                            .is_none_or(|&at| {
-                                self.now.saturating_sub(at) >= KEYRING_EVERY_READER_GAP
-                            });
-                    if unclaimed {
-                        // The requester's last keys failed, and the reader
-                        // that claimed its request may have sent them.
-                        ch.answered_every_reader.insert(opened.device, self.now);
-                        ch.outbox.push_back(Outgoing::Control(answer));
-                        self.sync_channel(channel);
-                        return;
-                    }
                     self.request(
                         Pending::KeyringClaim { channel, answer },
                         Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
@@ -6649,12 +6645,12 @@ impl Engine {
         // may have carried a wrong key, so the keys up to it are asked for
         // again.
         let mut wrong_key: Option<u64> = None;
+        // The members whose keyrings offered the keys that failed.
+        let mut failed_from = BTreeSet::new();
         // Keyring requests in this page, and the requests already answered
-        // in it, and by this device (by the seal key each answer names).
+        // in it (by the seal key each answer names).
         let mut requests = Vec::new();
         let mut answered = BTreeSet::new();
-        let mut answered_here = BTreeSet::new();
-        let mine = self.keys.device.public();
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
@@ -6677,9 +6673,6 @@ impl Engine {
                             }
                         }
                         Some(pb::content::Kind::KeyringDelivery(d)) => {
-                            if o.device == mine {
-                                answered_here.insert(d.request_seal_key.clone());
-                            }
                             answered.insert(d.request_seal_key.clone());
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
@@ -6717,6 +6710,7 @@ impl Engine {
                         && !group.holds_confirmed_key(channel, envelope.epoch)
                     {
                         wrong_key = wrong_key.max(Some(envelope.epoch));
+                        failed_from.extend(group.vouchers(channel, envelope.epoch));
                     }
                     unopened = true;
                     continue;
@@ -6771,14 +6765,7 @@ impl Engine {
         }
         let newest = slot.map_or(0, |s| self.slot_newest(s));
         for (id, seal_key, request) in requests {
-            // A request to every reader is answered by each, whoever
-            // answered it first.
-            let every = matches!(
-                &request.content.kind,
-                Some(pb::content::Kind::KeyringRequest(r)) if r.from_every_reader
-            );
-            let done = if every { &answered_here } else { &answered };
-            if !done.contains(&seal_key) {
+            if !answered.contains(&seal_key) {
                 self.keyring_content(channel, id, &request, newest);
             }
         }
@@ -6803,10 +6790,13 @@ impl Engine {
                 (true, wrong) => oldest.max(wrong.map(|e| e + 1)),
                 (false, wrong) => wrong.map(|e| e + 1),
             };
-            // Keys that failed may have come from the reader that claimed
-            // the last request, so every reader is asked.
+            // Keys that failed came from the members who offered them: any
+            // other reader answers.
             let (secret, request) = match (below, wrong_key) {
-                (below, Some(_)) => self.device.keyring_request_from_every_reader(below),
+                (below, Some(_)) => {
+                    let not_from: Vec<_> = failed_from.into_iter().collect();
+                    self.device.keyring_request_not_from(below, &not_from)
+                }
                 (Some(below), None) => self.device.keyring_request_before(below),
                 (None, None) => self.device.keyring_request(),
             };
@@ -7914,9 +7904,34 @@ mod tests {
     }
 
     #[test]
-    fn inherited_keys_of_a_channel_with_no_group_survive_a_restore() {
+    fn keys_a_state_saved_before_vouchers_were_recorded_holds_come_back_unchecked() {
         let mut e = engine();
-        let keys = BTreeMap::from([(4, [7; 32]), (5, [8; 32])]);
+        e.inherit_keys(BTreeMap::from([(3, vec![HeldKey::confirmed(4, [7; 32])])]));
+        // As an earlier version saved it: no keys_checked.
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        for g in &mut state.groups {
+            g.keys_checked = false;
+        }
+        let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        assert_eq!(
+            restored.epoch_keys(),
+            BTreeMap::from([(3, vec![HeldKey::unchecked(4, [7; 32])])])
+        );
+    }
+
+    #[test]
+    fn inherited_keys_of_a_channel_with_no_group_survive_a_restore_as_vouched_for() {
+        let mut e = engine();
+        let keys = vec![
+            HeldKey::confirmed(4, [7; 32]),
+            HeldKey {
+                epoch: 5,
+                key: [8; 32],
+                vouched_by: vec![SigningKey::generate().public()],
+                unchecked: false,
+            },
+            HeldKey::unchecked(6, [9; 32]),
+        ];
         e.inherit_keys(BTreeMap::from([(3, keys.clone())]));
         let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
         assert_eq!(restored.epoch_keys(), BTreeMap::from([(3, keys)]));

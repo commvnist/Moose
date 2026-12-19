@@ -151,9 +151,9 @@ struct Double {
     page_omits: Vec<u64>,
     /// Texts the device sends are kept here rather than sent.
     swallow_sends: bool,
-    /// Claims of keyring requests are answered as claimed by another
-    /// device, without reaching the server.
-    refuse_keyring_claims: bool,
+    /// This many claims of keyring requests are answered as claimed by
+    /// another device, without reaching the server.
+    refuse_keyring_claims: usize,
     swallowed: Vec<pb::SendMessage>,
     /// Sends and history requests lose their thread, pin-list and id
     /// fields on the way, as a server from before them ignores them.
@@ -411,7 +411,8 @@ impl Peer {
                     continue;
                 }
                 Some(Request::ClaimKeyPackage(_)) => self.claims += 1,
-                Some(Request::ClaimKeyringRequest(_)) if self.double.refuse_keyring_claims => {
+                Some(Request::ClaimKeyringRequest(_)) if self.double.refuse_keyring_claims > 0 => {
+                    self.double.refuse_keyring_claims -= 1;
                     self.engine
                         .receive(
                             &refuse(ErrorCode::AlreadyDone).encode_to_vec(),
@@ -4487,10 +4488,12 @@ async fn channels_with_the_same_readers_share_one_group_that_a_join_commits_once
 
     // Each channel keeps keys of its own, from the group's one epoch key.
     let keys = owner_peer.engine.epoch_keys();
-    let (g, r) = (&keys[&general], &keys[&random]);
-    let (epoch, key) = g.last_key_value().unwrap();
-    assert_eq!(r.last_key_value().map(|(e, _)| e), Some(epoch));
-    assert_ne!(r.last_key_value().unwrap().1, key);
+    let (g, r) = (
+        keys[&general].last().unwrap(),
+        keys[&random].last().unwrap(),
+    );
+    assert_eq!(r.epoch, g.epoch);
+    assert_ne!(r.key, g.key);
 
     // Both channels carry texts both ways, and history before the join.
     bob_peer.engine.send_text(random, "bob in random", now_ms());
@@ -4715,8 +4718,8 @@ async fn a_shared_group_wedged_by_a_commit_goes_on_in_a_new_group_with_every_cha
     // The new group keeps every key the old one held, so history opens.
     let now = bob_peer.engine.epoch_keys();
     for (channel, keys) in held {
-        for (epoch, key) in keys {
-            assert_eq!(now[&channel].get(&epoch), Some(&key), "{channel} {epoch}");
+        for key in keys {
+            assert!(now[&channel].contains(&key), "{channel} {key:?}");
         }
     }
 }
@@ -8082,6 +8085,27 @@ async fn an_unreadable_text_asks_for_no_keys_unless_stored_in_its_epoch_without_
     assert_eq!(bob_peer.double.sent_control, 0);
 }
 
+/// A member who joins on a fresh device holding `keys` for `general`, as
+/// keys of its own.
+async fn reader_holding(
+    server: &TestServer,
+    owner_peer: &mut Peer,
+    general: u64,
+    keys: Vec<comvoip_core::encryption::HeldKey>,
+) -> Peer {
+    let member = Person::new();
+    let mut engine = Engine::new(
+        keys_for(&member, &member.device, member.document(1, vec![])),
+        DOMAIN,
+        joining(),
+    )
+    .unwrap();
+    engine.inherit_keys(std::collections::BTreeMap::from([(general, keys)]));
+    let mut peer = Peer::connect_engine(server, engine, Double::default()).await;
+    alongside(owner_peer, peer.ready(general)).await;
+    peer
+}
+
 #[tokio::test]
 async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_the_right_one() {
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
@@ -8089,23 +8113,15 @@ async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
     // Carol's device holds a wrong key for the epoch of "old", and passes
     // it on as any reader passes on the keys it holds.
-    let carol = Person::new();
-    let mut engine = Engine::new(
-        keys_for(&carol, &carol.device, carol.document(1, vec![])),
-        DOMAIN,
-        joining(),
-    )
-    .unwrap();
-    engine.inherit_keys(std::collections::BTreeMap::from([(
-        general,
-        std::collections::BTreeMap::from([(old_epoch, [7; 32])]),
-    )]));
-    let mut carol_peer = Peer::connect_engine(&server, engine, Double::default()).await;
-    alongside(&mut owner_peer, carol_peer.ready(general)).await;
+    let wrong = vec![comvoip_core::encryption::HeldKey::confirmed(
+        old_epoch, [7; 32],
+    )];
+    let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
 
     // Bob joins. Carol claims his request first and answers it with her
-    // key; the owner's device finds the request claimed.
-    owner_peer.double.refuse_keyring_claims = true;
+    // key; the owner's device finds the request claimed. Bob asks again,
+    // naming Carol, and the owner answers.
+    owner_peer.double.refuse_keyring_claims = 1;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(
@@ -8116,6 +8132,48 @@ async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_
         }),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_request_asked_again_after_keys_fail_is_answered_once_by_another_reader() {
+    let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
+    owner_peer.send(general, "old").await;
+    let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
+    let wrong = vec![comvoip_core::encryption::HeldKey::confirmed(
+        old_epoch, [7; 32],
+    )];
+    let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
+    let right = owner_peer.engine.epoch_keys().remove(&general).unwrap();
+    let mut dave_peer = reader_holding(&server, &mut owner_peer, general, right).await;
+
+    // Carol claims Bob's request and sends her key; Bob asks again, and of
+    // the owner and Dave, who both hold the right key, one answers.
+    owner_peer.double.refuse_keyring_claims = 1;
+    dave_peer.double.refuse_keyring_claims = 1;
+    let sent = |peers: [&Peer; 3]| peers.map(|p| p.double.sent_control);
+    let before = sent([&owner_peer, &carol_peer, &dave_peer]);
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(
+        &mut owner_peer,
+        alongside(
+            &mut carol_peer,
+            alongside(&mut dave_peer, async {
+                bob_peer.ready(general).await;
+                bob_peer.text(general, "old").await;
+                bob_peer.run_for(Duration::from_secs(3)).await;
+            }),
+        ),
+    )
+    .await;
+    let after = sent([&owner_peer, &carol_peer, &dave_peer]);
+    let answers: Vec<usize> = (0..3).map(|i| after[i] - before[i]).collect();
+    assert_eq!(answers[1], 1, "Carol answers only the first request");
+    assert_eq!(
+        answers[0] + answers[2],
+        1,
+        "one reader answers the request asked again"
+    );
 }
 
 #[tokio::test]

@@ -238,10 +238,11 @@ message KeyringRequest {
   // asking again below the oldest epoch it received, and stops once a page
   // is empty or reaches epoch 0.
   optional uint64 before_epoch = 2;
-  // Asked again after a keyring's keys failed to open history: every
-  // reader that sees it answers, without claiming it, since the reader
-  // that claimed the last request may have sent the wrong keys.
-  bool from_every_reader = 90;
+  // Asked again after a keyring's keys failed to open history: the
+  // identity keys of the members whose keyrings offered the keys that
+  // failed. Their devices neither claim nor answer it, so another reader
+  // claims and answers it, as any request.
+  repeated bytes not_from = 91;
 }
 
 // A keyring sealed to one request's key, so only the requesting device
