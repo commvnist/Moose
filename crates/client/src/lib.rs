@@ -1891,15 +1891,21 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        // The first confirmed key of each epoch, which a version that
-        // knows no other kind reads too, and every other key.
+        // Each epoch's first confirmed key, else its first unchecked key,
+        // in epoch_keys, the only keys a version that knows no other kind
+        // reads; every key but a confirmed one written there in more_keys,
+        // so an unchecked key stays unchecked here.
         let keys = |keys: &[HeldKey]| -> (Vec<pb::EpochKey>, Vec<pb::HeldKey>) {
             let mut first = BTreeMap::new();
+            for k in keys.iter().filter(|k| k.is_confirmed()) {
+                first.entry(k.epoch).or_insert(k.key);
+            }
+            for k in keys.iter().filter(|k| k.unchecked) {
+                first.entry(k.epoch).or_insert(k.key);
+            }
             let mut more = Vec::new();
             for k in keys {
-                if k.is_confirmed() && !first.contains_key(&k.epoch) {
-                    first.insert(k.epoch, k.key);
-                } else {
+                if !(k.is_confirmed() && first.get(&k.epoch) == Some(&k.key)) {
                     more.push(pb::HeldKey {
                         epoch: k.epoch,
                         key: k.key.to_vec(),
@@ -2169,18 +2175,24 @@ impl Engine {
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
         // Kept keys as `snapshot` splits them: each epoch's first confirmed
-        // key, and every other. A state saved before keys recorded who
-        // vouched for them (`checked` false) may hold a key a member's
-        // keyring offered as its first: unchecked.
+        // key, else its first unchecked key, which more_keys lists too (read
+        // as listed there), and every other. A state saved before keys
+        // recorded who vouched for them (`checked` false) may hold a key a
+        // member's keyring offered as its first: unchecked.
         let held_keys = |first: Vec<pb::EpochKey>, more: Vec<pb::HeldKey>, checked: bool| {
-            let first = first.into_iter().map(|k| {
-                let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
-                Ok(if checked {
-                    HeldKey::confirmed(k.epoch, key)
-                } else {
-                    HeldKey::unchecked(k.epoch, key)
-                })
-            });
+            let listed: BTreeSet<(u64, Vec<u8>)> =
+                more.iter().map(|k| (k.epoch, k.key.clone())).collect();
+            let first = first
+                .into_iter()
+                .filter(move |k| !listed.contains(&(k.epoch, k.key.clone())))
+                .map(|k| {
+                    let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
+                    Ok(if checked {
+                        HeldKey::confirmed(k.epoch, key)
+                    } else {
+                        HeldKey::unchecked(k.epoch, key)
+                    })
+                });
             let more = more.into_iter().map(|k| {
                 Ok(HeldKey {
                     epoch: k.epoch,
@@ -7915,6 +7927,28 @@ mod tests {
         let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         assert_eq!(
             restored.epoch_keys(),
+            BTreeMap::from([(3, vec![HeldKey::unchecked(4, [7; 32])])])
+        );
+    }
+
+    #[test]
+    fn an_unchecked_key_stays_where_an_earlier_version_reads_it() {
+        let mut e = engine();
+        e.inherit_keys(BTreeMap::from([(3, vec![HeldKey::confirmed(4, [7; 32])])]));
+        // Saved by an earlier version, which reads only epoch_keys.
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        for g in &mut state.groups {
+            g.keys_checked = false;
+        }
+        let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        let state = pb::ClientState::decode(restored.snapshot().as_slice()).unwrap();
+        let g = state.groups.iter().find(|g| g.channel == 3).unwrap();
+        let epochs: Vec<u64> = g.epoch_keys.iter().map(|k| k.epoch).collect();
+        assert_eq!(epochs, [4]);
+        // Read back as itself, not as a confirmed key beside it.
+        let again = Engine::restore(&restored.snapshot(), "chat.example").unwrap();
+        assert_eq!(
+            again.epoch_keys(),
             BTreeMap::from([(3, vec![HeldKey::unchecked(4, [7; 32])])])
         );
     }

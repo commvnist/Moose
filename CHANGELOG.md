@@ -30,7 +30,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   between groups and when your account's keys change. Keys your device
   already held from an earlier version are checked the same way: until
   messages from two members open with one, a message that fails makes your
-  device ask again. When the keys you were sent fail, your device asks
+  device ask again, and going back to version 0.4.0 still keeps them.
+  When the keys you were sent fail, your device asks
   again, and another member answers, never the ones whose keys failed, so
   a member who answers first can't keep the right keys out.
 - **A message sent again after a reload is still shown once.** A server
