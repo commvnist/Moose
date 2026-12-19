@@ -18,7 +18,7 @@ use crate::App;
 use crate::community::{CommunityService, Failure, prefix, site};
 use crate::error::ApiError;
 use crate::identity::{self, LoginError, Session};
-use crate::limits::{Bucket, Place, Places};
+use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::random_bytes;
 use crate::spaces::Lookup;
 use comvoip_core::keys::PublicKey;
@@ -50,6 +50,34 @@ pub const SIGN_INS_PER_NETWORK: f64 = SOCKETS_PER_NETWORK as f64;
 pub const SIGN_INS_PER_NETWORK_PER_SECOND: f64 = 1.0;
 pub const SIGN_INS_PER_SITE: f64 = SOCKETS_PER_SITE as f64;
 pub const SIGN_INS_PER_SITE_PER_SECOND: f64 = 2.0;
+/// Gateway sign-ins per client network and per site, as
+/// `SIGN_INS_PER_NETWORK` and `SIGN_INS_PER_SITE` say.
+pub struct SignInLimits {
+    by_network: Limiter<String>,
+    by_site: Limiter<String>,
+}
+
+impl Default for SignInLimits {
+    fn default() -> Self {
+        Self {
+            by_network: Limiter::new(SIGN_INS_PER_NETWORK_PER_SECOND, SIGN_INS_PER_NETWORK),
+            by_site: Limiter::new(SIGN_INS_PER_SITE_PER_SECOND, SIGN_INS_PER_SITE),
+        }
+    }
+}
+
+impl SignInLimits {
+    /// Spends one sign-in from `ip`'s network and its site at `now`, or
+    /// from neither. On refusal, how long until the refusing limit allows
+    /// one, in whole seconds.
+    fn spend(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
+        let site = self.by_site.charge(&site(ip), now)?;
+        self.by_network.take(&prefix(ip), now)?;
+        site.keep();
+        Ok(())
+    }
+}
+
 /// Signed-in sockets per identity: each of its devices, in a few tabs or
 /// apps, with room to spare. Each may send frames of `MAX_FRAME_BYTES`,
 /// and its connection buffers a frame until it has all of it.
@@ -763,15 +791,7 @@ async fn run(
         return Err("request before auth");
     };
     let now = Instant::now();
-    let signed_in = app
-        .auth_site_limits
-        .charge(&site(ip), now)
-        .and_then(|site| {
-            app.auth_limits.take(&prefix(ip), now)?;
-            site.keep();
-            Ok(())
-        });
-    if let Err(wait) = signed_in {
+    if let Err(wait) = app.sign_ins.spend(ip, now) {
         let e = ApiError::new(
             ErrorCode::RateLimited,
             format!("Slow down. Try again in {wait} seconds."),
@@ -1733,5 +1753,35 @@ mod tests {
             "203.0.113.9".parse::<IpAddr>().unwrap()
         );
         assert_eq!(client_ip(true, peer, &HeaderMap::new()), peer.ip());
+    }
+
+    #[test]
+    fn sign_ins_from_many_networks_of_one_site_are_limited_by_the_site() {
+        let limits = SignInLimits::default();
+        let now = Instant::now();
+        let per_network = SIGN_INS_PER_NETWORK as usize;
+        // Each /64 of 2001:db8:0:100::/56 signs in as often as its own
+        // limit allows at once, until the site's limit refuses.
+        let mut spent = 0;
+        let refused = (0..=0xffu16).find_map(|network| {
+            let ip: IpAddr = format!("2001:db8:0:1{network:02x}::1").parse().unwrap();
+            for _ in 0..per_network {
+                match limits.spend(ip, now) {
+                    Ok(()) => spent += 1,
+                    Err(wait) => return Some(wait),
+                }
+            }
+            None
+        });
+        assert_eq!(
+            spent, SIGN_INS_PER_SITE as usize,
+            "sign-ins before the site's refusal"
+        );
+        let wait = refused.expect("no sign-in refused by the site");
+        assert!(wait >= 1, "a refusal without a wait");
+        // Another site is not held back.
+        limits
+            .spend("2001:db8:0:200::1".parse().unwrap(), now)
+            .unwrap();
     }
 }

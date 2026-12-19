@@ -146,11 +146,17 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **More room on phones.** On narrow screens the setup offers above a
   channel are compact and show one at a time.
 
+- **Clearer "try again" answers.** A rate-limited answer that says how
+  long to wait carries `Retry-After`, a request body the server can't read
+  gets the usual error (code, message and reference) instead of parser
+  text, and the app waits as long as the server asks before reconnecting.
+
 ### Security
 
 - **Rate limits stay quick under a flood.** A flood of requests from
-  many networks at once no longer slows every request on the server, and
-  the memory rate limits use stays bounded.
+  many networks at once no longer slows every request on the server or
+  restarts anyone's limits, and the memory rate limits use follows the
+  networks and accounts they are still counting.
 - **A few networks can't keep everyone else from connecting.** Each
   site (an IPv6 /56, or one IPv4 address) may have only 32 connections
   waiting to sign in, and when every place is taken the connection that
