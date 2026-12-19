@@ -175,6 +175,7 @@ check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev
 # Each update first backs up the database, members' files and the image
 # it replaces; --rollback runs that image again.
 check "an update backs up the database and the image first" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ -f \"\$b/media.tar\" ] && [ -s \"\$b/image\" ]"
+check "the stack's files stay readable to its containers" "[ \"\$(stat -c %a '$WORK/stack/Caddyfile' '$WORK/stack/livekit.yaml' '$WORK/stack/compose.yaml' | sort -u)\" = 644 ]"
 check "backups are readable only by root" "[ \"\$(stat -c %a '$WORK/stack/backups')\" = 700 ]"
 check "the three newest backups are kept" "[ \"\$(ls '$WORK/stack/backups' | wc -l)\" = 3 ]"
 before="$(cat "$(ls -d "$WORK/stack/backups"/*Z | tail -n 1)/image")"

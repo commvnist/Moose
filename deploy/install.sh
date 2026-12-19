@@ -237,6 +237,9 @@ backups() { ls -1 "$DIR/backups" 2>/dev/null | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' 
 # and the server image running now, so --rollback can bring it back. Stops
 # the update, with nothing changed, if any part can't be saved.
 backup() {
+    # Readable only by root, as .env is; the files the update fetches
+    # afterwards keep the usual mode.
+    old_umask="$(umask)"
     umask 077
     mkdir -p "$DIR/backups" || fail "Couldn't make $DIR/backups for the backup an update takes first."
     chmod 700 "$DIR/backups"
@@ -286,9 +289,14 @@ backup() {
         docker rmi "comvoip-backup:$1" >/dev/null 2>&1 || true
         shift
     done
+    umask "$old_umask"
 }
 
-backup_fail() { rm -rf "$dest"; fail "$1 Nothing was changed."; }
+backup_fail() {
+    rm -rf "$dest"
+    docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
+    fail "$1 Nothing was changed."
+}
 
 # Runs the server image (and the stack's files) the newest backup holds,
 # keeping .env's settings, and says how to restore its database and files.
@@ -324,7 +332,10 @@ rollback() {
     say ""
     say "    cd $DIR"
     say "    docker compose stop comvoipd"
-    say "    docker compose exec -T postgres pg_restore -U comvoip -d comvoip --clean --if-exists --single-transaction < $from/postgres.dump"
+    # A fresh database, so tables the update added don't stay behind.
+    say "    docker compose exec -T postgres dropdb -U comvoip --force comvoip"
+    say "    docker compose exec -T postgres createdb -U comvoip comvoip"
+    say "    docker compose exec -T postgres pg_restore -U comvoip -d comvoip --single-transaction < $from/postgres.dump"
     if [ -f "$from/media.tar" ]; then
         tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)" 2>/dev/null)" || tools=postgres:18-alpine
         say "    docker run --rm -v comvoip_media:/media -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
