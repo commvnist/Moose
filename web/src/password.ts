@@ -35,10 +35,14 @@ export async function passwordProblem(password: string, names: string[]): Promis
   if (common) {
     return "That's one of the most common passwords. Choose one nobody would guess, such as a few unrelated words.";
   }
+  // A name of 4 letters or more counts anywhere in the password; a shorter
+  // one only as a word of its own, since it is part of many words ("max"
+  // in "maximum").
   const own = letters(password);
+  const words = lower.split(/[^\p{L}]+/u);
   for (const name of names) {
     const n = letters(name);
-    if (n.length >= 3 && own.includes(n)) return "Don't use your name in your password.";
+    if (n.length >= 4 ? own.includes(n) : n.length === 3 && words.includes(n)) return "Don't use your name in your password.";
   }
   return null;
 }

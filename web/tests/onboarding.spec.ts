@@ -6538,7 +6538,9 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await reader.getByLabel("What should people call you?").fill("Max");
     const instead = reader.getByRole("button", { name: "Use a password instead" });
     if (await instead.isVisible()) await instead.click();
-    await reader.getByLabel("Choose a password").fill("staple horse battery");
+    // A short name counts only as a word of its own: "maximum" isn't "Max".
+    await reader.getByLabel("Choose a password").fill("maximum effort horses");
+    await expect(reader.locator("#new-password-hint")).toHaveText("Strong enough: long, and not a common password.");
     await reader.getByRole("button", { name: "Join Reading room" }).click();
     await expect(general(reader).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
 

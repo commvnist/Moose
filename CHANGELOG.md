@@ -53,7 +53,7 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Stronger new passwords.** A new password, at sign-up or when changing
   keys, needs at least 12 characters and can't be one of the 10,000 most
   common passwords (digits or symbols added at the end included) or hold
-  your name, since the server that keeps your account could try guessing
+  your name (a name of three letters only as a word of its own), since the server that keeps your account could try guessing
   it. A hint under the field says whether a password will do as you type,
   and where a passkey is on offer the form says it is stronger still.
   Passwords chosen before still sign in.
