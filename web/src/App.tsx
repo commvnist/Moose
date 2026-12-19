@@ -1919,7 +1919,8 @@ function Chat({ screen }: { screen: Screen }) {
             backLabel="Channels"
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
-            unread={screen.badges[channel.id]?.count ?? 0}
+            // The count is the channel's; a thread shows only some of it.
+            unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
             community={{
               pins: screen.pins[channel.id] ?? null,
               loaded: screen.loaded[channel.id] ?? [],
@@ -3459,7 +3460,9 @@ function Conversation({
   const scroll = useLogScroll(log, messages[0]?.message.id, messages.length + pending.length, mayEarlier ? earlier : null);
 
   // Where the messages not yet read start, marked "New" once known: counted
-  // back from the newest, as the unread count counts (others' messages).
+  // back from the newest over the same messages the unread count counts
+  // (worker.ts `badges`: others', replies in threads included, not
+  // reactions or edits), then marked on the first of those this list shows.
   const [newFrom, setNewFrom] = useState<number | null>(null);
   // As it was when opened: the worker counts it read once it is shown.
   const [unreadAtOpen] = useState(unread);
@@ -3468,10 +3471,14 @@ function Conversation({
     if (opened.current || messages.length === 0) return;
     opened.current = true;
     let left = unreadAtOpen;
-    for (let i = messages.length - 1; i >= 0 && left > 0; i--) {
-      if (messages[i].message.sender === me) continue;
+    for (let i = pages.length - 1; i >= 0 && left > 0; i--) {
+      const m = pages[i];
+      if (m.sender === me || m.reaction || m.edit) continue;
       left -= 1;
-      if (left === 0) setNewFrom(messages[i].message.id);
+      if (left === 0) {
+        const from = m.id;
+        setNewFrom(messages.find((s) => s.message.id >= from)?.message.id ?? null);
+      }
     }
   }, [messages.length]);
   useLayoutEffect(() => {
@@ -5790,12 +5797,12 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
 function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
-  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean } | null>(null);
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
   const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    Promise.all([client.request<{ password: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
-      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey }))
+    Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
       .catch((e: Error) => setError(e.message));
   }, []);
 
@@ -5803,7 +5810,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
     event.preventDefault();
     if (!needs) return;
     setError(null);
-    const problem = needs.password ? await passwordProblem(password, []) : null;
+    const problem = needs.password ? await passwordProblem(password, needs.names) : null;
     if (problem) {
       setError(problem);
       return;
@@ -5828,7 +5835,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
       setStage("form");
       if (e instanceof NoPrf) {
         // A password replaces the passkey this browser can't use.
-        setNeeds({ password: true, passkey: false });
+        setNeeds({ ...needs, password: true, passkey: false });
         setError("Your browser's passkeys can't protect an encrypted account here. Choose a password instead.");
       } else if (e instanceof Cancelled) {
         setError("The passkey prompt was closed. Try again.");
@@ -5879,7 +5886,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
               aria-describedby="changed-password-hint"
               disabled={busy}
             />
-            <PasswordHint id="changed-password-hint" password={password} names={[]} />
+            <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
           </label>
         )}
         {error && (

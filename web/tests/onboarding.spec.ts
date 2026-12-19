@@ -1429,6 +1429,25 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(owner).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => serverListVersion("ada")).toBe(2);
 
+    // A notification for Go club, clicked while Ada's app was closed, opens
+    // Go club rather than the community at her home, however long the app
+    // takes to show its first screen (as on a locked device, until it is
+    // unlocked).
+    let engineMayLoad = () => {};
+    const held = new Promise<void>((go) => (engineMayLoad = go));
+    await owner.context().route(ENGINE_WORKER, async (route) => {
+      await held;
+      await route.continue();
+    });
+    const tab = await owner.context().newPage();
+    await tab.clock.install();
+    await tab.goto(`${ORIGIN}/?open=${encodeURIComponent(`${DOMAIN_B}:${PORT_B}`)}&c=0`);
+    await tab.clock.fastForward(20_000);
+    engineMayLoad();
+    await expect(tab.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await owner.context().unroute(ENGINE_WORKER);
+    await tab.close();
+
     // Leaving takes Go club off the list, here and in the saved copy, and
     // the messages this browser kept of it go.
     const goClub = `${DOMAIN_B}:${PORT_B}`;
@@ -2507,6 +2526,9 @@ test.describe.serial("a community from its setup link", () => {
     const dialog = bea.getByRole("dialog", { name: "Change keys" });
     // Her account has a password, so she makes a new one, beside a passkey.
     await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
+    // The hint, as the change itself, refuses her own name.
+    await dialog.getByLabel("New password").fill("bea staple horses");
+    await expect(dialog.locator("#changed-password-hint")).toContainText("Don't use your name");
     await dialog.getByLabel("Recovery key").fill("not my recovery key");
     await dialog.getByLabel("New password").fill("staple horse battery");
     await dialog.getByRole("button", { name: "Change keys" }).click();
@@ -6563,6 +6585,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
       ["hunter2", "Use at least 12 characters"],
       ["password1234", "one of the most common passwords"],
       ["qwertyuiop!!", "one of the most common passwords"],
+      ["1234567890!!", "one of the most common passwords"],
       ["rosalind-at-home", "Don't use your name"],
     ]) {
       await password.fill(weak);
@@ -6592,7 +6615,9 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await reader.getByLabel("What should people call you?").fill("Max");
     const instead = reader.getByRole("button", { name: "Use a password instead" });
     if (await instead.isVisible()) await instead.click();
-    await reader.getByLabel("Choose a password").fill("staple horse battery");
+    // A short name counts only as a word of its own: "maximum" isn't "Max".
+    await reader.getByLabel("Choose a password").fill("maximum effort horses");
+    await expect(reader.locator("#new-password-hint")).toHaveText("Strong enough: long, and not a common password.");
     await reader.getByRole("button", { name: "Join Reading room" }).click();
     await expect(general(reader).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
 
@@ -6605,10 +6630,8 @@ test.describe.serial("reading and writing in a busy channel", () => {
     const wasFirst = general(owner).locator(`[data-message="${firstShown}"]`);
     const earlier = general(owner).getByRole("button", { name: "Show earlier messages" });
     await expect(earlier).toBeVisible({ timeout: 30_000 });
+    // Near the top they load by themselves, with no click on the button.
     await general(owner).evaluate((el) => (el.scrollTop = 0));
-    // Where earlier messages don't load by themselves, the button does it.
-    await owner.waitForTimeout(500);
-    if (await earlier.isVisible()) await earlier.click();
     await expect(general(owner).getByText("note 1", { exact: true })).toBeAttached({ timeout: 30_000 });
     await expect(wasFirst).toBeInViewport();
     expect(await atEnd(owner)).toBe(false);
@@ -6660,5 +6683,32 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await screen(owner, "keyboard-shortcuts");
     await owner.keyboard.press("Escape");
     await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0);
+  });
+
+  test("the New line counts replies in threads but marks only the first unread message shown", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    await send(reader, "probe top 0");
+    await expect(general(owner).getByText("probe top 0", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "notes", exact: true }).click();
+    // Read while shown: general is not unread once Rosalind leaves it.
+    await expect(owner.getByRole("button", { name: "general", exact: true })).toBeVisible();
+    await send(reader, "probe top 1");
+    await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await general(reader).locator(".message", { hasText: "probe top 0" }).getByRole("button", { name: "Reply in thread" }).click();
+    const reply = reader.getByRole("textbox", { name: "Reply in thread" });
+    await reply.fill("probe reply 1");
+    await reply.press("Enter");
+    await reply.fill("probe reply 2");
+    await reply.press("Enter");
+    await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    // Replies change no label Rosalind can see until general opens, and
+    // opening it fixes the count the New line starts from.
+    await owner.waitForTimeout(3000);
+    await owner.getByRole("button", { name: "general , unread", exact: true }).click();
+    await expect(general(owner).getByText("probe top 1", { exact: true })).toBeVisible({ timeout: 30_000 });
+    // Three unread (a message and two replies), of which the list shows one.
+    await expect
+      .poll(() => owner.evaluate(() => document.querySelector(".new-divider")?.nextElementSibling?.textContent ?? "NO DIVIDER"))
+      .toContain("probe top 1");
   });
 });

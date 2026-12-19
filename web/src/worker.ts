@@ -5656,6 +5656,12 @@ function homeName(state: Saved): string {
   return address.slice(0, address.lastIndexOf("@"));
 }
 
+/// The account's names a new password mustn't hold: its name at its home
+/// and its display name.
+function ownNames(state: Saved): string[] {
+  return [homeName(state), info(keysOf(state).document).displayName];
+}
+
 /// This browser's name in the device list, such as "Chrome on Linux".
 function deviceLabel(): string {
   const agent = navigator.userAgent;
@@ -7704,7 +7710,7 @@ async function serve(request: Request): Promise<unknown> {
     case "keyChangeNeeds": {
       if (!saved?.token) throw new Problem("Sign in again on this device to change keys.");
       const items = await vaultItems(saved.token);
-      return { password: items.some((i) => i.item === "wrap/password") };
+      return { password: items.some((i) => i.item === "wrap/password"), names: ownNames(saved) };
     }
     case "changeKeysStart": {
       if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to change keys.");
@@ -7712,8 +7718,7 @@ async function serve(request: Request): Promise<unknown> {
         throw new Problem("Make a new passkey or a new password to change keys.");
       }
       if (request.password !== null) {
-        const { address, displayName } = info(keysOf(saved).document);
-        const problem = await passwordProblem(request.password, [address.slice(0, address.lastIndexOf("@")), displayName]);
+        const problem = await passwordProblem(request.password, ownNames(saved));
         if (problem) throw new Problem(problem);
       }
       keyChange?.password?.registration.free();
