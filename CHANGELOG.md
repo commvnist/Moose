@@ -28,6 +28,11 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   `install.sh --rollback` goes back to the image that ran before and
   prints how to restore the database and files too.
 
+### Changed
+
+- The Android app is built with Capacitor 9.2.0 (from 9.1.1), whose
+  command line no longer uses a version of `tar` with known advisories.
+
 ### Fixed
 
 - **Link previews skip more addresses that aren't public sites.** The
