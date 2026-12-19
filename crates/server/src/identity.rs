@@ -169,12 +169,13 @@ pub async fn accept_document(
     if let Some(signed) = newest_signed
         && store(pool, &newest, &signed).await?
     {
-        // Only removals new against the stored document: a first-seen
-        // identity has no open connections here yet, and the rest were
-        // closed when their removal was stored.
+        // Removals new against the stored document; the rest were closed
+        // when their removal was stored. With none stored, every removal:
+        // a device may have signed in on the community's copy, which is
+        // not stored, or alongside another first sign-in.
         let newly_revoked = match &was_revoked {
             Some(was) => newest.revoked.difference(was).copied().collect(),
-            None => Vec::new(),
+            None => newest.revoked.iter().copied().collect(),
         };
         events.devices_revoked(newest.identity_key, newly_revoked);
         changed = Some(signed);
