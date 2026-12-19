@@ -12,8 +12,9 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { Calls, canShareScreens, type CallState } from "./call";
-import { desktop } from "./desktop";
+import { Calls, type CallState } from "./call";
+import { ActiveCall } from "./CallControls";
+import { useMuteKey } from "./callHotkeys";
 import { Client, WorkerError } from "./client";
 import {
   Cancelled,
@@ -52,14 +53,10 @@ import {
   FolderPlusIcon,
   ForumIcon,
   HashIcon,
-  HeadphonesIcon,
-  HeadphonesOffIcon,
   HomeIcon,
   LockIcon,
   LogOutIcon,
   MaximizeIcon,
-  MicIcon,
-  MicOffIcon,
   PaperclipIcon,
   PencilIcon,
   PhoneIcon,
@@ -68,8 +65,6 @@ import {
   PinOffIcon,
   PlusIcon,
   SearchIcon,
-  ScreenShareIcon,
-  ScreenShareOffIcon,
   ReplyIcon,
   SendIcon,
   SettingsIcon,
@@ -80,12 +75,10 @@ import {
   ThreadIcon,
   TrashIcon,
   UsersIcon,
-  VideoIcon,
-  VideoOffIcon,
 } from "./icons";
 import { play, setSoundSettings, startRing, useSoundSettings } from "./sounds";
 import { EditProfile, NewRecoveryKey, ProfileDetails, Profiles, useProfile } from "./profiles";
-import { hotkeyName, hotkeyOf, setVoiceSettings, useVoiceSettings, type NoiseSuppression } from "./voice";
+import { VoiceSettingsSection } from "./VoiceSettings";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { onlyEmoji, plain } from "./markdown";
 import { fold, type Reacted, type Shown } from "./rich";
@@ -1438,33 +1431,6 @@ function useCallSounds() {
   }, [call]);
 }
 
-/// The mute key (Settings), while this device is in a call: across the
-/// whole computer in the desktop app, else while the page has the focus.
-function useMuteKey() {
-  const { muteKey } = useVoiceSettings();
-  const inCall = useCall().call !== null;
-  const key = inCall ? muteKey : null;
-  useEffect(() => {
-    return desktop?.onMuteKey(() => calls.toggleMuted());
-  }, []);
-  useEffect(() => {
-    if (desktop) {
-      void desktop.setMuteKey(key).then((held) => {
-        if (!held && key) console.error(`the system refused the mute key ${key}: another app may hold it`);
-      });
-      return;
-    }
-    if (!key) return;
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.repeat || hotkeyOf(e) !== key) return;
-      e.preventDefault();
-      calls.toggleMuted();
-    };
-    addEventListener("keydown", onKey);
-    return () => removeEventListener("keydown", onKey);
-  }, [key]);
-}
-
 /// The server rail beside the shown server's community, and a join the
 /// page was opened for.
 function Shell({
@@ -1481,7 +1447,8 @@ function Shell({
   const [linkingFrom, setLinkingFrom] = useState(link);
   useUnreadSound(screen);
   useCallSounds();
-  useMuteKey();
+  const inCall = useCall().call !== null;
+  useMuteKey(calls, inCall);
   useIdleLock();
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
@@ -2451,75 +2418,7 @@ function CallBar() {
       </div>
     ) : null;
   }
-  return <ActiveCall call={call} error={error} />;
-}
-
-function ActiveCall({ call, error }: { call: CallState; error: string | null }) {
-  return (
-    <section className="call-bar" aria-label="Call">
-      <div>
-        <strong className={call.status === "connected" ? "connected" : undefined}>
-          {call.status === "connected" ? "Voice connected" : "Connecting…"}
-        </strong>
-        <small className="muted">
-          {call.title}
-          {call.encrypted === true && " · End-to-end encrypted"}
-        </small>
-        {call.encrypted === false && <small className="error">Someone in this call isn't encrypting what they send.</small>}
-        {error && <small className="error">{error}</small>}
-      </div>
-      {/* Each control is named by what it does and shows its state by
-          aria-pressed; the icon changes with it for those who see it. */}
-      <div className="row call-controls">
-        <button
-          className="call-control"
-          aria-label="Mute"
-          aria-pressed={call.muted}
-          onClick={() => void calls.setMuted(!call.muted)}
-          disabled={call.status !== "connected" || !call.canSpeak}
-          title={call.canSpeak ? (call.muted ? "Unmute" : "Mute") : "You can't speak in this channel"}
-        >
-          {call.muted || !call.canSpeak ? <MicOffIcon /> : <MicIcon />}
-        </button>
-        <button
-          className="call-control"
-          aria-label="Deafen"
-          aria-pressed={call.deafened}
-          onClick={() => calls.setDeafened(!call.deafened)}
-          title={call.deafened ? "Undeafen" : "Deafen"}
-        >
-          {call.deafened ? <HeadphonesOffIcon /> : <HeadphonesIcon />}
-        </button>
-        <button
-          className="call-control camera"
-          aria-label="Camera"
-          aria-pressed={call.camera}
-          onClick={() => void calls.setCamera(!call.camera)}
-          disabled={call.status !== "connected" || !call.canVideo}
-          title={call.canVideo ? (call.camera ? "Turn camera off" : "Turn camera on") : "You can't show video here"}
-        >
-          {call.camera ? <VideoIcon /> : <VideoOffIcon />}
-        </button>
-        {canShareScreens && (
-          <button
-            className="call-control camera"
-            aria-label="Share screen"
-            aria-pressed={call.sharing}
-            onClick={() => void calls.setSharing(!call.sharing)}
-            disabled={call.status !== "connected" || !call.canShareScreen}
-            title={
-              call.canShareScreen ? (call.sharing ? "Stop sharing your screen" : "Share your screen") : "You can't share your screen here"
-            }
-          >
-            {call.sharing ? <ScreenShareIcon /> : <ScreenShareOffIcon />}
-          </button>
-        )}
-        <button className="call-control leave" aria-label="Leave call" title="Leave call" onClick={() => void calls.leave()}>
-          <PhoneOffIcon />
-        </button>
-      </div>
-    </section>
-  );
+  return <ActiveCall calls={calls} call={call} error={error} />;
 }
 
 function Me({ screen, members }: { screen: Screen; members: Map<string, Member> }) {
@@ -2657,104 +2556,6 @@ function Settings({ onClose }: { onClose: () => void }) {
         <DeviceLock />
       </div>
     </Dialog>
-  );
-}
-
-const NOISE: { value: NoiseSuppression; name: string; about: string }[] = [
-  { value: "off", name: "Off", about: "Your microphone as it is." },
-  { value: "standard", name: "Standard", about: "Your browser's own noise suppression." },
-  {
-    value: "strong",
-    name: "Strong",
-    about: "Removes typing, fans and other steady noise with RNNoise, run on this device. Uses a little more battery.",
-  },
-];
-
-/// Noise suppression and the mute key.
-function VoiceSettingsSection() {
-  const voice = useVoiceSettings();
-  const [listening, setListening] = useState(false);
-  const [refused, setRefused] = useState(false);
-  useEffect(() => {
-    if (!listening) return;
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      // Escape cancels; Tab moves on as ever.
-      if (e.code === "Tab") return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.code === "Escape") {
-        setListening(false);
-        return;
-      }
-      const key = hotkeyOf(e);
-      if (!key) {
-        setRefused(true);
-        return;
-      }
-      setRefused(false);
-      setListening(false);
-      setVoiceSettings({ muteKey: key });
-    };
-    // Captured before the dialog's own Escape handling closes it.
-    addEventListener("keydown", onKey, true);
-    return () => removeEventListener("keydown", onKey, true);
-  }, [listening]);
-  const about = NOISE.find((n) => n.value === voice.noise)?.about;
-  return (
-    <>
-      <h3 className="dialog-section">Voice</h3>
-      <div className="setting">
-        <span id="noise-label">
-          <strong>Noise suppression</strong>
-          <small className="muted">{about}</small>
-        </span>
-        <div role="radiogroup" aria-labelledby="noise-label" className="segmented">
-          {NOISE.map((n) => (
-            <label key={n.value} className={voice.noise === n.value ? "on chosen" : undefined}>
-              <input
-                type="radio"
-                name="noise"
-                checked={voice.noise === n.value}
-                onChange={() => setVoiceSettings({ noise: n.value })}
-              />
-              {n.name}
-            </label>
-          ))}
-        </div>
-      </div>
-      <div className="setting">
-        <span>
-          <strong id="mute-key-label">Mute key</strong>
-          <small className="muted" aria-live="polite">
-            {listening
-              ? refused
-                ? "Hold Ctrl or ⌘ with a letter or digit, or press a function key. Escape cancels."
-                : "Press the keys to use…"
-              : voice.muteKey
-                ? desktop
-                  ? "Mutes and unmutes you in a call, even while ComVOIP is in the background."
-                  : "Mutes and unmutes you in a call while this page is in front."
-                : "A key that mutes and unmutes you in a call."}
-          </small>
-        </span>
-        <div className="row">
-          <button
-            type="button"
-            id="mute-key"
-            aria-labelledby="mute-key-label mute-key"
-            onClick={() => setListening(true)}
-            disabled={listening}
-          >
-            {listening ? "Listening…" : voice.muteKey ? hotkeyName(voice.muteKey) : "Set key"}
-          </button>
-          {voice.muteKey && !listening && (
-            <button type="button" onClick={() => setVoiceSettings({ muteKey: null })}>
-              Remove
-            </button>
-          )}
-        </div>
-      </div>
-    </>
   );
 }
 
