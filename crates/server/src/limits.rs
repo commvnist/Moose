@@ -81,8 +81,9 @@ impl Bucket {
 /// Before then, a current generation of `KEYS_PER_GENERATION` keys, and at
 /// least as many as the older one, turns early: the older one's full
 /// buckets are dropped and the rest carried. That scan is paid for by as
-/// many new keys, so every take costs a few hash lookups however many
-/// keys are held, and memory follows the keys active within the last two
+/// many new keys, so takes cost a few hash lookups each on average however
+/// many keys are held, though the take that turns early scans the older
+/// generation once; memory follows the keys active within the last two
 /// refill times.
 pub struct Limiter<K> {
     buckets: Mutex<Generations<K>>,
@@ -357,8 +358,8 @@ mod tests {
             limiter.take(&key, now).unwrap();
         }
         // Early turns look at no more buckets in all than there were new
-        // keys, not every bucket at every turn: a few hash lookups a take,
-        // however many keys are held.
+        // keys, not every bucket at every turn: a few hash lookups a take on
+        // average, however many keys are held.
         let scanned = limiter.scanned();
         assert!(
             scanned <= keys as usize,

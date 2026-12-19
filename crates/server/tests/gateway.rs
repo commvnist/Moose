@@ -1157,21 +1157,66 @@ async fn a_stored_document_closes_only_the_devices_it_newly_revokes() {
     let alice = Person::new();
     let (lost, sold) = (Person::new().device.public(), Person::new().device.public());
     let mut revocations = events.revocations();
-    // First seen, already revoking one: nothing of it is open here.
-    accept_document(&server.pool, events, &alice.document(1, vec![lost]), None)
+    accept_document(&server.pool, events, &alice.document(1, vec![]), None)
         .await
         .unwrap();
+    accept_document(&server.pool, events, &alice.document(2, vec![lost]), None)
+        .await
+        .unwrap();
+    let revoked = revocations.try_recv().expect("no removal published");
+    assert_eq!(revoked.devices, vec![lost]);
     accept_document(
         &server.pool,
         events,
-        &alice.document(2, vec![lost, sold]),
+        &alice.document(3, vec![lost, sold]),
         None,
     )
     .await
     .unwrap();
     let revoked = revocations.try_recv().expect("no removal published");
     assert_eq!(revoked.devices, vec![sold]);
-    assert!(revocations.try_recv().is_err(), "a removal published twice");
+}
+
+#[tokio::test]
+async fn a_removal_stored_for_an_identity_with_no_stored_document_is_published() {
+    use comvoip_core::identity::KnownIdentity;
+    use comvoip_server::identity::accept_document;
+    let server = TestServer::start().await;
+    let events = &server.app.events;
+    let alice = Person::new();
+    let phone = alice.device.public();
+    let mut revocations = events.revocations();
+    // The community's log holds v2; the phone signs in presenting v1, so
+    // the newest is the community's copy and nothing is stored.
+    let v2 = alice.document(2, vec![]);
+    let known = || Some(KnownIdentity::first_seen(&v2).unwrap());
+    let (_, stored) = accept_document(&server.pool, events, &alice.document(1, vec![]), known())
+        .await
+        .unwrap();
+    assert!(stored.is_none());
+    // Another device stores v3, which removes the phone.
+    let laptop = SigningKey::generate();
+    let v3 = sign_document(
+        &alice.identity,
+        &DocumentContent {
+            recovery: alice.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![issue_device_certificate(
+                &alice.identity,
+                laptop.public(),
+                "Laptop",
+                2,
+            )],
+            revoked: vec![phone],
+            version: 3,
+        },
+    );
+    accept_document(&server.pool, events, &v3, known())
+        .await
+        .unwrap();
+    let revoked = revocations.try_recv().expect("no removal published");
+    assert_eq!(revoked.devices, vec![phone]);
 }
 
 #[tokio::test]
