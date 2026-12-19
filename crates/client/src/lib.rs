@@ -6824,7 +6824,8 @@ fn sent_by_listed_device(community: Option<&Community>, opened: &Opened) -> bool
 /// Whether message `id` of `channel`, whose signed body is `body`, is
 /// shown: unless that body was opened before as another stored message.
 /// The same stored message again is shown again, as when a reload reads
-/// it anew; within one connection `seen` keeps it from coming here twice.
+/// it anew; within one run of the engine `seen` keeps it from coming here
+/// twice.
 /// Notes it among the recent openings a snapshot keeps.
 fn first_opening(
     ch: &mut Channel,
