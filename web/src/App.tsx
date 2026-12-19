@@ -3660,9 +3660,9 @@ function Conversation({
   const scroll = useLogScroll(log, messages[0]?.message.id, messages.length + pending.length, mayEarlier ? earlier : null);
 
   // Where the messages not yet read start, marked "New" once known: counted
-  // back from the newest over every message, replies in threads included,
-  // as the unread count counts (others' messages, not reactions or edits),
-  // then marked on the first of those this list shows.
+  // back from the newest over the same messages the unread count counts
+  // (worker.ts `badges`: others', replies in threads included, not
+  // reactions or edits), then marked on the first of those this list shows.
   const [newFrom, setNewFrom] = useState<number | null>(null);
   // As it was when opened: the worker counts it read once it is shown.
   const [unreadAtOpen] = useState(unread);
@@ -3671,8 +3671,8 @@ function Conversation({
     if (opened.current || messages.length === 0) return;
     opened.current = true;
     let left = unreadAtOpen;
-    for (let i = all.length - 1; i >= 0 && left > 0; i--) {
-      const m = all[i];
+    for (let i = pages.length - 1; i >= 0 && left > 0; i--) {
+      const m = pages[i];
       if (m.sender === me || m.reaction || m.edit) continue;
       left -= 1;
       if (left === 0) {
