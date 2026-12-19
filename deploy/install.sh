@@ -415,7 +415,10 @@ main() {
             # until ensure_env adds it. A backup that fails puts .env back.
             cp -p "$DIR/.env" "$DIR/.env.before" || fail "Couldn't copy $DIR/.env before updating. Nothing was changed."
             domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
+            # ensure_env exits on what it can't do, before changing .env.
+            trap 'rm -f "$DIR/.env.before"' EXIT
             ensure_env "$domain"
+            trap - EXIT
             backup
             fetch compose.yaml
             fetch Caddyfile
