@@ -7929,6 +7929,11 @@ async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once()
         .rfind(|m| m.channel == general)
         .cloned()
         .unwrap();
+    // A text still queued at the reload: the snapshot keeps the channel's
+    // outbox beside its openings.
+    bob_peer.double.swallow_sends = true;
+    bob_peer.engine.send_text(general, "queued", now_ms());
+    bob_peer.run_for(Duration::from_secs(1)).await;
 
     // Reloaded, Bob reads only history newer than the text.
     let double = Double {

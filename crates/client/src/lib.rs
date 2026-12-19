@@ -2126,18 +2126,6 @@ impl Engine {
         }
         engine.fetching_entries = false;
         engine.measured = placement::Measured::restore(state.measurements, 0);
-        for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
-            let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
-                continue;
-            };
-            first_opening(
-                engine.channels.entry(o.channel).or_default(),
-                &mut engine.opened_recent,
-                o.channel,
-                body,
-                o.message_id,
-            );
-        }
         engine.sent = state
             .sent
             .into_iter()
@@ -2292,6 +2280,19 @@ impl Engine {
                         .collect(),
                     ..Channel::default()
                 },
+            );
+        }
+        // After the channels the loop above makes anew.
+        for o in state.opened.into_iter().rev().take(OPENED_KEPT).rev() {
+            let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
+                continue;
+            };
+            first_opening(
+                engine.channels.entry(o.channel).or_default(),
+                &mut engine.opened_recent,
+                o.channel,
+                body,
+                o.message_id,
             );
         }
         engine.events.clear();
