@@ -4214,7 +4214,12 @@ fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_ep
         candidates: BTreeMap::new(),
     };
     for (i, m) in members[..4].iter().enumerate() {
-        carried.keep(5, [i as u8; 32], vec![*m]);
+        carried.keep(HeldKey {
+            epoch: 5,
+            key: [i as u8; 32],
+            vouched_by: vec![*m],
+            unchecked: false,
+        });
     }
     assert!(carried.offer(5, members[4], [9; 32]));
     // Its own text opening with it proves nothing: still a candidate.
@@ -4291,4 +4296,30 @@ fn a_request_asked_again_after_keys_fail_is_answered_by_another_reader_only() {
             .answer_keyring(&n.owner_group, &at_owner, &n.readers, head)
             .is_ok()
     );
+}
+
+#[test]
+fn a_key_kept_before_vouchers_were_recorded_needs_texts_of_two_members_to_be_confirmed() {
+    let (carol, dave) = (
+        SigningKey::generate().public(),
+        SigningKey::generate().public(),
+    );
+    let mut carried = Carried {
+        channel_start: 0,
+        group_start: 0,
+        keys: BTreeMap::new(),
+        candidates: BTreeMap::new(),
+    };
+    carried.keep(HeldKey::unchecked(5, [7; 32]));
+    let confirmed = |c: &Carried| c.keys[&5].iter().any(Held::is_confirmed);
+    assert!(!confirmed(&carried));
+    // Carol's text opens with it first: she vouches for it, as if her
+    // keyring had offered it.
+    carried.opened_with(5, KeyUsed::Held(0), &carol, true);
+    assert!(!confirmed(&carried));
+    carried.opened_with(5, KeyUsed::Held(0), &carol, true);
+    assert!(!confirmed(&carried));
+    assert_eq!(carried.held_keys()[0].vouched_by, vec![carol]);
+    carried.opened_with(5, KeyUsed::Held(0), &dave, true);
+    assert!(confirmed(&carried));
 }

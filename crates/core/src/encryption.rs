@@ -1549,9 +1549,12 @@ struct Held {
     key: Zeroizing<[u8; 32]>,
     /// The members whose keyring offered the key, while only messages they
     /// signed have opened with it; empty (confirmed) once a message signed
-    /// by anyone else has, and for a key this device derived or kept from
-    /// before.
+    /// by anyone else has, and for a key this device derived.
     vouched_by: Vec<PublicKey>,
+    /// Kept from a version that didn't record who vouched for a key
+    /// ([`HeldKey::unchecked`]): the member whose message first opens with
+    /// it then vouches for it.
+    unchecked: bool,
 }
 
 impl Held {
@@ -1559,11 +1562,12 @@ impl Held {
         Self {
             key: Zeroizing::new(key),
             vouched_by: Vec::new(),
+            unchecked: false,
         }
     }
 
     fn is_confirmed(&self) -> bool {
-        self.vouched_by.is_empty()
+        self.vouched_by.is_empty() && !self.unchecked
     }
 }
 
@@ -1598,39 +1602,44 @@ impl Carried {
             .map(|h| &h.key)
     }
 
-    /// Holds `key` for `epoch` as kept elsewhere with `vouched_by` (empty:
-    /// confirmed): a key held already is confirmed if it now is. An
-    /// unconfirmed key is held only while fewer than [`MAX_HELD`] are and
-    /// no other unconfirmed key of the same member is; a confirmed one,
-    /// when [`MAX_HELD`] are, takes an unconfirmed key's place.
-    fn keep(&mut self, epoch: u64, key: [u8; 32], vouched_by: Vec<PublicKey>) {
-        let held = self.keys.entry(epoch).or_default();
-        if let Some(h) = held.iter_mut().find(|h| *h.key == key) {
-            if vouched_by.is_empty() {
-                h.vouched_by.clear();
+    /// Holds `k` as kept elsewhere: a key held already is confirmed if `k`
+    /// is. An unconfirmed key is held only while fewer than [`MAX_HELD`]
+    /// are and no other unconfirmed key the same member vouches for is; a
+    /// confirmed one, when [`MAX_HELD`] are, takes an unconfirmed key's
+    /// place.
+    fn keep(&mut self, k: HeldKey) {
+        let confirmed = k.is_confirmed();
+        let held = self.keys.entry(k.epoch).or_default();
+        let new = Held {
+            key: Zeroizing::new(k.key),
+            vouched_by: k.vouched_by,
+            unchecked: k.unchecked,
+        };
+        if let Some(h) = held.iter_mut().find(|h| h.key == new.key) {
+            if confirmed {
+                *h = new;
             }
-        } else if !vouched_by.is_empty() {
-            if held.len() < MAX_HELD && !held.iter().any(|h| h.vouched_by == vouched_by) {
-                held.push(Held {
-                    key: Zeroizing::new(key),
-                    vouched_by,
-                });
+        } else if !confirmed {
+            let crowded =
+                !new.vouched_by.is_empty() && held.iter().any(|h| h.vouched_by == new.vouched_by);
+            if held.len() < MAX_HELD && !crowded {
+                held.push(new);
             }
         } else if held.len() < MAX_HELD {
-            held.push(Held::confirmed(key));
+            held.push(new);
         } else if let Some(last) = held.iter().rposition(|h| !h.is_confirmed()) {
-            held[last] = Held::confirmed(key);
+            held[last] = new;
         }
         held.sort_by_key(|h| !h.is_confirmed());
         if held.is_empty() {
-            self.keys.remove(&epoch);
+            self.keys.remove(&k.epoch);
         }
     }
 
     /// Holds each of `keys` as [`Carried::keep`] does.
     fn keep_all(&mut self, keys: Vec<HeldKey>) {
         for k in keys {
-            self.keep(k.epoch, k.key, k.vouched_by);
+            self.keep(k);
         }
     }
 
@@ -1643,6 +1652,7 @@ impl Carried {
                     epoch,
                     key: *h.key,
                     vouched_by: h.vouched_by.clone(),
+                    unchecked: h.unchecked,
                 })
             })
             .collect()
@@ -1699,7 +1709,8 @@ impl Carried {
     /// who offered it holds no other unconfirmed key for the epoch; when
     /// [`MAX_HELD`] are held, only if this message confirms it, in an
     /// unconfirmed key's place), and a held key is confirmed once a
-    /// message signed by anyone but who vouched for it opens, but only by
+    /// message signed by anyone but who vouched for it opens (an unchecked
+    /// key is vouched for by the signer of the first that opens), but only by
     /// a message stored at the epoch its envelope names
     /// (`in_its_epoch`): one a member sends later naming an old epoch
     /// proves nothing.
@@ -1743,6 +1754,7 @@ impl Carried {
                 held.push(Held {
                     key: candidate.key,
                     vouched_by: vec![candidate.from],
+                    unchecked: false,
                 });
                 held.len() - 1
             }
@@ -1750,10 +1762,13 @@ impl Carried {
         let Some(held) = self.keys.get_mut(&epoch) else {
             return;
         };
-        if let Some(h) = held.get_mut(index)
-            && !h.vouched_by.contains(signer)
-        {
-            h.vouched_by.clear();
+        if let Some(h) = held.get_mut(index) {
+            if h.unchecked {
+                h.unchecked = false;
+                h.vouched_by = vec![*signer];
+            } else if !h.vouched_by.contains(signer) {
+                h.vouched_by.clear();
+            }
         }
         held.sort_by_key(|h| !h.is_confirmed());
     }
@@ -1786,6 +1801,10 @@ pub struct HeldKey {
     pub epoch: u64,
     pub key: [u8; 32],
     pub vouched_by: Vec<PublicKey>,
+    /// Kept by a version that didn't record who vouched for a key, which
+    /// may have taken a member's wrong key as its own: not confirmed until
+    /// messages signed by two members open with it.
+    pub unchecked: bool,
 }
 
 impl HeldKey {
@@ -1797,11 +1816,21 @@ impl HeldKey {
             epoch,
             key,
             vouched_by: Vec::new(),
+            unchecked: false,
+        }
+    }
+
+    /// `key` for `epoch`, kept by a version that didn't record who vouched
+    /// for it.
+    pub fn unchecked(epoch: u64, key: [u8; 32]) -> Self {
+        Self {
+            unchecked: true,
+            ..Self::confirmed(epoch, key)
         }
     }
 
     pub fn is_confirmed(&self) -> bool {
-        self.vouched_by.is_empty()
+        self.vouched_by.is_empty() && !self.unchecked
     }
 }
 

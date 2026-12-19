@@ -1904,6 +1904,7 @@ impl Engine {
                         epoch: k.epoch,
                         key: k.key.to_vec(),
                         vouched_by: k.vouched_by.iter().map(|v| v.as_bytes().to_vec()).collect(),
+                        unchecked: k.unchecked,
                     });
                 }
             }
@@ -1928,6 +1929,7 @@ impl Engine {
                         group_start: c.group_start,
                         epoch_keys,
                         more_keys,
+                        keys_checked: true,
                     }
                 })
                 .collect()
@@ -1942,6 +1944,7 @@ impl Engine {
                     channel,
                     epoch_keys,
                     more_keys,
+                    keys_checked: true,
                     // Keyring messages aren't kept: a restored device asks again.
                     queued: ch
                         .outbox
@@ -2166,11 +2169,17 @@ impl Engine {
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
         // Kept keys as `snapshot` splits them: each epoch's first confirmed
-        // key, and every other.
-        let held_keys = |first: Vec<pb::EpochKey>, more: Vec<pb::HeldKey>| {
+        // key, and every other. A state saved before keys recorded who
+        // vouched for them (`checked` false) may hold a key a member's
+        // keyring offered as its first: unchecked.
+        let held_keys = |first: Vec<pb::EpochKey>, more: Vec<pb::HeldKey>, checked: bool| {
             let first = first.into_iter().map(|k| {
                 let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
-                Ok(HeldKey::confirmed(k.epoch, key))
+                Ok(if checked {
+                    HeldKey::confirmed(k.epoch, key)
+                } else {
+                    HeldKey::unchecked(k.epoch, key)
+                })
             });
             let more = more.into_iter().map(|k| {
                 Ok(HeldKey {
@@ -2181,6 +2190,7 @@ impl Engine {
                         .iter()
                         .map(|v| PublicKey::from_bytes(v).map_err(|_| ClientError::Malformed))
                         .collect::<Result<_, _>>()?,
+                    unchecked: k.unchecked,
                 })
             });
             first.chain(more).collect::<Result<Vec<_>, ClientError>>()
@@ -2201,7 +2211,7 @@ impl Engine {
                             channel: c.channel,
                             channel_start: c.channel_start,
                             group_start: c.group_start,
-                            keys: held_keys(c.epoch_keys, c.more_keys)?,
+                            keys: held_keys(c.epoch_keys, c.more_keys, c.keys_checked)?,
                         })
                     })
                     .collect::<Result<Vec<_>, ClientError>>()?;
@@ -2231,7 +2241,7 @@ impl Engine {
             );
         }
         for g in state.groups {
-            let keys = held_keys(g.epoch_keys, g.more_keys)?;
+            let keys = held_keys(g.epoch_keys, g.more_keys, g.keys_checked)?;
             // Saved before groups were kept apart: the channel's own group,
             // whose epochs are the channel's.
             let load = |start: u64| {
@@ -7894,6 +7904,22 @@ mod tests {
     }
 
     #[test]
+    fn keys_a_state_saved_before_vouchers_were_recorded_holds_come_back_unchecked() {
+        let mut e = engine();
+        e.inherit_keys(BTreeMap::from([(3, vec![HeldKey::confirmed(4, [7; 32])])]));
+        // As an earlier version saved it: no keys_checked.
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        for g in &mut state.groups {
+            g.keys_checked = false;
+        }
+        let restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        assert_eq!(
+            restored.epoch_keys(),
+            BTreeMap::from([(3, vec![HeldKey::unchecked(4, [7; 32])])])
+        );
+    }
+
+    #[test]
     fn inherited_keys_of_a_channel_with_no_group_survive_a_restore_as_vouched_for() {
         let mut e = engine();
         let keys = vec![
@@ -7902,7 +7928,9 @@ mod tests {
                 epoch: 5,
                 key: [8; 32],
                 vouched_by: vec![SigningKey::generate().public()],
+                unchecked: false,
             },
+            HeldKey::unchecked(6, [9; 32]),
         ];
         e.inherit_keys(BTreeMap::from([(3, keys.clone())]));
         let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();

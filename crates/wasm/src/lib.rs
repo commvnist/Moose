@@ -54,7 +54,8 @@ fn key32(text: &str) -> Result<[u8; 32], JsError> {
 }
 
 /// One channel's keys as [`Session::epoch_keys`] writes them, or as an
-/// earlier version wrote them (`{epoch: key}`, keys it held as its own).
+/// earlier version wrote them (`{epoch: key}`), which may hold a key a
+/// member's keyring offered: unchecked.
 fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
     let missing = |what: &str| JsError::new(&format!("an inherited key without {what}"));
     match keys {
@@ -70,13 +71,16 @@ fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
                         .iter()
                         .map(|v| public_key(v.as_str().ok_or_else(|| missing("an identity"))?))
                         .collect::<Result<_, _>>()?,
+                    unchecked: k["unchecked"]
+                        .as_bool()
+                        .ok_or_else(|| missing("unchecked"))?,
                 })
             })
             .collect(),
         Value::Object(keys) => keys
             .iter()
             .map(|(epoch, key)| {
-                Ok(HeldKey::confirmed(
+                Ok(HeldKey::unchecked(
                     epoch.parse().map_err(err)?,
                     key32(key.as_str().ok_or_else(|| missing("a key"))?)?,
                 ))
@@ -1866,8 +1870,10 @@ impl Session {
     }
 
     /// Every epoch key this session holds, as JSON `{channel: [{epoch,
-    /// key, vouched_by}]}`, keys base64url, `vouched_by` the identities
-    /// whose keyring offered a key not yet confirmed (empty: confirmed):
+    /// key, vouched_by, unchecked}]}`, keys base64url, `vouched_by` the
+    /// identities whose keyring offered a key not yet confirmed, and
+    /// `unchecked` for a key kept from before keys recorded who vouched
+    /// for them (both empty and false: confirmed):
     /// for [`Session::inherit_keys`] of the session a key change starts in
     /// its place. Secret.
     pub fn epoch_keys(&self) -> String {
@@ -1881,7 +1887,12 @@ impl Session {
                     .map(|k| {
                         let vouched_by: Vec<String> =
                             k.vouched_by.iter().map(|v| b64(v.as_bytes())).collect();
-                        json!({"epoch": k.epoch, "key": b64(&k.key), "vouched_by": vouched_by})
+                        json!({
+                            "epoch": k.epoch,
+                            "key": b64(&k.key),
+                            "vouched_by": vouched_by,
+                            "unchecked": k.unchecked,
+                        })
                     })
                     .collect();
                 (channel.to_string(), Value::Array(keys))
@@ -2567,11 +2578,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inherited_keys_keep_who_vouched_for_them_and_old_ones_read_as_before() {
+    fn inherited_keys_keep_who_vouched_for_them_and_old_ones_come_back_unchecked() {
         let voucher = SigningKey::generate().public();
         let listed = json!([
-            {"epoch": 4, "key": b64(&[7; 32]), "vouched_by": []},
-            {"epoch": 5, "key": b64(&[8; 32]), "vouched_by": [b64(voucher.as_bytes())]},
+            {"epoch": 4, "key": b64(&[7; 32]), "vouched_by": [], "unchecked": false},
+            {"epoch": 5, "key": b64(&[8; 32]), "vouched_by": [b64(voucher.as_bytes())], "unchecked": false},
+            {"epoch": 6, "key": b64(&[9; 32]), "vouched_by": [], "unchecked": true},
         ]);
         assert_eq!(
             inherited_keys(&listed).unwrap(),
@@ -2581,13 +2593,15 @@ mod tests {
                     epoch: 5,
                     key: [8; 32],
                     vouched_by: vec![voucher],
+                    unchecked: false,
                 },
+                HeldKey::unchecked(6, [9; 32]),
             ]
         );
         let earlier = json!({"4": b64(&[7; 32])});
         assert_eq!(
             inherited_keys(&earlier).unwrap(),
-            vec![HeldKey::confirmed(4, [7; 32])]
+            vec![HeldKey::unchecked(4, [7; 32])]
         );
     }
 }

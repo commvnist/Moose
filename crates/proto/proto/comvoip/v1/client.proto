@@ -117,14 +117,22 @@ message CarriedChannel {
   // Every other key held: more keys for an epoch, and keys only the
   // members who sent them vouch for (comvoip-core `HeldKey`).
   repeated HeldKey more_keys = 91;
+  // epoch_keys holds only confirmed keys. Unset in a state saved before
+  // keys recorded who vouched for them, whose epoch_keys may hold a key a
+  // member's keyring offered: those are read as unchecked.
+  bool keys_checked = 92;
 }
 
 message HeldKey {
   uint64 epoch = 1;
   bytes key = 2; // 32 bytes
   // Identity keys of the members whose keyring offered it, while no
-  // message signed by anyone else has opened with it; empty: confirmed.
+  // message signed by anyone else has opened with it; empty: confirmed,
+  // unless unchecked.
   repeated bytes vouched_by = 3;
+  // Kept from a state saved before keys recorded who vouched for them:
+  // the member whose message first opens with it vouches for it.
+  bool unchecked = 4;
 }
 
 message StoreEntry {
@@ -170,6 +178,8 @@ message ChannelGroup {
   // Every other kept key, as CarriedChannel.more_keys: epoch_keys holds
   // only the first confirmed key of each epoch.
   repeated HeldKey more_keys = 91;
+  // As CarriedChannel.keys_checked.
+  bool keys_checked = 92;
 }
 
 message QueuedText {
