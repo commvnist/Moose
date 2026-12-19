@@ -17,6 +17,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Fixed
 
+- **Full screen works in the desktop app.** "Full screen" on a shared
+  screen did nothing in the desktop app; it now fills the screen as in a
+  browser.
 - **Server logs can't fill the disk.** Every container in the stack now
   keeps at most 50 MB of logs (five files of 10 MB); only LiveKit's were
   bounded before. Run `install.sh --update` to apply it.
