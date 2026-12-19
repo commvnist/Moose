@@ -2442,6 +2442,9 @@ test.describe.serial("a community from its setup link", () => {
     const dialog = bea.getByRole("dialog", { name: "Change keys" });
     // Her account has a password, so she makes a new one, beside a passkey.
     await expect(dialog.getByLabel("New password")).toBeVisible({ timeout: 30_000 });
+    // The hint, as the change itself, refuses her own name.
+    await dialog.getByLabel("New password").fill("bea staple horses");
+    await expect(dialog.locator("#changed-password-hint")).toContainText("Don't use your name");
     await dialog.getByLabel("Recovery key").fill("not my recovery key");
     await dialog.getByLabel("New password").fill("staple horse battery");
     await dialog.getByRole("button", { name: "Change keys" }).click();

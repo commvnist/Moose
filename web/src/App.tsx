@@ -5997,12 +5997,12 @@ function LinkDevice({ link, onClose }: { link?: string; onClose: () => void }) {
 function ChangeKeys({ onClose }: { onClose: () => void }) {
   const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
-  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean } | null>(null);
+  const [needs, setNeeds] = useState<{ password: boolean; passkey: boolean; names: string[] } | null>(null);
   const [stage, setStage] = useState<"form" | "working" | "passkey">("form");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    Promise.all([client.request<{ password: boolean }>({ op: "keyChangeNeeds" }), passkeysLikely()])
-      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey }))
+    Promise.all([client.request<{ password: boolean; names: string[] }>({ op: "keyChangeNeeds" }), passkeysLikely()])
+      .then(([account, passkey]) => setNeeds({ password: account.password || !passkey, passkey, names: account.names }))
       .catch((e: Error) => setError(e.message));
   }, []);
 
@@ -6010,7 +6010,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
     event.preventDefault();
     if (!needs) return;
     setError(null);
-    const problem = needs.password ? await passwordProblem(password, []) : null;
+    const problem = needs.password ? await passwordProblem(password, needs.names) : null;
     if (problem) {
       setError(problem);
       return;
@@ -6035,7 +6035,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
       setStage("form");
       if (e instanceof NoPrf) {
         // A password replaces the passkey this browser can't use.
-        setNeeds({ password: true, passkey: false });
+        setNeeds({ ...needs, password: true, passkey: false });
         setError("Your browser's passkeys can't protect an encrypted account here. Choose a password instead.");
       } else if (e instanceof Cancelled) {
         setError("The passkey prompt was closed. Try again.");
@@ -6086,7 +6086,7 @@ function ChangeKeys({ onClose }: { onClose: () => void }) {
               aria-describedby="changed-password-hint"
               disabled={busy}
             />
-            <PasswordHint id="changed-password-hint" password={password} names={[]} />
+            <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
           </label>
         )}
         {error && (
