@@ -13,8 +13,8 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Calls, type CallState } from "./call";
-import { ActiveCall } from "./CallControls";
-import { useMuteKey } from "./callHotkeys";
+import { ActiveCall, CallPerson } from "./CallControls";
+import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { Client, WorkerError } from "./client";
 import {
   Cancelled,
@@ -1409,8 +1409,10 @@ function useCallSounds() {
   useEffect(() => {
     const was = before.current;
     before.current = call;
-    const connected = call?.status === "connected";
-    const wasConnected = was?.status === "connected";
+    // A connection being got back counts as connected: a moment's blip
+    // plays no sound.
+    const connected = call?.status === "connected" || call?.status === "reconnecting";
+    const wasConnected = was?.status === "connected" || was?.status === "reconnecting";
     if (connected && !wasConnected) {
       play("callJoin");
       return;
@@ -1449,6 +1451,7 @@ function Shell({
   useCallSounds();
   const inCall = useCall().call !== null;
   useMuteKey(calls, inCall);
+  useTalkKey(calls, inCall);
   useIdleLock();
   useEffect(() => {
     // The invite's code or the link is held here now; keep it out of the
@@ -2122,14 +2125,8 @@ function Initial({ name, large }: { name: string; large?: boolean }) {
 function VoiceChannel({ channel, host, members }: { channel: Channel; host: string; members: Map<string, Member> }) {
   const { call } = useCall();
   const here = call?.where === host && call.channel === channel.id ? call : null;
-  const people: { key: string; name: string; speaking: boolean; joining: boolean }[] = here
-    ? here.participants.map((p) => ({
-        key: p.device,
-        name: p.identity ? label(members.get(p.identity)) : "Joining…",
-        speaking: p.speaking,
-        joining: p.joining,
-      }))
-    : channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)), speaking: false, joining: false }));
+  // Not in the call: who is in it, by the server's word.
+  const people = channel.voice.map((p) => ({ key: p.device, name: label(members.get(p.identity)) }));
   return (
     <div className="voice-channel">
       <button
@@ -2146,17 +2143,24 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         </span>
         {channel.name}
       </button>
-      {people.length > 0 && (
+      {here && here.participants.length > 0 ? (
         <ul className="voice-people" aria-label={`In ${channel.name}`}>
-          {people.map((p) => (
-            <li key={p.key} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
-              <Avatar name={p.name} />
-              <span>{p.name}</span>
-              {p.speaking && <span className="sr-only">, speaking</span>}
-              {p.joining && <small className="muted"> joining</small>}
-            </li>
-          ))}
+          {here.participants.map((p) => {
+            const name = p.identity ? label(members.get(p.identity)) : "Joining…";
+            return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
+          })}
         </ul>
+      ) : (
+        people.length > 0 && (
+          <ul className="voice-people" aria-label={`In ${channel.name}`}>
+            {people.map((p) => (
+              <li key={p.key}>
+                <Avatar name={p.name} />
+                <span>{p.name}</span>
+              </li>
+            ))}
+          </ul>
+        )
       )}
     </div>
   );
@@ -2202,14 +2206,7 @@ function CallPeople({ where, channel, members }: { where: string; channel: numbe
     <ul className="call-people voice-people" aria-label="In this call">
       {call.participants.map((p) => {
         const name = p.identity ? label(members.get(p.identity)) : "Joining…";
-        return (
-          <li key={p.device} className={p.speaking ? "speaking" : p.joining ? "joining" : undefined}>
-            <Avatar name={name} />
-            <span>{name}</span>
-            {p.speaking && <span className="sr-only">, speaking</span>}
-            {p.joining && <small className="muted"> joining</small>}
-          </li>
-        );
+        return <CallPerson key={p.device} person={p} name={name} avatar={<Avatar name={name} />} />;
       })}
     </ul>
   );

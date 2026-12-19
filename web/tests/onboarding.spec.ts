@@ -2159,6 +2159,37 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(erin).locator("li.speaking", { hasText: "Ada" })).toBeVisible({ timeout: 5_000 });
     await screen(owner, "14-voice");
 
+    // Ada turns Erin down for herself alone: Erin's voice goes silent on
+    // Ada's device and comes back, and Erin's own device is untouched.
+    const audibleFor = (page: Page) => () =>
+      page.evaluate(() => [...document.querySelectorAll("audio")].filter((audio) => !audio.muted).length);
+    const erinMenu = inLounge(owner).getByRole("button", { name: "Erin, volume and more" });
+    await erinMenu.click();
+    const erinPanel = owner.getByRole("dialog", { name: "Erin, in this call" });
+    await expect(erinPanel.getByRole("slider", { name: /Volume/ })).toBeFocused();
+    await screen(owner, "14a-call-person");
+    await erinPanel.getByRole("checkbox", { name: /Mute for me/ }).check();
+    await expect.poll(audibleFor(owner), { timeout: 5_000 }).toBe(0);
+    expect(await audibleFor(erin)()).toBe(1);
+    await erinPanel.getByRole("checkbox", { name: /Mute for me/ }).uncheck();
+    await expect.poll(audibleFor(owner), { timeout: 5_000 }).toBe(1);
+    await owner.keyboard.press("Escape");
+    await expect(erinPanel).toHaveCount(0);
+    await expect(erinMenu).toBeFocused();
+
+    // Settings › Voice and video: devices, with a microphone test.
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    const voiceSettings = erin.getByRole("dialog", { name: "Settings" });
+    await voiceSettings.getByRole("button", { name: "Choose devices…" }).click();
+    await expect(voiceSettings.getByLabel("Microphone", { exact: true })).toBeVisible();
+    await voiceSettings.getByRole("button", { name: "Test microphone" }).click();
+    await expect
+      .poll(() => voiceSettings.getByRole("meter", { name: "Microphone level" }).getAttribute("aria-valuenow"), { timeout: 10_000 })
+      .not.toBe("0");
+    await screen(erin, "14b-voice-settings");
+    await voiceSettings.getByRole("button", { name: "Stop test" }).click();
+    await voiceSettings.getByRole("button", { name: "Close" }).click();
+
     // Ada shows her camera: Erin's browser shows it once the call's group
     // holds Ada's device and the track is sent encrypted (callMedia.ts),
     // and Ada sees her own picture.
@@ -2293,9 +2324,12 @@ test.describe.serial("a community from its setup link", () => {
     await expect(erin.getByRole("region", { name: "Call" })).toContainText("Voice connected", { timeout: 30_000 });
     await expect(inLounge(owner).locator("li.speaking", { hasText: "Erin" })).toBeVisible({ timeout: 30_000 });
 
-    // Deafened, Erin plays nothing and is muted too.
+    // Deafened, Erin plays nothing and is muted too; undeafened, her
+    // microphone is back as it was.
     await erin.getByRole("button", { name: "Deafen" }).click();
     await expect(erin.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-pressed", "true");
+    await erin.getByRole("button", { name: "Deafen" }).click();
+    await expect(erin.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-pressed", "false");
 
     // Erin leaves: the call's group drops her once her grace is over.
     await erin.getByRole("button", { name: "Leave call" }).click();

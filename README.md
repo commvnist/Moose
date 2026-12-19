@@ -42,8 +42,14 @@ and Caddy (for HTTPS).
 - **Calls.** Voice and camera calls in voice channels and in conversations,
   with a ring for people not yet in the call. Share your screen, with its
   sound where the system allows, from the website and the desktop app.
-  Noise suppression (the browser's own, or RNNoise run on your device) and
-  an optional mute key, which works with the desktop app in the background.
+  Noise suppression (the browser's own, or RNNoise run on your device);
+  voice activity or push to talk; a mute key, which works with the desktop
+  app in the background; your own volume for each person, up to 200%, or
+  mute them for you alone; your choice of microphone, speaker and camera,
+  with a microphone test; voice sent at 64, 96 or 128 kbps; screens shared
+  at up to 1080p and 60 frames a second, or at their own size. Each person
+  shows when they're muted and how good their connection is, and a call
+  that drops reconnects by itself.
 - **Files.** Attach files of up to 100 MB (the server's owner can change the
   limit); images show in the message.
 - **Sign-up in one step.** A new user opens an invite link, types a display
