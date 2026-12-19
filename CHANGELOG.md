@@ -29,7 +29,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   image it replaces in `/opt/comvoip/backups` before changing anything
   (the three newest are kept), and stops with nothing changed if it can't.
   `install.sh --rollback` goes back to the image that ran before and
-  prints how to restore the database and files too.
+  prints how to restore the database and files too. Updates still take
+  their files from `main` and the newest server image without checking a
+  signature; the self-hosting guide says so, and how to pin a release.
 
 ### Changed
 

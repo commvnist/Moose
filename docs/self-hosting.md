@@ -53,6 +53,15 @@ everything written since the backup. If the earlier version doesn't run
 on the updated database, it prints the commands that restore the
 database and files from the backup too.
 
+Not yet: an update checks no signature. It runs, as root, the
+`install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
+`main` when it runs, and the images their tags name then:
+`ghcr.io/commvnist/comvoip:latest` (the newest build of `main`) and the
+Postgres, Valkey and Caddy images by their tags. The server image isn't
+among the files a release signs (its digest isn't in `SHA256SUMS`), so
+[releases.md](releases.md) can check the server binary inside it, but not
+the image. To choose what runs, pin a release (see "Pinning a release").
+
 ## Checking what you run
 
 Releases from v0.3.0 on are signed, and rebuild from source to the same
