@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -15,6 +16,7 @@ import {
 import { Calls, canShareScreens, type CallState } from "./call";
 import { desktop } from "./desktop";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { useLogScroll } from "./logScroll";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
 import { Client, WorkerError } from "./client";
@@ -1931,6 +1933,7 @@ function Chat({ screen }: { screen: Screen }) {
             backLabel="Channels"
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
+            unread={screen.badges[channel.id]?.count ?? 0}
             community={{
               pins: screen.pins[channel.id] ?? null,
               loaded: screen.loaded[channel.id] ?? [],
@@ -3469,6 +3472,7 @@ function Conversation({
   reportAs,
   verification,
   verifyWait: verifyWaitLeft = 0,
+  unread = 0,
 }: {
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
@@ -3518,6 +3522,8 @@ function Conversation({
   verification?: Verification;
   /// Seconds until the wait level stops holding this member back.
   verifyWait?: number;
+  /// Messages from others not yet read when it opened: marked "New".
+  unread?: number;
 }) {
   const pages = screen.messages[channel.id] ?? NO_MESSAGES;
   // Each list is kept while what it is made of is, so typing in the
@@ -3596,7 +3602,6 @@ function Conversation({
   const custom = useEmojiLibrary();
   const composer = useRef<HTMLTextAreaElement>(null);
   const [fileProblem, setFileProblem] = useState<string | null>(null);
-  const end = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const ready = screen.ready.includes(channel.id);
   const [verifying, setVerifying] = useState(false);
@@ -3617,16 +3622,56 @@ function Conversation({
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
   const nameOf = useCallback((identity: string) => label(members.get(identity)), [members]);
 
+  const log = useRef<HTMLDivElement>(null);
+  // Earlier messages load as the reader nears the top, one page at a time.
+  const asking = useRef(false);
+  const mayEarlier = !root && screen.earlier.includes(channel.id);
+  const earlier = useCallback(() => {
+    if (asking.current) return;
+    asking.current = true;
+    void client
+      .request({ op: "earlier", channel: channel.id, conversation })
+      .finally(() => (asking.current = false));
+  }, [channel.id, conversation]);
+  const scroll = useLogScroll(log, messages[0]?.message.id, messages.length + pending.length, mayEarlier ? earlier : null);
+
+  // Where the messages not yet read start, marked "New" once known: counted
+  // back from the newest, as the unread count counts (others' messages).
+  const [newFrom, setNewFrom] = useState<number | null>(null);
+  // As it was when opened: the worker counts it read once it is shown.
+  const [unreadAtOpen] = useState(unread);
+  const opened = useRef(false);
+  useLayoutEffect(() => {
+    if (opened.current || messages.length === 0) return;
+    opened.current = true;
+    let left = unreadAtOpen;
+    for (let i = messages.length - 1; i >= 0 && left > 0; i--) {
+      if (messages[i].message.sender === me) continue;
+      left -= 1;
+      if (left === 0) setNewFrom(messages[i].message.id);
+    }
+  }, [messages.length]);
+  useLayoutEffect(() => {
+    if (newFrom !== null && !focus) log.current?.querySelector(".new-divider")?.scrollIntoView({ block: "center" });
+  }, [newFrom]);
+
+  // Esc, as in other chat apps: done with what's new here.
   useEffect(() => {
-    end.current?.scrollIntoView({ block: "end" });
-  }, [messages.length, pending.length]);
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (document.querySelector("dialog[open]")) return;
+      setNewFrom(null);
+      scroll.toPresent();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [scroll.toPresent]);
 
   // A search's match: the kept messages back to it are shown, then it is
-  // scrolled to and marked. Runs after the scroll to the end above.
+  // scrolled to and marked.
   const [focused, setFocused] = useState<number | null>(null);
   const [focusProblem, setFocusProblem] = useState<string | null>(null);
   const asked = useRef<Focus | null>(null);
-  const log = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!focus) return;
     if (messages.some((m) => m.message.id === focus.id)) {
@@ -3701,6 +3746,7 @@ function Conversation({
     setDraft("");
     mentions.reset();
     setFileProblem(null);
+    scroll.sent();
     play("messageOut");
     // "/name args" for a bot here goes to that bot alone, sealed.
     const slash = files.length === 0 && !forum && !root && !replying && /^\/([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(text);
@@ -3934,11 +3980,7 @@ function Conversation({
         onDrop={onDrop}
       >
         {!root && screen.earlier.includes(channel.id) && (
-          <button
-            type="button"
-            className="earlier"
-            onClick={() => void client.request({ op: "earlier", channel: channel.id, conversation })}
-          >
+          <button type="button" className="earlier" onClick={earlier}>
             Show earlier messages
           </button>
         )}
@@ -3990,6 +4032,7 @@ function Conversation({
             where={where}
             canDelete={channel.canManageMessages}
             focused={focused}
+            newFrom={newFrom}
             reportAs={reportAs}
             me={me}
             maySend={maySend}
@@ -4039,8 +4082,13 @@ function Conversation({
             </div>
           </div>
         ))}
-        <div ref={end} />
       </div>
+      {scroll.away && (
+        <button type="button" className="jump-present" onClick={scroll.toPresent}>
+          {scroll.unseen > 0 && `${scroll.unseen} new ${scroll.unseen === 1 ? "message" : "messages"} · `}
+          Jump to present
+        </button>
+      )}
       {peer?.keyChange && <KeyChangeNotice client={client} change={peer.keyChange} />}
       {verifying && peer && (
         <VerifyDialog
@@ -4574,6 +4622,7 @@ const MessageList = memo(function MessageList({
   maySend,
   actions,
   after,
+  newFrom = null,
 }: {
   messages: Shown[];
   members: Map<string, Member>;
@@ -4602,6 +4651,8 @@ const MessageList = memo(function MessageList({
   /// root above its replies): the first row names its day only when
   /// that is another day.
   after?: number;
+  /// The first message not yet read when the list opened, marked "New".
+  newFrom?: number | null;
 }) {
   // Rows compare it, so a time shown without its date gains one at midnight.
   const today = new Date().toDateString();
@@ -4628,6 +4679,11 @@ const MessageList = memo(function MessageList({
         {newDay && (
           <div className="day-divider" role="separator" aria-label={day(message.serverTime)}>
             <span aria-hidden="true">{day(message.serverTime)}</span>
+          </div>
+        )}
+        {message.id === newFrom && (
+          <div className="new-divider" role="separator" aria-label="New messages">
+            <span aria-hidden="true">New</span>
           </div>
         )}
         <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
@@ -5285,6 +5341,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           <ConversationPane
             conversation={open}
             call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
+            unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
             onBack={() => setPane("list")}
             contacts={screen.contacts}
           />
@@ -5300,11 +5357,13 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
 function ConversationPane({
   conversation,
   call,
+  unread,
   onBack,
   contacts,
 }: {
   conversation: NonNullable<HomeScreen["conversation"]>;
   call: ConversationCall | null;
+  unread: number;
   onBack: () => void;
   contacts: Contacts;
 }) {
@@ -5347,6 +5406,7 @@ function ConversationPane({
       backLabel="Conversations"
       onSearch={() => setSearching(true)}
       focus={focus}
+      unread={unread}
       peer={
         other
           ? { identity: other.id, name: conversation.name, contacts, keyChange: conversation.keyChange }

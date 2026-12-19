@@ -11,6 +11,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **One message that can't be shown no longer blanks the app.** It shows
   "This message can't be shown" in its place, and a problem anywhere else
   offers Reload instead of leaving an empty page.
+- **Reading back keeps your place.** Earlier messages load by themselves
+  as you scroll to the top (Show earlier messages still works), and the
+  messages you were reading stay where they were instead of the list
+  jumping to the newest. Messages that arrive while you read back no
+  longer pull you down: a "Jump to present" bar counts them. Opening a
+  channel with unread messages marks where they start with a "New" line,
+  and Esc takes you back to the newest.
 
 ### Security
 

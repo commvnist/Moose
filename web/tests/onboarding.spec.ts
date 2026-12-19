@@ -6470,7 +6470,10 @@ test.describe.serial("reading and writing in a busy channel", () => {
   const db = `${DB}_s`;
   let server: ChildProcess;
   let owner: Page;
+  let reader: Page;
   const general = (page: Page) => page.getByRole("log", { name: "Messages in general" });
+  const atEnd = (page: Page) =>
+    general(page).evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 64);
 
   test.beforeAll(async () => {
     freshDatabase(db);
@@ -6478,6 +6481,7 @@ test.describe.serial("reading and writing in a busy channel", () => {
   });
   test.afterAll(async () => {
     await owner?.context().close();
+    await reader?.context().close();
     await stop(server);
   });
 
@@ -6505,5 +6509,53 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(owner.locator("#new-password-hint")).toHaveText("Strong enough: long, and not a common password.");
     await create.click();
     await expect(general(owner).getByText("Say hello!")).toBeVisible({ timeout: 30_000 });
+  });
+
+  test("the message list keeps the reader's place as earlier and newer messages arrive", async ({ browser }) => {
+    test.setTimeout(240_000);
+    // More than a reload shows at first (50 kept messages), so earlier ones load.
+    for (let i = 1; i <= 70; i++) await send(owner, `note ${i}`);
+    await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+    await expect(owner.locator(".message.pending")).toHaveCount(0, { timeout: 60_000 });
+
+    // Someone else joins to write while Rosalind reads back.
+    await owner.getByRole("button", { name: "Invite people" }).click();
+    const invite = await owner.getByLabel("Community invite link").inputValue();
+    await owner.getByRole("button", { name: "Close" }).click();
+    reader = (await person(browser)).page;
+    await reader.goto(invite);
+    await reader.getByLabel("What should people call you?").fill("Max");
+    const instead = reader.getByRole("button", { name: "Use a password instead" });
+    if (await instead.isVisible()) await instead.click();
+    await reader.getByLabel("Choose a password").fill("staple horse battery");
+    await reader.getByRole("button", { name: "Join Reading room" }).click();
+    await expect(general(reader).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+
+    await owner.reload();
+    await expect(general(owner).getByText("note 70", { exact: true })).toBeVisible({ timeout: 60_000 });
+    expect(await atEnd(owner)).toBe(true);
+    // Reaching the top loads earlier messages above, and the rows read stay
+    // where they were rather than the list jumping to the newest.
+    const firstShown = await general(owner).locator("[data-message]").first().getAttribute("data-message");
+    const wasFirst = general(owner).locator(`[data-message="${firstShown}"]`);
+    const earlier = general(owner).getByRole("button", { name: "Show earlier messages" });
+    await expect(earlier).toBeVisible({ timeout: 30_000 });
+    await general(owner).evaluate((el) => (el.scrollTop = 0));
+    // Where earlier messages don't load by themselves, the button does it.
+    await owner.waitForTimeout(500);
+    if (await earlier.isVisible()) await earlier.click();
+    await expect(general(owner).getByText("note 1", { exact: true })).toBeAttached({ timeout: 30_000 });
+    await expect(wasFirst).toBeInViewport();
+    expect(await atEnd(owner)).toBe(false);
+
+    // A message arriving meanwhile doesn't move the list; a bar offers it.
+    await send(reader, "anyone still reading?");
+    const jump = owner.getByRole("button", { name: /1 new message · Jump to present/ });
+    await expect(jump).toBeVisible({ timeout: 30_000 });
+    await expect(wasFirst).toBeInViewport();
+    await screen(owner, "jump-to-present");
+    await jump.click();
+    await expect(general(owner).getByText("anyone still reading?")).toBeInViewport();
+    await expect(jump).toHaveCount(0);
   });
 });
