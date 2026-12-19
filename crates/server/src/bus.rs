@@ -77,6 +77,12 @@ const KIND_BEAT: u8 = 4;
 /// An event about an identity, for the members of every space it belongs
 /// to: identity (32 bytes), then the encoded `Event`.
 const KIND_WHERE_MEMBER: u8 = 6;
+/// Devices an identity removed: identity (32 bytes), then each device key
+/// (32 bytes each).
+const KIND_REVOKED: u8 = 7;
+/// Removals a connection may fall behind on before it checks its own
+/// device against the stored document instead.
+const REVOKED_QUEUE: usize = 256;
 const HEADER: usize = 1 + 16 + 8;
 
 /// Where this process's events go: to its own connections and, when it
@@ -92,7 +98,48 @@ pub struct Events {
     >,
     /// Bumped when connections must reconnect to catch up.
     resets: watch::Sender<u64>,
+    /// Devices removed from their identities, whose connections close.
+    revoked: broadcast::Sender<Arc<Revoked>>,
     shared: Option<Shared>,
+}
+
+/// Devices an identity's newest document removed.
+#[derive(Debug)]
+pub struct Revoked {
+    pub identity: PublicKey,
+    pub devices: Vec<PublicKey>,
+}
+
+impl Revoked {
+    /// Whether this names `device` of `identity`. Only the identity's own
+    /// documents revoke its devices, so another's naming a key ends nothing.
+    pub fn names(&self, identity: &PublicKey, device: &PublicKey) -> bool {
+        self.identity == *identity && self.devices.contains(device)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut body = Vec::with_capacity(32 * (1 + self.devices.len()));
+        body.extend_from_slice(self.identity.as_bytes());
+        for device in &self.devices {
+            body.extend_from_slice(device.as_bytes());
+        }
+        body
+    }
+
+    fn decode(body: &[u8]) -> Option<Self> {
+        let (identity, devices) = body.split_at_checked(32)?;
+        if devices.len() % 32 != 0 {
+            return None;
+        }
+        Some(Self {
+            identity: PublicKey::from_bytes(identity).ok()?,
+            devices: devices
+                .chunks_exact(32)
+                .map(PublicKey::from_bytes)
+                .collect::<Result<_, _>>()
+                .ok()?,
+        })
+    }
 }
 
 struct Shared {
@@ -111,11 +158,13 @@ impl Events {
     fn new(capacity: usize, shared: Option<Shared>) -> Self {
         let (local, _) = broadcast::channel(capacity);
         let (resets, _) = watch::channel(0);
+        let (revoked, _) = broadcast::channel(REVOKED_QUEUE);
         Self {
             local,
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             resets,
+            revoked,
             shared,
         }
     }
@@ -216,6 +265,29 @@ impl Events {
         if let Some(shared) = &self.shared {
             shared.publish(KIND_BEAT, &[]);
         }
+    }
+
+    /// Closes the connections of `devices`, removed from `identity`, in
+    /// every process.
+    pub fn devices_revoked(&self, identity: PublicKey, devices: Vec<PublicKey>) {
+        if devices.is_empty() {
+            return;
+        }
+        let revoked = Arc::new(Revoked { identity, devices });
+        if let Some(shared) = &self.shared {
+            shared.publish(KIND_REVOKED, &revoked.encode());
+        }
+        self.revoked_here(revoked);
+    }
+
+    fn revoked_here(&self, revoked: Arc<Revoked>) {
+        // No receiver is no connection to close.
+        let _ = self.revoked.send(revoked);
+    }
+
+    /// Removals from now on, for a connection to close itself on.
+    pub fn revocations(&self) -> broadcast::Receiver<Arc<Revoked>> {
+        self.revoked.subscribe()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Outgoing>> {
@@ -889,6 +961,10 @@ async fn deliver(app: &App, bus: &Bus, publishers: &mut Publishers, payload: &[u
                 None => tracing::warn!("undecodable member event from another process ignored"),
             }
         }
+        KIND_REVOKED => match Revoked::decode(received.body) {
+            Some(revoked) => app.events.revoked_here(Arc::new(revoked)),
+            None => tracing::warn!("unreadable device removal from another process ignored"),
+        },
         KIND_LEAVE => {
             publishers.remove(&received.publisher);
         }

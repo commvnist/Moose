@@ -349,19 +349,47 @@ async fn a_member_attests_only_a_head_this_server_holds() {
     assert_eq!(code(&err), ErrorCode::NotAMember);
 }
 
+/// Signs a new device in from `address(n)` for n = 0, 1, ... (closing
+/// each socket once signed in) until a sign-in is refused for the rate of
+/// sign-ins, at most `most` times. Returns how many signed in first, the
+/// refused client and its refusal. A refusal for sockets still open (one
+/// just closed, not yet given back) is tried again.
+async fn sign_in_until_slowed(
+    server: &TestServer,
+    address: impl Fn(usize) -> Option<String>,
+    most: usize,
+) -> (usize, Client, pb::Error) {
+    for n in 0..most {
+        let device = Person::new();
+        let mut tries = 0;
+        loop {
+            let (client, ready) = Client::login_from(
+                server,
+                &device,
+                device.document(1, vec![]),
+                address(n).as_deref(),
+            )
+            .await;
+            match ready {
+                Ok(_) => break,
+                Err(e) if e.message.starts_with("Slow down.") => return (n, client, e),
+                Err(e) if e.message.contains("connections") && tries < 50 => {
+                    tries += 1;
+                    drop(client);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("sign-in {n} refused: {e:?}"),
+            }
+        }
+    }
+    panic!("no sign-in of {most} was refused for its rate");
+}
+
 #[tokio::test]
 async fn sign_ins_from_one_address_are_rate_limited() {
     let server = TestServer::start().await;
-    let alice = Person::new();
-    let mut limited = None;
-    for _ in 0..25 {
-        let (_, result) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
-        if let Err(e) = result {
-            limited = Some(e);
-            break;
-        }
-    }
-    let e = limited.expect("a refusal within 25 sign-ins");
+    let most = 2 * comvoip_server::gateway::SIGN_INS_PER_NETWORK as usize;
+    let (_, _, e) = sign_in_until_slowed(&server, |_| None, most).await;
     assert_eq!(code(&e), ErrorCode::RateLimited);
     assert!(e.message.starts_with("Slow down. Try again in"));
 }
@@ -725,19 +753,15 @@ async fn a_removed_members_attestation_is_not_kept() {
 async fn sign_ins_are_limited_per_network_behind_a_proxy() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    // A different address in one /64 each time: one /64 shares one limit.
+    let most = 2 * comvoip_server::gateway::SIGN_INS_PER_NETWORK as usize;
+    sign_in_until_slowed(
+        &server,
+        |n| Some(format!("2001:db8:1:2::{:x}", n + 1)),
+        most,
+    )
+    .await;
     let alice = Person::new();
-    let mut refused_at = None;
-    for n in 0..25 {
-        // A different address in one /64 each time.
-        let address = format!("2001:db8:1:2::{:x}", n + 1);
-        let (_, result) =
-            Client::login_from(&server, &alice, alice.document(1, vec![]), Some(&address)).await;
-        if result.is_err() {
-            refused_at = Some(n);
-            break;
-        }
-    }
-    assert!(refused_at.is_some(), "one /64 shares one limit");
     let (_, result) = Client::login_from(
         &server,
         &alice,
@@ -945,6 +969,184 @@ async fn a_socket_reads_no_more_than_a_sign_in_before_it_signs_in() {
         !matches!(next, Some(Ok(WsMessage::Binary(_)))),
         "the server read an oversized frame before sign-in and answered it: {next:?}"
     );
+}
+
+/// Opens a gateway socket as a proxy would forward it for `address`,
+/// returning the refusal's status if there is one.
+async fn connect_from(
+    server: &TestServer,
+    address: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    u16,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{}/v1/gateway", server.addr)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("x-forwarded-for", address.parse().unwrap());
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(other) => panic!("connecting failed: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn sockets_not_signed_in_from_a_few_sites_leave_room_for_everyone_else() {
+    use comvoip_server::gateway::{SIGNING_IN, SIGNING_IN_PER_NETWORK, SIGNING_IN_PER_SITE};
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    // One /56 opens a full share from more of its /64s than its site's
+    // share holds: that share is all it gets.
+    let mut held = Vec::new();
+    for network in 0..SIGNING_IN_PER_SITE / SIGNING_IN_PER_NETWORK + 1 {
+        for _ in 0..SIGNING_IN_PER_NETWORK {
+            match connect_from(&server, &format!("2001:db8:0:1{network:02x}::1")).await {
+                Ok(socket) => held.push(socket),
+                Err(status) => assert_eq!(status, 429),
+            }
+        }
+    }
+    assert_eq!(held.len(), SIGNING_IN_PER_SITE, "sockets one site holds");
+    // Other sites hold every place left.
+    for site in 0..(SIGNING_IN - SIGNING_IN_PER_SITE) / SIGNING_IN_PER_SITE {
+        for n in 0..SIGNING_IN_PER_SITE {
+            let network = n / SIGNING_IN_PER_NETWORK;
+            let address = format!("2001:db8:{:x}:{network:x}::1", site + 1);
+            held.push(connect_from(&server, &address).await.unwrap());
+        }
+    }
+    assert_eq!(held.len(), SIGNING_IN);
+    // A client elsewhere still signs in, and the socket that waited
+    // longest is closed to make room for it (well before its sign-in
+    // time runs out, which would close it with no code).
+    let alice = Person::new();
+    let (_, ready) = Client::login_from(
+        &server,
+        &alice,
+        alice.document(1, vec![]),
+        Some("198.51.100.7"),
+    )
+    .await;
+    ready.unwrap();
+    let oldest = &mut held[0];
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match oldest.next().await {
+                Some(Ok(WsMessage::Binary(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the oldest socket is closed in time");
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    assert!(
+        matches!(&closed, Some(Ok(WsMessage::Close(Some(f)))) if f.code == CloseCode::Again),
+        "expected the oldest socket closed to try again, got {closed:?}"
+    );
+}
+
+/// The next message on `socket` other than frames and pings, within 5 s:
+/// how the server closed it.
+async fn closing(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Option<Result<WsMessage, tokio_tungstenite::tungstenite::Error>> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(WsMessage::Binary(_) | WsMessage::Ping(_) | WsMessage::Pong(_))) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the socket is closed within 5 s")
+}
+
+#[tokio::test]
+async fn devices_behind_one_address_sign_in_together() {
+    use comvoip_server::gateway::SOCKETS_PER_NETWORK;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    // Every device a network may hold signed in reconnects at once, as
+    // after a restart; past that, a sign-in waits, and its socket is
+    // closed saying how long.
+    let (signed_in, mut client, refused) = sign_in_until_slowed(
+        &server,
+        |_| Some("203.0.113.5".into()),
+        2 * SOCKETS_PER_NETWORK,
+    )
+    .await;
+    assert!(
+        signed_in >= SOCKETS_PER_NETWORK,
+        "{signed_in} of {SOCKETS_PER_NETWORK} devices signed in before {refused:?}"
+    );
+    match closing(&mut client.socket).await {
+        Some(Ok(WsMessage::Close(Some(close)))) => {
+            assert_eq!(close.code, CloseCode::Again);
+            let wait: u64 = close.reason.split(' ').next().unwrap().parse().unwrap();
+            assert!(
+                refused.message.contains(&format!("in {wait} seconds")),
+                "{:?} against {:?}",
+                close.reason,
+                refused.message
+            );
+        }
+        other => panic!("expected a close to try again, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_device_removed_by_another_of_its_identity_s_sign_ins_is_disconnected() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let server = TestServer::start().await;
+    let phone = Person::new();
+    let v1 = phone.document(1, vec![]);
+    let (mut phone_client, ready) = Client::login_with(&server, &phone, v1.clone()).await;
+    ready.unwrap();
+    // Another identity's document naming the phone's key as revoked
+    // removes nothing of this one's.
+    let stranger = Person::new();
+    let (_s, ready) = Client::login_with(
+        &server,
+        &stranger,
+        stranger.document(1, vec![phone.device.public()]),
+    )
+    .await;
+    ready.unwrap();
+    // Two requests: a removal taken as the phone's would close its socket
+    // by the second.
+    phone_client.head().await;
+    phone_client.head().await;
+    // The laptop of the same identity signs in with a document removing
+    // the phone.
+    let laptop = SigningKey::generate();
+    let v2 = comvoip_core::identity::next_document(&phone.identity, &v1, |c| {
+        let certificate = issue_device_certificate(&phone.identity, laptop.public(), "Laptop", 2);
+        comvoip_core::identity::add_device(c, &certificate);
+        comvoip_core::identity::revoke_device(c, &phone.device.public());
+    })
+    .unwrap();
+    let as_laptop = Person {
+        identity: SigningKey::generate(),
+        device: laptop,
+        recovery: RecoveryKey::generate(),
+    };
+    let (_l, ready) = Client::login_with(&server, &as_laptop, v2).await;
+    ready.unwrap();
+    match closing(&mut phone_client.socket).await {
+        Some(Ok(WsMessage::Close(Some(close)))) => assert_eq!(close.code, CloseCode::Policy),
+        other => panic!("expected the removed device's socket closed, got {other:?}"),
+    }
 }
 
 #[tokio::test]

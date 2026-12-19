@@ -6,6 +6,30 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Everyone behind one address reconnects together.** After a server
+  restart or a network change, up to 256 devices sharing one address (an
+  office, school or carrier network) sign in again at once, instead of 20
+  and then one every 6 seconds.
+- **Clearer "try again" answers.** Rate-limited answers carry
+  `Retry-After`, a request body the server can't read gets the usual error
+  (code, message and reference) instead of parser text, and the app waits
+  as long as the server asks before reconnecting.
+
+### Security
+
+- **Rate limits stay quick under a flood.** A flood of requests from
+  many networks at once no longer slows every request on the server, and
+  the memory rate limits use stays bounded.
+- **A few networks can't keep everyone else from connecting.** Each
+  site (an IPv6 /56, or one IPv4 address) may have only 32 connections
+  waiting to sign in, and when every place is taken the connection that
+  has waited longest makes room, so others still connect at once.
+- **Removing a device disconnects it at once.** A device removed from
+  your account loses its open connection right away; it used to keep it
+  until it next signed in.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

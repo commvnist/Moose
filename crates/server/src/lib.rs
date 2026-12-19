@@ -18,6 +18,7 @@ pub mod failover;
 pub mod gateway;
 pub mod identity;
 pub mod inbox;
+pub mod json;
 pub mod limits;
 pub mod link;
 pub mod media;
@@ -204,14 +205,17 @@ pub struct App {
     pub bus: Option<Arc<bus::Bus>>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence: std::sync::Mutex<std::collections::HashMap<comvoip_core::keys::PublicKey, usize>>,
-    /// Sign-in attempts per client network (an IPv4 address or IPv6 /64):
-    /// 10 a minute, 20 at once.
+    /// Gateway sign-ins per client network (an IPv4 address or IPv6 /64)
+    /// and per site (`community::site`), as `gateway::SIGN_INS_PER_NETWORK`
+    /// and `gateway::SIGN_INS_PER_SITE` say.
     pub auth_limits: Limiter<String>,
+    pub auth_site_limits: Limiter<String>,
     /// Each open connection's allowance of bytes to read: a gateway socket
     /// reads little until its client signs in.
     pub allowances: Arc<metered::Allowances>,
-    /// Gateway sockets not yet signed in, per client network and in all.
-    pub signing_in: Arc<Places<String>>,
+    /// Gateway sockets not yet signed in, per client network, site and
+    /// in all.
+    pub signing_in: Arc<gateway::SigningIn>,
     /// Signed-in gateway sockets per identity, client network and site.
     pub sockets: gateway::SocketPlaces,
     /// Call tickets presented here per client network: 30 a minute, 30
@@ -359,9 +363,16 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         presence: std::sync::Mutex::new(std::collections::HashMap::new()),
         events,
         bus,
-        auth_limits: Limiter::new(10.0 / 60.0, 20.0),
+        auth_limits: Limiter::new(
+            gateway::SIGN_INS_PER_NETWORK_PER_SECOND,
+            gateway::SIGN_INS_PER_NETWORK,
+        ),
+        auth_site_limits: Limiter::new(
+            gateway::SIGN_INS_PER_SITE_PER_SECOND,
+            gateway::SIGN_INS_PER_SITE,
+        ),
         allowances: Arc::default(),
-        signing_in: Places::new(gateway::SIGNING_IN_PER_NETWORK, gateway::SIGNING_IN),
+        signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: Limiter::new(30.0 / 60.0, 30.0),
         device_lock_limits: Limiter::new(60.0 / 3600.0, 60.0),
