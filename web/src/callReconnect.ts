@@ -27,7 +27,7 @@ export function rejoins(reason: number | undefined, names: Record<number, string
   return reason === undefined || !MEANT.has(names[reason]);
 }
 
-/// A rejoined call that stays connected this long starts its tries afresh
+/// A call that stays connected this long starts its rejoin tries afresh
 /// on its next drop.
 export const STEADY_MS = 30_000;
 
@@ -52,4 +52,30 @@ export function waitToRejoin(ms: number, limit: number = OFFLINE_LIMIT_MS): Prom
     const giveUp = setTimeout(() => finish(false), limit);
     addEventListener("online", back);
   });
+}
+
+/// Counts a call's automatic rejoins. The count carries on across rejoins
+/// that connect and drop again, and starts afresh only once a call has
+/// stayed connected STEADY_MS. `now` reads a monotonic clock in ms.
+export class RejoinTries {
+  private connectedAt: number | null = null;
+
+  /// `tries`: the rejoins already made, 0 for a call joined by hand.
+  constructor(
+    private readonly tries: number,
+    private readonly now: () => number = () => performance.now(),
+  ) {}
+
+  /// The call connected now.
+  connected() {
+    this.connectedAt = this.now();
+  }
+
+  /// The number of the next rejoin try, from 1, or null when no try is
+  /// left.
+  next(): number | null {
+    const steady = this.connectedAt !== null && this.now() - this.connectedAt >= STEADY_MS;
+    const next = (steady ? 0 : this.tries) + 1;
+    return next > REJOIN_DELAYS_MS.length ? null : next;
+  }
 }

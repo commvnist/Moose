@@ -3,7 +3,7 @@
 
 import { test, expect } from "@playwright/test";
 import { DisconnectReason } from "@livekit/protocol";
-import { rejoins, waitToRejoin } from "../src/callReconnect";
+import { REJOIN_DELAYS_MS, RejoinTries, rejoins, STEADY_MS, waitToRejoin } from "../src/callReconnect";
 
 test("a dropped call is rejoined, one that someone ended on purpose is not", () => {
   const rejoined = (reason: DisconnectReason | undefined) => rejoins(reason, DisconnectReason);
@@ -52,4 +52,23 @@ test("a rejoin waits offline for the network, and gives up once the limit passes
     page.addEventListener = saved.addEventListener;
     page.removeEventListener = saved.removeEventListener;
   }
+});
+
+test("rejoin tries carry on until a call stays connected half a minute", () => {
+  let now = 0;
+  const clock = () => now;
+  // Joined by hand: the first drop is the first try.
+  expect(new RejoinTries(0, clock).next()).toBe(1);
+  // A rejoin that never connected: the next try, until none is left.
+  expect(new RejoinTries(REJOIN_DELAYS_MS.length - 1, clock).next()).toBe(REJOIN_DELAYS_MS.length);
+  expect(new RejoinTries(REJOIN_DELAYS_MS.length, clock).next()).toBe(null);
+  // A rejoin that connected and dropped just before staying steady carries
+  // its count on; one that stayed connected long enough starts afresh.
+  const tries = new RejoinTries(REJOIN_DELAYS_MS.length, clock);
+  now = 1_000;
+  tries.connected();
+  now = 1_000 + STEADY_MS - 1;
+  expect(tries.next()).toBe(null);
+  now = 1_000 + STEADY_MS;
+  expect(tries.next()).toBe(1);
 });
