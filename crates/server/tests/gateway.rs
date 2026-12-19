@@ -349,19 +349,47 @@ async fn a_member_attests_only_a_head_this_server_holds() {
     assert_eq!(code(&err), ErrorCode::NotAMember);
 }
 
+/// Signs a new device in from `address(n)` for n = 0, 1, ... (closing
+/// each socket once signed in) until a sign-in is refused for the rate of
+/// sign-ins, at most `most` times. Returns how many signed in first, the
+/// refused client and its refusal. A refusal for sockets still open (one
+/// just closed, not yet given back) is tried again.
+async fn sign_in_until_slowed(
+    server: &TestServer,
+    address: impl Fn(usize) -> Option<String>,
+    most: usize,
+) -> (usize, Client, pb::Error) {
+    for n in 0..most {
+        let device = Person::new();
+        let mut tries = 0;
+        loop {
+            let (client, ready) = Client::login_from(
+                server,
+                &device,
+                device.document(1, vec![]),
+                address(n).as_deref(),
+            )
+            .await;
+            match ready {
+                Ok(_) => break,
+                Err(e) if e.message.starts_with("Slow down.") => return (n, client, e),
+                Err(e) if e.message.contains("connections") && tries < 50 => {
+                    tries += 1;
+                    drop(client);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("sign-in {n} refused: {e:?}"),
+            }
+        }
+    }
+    panic!("no sign-in of {most} was refused for its rate");
+}
+
 #[tokio::test]
 async fn sign_ins_from_one_address_are_rate_limited() {
     let server = TestServer::start().await;
-    let alice = Person::new();
-    let mut limited = None;
-    for _ in 0..25 {
-        let (_, result) = Client::login_with(&server, &alice, alice.document(1, vec![])).await;
-        if let Err(e) = result {
-            limited = Some(e);
-            break;
-        }
-    }
-    let e = limited.expect("a refusal within 25 sign-ins");
+    let most = 2 * comvoip_server::gateway::SIGN_INS_PER_NETWORK as usize;
+    let (_, _, e) = sign_in_until_slowed(&server, |_| None, most).await;
     assert_eq!(code(&e), ErrorCode::RateLimited);
     assert!(e.message.starts_with("Slow down. Try again in"));
 }
@@ -725,19 +753,15 @@ async fn a_removed_members_attestation_is_not_kept() {
 async fn sign_ins_are_limited_per_network_behind_a_proxy() {
     let server =
         TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    // A different address in one /64 each time: one /64 shares one limit.
+    let most = 2 * comvoip_server::gateway::SIGN_INS_PER_NETWORK as usize;
+    sign_in_until_slowed(
+        &server,
+        |n| Some(format!("2001:db8:1:2::{:x}", n + 1)),
+        most,
+    )
+    .await;
     let alice = Person::new();
-    let mut refused_at = None;
-    for n in 0..25 {
-        // A different address in one /64 each time.
-        let address = format!("2001:db8:1:2::{:x}", n + 1);
-        let (_, result) =
-            Client::login_from(&server, &alice, alice.document(1, vec![]), Some(&address)).await;
-        if result.is_err() {
-            refused_at = Some(n);
-            break;
-        }
-    }
-    assert!(refused_at.is_some(), "one /64 shares one limit");
     let (_, result) = Client::login_from(
         &server,
         &alice,
@@ -1045,6 +1069,25 @@ async fn closing(
     })
     .await
     .expect("the socket is closed within 5 s")
+}
+
+#[tokio::test]
+async fn devices_behind_one_address_sign_in_together() {
+    use comvoip_server::gateway::SOCKETS_PER_NETWORK;
+    let server =
+        TestServer::start_configured(fresh_database().await, |c| c.behind_proxy = true).await;
+    // Every device a network may hold signed in reconnects at once, as
+    // after a restart.
+    let (signed_in, _, refused) = sign_in_until_slowed(
+        &server,
+        |_| Some("203.0.113.5".into()),
+        2 * SOCKETS_PER_NETWORK,
+    )
+    .await;
+    assert!(
+        signed_in >= SOCKETS_PER_NETWORK,
+        "{signed_in} of {SOCKETS_PER_NETWORK} devices signed in before {refused:?}"
+    );
 }
 
 #[tokio::test]

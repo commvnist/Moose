@@ -6,6 +6,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Everyone behind one address reconnects together.** After a server
+  restart or a network change, up to 256 devices sharing one address (an
+  office, school or carrier network) sign in again at once, instead of 20
+  and then one every 6 seconds.
+
 ### Security
 
 - **Rate limits stay quick under a flood.** A flood of requests from

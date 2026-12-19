@@ -39,6 +39,17 @@ pub const SIGNING_IN_BYTES: usize = 64 * 1024;
 pub const SIGNING_IN_PER_NETWORK: usize = 16;
 pub const SIGNING_IN_PER_SITE: usize = 32;
 pub const SIGNING_IN: usize = 512;
+/// Sign-ins per client network: as many at once as the network may hold
+/// signed-in sockets (`SOCKETS_PER_NETWORK`), so every device behind one
+/// NAT reconnects together after a restart or a network change, then one
+/// a second. Per site (an IPv6 /56, else the IPv4 address) twice that, so
+/// a range of many /64s gets no more than a few sites' worth. A sign-in
+/// proves a device key, so these bound work, not guessing (passwords have
+/// their own limits, `account`).
+pub const SIGN_INS_PER_NETWORK: f64 = SOCKETS_PER_NETWORK as f64;
+pub const SIGN_INS_PER_NETWORK_PER_SECOND: f64 = 1.0;
+pub const SIGN_INS_PER_SITE: f64 = SOCKETS_PER_SITE as f64;
+pub const SIGN_INS_PER_SITE_PER_SECOND: f64 = 2.0;
 /// Signed-in sockets per identity: each of its devices, in a few tabs or
 /// apps, with room to spare. Each may send frames of `MAX_FRAME_BYTES`,
 /// and its connection buffers a frame until it has all of it.
@@ -751,7 +762,16 @@ async fn run(
             .await;
         return Err("request before auth");
     };
-    if let Err(wait) = app.auth_limits.take(&prefix(ip), Instant::now()) {
+    let now = Instant::now();
+    let signed_in = app
+        .auth_site_limits
+        .charge(&site(ip), now)
+        .and_then(|site| {
+            app.auth_limits.take(&prefix(ip), now)?;
+            site.keep();
+            Ok(())
+        });
+    if let Err(wait) = signed_in {
         let e = ApiError::new(
             ErrorCode::RateLimited,
             format!("Slow down. Try again in {wait} seconds."),
