@@ -20,6 +20,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   that sent a message you had already read again under another id could
   make it appear twice once the app had reloaded. The app now remembers
   the last 4,096 messages it opened across reloads.
+- **A long chain of changes from one member can't stall the app.** When
+  a message names community changes your server doesn't have yet, the
+  app asks the sender for them. Each part of the sender's answer is now
+  checked once, rather than the whole chain again with every part, and a
+  message naming more than 500 changes past your server's is marked as
+  sent with an invalid community state rather than followed.
 
 ## [0.4.0] - 2026-12-16
 

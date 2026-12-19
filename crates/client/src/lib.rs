@@ -20,6 +20,7 @@ mod sealed;
 mod trust;
 
 pub use call::{ADD_WAIT_MS, COMMIT_WAIT_MS, FrameKey, LEFT_GRACE_MS, UPDATE_EVERY_MS};
+pub use catch_up::MAX_MEMBER_ENTRIES;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

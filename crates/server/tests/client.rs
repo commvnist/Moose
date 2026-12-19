@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use common::*;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, Message as Text, Notice, ThreadRef, Trust, rich,
+    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, ThreadRef, Trust,
+    rich,
 };
 use tokio::sync::mpsc;
 
@@ -7964,4 +7965,43 @@ async fn a_text_sent_again_under_another_id_after_a_reload_is_still_shown_once()
         .filter(|e| matches!(e, Event::Message(m) if m.text == "once"))
         .count();
     assert_eq!(shown, 0);
+}
+
+#[tokio::test]
+async fn a_head_too_far_past_the_servers_is_marked_without_asking_the_sender() {
+    let (_server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    // The owner's client holds a chain of renames longer than a sender's
+    // chain is followed for, which the server never took.
+    let server_head = owner_peer.engine.community().unwrap().head_sequence;
+    for i in 0..=MAX_MEMBER_ENTRIES {
+        let c = owner_peer.engine.community().unwrap().clone();
+        let rename = sign_entry(
+            &owner.identity,
+            c.head_sequence + 1,
+            Some(c.head_hash),
+            now_ms() / 1000,
+            Change::SetCommunity(pb::SetCommunity {
+                name: Some(format!("Friends {i}")),
+                ..Default::default()
+            }),
+        );
+        announce(&mut owner_peer, &rename);
+    }
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+    assert_eq!(head - server_head, MAX_MEMBER_ENTRIES + 1);
+
+    owner_peer.send(general, "far ahead").await;
+    let text = alongside(&mut owner_peer, bob_peer.text(general, "far ahead")).await;
+    let marked = Event::Notice(Notice::InvalidState {
+        channel: general,
+        id: text.id,
+    });
+    alongside(&mut owner_peer, bob_peer.until(|e| *e == marked)).await;
+    // Bob never asked the owner for the chain, nor replayed it.
+    assert_eq!(bob_peer.double.sent_control, 0);
+    assert_eq!(bob_peer.double.relays, 0);
+    assert_eq!(
+        bob_peer.engine.community().unwrap().head_sequence,
+        server_head
+    );
 }
