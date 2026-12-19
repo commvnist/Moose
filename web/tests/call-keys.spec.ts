@@ -110,6 +110,22 @@ test("a removal that lands while an older epoch's slots are being overwritten ke
   expect(ring.holding("me", key(4))).toEqual([2]);
 });
 
+test("after a commit that removes someone, the previous epoch's keys are overwritten a second later, not five", async () => {
+  // The removed device knows every member's previous key; senders move off
+  // it at once on a removal, so receivers keep it only for frames in flight.
+  const { ring, clock, schedule } = setUp();
+  await schedule.keys(epoch(1, { me: 1, a: 2, r: 3 }));
+  clock.advance(10_000);
+  await schedule.keys(epoch(2, { me: 4, a: 5 }, ["r"]));
+  clock.advance(10_000 + OWN_KEY_DELAY_MS - 1);
+  await schedule.idle();
+  expect(ring.holding("a", key(2))).toEqual([1]);
+  clock.advance(10_000 + OWN_KEY_DELAY_MS);
+  await schedule.idle();
+  expect(ring.holding("a", key(2))).toEqual([]);
+  expect(ring.holding("a", key(5))).toEqual([2]);
+});
+
 test("a device the log no longer entitles is neither heard nor able to hear this device until the group drops it", async () => {
   const { ring, clock, schedule } = setUp();
   await schedule.keys(epoch(1, { me: 1, a: 2, r: 3 }));

@@ -17,8 +17,14 @@ export const SLOTS = 16;
 /// A sender moves to a new epoch's key this long after a commit that
 /// removes no one, so receivers that apply it a moment later still hear it.
 export const OWN_KEY_DELAY_MS = 1_000;
-/// Receivers keep the previous epoch's keys this long after a commit.
+/// Receivers keep the previous epoch's keys this long after a commit that
+/// removes no one.
 export const OLD_KEYS_KEPT_MS = 5_000;
+/// And this long after a commit that removes someone: every sender moves
+/// to the new key at once then, so the old keys are needed only for frames
+/// already in flight, while the removed device, which knows them, could
+/// forge any remaining member's frames under them.
+export const OLD_KEYS_KEPT_AFTER_REMOVAL_MS = OWN_KEY_DELAY_MS;
 
 export interface EpochKeys {
   keys: { identity: string; device: string; keyIndex: number; key: string }[];
@@ -117,7 +123,7 @@ export class KeySchedule {
         if (event.removed.length > 0 || !previous.has(me)) await setOwn();
         else this.later(OWN_KEY_DELAY_MS, setOwn);
       }
-      this.later(OLD_KEYS_KEPT_MS, async () => {
+      this.later(event.removed.length > 0 ? OLD_KEYS_KEPT_AFTER_REMOVAL_MS : OLD_KEYS_KEPT_MS, async () => {
         if (this.epoch !== epoch) return;
         const me = this.me();
         for (const [device, k] of this.current) {

@@ -6,6 +6,13 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Security
+
+- **A removed device's old call keys stop working sooner.** After someone
+  is removed from a call, the previous keys of everyone still in it are
+  forgotten one second later instead of five, so the removed device can't
+  pass off sound or video as another member's in the meantime.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
