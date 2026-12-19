@@ -6,6 +6,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
 ### Added
 
 - **The desktop app stays in the tray.** On Windows, closing the window
@@ -198,6 +200,18 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   it. A hint under the field says whether a password will do as you type,
   and where a passkey is on offer the form says it is stronger still.
   Passwords chosen before still sign in.
+
+### Upgrade and operation notes
+
+- **No database changes.** This release adds no migrations, so pinning
+  0.4.0 again needs no restore.
+- **Update with the new `install.sh`.** Run the `--update` command in
+  [docs/self-hosting.md](docs/self-hosting.md#pinning-a-release) so the
+  server takes this release's `install.sh` and `compose.yaml`: they bring
+  the backups before each update, `--rollback`, and the log limits.
+- **Update the desktop and Android apps** for the tray, `comvoip://`
+  invite links and the icon's unread count; the web app updates with the
+  server.
 
 ## [0.4.0] - 2026-12-16
 
@@ -802,6 +816,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.5.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.0
 [0.4.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.4.0
 [0.3.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.3.0
 [0.2.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.2.0

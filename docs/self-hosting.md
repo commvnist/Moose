@@ -77,13 +77,13 @@ rebuild it yourself, and compare the server in your image with it.
 
 By default the server runs `ghcr.io/commvnist/comvoip:latest`, the newest
 build of `main`, and each update moves to it. Each release is also
-published under its version, such as `ghcr.io/commvnist/comvoip:v0.4.0`.
+published under its version, such as `ghcr.io/commvnist/comvoip:v0.5.0`.
 A release's image expects the `compose.yaml` of the same release, so pin
 both: `COMVOIP_IMAGE` names the image, and `COMVOIP_SOURCE` the release's
 `deploy` folder to take the stack's files from. To install a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.4.0/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.4.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.4.0/deploy sh -s chat.example.org
+curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/v0.5.0/deploy/install.sh | sudo COMVOIP_IMAGE=ghcr.io/commvnist/comvoip:v0.5.0 COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.5.0/deploy sh -s chat.example.org
 ```
 
 The installer keeps `COMVOIP_IMAGE` in `/opt/comvoip/.env`; it doesn't keep
@@ -93,7 +93,7 @@ already installed, or to move to a later release, set `COMVOIP_IMAGE` in
 `.env` already has), then update from that release:
 
 ```sh
-sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.4.0/deploy sh /opt/comvoip/install.sh --update
+sudo COMVOIP_SOURCE=https://raw.githubusercontent.com/commvnist/ComVOIP/v0.5.0/deploy sh /opt/comvoip/install.sh --update
 ```
 
 To follow `main` again, delete the `COMVOIP_IMAGE` line from `.env` and run
