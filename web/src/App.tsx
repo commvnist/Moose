@@ -1947,7 +1947,8 @@ function Chat({ screen }: { screen: Screen }) {
             backLabel="Channels"
             onSearch={() => setOpen({ dialog: "search" })}
             focus={focus?.channel === channel.id ? focus : null}
-            unread={screen.badges[channel.id]?.count ?? 0}
+            // The count is the channel's; a thread shows only some of it.
+            unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
             community={{
               pins: screen.pins[channel.id] ?? null,
               loaded: screen.loaded[channel.id] ?? [],
@@ -3659,7 +3660,9 @@ function Conversation({
   const scroll = useLogScroll(log, messages[0]?.message.id, messages.length + pending.length, mayEarlier ? earlier : null);
 
   // Where the messages not yet read start, marked "New" once known: counted
-  // back from the newest, as the unread count counts (others' messages).
+  // back from the newest over every message, replies in threads included,
+  // as the unread count counts (others' messages, not reactions or edits),
+  // then marked on the first of those this list shows.
   const [newFrom, setNewFrom] = useState<number | null>(null);
   // As it was when opened: the worker counts it read once it is shown.
   const [unreadAtOpen] = useState(unread);
@@ -3668,10 +3671,14 @@ function Conversation({
     if (opened.current || messages.length === 0) return;
     opened.current = true;
     let left = unreadAtOpen;
-    for (let i = messages.length - 1; i >= 0 && left > 0; i--) {
-      if (messages[i].message.sender === me) continue;
+    for (let i = all.length - 1; i >= 0 && left > 0; i--) {
+      const m = all[i];
+      if (m.sender === me || m.reaction || m.edit) continue;
       left -= 1;
-      if (left === 0) setNewFrom(messages[i].message.id);
+      if (left === 0) {
+        const from = m.id;
+        setNewFrom(messages.find((s) => s.message.id >= from)?.message.id ?? null);
+      }
     }
   }, [messages.length]);
   useLayoutEffect(() => {

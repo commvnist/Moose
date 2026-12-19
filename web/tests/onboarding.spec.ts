@@ -6597,4 +6597,31 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.keyboard.press("Escape");
     await expect(owner.getByRole("dialog", { name: "Keyboard shortcuts" })).toHaveCount(0);
   });
+
+  test("the New line counts replies in threads but marks only the first unread message shown", async () => {
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    await send(reader, "probe top 0");
+    await expect(general(owner).getByText("probe top 0", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await owner.getByRole("button", { name: "notes", exact: true }).click();
+    // Read while shown: general is not unread once Rosalind leaves it.
+    await expect(owner.getByRole("button", { name: "general", exact: true })).toBeVisible();
+    await send(reader, "probe top 1");
+    await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    await general(reader).locator(".message", { hasText: "probe top 0" }).getByRole("button", { name: "Reply in thread" }).click();
+    const reply = reader.getByRole("textbox", { name: "Reply in thread" });
+    await reply.fill("probe reply 1");
+    await reply.press("Enter");
+    await reply.fill("probe reply 2");
+    await reply.press("Enter");
+    await expect(reader.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    // Replies change no label Rosalind can see until general opens, and
+    // opening it fixes the count the New line starts from.
+    await owner.waitForTimeout(3000);
+    await owner.getByRole("button", { name: "general , unread", exact: true }).click();
+    await expect(general(owner).getByText("probe top 1", { exact: true })).toBeVisible({ timeout: 30_000 });
+    // Three unread (a message and two replies), of which the list shows one.
+    await expect
+      .poll(() => owner.evaluate(() => document.querySelector(".new-divider")?.nextElementSibling?.textContent ?? "NO DIVIDER"))
+      .toContain("probe top 1");
+  });
 });
