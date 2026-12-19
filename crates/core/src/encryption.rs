@@ -105,6 +105,7 @@ const EPOCH_KEY_LABEL: &str = "comvoip.v1 epoch-key";
 /// channel that shared its group.
 const CHANNEL_KEY_LABEL: &[u8] = b"comvoip.v1 channel-key";
 const ENVELOPE_CONTEXT: &[u8] = b"comvoip.v1 envelope";
+const KEY_COMMITMENT_LABEL: &[u8] = b"comvoip.v1 key-commitment";
 const KEYRING_LABEL: &[u8] = b"comvoip.v1 keyring";
 /// Largest envelope ciphertext: the server's message limit.
 pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
@@ -1137,6 +1138,7 @@ impl Device {
             names_key: self.names_key.map(|k| k.to_vec()).unwrap_or_default(),
             profile: self.profile.clone(),
             token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
+            key_commitment: key_commitment(key).to_vec(),
         };
         let mut sealed = pb::Sealed {
             body: Some(self.key.sign(Purpose::Message, body.encode_to_vec())),
@@ -1755,8 +1757,18 @@ impl Carried {
     /// key is vouched for by the signer of the first that opens), but only by
     /// a message stored at the epoch its envelope names
     /// (`in_its_epoch`): one a member sends later naming an old epoch
-    /// proves nothing.
-    fn opened_with(&mut self, epoch: u64, used: KeyUsed, signer: &PublicKey, in_its_epoch: bool) {
+    /// proves nothing. Only a message whose signed body commits to the key
+    /// (`committed`) confirms it: without that a member holding the right
+    /// key could seal another member's signed body again under a wrong
+    /// one. Others vouch as the signer's own would.
+    fn opened_with(
+        &mut self,
+        epoch: u64,
+        used: KeyUsed,
+        signer: &PublicKey,
+        in_its_epoch: bool,
+        committed: bool,
+    ) {
         if !in_its_epoch {
             return;
         }
@@ -1773,7 +1785,7 @@ impl Carried {
                 };
                 let held = self.keys.get(&epoch).map(Vec::as_slice).unwrap_or_default();
                 let full = held.len() >= MAX_HELD;
-                if from == *signer {
+                if from == *signer || !committed {
                     // Held unconfirmed: at most one such key per member, so
                     // keys one member vouches for never crowd out another's.
                     if full || held.iter().any(|h| h.vouched_by == [from]) {
@@ -1808,7 +1820,7 @@ impl Carried {
             if h.unchecked {
                 h.unchecked = false;
                 h.vouched_by = vec![*signer];
-            } else if !h.vouched_by.contains(signer) {
+            } else if committed && !h.vouched_by.contains(signer) {
                 h.vouched_by.clear();
             }
         }
@@ -2283,7 +2295,7 @@ impl Group {
     /// of, as history. A key a keyring offered is tried too, but is held
     /// only by [`Group::open_history`].
     pub fn open(&self, envelope: &[u8]) -> Result<Opened, EncryptionError> {
-        self.open_with(envelope).map(|(opened, _)| opened)
+        self.open_with(envelope).map(|(opened, _, _)| opened)
     }
 
     /// As [`Group::open`], for a message the server stored at channel
@@ -2292,28 +2304,31 @@ impl Group {
     /// names, the signature verifying, is held from then on (kept across
     /// a restart and passed on), and a held key is confirmed by such a
     /// message signed by someone other than who vouched for it
-    /// ([`HeldKey::vouched_by`]).
+    /// ([`HeldKey::vouched_by`]) whose signed body commits to that key
+    /// ([`key_commitment`]).
     pub fn open_history(
         &mut self,
         envelope: &[u8],
         stored_epoch: u64,
     ) -> Result<Opened, EncryptionError> {
-        let (opened, used) = self.open_with(envelope)?;
+        let (opened, used, committed) = self.open_with(envelope)?;
         if let Some(carried) = self.channels.get_mut(&opened.channel) {
             carried.opened_with(
                 opened.epoch,
                 used,
                 &opened.identity,
                 stored_epoch == opened.epoch,
+                committed,
             );
         }
         Ok(opened)
     }
 
-    /// The opened message, and which of its epoch's keys opened it.
-    fn open_with(&self, envelope: &[u8]) -> Result<(Opened, KeyUsed), EncryptionError> {
+    /// The opened message, which of its epoch's keys opened it, and
+    /// whether its signed body commits to that key ([`key_commitment`]).
+    fn open_with(&self, envelope: &[u8]) -> Result<(Opened, KeyUsed, bool), EncryptionError> {
         let id = envelope_hash(envelope);
-        let (envelope, channel, plaintext, used) = self.decrypt(envelope)?;
+        let (envelope, channel, plaintext, used, committed) = self.decrypt(envelope)?;
         let checked = verify_sealed_by(&plaintext, &self.senders)?;
         // The signature covers the group and epoch, so a member cannot
         // replay another's message into another group or epoch.
@@ -2335,7 +2350,7 @@ impl Group {
             profile: checked.profile,
             token_key: checked.token_key,
         };
-        Ok((opened, used))
+        Ok((opened, used, committed))
     }
 
     /// A stored message's plaintext, its `Sealed` exactly as sealed, for a
@@ -2349,10 +2364,16 @@ impl Group {
     /// it. With neither held nor candidate key for the epoch,
     /// [`EncryptionError::NoEpochKey`]; with keys that all fail,
     /// [`EncryptionError::BadMessage`].
+    /// An envelope's plaintext, the key of its epoch that opened it, and
+    /// whether the body inside commits to that key. A key that opens the
+    /// envelope while the body commits to another is passed over: the
+    /// cipher does not bind its key, so one ciphertext can be made to open
+    /// under two keys, and the signed commitment says which one is the
+    /// sender's.
     fn decrypt(
         &self,
         envelope: &[u8],
-    ) -> Result<(pb::Envelope, Id, Vec<u8>, KeyUsed), EncryptionError> {
+    ) -> Result<(pb::Envelope, Id, Vec<u8>, KeyUsed, bool), EncryptionError> {
         let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
         let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
             .map(u64::from_be_bytes)
@@ -2377,7 +2398,7 @@ impl Group {
         }
         let aad = envelope_aad(&envelope.group_id, envelope.epoch);
         let open = |key: &[u8; 32]| {
-            XChaCha20Poly1305::new(key.into())
+            let plaintext = XChaCha20Poly1305::new(key.into())
                 .decrypt(
                     XNonce::from_slice(&envelope.nonce),
                     Payload {
@@ -2385,20 +2406,25 @@ impl Group {
                         aad: &aad,
                     },
                 )
-                .ok()
+                .ok()?;
+            match committed_key(&plaintext) {
+                None => Some((plaintext, false)),
+                Some(c) if c == key_commitment(key) => Some((plaintext, true)),
+                Some(_) => None,
+            }
         };
         let opened = held
             .iter()
             .enumerate()
-            .find_map(|(i, h)| open(&h.key).map(|p| (p, KeyUsed::Held(i))))
+            .find_map(|(i, h)| open(&h.key).map(|(p, c)| (p, KeyUsed::Held(i), c)))
             .or_else(|| {
                 candidates
                     .iter()
                     .enumerate()
-                    .find_map(|(i, c)| open(&c.key).map(|p| (p, KeyUsed::Candidate(i))))
+                    .find_map(|(i, c)| open(&c.key).map(|(p, m)| (p, KeyUsed::Candidate(i), m)))
             });
-        let (plaintext, used) = opened.ok_or(EncryptionError::BadMessage)?;
-        Ok((envelope, channel, plaintext, used))
+        let (plaintext, used, committed) = opened.ok_or(EncryptionError::BadMessage)?;
+        Ok((envelope, channel, plaintext, used, committed))
     }
 }
 
@@ -2918,6 +2944,31 @@ fn channel_key(epoch_key: &[u8; 32], channel: Id) -> [u8; 32] {
     hk.expand(&info, &mut key)
         .expect("32 bytes is within HKDF-SHA-256's output");
     key
+}
+
+/// What a message's signed body carries to name the channel key it was
+/// sealed under: HKDF-Expand(key, "comvoip.v1 key-commitment", 32). It
+/// gives nothing of the key away.
+pub fn key_commitment(key: &[u8; 32]) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<Sha256>::from_prk(key).expect("a 32-byte key is a SHA-256 PRK");
+    let mut commitment = [0u8; 32];
+    hk.expand(KEY_COMMITMENT_LABEL, &mut commitment)
+        .expect("32 bytes is within HKDF-SHA-256's output");
+    commitment
+}
+
+/// The key commitment a `Sealed`'s body carries, read before its
+/// signature is checked (the caller checks it after): `None` for a body
+/// that carries none (sealed by 0.4.0 or earlier) or that doesn't
+/// decode, which the signature check then refuses; any value not 32
+/// bytes long commits to no key.
+fn committed_key(sealed: &[u8]) -> Option<[u8; 32]> {
+    let signed = pb::Sealed::decode(sealed).ok()?.body?;
+    let body = pb::SealedBody::decode(signed.body.as_slice()).ok()?;
+    if body.key_commitment.is_empty() {
+        return None;
+    }
+    Some(body.key_commitment.as_slice().try_into().unwrap_or([0; 32]))
 }
 
 /// The SHA-256 of an envelope's bytes as stored: what a thread's
