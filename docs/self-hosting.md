@@ -152,6 +152,46 @@ Pushes need outbound HTTPS from the server to the push services, which a
 default install has. The desktop app shows notifications only while it
 runs.
 
+## Calls on restricted networks
+
+Call media goes straight to your server: over UDP 7882, or over TCP 7881
+where UDP is blocked. A network that lets out only HTTPS (port 443),
+as some offices and hotels do, blocks both, and calls from it fail while
+text keeps working.
+
+LiveKit has a TURN server built in that can carry calls over more ports,
+off by default. To turn it on for UDP port 3478, which some networks
+allow when they block 7882, write `/opt/comvoip/compose.turn.yaml`:
+
+```yaml
+services:
+  livekit:
+    environment:
+      LIVEKIT_TURN_ENABLED: "true"
+      LIVEKIT_TURN_DOMAIN: ${COMVOIP_DOMAIN}
+      LIVEKIT_TURN_UDP_PORT: "3478"
+    ports:
+      - "3478:3478/udp"
+```
+
+then add this line to `/opt/comvoip/.env`, open UDP 3478 in any
+firewall in front of the machine, and run the update command:
+
+```sh
+COMPOSE_FILE=compose.yaml:compose.turn.yaml
+```
+
+Updates replace `compose.yaml`, `Caddyfile` and `livekit.yaml`, but not
+this file or `.env`, so the setting stays. Clients reach TURN at your
+domain, so its DNS record must point at this machine, not at a proxy. To
+turn it off, delete the `COMPOSE_FILE` line and run the update command.
+
+TURN over TLS on port 443, which gets calls through networks that allow
+only HTTPS, isn't available in this stack: Caddy holds port 443, and
+sharing it with TURN needs routing by TLS server name (a Caddy built with
+the layer4 module, and a `turn.` name of its own), or a second public
+address for TURN.
+
 ## Calls for other servers
 
 A conversation's call can run on the call service of one of its members'

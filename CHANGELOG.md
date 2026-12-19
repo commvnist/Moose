@@ -19,6 +19,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Unread count on the desktop app's icon.** The app can show how many
   conversations are unread on its icon (macOS and Linux docks) and in its
   tray tooltip (Windows).
+- **Calls over TURN, opt in.** The self-hosting guide says how to turn on
+  LiveKit's built-in TURN server on UDP port 3478, for networks that block
+  the usual call ports, in a way updates keep.
 - **A private way to report vulnerabilities.** `SECURITY.md` says how to
   report one privately through GitHub, and what happens next.
 - **Updates back up first, and can be undone.** `install.sh --update` now
