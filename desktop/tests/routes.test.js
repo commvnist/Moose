@@ -3,7 +3,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isAppOrigin, linkToOpen, mayNavigate } from "../src/setup/routes.js";
+import { isAppOrigin, linkFromAppLink, linkToOpen, mayNavigate } from "../src/setup/routes.js";
 
 const SETUP = new URL("comvoip://setup/index.html");
 const HOME = new URL("https://chat.example/");
@@ -46,4 +46,24 @@ test("an app page moves to links, not to other sites", () => {
   assert.ok(!mayNavigate(new URL("https://chat.example/v1/x"), new URL("https://chat.example/")));
   assert.ok(mayNavigate(SETUP, new URL("https://chat.example/invite#code")));
   assert.ok(!mayNavigate(SETUP, new URL("https://chat.example/")));
+});
+
+test("a comvoip:// link opens only the invite or setup link it stands for", () => {
+  assert.equal(linkFromAppLink("comvoip://chat.example/invite#AbC")?.href, "https://chat.example/invite#AbC");
+  assert.equal(linkFromAppLink("comvoip://Chat.Example:8443/claim#tok")?.href, "https://chat.example:8443/claim#tok");
+  for (const text of [
+    "comvoip://chat.example/",
+    "comvoip://chat.example/invite",
+    "comvoip://chat.example/join#code",
+    "comvoip://chat.example/invite?x=1#AbC",
+    "comvoip://user:pw@chat.example/invite#AbC",
+    "comvoip://evil.example%2fchat.example/invite#AbC",
+    "comvoip:invite#AbC",
+    "comvoip:///invite#AbC",
+    "https://chat.example/invite#AbC",
+    "--inspect=9229",
+    "",
+  ]) {
+    assert.equal(linkFromAppLink(text), null, text);
+  }
 });
