@@ -1429,6 +1429,25 @@ test.describe.serial("a community from its setup link", () => {
     await expect(log(owner).getByText("hello from another server")).toBeVisible({ timeout: 30_000 });
     await expect.poll(() => serverListVersion("ada")).toBe(2);
 
+    // A notification for Go club, clicked while Ada's app was closed, opens
+    // Go club rather than the community at her home, however long the app
+    // takes to show its first screen (as on a locked device, until it is
+    // unlocked).
+    let engineMayLoad = () => {};
+    const held = new Promise<void>((go) => (engineMayLoad = go));
+    await owner.context().route(ENGINE_WORKER, async (route) => {
+      await held;
+      await route.continue();
+    });
+    const tab = await owner.context().newPage();
+    await tab.clock.install();
+    await tab.goto(`${ORIGIN}/?open=${encodeURIComponent(`${DOMAIN_B}:${PORT_B}`)}&c=0`);
+    await tab.clock.fastForward(20_000);
+    engineMayLoad();
+    await expect(tab.getByRole("heading", { name: "Go club" })).toBeVisible({ timeout: 30_000 });
+    await owner.context().unroute(ENGINE_WORKER);
+    await tab.close();
+
     // Leaving takes Go club off the list, here and in the saved copy, and
     // the messages this browser kept of it go.
     const goClub = `${DOMAIN_B}:${PORT_B}`;
@@ -5576,14 +5595,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
         }),
     );
     away = [];
-    // Opened from Home by a notification naming Locksmiths: Locksmiths
-    // opens, however long the unlock took.
-    await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
-    await expect(page.getByRole("heading", { name: "Locksmiths" })).toHaveCount(0);
-    await page.clock.install();
-    await page.goto(`${origin}/?open=${domain}&c=0`);
-    await expect(page.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
-    await page.clock.fastForward(20_000);
+    await page.reload();
     await page.getByLabel("Your PIN").fill("482913");
     await page.getByRole("button", { name: "Unlock" }).click();
     await expect(page.getByRole("heading", { name: "Locksmiths" })).toBeVisible({ timeout: 30_000 });
