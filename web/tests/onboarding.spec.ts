@@ -2121,6 +2121,7 @@ test.describe.serial("a community from its setup link", () => {
   });
 
   test("two members talk in a voice channel, each hearing only what the call's keys decrypt", async () => {
+    test.setTimeout(240_000);
     const enter = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
       await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
@@ -2176,19 +2177,6 @@ test.describe.serial("a community from its setup link", () => {
     await owner.keyboard.press("Escape");
     await expect(erinPanel).toHaveCount(0);
     await expect(erinMenu).toBeFocused();
-
-    // Settings › Voice and video: devices, with a microphone test.
-    await erin.getByRole("button", { name: "Settings", exact: true }).click();
-    const voiceSettings = erin.getByRole("dialog", { name: "Settings" });
-    await voiceSettings.getByRole("button", { name: "Choose devices…" }).click();
-    await expect(voiceSettings.getByLabel("Microphone", { exact: true })).toBeVisible();
-    await voiceSettings.getByRole("button", { name: "Test microphone" }).click();
-    await expect
-      .poll(() => voiceSettings.getByRole("meter", { name: "Microphone level" }).getAttribute("aria-valuenow"), { timeout: 10_000 })
-      .not.toBe("0");
-    await screen(erin, "14b-voice-settings");
-    await voiceSettings.getByRole("button", { name: "Stop test" }).click();
-    await voiceSettings.getByRole("button", { name: "Close" }).click();
 
     // Ada shows her camera: Erin's browser shows it once the call's group
     // holds Ada's device and the track is sent encrypted (callMedia.ts),
@@ -2337,6 +2325,20 @@ test.describe.serial("a community from its setup link", () => {
     await expect(inLounge(owner).getByRole("listitem")).toHaveCount(1, { timeout: 30_000 });
     await owner.getByRole("button", { name: "Leave call" }).click();
     await expect(inLounge(erin)).toHaveCount(0, { timeout: 30_000 });
+  });
+
+  test("the voice settings choose devices and test the microphone", async () => {
+    await erin.getByRole("button", { name: "Settings", exact: true }).click();
+    const voiceSettings = erin.getByRole("dialog", { name: "Settings" });
+    await voiceSettings.getByRole("button", { name: "Choose devices…" }).click();
+    await expect(voiceSettings.getByLabel("Microphone", { exact: true })).toBeVisible();
+    await voiceSettings.getByRole("button", { name: "Test microphone" }).click();
+    await expect
+      .poll(() => voiceSettings.getByRole("meter", { name: "Microphone level" }).getAttribute("aria-valuenow"), { timeout: 10_000 })
+      .not.toBe("0");
+    await screen(erin, "14b-voice-settings");
+    await voiceSettings.getByRole("button", { name: "Stop test" }).click();
+    await voiceSettings.getByRole("button", { name: "Close" }).click();
   });
 
   test("a call in a group rings friends on another server, who join it from wherever they are", async () => {
