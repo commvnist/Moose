@@ -357,9 +357,9 @@ function releaseMuteKey() {
   muteKey = null;
 }
 
-/// The number on the app's icon: unread conversations, as the page counts
-/// them. Windows has no count on its taskbar icon; the tray's tooltip
-/// says it there.
+/// The number on the app's icon: unread mentions and conversation messages,
+/// as the page counts them. Windows has no count on its taskbar icon; the
+/// tray's tooltip says it there.
 ipcMain.handle("comvoip:badge", (event, /** @type {unknown} */ count) => {
   const origin = event.senderFrame?.origin;
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
