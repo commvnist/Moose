@@ -18,6 +18,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   longer pull you down: a "Jump to present" bar counts them. Opening a
   channel with unread messages marks where they start with a "New" line,
   and Esc takes you back to the newest.
+- **Drafts stay with their channel.** A message you haven't sent stays in
+  its channel, thread or conversation while you look at another, and is
+  there when you come back. Drafts are kept only in the open tab, never
+  written to the device.
 
 ### Security
 

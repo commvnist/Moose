@@ -6558,4 +6558,20 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await expect(general(owner).getByText("anyone still reading?")).toBeInViewport();
     await expect(jump).toHaveCount(0);
   });
+
+  test("a draft stays with its channel", async () => {
+    await owner.getByRole("button", { name: "Create channel", exact: true }).click();
+    await owner.getByLabel("Channel name").fill("notes");
+    await owner.getByRole("button", { name: "Create channel" }).last().click();
+    const notes = owner.getByRole("button", { name: "notes", exact: true });
+    await expect(notes).toBeVisible({ timeout: 30_000 });
+
+    await box(owner).fill("half a thought about @Max");
+    await notes.click();
+    const notesBox = owner.getByRole("textbox", { name: "Message #notes" });
+    await expect(notesBox).toHaveValue("");
+    await notesBox.fill("for the notes channel");
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+    await expect(box(owner)).toHaveValue("half a thought about @Max");
+  });
 });

@@ -16,6 +16,7 @@ import {
 import { Calls, canShareScreens, type CallState } from "./call";
 import { desktop } from "./desktop";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { draftKey, keepDraft, keptDraft } from "./drafts";
 import { useLogScroll } from "./logScroll";
 import { passwordProblem } from "./password";
 import { PasswordHint } from "./PasswordHint";
@@ -3619,6 +3620,15 @@ function Conversation({
     [members, roles, me, conversation, channel.canMentionEveryone],
   );
   const mentions = useMentions(draft, setDraft, options);
+  // The draft stays with its channel or thread while another is shown.
+  const keptAt = draftKey(where, channel.id, rootId);
+  useLayoutEffect(() => {
+    const kept = keptDraft(keptAt);
+    if (kept) setDraft(mentions.restore(kept));
+  }, []);
+  useEffect(() => {
+    if (!editing) keepDraft(keptAt, draft ? mentions.sent(draft) : "");
+  }, [keptAt, draft, editing]);
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
   const nameOf = useCallback((identity: string) => label(members.get(identity)), [members]);
 
