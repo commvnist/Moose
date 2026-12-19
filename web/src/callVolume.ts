@@ -38,7 +38,10 @@ export function setPersonVolume(identity: string, change: Partial<PersonVolume>)
   if (!IDENTITY.test(identity)) return;
   const next = { ...personVolume(identity), ...change };
   next.volume = Math.min(MAX_VOLUME, Math.max(0, next.volume));
-  store.set({ [identity]: next });
+  // Moved to the end, so the people whose choices changed longest ago
+  // are the ones dropped past KEPT.
+  const { [identity]: _, ...others } = store.get();
+  store.replace({ ...others, [identity]: next });
 }
 
 export const usePersonVolumes = store.use;

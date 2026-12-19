@@ -6,6 +6,8 @@ import { useSyncExternalStore } from "react";
 export interface LocalSettings<T> {
   get(): T;
   set(change: Partial<T>): void;
+  /// Stores `value` whole, in place of what was there.
+  replace(value: T): void;
   /// The current settings, for a React component: it renders again on a
   /// change, from this tab or another.
   use(): T;
@@ -43,17 +45,19 @@ export function localSettings<T>(key: string, parse: (saved: unknown) => T): Loc
     };
   };
   const get = () => value;
+  const replace = (next: T) => {
+    value = next;
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // Kept for this page only.
+    }
+    for (const listener of listeners) listener();
+  };
   return {
     get,
-    set(change) {
-      value = { ...value, ...change };
-      try {
-        localStorage.setItem(key, JSON.stringify(value));
-      } catch {
-        // Kept for this page only.
-      }
-      for (const listener of listeners) listener();
-    },
+    set: (change) => replace({ ...value, ...change }),
+    replace,
     use: () => useSyncExternalStore(subscribe, get),
     subscribe,
   };

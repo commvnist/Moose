@@ -19,7 +19,7 @@ import type {
 } from "livekit-client";
 import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
-import { REJOIN_DELAYS_MS, rejoins, waitToRejoin } from "./callReconnect";
+import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, rejoins, STEADY_MS, waitToRejoin } from "./callReconnect";
 import { onPersonVolumes, personVolume, Playback } from "./callVolume";
 import type { Client } from "./client";
 import { LevelMeter } from "./micLevel";
@@ -291,6 +291,11 @@ interface Live {
   mutedBeforeDeafen: boolean | null;
   /// Set while this call is an automatic rejoin not yet connected.
   rejoin: Rejoin | null;
+  /// Automatic rejoins since the call last stayed connected for
+  /// STEADY_MS, so one that connects and drops again and again still
+  /// runs out of tries.
+  tries: number;
+  steadyTimer: ReturnType<typeof setTimeout> | null;
   noticeTimer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -387,7 +392,9 @@ export class Calls {
   async join(where: string, channel: number, title: string, rights: CallRights, rejoin: Rejoin | null = null) {
     const { canSpeak, canVideo, canShareScreen } = rights;
     const attempt = ++this.joins;
-    await this.end(null);
+    // A rejoin keeps showing the dropped call until the new one is made,
+    // so the call bar stays and no leave or join sound plays.
+    await this.end(null, false, !rejoin);
     this.error = null;
     let lk: LiveKit;
     try {
@@ -449,13 +456,20 @@ export class Calls {
       releaseTimer: null,
       mutedBeforeDeafen: rejoin?.mutedBeforeDeafen ?? null,
       rejoin,
+      tries: rejoin?.attempt ?? 0,
+      steadyTimer: null,
       noticeTimer: null,
     };
     this.live = live;
     this.changed();
     if (rejoin) {
-      await waitToRejoin(REJOIN_DELAYS_MS[rejoin.attempt - 1]);
+      const online = await waitToRejoin(REJOIN_DELAYS_MS[rejoin.attempt - 1]);
       if (this.live !== live) return;
+      if (!online) {
+        const minutes = OFFLINE_LIMIT_MS / 60_000;
+        await this.end(`The call ended: this device was offline for ${minutes} minutes. Join again when you're back online.`);
+        return;
+      }
     }
     try {
       await this.client.request({ op: "joinCall", where, channel });
@@ -478,7 +492,7 @@ export class Calls {
   private async dropped(live: Live, message: string) {
     // LiveKit's Disconnected and a failed connect can both report one drop.
     if (this.live !== live) return;
-    const attempt = (live.rejoin?.attempt ?? 0) + 1;
+    const attempt = live.tries + 1;
     if (attempt > REJOIN_DELAYS_MS.length) {
       await this.end(`${message} Rejoining didn't work; join again when you're back online.`);
       return;
@@ -506,7 +520,10 @@ export class Calls {
   async leave() {
     // A join still waiting on LiveKit doesn't go on.
     this.joins += 1;
-    await this.end(null);
+    // Between a rejoin ending the dropped call and making the new one,
+    // nothing is live, but the dropped call is still shown.
+    if (this.live) await this.end(null);
+    else this.changed();
   }
 
   async setMuted(muted: boolean) {
@@ -707,8 +724,9 @@ export class Calls {
   }
 
   /// Ends the call here. The engine leaves its call too, unless it was the
-  /// engine that left (`byEngine`).
-  private async end(message: string | null, byEngine = false) {
+  /// engine that left (`byEngine`). Unless `shown` is false, the app is
+  /// told that no call is under way.
+  private async end(message: string | null, byEngine = false, shown = true) {
     const live = this.live;
     if (!live) return;
     this.live = null;
@@ -722,12 +740,13 @@ export class Calls {
     if (live.meterTimer) clearInterval(live.meterTimer);
     if (live.releaseTimer) clearTimeout(live.releaseTimer);
     if (live.noticeTimer) clearTimeout(live.noticeTimer);
+    if (live.steadyTimer) clearTimeout(live.steadyTimer);
     for (const { playback } of live.meters.values()) playback.stop();
     for (const { element } of live.screenSounds.values()) element.remove();
     this.stopOwnLevel(live);
     await live.room?.disconnect().catch(() => {});
     await live.context?.close().catch(() => {});
-    this.changed();
+    if (shown) this.changed();
   }
 
   private async event(where: string, event: CallEvent) {
@@ -852,6 +871,7 @@ export class Calls {
       live.rejoin = null;
       live.state.rejoin = null;
       this.notice(live, "Reconnected.");
+      live.steadyTimer = setTimeout(() => (live.tries = 0), STEADY_MS);
     }
     await live.keys.connected();
     report();
