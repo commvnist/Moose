@@ -8,17 +8,18 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ### Added
 
-- **The desktop app stays in the tray.** On Windows and Linux, closing
-  the window keeps the app running in the tray, so calls go on and
-  notifications still come; the tray opens the app, mutes or unmutes, and
-  quits. File › Keep Running in the Tray When Closed turns it off, and
-  File › Open at Login starts the app in the tray when you log in.
+- **The desktop app stays in the tray.** On Windows, closing the window
+  keeps the app running in the tray, so calls go on and notifications
+  still come; the tray opens the app, mutes or unmutes, and quits.
+  File › Keep Running in the Tray When Closed turns it off (and, on Linux,
+  where it starts off, on), and File › Open at Login starts the app in
+  the tray when you log in.
 - **Invite links open the apps.** Links of the form
   `comvoip://chat.example/invite#…` open the desktop or Android app at
-  that invite; over a call, the desktop app asks first.
-- **Unread count on the desktop app's icon.** The app can show how many
-  conversations are unread on its icon (macOS and Linux docks) and in its
-  tray tooltip (Windows).
+  that invite; over a call, the apps ask first.
+- **Unread count on the desktop app's icon.** The app shows how many
+  mentions and conversation messages are unread on its icon (macOS and
+  Linux docks) and in its tray tooltip (Windows).
 - **Calls over TURN, opt in.** The self-hosting guide says how to turn on
   LiveKit's built-in TURN server on UDP port 3478, for networks that block
   the usual call ports, in a way updates keep.
@@ -29,11 +30,15 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   image it replaces in `/opt/comvoip/backups` before changing anything
   (the three newest are kept), and stops with nothing changed if it can't.
   `install.sh --rollback` goes back to the image that ran before and
-  prints how to restore the database and files too.
+  prints how to restore the database and files too; `--rollback <backup>`
+  goes back to a backup you name. Updates still take
+  their files from `main` and the newest server image without checking a
+  signature; the self-hosting guide says so, and how to pin a release.
 - **Calls reconnect by themselves.** The call bar says "Reconnecting…"
   while the connection comes back, and a call that drops is joined again
   on its own (up to five tries over about half a minute, at once when the
-  network returns), keeping you muted or deafened as you were.
+  network returns), keeping you muted or deafened as you were. After two
+  minutes offline the call ends and says so.
 - **Your own volume for each person.** Click a name in a call to set how
   loud they play for you, from silent to 200%, or mute them for you alone.
   The choice is kept on your device.
@@ -67,19 +72,17 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 - **Opening a channel's history is faster.** Each sender's device
   certificate is checked once rather than with every message, which
-  halves the time to open a page of history from the same few people.
+  halves the time the app spends decrypting and checking messages from
+  the same few people (1,000 messages from one sender: about 55 ms
+  rather than 120 ms).
 - The Android app is built with Capacitor 9.2.0 (from 9.1.1), whose
   command line no longer uses a version of `tar` with known advisories.
-- **Smaller download.** The app's engine downloads about a sixth smaller
-  (1.46 MB compressed instead of 1.75 MB), so the app opens sooner on a
+- **Smaller download.** The app's engine downloads almost a third smaller
+  (1.21 MB compressed instead of 1.75 MB), so the app opens sooner on a
   slow connection; its cryptography runs as fast as before.
 - **Quicker saves.** Saving the app's encrypted state after each change
   spends a fraction of the time it did turning it into text (about 15 ms
   instead of 110 ms per megabyte).
-
-  halves the time the app spends decrypting and checking messages from
-  the same few people (1,000 messages from one sender: about 55 ms
-  rather than 120 ms).
 
 ### Fixed
 
@@ -87,10 +90,10 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   restart or a network change, up to 256 devices sharing one address (an
   office, school or carrier network) sign in again at once, instead of 20
   and then one every 6 seconds.
-- **Clearer "try again" answers.** Rate-limited answers carry
-  `Retry-After`, a request body the server can't read gets the usual error
-  (code, message and reference) instead of parser text, and the app waits
-  as long as the server asks before reconnecting.
+- **Clearer "try again" answers.** A rate-limited answer that says how
+  long to wait carries `Retry-After`, a request body the server can't read
+  gets the usual error (code, message and reference) instead of parser
+  text, and the app waits as long as the server asks before reconnecting.
 - **A wrong key from one member no longer hides history from a new
   member.** When you join a channel, the older messages' keys come from
   members who already hold them. A member could answer first with wrong
@@ -154,11 +157,6 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **More room on phones.** On narrow screens the setup offers above a
   channel are compact and show one at a time.
 
-- **Clearer "try again" answers.** A rate-limited answer that says how
-  long to wait carries `Retry-After`, a request body the server can't read
-  gets the usual error (code, message and reference) instead of parser
-  text, and the app waits as long as the server asks before reconnecting.
-
 ### Security
 
 - **Rate limits stay quick under a flood.** A flood of requests from
@@ -179,7 +177,7 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Stronger new passwords.** A new password, at sign-up or when changing
   keys, needs at least 12 characters and can't be one of the 10,000 most
   common passwords (digits or symbols added at the end included) or hold
-  your name, since the server that keeps your account could try guessing
+  your name (a name of three letters only as a word of its own), since the server that keeps your account could try guessing
   it. A hint under the field says whether a password will do as you type,
   and where a passkey is on offer the form says it is stronger still.
   Passwords chosen before still sign in.

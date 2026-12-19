@@ -10,8 +10,11 @@ cleanup() {
     for stack in none away stack; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
+    # Also when a test left .env without a setting compose.yaml requires.
+    docker compose -p comvoip down -v >/dev/null 2>&1 || true
     docker rm -f comvoip-dns-check comvoip-port-check comvoip-test-port >/dev/null 2>&1 || true
     docker images -q comvoip-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
+    docker rmi comvoip:test-next >/dev/null 2>&1 || true
     sed -i "/ $DOMAIN\$/d; / away.comvoip.test\$/d" /etc/hosts
     rm -rf "$WORK"
 }
@@ -173,7 +176,14 @@ check "a given call address replaces the kept one" "grep -qx 'COMVOIP_PUBLIC_IP=
 check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev/null"
 
 # Each update first backs up the database, members' files and the image
-# it replaces; --rollback runs that image again.
+# it replaces; --rollback runs that image again. The updates above ran the
+# same image again, so their backups keep none.
+check "an update to the image running keeps no image to go back to" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ ! -e \"\$b/image\" ]"
+# An update to another image (the test image, relabelled).
+printf 'FROM %s\nLABEL comvoip.test=next\n' "$IMAGE" | docker build --quiet -t comvoip:test-next - >/dev/null
+sed -i 's/^COMVOIP_IMAGE=.*/COMVOIP_IMAGE=comvoip:test-next/' "$WORK/stack/.env"
+sleep 1 # a backup's name is its second
+COMVOIP_IMAGE=comvoip:test-next COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out6b" 2>&1 || { cat "$WORK/out6b"; exit 1; }
 check "an update backs up the database and the image first" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ -f \"\$b/media.tar\" ] && [ -s \"\$b/image\" ]"
 check "the stack's files stay readable to its containers" "[ \"\$(stat -c %a '$WORK/stack/Caddyfile' '$WORK/stack/livekit.yaml' '$WORK/stack/compose.yaml' | sort -u)\" = 644 ]"
 check "backups are readable only by root" "[ \"\$(stat -c %a '$WORK/stack/backups')\" = 700 ]"
@@ -183,4 +193,19 @@ COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback > "$WORK/out7" 
 check "rollback pins the image the update replaced" "grep -qx 'COMVOIP_IMAGE=$before' '$WORK/stack/.env'"
 check "rollback says how to restore the database" "grep -q 'pg_restore' '$WORK/out7'"
 check "healthz after rollback" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+
+# A backup whose image doesn't start (as an earlier image may not on the
+# updated database): the restore commands are printed all the same.
+broken="$WORK/stack/backups/29991231T000000Z"
+cp -a "$(ls -d "$WORK/stack/backups"/*Z | tail -n 1)" "$broken"
+echo comvoip-missing.invalid/comvoip:none > "$broken/image"
+if COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback nosuch > "$WORK/out7b" 2>&1; then
+    echo "FAIL a rollback to a backup that isn't there reported success"; exit 1
+fi
+check "a rollback to a backup that isn't there is refused" "grep -q 'no backup nosuch' '$WORK/out7b'"
+# (Compose takes COMVOIP_IMAGE from the environment over .env.)
+if env -u COMVOIP_IMAGE COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --rollback 29991231T000000Z > "$WORK/out8" 2>&1; then
+    echo "FAIL a rollback to an image that can't start reported success"; exit 1
+fi
+check "a failed rollback still says how to restore the database" "grep -q \"didn't start\" '$WORK/out8' && grep -q 'pg_restore' '$WORK/out8'"
 echo "install test passed"

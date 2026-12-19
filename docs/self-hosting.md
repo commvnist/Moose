@@ -34,8 +34,9 @@ or run the `curl … | sudo sh -s -- --update` form of the command above.
 Before it changes anything, an update backs up the server to
 `/opt/comvoip/backups/<time>`: the database (`postgres.dump`, from
 `pg_dump`), members' files (`media.tar`), `compose.yaml`, `Caddyfile`,
-`livekit.yaml`, `.env`, and which server image was running (`image`). The
-three newest backups are kept. If the database can't be dumped, or the disk
+`livekit.yaml`, `.env`, and which server image was running (`image`; not
+kept when the update brings that same image again). The three newest
+backups are kept. If the database can't be dumped, or the disk
 hasn't room for the files and 1 GB more, the update stops with nothing
 changed.
 
@@ -45,13 +46,24 @@ If the updated server doesn't start, or misbehaves, go back:
 sudo sh /opt/comvoip/install.sh --rollback
 ```
 
-This puts back the newest backup's `compose.yaml`, `Caddyfile` and
-`livekit.yaml`, pins `COMVOIP_IMAGE` in `.env` to the image that ran before
-(updates then keep it, until you delete that line), and starts the server.
+This puts back the `compose.yaml`, `Caddyfile` and `livekit.yaml` of the
+newest backup that holds an image, pins `COMVOIP_IMAGE` in `.env` to the
+image that ran before (updates then keep it, until you delete that line),
+and starts the server. To go back to another backup, name it:
+`install.sh --rollback 20261219T101500Z`.
 It leaves the database as the update left it, since restoring it loses
-everything written since the backup. If the earlier version doesn't run
-on the updated database, it prints the commands that restore the
-database and files from the backup too.
+everything written since the backup. Before starting the server, it
+prints the commands that restore the database and files from the backup
+too, for when the earlier version doesn't run on the updated database.
+
+Not yet: an update checks no signature. It runs, as root, the
+`install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
+`main` when it runs, and the images their tags name then:
+`ghcr.io/commvnist/comvoip:latest` (the newest build of `main`) and the
+Postgres, Valkey and Caddy images by their tags. The server image isn't
+among the files a release signs (its digest isn't in `SHA256SUMS`), so
+[releases.md](releases.md) can check the server binary inside it, but not
+the image. To choose what runs, pin a release (see "Pinning a release").
 
 ## Checking what you run
 
@@ -182,9 +194,11 @@ COMPOSE_FILE=compose.yaml:compose.turn.yaml
 ```
 
 Updates replace `compose.yaml`, `Caddyfile` and `livekit.yaml`, but not
-this file or `.env`, so the setting stays. Clients reach TURN at your
-domain, so its DNS record must point at this machine, not at a proxy. To
-turn it off, delete the `COMPOSE_FILE` line and run the update command.
+this file or `.env`, so the setting stays. Once it runs,
+`sudo ss -ulpn | grep 3478` on the machine shows LiveKit listening there.
+Clients reach TURN at your domain, so its DNS record must point at this
+machine, not at a proxy. To turn it off, delete the `COMPOSE_FILE` line
+and run the update command.
 
 TURN over TLS on port 443, which gets calls through networks that allow
 only HTTPS, isn't available in this stack: Caddy holds port 443, and

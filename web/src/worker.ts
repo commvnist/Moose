@@ -856,9 +856,6 @@ function push() {
   wantProfiles(c?.screen.view ?? null);
   const servers = tabs();
   const home = homeScreen();
-  setBadge(
-    servers.reduce((n, s) => n + s.mentions, 0) + (home?.conversations.reduce((n, t) => n + t.count, 0) ?? 0),
-  );
   postMessage({
     type: "screen",
     screen: {
@@ -2430,7 +2427,6 @@ let viewing: { place: string | null; channel: number | null; visible: boolean } 
 /// Read marks moved since they were last saved: saved a little later, so
 /// a busy channel shown doesn't save the account at every message.
 let readTimer: ReturnType<typeof setTimeout> | null = null;
-let appBadge = -1;
 
 function readSoon() {
   readTimer ??= setTimeout(() => {
@@ -2650,15 +2646,6 @@ function wakeAll() {
     if (c.screen.view?.member) void wake(c.host, c, false);
     for (const s of c.spaces.values()) if (s.screen.view?.member) void wake(s.key, s, true);
   }
-}
-
-/// The app icon's badge, where the platform has one: unread mentions and
-/// unread messages of conversations.
-function setBadge(count: number) {
-  if (count === appBadge || !("setAppBadge" in navigator)) return;
-  appBadge = count;
-  const n = navigator as Navigator & { setAppBadge(n?: number): Promise<void>; clearAppBadge(): Promise<void> };
-  void (count > 0 ? n.setAppBadge(count) : n.clearAppBadge()).catch(() => {});
 }
 
 // -- Files ----------------------------------------------------------------------

@@ -102,6 +102,15 @@ test.describe.serial("the desktop app", () => {
     owner = await launch(ownerHome);
     const { page } = owner;
     await expect(page.getByRole("heading", { name: "Welcome to ComVOIP" })).toBeVisible();
+    // Closing keeps the app in the tray on Windows from the start; on Linux
+    // only once the person turns it on, as some desktops show no tray.
+    const keptInTray = await owner.app.evaluate(
+      ({ Menu }) =>
+        Menu.getApplicationMenu()
+          ?.items.find((i) => i.label === "File")
+          ?.submenu?.items.find((i) => i.label === "Keep Running in the Tray When Closed")?.checked,
+    );
+    expect(keptInTray).toBe(process.platform === "darwin" ? undefined : process.platform === "win32");
     await page.getByLabel("Invite or setup link").fill("chat.example");
     await page.getByRole("button", { name: "Continue" }).click();
     await expect(page.getByRole("alert")).toContainText("isn't an invite or setup link");
@@ -203,6 +212,27 @@ test.describe.serial("the desktop app", () => {
     await send(page, "hello from the desktop");
     await expect(log(owner.page).getByText("hello from the desktop")).toBeVisible({ timeout: 60_000 });
     await expect(log(page).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
+  });
+
+  test("a mention that arrives while the app isn't looked at is counted on its icon until read", async () => {
+    // Not looked at, as when its window is behind another.
+    await erin.page.evaluate(() => {
+      document.hasFocus = () => false;
+      window.dispatchEvent(new Event("blur"));
+    });
+    const box = owner.page.getByRole("textbox", { name: "Message #general" });
+    await box.pressSequentially("@er");
+    await box.press("Enter");
+    await box.pressSequentially("chapter two is up");
+    await box.press("Enter");
+    const badge = () => erin.app.evaluate(({ app }) => app.getBadgeCount());
+    await expect.poll(badge, { timeout: 30_000 }).toBe(1);
+    // Looked at again: read, and the count goes.
+    await erin.page.evaluate(() => {
+      document.hasFocus = () => true;
+      window.dispatchEvent(new Event("focus"));
+    });
+    await expect.poll(badge, { timeout: 30_000 }).toBe(0);
   });
 
   test("a file sent in a message is saved where the person picks in the save dialog", async () => {

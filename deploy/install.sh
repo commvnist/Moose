@@ -3,12 +3,13 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/commvnist/ComVOIP/main/deploy/install.sh | sudo sh -s chat.example.org
 #   sudo sh /opt/comvoip/install.sh --update
-#   sudo sh /opt/comvoip/install.sh --rollback
+#   sudo sh /opt/comvoip/install.sh --rollback [<backup>]
 #
 # An update first backs up the database, members' files, the stack's files
 # and the server image running now, in /opt/comvoip/backups (the newest
 # three are kept); --rollback runs that image again and says how to restore
-# the rest.
+# the rest. An update that brings the image already running keeps no image
+# in its backup, so --rollback goes back past it.
 #
 # Needs Docker with Compose, DNS for the domain pointing at this machine,
 # and ports 80, 443, 7881 and UDP 7882 free here and open to the internet.
@@ -60,6 +61,7 @@ ensure_env() {
     if [ -n "${COMVOIP_PUBLIC_IP:-}" ] || [ -z "$ip" ]; then
         ip="$(public_ip "$1")" || exit 1
     fi
+    env_umask="$(umask)"
     umask 077
     touch "$DIR/.env"
     has() { grep -q "^$1=" "$DIR/.env"; }
@@ -78,6 +80,7 @@ ensure_env() {
     } | grep -v '^COMVOIP_PUBLIC_IP=' > "$DIR/.env.new"
     printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip" >> "$DIR/.env.new"
     mv "$DIR/.env.new" "$DIR/.env"
+    umask "$env_umask"
 }
 
 # How many gigabytes of files members may store: half the space free now
@@ -241,16 +244,18 @@ backup() {
     # afterwards keep the usual mode.
     old_umask="$(umask)"
     umask 077
-    mkdir -p "$DIR/backups" || fail "Couldn't make $DIR/backups for the backup an update takes first."
+    mkdir -p "$DIR/backups" || { put_back_env; fail "Couldn't make $DIR/backups for the backup an update takes first. Nothing was changed."; }
     chmod 700 "$DIR/backups"
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     dest="$DIR/backups/$stamp"
-    mkdir "$dest" || fail "Couldn't make $dest for the backup an update takes first."
+    mkdir "$dest" || { put_back_env; fail "Couldn't make $dest for the backup an update takes first. Nothing was changed."; }
     say "Backing up the server before updating, to $dest..."
-    for f in compose.yaml Caddyfile livekit.yaml .env; do
+    for f in compose.yaml Caddyfile livekit.yaml; do
         [ -f "$DIR/$f" ] || continue
         cp -p "$DIR/$f" "$dest/$f" || backup_fail "Couldn't copy $f into the backup."
     done
+    # .env as it was before the update added any setting.
+    cp -p "$DIR/.env.before" "$dest/.env" || backup_fail "Couldn't copy .env into the backup."
     # The image by its registry digest, which can be pulled again once
     # pruned; else (an image built here) by a tag that keeps it.
     running="$(compose ps -aq comvoipd 2>/dev/null | head -n 1)"
@@ -263,6 +268,7 @@ backup() {
             docker tag "$image" "$digest" || backup_fail "Couldn't keep the image the server runs."
         fi
         printf '%s\n' "$digest" > "$dest/image"
+        replaced="$image"
     else
         say "Warning: no server container was found, so --rollback won't have an image to go back to."
     fi
@@ -273,15 +279,20 @@ backup() {
     if docker volume inspect comvoip_media >/dev/null 2>&1; then
         tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)")" \
             || backup_fail "Couldn't find the database's image, which backs up members' files."
-        used_kb="$(docker run --rm -v comvoip_media:/media:ro "$tools" du -sk /media | awk '{ print $1 }')"
+        # volume-nocopy: an empty volume would otherwise take the owner of
+        # the tools image's own /media (root), and the server, which runs
+        # as another user, could no longer write files there.
+        media=type=volume,src=comvoip_media,dst=/media,volume-nocopy
+        used_kb="$(docker run --rm --mount "$media,readonly" "$tools" du -sk /media | awk '{ print $1 }')"
         free_kb="$(df -Pk "$dest" | awk 'NR == 2 { print $4 }')"
         case "$used_kb$free_kb" in ''|*[!0-9]*) backup_fail "Couldn't measure members' files or the free space in $DIR/backups." ;; esac
         # The archive must leave 1 GB free, for the database.
         [ "$free_kb" -gt $((used_kb + 1048576)) ] \
             || backup_fail "Members' files take $((used_kb / 1048576 + 1)) GB, and $DIR/backups has $((free_kb / 1048576)) GB free: not enough to back them up and leave 1 GB. Free some space (older backups in $DIR/backups can go), then run this again."
-        docker run --rm -v comvoip_media:/media:ro "$tools" tar -cf - -C /media . > "$dest/media.tar" \
+        docker run --rm --mount "$media,readonly" "$tools" tar -cf - -C /media . > "$dest/media.tar" \
             || backup_fail "Couldn't back up members' files."
     fi
+    rm -f "$DIR/.env.before"
     # The newest three are kept.
     set -- $(backups)
     while [ "$#" -gt 3 ]; do
@@ -292,19 +303,44 @@ backup() {
     umask "$old_umask"
 }
 
+# .env as it was before the update, after a backup that failed.
+put_back_env() { mv "$DIR/.env.before" "$DIR/.env" 2>/dev/null || true; }
+
 backup_fail() {
+    put_back_env
     rm -rf "$dest"
     docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
     fail "$1 Nothing was changed."
 }
 
-# Runs the server image (and the stack's files) the newest backup holds,
-# keeping .env's settings, and says how to restore its database and files.
-rollback() {
+# After pulling: a backup of the image the update runs again holds no
+# version to go back to, so it keeps none.
+drop_unchanged_image() {
+    [ -f "$dest/image" ] || return 0
+    next="$(compose config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1)"
+    [ -n "$next" ] && [ "$(docker image inspect -f '{{.Id}}' "$next" 2>/dev/null)" = "$replaced" ] || return 0
+    rm -f "$dest/image"
+    docker rmi "comvoip-backup:$stamp" >/dev/null 2>&1 || true
+}
+
+# Runs the server image (and the stack's files) a backup holds, keeping
+# .env's settings, and says how to restore its database and files: the
+# backup named (its folder's name in $DIR/backups), else the newest that
+# holds an image.
+rollback() { # rollback [<backup>]
     need_docker
     [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
-    last="$(backups | tail -n 1)"
-    [ -n "$last" ] || fail "There's no backup in $DIR/backups to go back to. An update makes one before it changes anything."
+    if [ -n "${1:-}" ]; then
+        last="$(basename "$1")"
+        backups | grep -qxF "$last" \
+            || fail "There's no backup $1 in $DIR/backups. Its backups: $(backups | tr '\n' ' ')"
+    else
+        last=""
+        for b in $(backups); do
+            if [ -f "$DIR/backups/$b/image" ]; then last="$b"; fi
+        done
+        [ -n "$last" ] || fail "There's no backup in $DIR/backups with an earlier server image to go back to. An update makes one before it changes anything."
+    fi
     from="$DIR/backups/$last"
     image="$(sed -n 1p "$from/image" 2>/dev/null)" || image=""
     case "$image" in
@@ -321,11 +357,10 @@ rollback() {
             printf 'COMVOIP_IMAGE=%s\n' "$image"
         } > "$DIR/.env.new"
     ) && mv "$DIR/.env.new" "$DIR/.env" || fail "Couldn't set COMVOIP_IMAGE in $DIR/.env."
-    say "Going back to $image, from the backup taken $last..."
-    start
+    say "Going back to $image, from the backup taken $last."
     domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-    say "The server is running the image it ran before the update, at https://$domain."
-    say "COMVOIP_IMAGE in $DIR/.env now pins it: updates keep it until you delete that line."
+    # Before starting it: the image that ran before may not start on the
+    # database as the update left it, and these are then what's needed.
     say ""
     say "If it doesn't work with the database as the update left it, restore the"
     say "database and files from the backup too. This loses everything written since:"
@@ -338,9 +373,14 @@ rollback() {
     say "    docker compose exec -T postgres pg_restore -U comvoip -d comvoip --single-transaction < $from/postgres.dump"
     if [ -f "$from/media.tar" ]; then
         tools="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q postgres | head -n 1)" 2>/dev/null)" || tools=postgres:18-alpine
-        say "    docker run --rm -v comvoip_media:/media -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
+        say "    docker run --rm --mount type=volume,src=comvoip_media,dst=/media,volume-nocopy -v $from:/backup:ro $tools sh -c 'find /media -mindepth 1 -delete && tar -xf /backup/media.tar -C /media'"
     fi
     say "    docker compose up -d"
+    say ""
+    say "Starting the earlier image..."
+    start "If the earlier image can't run on the updated database, restore the database and files with the commands above."
+    say "The server is running the image it ran before the update, at https://$domain."
+    say "COMVOIP_IMAGE in $DIR/.env now pins it: updates keep it until you delete that line."
 }
 
 # All in one function, called on the last line, so that a download cut
@@ -350,7 +390,9 @@ main() {
         "" | -h | --help)
             say "Usage: install.sh <domain>    install a ComVOIP server at https://<domain>"
             say "       install.sh --update    back up, then update an installed server"
-            say "       install.sh --rollback  go back to the server image the last update replaced"
+            say "       install.sh --rollback [<backup>]"
+            say "                              go back to the server image the last update replaced,"
+            say "                              or the one a backup in backups/ holds"
             exit 0
             ;;
         --update)
@@ -358,21 +400,26 @@ main() {
             [ -f "$DIR/.env" ] || fail "No ComVOIP server is installed in $DIR."
             # A server installed before calls holds nothing on their ports yet.
             [ -n "$(compose ps -q livekit 2>/dev/null)" ] || check_call_ports
+            # Compose needs every setting compose.yaml requires, also to
+            # back up, and a server installed before one was added lacks it
+            # until ensure_env adds it. A backup that fails puts .env back.
+            cp -p "$DIR/.env" "$DIR/.env.before" || fail "Couldn't copy $DIR/.env before updating. Nothing was changed."
+            domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
+            ensure_env "$domain"
             backup
             fetch compose.yaml
             fetch Caddyfile
             fetch livekit.yaml
             fetch install.sh
-            domain="$(sed -n 's/^COMVOIP_DOMAIN=//p' "$DIR/.env")"
-            ensure_env "$domain"
             pull || fail "Couldn't download the update. The server keeps running its current version; try again later."
+            drop_unchanged_image
             start "To go back to the version before the update, run: sudo sh $DIR/install.sh --rollback"
             say "Updated. The server is running at https://$domain"
             say "If something is wrong with it, run: sudo sh $DIR/install.sh --rollback"
             exit 0
             ;;
         --rollback)
-            rollback
+            rollback "${2:-}"
             exit 0
             ;;
     esac
