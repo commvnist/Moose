@@ -4487,10 +4487,12 @@ async fn channels_with_the_same_readers_share_one_group_that_a_join_commits_once
 
     // Each channel keeps keys of its own, from the group's one epoch key.
     let keys = owner_peer.engine.epoch_keys();
-    let (g, r) = (&keys[&general], &keys[&random]);
-    let (epoch, key) = g.last_key_value().unwrap();
-    assert_eq!(r.last_key_value().map(|(e, _)| e), Some(epoch));
-    assert_ne!(r.last_key_value().unwrap().1, key);
+    let (g, r) = (
+        keys[&general].last().unwrap(),
+        keys[&random].last().unwrap(),
+    );
+    assert_eq!(r.epoch, g.epoch);
+    assert_ne!(r.key, g.key);
 
     // Both channels carry texts both ways, and history before the join.
     bob_peer.engine.send_text(random, "bob in random", now_ms());
@@ -4715,8 +4717,8 @@ async fn a_shared_group_wedged_by_a_commit_goes_on_in_a_new_group_with_every_cha
     // The new group keeps every key the old one held, so history opens.
     let now = bob_peer.engine.epoch_keys();
     for (channel, keys) in held {
-        for (epoch, key) in keys {
-            assert_eq!(now[&channel].get(&epoch), Some(&key), "{channel} {epoch}");
+        for key in keys {
+            assert!(now[&channel].contains(&key), "{channel} {key:?}");
         }
     }
 }
@@ -8098,7 +8100,9 @@ async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_
     .unwrap();
     engine.inherit_keys(std::collections::BTreeMap::from([(
         general,
-        std::collections::BTreeMap::from([(old_epoch, [7; 32])]),
+        vec![comvoip_core::encryption::HeldKey::confirmed(
+            old_epoch, [7; 32],
+        )],
     )]));
     let mut carol_peer = Peer::connect_engine(&server, engine, Double::default()).await;
     alongside(&mut owner_peer, carol_peer.ready(general)).await;

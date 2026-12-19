@@ -511,7 +511,7 @@ fn a_changed_misdirected_or_misattributed_envelope_does_not_open() {
     // A member who signs with their own device but presents another
     // device's certificate is caught by the signature.
     let epoch = owner_group.epoch();
-    let key = owner_group.epoch_keys()[&epoch];
+    let key = confirmed(owner_group.epoch_keys())[&epoch];
     let envelope = envelope_by(
         &key,
         &1u64.to_be_bytes(),
@@ -960,19 +960,21 @@ fn sealed_under(device: &Device, channel: Id, epoch: u64, key: [u8; 32], body: &
 
 /// The keys `group` holds for its channel's `epoch`, confirmed or not.
 fn held_keys(group: &Group, epoch: u64) -> Vec<[u8; 32]> {
-    group.carried()[0]
-        .keys
-        .get(&epoch)
-        .copied()
+    group
+        .epoch_keys()
         .into_iter()
-        .chain(
-            group.carried()[0]
-                .more_keys
-                .iter()
-                .filter(|k| k.epoch == epoch)
-                .map(|k| k.key),
-        )
+        .filter(|k| k.epoch == epoch)
+        .map(|k| k.key)
         .collect()
+}
+
+/// The first confirmed key of each epoch of `keys`.
+fn confirmed(keys: Vec<HeldKey>) -> BTreeMap<u64, [u8; 32]> {
+    let mut first = BTreeMap::new();
+    for k in keys.into_iter().filter(HeldKey::is_confirmed) {
+        first.entry(k.epoch).or_insert(k.key);
+    }
+    first
 }
 
 #[test]
@@ -994,8 +996,8 @@ fn a_wrong_keyring_from_one_member_does_not_keep_out_the_right_one_nor_spread() 
     // Proven by the text it opened, the owner's key is the one held and
     // passed on.
     assert_eq!(
-        n.bob_group.epoch_keys().get(&old_epoch),
-        n.owner_group.epoch_keys().get(&old_epoch)
+        held_keys(&n.bob_group, old_epoch),
+        vec![confirmed(n.owner_group.epoch_keys())[&old_epoch]]
     );
     assert_eq!(n.dave_asks_bob(20), Some(old_epoch));
     assert_eq!(
@@ -1026,7 +1028,7 @@ fn a_text_sent_later_under_a_wrong_key_for_an_old_epoch_makes_that_key_held_nowh
     );
     assert_eq!(
         held_keys(&n.bob_group, old_epoch),
-        vec![n.owner_group.epoch_keys()[&old_epoch]]
+        vec![confirmed(n.owner_group.epoch_keys())[&old_epoch]]
     );
     // What Bob passes on opens the old text, and holds no key of Carol's.
     n.dave_asks_bob(10);
@@ -1084,7 +1086,7 @@ fn a_wrong_key_planted_in_its_epoch_stands_beside_the_right_one_until_that_is_co
         n.bob_group
             .holds_confirmed_key(n.bob_group.name(), old_epoch)
     );
-    let right = n.owner_group.epoch_keys()[&old_epoch];
+    let right = confirmed(n.owner_group.epoch_keys())[&old_epoch];
     assert_eq!(n.keys_bob_serves(old_epoch), vec![right]);
 }
 
@@ -1177,7 +1179,7 @@ fn only_a_reader_entitled_to_history_and_holding_older_keys_answers_a_keyring_re
     );
     // Asked for keys older than any the owner holds, it has nothing to
     // send, so it leaves the request to a reader who has.
-    let oldest = *owner_group.epoch_keys().keys().next().unwrap();
+    let oldest = *confirmed(owner_group.epoch_keys()).keys().next().unwrap();
     let (_, ask) = bob_device.keyring_request_before(oldest);
     let request = owner_group
         .open(&bob_device.seal(&bob_group, ask, None, 2).unwrap())
@@ -1220,8 +1222,8 @@ fn shared_of(channels: &[Id]) -> (Device, Group, Device, Group, Readers) {
         )
         .unwrap();
     for &c in channels {
-        group.carry(c, 1, 1, BTreeMap::new());
-        bob_group.carry(c, 1, 1, BTreeMap::new());
+        group.carry(c, 1, 1, Vec::new());
+        bob_group.carry(c, 1, 1, Vec::new());
     }
     (owner_device, group, bob_device, bob_group, readers)
 }
@@ -1239,7 +1241,10 @@ fn two_channels_of_one_group_seal_under_different_keys_and_each_opens_only_its_o
     assert_eq!((opened.channel, body(&opened)), (10, "ten"));
     assert_eq!(bob_group.open(&in_20).unwrap().channel, 20);
     // The same group epoch, but each channel its own key.
-    let (k10, k20) = (group.channel_keys(10), group.channel_keys(20));
+    let (k10, k20) = (
+        confirmed(group.channel_keys(10)),
+        confirmed(group.channel_keys(20)),
+    );
     assert_eq!(k10.keys().collect::<Vec<_>>(), vec![&1]);
     assert_ne!(k10[&1], k20[&1]);
     // A channel the group doesn't carry seals nothing.
@@ -1266,8 +1271,8 @@ fn a_keyring_asked_in_one_channel_opens_that_channels_history_and_not_its_neighb
         .unwrap()
         .unwrap();
     group.merge_own_commit(&owner_device).unwrap();
-    group.carry(10, 1, 1, BTreeMap::new());
-    group.carry(20, 1, 1, BTreeMap::new());
+    group.carry(10, 1, 1, Vec::new());
+    group.carry(20, 1, 1, Vec::new());
     let old_10 = owner_device
         .seal_in(&group, 10, text("ten"), None, 1)
         .unwrap();
@@ -1293,8 +1298,8 @@ fn a_keyring_asked_in_one_channel_opens_that_channels_history_and_not_its_neighb
             |_| Ok(after.clone()),
         )
         .unwrap();
-    carol_group.carry(10, 1, 1, BTreeMap::new());
-    carol_group.carry(20, 1, 1, BTreeMap::new());
+    carol_group.carry(10, 1, 1, Vec::new());
+    carol_group.carry(20, 1, 1, Vec::new());
     assert_eq!(carol_group.channel_epoch(10), Some(2));
     assert!(matches!(
         carol_group.open(&old_10),
@@ -1343,7 +1348,7 @@ fn a_key_a_keyring_carries_for_an_epoch_not_yet_reached_never_seals_there() {
     let (bob_device, mut bob_group) = joined.pop().unwrap();
     let next = owner_group.epoch() + 1;
     // Bob plants a key of his choosing for the next epoch.
-    bob_group.adopt_keys([(next, [0x42u8; 32])].into());
+    bob_group.adopt_keys(vec![HeldKey::confirmed(next, [0x42u8; 32])]);
     let (secret, ask) = carol_device.keyring_request();
     let request = bob_group
         .open(&carol_device.seal(&carol_group, ask, None, 1).unwrap())
@@ -1357,9 +1362,9 @@ fn a_key_a_keyring_carries_for_an_epoch_not_yet_reached_never_seals_there() {
     carol_device
         .accept_keyring(&mut carol_group, &secret, &delivery, &readers)
         .unwrap();
-    assert!(!carol_group.epoch_keys().contains_key(&next));
+    assert!(!confirmed(carol_group.epoch_keys()).contains_key(&next));
     // Planted beside the keyring all the same, the derived key wins.
-    carol_group.adopt_keys([(next, [0x42u8; 32])].into());
+    carol_group.adopt_keys(vec![HeldKey::confirmed(next, [0x42u8; 32])]);
     log.by(
         &owner,
         Change::Kick(pb::Kick {
@@ -1392,7 +1397,7 @@ fn a_channel_placed_in_a_group_counts_its_own_epochs_and_keeps_its_keys_when_it_
     // Channel 10 reached its epoch 7 elsewhere; it joins this group at
     // group epoch 1 as channel epoch 8, carrying its old keys.
     let old_key = [7u8; 32];
-    group.carry(20, 8, 1, [(7, old_key)].into());
+    group.carry(20, 8, 1, vec![HeldKey::confirmed(7, old_key)]);
     assert_eq!(group.channel_epoch(20), Some(8));
     assert_eq!(group.channel_epoch(10), Some(1));
     let sealed = owner_device
@@ -1409,7 +1414,7 @@ fn a_channel_placed_in_a_group_counts_its_own_epochs_and_keeps_its_keys_when_it_
     group.merge_own_commit(&owner_device).unwrap();
     assert_eq!(group.channel_epoch(20), Some(9));
     // Moving on, it takes every key it held, the old one included.
-    let keys = group.uncarry(20).unwrap();
+    let keys = confirmed(group.uncarry(20).unwrap());
     assert_eq!(keys.keys().copied().collect::<Vec<_>>(), vec![7, 8, 9]);
     assert_eq!(keys[&7], old_key);
     assert_eq!(group.channel_epoch(20), None);
@@ -1435,8 +1440,8 @@ fn a_restored_group_keeps_each_channels_segment_and_keys() {
         .unwrap()
         .unwrap();
     group.merge_own_commit(&owner_device).unwrap();
-    group.carry(10, 1, 1, BTreeMap::new());
-    group.carry(20, 5, 1, [(4, [4u8; 32])].into());
+    group.carry(10, 1, 1, Vec::new());
+    group.carry(20, 5, 1, vec![HeldKey::confirmed(4, [4u8; 32])]);
     let sealed = owner_device
         .seal_in(&group, 20, text("kept"), None, 1)
         .unwrap();
@@ -1532,7 +1537,7 @@ fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
     // Bob takes the owner's signed plaintext from the old epoch and seals
     // it under the new epoch's key, as if the owner had sent it now.
     let envelope = pb::Envelope::decode(original.as_slice()).unwrap();
-    let old_key = bob_group.epoch_keys()[&first_epoch];
+    let old_key = confirmed(bob_group.epoch_keys())[&first_epoch];
     let inner = XChaCha20Poly1305::new((&old_key).into())
         .decrypt(
             XNonce::from_slice(&envelope.nonce),
@@ -1543,7 +1548,7 @@ fn a_signed_body_moved_into_another_epochs_envelope_does_not_open() {
         )
         .unwrap();
     let epoch = bob_group.epoch();
-    let key = bob_group.epoch_keys()[&epoch];
+    let key = confirmed(bob_group.epoch_keys())[&epoch];
     let nonce = [9u8; 24];
     let moved = pb::Envelope {
         group_id: 1u64.to_be_bytes().to_vec(),
@@ -1830,7 +1835,7 @@ fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from
     let (carol_device, mut carol_group) = joined.pop().unwrap();
     let (bob_device, bob_group) = joined.pop().unwrap();
     let old_epoch = bob_group.epoch();
-    let old_key = bob_group.epoch_keys()[&old_epoch];
+    let old_key = confirmed(bob_group.epoch_keys())[&old_epoch];
 
     let live = owner_device
         .seal(&owner_group, text("now"), None, 1)
@@ -1880,7 +1885,7 @@ fn a_live_message_opens_only_at_a_head_the_log_allows_the_current_epoch_and_from
     // Holding the current epoch's key (leaked to him) does not make bob a
     // member.
     let epoch = carol_group.epoch();
-    let current_key = carol_group.epoch_keys()[&epoch];
+    let current_key = confirmed(carol_group.epoch_keys())[&epoch];
     assert_ne!(current_key, old_key);
     let leaked = envelope_by(
         &current_key,
@@ -2050,7 +2055,7 @@ fn a_live_message_whose_certificate_names_another_identity_for_a_members_device_
     let certificate = issue_device_certificate(&other, bob.device_key(), "Laptop", 1);
     let epoch = owner_group.epoch();
     let message = envelope_by(
-        &owner_group.epoch_keys()[&epoch],
+        &confirmed(owner_group.epoch_keys())[&epoch],
         &1u64.to_be_bytes(),
         epoch,
         &SigningKey::from_seed(&bob.device_seed),
@@ -4177,7 +4182,7 @@ fn keys_one_member_planted_hold_one_place_and_never_keep_the_right_key_unheld() 
         body(&n.bob_group.open_history(&carol_then, old_epoch).unwrap()),
         "carol then"
     );
-    let right = n.owner_group.epoch_keys()[&old_epoch];
+    let right = confirmed(n.owner_group.epoch_keys())[&old_epoch];
     let held = held_keys(&n.bob_group, old_epoch);
     assert!(held.contains(&right), "right key not held: {held:?}");
     assert_eq!(
@@ -4209,7 +4214,7 @@ fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_ep
         candidates: BTreeMap::new(),
     };
     for (i, m) in members[..4].iter().enumerate() {
-        carried.keep_more(5, [i as u8; 32], vec![*m]);
+        carried.keep(5, [i as u8; 32], vec![*m]);
     }
     assert!(carried.offer(5, members[4], [9; 32]));
     // Its own text opening with it proves nothing: still a candidate.
@@ -4223,4 +4228,37 @@ fn a_key_that_opens_another_members_text_takes_an_unconfirmed_place_in_a_full_ep
     assert_eq!(held.len(), MAX_HELD);
     assert_eq!(*held[0].key, [9; 32]);
     assert!(held[0].is_confirmed());
+}
+
+#[test]
+fn a_channel_moving_between_groups_keeps_each_key_as_vouched_for() {
+    let wrong = [7; 32];
+    let (mut n, sealed) = Newcomers::new(|carol, group| {
+        let epoch = group.channel_epoch(group.name()).unwrap();
+        vec![sealed_under(carol, group.name(), epoch, wrong, "planted")]
+    });
+    let old_epoch = n.old_epoch;
+    let (secret, ask, request) = n.bob_asks();
+    n.carol_answers(&secret, &ask, wrong);
+    n.owner_answers(&secret, &request);
+    n.bob_group.open_history(&sealed[0], old_epoch).unwrap();
+    n.bob_group.open_history(&n.before, old_epoch).unwrap();
+    let channel = n.bob_group.name();
+    assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
+    // The channel moves: the group that carries it next takes its keys.
+    let c = n.bob_group.carried().remove(0);
+    let kept = n.bob_group.uncarry(channel).unwrap();
+    n.bob_group
+        .carry(channel, c.channel_start, c.group_start, kept);
+    assert!(!n.bob_group.holds_confirmed_key(channel, old_epoch));
+    let right = confirmed(n.owner_group.epoch_keys())[&old_epoch];
+    let mut served = n.keys_bob_serves(old_epoch);
+    served.sort();
+    let mut both = vec![right, wrong];
+    both.sort();
+    assert_eq!(served, both);
+    assert_eq!(
+        body(&n.bob_group.open_history(&n.before, old_epoch).unwrap()),
+        "before bob"
+    );
 }

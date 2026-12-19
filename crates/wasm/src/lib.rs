@@ -18,6 +18,7 @@ use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
 use comvoip_core::attachment;
 use comvoip_core::community::Id;
+use comvoip_core::encryption::HeldKey;
 use comvoip_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, next_document,
     revoke_device, sign_document, verify_document,
@@ -50,6 +51,39 @@ fn key32(text: &str) -> Result<[u8; 32], JsError> {
     unb64(text)?
         .try_into()
         .map_err(|_| JsError::new("expected 32 bytes"))
+}
+
+/// One channel's keys as [`Session::epoch_keys`] writes them, or as an
+/// earlier version wrote them (`{epoch: key}`, keys it held as its own).
+fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
+    let missing = |what: &str| JsError::new(&format!("an inherited key without {what}"));
+    match keys {
+        Value::Array(keys) => keys
+            .iter()
+            .map(|k| {
+                Ok(HeldKey {
+                    epoch: k["epoch"].as_u64().ok_or_else(|| missing("an epoch"))?,
+                    key: key32(k["key"].as_str().ok_or_else(|| missing("a key"))?)?,
+                    vouched_by: k["vouched_by"]
+                        .as_array()
+                        .ok_or_else(|| missing("vouched_by"))?
+                        .iter()
+                        .map(|v| public_key(v.as_str().ok_or_else(|| missing("an identity"))?))
+                        .collect::<Result<_, _>>()?,
+                })
+            })
+            .collect(),
+        Value::Object(keys) => keys
+            .iter()
+            .map(|(epoch, key)| {
+                Ok(HeldKey::confirmed(
+                    epoch.parse().map_err(err)?,
+                    key32(key.as_str().ok_or_else(|| missing("a key"))?)?,
+                ))
+            })
+            .collect(),
+        _ => Err(missing("a list")),
+    }
 }
 
 /// An intent as the app keeps it, as JSON (see [`Session::in_space`]),
@@ -1831,20 +1865,26 @@ impl Session {
         self.engine.snapshot()
     }
 
-    /// Every epoch key this session holds, as JSON `{channel: {epoch:
-    /// key}}`, keys base64url: for [`Session::inherit_keys`] of the session
-    /// a key change starts in its place. Secret.
+    /// Every epoch key this session holds, as JSON `{channel: [{epoch,
+    /// key, vouched_by}]}`, keys base64url, `vouched_by` the identities
+    /// whose keyring offered a key not yet confirmed (empty: confirmed):
+    /// for [`Session::inherit_keys`] of the session a key change starts in
+    /// its place. Secret.
     pub fn epoch_keys(&self) -> String {
         let keys: serde_json::Map<String, Value> = self
             .engine
             .epoch_keys()
             .into_iter()
             .map(|(channel, keys)| {
-                let keys: serde_json::Map<String, Value> = keys
-                    .into_iter()
-                    .map(|(epoch, key)| (epoch.to_string(), Value::String(b64(&key))))
+                let keys: Vec<Value> = keys
+                    .iter()
+                    .map(|k| {
+                        let vouched_by: Vec<String> =
+                            k.vouched_by.iter().map(|v| b64(v.as_bytes())).collect();
+                        json!({"epoch": k.epoch, "key": b64(&k.key), "vouched_by": vouched_by})
+                    })
                     .collect();
-                (channel.to_string(), Value::Object(keys))
+                (channel.to_string(), Value::Array(keys))
             })
             .collect();
         Value::Object(keys).to_string()
@@ -1854,17 +1894,11 @@ impl Session {
     /// browser's session under the account's previous keys, so history
     /// they sealed stays readable here.
     pub fn inherit_keys(&mut self, keys: &str) -> Result<(), JsError> {
-        let keys: std::collections::BTreeMap<u64, std::collections::BTreeMap<u64, String>> =
+        let keys: std::collections::BTreeMap<u64, Value> =
             serde_json::from_str(keys).map_err(err)?;
         let keys = keys
             .into_iter()
-            .map(|(channel, keys)| {
-                let keys = keys
-                    .into_iter()
-                    .map(|(epoch, key)| Ok((epoch, key32(&key)?)))
-                    .collect::<Result<_, JsError>>()?;
-                Ok((channel, keys))
-            })
+            .map(|(channel, keys)| Ok((channel, inherited_keys(&keys)?)))
             .collect::<Result<_, JsError>>()?;
         self.engine.inherit_keys(keys);
         Ok(())
@@ -2526,4 +2560,34 @@ fn thread_ref(v: &Value) -> Result<comvoip_client::ThreadRef, JsError> {
 #[wasm_bindgen]
 pub fn bot_card(code: &str) -> Result<String, JsError> {
     Ok(manage::card_preview(code)?.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_keys_keep_who_vouched_for_them_and_old_ones_read_as_before() {
+        let voucher = SigningKey::generate().public();
+        let listed = json!([
+            {"epoch": 4, "key": b64(&[7; 32]), "vouched_by": []},
+            {"epoch": 5, "key": b64(&[8; 32]), "vouched_by": [b64(voucher.as_bytes())]},
+        ]);
+        assert_eq!(
+            inherited_keys(&listed).unwrap(),
+            vec![
+                HeldKey::confirmed(4, [7; 32]),
+                HeldKey {
+                    epoch: 5,
+                    key: [8; 32],
+                    vouched_by: vec![voucher],
+                },
+            ]
+        );
+        let earlier = json!({"4": b64(&[7; 32])});
+        assert_eq!(
+            inherited_keys(&earlier).unwrap(),
+            vec![HeldKey::confirmed(4, [7; 32])]
+        );
+    }
 }

@@ -963,7 +963,7 @@ struct Channel {
     /// carrying the channel holds this device; or, when `inherited`, the
     /// keys this browser held under the account's keys before a key
     /// change, kept until a group holds this device.
-    kept_keys: BTreeMap<u64, [u8; 32]>,
+    kept_keys: Vec<HeldKey>,
     /// `kept_keys` came from before a key change: they open history, but
     /// don't make this device start a group of its own, since the members
     /// add it as they would any new device.
@@ -1847,15 +1847,17 @@ impl Engine {
         self.pump();
     }
 
-    /// Every epoch key this device holds, by channel: what a key change
-    /// hands to the engine of this browser's new device with
-    /// [`Engine::inherit_keys`], so history it could read stays readable.
-    /// Secret: the caller sends it nowhere.
-    pub fn epoch_keys(&self) -> BTreeMap<Id, BTreeMap<u64, [u8; 32]>> {
-        let mut all: BTreeMap<Id, BTreeMap<u64, [u8; 32]>> = BTreeMap::new();
+    /// Every epoch key this device holds, by channel, each with who
+    /// vouched for it: what a key change hands to the engine of this
+    /// browser's new device with [`Engine::inherit_keys`], so history it
+    /// could read stays readable. Secret: the caller sends it nowhere.
+    pub fn epoch_keys(&self) -> BTreeMap<Id, Vec<HeldKey>> {
+        let mut all: BTreeMap<Id, Vec<HeldKey>> = BTreeMap::new();
         for (&channel, ch) in &self.channels {
             if !ch.kept_keys.is_empty() {
-                all.entry(channel).or_default().extend(&ch.kept_keys);
+                all.entry(channel)
+                    .or_default()
+                    .extend(ch.kept_keys.iter().cloned());
             }
         }
         for group in self.slots.values().filter_map(|s| s.group.as_ref()) {
@@ -1874,7 +1876,7 @@ impl Engine {
     /// engine holds carries yet: once a member adds this device, or it
     /// starts the group as the channel's only reader, they open the
     /// history they sealed.
-    pub fn inherit_keys(&mut self, keys: BTreeMap<Id, BTreeMap<u64, [u8; 32]>>) {
+    pub fn inherit_keys(&mut self, keys: BTreeMap<Id, Vec<HeldKey>>) {
         for (channel, keys) in keys {
             let carried = self
                 .slot_of(channel)
@@ -1897,36 +1899,44 @@ impl Engine {
     /// channel's group and queued texts. It holds the device's secrets, so
     /// the caller keeps it encrypted at rest and sends it nowhere.
     pub fn snapshot(&self) -> Vec<u8> {
-        let keys = |keys: &BTreeMap<u64, [u8; 32]>| -> Vec<pb::EpochKey> {
-            keys.iter()
-                .map(|(&epoch, key)| pb::EpochKey {
+        // The first confirmed key of each epoch, which a version that
+        // knows no other kind reads too, and every other key.
+        let keys = |keys: &[HeldKey]| -> (Vec<pb::EpochKey>, Vec<pb::HeldKey>) {
+            let mut first = BTreeMap::new();
+            let mut more = Vec::new();
+            for k in keys {
+                if k.is_confirmed() && !first.contains_key(&k.epoch) {
+                    first.insert(k.epoch, k.key);
+                } else {
+                    more.push(pb::HeldKey {
+                        epoch: k.epoch,
+                        key: k.key.to_vec(),
+                        vouched_by: k.vouched_by.iter().map(|v| v.as_bytes().to_vec()).collect(),
+                    });
+                }
+            }
+            let first = first
+                .into_iter()
+                .map(|(epoch, key)| pb::EpochKey {
                     epoch,
                     key: key.to_vec(),
                 })
-                .collect()
+                .collect();
+            (first, more)
         };
         let carried = |group: &Group| -> Vec<pb::CarriedChannel> {
             group
                 .carried()
                 .into_iter()
-                .map(|c| pb::CarriedChannel {
-                    channel: c.channel,
-                    channel_start: c.channel_start,
-                    group_start: c.group_start,
-                    epoch_keys: keys(&c.keys),
-                    more_keys: c
-                        .more_keys
-                        .iter()
-                        .map(|k| pb::HeldKey {
-                            epoch: k.epoch,
-                            key: k.key.to_vec(),
-                            vouched_by: k
-                                .vouched_by
-                                .iter()
-                                .map(|v| v.as_bytes().to_vec())
-                                .collect(),
-                        })
-                        .collect(),
+                .map(|c| {
+                    let (epoch_keys, more_keys) = keys(&c.keys);
+                    pb::CarriedChannel {
+                        channel: c.channel,
+                        channel_start: c.channel_start,
+                        group_start: c.group_start,
+                        epoch_keys,
+                        more_keys,
+                    }
                 })
                 .collect()
         };
@@ -1934,23 +1944,27 @@ impl Engine {
             .channels
             .iter()
             .filter(|(_, ch)| !ch.outbox.is_empty() || !ch.kept_keys.is_empty())
-            .map(|(&channel, ch)| pb::ChannelGroup {
-                channel,
-                epoch_keys: keys(&ch.kept_keys),
-                // Keyring messages aren't kept: a restored device asks again.
-                queued: ch
-                    .outbox
-                    .iter()
-                    .filter_map(|o| match o {
-                        Outgoing::Text(text) => Some(text.saved()),
-                        // A pin change still queued isn't kept across a
-                        // restart: the moderator makes it again.
-                        Outgoing::Control(_) | Outgoing::Pins(_) => None,
-                    })
-                    .collect(),
-                inherited: ch.inherited,
-                left_out: ch.left_out,
-                ..Default::default()
+            .map(|(&channel, ch)| {
+                let (epoch_keys, more_keys) = keys(&ch.kept_keys);
+                pb::ChannelGroup {
+                    channel,
+                    epoch_keys,
+                    more_keys,
+                    // Keyring messages aren't kept: a restored device asks again.
+                    queued: ch
+                        .outbox
+                        .iter()
+                        .filter_map(|o| match o {
+                            Outgoing::Text(text) => Some(text.saved()),
+                            // A pin change still queued isn't kept across a
+                            // restart: the moderator makes it again.
+                            Outgoing::Control(_) | Outgoing::Pins(_) => None,
+                        })
+                        .collect(),
+                    inherited: ch.inherited,
+                    left_out: ch.left_out,
+                    ..Default::default()
+                }
             })
             .collect();
         let saved_groups = self
@@ -2159,28 +2173,25 @@ impl Engine {
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
         engine.carry_names_key();
-        let epoch_keys = |keys: Vec<pb::EpochKey>| {
-            keys.into_iter()
-                .map(|k| {
-                    let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
-                    Ok((k.epoch, key))
+        // Kept keys as `snapshot` splits them: each epoch's first confirmed
+        // key, and every other.
+        let held_keys = |first: Vec<pb::EpochKey>, more: Vec<pb::HeldKey>| {
+            let first = first.into_iter().map(|k| {
+                let key: [u8; 32] = k.key.try_into().map_err(|_| ClientError::Malformed)?;
+                Ok(HeldKey::confirmed(k.epoch, key))
+            });
+            let more = more.into_iter().map(|k| {
+                Ok(HeldKey {
+                    epoch: k.epoch,
+                    key: k.key.try_into().map_err(|_| ClientError::Malformed)?,
+                    vouched_by: k
+                        .vouched_by
+                        .iter()
+                        .map(|v| PublicKey::from_bytes(v).map_err(|_| ClientError::Malformed))
+                        .collect::<Result<_, _>>()?,
                 })
-                .collect::<Result<BTreeMap<_, _>, ClientError>>()
-        };
-        let more_keys = |keys: Vec<pb::HeldKey>| {
-            keys.into_iter()
-                .map(|k| {
-                    Ok(HeldKey {
-                        epoch: k.epoch,
-                        key: k.key.try_into().map_err(|_| ClientError::Malformed)?,
-                        vouched_by: k
-                            .vouched_by
-                            .iter()
-                            .map(|v| PublicKey::from_bytes(v).map_err(|_| ClientError::Malformed))
-                            .collect::<Result<_, _>>()?,
-                    })
-                })
-                .collect::<Result<Vec<_>, ClientError>>()
+            });
+            first.chain(more).collect::<Result<Vec<_>, ClientError>>()
         };
         for g in state.saved_groups {
             let saved_head = |sequence: u64, hash: &[u8]| {
@@ -2198,8 +2209,7 @@ impl Engine {
                             channel: c.channel,
                             channel_start: c.channel_start,
                             group_start: c.group_start,
-                            keys: epoch_keys(c.epoch_keys)?,
-                            more_keys: more_keys(c.more_keys)?,
+                            keys: held_keys(c.epoch_keys, c.more_keys)?,
                         })
                     })
                     .collect::<Result<Vec<_>, ClientError>>()?;
@@ -2229,7 +2239,7 @@ impl Engine {
             );
         }
         for g in state.groups {
-            let keys = epoch_keys(g.epoch_keys)?;
+            let keys = held_keys(g.epoch_keys, g.more_keys)?;
             // Saved before groups were kept apart: the channel's own group,
             // whose epochs are the channel's.
             let load = |start: u64| {
@@ -2240,7 +2250,6 @@ impl Engine {
                         channel_start: start,
                         group_start: start,
                         keys: keys.clone(),
-                        more_keys: Vec::new(),
                     }],
                     None,
                 )
@@ -2260,7 +2269,7 @@ impl Engine {
                 );
             }
             let (kept_keys, inherited, left_out) = if g.has_group {
-                (BTreeMap::new(), false, false)
+                (Vec::new(), false, false)
             } else {
                 (keys, g.inherited, g.left_out)
             };
@@ -5653,7 +5662,6 @@ impl Engine {
             for c in previous.carried() {
                 let epoch = c.channel_start + at.saturating_sub(c.group_start);
                 group.carry(c.channel, epoch + 1, at + 1, c.keys);
-                group.hold_more_keys(c.channel, c.more_keys);
             }
         } else {
             group.adopt_keys(previous.epoch_keys());
@@ -7914,9 +7922,16 @@ mod tests {
     }
 
     #[test]
-    fn inherited_keys_of_a_channel_with_no_group_survive_a_restore() {
+    fn inherited_keys_of_a_channel_with_no_group_survive_a_restore_as_vouched_for() {
         let mut e = engine();
-        let keys = BTreeMap::from([(4, [7; 32]), (5, [8; 32])]);
+        let keys = vec![
+            HeldKey::confirmed(4, [7; 32]),
+            HeldKey {
+                epoch: 5,
+                key: [8; 32],
+                vouched_by: vec![SigningKey::generate().public()],
+            },
+        ];
         e.inherit_keys(BTreeMap::from([(3, keys.clone())]));
         let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
         assert_eq!(restored.epoch_keys(), BTreeMap::from([(3, keys)]));
