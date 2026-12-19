@@ -4262,3 +4262,33 @@ fn a_channel_moving_between_groups_keeps_each_key_as_vouched_for() {
         "before bob"
     );
 }
+
+#[test]
+fn a_request_asked_again_after_keys_fail_is_answered_by_another_reader_only() {
+    let (mut n, _) = Newcomers::new(|_, _| Vec::new());
+    let old_epoch = n.old_epoch;
+    let (secret, ask, _) = n.bob_asks();
+    n.carol_answers(&secret, &ask, [7; 32]);
+    assert!(matches!(
+        n.bob_group.open_history(&n.before, old_epoch),
+        Err(EncryptionError::BadMessage)
+    ));
+    let failed = n.bob_group.vouchers(n.bob_group.name(), old_epoch);
+    assert_eq!(failed, BTreeSet::from([n.carol.identity()]));
+    let failed: Vec<_> = failed.into_iter().collect();
+    let (_, again) = n.bob.keyring_request_not_from(None, &failed);
+    let sealed = n.bob.seal(&n.bob_group, again, None, 4).unwrap();
+    let head = n.readers.head.sequence;
+    let at_carol = n.carol_group.open(&sealed).unwrap();
+    assert!(matches!(
+        n.carol
+            .answer_keyring(&n.carol_group, &at_carol, &n.readers, head),
+        Err(EncryptionError::NothingToShare)
+    ));
+    let at_owner = n.owner_group.open(&sealed).unwrap();
+    assert!(
+        n.owner
+            .answer_keyring(&n.owner_group, &at_owner, &n.readers, head)
+            .is_ok()
+    );
+}

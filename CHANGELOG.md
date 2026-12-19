@@ -28,8 +28,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   only confirmed keys are passed on. A key stays unconfirmed when the app
   restarts, when a channel moves between groups and when your account's
   keys change. When the keys you were sent fail, your device asks again,
-  and every member who holds them answers, so a member who answers first
-  can't keep the right keys out.
+  and another member answers, never the ones whose keys failed, so a
+  member who answers first can't keep the right keys out.
 - **A message sent again after a reload is still shown once.** A server
   that sent a message you had already read again under another id could
   make it appear twice once the app had reloaded. The app now remembers

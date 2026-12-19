@@ -1168,30 +1168,32 @@ impl Device {
     /// Asks for history: returns the request to seal and send, and the
     /// secret that opens the answer.
     pub fn keyring_request(&self) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(None, false)
+        self.keyring_request_page(None, &[])
     }
 
     /// Asks for the epoch keys below `before_epoch`: the next page after a
     /// keyring whose oldest epoch was `before_epoch`. A keyring reaching
     /// epoch 0 is the last.
     pub fn keyring_request_before(&self, before_epoch: u64) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(Some(before_epoch), false)
+        self.keyring_request_page(Some(before_epoch), &[])
     }
 
     /// Asks again, after a keyring's keys failed to open history, for the
-    /// keys below `before_epoch` (none: the newest): every reader that
-    /// sees the request answers it, rather than the first to claim it.
-    pub fn keyring_request_from_every_reader(
+    /// keys below `before_epoch` (none: the newest), from any reader but
+    /// the members in `not_from`, whose keyrings offered the keys that
+    /// failed ([`Group::vouchers`]).
+    pub fn keyring_request_not_from(
         &self,
         before_epoch: Option<u64>,
+        not_from: &[PublicKey],
     ) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(before_epoch, true)
+        self.keyring_request_page(before_epoch, not_from)
     }
 
     fn keyring_request_page(
         &self,
         before_epoch: Option<u64>,
-        from_every_reader: bool,
+        not_from: &[PublicKey],
     ) -> (KeyringSecret, pb::Content) {
         let secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
         let public = x25519_dalek::PublicKey::from(&secret);
@@ -1199,7 +1201,7 @@ impl Device {
             kind: Some(pb::content::Kind::KeyringRequest(pb::KeyringRequest {
                 seal_key: public.as_bytes().to_vec(),
                 before_epoch,
-                from_every_reader,
+                not_from: not_from.iter().map(|m| m.as_bytes().to_vec()).collect(),
             })),
         };
         (KeyringSecret(secret), content)
@@ -1210,9 +1212,10 @@ impl Device {
     /// the request's `before_epoch`, if `readers` (this device's own replay) lets
     /// the requester's identity read history and lists its device, and lets
     /// this device's own identity read history (the requester refuses keys
-    /// from anyone else). A device holding no key below `before_epoch`
-    /// answers nothing ([`EncryptionError::NothingToShare`]), so a reader
-    /// who holds them answers instead. As with
+    /// from anyone else). A device holding no key below `before_epoch`, or
+    /// whose identity the request names in `not_from`, answers nothing
+    /// ([`EncryptionError::NothingToShare`]), so another reader answers
+    /// instead. As with
     /// [`Group::open_live`], nothing is answered while the group's head is
     /// older than `newest`, the newest replayed entry that changes who can
     /// view the channel.
@@ -1234,6 +1237,13 @@ impl Device {
             || !readers.history.contains(&self.identity())
         {
             return Err(EncryptionError::NotEntitled);
+        }
+        if ask
+            .not_from
+            .iter()
+            .any(|m| m.as_slice() == self.identity().as_bytes())
+        {
+            return Err(EncryptionError::NothingToShare);
         }
         let seal_key: [u8; 32] = ask
             .seal_key
@@ -2082,6 +2092,21 @@ impl Group {
             .get(&channel)
             .and_then(|c| c.keys.get(&epoch))
             .is_some_and(|held| held.iter().any(Held::is_confirmed))
+    }
+
+    /// The members whose keyrings offered the keys of `channel` held or
+    /// offered for `epoch` that no message signed by anyone else has
+    /// confirmed: who a request asked again after they fail names, so
+    /// that another reader answers it.
+    pub fn vouchers(&self, channel: Id, epoch: u64) -> BTreeSet<PublicKey> {
+        let Some(c) = self.channels.get(&channel) else {
+            return BTreeSet::new();
+        };
+        let held = c.keys.get(&epoch).into_iter().flatten();
+        let offered = c.candidates.get(&epoch).into_iter().flatten();
+        held.flat_map(|h| h.vouched_by.iter().copied())
+            .chain(offered.map(|c| c.from))
+            .collect()
     }
 
     /// The oldest epoch of `channel` this device holds a key for or was
