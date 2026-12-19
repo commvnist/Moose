@@ -114,7 +114,7 @@ import { segments, terms } from "./search";
 import type { SearchHit, SearchResult } from "./store";
 import { MentionText, mentionNames,
   mentionsShown, mentionOptions, useMentions } from "./mentions";
-import { NotificationSettings, useNotifications } from "./notify";
+import { NotificationSettings, useNotifications, useOpenedFor } from "./notify";
 import { MAX_FILES, MAX_PINS, MAX_TITLE, shownInline } from "./protocol";
 import { known, lastActivity, pinned, refOf, repliesOf, replyCount, topLevel } from "./threads";
 import type {
@@ -227,6 +227,7 @@ export function App() {
   const [locked, setLocked] = useState<LockedInfo | null>(null);
   const here = useMemo(route, []);
   useNotifications(client, screen?.notify);
+  useOpenedFor(client, screen);
 
   useEffect(() => {
     const stop = client.onScreen(setScreen);

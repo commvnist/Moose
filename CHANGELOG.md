@@ -33,6 +33,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   its channel, thread or conversation while you look at another, and is
   there when you come back. Drafts are kept only in the open tab, never
   written to the device.
+- **Notifications open the right place.** Clicking a notification while
+  ComVOIP is closed opens the community or conversation it names, not
+  just the app.
 
 ### Security
 

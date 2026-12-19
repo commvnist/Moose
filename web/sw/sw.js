@@ -171,5 +171,9 @@ async function openApp(data) {
     if (message) tab.postMessage(message);
     return;
   }
-  await self.clients.openWindow("/");
+  // The app reads the place from its address once and takes it out
+  // (notify.tsx, useOpenedFor).
+  await self.clients.openWindow(
+    data ? `/?open=${encodeURIComponent(data.place)}&c=${data.conversation ? 1 : 0}` : "/",
+  );
 }
