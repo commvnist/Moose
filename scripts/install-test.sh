@@ -10,6 +10,8 @@ cleanup() {
     for stack in none away stack; do
         (cd "$WORK/$stack" 2>/dev/null && docker compose down -v >/dev/null 2>&1) || true
     done
+    # Also when a test left .env without a setting compose.yaml requires.
+    docker compose -p comvoip down -v >/dev/null 2>&1 || true
     docker rm -f comvoip-dns-check comvoip-port-check comvoip-test-port >/dev/null 2>&1 || true
     docker images -q comvoip-backup | xargs -r docker rmi -f >/dev/null 2>&1 || true
     docker rmi comvoip:test-next >/dev/null 2>&1 || true
