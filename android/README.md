@@ -6,8 +6,12 @@ ComVOIP for Android, built with Capacitor from the web app in `web/`.
 
 As in the desktop app (`desktop/README.md`), the app shows the web app from
 its own files under the address of the server it talks to, so the page
-works exactly as on the website while its code comes from this signed
-package, never from a server. `AppWebViewClient` answers the app's pages
+works exactly as on the website while its code comes from this package,
+never from a server. No signed builds are published yet (see the main
+README): that holds for an app you built from source, as below, or got
+from someone you trust to have done so; the `comvoip-android-debug` APK
+that CI builds is a debug build, which anyone with the phone and a USB
+cable can read the app's data from. `AppWebViewClient` answers the app's pages
 and files on those servers; the API, other servers and the WebSocket go to
 the network unchanged. Web links open in the browser.
 

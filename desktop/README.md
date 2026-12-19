@@ -10,9 +10,11 @@ server the account lives on: opening `https://chat.example/invite#…` shows
 the app's copy of the invite page at `https://chat.example`. Only the app's
 pages and files are answered this way; the API, other servers and the
 WebSocket go to the network unchanged. So the app behaves exactly like the
-website, while its code comes from this signed package and never from a
-server, which is what lets end-to-end encryption hold even against a
-compromised server (docs/adr/0001-technology-stack.md).
+website, while its code comes from this package and never from a server,
+which is what lets end-to-end encryption hold even against a compromised
+server (docs/adr/0001-technology-stack.md). No signed builds are published
+yet (see the main README): that holds for an app you built from source, as
+below, or got from someone you trust to have done so.
 
 On first start the app asks for an invite link or a server's setup link.
 Once a link has done its job, the app remembers that server and opens it on

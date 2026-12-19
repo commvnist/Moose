@@ -21,8 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Shows the web app from the app's own files under the address of the server
  * it talks to, as the desktop app does (desktop/README.md): the page works as
- * on the website while its code comes from this signed package, never from a
- * server. Everything else goes to the network unchanged.
+ * on the website while its code comes from this package, never from a server.
+ * Everything else goes to the network unchanged.
  */
 final class AppWebViewClient extends BridgeWebViewClient {
     /** The web app's build, under the assets Capacitor copies from www/. */

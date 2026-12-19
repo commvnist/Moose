@@ -19,6 +19,8 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 - **Unread count on the desktop app's icon.** The app can show how many
   conversations are unread on its icon (macOS and Linux docks) and in its
   tray tooltip (Windows).
+- **A private way to report vulnerabilities.** `SECURITY.md` says how to
+  report one privately through GitHub, and what happens next.
 - **Updates back up first, and can be undone.** `install.sh --update` now
   saves the database, members' files, the stack's settings and the server
   image it replaces in `/opt/comvoip/backups` before changing anything
@@ -32,6 +34,9 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
   desktop app no longer fetches a preview from benchmarking, documentation,
   reserved or multicast addresses, or from IPv6 addresses that tunnel to a
   private network (6to4, Teredo).
+- **The app READMEs no longer call the apps signed.** No signed desktop or
+  Android builds are published yet; the READMEs now say so, and that the
+  end-to-end guarantee holds for an app built from source.
 - **Full screen works in the desktop app.** "Full screen" on a shared
   screen did nothing in the desktop app; it now fills the screen as in a
   browser.
