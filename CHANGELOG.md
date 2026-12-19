@@ -6,6 +6,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **No clicks when strong noise suppression starts.** The first moments
+  of your voice through the strong noise filter no longer drop two tiny
+  slices of sound.
+
 ### Security
 
 - **A removed device's old call keys stop working sooner.** After someone
