@@ -6,6 +6,12 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Security
+
+- **Rate limits stay quick under a flood.** A flood of requests from
+  many networks at once no longer slows every request on the server, and
+  the memory rate limits use stays bounded.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
