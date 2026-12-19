@@ -179,6 +179,7 @@ check "livekit runs after the update" "curl -fsSk https://$DOMAIN/livekit/ >/dev
 # it replaces; --rollback runs that image again. The updates above ran the
 # same image again, so their backups keep none.
 check "an update to the image running keeps no image to go back to" "b=\$(ls -d '$WORK/stack/backups'/*Z | tail -n 1) && [ -s \"\$b/postgres.dump\" ] && [ ! -e \"\$b/image\" ]"
+check "the newest backup with an image outlives updates that keep none" "[ -s \"\$(ls -d '$WORK/stack/backups'/*Z | head -n 1)/image\" ]"
 # The same image with a changed Caddyfile keeps the image: the files it
 # ran with may be what --rollback needs to go back to.
 cp -r deploy "$WORK/src"

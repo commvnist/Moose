@@ -38,7 +38,7 @@ Before it changes anything, an update backs up the server to
 kept when the update brings that same image and the same three files
 again). The three newest
 backups are kept, and also the newest that holds an image, so `--rollback`
-always has one to go back to. If the database can't be dumped, or the disk
+keeps one to go back to. If the database can't be dumped, or the disk
 hasn't room for the files and 1 GB more, the update stops with nothing
 changed.
 
