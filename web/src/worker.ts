@@ -7721,8 +7721,7 @@ async function serve(request: Request): Promise<unknown> {
         throw new Problem("Make a new passkey or a new password to change keys.");
       }
       if (request.password !== null) {
-        const { address, displayName } = info(keysOf(saved).document);
-        const problem = await passwordProblem(request.password, [address.slice(0, address.lastIndexOf("@")), displayName]);
+        const problem = await passwordProblem(request.password, [homeName(saved), info(keysOf(saved).document).displayName]);
         if (problem) throw new Problem(problem);
       }
       keyChange?.password?.registration.free();
