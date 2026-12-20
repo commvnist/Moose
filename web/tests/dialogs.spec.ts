@@ -64,7 +64,7 @@ const screen = {
       revealingInvites: 0, permissions: 1, permissionNames: [], webhooks: [],
     },
   },
-  messages: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1, 2], earlier: [], spans: {}, reports: [],
+  messages: {}, former: {}, badges: {}, loaded: {}, pins: {}, pending: [], uploads: [], ready: [1, 2], earlier: [], spans: {}, reports: [],
   inviteLink: null, callCheck: false, recovery: null, warning: null, notice: null, halted: null, banner: null, failures: 0,
   atHome: false, contacts: { verified: [], changed: [] }, notify: null, copies: null,
   home: {

@@ -295,6 +295,22 @@ test("the messages are one stop of the Tab key, and the arrows go from one to th
   expect(Math.abs(Number(await on()) - reached)).toBeLessThan(6);
 });
 
+test("the Delete key asks how to delete one's own message, also after that was closed", async ({ page }) => {
+  await open(page);
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("regretted");
+  await field.press("Enter");
+  const row = page.locator("[data-message]", { hasText: "regretted" });
+  const way = page.getByRole("button", { name: "Delete for everyone" });
+  for (let time = 0; time < 2; time++) {
+    await row.focus();
+    await page.keyboard.press("Delete");
+    await expect(way).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(way).toHaveCount(0);
+  }
+});
+
 test("the keyboard reaches and scrolls the list in every state", async ({ page }) => {
   const log = page.getByRole("log", { name: "Messages in general" });
   const states: [string, string, ((fake: Fake) => void) | null][] = [

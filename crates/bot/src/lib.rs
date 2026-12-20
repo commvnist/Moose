@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use comvoip_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message};
+use comvoip_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
 use comvoip_core::address::{Address, suggest_name};
 use comvoip_core::bot_commands::{self, CommandSecret};
 use comvoip_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
@@ -807,6 +807,8 @@ impl Session<'_> {
                 let _ = self.incoming.send(Incoming::Ready { member }.into());
             }
             Event::Failed { message, .. } => self.tell(message),
+            // Nothing said: a program would take it for a text.
+            Event::Message(m) if matches!(m.kind, rich::Kind::Deletion { .. }) => {}
             Event::Message(m) if m.sender != self.me => {
                 let (channel, id) = (m.channel, m.id);
                 if m.history && !before.get(&channel).is_some_and(|g| g.lacks(id)) {

@@ -42,7 +42,14 @@ pub enum Kind {
     /// New text for message `target`; it counts only if the same identity
     /// sent both, which readers check.
     Edit { target: u64 },
+    /// Message `target` is deleted for everyone; as an edit, it counts
+    /// only from the identity that sent it.
+    Deletion { target: u64 },
 }
+
+/// What a deletion says in the message's place to apps that know none and
+/// take it for an edit.
+pub const DELETED: &str = "This message was deleted.";
 
 /// A person's message as opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +94,17 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
                 Vec::new()
             },
             call: pb::CallNote::try_from(t.call).unwrap_or_default(),
+        }),
+        pb::content::Kind::Edit(e) if e.deleted => Some(Shown {
+            kind: Kind::Deletion { target: e.target },
+            text: String::new(),
+            attachments: Vec::new(),
+            reply_to: None,
+            target_ref: Some(reference(&e.target_ref)?),
+            emoji: Vec::new(),
+            previews: Vec::new(),
+            profile_key: Vec::new(),
+            call: pb::CallNote::None,
         }),
         pb::content::Kind::Edit(e) => Some(Shown {
             kind: Kind::Edit { target: e.target },

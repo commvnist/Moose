@@ -701,7 +701,7 @@ pub async fn after_message(
     m: &pb::SendMessage,
     now: u64,
 ) {
-    if m.control {
+    if m.control || !m.deletes.is_empty() {
         return;
     }
     let space = community.space();

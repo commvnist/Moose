@@ -51,6 +51,12 @@ class Engine {
       this.texts.map((t) => ({ ...t, queuedAt: 1, thread: null, title: "", attachments: [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
     );
   }
+  former() {
+    return "{}";
+  }
+  deletions_queued() {
+    return "[]";
+  }
   send_content(channel: number, json: string) {
     const { text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json) as Partial<Text>;
     const made = { ref: sendId, sendId, text, channel };

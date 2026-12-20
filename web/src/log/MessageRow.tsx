@@ -13,11 +13,11 @@ import {
   ReplyIcon,
   SmilePlusIcon,
   ThreadIcon,
-  TrashIcon,
 } from "../icons";
 import { bare, clock, full, time } from "../dates";
 import { onlyEmoji } from "../markdown";
 import { mentionsShown } from "../mentions";
+import { DeleteButton } from "../Deleting";
 import { EmojiPicker } from "../EmojiPicker";
 import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessageParts";
 import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
@@ -28,7 +28,13 @@ import { Attached, FileCard } from "./Files";
 import type { FileRef } from "./opened";
 
 /// What a member may do with a message, as bits.
-export const MAY = { react: 1, reply: 2, thread: 4, edit: 8, pin: 16, report: 32, remove: 64, person: 128 } as const;
+export const MAY = { react: 1, reply: 2, thread: 4, edit: 8, pin: 16, report: 32, remove: 64, person: 128, own: 256, here: 512 } as const;
+
+/// What "Delete" does to a message: `own` ones for everyone or from this
+/// device, as one chooses; others' as a moderator does, else only here.
+export type Removal = "everyone" | "here" | "moderate";
+export const removalOf = (may: number): Removal | "choose" | null =>
+  may & MAY.own ? "choose" : may & MAY.remove ? "moderate" : may & MAY.here ? "here" : null;
 
 /// What a row's controls do. One object for a conversation's whole life.
 export interface RowActions {
@@ -39,7 +45,7 @@ export interface RowActions {
   saveEdit(m: Shown, text: string, previews: LinkPreview[]): void;
   pin(m: ChatMessage): void;
   report(m: Shown, name: string): void;
-  remove(m: Shown, name: string): void;
+  remove(m: Shown, name: string, how: Removal): void;
   person(id: string): void;
   /// Goes to message `id`.
   jump(id: number): void;
@@ -60,8 +66,9 @@ export interface RowProps {
   name: string;
   /// The sender's address, whose profile picture shows.
   address?: string;
-  /// Marks a message a webhook posted, or one a bot sent.
-  mark?: "webhook" | "bot";
+  /// Marks a message a webhook posted, one a bot sent, or one from someone
+  /// no longer here.
+  mark?: "webhook" | "bot" | "former";
   /// The member who relayed a webhook's post.
   relayedBy?: string;
   /// The bot a slash command went to, by name.
@@ -89,8 +96,9 @@ export interface RowProps {
   focused: boolean;
   /// The one row the Tab key comes to.
   stop: boolean;
-  /// Its tools show; "react" with the emoji to choose from.
-  tools: boolean | "react";
+  /// Its tools show; "react" with the emoji to choose from, "delete" with
+  /// the ways to delete it.
+  tools: boolean | "react" | "delete";
   editing: boolean;
   state?: State;
   actions: RowActions;
@@ -203,6 +211,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
               </>
             )}
             {mark === "bot" && <span className="badge">Bot</span>}
+            {mark === "former" && <small className="muted">no longer here</small>}
             {when}
           </div>
         )}
@@ -276,7 +285,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
       </div>
       {!state && !editing && may !== 0 && may !== MAY.person && (
         tools ? (
-          <RowTools {...props} react={tools === "react"} />
+          <RowTools {...props} open={tools === true ? undefined : tools} />
         ) : (
           <button type="button" tabIndex={-1} className="visually-hidden" onClick={() => actions.tools(k)}>
             Message actions
@@ -316,18 +325,21 @@ export function NotSent({
 
 /// What can be done with a message: shown on the row pointed at, tapped or
 /// reached with the keyboard, and made only then.
-function RowTools({ k, shown, name, may, pinned, actions, react }: RowProps & { react: boolean }) {
+function RowTools({ k, shown, name, may, pinned, actions, open }: RowProps & { open?: "react" | "delete" }) {
   const message = shown.message;
-  const [picking, setPicking] = useState(react);
+  const [picking, setPicking] = useState(open === "react");
+  const [deleting, setDeleting] = useState(open === "delete");
+  const removal = removalOf(may);
   const button = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
-    if (react) setPicking(true);
-  }, [react]);
+    if (open === "react") setPicking(true);
+    if (open === "delete") setDeleting(true);
+  }, [open]);
   useLayoutEffect(() => {
-    if (!picking) return;
+    if (!picking && !deleting) return;
     actions.hold(k);
     return () => actions.hold(null);
-  }, [picking, k, actions]);
+  }, [picking, deleting, k, actions]);
   // Over the message, and under one that begins above the view.
   const bar = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -382,8 +394,14 @@ function RowTools({ k, shown, name, may, pinned, actions, react }: RowProps & { 
         )}
       {Boolean(may & MAY.report) &&
         tool("Report message", "Report message", <FlagIcon size={16} />, () => actions.report(shown, name))}
-      {Boolean(may & MAY.remove) &&
-        tool("Delete message", "Delete message", <TrashIcon size={16} />, () => actions.remove(shown, name))}
+      {removal && (
+        <DeleteButton
+          how={removal}
+          open={deleting}
+          onOpen={setDeleting}
+          onRemove={(how) => actions.remove(shown, name, how)}
+        />
+      )}
     </div>
   );
 }

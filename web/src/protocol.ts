@@ -137,6 +137,13 @@ export type Request =
       previews?: LinkPreview[];
       thread?: ThreadRef;
     }
+  /// Deletes this member's own message `id`, for everyone; or, `hide`, any
+  /// message on this device only. `agreed`: the server may learn by it who
+  /// wrote the message.
+  | { op: "deleteMessage"; channel: number; conversation?: string; id: number; hide?: boolean; agreed?: boolean }
+  /// Whether deleting this member's own message `id` in the community shown
+  /// tells the server who wrote it: boolean.
+  | { op: "deletingTells"; channel: number; id: number }
   /// Sends `/name args` sealed to the bot `bot` (hex identity).
   | { op: "command"; channel: number; bot: string; name: string; args: string }
   /// A bot card's name and commands, from its code: BotCard.
@@ -555,13 +562,16 @@ export interface Member {
   joinedAt: number;
   /// Held back by the verification level: they may read but not send.
   unverified: boolean;
-  /// No longer in a conversation, and known only by name and address, to
-  /// name what they wrote.
+  /// No longer here, and known only by name and address, to name what they
+  /// wrote.
   former?: boolean;
   /// Set for a bot: its commands, and what it may do in each channel.
   /// `reads`: the channels it may view.
   bot: { commands: BotCommand[]; grants: ChannelGrant[]; reads: number[] } | null;
 }
+
+/// What is known of someone who left a community.
+export type Former = Pick<Member, "identity" | "address" | "name" | "nickname">;
 
 /// A conversation's text channel, as far as this account reads it: one
 /// taken out of it may view no channel, but reads what its devices kept.
@@ -659,6 +669,17 @@ export interface ChatMessage {
   /// only from that message's own sender. `text`, `emoji` and `previews`
   /// are the new ones.
   edit?: { target: number };
+  /// Not shown: its sender deletes message `target` for everyone, which
+  /// `targetRef` names.
+  deletion?: { target: number };
+  /// What is left of a deleted message (deletions.ts): it said nothing.
+  deleted?: boolean;
+  /// Deleted on this device only.
+  hidden?: boolean;
+  /// This member's deletion of it waits to be sent.
+  deleting?: boolean;
+  /// The server knows who sent it: this device sent it signed in.
+  known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
   webhook?: number | null;
   /// A command for this bot (hex), which only the bot can read.
@@ -830,6 +851,9 @@ export interface Screen {
   connection: Connection;
   view: View | null;
   messages: Record<number, ChatMessage[]>;
+  /// Those who wrote or are named in the messages and are no longer
+  /// members, as last known, by id.
+  former: Record<string, Former>;
   /// Each channel's unread messages, for channels that have any.
   badges: Record<number, Badge>;
   /// Messages fetched by id for a channel's pins, beside its pages.
@@ -1112,7 +1136,9 @@ export type Push =
   /// The emoji last used on this device, likewise.
   | { type: "emoji"; used: string[] }
   /// A system notification to show, while the page isn't looked at.
-  | { type: "notify"; title: string; body: string; tag: string; place: string; conversation: boolean }
+  | { type: "notify"; title: string; body: string; tag: string; place: string; conversation: boolean; message: number }
+  /// Message `message` of `place` was deleted: its notification goes.
+  | { type: "unnotify"; place: string; message: number }
   | { type: "call"; where: string; event: CallEvent }
   /// This device was removed from its account, or the account's keys
   /// were changed on another device, and it kept nothing.

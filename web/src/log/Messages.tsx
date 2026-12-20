@@ -20,13 +20,14 @@ import {
 } from "react";
 import { day, full } from "../dates";
 import { ErrorBoundary } from "../ErrorBoundary";
+import { DeletedRow } from "../Deleting";
 import { ArrowDownIcon } from "../icons";
 import { plain } from "../markdown";
 import { mentionNames } from "../mentions";
 import type { Member, Role, Span, Webhook } from "../protocol";
 import type { Shown } from "../rich";
 import { Log, type LogHandle } from "./Log";
-import { joined, MAY, MessageRow, type RowActions, type State } from "./MessageRow";
+import { joined, MAY, MessageRow, removalOf, type RowActions, type State } from "./MessageRow";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
 /// A row: a message, and how it stands where it is on its way.
@@ -55,6 +56,9 @@ export interface Common {
   maySend: boolean;
   /// May delete others' messages.
   canDelete: boolean;
+  /// Whether this member's own messages can be deleted here, and any taken
+  /// off this device.
+  takesBack: boolean;
   /// This member, who may report others' messages; unset where nothing is
   /// reported (a conversation).
   reportAs?: string;
@@ -89,24 +93,27 @@ export function rowOf({ shown, state }: Entry, common: Common) {
   // One that stands for a call is no one's words to act on.
   const canAct = common.maySend && !!message.ref && !message.call;
   const mine = message.sender === common.me;
-  const replied = shown.replied?.message;
+  const replied = shown.replied && shown.replied !== "deleted" ? shown.replied.message : undefined;
   let may = 0;
-  if (!state) {
+  if (shown.gone || message.deleting) {
+    if (common.threads && message.hash && !message.thread) may |= MAY.thread;
+  } else if (!state) {
     if (canAct) may |= MAY.react | MAY.reply;
     if (canAct && mine && message.webhook == null && shown.text) may |= MAY.edit;
     if (common.threads && message.hash && !message.thread && !message.call) may |= MAY.thread;
     if (common.pins && message.hash && !message.call) may |= MAY.pin;
     if (common.reportAs !== undefined && !mine) may |= MAY.report;
     if (common.canDelete) may |= MAY.remove;
+    if (common.takesBack && message.ref) may |= mine && message.webhook == null ? MAY.own | MAY.here : MAY.here;
   }
-  if (common.people && sender && !sender.former && !hook) may |= MAY.person;
+  if (!shown.gone && common.people && sender && !sender.former && !hook) may |= MAY.person;
   return {
     k: rowKey(message),
     shown,
     state,
     name: hook ?? name,
     address: hook ? undefined : sender?.address,
-    mark: hook ? ("webhook" as const) : sender?.bot ? ("bot" as const) : undefined,
+    mark: hook ? ("webhook" as const) : sender?.bot ? ("bot" as const) : sender?.former ? ("former" as const) : undefined,
     relayedBy: hook ? name : undefined,
     commandFor: message.commandFor ? (bot ? nameIn(members, message.commandFor) : "a bot") : undefined,
     repliedName: replied ? (webhookName(replied, webhooks) ?? nameIn(members, replied.sender)) : undefined,
@@ -232,7 +239,7 @@ export function Messages({
   const [inside, setInside] = useState<string | null>(null);
   const place = useRef(0);
   const [pointed, setPointed] = useState<string | null>(null);
-  const [tapped, setTapped] = useState<{ key: string; react: boolean } | null>(null);
+  const [tapped, setTapped] = useState<{ key: string; open?: "react" | "delete" } | null>(null);
   const [holding, setHolding] = useState<string | null>(null);
   /// Reached with the keyboard, not by a press.
   const [keyed, setKeyed] = useState(false);
@@ -246,14 +253,18 @@ export function Messages({
   const mine = useMemo<RowActions>(
     () => ({
       ...actions,
-      hold: setHolding,
+      hold: (key) => {
+        setHolding(key);
+        // What a key opened was closed: the same key opens it again.
+        if (key === null) setTapped((was) => (was?.open ? { key: was.key } : was));
+      },
       edit: (key) => {
         if (key !== null) log.current?.hold(key);
         actions.edit(key);
       },
       tools: (key) => {
         log.current?.hold(key);
-        setTapped({ key, react: false });
+        setTapped({ key });
         requestAnimationFrame(() => log.current?.row(key)?.querySelector<HTMLElement>(".message-action")?.focus());
       },
     }),
@@ -328,6 +339,15 @@ export function Messages({
       take();
       return onWrite();
     }
+    if (e.key === "Delete" && plainKey && i >= 0) {
+      const { shown } = entries[i];
+      const { may, name } = rowOf(entries[i], common);
+      const how = removalOf(may);
+      if (how) take();
+      if (how === "choose") setTapped({ key, open: "delete" });
+      else if (how) actions.remove(shown, name, how);
+      return;
+    }
     if (!plainKey || e.key.length !== 1 || !on) return;
     // Letters act on the message the keyboard is on; any other key, and one
     // typed after a press, is the start of a message.
@@ -338,7 +358,7 @@ export function Messages({
       if (letter === "r" && may & MAY.reply) return take(), actions.reply(entry.shown);
       if (letter === "t" && may & MAY.thread) return take(), actions.openThread(entry.shown.message.id);
       if (letter === "e" && may & MAY.edit) return take(), actions.edit(key);
-      if (e.key === "+" && may & MAY.react) return take(), setTapped({ key, react: true });
+      if (e.key === "+" && may & MAY.react) return take(), setTapped({ key, open: "react" });
       if (e.key === " ") return;
     }
     onWrite();
@@ -375,7 +395,7 @@ export function Messages({
     if (!getSelection()?.isCollapsed) return;
     const key = rowAt(e.target);
     if (key !== null) log.current?.hold(key);
-    setTapped(key === null || tapped?.key === key ? null : { key, react: false });
+    setTapped(key === null || tapped?.key === key ? null : { key });
   };
 
   // -- Selecting across rows --------------------------------------------------------
@@ -448,7 +468,7 @@ export function Messages({
     const message = entry?.shown.message;
     const before = newest.current;
     newest.current = message?.id ?? before;
-    if (!entry || !message || before === null || message.id <= before || message.sender === common.me) return;
+    if (!entry || !message || before === null || message.id <= before || message.sender === common.me || entry.shown.gone) return;
     const { name } = rowOf(entry, common);
     setHeard(`${name}: ${entry.shown.held ? "a hidden message" : plain(entry.shown.text).slice(0, 200) || "a file"}`);
   }, [entries]);
@@ -499,15 +519,26 @@ export function Messages({
           </div>
         )}
         <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
-          <MessageRow
-            {...rowFor(entry)}
-            grouped={grouped}
-            callLast={message.id === lastCall}
-            focused={message.id !== 0 && message.id === focused}
-            stop={key === stop}
-            tools={key === tools && (tapped?.key === key && tapped.react ? "react" : true)}
-            editing={key === editing}
-          />
+          {entry.shown.gone || message.deleting ? (
+            <DeletedRow
+              k={key}
+              id={message.id}
+              waiting={!entry.shown.gone}
+              replies={rowFor(entry).may & MAY.thread ? rowFor(entry).replies : 0}
+              stop={key === stop}
+              onThread={actions.openThread}
+            />
+          ) : (
+            <MessageRow
+              {...rowFor(entry)}
+              grouped={grouped}
+              callLast={message.id === lastCall}
+              focused={message.id !== 0 && message.id === focused}
+              stop={key === stop}
+              tools={key === tools && ((tapped?.key === key && tapped.open) || true)}
+              editing={key === editing}
+            />
+          )}
         </ErrorBoundary>
       </div>
     );

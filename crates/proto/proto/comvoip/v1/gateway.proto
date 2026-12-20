@@ -449,7 +449,9 @@ message SendMessage {
   // 16 random bytes the device chose when it queued the text, sent again
   // with every retry of it: a server that already stored a message with
   // this id from this device in this space answers with that message's
-  // acceptance and stores nothing. Empty: none (keyring messages).
+  // acceptance and stores nothing. Empty: none (keyring messages). Sent
+  // sealed, the same `delete_tag` stands for "this device": every reader
+  // knows the send id, and only the sender can make the tag.
   bytes send_id = 5;
   // Files uploaded for this message (CreateUpload), at most 10: each
   // uploaded by this identity for this space and channel, complete, never
@@ -482,6 +484,42 @@ message SendMessage {
   // ALREADY_DONE and stores nothing. NOT_PERMITTED unless the sender may
   // relay that webhook and the channel is its channel.
   uint64 webhook_post = 40;
+  // What lets this message's sender, and nobody else, have the server
+  // delete it later: SHA-256("comvoip.v1 delete-tag" || secret), where
+  // `secret` is made from the sender's identity key and the message's ref
+  // (comvoip-core `deletion`), so any device of theirs can make it again.
+  // It names no one and differs for every message. 32 bytes, or empty.
+  // Servers give it to no reader, only to the space's other servers.
+  bytes delete_tag = 60;
+  // This message takes back earlier ones of its sender's in the channel
+  // (a message and its edits), at most 50: deleted in the transaction
+  // that stores this one. NOT_PERMITTED, storing nothing, when one isn't
+  // shown to be the sender's. Such a message may come from any reader,
+  // passes slow mode, wakes nobody, and shows nothing but the deletion.
+  // MALFORMED with `control`, `pins`, `webhook_post` or attachments.
+  //
+  // One that takes back nothing of its sender's that was still here is a
+  // text like any other: its sender must be allowed to send, and slow mode
+  // holds it. Sealed, CONTROL tokens pay for a deletion that takes
+  // something back; ALREADY_DONE when it would take back nothing, which
+  // SEND tokens pay for. SEND_SIGNED_IN when the server knows which device
+  // sent one named: only that device's member deletes it, signed in.
+  repeated Deletion deletes = 61;
+}
+
+// One message to delete, shown to be the sender's by the secret its
+// `delete_tag` was made from. One stored with no tag (by an app before
+// 0.7) is theirs if one of their devices sent it signed in
+// (SEND_SIGNED_IN otherwise); one sent sealed with no tag can't be shown
+// to be anyone's, and stays.
+message Deletion {
+  uint64 id = 1;
+  bytes secret = 2; // 32 bytes
+}
+
+// What a deletion message deletes, as a server stores it.
+message Deletions {
+  repeated Deletion deletions = 1;
 }
 
 // The mentions a message's text names (design 0011). Identities and roles
@@ -514,6 +552,10 @@ enum WakeLevel {
 message MessageAccepted {
   uint64 id = 1;
   uint64 server_time = 2;
+  // Those of SendMessage.deletes this server no longer holds, also when
+  // they were gone before. One left out stays stored, sealed. `id` itself,
+  // where the message was stored by an earlier try and deleted since.
+  repeated uint64 deleted = 60;
 }
 
 message StoredMessage {
@@ -528,6 +570,13 @@ message StoredMessage {
   bool pins = 51;            // as SendMessage.pins
   uint32 replies = 52;       // in history answers: messages in the thread this one roots
   uint64 last_reply_at = 53; // the newest of those's server time, 0 for none
+  // Stored with SendMessage.deletes: readers take nothing from it but the
+  // deletion its sealed content names.
+  bool deletion = 60;
+  // Its sender deleted it, and replies in its thread remain: the SHA-256
+  // its envelope had, which they name it by. `envelope` is then empty.
+  // Only in answers to GetHistory.deleted_roots.
+  bytes deleted_hash = 61;
 }
 
 // Messages before `before` (0: the newest), newest first, at most `limit`
@@ -544,6 +593,15 @@ message GetHistory {
   // Only these messages of the channel (at most 50, else MALFORMED),
   // whatever their thread; the other filters are ignored.
   repeated uint64 ids = 52;
+  // Also the roots their senders deleted whose threads have replies
+  // (StoredMessage.deleted_hash). Apps before 0.7 can't show them.
+  bool deleted_roots = 60;
+  // Only deletions (StoredMessage.deletion) of the channel and all its
+  // threads, with ids above `after`, oldest first; `before` and the other
+  // filters are ignored. A server from before 0.7 ignores this and answers
+  // the channel's newest page.
+  bool deletions = 61;
+  uint64 after = 62;
 }
 
 message Messages {

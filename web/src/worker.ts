@@ -89,6 +89,7 @@ import type {
   CustomEmoji,
   LinkPreview,
   ConversationScreen,
+  Former,
   Envelope,
   FileInfo,
   FriendRequest,
@@ -124,6 +125,8 @@ import {
 import { Sent } from "./changes";
 import { roomFor } from "./pictures";
 import { Reading } from "./reading";
+import { deletionKey, emptied } from "./deletions";
+import { editsMessage } from "./rich";
 import { takesNaming } from "./threads";
 import { communityKey, domainOf, hostNaming, originOf, parseCommunityKey, parseHost, serverName } from "./links";
 import {
@@ -483,6 +486,7 @@ function emptyScreen(host: string): Screen {
     connection: "connecting",
     view: null,
     messages: {},
+    former: {},
     badges: {},
     loaded: {},
     pins: {},
@@ -1382,6 +1386,9 @@ type EngineEvent =
   | { type: "failed"; channel: number | null; message: string; unsent: Unsent | null }
   | { type: "admissionRefused"; message: string }
   | { type: "deleted"; channel: number; id: number }
+  | { type: "deletedRoot"; channel: number; id: number; hash: string; serverTime: number; replies: number; lastReplyAt: number }
+  | { type: "deletionRefused"; channel: number; id: number; message: string; ask: boolean }
+  | { type: "deletionKept"; channel: number; id: number }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
   /// gives them.
   /// `by` null, `id` 0 and no pins: the channel pins nothing yet.
@@ -1565,6 +1572,9 @@ async function redeemTicket(where: string, event: { channel: number; via: string
 const COMMUNITY_EVENTS = new Set([
   "message",
   "deleted",
+  "deletedRoot",
+  "deletionRefused",
+  "deletionKept",
   "ready",
   "changed",
   "notice",
@@ -1739,6 +1749,12 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         deleted(c.host, c, event.channel, event.id);
         changed = true;
         break;
+      case "deletedRoot":
+      case "deletionRefused":
+      case "deletionKept":
+        deletionEvent(c.host, c, event);
+        changed = true;
+        break;
       case "pins":
         screen.pins[event.channel] = event.pins;
         void fetchPinned(c, event.channel);
@@ -1814,6 +1830,8 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   if (c.community) c.community.screen.view = screen.view;
   showKept(c.host, c);
   judgeHeld(c);
+  markDeleting(c);
+  nameFormer(c);
   learnAddresses(screen.view.community?.members ?? []);
   if (screen.view.member && kept?.intent) {
     // In: no session is made from the intent again, so neither are the
@@ -1910,8 +1928,11 @@ function placeIn(list: ChatMessage[], id: number): number {
 function change(list: ChatMessage[] | undefined, id: number, fields: Partial<ChatMessage & Pick<KeptMessage, "shown">>) {
   if (!list) return;
   const at = placeIn(list, id);
+  if (list[at]?.id === id) changeAt(list, at, fields);
+}
+
+function changeAt(list: ChatMessage[], at: number, fields: Partial<ChatMessage & Pick<KeptMessage, "shown">>) {
   const was = list[at];
-  if (was?.id !== id) return;
   list[at] = { ...was, ...fields };
   if (judged.has(was)) judged.add(list[at]);
 }
@@ -1923,6 +1944,9 @@ function addMessage(
   m: KeptMessage,
   where: string,
 ): boolean {
+  // An edit of a deleted message would show what it said.
+  if (m.edit && m.targetRef && isDeleted(m.sender, m.targetRef)) return false;
+  m = asLeft(m);
   // Kept by the message that carries them, so another message naming the
   // same file with other secrets changes nothing of this one's. A message
   // shown from what this device kept takes them again as it arrives.
@@ -1944,7 +1968,12 @@ function addMessage(
   }
   const list = (screen.messages[m.channel] ??= []);
   const at = placeIn(list, m.id);
-  const shown = list[at]?.id === m.id ? list[at] : undefined;
+  let shown = list[at]?.id === m.id ? list[at] : undefined;
+  if (shown?.deleted && !shown.sender && m.sender) {
+    // Only the server said it was deleted, and this device kept it.
+    list.splice(at, 1);
+    shown = undefined;
+  }
   if (shown) {
     // A page of history counts a thread's replies anew, and names a
     // message kept by an app that kept no hashes.
@@ -1969,6 +1998,8 @@ function addMessage(
     ...rich(m),
     // Kept with it, so keeping it again (marked, say) keeps it too.
     ...(m.shown ? { shown: m.shown } : {}),
+    ...(m.deleted ? { deleted: true } : {}),
+    ...(m.hidden ? { hidden: true } : {}),
     ...(m.webhook != null ? { webhook: m.webhook } : {}),
     ...(m.commandFor ? { commandFor: m.commandFor } : {}),
     ...(m.call ? { call: m.call } : {}),
@@ -1978,16 +2009,18 @@ function addMessage(
   return true;
 }
 
-/// Where a message goes and what names it: kept with it, so a reply
-/// shown from what this device kept stays in its thread.
+/// Where a message goes, what names it, and whether the server knows its
+/// sender: kept with it, so a reply shown from what this device kept stays
+/// in its thread.
 function placement(
-  m: Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt">,
-): Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt"> {
+  m: Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt" | "known">,
+): Pick<ChatMessage, "thread" | "title" | "hash" | "replies" | "lastReplyAt" | "known"> {
   return {
     ...(m.thread ? { thread: { id: m.thread.id, hash: m.thread.hash } } : {}),
     ...(m.title ? { title: legible(m.title) } : {}),
     ...(m.hash ? { hash: m.hash } : {}),
     ...(m.replies !== undefined ? { replies: m.replies, lastReplyAt: m.lastReplyAt } : {}),
+    ...(m.known ? { known: true } : {}),
   };
 }
 
@@ -2062,6 +2095,8 @@ interface Keeper {
   /// The session whose kept messages were shown, so a new one shows them
   /// again.
   keptFor: Session | null;
+  /// Some shown message's deletion waits to be sent.
+  deleting?: boolean;
   /// Messages deleted for everyone while kept ones were being read, as
   /// `channel:id`, which the reading mustn't show again.
   dropped: Set<string>;
@@ -2104,12 +2139,13 @@ function placeOf(where: string, k: Keeper, kept: History | Held | null = history
 
 /// A message event as the engine gives it (crates/wasm `event_json`): what
 /// a message lacks is null there.
-type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit"> & {
+type ArrivedMessage = Omit<ChatMessage, "attachments" | "replyTo" | "targetRef" | "reaction" | "edit" | "deletion"> & {
   attachments: ArrivedFile[];
   replyTo: number | null;
   targetRef: string | null;
   reaction: NonNullable<ChatMessage["reaction"]> | null;
   edit: NonNullable<ChatMessage["edit"]> | null;
+  deletion: NonNullable<ChatMessage["deletion"]> | null;
 };
 
 /// What a note of a call says to apps that don't know it: the first is
@@ -2139,13 +2175,17 @@ function isNote(where: string, m: ArrivedMessage, note: CallNote): boolean {
 function received(
   where: string,
   k: Keeper & { screen: { loaded?: Screen["loaded"] } },
-  event: ArrivedMessage & { profileKey?: string | null },
+  event: ArrivedMessage & { profileKey?: string | null; serverKnows?: boolean },
 ): KeptMessage | null {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
     if (sender) learnProfileKey(sender.address, event.profileKey);
   }
-  const m: KeptMessage = {
+  if (event.deletion) {
+    if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
+    return null;
+  }
+  const m: KeptMessage = asLeft({
     id: event.id,
     channel: event.channel,
     sender: event.sender,
@@ -2153,6 +2193,7 @@ function received(
     serverTime: event.serverTime,
     text: event.text,
     held: event.held ?? null,
+    ...(event.serverKnows ? { known: true } : {}),
     ...(event.webhook != null ? { webhook: event.webhook } : {}),
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
     ...(event.call && isNote(where, event, event.call) ? { call: event.call } : {}),
@@ -2164,12 +2205,14 @@ function received(
     })),
     ...placement(event),
     ...rich(event),
-  };
+  });
   const loaded = k.screen.loaded;
   if (wanted.delete(`${where}#${m.channel}:${m.id}`) && loaded && !k.screen.messages[m.channel]?.some((x) => x.id === m.id)) {
     showBeside(where, { loaded }, m);
     return null;
   }
+  // An edit of a deleted message would show what it said, and isn't kept.
+  if (m.edit && m.targetRef && isDeleted(m.sender, m.targetRef)) return null;
   // The text an edit gives its message goes with that message too, here
   // and where it is kept (History.keep does the same for one kept only
   // there), so it is found by what it says now.
@@ -2188,7 +2231,214 @@ function received(
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
   if (target && edits(m, target)) change(list, target.id, { shown: { text: m.text, by: m.id } });
   readings.get(k.screen.messages)?.get(m.channel)?.arrived(m);
-  return m;
+  return m.deleted ? null : m;
+}
+
+/// The messages remembered as deleted, for everyone or here alone; the
+/// oldest are forgotten past this many, when neither the server nor what
+/// is kept here holds them any more.
+const REMEMBERED = 2_000;
+type Remembered = "deleted" | "hidden" | "unmatched";
+let remembered: { of: Saved | null } & Record<Remembered, Set<string>> = {
+  of: null,
+  deleted: new Set(),
+  hidden: new Set(),
+  /// Deletions whose message hasn't been seen: their sender's word, should
+  /// the server still hold it and give it later.
+  unmatched: new Set(),
+};
+/// A save of them is on its way.
+let remembering = false;
+/// Messages (as deletionKey) whose deletion would tell the server who wrote
+/// them: the person is asked first.
+const tellsServer = new Set<string>();
+
+function memory(): typeof remembered {
+  if (remembered.of !== saved) {
+    remembered = {
+      of: saved,
+      deleted: new Set(saved?.deleted),
+      hidden: new Set(saved?.hidden),
+      unmatched: new Set(saved?.unmatched),
+    };
+  }
+  return remembered;
+}
+
+function remember(what: Remembered, key: string) {
+  const set = memory()[what];
+  if (!saved || set.has(key)) return;
+  set.add(key);
+  const list = (saved[what] ??= []);
+  list.push(key);
+  while (list.length > REMEMBERED) set.delete(list.shift()!);
+  // Saved once for all that arrive together, as after a time away.
+  if (remembering) return;
+  remembering = true;
+  setTimeout(() => {
+    remembering = false;
+    void persist();
+  });
+}
+
+function isDeleted(sender: string, ref: string): boolean {
+  const key = deletionKey(sender, ref);
+  return memory().unmatched.has(key) || memory().deleted.has(key);
+}
+
+/// `m`, or what is left of it where it was deleted.
+function asLeft(m: KeptMessage): KeptMessage {
+  if (!m.ref || m.deleted) return m;
+  const key = deletionKey(m.sender, m.ref);
+  if (isDeleted(m.sender, m.ref)) {
+    remember("deleted", key);
+    return emptied(m);
+  }
+  return memory().hidden.has(key) ? emptied(m, true) : m;
+}
+
+type Emptying = Keeper & { screen: { loaded?: Screen["loaded"] } };
+
+/// `sender` deletes their message `id` with ref `ref`: what it said goes
+/// from the screen, its notification and what this device kept. One with
+/// another sender or ref isn't theirs, and stays.
+function takeDeletion(where: string, k: Emptying, channel: number, id: number, sender: string, ref: string) {
+  // One "Not sent" here had arrived after all.
+  const sent = sender === k.screen.view?.me ? k.screen.pending.find((p) => p.ref === ref) : undefined;
+  if (sent) {
+    k.screen.pending = k.screen.pending.filter((p) => p !== sent);
+    settled(sent.key, "arrived");
+  }
+  if (memory().deleted.has(deletionKey(sender, ref))) return;
+  remember("unmatched", deletionKey(sender, ref));
+  empty(where, k, channel, id, sender, ref, false);
+}
+
+/// Empties the message `sender` sent with ref `ref`, shown or kept.
+function empty(where: string, k: Emptying, channel: number, id: number, sender: string, ref: string, hidden: boolean) {
+  const what = hidden ? "hidden" : "deleted";
+  const key = deletionKey(sender, ref);
+  // Before it leaves the screen, so that what goes wrong there leaves no
+  // text behind.
+  const into = history ?? held;
+  const place = placeOf(where, k, into);
+  if (place) into!.empty(place, channel, id, sender, ref, hidden, (kept) => kept && remember(what, key));
+  for (const lists of [k.screen.messages, k.screen.loaded]) {
+    const list = lists?.[channel];
+    if (!lists || !list) continue;
+    const found = new Set(list.filter((m) => m.sender === sender && m.ref === ref && !(m.deleted && !!m.hidden === hidden)));
+    if (found.size === 0) continue;
+    remember(what, key);
+    for (const m of found) {
+      m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
+      postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
+      readings.get(k.screen.messages)?.get(channel)?.forget(m.id);
+      const root = m.thread && !m.deleted ? list.findIndex((x) => x.id === m.thread!.id) : -1;
+      if (list[root]?.replies) changeAt(list, root, { replies: list[root].replies! - 1 });
+    }
+    lists[channel] = list
+      .filter((m) => !((m.edit || m.reaction) && m.targetRef === ref))
+      .map((m) => (found.has(m) ? emptied(m, hidden) : m));
+  }
+}
+
+/// What the server answers of deletions.
+function deletionEvent(
+  where: string,
+  k: Emptying & { screen: { notice: string | null; failures: number } },
+  event: Extract<EngineEvent, { type: "deletedRoot" | "deletionRefused" | "deletionKept" }>,
+) {
+  if (event.type === "deletionKept") {
+    k.screen.notice =
+      "Your message goes from everyone's app as it connects, but the server keeps its copy, which it can't read: it couldn't tell that the message is yours.";
+    return;
+  }
+  if (event.type === "deletionRefused") {
+    const m = withEdits(k, event.channel, event.id)[0];
+    if (event.ask && m?.ref) tellsServer.add(deletionKey(m.sender, m.ref));
+    k.screen.notice = `Your message wasn't deleted. ${event.message}`;
+    k.screen.failures += 1;
+    return;
+  }
+  const { channel, id, hash, serverTime, replies, lastReplyAt } = event;
+  const left: KeptMessage = {
+    id,
+    channel,
+    sender: "",
+    sentAt: serverTime,
+    serverTime,
+    text: "",
+    attachments: [],
+    hash,
+    replies,
+    lastReplyAt,
+    deleted: true,
+  };
+  const shown = k.screen.messages[channel]?.some((m) => m.id === id);
+  if (wanted.delete(`${where}#${channel}:${id}`) && !shown) (k.screen.loaded![channel] ??= []).push(left);
+  else addMessage(k.screen, left, where);
+}
+
+/// The session `k`'s messages go through: a community's may be at another
+/// server.
+function sessionIn(k: Keeper): Session | null {
+  return "community" in k ? engineOf(k as Conn) : k.session;
+}
+
+/// Marks the messages whose deletion waits to be sent, as the engine's
+/// queue has it: a refused one shows again.
+function markDeleting(k: Emptying) {
+  const session = sessionIn(k);
+  if (!session) return;
+  const queued = JSON.parse(session.deletions_queued()) as [number, number][];
+  if (queued.length === 0 && !k.deleting) return;
+  k.deleting = queued.length > 0;
+  for (const lists of [k.screen.messages, k.screen.loaded]) {
+    for (const [channel, list] of Object.entries(lists ?? {})) {
+      list.forEach((m, at) => {
+        const deleting = queued.some(([c, id]) => c === Number(channel) && id === m.id);
+        if (deleting !== !!m.deleting) changeAt(list, at, { deleting });
+      });
+    }
+  }
+}
+
+/// This member's own message `id`, then its edits, oldest first.
+function withEdits(k: Emptying, channel: number, id: number): ChatMessage[] {
+  const list = [...(k.screen.messages[channel] ?? []), ...(k.screen.loaded?.[channel] ?? [])];
+  const m = list.find((x) => x.id === id);
+  if (!m) return [];
+  const edited = new Map(list.filter((e) => e.ref && editsMessage(e, m)).map((e) => [e.id, e]));
+  return [m, ...[...edited.values()].sort((a, b) => a.id - b.id)];
+}
+
+/// Whether deleting this member's own message `id` for everyone tells the
+/// server that they wrote it, which it doesn't know.
+function deletingTells(where: string, k: Emptying, channel: number, id: number): boolean {
+  if (where.includes("/")) return false;
+  const named = withEdits(k, channel, id);
+  const m = named[0];
+  if (!m?.ref || named.every((x) => x.known)) return false;
+  return tellsServer.has(deletionKey(m.sender, m.ref)) || sessionIn(k)?.seals_deletions(channel) === false;
+}
+
+/// Deletes this member's own message `id` for everyone, or (`hide`) any
+/// message on this device alone. `agreed`: the server may learn from it
+/// who wrote the message.
+function deleteMessage(where: string, k: Emptying, channel: number, id: number, hide: boolean, agreed: boolean) {
+  const own = withEdits(k, channel, id);
+  const m = own[0];
+  if (!m?.ref || m.deleted) throw new Problem("That message can't be deleted from here.");
+  if (hide) {
+    empty(where, k, channel, id, m.sender, m.ref, true);
+    return;
+  }
+  const session = sessionIn(k);
+  if (m.deleting || !session) return;
+  const named = own.map((x) => ({ id: x.id, ref: x.ref! }));
+  const signing = own.every((x) => x.known) ? "known" : agreed ? "agreed" : "";
+  session.delete_message(channel, JSON.stringify(named), m.thread ? JSON.stringify(m.thread) : "", signing, Date.now());
+  markDeleting(k);
 }
 
 /// What a message carries beyond its text and files, leaving out what it
@@ -2274,6 +2524,7 @@ function showKept(where: string, k: Keeper) {
       for (const m of messages) addKept(where, k, m);
       k.screen.earlier = earlier;
       judgeHeld(k);
+      markDeleting(k);
       push();
       countViewed();
     },
@@ -2334,6 +2585,7 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
         k.screen.spans[channel] = span;
         k.screen.earlier = k.screen.earlier.filter((c) => c !== channel).concat(span.before > 0 ? [channel] : []);
         judgeHeld(k);
+        markDeleting(k);
         push();
       },
     },
@@ -2361,11 +2613,14 @@ async function search(where: string, conversation: boolean, k: Keeper | null | u
   // What automod hides is found only by those who may show it.
   const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
   const session = k?.session;
+  // Gone from view already, and found again only if the server refuses.
+  const queued = JSON.parse((k && sessionIn(k)?.deletions_queued()) || "[]") as [number, number][];
+  const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
   return history.search(
     [{ ...place, channels }],
     query,
     SEARCH_LIMIT,
-    (h) => moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text),
+    (h) => !deleting.has(`${h.channel}:${h.id}`) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
   );
 }
 
@@ -3208,7 +3463,7 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
       if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
       // Reactions and edits change messages already counted; a call
       // declined was told to its caller as it happened.
-      if (m.sender === me || m.reaction || m.edit || m.call === "declined") continue;
+      if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined") continue;
       badge ??= out.channels[channel] = { count: 0, mentions: 0 };
       badge.count += 1;
       if (m.mention) badge.mentions += 1;
@@ -3238,6 +3493,32 @@ function notifySettings(): SavedNotify | null {
   return (saved.notify ??= { on: false, text: true, levels: {}, push: null, tokens: {} });
 }
 
+/// Who `id` was in `k`, as last known, where they aren't a member now.
+function formerOf(k: Keeper, id: string): Former | undefined {
+  const session = sessionIn(k);
+  if (!session) return undefined;
+  return (JSON.parse(session.former(JSON.stringify([id]))) as Record<string, Former>)[id];
+}
+
+/// Names on `c`'s screen those its messages are from or name who are no
+/// longer members, as its log and their own messages last named them.
+/// Nothing is asked of the server for it.
+function nameFormer(c: Conn) {
+  const community = c.screen.view?.community;
+  const engine = engineOf(c);
+  if (!community || !engine) return;
+  const here = new Set(community.members.map((m) => m.id));
+  const missing = new Set<string>();
+  const add = (id: string) => id && !here.has(id) && missing.add(id);
+  for (const lists of [c.screen.messages, c.screen.loaded]) {
+    for (const m of Object.values(lists).flat()) {
+      add(m.sender);
+      if (m.text.includes("<@")) for (const [, id] of m.text.matchAll(/<@([0-9a-f]{64})>/g)) add(id);
+    }
+  }
+  c.screen.former = missing.size > 0 ? (JSON.parse(engine.former(JSON.stringify([...missing]))) as Screen["former"]) : {};
+}
+
 /// Asks the page to show a notification for message `m` at `place`, when
 /// notifications are on, the message is new and from someone else, and
 /// the place's level asks for it: every message of a conversation, and in
@@ -3255,7 +3536,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   if (level === "mentions" && !mention) return;
   const community = view.community;
   const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
-  const who = members.get(m.sender);
+  const who = members.get(m.sender) ?? formerOf(k, m.sender);
   const sender = who ? who.nickname || who.name : "Someone";
   let heading: string;
   if (conversation) {
@@ -3271,7 +3552,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   const text = plain(m.text, true)
     .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
     .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
-      const x = members.get(id);
+      const x = members.get(id) ?? formerOf(k, id);
       return `@${x ? x.nickname || x.name : "someone"}`;
     });
   const files = m.attachments.length;
@@ -3280,7 +3561,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
       ? "Mentioned you"
       : "New message"
     : text.slice(0, 200) || (files ? `Sent ${files === 1 ? "a file" : `${files} files`}` : "New message");
-  postMessage({ type: "notify", title: heading, body, tag: place, place, conversation });
+  postMessage({ type: "notify", title: heading, body, tag: place, place, conversation, message: m.id });
 }
 
 /// Gives the server of `place` (a community's host or a conversation's
@@ -4151,6 +4432,12 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         deleted(s.key, s, event.channel, event.id);
         changed = true;
         break;
+      case "deletedRoot":
+      case "deletionRefused":
+      case "deletionKept":
+        deletionEvent(s.key, s, event);
+        changed = true;
+        break;
       case "moved":
         followMove(c, s, event.domain, event.space);
         return;
@@ -4197,6 +4484,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   notePeople(s);
   showKept(s.key, s);
   judgeHeld(s);
+  markDeleting(s);
   askReplica(s);
   learnAddresses(screen.view.community?.members ?? []);
   // Kept until the server has answered: an invite that came while it
@@ -9136,6 +9424,22 @@ async function serve(request: Request): Promise<unknown> {
       target.session.send_content(request.channel, JSON.stringify({ ...message, thread }), Date.now());
       target.flush();
       push();
+      return null;
+    }
+    case "deletingTells": {
+      const k = conns.get(active);
+      return k ? deletingTells(active, k, request.channel, request.id) : false;
+    }
+    case "deleteMessage": {
+      const where = request.conversation ?? active;
+      const target = sessionOf(where);
+      const k = where.includes("/") ? findSpace(where) : conns.get(where);
+      if (!target || !k) throw new Problem("Not connected yet.");
+      target.screen.notice = null;
+      deleteMessage(where, k, request.channel, request.id, request.hide === true, request.agreed === true);
+      // Gone from view before the server is asked.
+      push();
+      target.flush();
       return null;
     }
     case "openThread": {

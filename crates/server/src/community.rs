@@ -743,6 +743,7 @@ impl CommunityService {
         }
         for delete in [
             "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM deleted_sends WHERE space = $1",
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
@@ -944,6 +945,7 @@ impl CommunityService {
         let mut tx = self.pool.begin().await?;
         for delete in [
             "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM deleted_sends WHERE space = $1",
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
@@ -994,6 +996,7 @@ impl CommunityService {
         let mut tx = self.pool.begin().await?;
         for delete in [
             "DELETE FROM messages WHERE space = $1",
+            "DELETE FROM deleted_sends WHERE space = $1",
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",

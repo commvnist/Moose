@@ -2,14 +2,16 @@
 //! anonymous tokens, when it is filled, and which texts go sealed.
 //!
 //! While signed in to a community that knows `GetSendTokens`, the engine
-//! fetches a fixed batch of tokens for every channel it may send in, at a
+//! fetches a fixed batch of tokens for every channel it may send in, and
+//! of those that pay for deletions for every channel it reads, at a
 //! random moment in the first minutes of each hour and after an entry that
 //! narrows rights, and tops a channel up when it runs out. A text then goes
 //! as a request with no session, which the app posts to the server's
 //! `/v1/sealed` ([`Engine::take_sealed`]) and whose answer it feeds back as
 //! any frame ([`Engine::receive`]). Anything the server takes only signed
 //! in (pins, slow mode, files for now), and any text the wallet can't pay
-//! for, goes on the connection as before.
+//! for, goes on the connection as before; a deletion that can't go sealed
+//! does only once the person agreed ([`Signing`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -17,12 +19,16 @@ use comvoip_core::community::{ChannelKind, Id};
 use comvoip_core::tokens::{self, Blinded, Class, Token};
 use comvoip_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
-use crate::{Engine, Event, Notice, Pending, Queued};
+#[cfg(doc)]
+use crate::Message;
+use crate::{Engine, Event, Notice, Outgoing, Pending, Queued};
 
 /// Batches one fetch may ask for.
 const MAX_BATCHES: usize = 8;
 /// Tokens fetched for each channel at the hour and after rights narrow.
 const FIXED_BATCH: usize = 2;
+/// CONTROL tokens fetched then for each channel: a deletion takes one.
+const FIXED_CONTROL_BATCH: usize = 1;
 /// Tokens a channel is topped up with when it runs out.
 const TOP_UP: usize = 4;
 /// The window after the hour, or after rights narrow, in which the fixed
@@ -33,6 +39,76 @@ const RIGHTS_FETCH_EVERY_MS: u64 = 3600 * 1000;
 /// Waits between tries of a sealed request the app couldn't post (ms).
 const POST_RETRY_MS: u64 = 2000;
 const POST_RETRY_MAX_MS: u64 = 60_000;
+
+/// What a sealed deletion is paid with next: CONTROL tokens, which every
+/// reader gets; SEND tokens, as a text, where the server takes it for one
+/// (it takes nothing back, or the server is from before 0.7); or nothing,
+/// signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pay {
+    Control,
+    Send,
+    Signed,
+}
+
+impl Pay {
+    /// What a deletion the server may be told `signing` about starts with.
+    pub(crate) fn first(signing: Signing) -> Self {
+        match signing {
+            Signing::Known => Pay::Signed,
+            Signing::Never | Signing::IfNeeded => Pay::Control,
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Pay::Control => Pay::Send,
+            Pay::Send | Pay::Signed => Pay::Signed,
+        }
+    }
+}
+
+/// Whether deleting messages may tell the server that this member sent
+/// them, which a signed-in deletion does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Signing {
+    /// No: refused instead ([`Event::DeletionRefused`]'s `ask`).
+    #[default]
+    Never,
+    /// Where it can't go sealed: the person agreed.
+    IfNeeded,
+    /// The server knows already ([`Message::server_knows`]).
+    Known,
+}
+
+impl Signing {
+    pub(crate) fn saved(self) -> u32 {
+        match self {
+            Signing::Never => 0,
+            Signing::IfNeeded => 1,
+            Signing::Known => 2,
+        }
+    }
+
+    pub(crate) fn restored(saved: u32) -> Self {
+        match saved {
+            1 => Signing::IfNeeded,
+            2 => Signing::Known,
+            _ => Signing::Never,
+        }
+    }
+}
+
+/// What [`Engine::deletion_plan`] found.
+pub(crate) enum DeletionPlan {
+    Sealed(Class),
+    Signed,
+    /// For the tokens being fetched.
+    Wait,
+    /// Only signed in, which would tell the server who sent the messages:
+    /// the person is asked first.
+    Ask,
+}
 
 /// One engine's tokens and sealed requests.
 #[derive(Default)]
@@ -57,9 +133,10 @@ pub(crate) struct Sealing {
     hourly: Option<u64>,
     /// When a fetch was last scheduled for narrowed rights, Unix ms.
     rights_fetch_ms: Option<u64>,
-    /// Channels a top-up came back empty for, at these rights and period:
-    /// their texts go signed in until either changes.
-    unpaid: BTreeSet<Id>,
+    /// Channels and classes a top-up came back empty for, at these rights
+    /// and period: what they would pay for goes signed in until either
+    /// changes.
+    unpaid: BTreeSet<(Id, Class)>,
     /// Channels whose server takes texts only signed in now.
     signed_only: BTreeSet<Id>,
     /// Sealed requests for the app to post: request id and frame.
@@ -156,18 +233,60 @@ impl Engine {
 
     /// Whether texts in `channel` may go sealed now, tokens aside.
     pub(crate) fn seals_in(&self, channel: Id) -> bool {
+        self.seals_deletions(channel)
+            && !self.sealing.signed_only.contains(&channel)
+            && self
+                .community
+                .as_ref()
+                .and_then(|c| c.channels.get(&channel))
+                .is_some_and(|ch| ch.slowmode_seconds == 0)
+    }
+
+    /// Whether a deletion in `channel` may go sealed now, tokens aside:
+    /// wherever a text may, and in slow mode.
+    pub fn seals_deletions(&self, channel: Id) -> bool {
         let s = &self.sealing;
         s.on && !s.refused
             && self.space == 0
             && !self.relaying
             && !self.is_reading()
-            && !s.signed_only.contains(&channel)
-            && self.community.as_ref().is_some_and(|c| {
-                !c.is_conversation()
-                    && c.channels
-                        .get(&channel)
-                        .is_some_and(|ch| ch.kind == ChannelKind::Text && ch.slowmode_seconds == 0)
-            })
+            && self
+                .community
+                .as_ref()
+                .filter(|c| !c.is_conversation())
+                .and_then(|c| c.channels.get(&channel))
+                .is_some_and(|ch| ch.kind == ChannelKind::Text)
+    }
+
+    /// How the deletion `text` goes out of `channel` now, passing over what
+    /// was refused or can't be paid for.
+    pub(crate) fn deletion_plan(
+        &mut self,
+        channel: Id,
+        pay: &mut Pay,
+        signing: Signing,
+    ) -> DeletionPlan {
+        // In a conversation every message is sent signed in.
+        if self.community.as_ref().is_none_or(|c| c.is_conversation()) {
+            return DeletionPlan::Signed;
+        }
+        loop {
+            let class = match *pay {
+                Pay::Control if self.seals_deletions(channel) => Class::Control,
+                Pay::Send if self.seals_in(channel) && self.may_send(channel) => Class::Send,
+                Pay::Control | Pay::Send => {
+                    *pay = pay.next();
+                    continue;
+                }
+                Pay::Signed if signing == Signing::Never => return DeletionPlan::Ask,
+                Pay::Signed => return DeletionPlan::Signed,
+            };
+            match self.held_plan(channel, class) {
+                Some(true) => return DeletionPlan::Sealed(class),
+                Some(false) => *pay = pay.next(),
+                None => return DeletionPlan::Wait,
+            }
+        }
     }
 
     /// Whether the wallet's tokens are for the rights in force, as far as
@@ -203,6 +322,11 @@ impl Engine {
         if !self.seals_in(channel) {
             return Some(false);
         }
+        self.held_plan(channel, Class::Send)
+    }
+
+    /// As [`Engine::sealed_plan`], for what `class` pays for.
+    fn held_plan(&mut self, channel: Id, class: Class) -> Option<bool> {
         if !self.wallet_current() {
             self.sealing.clear_wallet();
         }
@@ -220,25 +344,30 @@ impl Engine {
         let held = self
             .sealing
             .wallet
-            .get(&(channel, Class::Send))
+            .get(&(channel, class))
             .is_some_and(|t| !t.is_empty());
         if held {
             return Some(true);
         }
-        if self.sealing.unpaid.contains(&channel) {
+        if self.sealing.unpaid.contains(&(channel, class)) {
             return Some(false);
         }
         if self.sealing.fetching.is_none() {
-            self.fetch_tokens(vec![(channel, Class::Send, TOP_UP)]);
+            self.fetch_tokens(vec![(channel, class, TOP_UP)]);
         }
         None
     }
 
-    /// Takes the tokens paying for an envelope of `bytes` in `channel`, if
-    /// the wallet holds them all.
-    pub(crate) fn pay(&mut self, channel: Id, bytes: usize) -> Option<pb::TokenPayment> {
+    /// Takes the tokens of `class` paying for an envelope of `bytes` in
+    /// `channel`, if the wallet holds them all.
+    pub(crate) fn pay(
+        &mut self,
+        channel: Id,
+        class: Class,
+        bytes: usize,
+    ) -> Option<pb::TokenPayment> {
         let count = tokens::tokens_for_message(bytes);
-        let held = self.sealing.wallet.get_mut(&(channel, Class::Send))?;
+        let held = self.sealing.wallet.get_mut(&(channel, class))?;
         if held.len() < count {
             return None;
         }
@@ -281,16 +410,18 @@ impl Engine {
         self.request(Pending::Tokens, Request::GetSendTokens(request));
     }
 
-    /// The channels this device may send texts in that go sealed, for the
-    /// fixed batches.
-    fn sealed_channels(&self) -> Vec<Id> {
-        let Some(c) = self.community.as_ref() else {
-            return Vec::new();
-        };
-        c.channels
-            .keys()
-            .copied()
-            .filter(|&ch| self.seals_in(ch) && self.may_send(ch))
+    /// The fixed batches: for texts, of each channel this device may send
+    /// sealed in; for deletions, of each it reads, whether or not it ever
+    /// deletes, so that fetching says nothing.
+    fn fixed_batches(&self) -> Vec<(Id, Class, usize)> {
+        let sends = |&ch: &Id| self.seals_in(ch) && self.may_send(ch);
+        let reads = self.text_channels();
+        let reads: Vec<Id> = reads.into_iter().map(|(ch, _)| ch).collect();
+        let texts = reads.iter().copied().filter(sends);
+        let deletions = reads.iter().copied().filter(|&ch| self.seals_deletions(ch));
+        texts
+            .map(|ch| (ch, Class::Send, FIXED_BATCH))
+            .chain(deletions.map(|ch| (ch, Class::Control, FIXED_CONTROL_BATCH)))
             .collect()
     }
 
@@ -341,17 +472,16 @@ impl Engine {
         if self.sealing.fetch_at.is_some_and(|at| self.now_ms >= at)
             && self.sealing.fetching.is_none()
         {
-            let channels = self.sealed_channels();
-            let batches: Vec<(Id, Class, usize)> = channels
-                .iter()
-                .filter(|&&ch| {
+            let batches: Vec<(Id, Class, usize)> = self
+                .fixed_batches()
+                .into_iter()
+                .filter(|&(ch, class, n)| {
                     self.sealing
                         .wallet
-                        .get(&(ch, Class::Send))
-                        .is_none_or(|t| t.len() < FIXED_BATCH)
+                        .get(&(ch, class))
+                        .is_none_or(|t| t.len() < n)
                         || !self.wallet_current()
                 })
-                .map(|&ch| (ch, Class::Send, FIXED_BATCH))
                 .collect();
             let first = batches.len().min(MAX_BATCHES);
             // The rest follow as each answer comes.
@@ -397,13 +527,13 @@ impl Engine {
         }
         for ((channel, class, blinded), issued) in asked.into_iter().zip(answer.batches) {
             if issued.evaluated.is_empty() {
-                self.sealing.unpaid.insert(channel);
+                self.sealing.unpaid.insert((channel, class));
                 continue;
             }
             let info = tokens::info(0, class, channel, answer.rights, answer.period);
             match blinded.finish(&key, &info, &issued.evaluated, &issued.proof) {
                 Ok(got) => {
-                    self.sealing.unpaid.remove(&channel);
+                    self.sealing.unpaid.remove(&(channel, class));
                     self.sealing
                         .wallet
                         .entry((channel, class))
@@ -413,7 +543,7 @@ impl Engine {
                 // A proof that fails is a server not using the key it gave:
                 // these tokens could mark their spender.
                 Err(_) => {
-                    self.sealing.unpaid.insert(channel);
+                    self.sealing.unpaid.insert((channel, class));
                 }
             }
         }
@@ -428,8 +558,8 @@ impl Engine {
         if matches!(code, ErrorCode::Malformed | ErrorCode::Unspecified) {
             self.sealing.refused = true;
         }
-        for (channel, _, _) in asked.into_iter().flatten() {
-            self.sealing.unpaid.insert(channel);
+        for (channel, class, _) in asked.into_iter().flatten() {
+            self.sealing.unpaid.insert((channel, class));
         }
         self.resume_sealed_texts();
     }
@@ -449,11 +579,38 @@ impl Engine {
             // Tokens that don't pay (spent, or not for this): sent signed
             // in, where the server says plainly whether it may be sent.
             ErrorCode::NotPermitted | ErrorCode::Malformed => {
-                self.sealing.unpaid.insert(channel);
+                self.sealing.unpaid.insert((channel, Class::Send));
                 true
             }
             _ => false,
         }
+    }
+
+    /// The sealed deletion at the head of `channel`'s queue was refused
+    /// with `code`: whether it goes again, paid for in the next way.
+    pub(crate) fn sealed_deletion_refused(&mut self, channel: Id, code: ErrorCode) -> bool {
+        if code == ErrorCode::StaleToken {
+            self.sealing.clear_wallet();
+            return true;
+        }
+        let may_send = self.may_send(channel);
+        let Some(Outgoing::Text(text)) = self
+            .channels
+            .get_mut(&channel)
+            .and_then(|ch| ch.outbox.front_mut())
+        else {
+            return false;
+        };
+        match code {
+            // The server says it knows who sent it.
+            ErrorCode::SendSignedIn => text.pay = Pay::Signed,
+            // It took nothing back, so it is a text, for those who may send
+            // one.
+            ErrorCode::AlreadyDone if may_send => text.pay = text.pay.next(),
+            ErrorCode::NotPermitted | ErrorCode::Malformed => text.pay = text.pay.next(),
+            _ => return false,
+        }
+        true
     }
 
     /// Texts waiting for tokens go on.

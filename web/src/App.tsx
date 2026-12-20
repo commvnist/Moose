@@ -23,6 +23,7 @@ import { PasswordHint } from "./PasswordHint";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
+import { takeBack } from "./Deleting";
 import { Avatar } from "./ui/Avatar";
 import { ask } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
@@ -115,6 +116,7 @@ import type {
   KeyChange,
   LinkPreview,
   LockState,
+  Former,
   Member,
   PendingMessage,
   Role,
@@ -1298,7 +1300,7 @@ function useIncomingSound(messages: Record<number, ChatMessage[]>, me: string | 
       if (!m) continue;
       const channel = Number(key);
       now.set(channel, m.id);
-      if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit) continue;
+      if (!before || before.get(channel) === m.id || m.sender === me || m.reaction || m.edit || m.deleted) continue;
       if (Date.now() / 1000 - m.serverTime > FRESH_SECONDS) continue;
       if (channel !== shown || document.hidden || !document.hasFocus()) arrived = true;
     }
@@ -1690,6 +1692,12 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const channel =
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  // With those no longer here, whose messages keep their names.
+  const left = JSON.stringify(screen.former);
+  const everyone = useMemo(() => {
+    const people = Object.entries(JSON.parse(left) as Screen["former"]);
+    return new Map([...people.map(([id, p]) => [id, former(id, p)] as const), ...members]);
+  }, [members, left]);
   useIncomingSound(screen.messages, screen.view?.me, channel?.id ?? null);
   useViewing(screen.host, channel?.id ?? null);
   const showChannel = (id: number) => {
@@ -1890,7 +1898,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             channel={channel}
             screen={screen}
             where={screen.host}
-            members={members}
+            members={everyone}
             roles={community.roles}
             me={screen.view?.me}
             reportAs={screen.view?.me}
@@ -2108,15 +2116,15 @@ function label(m: Member | undefined): string {
   return m ? m.nickname || m.name : "Someone";
 }
 
-/// Someone who was in a conversation, by what this device last knew.
-function former(id: string, p: { name: string; address?: string }): Member {
+/// Someone who was here, by what this device last knew.
+function former(id: string, p: Partial<Former> & { name: string }): Member {
   return {
     id,
-    identity: id,
+    identity: p.identity ?? id,
     memberKey: false,
     name: p.name,
     address: p.address ?? "",
-    nickname: "",
+    nickname: p.nickname ?? "",
     owner: false,
     roles: [],
     timeoutUntil: 0,
@@ -2678,12 +2686,13 @@ function Conversation({
   const all = useMemo(() => (loaded ? known(pages, loaded) : pages), [pages, loaded]);
   // Reactions and edits fold into the messages they name, wherever those
   // show; they are never rows of their own.
+  const online = screen.connection === "online";
   const folded = useRef<Shown[]>([]);
-  const shownAll = useMemo(() => (folded.current = keepSame(folded.current, fold(all, me))), [all, me]);
+  const shownAll = useMemo(() => (folded.current = keepSame(folded.current, fold(all, me, online))), [all, me, online]);
   const rootId = community?.root ?? null;
   const root = useMemo(
-    () => (rootId === null ? null : (all.find((m) => m.id === rootId && !m.reaction && !m.edit) ?? null)),
-    [all, rootId],
+    () => (rootId === null ? null : (shownAll.find((s) => s.message.id === rootId)?.message ?? null)),
+    [shownAll, rootId],
   );
   const forum = channel.forum && !root;
   const threaded = !!community;
@@ -2702,7 +2711,6 @@ function Conversation({
 
   /// Drawn by this page as Enter is pressed (own.ts).
   const own = useOwn(where);
-  const online = screen.connection === "online";
   const pending = useMemo(() => {
     const here = (p: PendingMessage) => p.channel === channel.id && (p.thread ?? null) === (root?.id ?? null);
     const taken = screen.pending.filter(here);
@@ -2835,7 +2843,7 @@ function Conversation({
   const opened = useRef(false);
   /// The newest message read, where those after it weren't all held.
   const [readTo, setReadTo] = useState<number | null>(null);
-  const others = (m: ChatMessage) => m.sender !== me && !m.reaction && !m.edit;
+  const others = (m: ChatMessage) => m.sender !== me && !m.reaction && !m.edit && !m.deleted;
   const markNew = (from: number) => {
     const id = messages.find((s) => s.message.id >= from && others(s.message))?.message.id;
     if (id === undefined) return;
@@ -2981,7 +2989,8 @@ function Conversation({
     saveEdit,
     pin,
     report: (m, name) => openReport?.(m.current, name),
-    remove: (m, name) => void deleteMessage(m.message, name),
+    remove: (m, name, how) =>
+      void (how === "moderate" ? deleteMessage(m.message, name) : takeBack(client, m.message, where, how === "here")),
     person: (id) => onPerson?.(id),
     jump: goTo,
     openPicture: setPicture,
@@ -3025,6 +3034,7 @@ function Conversation({
       me,
       maySend,
       canDelete,
+      takesBack: true,
       reportAs,
       threads: mayThread,
       pins: mayPin,
@@ -3067,7 +3077,7 @@ function Conversation({
   }, [mayAttach]);
 
   const here = title ?? `#${channel.name}`;
-  const pinCommon = { ...common, maySend: false, canDelete: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined };
+  const pinCommon = { ...common, maySend: false, canDelete: false, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined };
 
   return (
     <>
@@ -3303,12 +3313,15 @@ function Conversation({
             <ul className="pins" aria-label="Pinned messages">
               {pins.map((p) => {
                 const found = pinned(p, all);
-                const m = found === null || found === "changed" ? found : (shownAll.find((x) => x.message === found) ?? null);
+                const m = found === null || found === "changed" ? found : (shownAll.find((x) => x.message === found && !x.gone) ?? null);
+                if (found !== null && found !== "changed" && found.deleted && !mayPin) return null;
                 return (
                   <li key={p.id}>
                     {m === null ? (
                       <p className="muted">
-                        {online && ready
+                        {found
+                          ? "Message deleted"
+                          : online && ready
                           ? "This message isn't here any more."
                           : "This message isn't on this device. It shows once you're connected."}
                       </p>
@@ -3399,14 +3412,16 @@ function Posts({
       ))}
       {[...messages]
         .sort((a, b) => lastActivity(b.message, all) - lastActivity(a.message, all) || b.message.id - a.message.id)
-        .map(({ message: m, text, held }) => {
+        .map(({ message: m, text, held, gone }) => {
           const count = replyCount(m, all);
           const by = webhookName(m, webhooks);
           const sender = label(members.get(m.sender));
           return (
             <li key={m.id}>
               <button type="button" className="post" onClick={() => onOpen(m.id)}>
-                {held && !reveal ? (
+                {gone || m.deleting ? (
+                  <span className="muted">{gone ? "Post deleted" : "Waiting to delete"}</span>
+                ) : held && !reveal ? (
                   <>
                     <strong>Hidden post</strong>
                     <span className="muted snippet">Hidden by this server's rule "{held}".</span>
@@ -3423,7 +3438,8 @@ function Posts({
                   </>
                 )}
                 <small className="muted">
-                  {by ? `${by}, relayed by ${sender}` : sender} · {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
+                  {gone ? "" : `${by ? `${by}, relayed by ${sender}` : sender} · `}
+                  {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))}
                 </small>
               </button>
             </li>

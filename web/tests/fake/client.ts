@@ -195,6 +195,7 @@ const screen: Screen = {
     2: KIND === "none" ? [] : between(LENGTH - 60, LENGTH).map((m) => ({ ...shown(m), channel: 2 })),
   },
   badges: UNREAD ? { 1: { count: UNREAD, mentions: 0 } } : {},
+  former: {},
   loaded: {},
   pins: { 1: [], 2: [] },
   pending: [],

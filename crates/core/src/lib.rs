@@ -11,6 +11,7 @@ pub mod automod;
 pub mod bot_commands;
 pub mod call_keys;
 pub mod community;
+pub mod deletion;
 pub mod device_lock;
 pub mod encryption;
 pub mod gossip;

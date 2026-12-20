@@ -216,16 +216,17 @@ export function RepliedTo({
   name,
   onGo,
 }: {
-  replied: { message: { id: number; commandFor?: string | null }; text: string } | null;
+  replied: { message: { id: number; commandFor?: string | null }; text: string } | "deleted" | null;
   /// Who it shows under.
   name: string;
   onGo: (id: number) => void;
 }) {
-  const text = replied?.text ?? "";
+  const text = replied && replied !== "deleted" ? replied.text : "";
   const snippet = useMemo(() => {
     const words = plain(text.slice(0, 1000));
     return words.length > 120 || text.length > 1000 ? `${words.slice(0, 120).trimEnd()}…` : words;
   }, [text]);
+  if (replied === "deleted") return <div className="replied muted">Message deleted</div>;
   if (!replied) return <div className="replied muted">Replying to a message that isn't loaded</div>;
   return (
     <button type="button" tabIndex={-1} className="replied" onClick={() => onGo(replied.message.id)}>

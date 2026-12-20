@@ -27,6 +27,10 @@ export class FileSecrets {
     this.kept.set(FileSecrets.key(where, channel, message, index), secret);
   }
 
+  delete(where: string, channel: number, message: number, index: number) {
+    this.kept.delete(FileSecrets.key(where, channel, message, index));
+  }
+
   get(where: string, channel: number, message: number, index: number): FileSecret | undefined {
     return this.kept.get(FileSecrets.key(where, channel, message, index));
   }

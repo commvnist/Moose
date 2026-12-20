@@ -30,6 +30,8 @@ and Caddy (for HTTPS).
 - **Notifications.** Unread and mention badges, and notifications for
   direct messages, groups and mentions, also with the app closed: the
   push that wakes it carries no message.
+- **Deleting.** Your own messages go from the server and, as they connect,
+  from everyone's devices; what someone kept elsewhere stays theirs.
 - **Moderation.** Invite links with an optional expiry and use limit, kick,
   ban, timeout, deleting others' messages, and an audit log. Automod rules
   and slow mode, verification levels for new members, and reports to

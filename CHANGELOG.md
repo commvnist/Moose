@@ -124,6 +124,17 @@ doesn't exist.
   whose own commands (`install.sh --update`) work as before. Where another
   program is called `moose`, that one is left alone, and yours is
   `sudo /opt/comvoip/moose`.
+- **You can delete your own messages**, in channels, threads, forums, direct
+  messages and groups. "Delete for everyone" takes the message, its edits
+  and its files off the server, and off everyone's devices once they
+  connect. What someone read, copied or saved before stays theirs. Apps
+  from before this release show "This message was deleted." in its place.
+  Offline, the deletion waits and goes out when you are back. A reported
+  message stays with the moderators until they close the report. Where
+  deleting would tell the server that you wrote a message it doesn't know
+  the sender of, the app asks first.
+- **"Remove from this device"** takes any message out of view on one device
+  alone. Nobody else is told.
 
 ### Changed
 
@@ -224,6 +235,9 @@ doesn't exist.
   downloaded and your settings are checked with it.
 - **People notice less of an update.** Caddy gets its new file first and then
   holds requests for the moment the server is away, instead of failing them.
+- **People who left or were removed keep their names** on the messages they
+  wrote, marked "no longer here", also for those who join later. They were
+  shown as "Someone".
 
 ### Fixed
 
@@ -408,6 +422,13 @@ doesn't exist.
   directly, raise the number: `sudo moose set COMVOIP_MEDIA_MAX_GB=50`, say.
 - "Day to day" and "Limits per network" in the
   [hosting guide](docs/self-hosting.md#day-to-day) say more.
+- **This release adds migrations 0190 to 0193.** They add columns and two
+  indexes to `messages` and a table of messages deleted in the last 90 days
+  (a hash, number and time each, not who sent them), so 0.6.0 runs on the
+  updated database. After going back to it, a message deleted while reported
+  is served again until its report closes.
+- **Sending waits while 0190 runs**, about 10 seconds for every 5 million
+  stored messages. The index 0192 builds doesn't hold sending up.
 
 ## [0.6.2] - 2026-12-20
 

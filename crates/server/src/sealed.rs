@@ -265,6 +265,7 @@ fn not_paid() -> ApiError {
 pub(crate) struct Paid {
     hashes: Vec<Vec<u8>>,
     period: u64,
+    pub(crate) class: Class,
 }
 
 /// Checks that `payment` holds exactly `count` distinct tokens of `class`
@@ -320,6 +321,7 @@ pub(crate) async fn check(
             .map(|t| Sha256::digest(&t.input).to_vec())
             .collect(),
         period: payment.period,
+        class,
     })
 }
 

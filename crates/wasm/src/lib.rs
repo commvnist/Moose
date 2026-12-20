@@ -14,7 +14,8 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_client::{
-    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Trust, Unsent, rich,
+    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Signing, Trust, Unsent,
+    rich,
 };
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
@@ -146,6 +147,12 @@ fn intent_of(intent: &str) -> Result<ParsedIntent, JsError> {
 
 fn err(e: impl std::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
+}
+
+/// What a member key is called until its profile arrives: "Member" and its
+/// key's first characters, from its address.
+fn member_name(address: &str) -> String {
+    format!("Member {}", address.get(2..8).unwrap_or_default())
 }
 
 fn hex(key: &PublicKey) -> String {
@@ -1048,9 +1055,9 @@ impl PasswordRegistration {
 #[wasm_bindgen]
 pub struct Session {
     engine: Engine,
-    /// Display names from the log (see [`manage::add_names`]), and how
-    /// many entries they cover, read on from there as the log grows.
-    names: std::cell::RefCell<(usize, std::collections::HashMap<Vec<u8>, String>)>,
+    /// Names from the log (see [`manage::add_names`]), and how many
+    /// entries they cover, read on from there as the log grows.
+    names: std::cell::RefCell<(usize, manage::Names)>,
 }
 
 #[wasm_bindgen]
@@ -1379,9 +1386,54 @@ impl Session {
         Ok(self.engine.is_set_up(&intent_of(intent)?.0))
     }
 
-    /// Display names from the log, read on from where the last call
-    /// stopped.
-    fn names(&self) -> std::cell::Ref<'_, std::collections::HashMap<Vec<u8>, String>> {
+    /// What the log last called each of `ids` (a JSON list of hex
+    /// identities) that isn't a member now: `{id: {identity, address, name,
+    /// nickname}}`, without those it never named. A member key's name is in
+    /// the profile its messages carry, so someone who joined later has it
+    /// from those; until then it is named as [`Session::view`] names it.
+    pub fn former(&self, ids: &str) -> Result<String, JsError> {
+        let ids: Vec<String> =
+            serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
+        let names = self.names();
+        let mut people = serde_json::Map::new();
+        for id in ids {
+            let Some(key) = manage::key_hex(&id)
+                .ok()
+                .and_then(|b| PublicKey::from_bytes(&b).ok())
+            else {
+                continue;
+            };
+            let Some(named) = names.get(key.as_bytes().as_slice()) else {
+                continue;
+            };
+            let nickname = comvoip_core::names::open_nickname(
+                self.engine.names_key().as_ref(),
+                &named.nickname,
+                &named.sealed_nickname,
+            );
+            let (identity, address, name) = match self.engine.member_profile(&key) {
+                Some(d) => (
+                    hex(&d.identity_key),
+                    d.address.to_string(),
+                    d.display_name.clone(),
+                ),
+                None if named.member_key => (
+                    id.clone(),
+                    named.address.clone(),
+                    member_name(&named.address),
+                ),
+                None => (id.clone(), named.address.clone(), named.name.clone()),
+            };
+            people.insert(
+                id,
+                json!({"identity": identity, "address": address, "name": name, "nickname": nickname}),
+            );
+        }
+        Ok(Value::Object(people).to_string())
+    }
+
+    /// Names from the log, read on from where the last call stopped.
+    fn names(&self) -> std::cell::Ref<'_, manage::Names> {
         {
             let log = self.engine.log();
             let mut names = self.names.borrow_mut();
@@ -1615,6 +1667,7 @@ impl Session {
                 emoji: emoji_of(&m["emoji"])?,
                 previews: previews_of(&m["previews"])?,
                 target_ref: target_ref()?,
+                ..Default::default()
             }),
             _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
         };
@@ -1650,6 +1703,57 @@ impl Session {
                 .collect::<Vec<_>>(),
         )
         .to_string()
+    }
+
+    /// Deletes this member's own message for everyone
+    /// ([`Engine::delete_message`]). `named` is JSON: `[{id, ref}]`, the
+    /// message and then its edits; `thread` as `{id, hash}`, or empty;
+    /// `signing` is `known` when the server knows who sent them, `agreed`
+    /// when the person agreed that it may learn it, or empty.
+    pub fn delete_message(
+        &mut self,
+        channel: f64,
+        named: &str,
+        thread: &str,
+        signing: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let named: Vec<Value> =
+            serde_json::from_str(named).map_err(|_| JsError::new("messages are a JSON list"))?;
+        let named = named
+            .iter()
+            .map(|m| {
+                let id = m["id"].as_u64()?;
+                let reference = unb64(m["ref"].as_str()?).ok()?.try_into().ok()?;
+                Some((id, reference))
+            })
+            .collect::<Option<Vec<(u64, [u8; 16])>>>()
+            .ok_or_else(|| JsError::new("a message to delete has an id and a ref"))?;
+        let thread = match thread {
+            "" => None,
+            t => Some(thread_ref(
+                &serde_json::from_str(t).map_err(|_| JsError::new("a thread is a JSON object"))?,
+            )?),
+        };
+        let signing = match signing {
+            "known" => Signing::Known,
+            "agreed" => Signing::IfNeeded,
+            _ => Signing::Never,
+        };
+        self.engine
+            .delete_message(channel as Id, &named, thread, signing, now_ms as u64);
+        Ok(())
+    }
+
+    /// Whether a deletion in `channel` may go without telling the server
+    /// who sends it ([`Engine::seals_deletions`]).
+    pub fn seals_deletions(&self, channel: f64) -> bool {
+        self.engine.seals_deletions(channel as Id)
+    }
+
+    /// The deletions still to be sent: JSON `[[channel, id]]`.
+    pub fn deletions_queued(&self) -> String {
+        json!(self.engine.deletions_queued()).to_string()
     }
 
     /// Asks for an upload of `size` sealed bytes to `channel`; answered
@@ -2056,8 +2160,7 @@ impl Session {
                     let member_key = comvoip_core::member::is_member_address(&own.address);
                     let document = behind.unwrap_or(own);
                     let name = if member_key && behind.is_none() {
-                        let key = own.address.name();
-                        format!("Member {}", &key[2..key.len().min(8)])
+                        member_name(own.address.name())
                     } else {
                         document.display_name.clone()
                     };
@@ -2085,7 +2188,7 @@ impl Session {
                 .map(|(id, reason)| {
                     json!({
                         "id": hex(id),
-                        "name": names.get(id.as_bytes().as_slice()),
+                        "name": names.get(id.as_bytes().as_slice()).map(|n| &n.name),
                         "reason": reason,
                     })
                 })
@@ -2353,12 +2456,17 @@ fn event_json(event: &Event) -> Value {
                 rich::Kind::Edit { target } => json!({"target": target}),
                 _ => Value::Null,
             },
+            "deletion": match &m.kind {
+                rich::Kind::Deletion { target } => json!({"target": target}),
+                _ => Value::Null,
+            },
             "history": m.history,
             "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),
             "title": m.title,
             "hash": b64(&m.hash),
             "replies": m.replies,
+            "serverKnows": m.server_knows,
             "lastReplyAt": m.last_reply_at,
             // A relayed webhook post's webhook (shown under its name), or
             // null; a command's bot (hex identity), or null.
@@ -2430,6 +2538,37 @@ fn event_json(event: &Event) -> Value {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
         }
         Event::WakeRefused { message } => json!({"type": "wakeRefused", "message": message}),
+        Event::DeletedRoot {
+            channel,
+            id,
+            hash,
+            server_time,
+            replies,
+            last_reply_at,
+        } => json!({
+            "type": "deletedRoot",
+            "channel": channel,
+            "id": id,
+            "hash": b64(hash),
+            "serverTime": server_time,
+            "replies": replies,
+            "lastReplyAt": last_reply_at,
+        }),
+        Event::DeletionRefused {
+            channel,
+            id,
+            message,
+            ask,
+        } => json!({
+            "type": "deletionRefused",
+            "channel": channel,
+            "id": id,
+            "message": message,
+            "ask": ask,
+        }),
+        Event::DeletionKept { channel, id } => {
+            json!({"type": "deletionKept", "channel": channel, "id": id})
+        }
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})
         }

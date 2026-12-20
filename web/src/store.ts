@@ -10,6 +10,7 @@
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
 import type { ChatMessage, Draft, FileInfo, PendingMessage, Request } from "./protocol";
+import { emptied } from "./deletions";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
 import { editsMessage } from "./rich";
@@ -252,6 +253,12 @@ export interface Saved {
   /// This account's profile key (base64url), which its texts carry and
   /// the vault item `profile` holds, once one was made.
   profileKey?: string;
+  /// Messages this device doesn't show again (`deletionKey`), oldest
+  /// first: deleted by their senders, and removed from this device alone.
+  deleted?: string[];
+  hidden?: string[];
+  /// Deletions whose messages this device has not seen (`deletionKey`).
+  unmatched?: string[];
   /// Profile keys others' messages carried, by their address.
   profileKeys?: Record<string, string>;
   /// A new recovery key sent to the home and not yet seen there: shown
@@ -1620,9 +1627,9 @@ export type KeptMessage = Omit<ChatMessage, "attachments"> & {
 
 /// Whether `edit` gives `target` the text it shows (web/src/rich.ts
 /// `editsMessage`), newer than any edit it already shows.
-type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "targetRef" | "edit" | "reaction" | "shown">;
+type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "targetRef" | "edit" | "reaction" | "deleted" | "shown">;
 export function edits(edit: Editing, target: Editing): boolean {
-  return !target.edit && !target.reaction && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
+  return !target.edit && !target.reaction && !target.deleted && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
 }
 
 /// Where kept messages belong: a community's host, or a conversation's
@@ -1633,11 +1640,13 @@ export interface Place {
   root: string;
 }
 
-/// What the kept history is still to write: a message to keep, or the id
-/// of one to drop, with what names it where `answers` says so.
+/// What the kept history is still to write: a message to keep, the id of
+/// one to drop, with what names it where `answers` says so, or that of one
+/// to leave only the place of (`History.empty`).
 type Keeping = { place: Place; keep: KeptMessage };
 type Dropping = { place: Place; channel: number; drop: number; answers: boolean };
-export type Unwritten = Keeping | Dropping;
+type Emptying = { place: Place; channel: number; empty: number; sender: string; ref: string; hidden: boolean };
+export type Unwritten = Keeping | Dropping | Emptying;
 /// About how many characters of those go with a save of the account: past
 /// it a save waits for the history to write some, as while a device reads
 /// many pages at once. A history that can't be written isn't waited for;
@@ -1676,6 +1685,20 @@ export class Held {
 
   forget(where: string) {
     this.keepOnly((each) => each.place.where !== where);
+  }
+
+  /// As `History.empty`: what waits here of the message is emptied at once,
+  /// and its edits and reactions go. The emptying stays among the rest, in
+  /// its place, for a message kept before.
+  empty(place: Place, channel: number, id: number, sender: string, ref: string, hidden: boolean, done: (kept: boolean) => void) {
+    const here = (each: Unwritten): each is Keeping =>
+      "keep" in each && each.place.where === place.where && each.place.root === place.root && each.keep.channel === channel;
+    const its = this.all.find((each): each is Keeping => here(each) && each.keep.id === id && each.keep.sender === sender && each.keep.ref === ref);
+    const naming = (m: KeptMessage) => (m.edit?.target ?? m.reaction?.target) === id && m.targetRef === ref;
+    if (its) this.all = this.all.map((each) => (each === its ? { place: its.place, keep: emptied(its.keep, hidden) } : each));
+    this.keepOnly((each) => !here(each) || !naming(each.keep));
+    this.add({ place, channel, empty: id, sender, ref, hidden });
+    done(its !== undefined);
   }
 
   unwritten(): Unwritten[] {
@@ -1783,6 +1806,8 @@ export class History {
   private failures = 0;
   private again: ReturnType<typeof setTimeout> | null = null;
   private ended = false;
+  /// Who hears of each message emptied, while the app runs.
+  private emptying = new WeakMap<Emptying, (kept: boolean) => void>();
   /// Hears that writing fails again and again, and once it works.
   failing: (failing: boolean) => void = () => {};
   /// Has what was saved with the account follow (`Store.carry`).
@@ -1979,6 +2004,7 @@ export class History {
   private queue(each: Unwritten) {
     if (this.failed.length > 0) this.failed.push(each);
     else if ("drop" in each) this.write("drop a message", () => [each], () => this.dropNow(each));
+    else if ("empty" in each) this.write("empty a deleted message", () => [each], () => this.emptyNow(each));
     else if (this.waiting.push(each) === 1) {
       this.write("keep messages", () => this.waiting.splice(0), (all) => this.keepNow(all));
     }
@@ -2115,6 +2141,37 @@ export class History {
       await this.remove(IDBKeyRange.only([place.where, place.root, channel, each]));
     }
     return () => Promise.resolve();
+  }
+
+  /// Leaves of the kept message `id` only its place (`emptied`), and drops
+  /// the kept edits and reactions naming it, when `sender` sent it and
+  /// `ref` is its own; `done` hears whether it was so kept.
+  empty(place: Place, channel: number, id: number, sender: string, ref: string, hidden: boolean, done: (kept: boolean) => void) {
+    const each: Emptying = { place, channel, empty: id, sender, ref, hidden };
+    this.emptying.set(each, done);
+    this.hand([each]);
+  }
+
+  private async emptyNow(each: Emptying): Promise<() => Promise<void>> {
+    const { place, channel, empty: id, sender, ref, hidden } = each;
+    await this.follow();
+    const at = (message: number): Key => [place.where, place.root, channel, message];
+    const [kept] = await this.open(await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(at(id))));
+    const its = kept?.sender === sender && kept.ref === ref;
+    const told = async () => this.emptying.get(each)?.(its);
+    if (!its || (kept.deleted && (kept.hidden ?? false) === hidden)) return told;
+    const later = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(id), at(Infinity), true));
+    for (const m of await this.open(later)) {
+      if ((m.edit?.target ?? m.reaction?.target) === id && m.targetRef === ref) await this.remove(IDBKeyRange.only(at(m.id)));
+    }
+    const message = emptied(kept, hidden);
+    const sealed = await seal(this.key, message, at(id));
+    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64 }]);
+    return async () => {
+      await told();
+      await this.index.added([{ k: at(id), message, replaced: true }]);
+      await this.index.removed(dropped);
+    };
   }
 
   /// Drops every message kept for `where`, under any root.

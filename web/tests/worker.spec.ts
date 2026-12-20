@@ -230,6 +230,24 @@ test("a message that can't be shown is kept, as is all that came with it, and a 
   await expect.poll(() => shows(next)).toEqual(["a secret", "said after", "a better secret", "last"]);
 });
 
+test("a message its sender deletes leaves no words on the disk, also where it couldn't be written yet", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await one.worker.evaluate(() => {
+    (globalThis as any).inside.kept().put = () => Promise.reject(new Error("the disk is full"));
+  });
+  const edit = { targetRef: "r1", edit: { target: 1 } };
+  const deletion = { targetRef: "r1", deletion: { target: 1 } };
+  await says(one, HOME, {
+    space: "7",
+    events: [message(1, "regretted"), message(2, "regretted, edited", edit), message(3, "", deletion), message(4, "said after")],
+  });
+  await save(one);
+  await one.page.close();
+  const next = await tab(context);
+  expect(await keeps(next)).toEqual(["", "said after"]);
+});
+
 test("a device that keeps no messages keeps none of those it shows", async ({ context }) => {
   await device(context);
   const one = await tab(context, "/src/worker.ts?keeps-none");
@@ -412,6 +430,24 @@ test("what is received while no messages can be kept waits beside the account, l
   const next = await tab(context);
   expect(await accountWarning(next)).not.toContain("can't be stored");
   expect(await keeps(next)).toEqual(["kept"]);
+});
+
+test("a message its sender deletes while none can be kept is not there at the next start", async ({ context }) => {
+  await device(context);
+  const holder = await context.newPage();
+  await holder.goto(origin);
+  await forgetHeld(holder);
+  const app = await tab(context);
+  expect(await accountWarning(app)).toContain("kept until the app is opened again");
+  const edit = { targetRef: "r1", edit: { target: 1 } };
+  const deletion = { targetRef: "r1", deletion: { target: 1 } };
+  await says(app, HOME, { space: "7", events: [message(1, "regretted"), message(2, "regretted, edited", edit)] });
+  await says(app, HOME, { space: "7", events: [message(3, "", deletion), message(4, "said after")] });
+  await save(app);
+  await app.page.close();
+  await holder.close();
+  const next = await tab(context);
+  expect(await keeps(next)).toEqual(["", "said after"]);
 });
 
 test("the person is told once that drafts and messages not sent couldn't be opened", async ({ context }) => {

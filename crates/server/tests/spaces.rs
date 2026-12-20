@@ -283,6 +283,7 @@ async fn a_spaces_history_holds_only_its_own_messages() {
             channel,
             before: 0,
             limit: 0,
+            ..Default::default()
         }))
         .await
         .unwrap();
