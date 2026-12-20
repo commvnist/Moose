@@ -34,6 +34,7 @@ pub mod push;
 pub mod relay;
 pub mod replicas;
 pub mod reports;
+pub mod requests;
 pub mod sealed;
 pub mod servers;
 pub mod spaces;
@@ -412,6 +413,11 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
 
 pub fn router(app: Arc<App>) -> Router {
     let web = web::routes(&app.config);
+    let underway = requests::Underway::new(
+        requests::MOST,
+        app.config.behind_proxy,
+        app.allowances.clone(),
+    );
     let api = Router::new()
         .route("/v1/gateway", get(gateway::upgrade))
         .route("/healthz", get(health))
@@ -592,6 +598,9 @@ pub fn router(app: Arc<App>) -> Router {
     // A request whose body stops arriving ends, whoever sent it: a
     // handler reading it holds nothing for longer.
     all.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(BODY_IDLE))
+        .layer(axum::middleware::from_fn(move |request, next| {
+            requests::limited(underway.clone(), request, next)
+        }))
 }
 
 /// How long a request's body may go without a byte arriving.

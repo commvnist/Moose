@@ -16,6 +16,7 @@ comvoip-proto.workspace = true
 comvoip-core.workspace = true
 tokio.workspace = true
 axum.workspace = true
+http-body.workspace = true
 tower-http.workspace = true
 sqlx.workspace = true
 tracing.workspace = true
@@ -39,7 +40,7 @@ hkdf.workspace = true
 aes-gcm = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
 
 [dev-dependencies]

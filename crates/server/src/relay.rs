@@ -64,7 +64,7 @@ pub const MAX_RELAYED_BYTES: usize = crate::delivery::MAX_COMMIT_BYTES + 256 * 1
 /// Bodies past this take one of the places kept for large relayed bodies
 /// (`App::relay_bodies`) while they are read, so large ones are few at
 /// once.
-const SMALL_BODY: usize = 1024 * 1024;
+pub(crate) const SMALL_BODY: usize = 1024 * 1024;
 /// Large relayed bodies read at once, per process: apart from the places
 /// members' own connections assemble commits in, so relaying servers
 /// can't take those.

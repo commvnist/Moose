@@ -439,6 +439,13 @@ IPv6 /56, and 8 and 16 for people who aren't members. A larger crowd
 behind one address, such as a big school on one carrier NAT, sees some
 devices refused with "too many requests" until others close.
 
+Each server process works on at most 5,000 requests at once, and 2,000 from
+one IPv4 address or IPv6 /56, uploads included. Past that nobody new is
+refused: the request that has been moving the fewest bytes lately ends
+instead, so unfinished requests kept open on purpose make room for the
+rest. A request other than an upload has a minute to arrive, and longer if
+it is large. The log says when requests start being ended.
+
 ## Limits on a community's log
 
 Changes to a community or group (who is in it, its channels, roles and
