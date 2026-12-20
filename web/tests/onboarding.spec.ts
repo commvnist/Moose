@@ -4186,6 +4186,8 @@ test("a member reads a conversation's history through their home while its serve
       await alice.getByRole("textbox", { name: "Message Bob" }).fill(text);
       await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
       await expect(aliceLog.getByText(text)).toBeVisible({ timeout: 30_000 });
+      // Shown while it is still being sent: her server holds it from here.
+      await expect(aliceLog.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
     };
     await say("meet at the harbour?");
     const openAlice = () =>
@@ -4764,12 +4766,23 @@ test("a member reads a community from its network's copy while its server is sto
 
     // Alice's app still signs in at x, her home, for what it hosts there
     // besides the community; refused that sign-in, it says so.
+    // The server allows another each second, so they are used up until then,
+    // however long her page takes to load.
     await exhaustSignIns(x.port);
-    await alice.reload();
-    await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
-      "Slow down",
-      { timeout: 30_000 },
-    );
+    let told = false;
+    const usedUp = (async () => {
+      while (!told) await exhaustSignIns(x.port);
+    })();
+    try {
+      await alice.reload();
+      await expect(alice.getByRole("alert").filter({ hasText: `${x.domain} refused this device's sign-in` })).toContainText(
+        "Slow down",
+        { timeout: 30_000 },
+      );
+    } finally {
+      told = true;
+      await usedUp;
+    }
   } finally {
     for (const context of contexts) await context.close();
     for (const server of servers) await stop(server);
@@ -5051,6 +5064,8 @@ test("a member whose home keeps no copy reads a conversation from its server's n
     await alice.getByRole("textbox", { name: "Message Bob" }).fill("the boat leaves at six");
     await alice.getByRole("textbox", { name: "Message Bob" }).press("Enter");
     await expect(aliceLog.getByText("the boat leaves at six")).toBeVisible({ timeout: 30_000 });
+    // Shown while it is still being sent: her server holds it from here.
+    await expect(aliceLog.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
     const texts = (s: typeof x, which: string) =>
       execFileSync("psql", [
         databaseUrl(s.db),
