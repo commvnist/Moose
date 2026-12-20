@@ -267,6 +267,9 @@ pub struct App {
     pub relay_streams: std::sync::Mutex<relay::Streams>,
     /// Set once the server stops, so streams it serves (relay.rs) end.
     pub stopping: tokio::sync::watch::Sender<bool>,
+    /// Set once the hourly upkeep, which starts with the process, has run:
+    /// it deletes what nobody lists, also what a test is about to use.
+    pub swept: tokio::sync::watch::Sender<bool>,
     pub accounts: Accounts,
     pub inbox: inbox::Limits,
     /// The link relay's limits and wake-ups.
@@ -416,6 +419,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         relay_room: relay::Room::default(),
         relay_streams: std::sync::Mutex::new(relay::Streams::default()),
         stopping: tokio::sync::watch::channel(false).0,
+        swept: tokio::sync::watch::channel(false).0,
         accounts,
         inbox: inbox::Limits::default(),
         link: link::Relay::default(),
@@ -784,6 +788,7 @@ pub async fn serve(
                     tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
                 }
             }
+            expiring.swept.send_replace(true);
         }
     });
     // Copies of moving conversations whose copier stopped, resumed here

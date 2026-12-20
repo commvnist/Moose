@@ -105,7 +105,20 @@ impl TestServer {
         configure: impl FnOnce(&mut Config),
     ) -> Self {
         let (_, go) = tokio::sync::watch::channel(true);
-        Self::start_listening_once(listener, pool, configure, go).await
+        let server = Self::start_listening_once(listener, pool, configure, go).await;
+        server.swept().await;
+        server
+    }
+
+    /// Waits until the upkeep at start, which is the hourly one, is over, so
+    /// that it deletes nothing of what a test stores and nobody lists yet.
+    async fn swept(&self) {
+        let mut swept = self.app.swept.subscribe();
+        let over = swept.wait_for(|swept| *swept);
+        let within = std::time::Duration::from_secs(30);
+        let over = tokio::time::timeout(within, over).await;
+        over.expect("the upkeep at start ends within 30 seconds")
+            .unwrap();
     }
 
     /// As [`TestServer::start_listening`], serving (and running its rounds
@@ -611,6 +624,9 @@ pub async fn servers_each(
         started.push(server);
     }
     go.send_replace(true);
+    for server in &started {
+        server.swept().await;
+    }
     started
 }
 
