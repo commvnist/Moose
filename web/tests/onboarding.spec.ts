@@ -6506,7 +6506,8 @@ test("moderators set automod and slow mode, members report a message, and modera
     await send(ben, "buy my seeds");
     const benBox = ben.getByRole("textbox", { name: "Message #general" });
     await expect(log(ben).getByText("buy my seeds")).toBeVisible({ timeout: 30_000 });
-    await expect(ben.locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
+    // What the rule refused stays, as not sent.
+    await expect(ben.locator(".message.pending:not(.failed)")).toHaveCount(0, { timeout: 30_000 });
     await benBox.press("ArrowUp");
     const editing = ben.getByRole("textbox", { name: "Edit your message" });
     await expect(editing).toHaveValue("buy my seeds");
