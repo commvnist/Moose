@@ -2504,7 +2504,7 @@ test.describe.serial("a community from its setup link", () => {
     await share.click();
     await expect(owner.getByRole("button", { name: "Camera" })).toHaveAttribute("aria-pressed", "false");
 
-    // Erin loses Connect, but a hostile server leaves her in the call's
+    // Erin may no longer join calls, but a hostile server leaves her in the call's
     // room, and her device never hears of the change. The call's group
     // drops her device, so from then on neither browser can decrypt the
     // other's audio.

@@ -170,11 +170,13 @@ export function Access({ client, screen, community, channel }: { client: Client;
         <input type="checkbox" checked={isPrivate} onChange={(e) => void setPrivate(e.target.checked)} />
         <span>
           <strong>Private channel</strong>
-          <small className="muted">Only the roles and members below can see it, and the owner and administrators, who always can.</small>
+          <small className="muted">
+            Only the roles, members and bots below that are allowed to can see it, and the owner and administrators, who always can.
+          </small>
         </span>
       </label>
       <Told fresh notice={screen.notice} />
-      <h3 className="dialog-section">{isPrivate ? "Who can see it" : "Roles and members with permissions of their own"}</h3>
+      <h3 className="dialog-section">Roles and members with permissions of their own</h3>
       <form
         className="field-row"
         onSubmit={(e) => {
