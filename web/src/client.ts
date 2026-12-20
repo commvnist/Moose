@@ -25,6 +25,7 @@ export class Client {
   private last: Screen | null = null;
   private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
   private noticeListeners = new Set<(notice: Notice) => void>();
+  private emojiListeners = new Set<(used: string[]) => void>();
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
 
   constructor() {
@@ -39,6 +40,8 @@ export class Client {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {
           for (const listener of this.profileListeners) listener(data.profiles);
+        } else if (data.type === "emoji") {
+          for (const l of this.emojiListeners) l(data.used);
         } else if (data.type === "drafts") {
           for (const listener of this.draftListeners) listener(data.drafts);
         } else if (data.type === "notify") {
@@ -92,6 +95,11 @@ export class Client {
   onDrafts(listener: (drafts: Record<string, Draft>) => void): () => void {
     this.draftListeners.add(listener);
     return () => this.draftListeners.delete(listener);
+  }
+
+  onEmoji(listener: (used: string[]) => void): () => void {
+    this.emojiListeners.add(listener);
+    return () => this.emojiListeners.delete(listener);
   }
 
   onRemoved(listener: (keysChanged: boolean) => void): () => void {

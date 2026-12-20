@@ -433,6 +433,7 @@ export class Client {
   onNotice = () => () => {};
   onRemoved = () => () => {};
   onDrafts = () => () => {};
+  onEmoji = () => () => {};
   onProfiles = () => () => {};
   onCall = () => () => {};
 }

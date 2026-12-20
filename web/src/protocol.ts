@@ -139,6 +139,8 @@ export type Request =
   | { op: "attach"; channel: number; conversation?: string; file: File; size?: { width: number; height: number } }
   /// Stores drafts as they now are, by key (drafts.ts); null erases one.
   | { op: "keepDrafts"; drafts: Record<string, Draft | null> }
+  /// The emoji last used here, the newest first, to keep with the account.
+  | { op: "keepEmoji"; used: string[] }
   /// Removes an upload from the composer.
   | { op: "unattach"; id: string }
   /// Fetches and opens a file a message carries: answers a Blob, typed
@@ -1072,6 +1074,8 @@ export type Push =
   | { type: "profiles"; profiles: Record<string, Profile> }
   /// The drafts this device kept, by key, before any screen.
   | { type: "drafts"; drafts: Record<string, Draft> }
+  /// The emoji last used on this device, likewise.
+  | { type: "emoji"; used: string[] }
   /// A system notification to show, while the page isn't looked at.
   | { type: "notify"; title: string; body: string; tag: string; place: string; conversation: boolean }
   | { type: "call"; where: string; event: CallEvent }

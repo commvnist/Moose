@@ -232,6 +232,8 @@ export interface Saved {
   /// Hosts by when a connection there was last lost and none signed in
   /// since: a group whose host stays out of reach a week is shown as gone.
   unreachable?: Record<string, number>;
+  /// The emoji last used on this device, the newest first.
+  emoji?: string[];
   /// Whether direct conversations with new friends should be hosted on
   /// this account's server.
   dmsAtHome: boolean;

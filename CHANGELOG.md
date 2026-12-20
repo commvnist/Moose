@@ -16,7 +16,7 @@ doesn't exist.
 - **Pictures open over the window,** with arrows to the ones before and
   after, pinch or wheel to come closer, copy and save. Sound and video play
   in place, and nothing of them is fetched before you press play.
-- **A whole emoji picker,** with search, the ones you use most and skin
+- **A whole emoji picker,** with search, the ones you last used and skin
   tones.
 - **A message that couldn't be sent stays where it is,** with all its words,
   "Try again" and "Remove", and so does a forum post. Both, and what still

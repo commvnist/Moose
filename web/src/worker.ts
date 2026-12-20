@@ -7940,6 +7940,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   await persist();
   active = saved.home;
   whoAmI(saved);
+  postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
   unsent.clear();
   if (KEEP_HISTORY) {
     const written = await store.written(me!.identity);
@@ -8388,6 +8389,11 @@ async function serve(request: Request): Promise<unknown> {
         if (over) throw new Problem(`That bot card is over a limit (${over[1]}). Its owner can make the bot again within it.`);
         throw new Problem("That isn't a bot card. Copy the whole code `comvoip-bot card` printed.");
       }
+    case "keepEmoji":
+      if (!saved) return null;
+      saved.emoji = request.used;
+      await persist();
+      return null;
     case "keepDrafts":
       await keepWritten({ drafts: request.drafts });
       return null;

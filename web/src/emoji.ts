@@ -5,24 +5,25 @@
 
 import { APP } from "./name";
 import type { CustomEmoji } from "./protocol";
+import { client } from "./session";
 
 /// The emoji offered first when reacting or writing.
 export const COMMON = ["👍", "❤️", "😂", "😮", "😢", "🎉", "👀", "🙏", "🔥", "✅", "👏", "😅"];
 
-const USED_KEY = "comvoip.emoji.used";
+/// The emoji last used on this device, the newest first. What someone answers
+/// with says something of what they read: the worker keeps them sealed with
+/// the account, and they go with it.
+let last: string[] = [];
+const LAST = 18;
 
-/// The emoji last used on this device, the newest first.
-export function recent(): string[] {
-  try {
-    const kept = JSON.parse(localStorage.getItem(USED_KEY) ?? "[]") as unknown;
-    return Array.isArray(kept) ? kept.filter((e): e is string => typeof e === "string") : [];
-  } catch {
-    return [];
-  }
-}
+client.onEmoji((used) => (last = used));
+client.onRemoved(() => (last = []));
+
+export const recent = () => last;
 
 export function used(emoji: string) {
-  localStorage.setItem(USED_KEY, JSON.stringify([emoji, ...recent().filter((e) => e !== emoji)].slice(0, 18)));
+  last = [emoji, ...last.filter((e) => e !== emoji)].slice(0, LAST);
+  client.request({ op: "keepEmoji", used: last }).catch((e: unknown) => console.error("comvoip: the emoji used weren't kept:", e));
 }
 
 /// The largest image a custom emoji may have, in bytes
