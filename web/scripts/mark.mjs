@@ -34,13 +34,11 @@ const icon = (size) => (size === 16 || size === 20 ? svg(`0 0 ${size} ${size}`, 
 const full = (size, scale) =>
   svg("0 0 48 48", size, `<rect width="48" height="48" fill="${colour}"/><g transform="translate(24 24) scale(${scale}) translate(-24 -24)">${glyph}</g>`);
 /// Alone, for a system that keeps only its shape.
-const alone = (size) => svg("6 6 36 36", size, glyph);
+const alone = (size) => svg("5 5 38 38", size, glyph);
 
 // Android's 108 canvas shows its middle 72, and always its middle 66 circle.
 const ANDROID_SCALE = 0.56;
 const path = part(/ d="([^"]+)"/, glyph);
-const [, cx, cy, r] = glyph.match(/<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/);
-const round = (n) => Number(n.toFixed(2));
 const NOTE = "Made from web/mark.svg by web/scripts/mark.mjs: change that and run it.";
 const VECTOR = `<?xml version="1.0" encoding="utf-8"?>
 <!-- ${NOTE}
@@ -57,12 +55,10 @@ const VECTOR = `<?xml version="1.0" encoding="utf-8"?>
         android:scaleY="${ANDROID_SCALE}">
         <path
             android:pathData="${path}"
+            android:fillColor="#FFFFFF"
             android:strokeColor="#FFFFFF"
             android:strokeWidth="${part(/stroke-width="([\d.]+)"/, glyph)}"
-            android:strokeLineCap="round" />
-        <path
-            android:fillColor="#FFFFFF"
-            android:pathData="M${round(cx - r)},${cy}a${r},${r} 0,1 1 ${round(2 * r)},0a${r},${r} 0,1 1 ${round(-2 * r)},0z" />
+            android:strokeLineJoin="round" />
     </group>
 </vector>
 `;
