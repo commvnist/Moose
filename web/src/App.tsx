@@ -1835,7 +1835,7 @@ function Chat({ screen }: { screen: Screen }) {
                         <span className="sigil" aria-hidden="true">
                           {c.forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
                         </span>
-                        {c.name}
+                        <span className="channel-name">{c.name}</span>
                         {c.forum && <span className="visually-hidden"> (forum)</span>}
                         {c.id !== channel?.id && screen.badges[c.id] && (
                           <>
@@ -2149,7 +2149,7 @@ function VoiceChannel({ channel, host, members }: { channel: Channel; host: stri
         <span className="sigil" aria-hidden="true">
           <SpeakerIcon size={16} />
         </span>
-        {channel.name}
+        <span className="channel-name">{channel.name}</span>
       </button>
       {here && here.participants.length > 0 ? (
         <ul className="voice-people" aria-label={`In ${channel.name}`}>
@@ -5891,6 +5891,7 @@ function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }
   return (
     <Dialog title="Start a group" onClose={onClose}>
       <form
+        className="stack"
         onSubmit={(e) => {
           e.preventDefault();
           setBusy(true);
@@ -5901,12 +5902,11 @@ function StartGroup({ home, onClose }: { home: HomeScreen; onClose: () => void }
             .finally(() => setBusy(false));
         }}
       >
-        <h2>Start a group</h2>
         <label>
           Group name
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={100} placeholder="Weekend plans" />
         </label>
-        <fieldset>
+        <fieldset className="stack">
           <legend>Friends to add (up to 9)</legend>
           {home.friends.map((f) => (
             <label key={f.identity} className="toggle">

@@ -377,13 +377,17 @@ export function CustomEmojiSettings() {
           aria-label="Emoji name"
           maxLength={32}
         />
-        <input
-          ref={picker}
-          type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp"
-          aria-label="Emoji image"
-          onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-        />
+        <label className="button-like">
+          <span>{file ? file.name : "Choose image…"}</span>
+          <input
+            ref={picker}
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            className="visually-hidden"
+            aria-label="Emoji image"
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+          />
+        </label>
         <button type="submit" disabled={busy}>
           Add emoji
         </button>
