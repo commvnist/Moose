@@ -3876,3 +3876,37 @@ async fn a_password_change_is_told_to_each_other_session_until_that_one_answers(
     seen(hers, &notice[0]["id"]).await;
     assert!(told(hers).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_password_change_is_told_though_the_session_that_made_it_signs_out_meanwhile() {
+    let (server, _owner, _client) = founded_with_invite(b"code", 0).await;
+    let http = Http::new(&server);
+    let invited = json!({ "invite_code": B64.encode(b"code") });
+    let ada = password_register(&http, "ada", "first", &Person::new(), invited).await;
+    let hers = ada.body["token"].as_str().unwrap();
+    let changed = password_change(&http, hers, "ada", "first", "old").await;
+    assert_eq!(changed.status, 204, "{:?}", changed.body);
+    let thief = password_login(&http, "ada", "old").await;
+    let thiefs = thief.body["token"].as_str().unwrap().to_owned();
+    // Hold the key wrapped under the old password, so the change waits past
+    // its check of the session, before it writes the notice.
+    let mut hold = server.pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM vault_items WHERE name = 'ada' AND item = 'wrap/password' FOR UPDATE",
+    )
+    .execute(&mut *hold)
+    .await
+    .unwrap();
+    let changing = tokio::spawn({
+        let http = Http::new(&server);
+        let token = thiefs.clone();
+        async move { password_change(&http, &token, "ada", "old", "new").await }
+    });
+    until_waiting(&server, 1).await;
+    let out = http.post_as("/v1/account/sign-out", &thiefs).await;
+    assert_eq!(out.status, 204, "{:?}", out.body);
+    hold.commit().await.unwrap();
+    assert_eq!(changing.await.unwrap().status, 204);
+    let told = http.get_as("/v1/account/notices", hers).await;
+    assert_eq!(told.body["notices"].as_array().unwrap().len(), 1);
+}

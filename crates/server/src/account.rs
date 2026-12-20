@@ -1224,6 +1224,8 @@ async fn create_account(
             "DELETE FROM account_sessions WHERE name = $1",
             // Remote-wipe shares of devices the key change retired.
             "DELETE FROM device_locks WHERE name = $1",
+            // Of passwords the key change ended.
+            "DELETE FROM account_notices WHERE name = $1",
         ] {
             sqlx::query(delete).bind(name).execute(&mut *tx).await?;
         }
@@ -1994,13 +1996,14 @@ pub struct NoticesSeen {
 }
 
 /// Tells every other session of `name`, now and at later sign-ins, that
-/// `session` changed the password. Kept as long as a session that was open
-/// then can last.
+/// `session` changed the password, though that session may have ended since
+/// it asked. Fails, and the change with it, where no notice was written.
+/// Kept as long as a session that was open then can last.
 async fn note_password_change(
     tx: &mut sqlx::PgConnection,
     name: &str,
     session: &[u8],
-) -> Result<(), sqlx::Error> {
+) -> Result<(), Failure> {
     sqlx::query(
         "DELETE FROM account_notices WHERE name = $1 AND at < now() - make_interval(days => $2)",
     )
@@ -2008,13 +2011,22 @@ async fn note_password_change(
     .bind(SESSION_MAX_DAYS)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
+    let written = sqlx::query(
         "INSERT INTO account_notices (name, kind, session, device_key)
-         SELECT name, 'password', token_hash, device_key FROM account_sessions WHERE token_hash = $1",
+         VALUES ($1, 'password', $2,
+                 (SELECT device_key FROM account_sessions WHERE token_hash = $2))",
     )
+    .bind(name)
     .bind(session)
     .execute(&mut *tx)
-    .await?;
+    .await?
+    .rows_affected();
+    if written != 1 {
+        return Err(ServerError::Corrupt(format!(
+            "account_notices took {written} rows for a changed password, which wasn't changed"
+        ))
+        .into());
+    }
     Ok(())
 }
 
@@ -2384,6 +2396,13 @@ pub async fn session_for_device(
     Ok(Json(SessionBody { token, name }))
 }
 
+/// The most characters in the name of a device newly listed here.
+const MAX_DEVICE_NAME: usize = 64;
+
+fn nameable(name: &str) -> bool {
+    name.chars().count() <= MAX_DEVICE_NAME && !name.chars().any(char::is_control)
+}
+
 /// `PUT /v1/account/identity`: stores a new version of the account's own
 /// identity document. It must verify and keep the stored identity key and
 /// recovery key (else 403) and address (else 400; a move lifts this), and
@@ -2445,6 +2464,16 @@ pub async fn identity_put(
             current: B64.encode(&stored),
         };
         return Ok((StatusCode::CONFLICT, Json(conflict)).into_response());
+    }
+    // A device names itself, and the account's others show that name. Those
+    // listed before stay as they are.
+    if document.devices.iter().any(|d| {
+        let listed = |c: &identity::Device| c.device_key == d.device_key && c.label == d.label;
+        !nameable(&d.label) && !current.devices.iter().any(listed)
+    }) {
+        return Err(Failure::bad_request(&format!(
+            "A device's name holds at most {MAX_DEVICE_NAME} characters, on one line."
+        )));
     }
     // A new recovery key is taken only with the change its predecessor
     // signed, which `offer_document` followed above.
