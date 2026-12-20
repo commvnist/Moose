@@ -1192,6 +1192,8 @@ function apart(place: string, session: Session, act: (session: Session) => void)
     return true;
   } catch (error) {
     console.error(`comvoip: something went wrong with ${place}:`, error);
+    // What it showed before that, a message received among it, is shown.
+    push();
   }
   if (answers(session)) return true;
   setTimeout(() => readAgain(place, session, true));
