@@ -624,16 +624,16 @@ async fn copies_asked_for_without_an_account_are_bounded_together_and_charged_to
         .unwrap();
     assert_eq!(charged, [chat.alice.id().as_bytes().to_vec()]);
 
-    // 500 others' copies from one server, each of another identity.
-    for visits in [
-        "INSERT INTO identities (identity_key, document, version, recovery_key, address)
-         SELECT sha256(int8send(n)), '\\x00', 1, '\\x00', 'a@a.example' FROM generate_series(1, 500) n",
+    // 500 others' copies from one server, each of another identity whose
+    // document isn't kept here, as past the first new people of a site.
+    sqlx::query(
         "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root)
          SELECT n, sha256(int8send(n)), 1, true, 'c.example', n, sha256(int8send(n))
          FROM generate_series(1, 500) n",
-    ] {
-        sqlx::query(visits).execute(&b.pool).await.unwrap();
-    }
+    )
+    .execute(&b.pool)
+    .await
+    .unwrap();
     let other = conversation(c, pb::SpaceKind::Group).await;
     let document = other.bob.document_at("bob@b.example", 1);
     let (mut at_b_bob, _) = Client::login_with(b, &other.bob, document).await;

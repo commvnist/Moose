@@ -63,6 +63,7 @@ use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::{Episodes, Place, Places};
 use crate::media::{CopiedFile, Noted, lacked};
+use crate::network::Shared;
 use crate::peer::{self, PullError};
 
 /// Copies one process runs at once.
@@ -616,21 +617,14 @@ pub(crate) async fn start(
 /// with a new identity, so what one account may hold bounds no visitor;
 /// nobody else's copies count here, nor are they refused.
 async fn room_for_visitor(app: &App, asker: &PublicKey, from: &Host) -> Result<(), Failure> {
-    let has_account: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
-            .bind(asker.as_bytes().as_slice())
-            .fetch_one(&app.pool)
-            .await
-            .map_err(ServerError::from)?;
-    if has_account || app.community.is_member(asker).await {
+    if has_account(app, asker.as_bytes()).await? || app.community.is_member(asker).await {
         return Ok(());
     }
-    // A network peer's key, which its copies are charged to, has no
-    // identity.
-    let copies: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+    // Not by who has a stored identity: those of new people are kept for a
+    // few only (identity.rs), and the others' copies count all the same.
+    let mut copies: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
         "SELECT creator, count(*), count(*) FILTER (WHERE moved_from = $1) FROM spaces
          WHERE moved_from IS NOT NULL
-           AND EXISTS (SELECT 1 FROM identities WHERE identity_key = creator)
            AND NOT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = creator)
          GROUP BY creator",
     )
@@ -643,17 +637,25 @@ async fn room_for_visitor(app: &App, asker: &PublicKey, from: &Host) -> Result<(
         .filter_map(|(key, ..)| PublicKey::from_bytes(key).ok())
         .collect();
     let members = app.community.members_of(&askers).await;
-    let (mut all, mut from_one) = (0, 0);
-    for (key, copies, from_there) in copies {
-        if !members.iter().any(|m| m.as_bytes().as_slice() == key) {
-            all += copies;
-            from_one += from_there;
+    copies.retain(|(key, ..)| !members.iter().any(|m| m.as_bytes().as_slice() == key));
+    let room = |copies: &[(Vec<u8>, i64, i64)]| {
+        let all: i64 = copies.iter().map(|(_, all, _)| all).sum();
+        let from_one: i64 = copies.iter().map(|(.., from_one)| from_one).sum();
+        all < MAX_FOR_VISITORS && from_one < crate::spaces::MAX_SPACES_PER_CREATOR
+    };
+    if !room(&copies) {
+        // A network peer's copies are charged to its key. One whose card
+        // can't be read now has its copies count until it can.
+        for peer in app.network.peers(app).await {
+            if let Some(key) = peer_key(app, &peer).await {
+                copies.retain(|(charged, ..)| key.as_bytes().as_slice() != charged);
+            }
         }
     }
-    if all < MAX_FOR_VISITORS && from_one < crate::spaces::MAX_SPACES_PER_CREATOR {
+    if room(&copies) {
         return Ok(());
     }
-    tracing::info!(all, from_one, from = %from, "a copy was refused: people with no account here have as many as this server keeps for them");
+    tracing::info!(from = %from, "a copy was refused: people with no account here have as many, in all or from that server, as this server keeps for them");
     Err(refused(
         ErrorCode::RateLimited,
         "This server keeps no more conversations for people without an account here. A member who has one can ask instead.",
@@ -837,6 +839,30 @@ async fn has_account(app: &App, identity: &[u8]) -> Result<bool, ServerError> {
     )
 }
 
+/// The key network peer `peer` signs with, which its copies are charged to;
+/// `None` if it is no network peer of this server, or its card can't be read.
+async fn peer_key(app: &App, peer: &Host) -> Option<PublicKey> {
+    if app.network.shares(app, peer).await != Shared::Yes {
+        return None;
+    }
+    app.peers.key(peer, false).await.ok()
+}
+
+/// A copy place for one already begun from `from`, charged to `account`, as
+/// [`copy_place`] gives them: known here is who has an account or is in this
+/// server's community, and `from` itself where it is a network peer.
+async fn place_again(
+    app: &App,
+    account: &[u8],
+    from: &Host,
+) -> Result<Option<CopyPlace>, ServerError> {
+    let mut known = has_account(app, account).await?;
+    if let (false, Ok(key)) = (known, PublicKey::from_bytes(account)) {
+        known = app.community.is_member(&key).await || peer_key(app, from).await == Some(key);
+    }
+    Ok(copy_place(app, account, from, known))
+}
+
 /// Starts the copy `source` names for `account`, who asked for it (or the
 /// network peer whose key that is), in the copy place `place`, within
 /// the account's 500.
@@ -1001,7 +1027,7 @@ pub async fn resume(app: &Arc<App>, id: u64) -> Result<(), ServerError> {
     let from = from
         .and_then(|from| Host::parse(&from).ok())
         .ok_or_else(|| ServerError::Corrupt(format!("space {id} moves from a bad domain")))?;
-    let Some(place) = copy_place(app, &account, &from, true) else {
+    let Some(place) = place_again(app, &account, &from).await? else {
         return Ok(());
     };
     let copier: [u8; 16] = crate::random_bytes();
@@ -1380,8 +1406,12 @@ async fn wait_for_place(app: &App, source: &Source, account: &[u8]) -> Option<Co
         if held.is_ok_and(|r| r.rows_affected() == 0) {
             return None;
         }
-        if let Some(place) = copy_place(app, account, &source.from, true) {
-            return Some(place);
+        match place_again(app, account, &source.from).await {
+            Ok(None) => {}
+            Ok(place) => return place,
+            Err(e) => {
+                tracing::warn!(error = %e, space = source.id, "whom a copy is for couldn't be read; it asks for its place again in 2 seconds");
+            }
         }
         tokio::time::sleep(POLL).await;
     }
