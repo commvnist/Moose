@@ -93,6 +93,11 @@ impl MissingKeys {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn remembers(&self, id: u64) -> bool {
+        self.messages.contains_key(&id)
+    }
+
     /// Message `id` opened, or never will.
     pub(crate) fn done_with(&mut self, id: u64) {
         if let Some((epoch, _)) = self.messages.remove(&id) {

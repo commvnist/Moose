@@ -166,6 +166,10 @@ doesn't exist.
   open. A member who takes such requests on without giving the keys can
   delay a message, by an hour or so while the app stays open, but can't
   keep it from someone for good.
+- **A message sent while an app sets up a channel's encryption again is
+  shown as soon as it can be opened.** Now and then, mostly when two apps
+  did so at once, one of them said that it couldn't be opened and showed it
+  only after a reload. Earlier versions did this too.
 - **Apps get over a server that was put back to an older backup.** They
   give it the changes it lost and set the encryption of channels and calls
   up again; before, channels stayed silent. Restoring a server isn't
