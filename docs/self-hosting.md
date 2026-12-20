@@ -58,6 +58,15 @@ everything written since the backup. Before starting the server, it
 prints the commands that restore the database and files from the backup
 too, for when the earlier version doesn't run on the updated database.
 
+Restoring a database older than the members' last change isn't supported
+yet: people may be unable to send. Members' apps then give the server the
+changes it lost, in order. The server refuses one that lists a device
+belonging to another member, and no later change comes back past it. Its
+log then says "refused a change that lists another member's device" with
+`given_back=true`, the member who made the change and the member the
+device belongs to. Outside a restore, that line is someone trying to stop
+another member reading: remove the member it names.
+
 Not yet: an update checks no signature. It runs, as root, the
 `install.sh`, `compose.yaml`, `Caddyfile` and `livekit.yaml` that are on
 `main` when it runs, and the images their tags name then:

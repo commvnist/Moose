@@ -2527,6 +2527,45 @@ async fn a_sender_whose_chain_does_not_replay_is_asked_once_and_marked() {
     assert_eq!(bob_peer.double.sent_control, 1);
 }
 
+/// A member names an entry of theirs that lists the owner's device, so that
+/// Bob's app, hearing of it, gives it to the server, which must refuse it
+/// without seeming to hide changes: Bob would stop sending.
+#[tokio::test]
+async fn a_members_app_giving_back_a_listing_the_server_refuses_goes_on_sending() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mallory = Person::new();
+    let mut mallory_peer = Peer::of(&server, &mallory, joining()).await;
+    alongside(&mut owner_peer, mallory_peer.ready(general)).await;
+    bob_peer.run_for(Duration::from_secs(1)).await;
+    let c = mallory_peer.engine.community().unwrap().clone();
+    let document = document_listing(&mallory, &[&mallory.device, &owner.device], 2);
+    let listing = sign_entry(
+        &mallory.identity,
+        c.head_sequence + 1,
+        Some(c.head_hash),
+        now_ms() / 1000,
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(document),
+        }),
+    );
+    announce(&mut mallory_peer, &listing);
+    let now = mallory_peer.clock();
+    mallory_peer.engine.send_text(general, "hello", now);
+    alongside(&mut mallory_peer, bob_peer.text(general, "hello")).await;
+    alongside(&mut mallory_peer, bob_peer.run_for(Duration::from_secs(20))).await;
+    assert!(bob_peer.double.relays >= 1, "never offered it");
+    assert_eq!(notices(&bob_peer), Vec::<&Notice>::new());
+    let mut admin = Client::login(&server, &owner).await.0;
+    assert_eq!(admin.head().await.sequence, c.head_sequence);
+
+    bob_peer.send(general, "still here").await;
+    // The log goes on, and Bob's app with it.
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    alongside(&mut owner_peer, bob_peer.channel_after("plans")).await;
+    bob_peer.send(general, "and here").await;
+}
+
 #[tokio::test]
 async fn a_failed_fetch_still_asks_the_sender() {
     let (_server, _bob, mut owner_peer, mut bob_peer, general) = hidden_from_bob().await;

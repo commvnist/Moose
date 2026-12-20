@@ -1343,3 +1343,159 @@ async fn signed_in_non_members_are_limited_per_network_and_per_site() {
     }
     assert!(reopened, "a closed socket gives its places back");
 }
+
+/// `person`'s document, version `version`, listing `devices`.
+fn listing(person: &Person, version: u64, devices: &[PublicKey]) -> Signed {
+    let certificate = |d: &PublicKey| issue_device_certificate(&person.identity, *d, "Laptop", 1);
+    sign_document(
+        &person.identity,
+        &DocumentContent {
+            recovery: person.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: devices.iter().map(certificate).collect(),
+            revoked: vec![],
+            version,
+        },
+    )
+}
+
+/// `person` joined and signed in, with key packages here.
+async fn member_with_packages(server: &TestServer, person: &Person) -> Client {
+    let (mut client, _) = Client::login(server, person).await;
+    let entry = client
+        .entry(&person.identity, join(person, b"welcome"))
+        .await;
+    client.submit(entry).await.unwrap();
+    let publish = pb::PublishKeyPackages {
+        packages: vec![],
+        last_resort: device(person).last_resort_key_package().unwrap(),
+        call: false,
+    };
+    let request = Request::PublishKeyPackages(publish);
+    client.request(request).await.unwrap();
+    client
+}
+
+fn lists(document: Signed) -> Change {
+    Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(document),
+    })
+}
+
+#[tokio::test]
+async fn a_member_cannot_list_the_device_another_publishes_key_packages_with() {
+    let (server, owner, mut owner_client) = founded().await;
+    let root = entry_hash(&owner_client.entries().await.unwrap()[0]).to_vec();
+    let entry = owner_client
+        .entry(&owner.identity, invite(b"welcome"))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+    let (alice, mallory) = (Person::new(), Person::new());
+    let _alice_client = member_with_packages(&server, &alice).await;
+    let mut client = member_with_packages(&server, &mallory).await;
+    let own = mallory.device.public();
+
+    let taking = lists(listing(&mallory, 2, &[own, alice.device.public()]));
+    let entry = client.entry(&mallory.identity, taking).await;
+    let refused = client.submit(entry.clone()).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+
+    // Offered once it is too old to be taken as its author's own, with a
+    // vouch of theirs.
+    let sequence = client.head().await.sequence + 1;
+    let relay = vouch(&mallory, &root, sequence, &entry_hash(&entry));
+    let late = server
+        .app
+        .community
+        .submit(
+            &mallory.id(),
+            &own,
+            &entry,
+            "",
+            Some(&relay),
+            None,
+            None,
+            now() + 600,
+        )
+        .await;
+    match late {
+        Err(comvoip_server::community::Failure::Refused(e)) => {
+            assert_eq!(e.code, ErrorCode::RateLimited)
+        }
+        other => panic!("{other:?}"),
+    }
+    // Nor does another member's vouch bring it in.
+    let relay = vouch(&owner, &root, sequence, &entry_hash(&entry));
+    for _ in 0..2 {
+        let refused = owner_client.relay(entry.clone(), relay.clone()).await;
+        assert_eq!(code(&refused.unwrap_err()), ErrorCode::RateLimited);
+    }
+
+    // A device of their own is listed as ever.
+    let phone = SigningKey::generate().public();
+    let entry = client
+        .entry(
+            &mallory.identity,
+            lists(listing(&mallory, 2, &[own, phone])),
+        )
+        .await;
+    client.submit(entry).await.unwrap();
+}
+
+#[tokio::test]
+async fn devices_a_member_listed_first_still_join_with_their_owner() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client
+        .entry(&owner.identity, invite(b"welcome"))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+    let (alice, mallory) = (Person::new(), Person::new());
+    let (laptop, phone) = (alice.device.public(), SigningKey::generate().public());
+    let mut client = member_with_packages(&server, &mallory).await;
+    let taking = lists(listing(
+        &mallory,
+        2,
+        &[mallory.device.public(), laptop, phone],
+    ));
+    let entry = client.entry(&mallory.identity, taking).await;
+    client.submit(entry).await.unwrap();
+
+    let document = listing(&alice, 1, &[laptop, phone]);
+    let (mut client, _) = Client::login_with(&server, &alice, document.clone()).await;
+    let joining = Change::Join(pb::Join {
+        invite_code: b"welcome".to_vec(),
+        identity_document: Some(document),
+        ..Default::default()
+    });
+    let entry = client.entry(&alice.identity, joining).await;
+    client.submit(entry).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_device_lists_itself_though_its_packages_name_who_had_it_before() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client
+        .entry(&owner.identity, invite(b"welcome"))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+    let (alice, bob) = (Person::new(), Person::new());
+    let _alice_client = member_with_packages(&server, &alice).await;
+    let mut bob_client = member_with_packages(&server, &bob).await;
+
+    // Alice's laptop is Bob's now; her document here still lists it.
+    let laptop = Person {
+        identity: SigningKey::from_seed(&bob.identity.to_seed()),
+        device: SigningKey::from_seed(&alice.device.to_seed()),
+        recovery: RecoveryKey::generate(),
+    };
+    let document = listing(&bob, 2, &[bob.device.public(), laptop.device.public()]);
+    let entry = bob_client
+        .entry(&bob.identity, lists(document.clone()))
+        .await;
+    let refused = bob_client.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    let (mut laptop_client, _) = Client::login_with(&server, &laptop, document.clone()).await;
+    let entry = laptop_client.entry(&bob.identity, lists(document)).await;
+    laptop_client.submit(entry).await.unwrap();
+}

@@ -35,6 +35,10 @@ use crate::log_allowance::{LogAllowance, Over, Whose};
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
 const BAN_PREFIX_DAYS: i32 = 30;
+/// How long an entry given back that lists another member's device is
+/// refused unread, and how many of those are kept.
+const REFUSED_LISTING_SECONDS: u64 = 60;
+const REFUSED_LISTINGS: usize = 1024;
 /// Days a conversation that moved away keeps what it stored here.
 pub const MOVED_KEPT_DAYS: i32 = 7;
 const CLAIM_TOKEN: &str = "claim_token_sha256";
@@ -244,6 +248,10 @@ pub struct CommunityService {
     /// What each person may still write to this log. Changed only under
     /// the state's write lock.
     allowance: std::sync::Mutex<LogAllowance>,
+    /// Entries given back that [`Self::check_listing`] refused, by their
+    /// hash, each with the time it is next looked at: every app that holds
+    /// one offers it each second.
+    refused_listings: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
 }
 
 /// The access a hub holds members to while the losing side of a failover's
@@ -435,6 +443,7 @@ impl CommunityService {
             lost_side: std::sync::RwLock::new(lost_side),
             stored_at: Default::default(),
             allowance: std::sync::Mutex::new(allowance),
+            refused_listings: Default::default(),
             held: std::sync::RwLock::new(held),
         })
     }
@@ -1946,6 +1955,9 @@ impl CommunityService {
         if let Some(refusal) = self.over_allowance(c, &entry, signer, voucher, signed, now) {
             return Err(refusal.into());
         }
+        if voucher.is_some() && self.refused_lately(&hash, now) {
+            return Err(listing_waits().into());
+        }
         if let (true, Some(Change::Join(join)), Some(ip)) = (own, &entry.change, ip) {
             self.check_ban_prefix(c, join, ip).await?;
         }
@@ -1971,6 +1983,14 @@ impl CommunityService {
                 .into());
             }
         }
+        self.check_listing(
+            c,
+            &next,
+            &applied.effect,
+            voucher.map(|_| (hash, now)),
+            (author, device),
+        )
+        .await?;
         let submitted = own.then(|| (device, packages.filter(|_| next.is_member(author))));
         match self
             .store_entry(signed, &applied, &next, author, submitted, ip)
@@ -2026,6 +2046,112 @@ impl CommunityService {
                 }
             }
         }
+    }
+
+    /// Whether [`Self::check_listing`] refused the entry with `hash` within
+    /// the last [`REFUSED_LISTING_SECONDS`].
+    fn refused_lately(&self, hash: &[u8; 32], now: u64) -> bool {
+        let refused = self.refused_listings.lock().expect("listings lock");
+        refused.get(hash).is_some_and(|until| *until > now)
+    }
+
+    /// Refuses an entry with `effect`, taking `c` to `next`, that lists
+    /// another member's device as its subject's own. Apps hold a device two
+    /// members list for one of them, so it would stop the other reading. A
+    /// document lists devices without their say, but a device signs its key
+    /// packages and they name the member it belongs to: so the packages it
+    /// published here decide, not who listed it first, which would keep
+    /// someone out whose devices were listed before they joined. A device
+    /// with none here is taken as listed.
+    ///
+    /// The device's own word also counts: `session`, the identity and the
+    /// device that submit the entry, may list itself.
+    ///
+    /// An entry given back (`given_back`: its hash, and the time) is held to
+    /// this too: a member's app gives back whatever entry another member's
+    /// message names, so one refused here would come in that way. Such an
+    /// app stops sending when a server refuses an entry it gives back, as
+    /// that looks like hiding changes, which would let any member silence
+    /// everyone. Told to slow down, it offers the entry again each second
+    /// and carries on.
+    ///
+    /// Entries form a chain: one lost in a restore and refused here blocks
+    /// those after it, and what members still hold of the log never comes
+    /// back. Taking back a restored log has to skip this check, which is
+    /// made in `submit` alone.
+    async fn check_listing(
+        &self,
+        c: &Community,
+        next: &Community,
+        effect: &Effect,
+        given_back: Option<([u8; 32], u64)>,
+        session: (&PublicKey, &PublicKey),
+    ) -> Result<(), Failure> {
+        let (was, is) = match effect {
+            Effect::MemberJoined(m) | Effect::MemberChanged(m) => (m, m),
+            Effect::IdentityRotated { old, new } => (old, new),
+            _ => return Ok(()),
+        };
+        let Some(member) = next.members.get(is) else {
+            return Ok(());
+        };
+        let lists = |m: &community::Member, device: &PublicKey| {
+            let mut devices = m.identity.document().devices.iter();
+            devices.any(|d| d.device_key == *device)
+        };
+        for listed in &member.identity.document().devices {
+            let device = &listed.device_key;
+            if c.members.get(was).is_some_and(|m| lists(m, device))
+                || session == (is, device)
+                || !next
+                    .members
+                    .iter()
+                    .any(|(o, m)| o != is && lists(m, device))
+            {
+                continue;
+            }
+            let package: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT package FROM key_packages WHERE space = $1 AND device_key = $2 AND NOT call
+                 ORDER BY last_resort DESC, id DESC LIMIT 1",
+            )
+            .bind(self.sql_space())
+            .bind(device.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+            let owner = package.and_then(|p| comvoip_core::encryption::key_package_owner(&p));
+            let Some((owner, signer)) = owner else {
+                continue;
+            };
+            if signer != *device || owner == *was || owner == *is {
+                continue;
+            }
+            let hex = |k: &PublicKey| -> String {
+                k.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+            };
+            tracing::warn!(
+                space = self.space,
+                member = hex(is),
+                device = hex(device),
+                belongs_to = hex(&owner),
+                given_back = given_back.is_some(),
+                "refused a change that lists another member's device, which would stop them reading. If members give it back after an older backup was restored, no later change they hold comes back either"
+            );
+            let Some((hash, now)) = given_back else {
+                return Err(ApiError::new(
+                    ErrorCode::NotPermitted,
+                    "One of these devices belongs to another member here.",
+                )
+                .into());
+            };
+            let mut refused = self.refused_listings.lock().expect("listings lock");
+            refused.retain(|_, until| *until > now);
+            if refused.len() < REFUSED_LISTINGS {
+                refused.insert(hash, now + REFUSED_LISTING_SECONDS);
+            }
+            return Err(listing_waits().into());
+        }
+        Ok(())
     }
 
     /// Takes `signed`, a failover move naming this replica, by `author`
@@ -2740,6 +2866,15 @@ fn own_devices(c: &Community, member: &PublicKey) -> Vec<PublicKey> {
         own.retain(|d| !theirs.contains(d));
     }
     own
+}
+
+/// The refusal of a change given back that lists another member's device:
+/// an app told to slow down offers it again, saying nothing.
+fn listing_waits() -> ApiError {
+    ApiError::new(
+        ErrorCode::RateLimited,
+        "This change lists another member's device. Try again later.",
+    )
 }
 
 fn not_founded() -> ApiError {

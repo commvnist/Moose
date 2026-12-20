@@ -29,6 +29,11 @@ doesn't exist.
   community. Owners find a warning in the server's log (see "Limits on a
   community's log" in docs/self-hosting.md). Names and topics longer than
   apps allow are refused.
+- **Nobody can stop another member reading by listing their device.** A
+  member with a changed app could claim someone else's device as their
+  own, and the next change to a channel's members shut that person out.
+  The server now goes by what the device itself says. A device that has
+  never connected to the community isn't covered yet.
 
 ### Upgrade and operation notes
 
