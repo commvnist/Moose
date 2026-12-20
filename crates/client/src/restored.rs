@@ -71,6 +71,9 @@ struct Giving {
     at: Option<u64>,
     /// Answers in a row that put it off.
     put_off: usize,
+    /// The server takes the next entry not from this member, and perhaps
+    /// from another, whose app holds it too: only looked for then.
+    left: bool,
 }
 
 impl Restoring {
@@ -113,6 +116,7 @@ impl Engine {
                 end: c.head_sequence + 1,
                 at: Some(self.now_ms + random_below(GIVE_BACK_SPREAD_MS)),
                 put_off: 0,
+                left: false,
             });
         }
     }
@@ -202,12 +206,16 @@ impl Engine {
     }
 
     /// Gives the server the next change it lacks, vouched for by this
-    /// member; with none left, goes on as any connection does.
+    /// member, or looks whether another member's app did; with none left,
+    /// goes on as any connection does.
     fn give_back_next(&mut self) {
         let Some(giving) = &mut self.restoring.giving else {
             return;
         };
         giving.at = None;
+        if giving.left {
+            return self.fetch_entries();
+        }
         let sequence = giving.next;
         let next = usize::try_from(sequence)
             .ok()
@@ -249,18 +257,35 @@ impl Engine {
             // Another member's app gave it back first, or the server took
             // another change there: its log says which.
             ErrorCode::StaleHead => self.fetch_entries(),
+            // Says nothing of the server's log: this member may be no
+            // member there yet, or may not vouch for this entry.
             ErrorCode::EntryRefused
             | ErrorCode::NotPermitted
             | ErrorCode::NotAMember
             | ErrorCode::BadSignature
             | ErrorCode::Malformed
-            | ErrorCode::TooLarge
-            | ErrorCode::Clock => self.found_to_differ(),
-            _ => {
-                let wait = GIVE_BACK_WAITS_MS[giving.put_off.min(GIVE_BACK_WAITS_MS.len() - 1)];
-                giving.put_off += 1;
-                giving.at = Some(self.now_ms + wait);
+            | ErrorCode::TooLarge => {
+                giving.left = true;
+                self.put_giving_off();
             }
+            _ => self.put_giving_off(),
+        }
+    }
+
+    /// Nothing came of the last try: the next is later.
+    fn put_giving_off(&mut self) {
+        if let Some(giving) = &mut self.restoring.giving {
+            let wait = GIVE_BACK_WAITS_MS[giving.put_off.min(GIVE_BACK_WAITS_MS.len() - 1)];
+            giving.put_off += 1;
+            giving.at = Some(self.now_ms + wait);
+        }
+    }
+
+    /// The server didn't say where its log ends: asked again later, if
+    /// giving back goes on from there.
+    pub(crate) fn giving_look_failed(&mut self) {
+        if self.restoring.giving.as_ref().is_some_and(|g| g.at.is_none()) {
+            self.put_giving_off();
         }
     }
 
@@ -288,9 +313,10 @@ impl Engine {
             if head.sequence + 1 > giving.next {
                 giving.next = head.sequence + 1;
                 giving.put_off = 0;
+                giving.left = false;
                 self.give_back_next();
             } else {
-                self.give_back_refused(ErrorCode::RateLimited);
+                self.put_giving_off();
             }
         }
         true
@@ -403,6 +429,7 @@ mod tests {
             end: 3,
             at: Some(T0 + 1_000),
             put_off: 0,
+            left: false,
         });
         e.restoring.join_at = Some(T0 + 1_000);
         assert_eq!(e.next_wakeup(), Some(T0 + 1_000));

@@ -9494,6 +9494,37 @@ async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
     }
 }
 
+/// The server takes the lost change from Bob's app, not from the owner's.
+#[tokio::test]
+async fn a_change_one_member_cannot_give_back_is_left_to_the_others() {
+    let (server, _owner, mut a, mut b, general) = with_bob().await;
+    back_up(&server).await;
+    let mut c = Peer::of(&server, &Person::new(), joining()).await;
+    together(&mut [&mut a, &mut b, &mut c], 2).await;
+    drop(c);
+    let server = put_back(server, 1 << 20).await;
+    a.engine.disconnected();
+    let refused = Double {
+        refuse_relays: true,
+        relay_code: Some(ErrorCode::EntryRefused),
+        ..Double::default()
+    };
+    let mut a = Peer::connect_engine(&server, a.engine, refused).await;
+    together(&mut [&mut a], 8).await;
+    assert_eq!(told_of_restore(&a), [Restored::SettingUp]);
+    assert_eq!(a.double.commits, 0);
+
+    let mut b = back(&server, b).await;
+    together(&mut [&mut a, &mut b], 5).await;
+    a.clock_ahead_ms += 60_000;
+    together(&mut [&mut a, &mut b], 12).await;
+    a.send(general, "from a").await;
+    together(&mut [&mut a, &mut b], 2).await;
+    assert!(b.heard("from a"), "{:?}", b.events);
+    assert_eq!(a.double.relays, 1, "asked for again in vain");
+    assert_eq!(told_of_restore(&a).last(), Some(&Restored::Over));
+}
+
 /// Only texts are lost: nobody has anything to give back.
 #[tokio::test]
 async fn members_talk_again_once_the_server_lost_texts_alone() {
