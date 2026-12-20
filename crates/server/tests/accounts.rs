@@ -2906,6 +2906,56 @@ async fn a_move_after_a_key_change_leaves_an_account_still_at_home_here_as_it_is
 }
 
 #[tokio::test]
+async fn a_sign_in_is_checked_against_a_document_stored_while_it_ran() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let address = format!("owner@{DOMAIN}");
+    let first = owner.document_at(&address, 1);
+    let new_recovery = RecoveryKey::generate();
+    let changed = comvoip_core::identity::change_recovery(
+        &owner.identity,
+        &first,
+        &owner.recovery,
+        &new_recovery,
+        now(),
+    )
+    .unwrap();
+
+    // A change of recovery key is being stored, seen by nobody yet, when a
+    // newer document with the old recovery key signs in and waits behind it.
+    let mut storing = server.pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE identities SET document = $2, version = 2, recovery_key = $3 WHERE identity_key = $1",
+    )
+    .bind(owner.id().to_vec())
+    .bind(changed.encode_to_vec())
+    .bind(new_recovery.public().sign_key)
+    .execute(&mut *storing)
+    .await
+    .unwrap();
+    let newer = document_listing(&owner, &address, 9, &[], &owner.recovery);
+    let signing_in = Client::login_with(&server, &owner, newer);
+    let (_, (_, signed_in)) = tokio::join!(
+        async {
+            until_waiting(&server, 1).await;
+            storing.commit().await.unwrap();
+        },
+        signing_in
+    );
+    assert_eq!(
+        signed_in.map_err(|e| code(&e)).unwrap_err(),
+        ErrorCode::BadSignature
+    );
+    let served = served_document(&http, "owner").await;
+    assert_eq!(
+        (served.version, served.recovery.sign_key.to_vec()),
+        (2, new_recovery.public().sign_key)
+    );
+}
+
+#[tokio::test]
 async fn an_account_answers_only_to_the_recovery_key_its_own_document_names() {
     let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
     let http = Http::new(&server);

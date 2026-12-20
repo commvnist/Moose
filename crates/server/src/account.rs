@@ -1232,7 +1232,7 @@ async fn store_moved(
             ));
         }
     }
-    crate::identity::store(&mut *conn, &document, signed).await?;
+    crate::identity::store(&mut *conn, &document, signed, None).await?;
     Ok(())
 }
 
@@ -2334,7 +2334,7 @@ pub async fn rotate_finish(
     if taken {
         return Err(Failure::bad_request("Make new keys and try again."));
     }
-    crate::identity::store(&mut *tx, &document, &presented).await?;
+    crate::identity::store(&mut *tx, &document, &presented, None).await?;
     sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
         .bind(current.identity_key.as_bytes().as_slice())
         .bind(statement.encode_to_vec())
