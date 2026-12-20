@@ -32,12 +32,13 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
-            <!-- comvoip://<server>/invite#… and …/claim#… links, from a
-                 browser or another app, open the app at that link. -->
+            <!-- hemstow://<server>/invite#… and …/claim#… links (comvoip://
+                 before), from a browser or another app, open the app there. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="hemstow" />
                 <data android:scheme="comvoip" />
             </intent-filter>
 

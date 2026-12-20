@@ -501,7 +501,7 @@ function settingItems() {
   ];
 }
 
-/// The invite or setup link among a launch's arguments (a comvoip:// link
+/// The invite or setup link among a launch's arguments (a hemstow:// link
 /// the system passes on Windows and Linux), or null.
 function linkIn(/** @type {readonly string[]} */ argv) {
   for (const arg of argv) {
@@ -633,7 +633,7 @@ if (!app.requestSingleInstanceLock()) {
     if (link) take(link);
     else if (ready) reveal();
   });
-  // macOS hands comvoip:// links over here, before or after start.
+  // macOS hands hemstow:// links over here, before or after start.
   app.on("open-url", (event, url) => {
     event.preventDefault();
     take(linkFromAppLink(url));
@@ -673,7 +673,7 @@ if (!app.requestSingleInstanceLock()) {
       if (app.isPackaged) await refreshLogin();
       // Windows takes the scheme at run time; macOS and Linux from the
       // installed app's description (electron-builder.yml `protocols`).
-      if (process.platform === "win32" && app.isPackaged) app.setAsDefaultProtocolClient("comvoip");
+      if (process.platform === "win32" && app.isPackaged) for (const scheme of ["hemstow", "comvoip"]) app.setAsDefaultProtocolClient(scheme);
       powerMonitor.on("shutdown", () => (quitting = true));
       if (TRAY) {
         tray = new Tray(path.join(here, "..", "build", "icons", "32x32.png"));

@@ -13,11 +13,12 @@ files:
   - web/**
   # The tray's icon (build/ is left out unless named).
   - build/icons/32x32.png
-# Invite and setup links as comvoip://<server>/invite#…, registered with
-# macOS and Linux here and by the app itself on Windows (src/main.js).
+# Invite and setup links as hemstow://<server>/invite#…, and comvoip:// as
+# before, registered with macOS and Linux here and by the app itself on
+# Windows (src/main.js).
 protocols:
   - name: Hemstow link
-    schemes: [comvoip]
+    schemes: [hemstow, comvoip]
 # Only this package's own code runs: no Node options or inspector from the
 # environment, no running as plain Node, and the app loaded only from its
 # archive, checked against a hash built into the program on Windows and
