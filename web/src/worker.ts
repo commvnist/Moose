@@ -7716,6 +7716,7 @@ async function openAccount(): Promise<{ account: boolean }> {
     push();
     return { account: false };
   }
+  await ready;
   saved = upgrade(raw, location.host);
   if (saved.recovery && Date.now() - saved.recoveryMadeAt > RECOVERY_KEPT_MS) saved.recovery = null;
   // Shares a lock change left at the home go once it is reached.
@@ -7773,8 +7774,12 @@ function reading(request: { conversation?: string; channel: number }): Reading |
   return k ? readingOf(request.conversation ?? active, k, request.channel) : null;
 }
 
+/// Requests that begin without the engine and wait for it where they need
+/// it: what a first visit shows doesn't wait for a megabyte to arrive.
+const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen"]);
+
 async function serve(request: Request): Promise<unknown> {
-  await ready;
+  if (!BEFORE_ENGINE.has(request.op)) await ready;
   switch (request.op) {
     case "joinCall":
     case "callRoom":
@@ -7880,7 +7885,9 @@ async function serve(request: Request): Promise<unknown> {
         );
         // A sealed name shows only when the link carries the key it opens
         // with; otherwise the server's placeholder stays.
-        const opened = names && preview.sealed_name ? open_community_name(names, preview.sealed_name) : undefined;
+        const sealed = names && preview.sealed_name;
+        if (sealed) await ready;
+        const opened = sealed ? open_community_name(names, preview.sealed_name!) : undefined;
         return { name: opened ?? preview.name, member_count: preview.member_count };
       };
       try {
