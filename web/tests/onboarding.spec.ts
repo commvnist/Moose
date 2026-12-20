@@ -2755,33 +2755,27 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("alert")).toContainText("That isn't your recovery key.");
     // The home takes the change, but a proxy answers 502: the browser
     // finds the change at its home and goes on with the keys it kept.
-    // A message came meanwhile, and the save it asked for within 1.5 s is
-    // still due when the old keys' engines end: they must not be read then.
+    // A message comes meanwhile, and the store of messages is busy until
+    // the page ends: when the old keys' engines end, it is only beside the
+    // account, and must still be there under the new keys.
+    await holdShut(bea, "comvoip-history", "messages");
     await gatewayOf(bea).evaluate(() => {
-      const g = globalThis as unknown as { __due: number | null; __hold: boolean; setTimeout: unknown; clearTimeout: unknown };
-      const { setTimeout, clearTimeout } = globalThis;
-      let held = 0;
-      g.__due = null;
-      g.__hold = true;
-      g.setTimeout = (f: () => void, ms?: number) => (ms === 1500 && g.__hold ? (g.__due = --held) : setTimeout(f, ms));
-      g.clearTimeout = (id?: number) => {
-        if (id === g.__due) g.__due = null;
-        else clearTimeout(id);
+      const g = globalThis as unknown as { __beside: boolean };
+      const { put } = IDBObjectStore.prototype;
+      g.__beside = false;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (typeof key === "string" && key.startsWith("unkept+")) g.__beside = true;
+        return put.call(this, value, key);
       };
     });
-    const saveDue = () => gatewayOf(bea).evaluate(() => (globalThis as unknown as { __due: number | null }).__due !== null);
+    const beside = () => gatewayOf(bea).evaluate(() => (globalThis as unknown as { __beside: boolean }).__beside);
     await open(erin, /^Bea/);
     const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
     await bea.context().route(finish, async (route) => {
       const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
       expect(landed.status()).toBe(204);
-      await expect(async () => {
-        await say(erin, "Bea", "said while the keys change");
-        await expect.poll(saveDue, { timeout: 3_000 }).toBe(true);
-      }).toPass({ timeout: 30_000 });
-      await gatewayOf(bea).evaluate(() => {
-        (globalThis as unknown as { __hold: boolean }).__hold = false;
-      });
+      await say(erin, "Bea", "said while the keys change");
+      await expect.poll(beside, { timeout: 30_000 }).toBe(true);
       await route.fulfill({ status: 502, body: "" });
     });
     await dialog.getByLabel("Recovery key").fill(recovery);
@@ -2812,6 +2806,9 @@ test.describe.serial("a community from its setup link", () => {
     await send(bea, "said after the key change");
     await expect(log(bea).getByText("said after the key change")).toBeVisible({ timeout: 60_000 });
     await open(bea, /^Erin/);
+    await expect(bea.getByRole("log", { name: "Messages in Erin" }).getByText("said while the keys change")).toBeVisible({
+      timeout: 60_000,
+    });
     await say(bea, "Erin", "new keys, same Bea");
     await open(erin, /^Bea/);
     await expect(erin.getByRole("log", { name: "Messages in Bea" }).getByText("new keys, same Bea")).toBeVisible({
