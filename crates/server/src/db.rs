@@ -38,6 +38,60 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     migrator.run(pool).await
 }
 
+/// What a database put back from a backup needs before it's used; the
+/// installer runs the same file when it restores one.
+const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
+
+/// Runs [`AFTER_RESTORE`] when this database isn't the one the server last
+/// ran on, as when someone restored a backup by hand. PostgreSQL numbers
+/// each database and table as it makes them, and a backup doesn't carry the
+/// numbers: the database's own changes when it is made again, the table's
+/// when `pg_restore --clean` makes the tables again in the same one, and
+/// the system's on another machine. A server that has no numbers saved yet
+/// saves them and changes nothing. A copy of the whole disk put back has
+/// the same numbers, so it isn't noticed.
+pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
+    // Held until the connection goes back, so that of several processes
+    // starting together only the first does it.
+    let mut connection = pool.acquire().await?;
+    sqlx::raw_sql("SELECT pg_advisory_lock(hashtext('after_restore'))")
+        .execute(&mut *connection)
+        .await?;
+    let done = async {
+        let (now, seen): (String, Option<String>) = sqlx::query_as(
+            "SELECT s.system_identifier || '/' || d.oid || '/' || 'server_settings'::regclass::oid, \
+             (SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'database_seen') \
+             FROM pg_database d, pg_control_system() s WHERE d.datname = current_database()",
+        )
+        .fetch_one(&mut *connection)
+        .await?;
+        match seen {
+            Some(seen) if seen == now => {}
+            Some(_) => {
+                tracing::warn!(
+                    "this database was put back from a backup; moving its message numbers on and \
+                     deleting what may have been used since"
+                );
+                sqlx::raw_sql(AFTER_RESTORE)
+                    .execute(&mut *connection)
+                    .await?;
+            }
+            None => {
+                sqlx::query("INSERT INTO server_settings (name, value) VALUES ('database_seen', convert_to($1, 'UTF8'))")
+                    .bind(now)
+                    .execute(&mut *connection)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    sqlx::raw_sql("SELECT pg_advisory_unlock(hashtext('after_restore'))")
+        .execute(&mut *connection)
+        .await?;
+    done
+}
+
 pub async fn setting(pool: &PgPool, name: &str) -> Result<Option<Vec<u8>>, sqlx::Error> {
     sqlx::query_scalar("SELECT value FROM server_settings WHERE name = $1")
         .bind(name)
