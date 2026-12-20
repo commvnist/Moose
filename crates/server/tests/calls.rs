@@ -1149,6 +1149,28 @@ async fn a_ticket_the_hub_signed_for_one_of_vias_users_needs_that_devices_own_si
     )
     .await;
     assert_eq!(status, 200, "{answer}");
+    // Once removed, with a document this server has, Bob's device gets
+    // nothing by the one that still lists it.
+    let (pool, events) = (&f.via.pool, &f.via.app.events);
+    let removed = f.bob.document(9, vec![f.bob.device.public()]);
+    comvoip_server::identity::accept_document(pool, events, &removed, None)
+        .await
+        .unwrap();
+    let for_bob = ticket_signed_by(
+        hub_signs,
+        f.space,
+        f.chat,
+        f.bob.id(),
+        f.bob.device.public(),
+        now() + 60,
+    );
+    let again = presented(&f.bob.device, for_bob, VIA, now());
+    let (status, answer) = redeem(&f.via, again, bob_document(&f.bob)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (403, Some("TICKET_FORGED")),
+        "{answer}"
+    );
 }
 
 #[tokio::test]

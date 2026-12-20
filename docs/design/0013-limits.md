@@ -23,6 +23,7 @@ A server takes requests from people and servers nobody vouched for, and what it 
 | Waiting for an unknown server's card | 100 a network | 1,000 | anyone, new servers' | try again in a second |
 | Waiting for a known server's card | 50 a server | 1,000 | someone using that server's name, that server's | try again in a second |
 | Cards read for unknown servers | 30, then 10 a minute a network; 200, then 1 a second a wide network | 500, then 5 a second | anyone, new servers' | try again later |
+| Servers asked about a call, for people with an account here or members | 10 a person, then 1 a minute; 5 waiting | 1,000 waiting | a person, their own | try again later |
 | Relayed requests waiting for large answers | 100 a network | 1,000 | a member, others' of that network | try again |
 | Relayed requests to join a call | 20 a server | 200 | a server with members here, members' of other servers | try again |
 | Asking a new server whether its copy is ready | 4 a server | 200 | a member moving conversations, others moving one | try again |

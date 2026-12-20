@@ -3,23 +3,25 @@
 //! The ticket says that the server hosting a space (its issuer) admits a
 //! device to one call there. This server gives that device a token for its
 //! own LiveKit only when all of these hold, in this order, so nothing is
-//! fetched for a request that fails steps 1-3, and only for a client
-//! network within its rate limit:
+//! fetched for a request that fails steps 1-4, and only for a client
+//! network and a person within their rate limits:
 //!
 //! 1. the device signed the presentation, naming this server, within 5
 //!    minutes of now, with a nonce not seen before;
 //! 2. the ticket names this server and hasn't expired;
-//! 3. its identity is one this server serves (a home account here or a
+//! 3. its identity's own document, as presented, lists the device, so the
+//!    request is that person's;
+//! 4. that identity is one this server serves (a home account here or a
 //!    member of its community), or its issuer is a network peer of this
 //!    server;
-//! 4. the issuer's key, from the card at the issuer's own domain, signed
+//! 5. the issuer's key, from the card at the issuer's own domain, signed
 //!    the ticket;
-//! 5. that identity's document lists the device.
+//! 6. the newest document this server knows of that identity lists the
+//!    device still.
 //!
-//! The issuer's signature comes before the document though it costs a
-//! fetch: accepting a document stores it, and step 3 lets a network
-//! issuer's tickets through for identities this server knows nothing of,
-//! so only a ticket the issuer signed may leave one behind.
+//! The document is stored only in step 6: step 4 lets a network issuer's
+//! tickets through for identities this server knows nothing of, so only a
+//! ticket the issuer signed may leave one behind.
 //!
 //! The token admits to a room named by the issuer, the space and the
 //! channel, so a ticket can never reach one of this server's own rooms or
@@ -33,6 +35,7 @@ use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use comvoip_core::address::Host;
+use comvoip_core::identity::verify_document;
 use comvoip_core::keys::{PublicKey, Purpose};
 use comvoip_proto::Message as _;
 use comvoip_proto::v1::{self as pb, ErrorCode};
@@ -162,16 +165,18 @@ pub async fn redeem(
     if ticket.expires < now {
         return Err(expired("an expired ticket"));
     }
-    // Both checks to come need the card of the server it names as its
-    // issuer, so it is read here, within what may wait for one.
-    let issuers_key = async |again| -> Result<PublicKey, Failure> {
-        let read = crate::peer::key_of(&app, &issuer, again, ip).await?;
-        read.map_err(|e| match e {
-            NoKey::Limited(wait) => Failure::limited(wait),
-            NoKey::Unread(e) => unavailable(&e.to_string()),
-        })
-    };
-    // 3. An identity this server serves, or an issuer in its network.
+    // 3. Presented by its identity, whose own document lists the device.
+    // Read only: nothing is stored yet.
+    let document = redeem
+        .identity_document
+        .as_ref()
+        .ok_or_else(|| forged("no identity document"))?;
+    let shown = verify_document(document)
+        .map_err(|_| forged("an identity document that doesn't verify"))?;
+    if shown.identity_key != identity || shown.device(&device).is_err() {
+        return Err(forged("a device its identity's document doesn't list"));
+    }
+    // 4. An identity this server serves, or an issuer in its network.
     let home: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM home_accounts WHERE identity_key = $1)")
             .bind(identity.as_bytes().as_slice())
@@ -183,15 +188,24 @@ pub async fn redeem(
     {
         return Err(Failure::limited(wait));
     }
-    if !home
-        && known.is_none()
-        && app.network.shares(&app, &issuer).await != crate::network::Shared::Yes
-    {
+    let served = home || known.is_some();
+    if !served && app.network.shares(&app, &issuer).await != crate::network::Shared::Yes {
         return Err(not_served(
             "a ticket for an identity neither at home nor a member here, from an issuer outside this server's network",
         ));
     }
-    // 4. Signed by the issuer, as its card says.
+    // 5. Signed by the issuer, as its card says.
+    let issuers_key = async |again| -> Result<PublicKey, Failure> {
+        let read = if served && !app.network.lists(&issuer) {
+            app.peers.key_for_person(&issuer, again, &identity).await
+        } else {
+            crate::peer::key_of(&app, &issuer, again, ip).await?
+        };
+        read.map_err(|e| match e {
+            NoKey::Limited(wait) => Failure::limited(wait),
+            NoKey::Unread(e) => unavailable(&e.to_string()),
+        })
+    };
     let key = issuers_key(false).await?;
     if key.verify(Purpose::CallTicket, &signed_ticket).is_err() {
         // Its key may have changed since its card was read.
@@ -200,11 +214,7 @@ pub async fn redeem(
             .verify(Purpose::CallTicket, &signed_ticket)
             .map_err(|_| forged("a ticket its issuer's key didn't sign"))?;
     }
-    // 5. Whose document lists the device.
-    let document = redeem
-        .identity_document
-        .as_ref()
-        .ok_or_else(|| forged("no identity document"))?;
+    // 6. Not removed since, by a newer document known here.
     let (document, _) = crate::identity::accept_document(&app.pool, &app.events, document, known)
         .await
         .map_err(|_| forged("an identity document that doesn't verify"))?;
