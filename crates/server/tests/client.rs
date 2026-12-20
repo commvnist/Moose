@@ -1376,14 +1376,20 @@ async fn a_new_device_another_device_listed_first_still_publishes_its_keys() {
         )
         .await;
     }
+    // Sent is not yet stored.
     let mut admin = Client::login(&server, &owner).await.0;
-    let claimed = admin
-        .request(Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+    loop {
+        let claim = pb::ClaimKeyPackage {
             device_key: phone_key.public().to_vec(),
             call: false,
-        }))
-        .await;
-    assert!(matches!(claimed, Ok(Reply::KeyPackage(_))), "{claimed:?}");
+        };
+        let claimed = admin.request(Request::ClaimKeyPackage(claim)).await;
+        if matches!(claimed, Ok(Reply::KeyPackage(_))) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{claimed:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(
         !phone
             .events
