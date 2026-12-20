@@ -8438,7 +8438,8 @@ async function serve(request: Request): Promise<unknown> {
       store = await Store.open();
       const locked = store.locked();
       if (locked) return { locked: lockedWays(locked) };
-      return openAccount();
+      // Another tab may set a lock meanwhile.
+      return openAccount().catch(staleThrows);
     }
     case "unlock": {
       if (!store || !store.locked()) throw new Problem("This device isn't locked.");
@@ -8453,7 +8454,7 @@ async function serve(request: Request): Promise<unknown> {
         if (error instanceof LockGone) throw new Problem(error.message, "GONE");
         throw error;
       }
-      return { ...(await openAccount()), wrongTries: failures, totalTries: total };
+      return { ...(await openAccount().catch(staleThrows)), wrongTries: failures, totalTries: total };
     }
     case "lockState": {
       const passkey = store?.passkeyWay();
