@@ -294,13 +294,17 @@ impl Engine {
             .collect()
     }
 
+    /// Whether this connection fetches tokens at all.
+    fn fetches_tokens(&self) -> bool {
+        let sealing = &self.sealing;
+        let on = sealing.on && !sealing.refused && self.signed_in && self.member;
+        on && self.space == 0 && !self.relaying && !self.is_reading()
+    }
+
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
     pub(crate) fn sealing_tick(&mut self) {
-        if !self.sealing.on || self.sealing.refused || !self.signed_in || !self.member {
-            return;
-        }
-        if self.space != 0 || self.relaying || self.is_reading() {
+        if !self.fetches_tokens() {
             return;
         }
         let period = tokens::period(self.now);
@@ -356,13 +360,19 @@ impl Engine {
         }
     }
 
-    /// When [`Engine::sealing_tick`] next has work, Unix ms.
+    /// When [`Engine::sealing_tick`] next has work, Unix ms. One fetch is
+    /// made at a time: the answer to it goes on with the next.
     pub(crate) fn sealing_wakeup(&self) -> Option<u64> {
-        if !self.sealing.on || self.sealing.refused || !self.signed_in {
+        if !self.fetches_tokens() {
             return None;
         }
         let next_hour = (tokens::period(self.now) + 1) * tokens::PERIOD_SECONDS * 1000;
-        self.sealing.fetch_at.into_iter().chain([next_hour]).min()
+        let fetch = self.sealing.fetch_at;
+        fetch
+            .filter(|_| self.sealing.fetching.is_none())
+            .into_iter()
+            .chain([next_hour])
+            .min()
     }
 
     /// The tokens asked for came.
@@ -505,3 +515,30 @@ impl Engine {
 }
 
 use comvoip_proto::Message as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{T0, engine};
+
+    #[test]
+    fn a_token_fetch_is_due_only_while_one_can_be_made() {
+        let mut e = engine();
+        e.sealing.on = true;
+        e.signed_in = true;
+        e.member = true;
+        e.set_time(T0);
+        e.sealing.fetch_at = Some(T0);
+        assert_eq!(e.sealing_wakeup(), Some(T0));
+
+        // The rest follows the answer awaited.
+        e.sealing.fetching = Some(Vec::new());
+        let next = e.sealing_wakeup();
+        assert!(next.is_some_and(|at| at > T0), "{next:?}");
+
+        // A conversation's device fetches none.
+        e.sealing.fetching = None;
+        e.space = 5;
+        assert_eq!(e.sealing_wakeup(), None);
+    }
+}

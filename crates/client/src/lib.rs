@@ -2701,6 +2701,7 @@ impl Engine {
         self.gossip = Gossip::default();
         self.attestations.reconnected();
         self.calls_disconnected();
+        self.restoring.disconnected();
         for slot in self.slots.values_mut() {
             slot.busy = false;
             slot.claims.clear();
@@ -3210,7 +3211,9 @@ impl Engine {
     }
 
     /// When [`Engine::tick`] should next be called (Unix ms): requests
-    /// are waiting for the rate allowance. None when nothing waits.
+    /// are waiting for the rate allowance. None when nothing waits. Every
+    /// time given is one that `tick` acts on, offline too: one it left
+    /// standing would have the app call it without end.
     pub fn next_wakeup(&self) -> Option<u64> {
         let token_at = if self.tokens >= 1.0 {
             self.refilled_ms
@@ -3218,8 +3221,10 @@ impl Engine {
             let wait = (1.0 - self.tokens) / REQUESTS_PER_SECOND * 1000.0;
             self.refilled_ms + wait.ceil() as u64
         };
+        let uploading = self.uploading();
         self.queue
             .iter()
+            .filter(|(_, _, request)| !(uploading && Self::in_parts(request)))
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .chain(self.catch_up_wakeup())
             .chain(self.restoring_wakeup())
@@ -3434,12 +3439,7 @@ impl Engine {
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
         self.refilled_ms = self.now_ms;
         while self.tokens >= 1.0 {
-            // A connection takes one upload in parts at a time: the next
-            // waits until the one sending has sent its last part.
-            let uploading = self
-                .requests
-                .values()
-                .any(|(pending, _)| matches!(pending, Pending::CommitPart { .. }));
+            let uploading = self.uploading();
             let Some(i) = self.queue.iter().position(|(at, _, request)| {
                 *at <= self.now_ms && !(uploading && Self::in_parts(request))
             }) else {
@@ -3528,6 +3528,14 @@ impl Engine {
             self.out.extend(parts);
         }
         self.requests.insert(id, (pending, request));
+    }
+
+    /// Whether a commit in parts is being sent. A connection takes one at
+    /// a time: the next waits until this one has sent its last part.
+    fn uploading(&self) -> bool {
+        self.requests
+            .values()
+            .any(|(pending, _)| matches!(pending, Pending::CommitPart { .. }))
     }
 
     /// Whether a request is too large for one frame and goes in parts:
@@ -7554,7 +7562,7 @@ mod tests {
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
 
-    fn engine() -> Engine {
+    pub(crate) fn engine() -> Engine {
         let identity = SigningKey::generate();
         let device = SigningKey::generate();
         let certificate = issue_device_certificate(&identity, device.public(), "Laptop", 1);
@@ -7824,6 +7832,9 @@ mod tests {
         // last part is out: never between its parts.
         let sent = decode(e.take().0);
         assert_eq!(shape(&sent), vec![(0, false)]);
+        // Until the answer, no time passing lets the second go.
+        e.tick(T0);
+        assert_eq!(e.next_wakeup(), None);
         e.receive(&ok(sent[0].0), T0).unwrap();
         let sent = decode(e.take().0);
         assert_eq!(shape(&sent), vec![(1, false)]);
@@ -8925,7 +8936,7 @@ mod tests {
         }
     }
 
-    const T0: u64 = 1_800_000_000_000;
+    pub(crate) const T0: u64 = 1_800_000_000_000;
 
     #[test]
     fn once_a_server_is_hiding_changes_queued_texts_fail_but_one_being_sent_is_left() {

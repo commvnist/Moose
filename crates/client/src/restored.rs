@@ -73,12 +73,20 @@ struct Giving {
     put_off: usize,
 }
 
+impl Restoring {
+    /// What was under way ends with the connection: the next one compares
+    /// the logs afresh.
+    pub(crate) fn disconnected(&mut self) {
+        self.giving = None;
+        self.join_at = None;
+    }
+}
+
 impl Engine {
     /// The server's log ended at `head` as this device connected: whether
     /// it went back behind this log, or took other changes.
     pub(crate) fn compare_heads(&mut self, head: Option<&pb::Head>) {
-        self.restoring.giving = None;
-        self.restoring.join_at = None;
+        self.restoring.disconnected();
         self.restoring.differs = false;
         let (Some(c), Some(head)) = (&self.community, head) else {
             return;
@@ -378,5 +386,29 @@ impl Engine {
             self.restoring.told = state;
             self.events.push(Event::Restored(state));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{T0, engine};
+
+    #[test]
+    fn nothing_of_a_restore_is_due_while_offline() {
+        let mut e = engine();
+        e.signed_in = true;
+        e.restoring.giving = Some(Giving {
+            next: 1,
+            end: 3,
+            at: Some(T0 + 1_000),
+            put_off: 0,
+        });
+        e.restoring.join_at = Some(T0 + 1_000);
+        assert_eq!(e.next_wakeup(), Some(T0 + 1_000));
+        e.disconnected();
+        e.tick(T0 + 2_000);
+        let next = e.next_wakeup();
+        assert!(next.is_none_or(|at| at > T0 + 2_000), "{next:?}");
     }
 }

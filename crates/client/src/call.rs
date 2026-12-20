@@ -110,16 +110,10 @@ pub(crate) struct Call {
 }
 
 impl Call {
-    /// When this call next has something to do on its own (Unix ms): no
+    /// When this call's group next has something to do (Unix ms): no
     /// sooner than a refused commit's retry time. Without a group only the
     /// wait to be added counts: the other deadlines belong to a group and
     /// are cleared only once there is one again.
-    fn wakeup(&self) -> Option<u64> {
-        let presence = self.present_at.map(|t| t + PRESENCE_EVERY_MS);
-        let group = self.group_wakeup();
-        [presence, group].into_iter().flatten().min()
-    }
-
     fn group_wakeup(&self) -> Option<u64> {
         if self.group.is_none() {
             return self.waiting_since.map(|t| t + ADD_WAIT_MS);
@@ -128,7 +122,8 @@ impl Call {
             self.waiting_since.map(|t| t + ADD_WAIT_MS),
             self.need_since.map(|t| t + COMMIT_WAIT_MS),
             self.removal_since.map(|t| t + COMMIT_WAIT_MS),
-            Some(self.epoch_ms + UPDATE_EVERY_MS),
+            // A group not yet ordered is updated by its first commit.
+            (!self.unordered).then_some(self.epoch_ms + UPDATE_EVERY_MS),
         ]
         .into_iter()
         .flatten()
@@ -366,9 +361,19 @@ impl Engine {
         }
     }
 
-    /// When a call next has something to do on its own (Unix ms).
+    /// When a call next has something to do on its own (Unix ms). Its
+    /// group's deadlines stand while nothing can be done about them, and
+    /// count only while [`Engine::sync_call`] would act on them: signing
+    /// in, the packages' answer and the end of a round each go on by
+    /// themselves.
     pub(crate) fn calls_wakeup(&self) -> Option<u64> {
-        self.calls.values().filter_map(Call::wakeup).min()
+        let wakeup = |call: &Call| {
+            let presence = call.present_at.map(|t| t + PRESENCE_EVERY_MS);
+            let acts = self.signed_in && call.published && !call.busy;
+            let group = acts.then(|| call.group_wakeup()).flatten();
+            presence.into_iter().chain(group).min()
+        };
+        self.calls.values().filter_map(wakeup).min()
     }
 
     /// Lets time pass for calls: those with something due go on.
@@ -1044,5 +1049,56 @@ fn drop_group(device: &Device, group: Option<Group>) {
         // Its state lives only in memory; failing to delete it leaves
         // nothing behind that outlives the app.
         let _ = group.delete(device);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{T0, engine};
+
+    #[test]
+    fn a_call_is_due_only_while_something_can_be_done_for_it() {
+        let mut e = engine();
+        e.signed_in = true;
+        e.calls.insert(
+            7,
+            Call {
+                published: true,
+                waiting_since: Some(T0),
+                ..Call::default()
+            },
+        );
+        assert_eq!(e.calls_wakeup(), Some(T0 + ADD_WAIT_MS));
+
+        // The commits are asked for, once, until the answer.
+        let late = T0 + ADD_WAIT_MS + 1;
+        e.tick(late);
+        assert!(e.calls[&7].busy);
+        let next = e.next_wakeup();
+        assert!(next.is_none_or(|at| at > late), "{next:?}");
+
+        e.disconnected();
+        e.tick(late);
+        let next = e.next_wakeup();
+        assert!(next.is_none_or(|at| at > late), "{next:?}");
+    }
+
+    #[test]
+    fn a_group_nobody_joined_yet_has_no_update_due() {
+        let e = engine();
+        let head = comvoip_core::encryption::Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let mut call = Call {
+            group: Some(e.call_device.create_call_group(7, 0, head).unwrap()),
+            unordered: true,
+            epoch_ms: T0,
+            ..Call::default()
+        };
+        assert_eq!(call.group_wakeup(), None);
+        call.unordered = false;
+        assert_eq!(call.group_wakeup(), Some(T0 + UPDATE_EVERY_MS));
     }
 }
