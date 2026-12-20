@@ -279,15 +279,78 @@ impl MissingKeys {
     }
 }
 
-/// A request that names somebody is answered by every reader within this
-/// long, at a random time, unless another's answer comes first: the devices
-/// that answer it at once may all be closed.
-const LATE_ANSWER_MS: u64 = 60_000;
-/// Requests kept so per channel: past this, new ones are left to others.
-const MAX_LATE_ANSWERS: usize = 16;
+/// This device answers one member this often within [`ANSWERS_MS`], besides
+/// the first time in each channel, which lets a new device read them all at
+/// once. Answers take up this member's storage allowance, and requests cost
+/// next to nothing.
+const ANSWERS: usize = 8;
+const ANSWERS_MS: u64 = 15 * 60 * 1000;
 
-/// Requests for keys that name somebody whose keys aren't wanted: that
-/// member's app may take them on all the same.
+/// The answers to each other member's requests lately, by channel and when.
+#[derive(Default)]
+pub(crate) struct Answered(BTreeMap<PublicKey, Vec<(Id, u64)>>);
+
+impl Answered {
+    /// Counts an answer to `asker` in `channel`, or says when the next may
+    /// be.
+    pub(crate) fn count(&mut self, asker: PublicKey, channel: Id, now: u64) -> Result<(), u64> {
+        self.0.retain(|_, all| {
+            all.retain(|&(_, at)| now < at + ANSWERS_MS);
+            !all.is_empty()
+        });
+        let all = self.0.entry(asker).or_default();
+        let channels: BTreeSet<Id> = all.iter().map(|&(channel, _)| channel).collect();
+        if channels.contains(&channel) && all.len() - channels.len() >= ANSWERS {
+            return Err(all
+                .iter()
+                .map(|&(_, at)| at + ANSWERS_MS)
+                .min()
+                .unwrap_or(now));
+        }
+        all.push((channel, now));
+        Ok(())
+    }
+
+    /// The last answer counted wasn't given: another device's was.
+    pub(crate) fn take_back(&mut self, asker: &PublicKey, channel: Id) {
+        if let Some(all) = self.0.get_mut(asker)
+            && let Some(i) = all.iter().rposition(|&(c, _)| c == channel)
+        {
+            all.remove(i);
+        }
+    }
+}
+
+/// A request that names somebody is answered by every reader within this
+/// long, unless another's answer comes first: the devices that answer it at
+/// once may all be closed.
+const LATE_ANSWER_MS: u64 = 60_000;
+
+/// When a device answers so, after it heard that another holds the request:
+/// `r` is a random number below `among`, how many devices may answer. A few
+/// of them answer early however many they are, and most come too late to
+/// need to.
+fn late_answer_ms(r: u64, among: u64) -> u64 {
+    let share = (r as f64).ln_1p() / (among.max(2) as f64).ln();
+    (LATE_ANSWER_MS as f64 * share) as u64
+}
+
+/// Whether `delivery` from member `by` answers `request`: it goes to the
+/// device that asked, and `by` isn't one whose keys aren't wanted.
+pub(crate) fn answers(request: &Opened, delivery: &pb::KeyringDelivery, by: &PublicKey) -> bool {
+    matches!(
+        &request.content.kind,
+        Some(pb::content::Kind::KeyringRequest(ask))
+            if ask.seal_key == delivery.request_seal_key
+                && request.device.to_vec() == delivery.device_key
+                && !ask.not_from.contains(&by.to_vec())
+    )
+}
+
+/// Requests for keys this device could answer, and didn't yet: those that
+/// name somebody whose keys aren't wanted, as that member's app may take
+/// them on all the same, and those of a member it answered too often
+/// lately.
 #[derive(Default)]
 pub(crate) struct LateAnswers(Vec<LateAnswer>);
 
@@ -295,30 +358,49 @@ struct LateAnswer {
     /// The request's message.
     message: u64,
     request: Opened,
-    /// When it is answered; `None` until another is known to hold it.
+    /// How many devices may answer it.
+    among: u64,
+    /// When it is answered; `None` until the server said who holds it.
     at: Option<u64>,
 }
 
 impl LateAnswers {
-    /// This device asks the server for `request`, stored as `message`.
-    pub(crate) fn keep(&mut self, message: u64, request: &Opened) {
-        let names = matches!(
-            &request.content.kind,
-            Some(pb::content::Kind::KeyringRequest(ask)) if !ask.not_from.is_empty()
-        );
-        if names && self.0.len() < MAX_LATE_ANSWERS {
-            self.0.push(LateAnswer {
-                message,
-                request: request.clone(),
-                at: None,
-            });
+    /// This device may answer `request`, stored as `message`. A device can
+    /// open the answers to its [`SAVED_UP`] newest requests only.
+    pub(crate) fn keep(&mut self, message: u64, request: &Opened, among: usize) {
+        let same = |l: &LateAnswer| l.request.device == request.device;
+        if self.0.iter().filter(|l| same(l)).count() >= SAVED_UP
+            && let Some(oldest) = self.0.iter().position(same)
+        {
+            self.0.remove(oldest);
         }
+        self.0.push(LateAnswer {
+            message,
+            request: request.clone(),
+            among: among as u64,
+            at: None,
+        });
     }
 
-    /// Another device holds the request.
+    /// Another device holds the request: it answers, unless the request
+    /// names somebody.
     pub(crate) fn refused(&mut self, message: u64, now: u64) {
+        self.0.retain_mut(|l| {
+            if l.message == message {
+                l.at = Some(now + late_answer_ms(random_below(l.among), l.among));
+            }
+            let names = matches!(
+                &l.request.content.kind,
+                Some(pb::content::Kind::KeyringRequest(ask)) if !ask.not_from.is_empty()
+            );
+            l.message != message || names
+        });
+    }
+
+    /// This device answers the request at `at`.
+    pub(crate) fn put_off(&mut self, message: u64, at: u64) {
         for late in self.0.iter_mut().filter(|l| l.message == message) {
-            late.at = Some(now + random_below(LATE_ANSWER_MS));
+            late.at = Some(at);
         }
     }
 
@@ -329,24 +411,18 @@ impl LateAnswers {
 
     /// Member `by` answered a request.
     pub(crate) fn answered(&mut self, delivery: &pb::KeyringDelivery, by: &PublicKey) {
-        self.0.retain(|l| match &l.request.content.kind {
-            Some(pb::content::Kind::KeyringRequest(ask)) => {
-                ask.seal_key != delivery.request_seal_key || ask.not_from.contains(&by.to_vec())
-            }
-            _ => false,
-        });
+        self.0.retain(|l| !answers(&l.request, delivery, by));
     }
 
     fn next(&self) -> Option<u64> {
         self.0.iter().filter_map(|l| l.at).min()
     }
 
-    fn take_due(&mut self, now: u64) -> Vec<Opened> {
+    fn take_due(&mut self, now: u64) -> Vec<LateAnswer> {
         let due = |l: &LateAnswer| l.at.is_some_and(|at| now >= at);
         let (due, rest) = std::mem::take(&mut self.0).into_iter().partition(due);
         self.0 = rest;
-        let due: Vec<LateAnswer> = due;
-        due.into_iter().map(|l| l.request).collect()
+        due
     }
 }
 
@@ -432,7 +508,7 @@ impl Engine {
                     .map(|r| (channel, r)),
             );
         }
-        for (channel, request) in due {
+        for (channel, mut late) in due {
             let Some(slot) = self.slot_of(channel) else {
                 continue;
             };
@@ -441,11 +517,17 @@ impl Engine {
             let (Some(group), Some(readers)) = (group, self.current_readers(channel)) else {
                 continue;
             };
-            if let Ok(answer) = self
-                .device
-                .answer_keyring(group, &request, &readers, newest)
-            {
+            let request = &late.request;
+            if let Ok(answer) = self.device.answer_keyring(group, request, &readers, newest) {
+                let asker = request.identity;
                 let ch = self.channels.entry(channel).or_default();
+                if asker != self.keys.identity.public()
+                    && let Err(at) = self.answered.count(asker, channel, now)
+                {
+                    late.at = Some(at);
+                    ch.late_answers.0.push(late);
+                    continue;
+                }
                 ch.outbox.push_back(Outgoing::Control(answer));
                 self.sync_channel(channel);
             }
@@ -556,8 +638,13 @@ mod tests {
             unreachable!()
         };
         let answer = pb::KeyringDelivery {
+            device_key: e.device.device_key().to_vec(),
             request_seal_key: asked.seal_key.clone(),
             ..Default::default()
+        };
+        let elsewhere = pb::KeyringDelivery {
+            device_key: named.to_vec(),
+            ..answer.clone()
         };
         let request = e.device.seal(&group, ask, None, 1).unwrap();
         let request = group.open(&request).unwrap();
@@ -565,20 +652,45 @@ mod tests {
         let ch = e.channels.entry(7).or_default();
         ch.ready = true;
         let late = &mut ch.late_answers;
-        late.keep(3, &request);
+        late.keep(3, &request, 9);
         assert_eq!(late.next(), None);
         late.refused(3, 1_000);
         late.answered(&answer, &named);
+        late.answered(&elsewhere, &other);
         let at = late.next().expect("answered late");
-        assert!((1_000..1_000 + LATE_ANSWER_MS).contains(&at));
+        assert!((1_000..=1_000 + LATE_ANSWER_MS).contains(&at));
         assert_eq!(e.missing_keys_wakeup(), Some(at));
         let late = &mut e.channels.get_mut(&7).unwrap().late_answers;
         late.answered(&answer, &other);
         assert_eq!(late.next(), None);
         // Another's answer may come before the server's word on the claim.
-        late.keep(3, &request);
+        late.keep(3, &request, 9);
         late.answered(&answer, &other);
         late.refused(3, 1_000);
         assert_eq!(late.next(), None);
+    }
+
+    #[test]
+    fn of_a_thousand_devices_few_answer_late_at_the_same_time() {
+        let waits: Vec<u64> = (0..1000).map(|r| late_answer_ms(r, 1000)).collect();
+        assert_eq!(waits.iter().filter(|w| **w < 10_000).count(), 3);
+        assert!(waits.iter().all(|w| *w <= LATE_ANSWER_MS));
+    }
+
+    #[test]
+    fn a_member_is_answered_in_every_channel_at_once_but_not_over_and_over() {
+        let asker = comvoip_core::keys::SigningKey::generate().public();
+        let mut answered = Answered::default();
+        for channel in 0..50 {
+            assert_eq!(answered.count(asker, channel, 0), Ok(()));
+        }
+        for _ in 0..ANSWERS {
+            assert_eq!(answered.count(asker, 7, 1), Ok(()));
+        }
+        assert_eq!(answered.count(asker, 8, 2), Err(ANSWERS_MS));
+        answered.take_back(&asker, 7);
+        assert_eq!(answered.count(asker, 8, 2), Ok(()));
+        assert_eq!(answered.count(asker, 8, 2), Err(ANSWERS_MS));
+        assert_eq!(answered.count(asker, 8, ANSWERS_MS), Ok(()));
     }
 }

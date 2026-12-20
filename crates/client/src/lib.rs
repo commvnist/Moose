@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use catch_up::Gossip;
 pub use comvoip_core::gossip::Trust;
-use missing_keys::{LateAnswers, MissingKeys};
+use missing_keys::{Answered, LateAnswers, MissingKeys};
 pub use moderation::{Report, Reported};
 pub use place::Place;
 use place::{Outside, Restarts};
@@ -698,7 +698,8 @@ enum Pending {
     KeyringClaim {
         channel: Id,
         message: u64,
-        answer: pb::Content,
+        asker: PublicKey,
+        answer: Box<pb::Content>,
         unclaimed: bool,
     },
     CallPublish {
@@ -1040,7 +1041,7 @@ struct Channel {
     /// Keyring requests this device claimed on this connection, so one
     /// seen again in history isn't answered twice.
     keyring_claimed: BTreeSet<u64>,
-    /// Requests that name somebody, to answer if nobody else does.
+    /// Requests this device may still answer later.
     late_answers: LateAnswers,
     /// Messages that arrived before the group could open them.
     early: Vec<pb::StoredMessage>,
@@ -1201,6 +1202,8 @@ pub struct Engine {
     offered_fork: Option<[u8; 32]>,
     gossip: Gossip,
     restoring: Restoring,
+    /// The requests for keys this device answered lately, by who asked.
+    answered: Answered,
     attestations: Attestations,
     /// The round trips the member devices shared, to place the hub by.
     measured: placement::Measured,
@@ -1304,6 +1307,7 @@ impl Engine {
             offered_fork: None,
             gossip: Gossip::default(),
             restoring: Restoring::default(),
+            answered: Answered::default(),
             attestations: Attestations::default(),
             measured: placement::Measured::default(),
             sent: VecDeque::new(),
@@ -3908,7 +3912,7 @@ impl Engine {
             ) => {
                 let ch = self.channels.entry(channel).or_default();
                 ch.late_answers.drop_request(message);
-                ch.outbox.push_back(Outgoing::Control(answer));
+                ch.outbox.push_back(Outgoing::Control(*answer));
                 self.sync_channel(channel);
             }
             _ => return Err(ClientError::Malformed),
@@ -4100,20 +4104,23 @@ impl Engine {
             Pending::KeyringClaim {
                 channel,
                 message,
+                asker,
                 answer,
                 unclaimed,
             } => {
                 let ch = self.channels.entry(channel).or_default();
-                if unclaimed || code != ErrorCode::AlreadyDone {
+                let taken = code == ErrorCode::AlreadyDone;
+                if taken && unclaimed {
                     ch.late_answers.drop_request(message);
-                }
-                if code == ErrorCode::AlreadyDone {
-                    if unclaimed {
-                        ch.outbox.push_back(Outgoing::Control(answer));
-                        self.sync_channel(channel);
-                    } else {
+                    ch.outbox.push_back(Outgoing::Control(*answer));
+                    self.sync_channel(channel);
+                } else {
+                    if taken {
                         ch.late_answers.refused(message, self.now_ms);
+                    } else {
+                        ch.late_answers.drop_request(message);
                     }
+                    self.answered.take_back(&asker, channel);
                 }
             }
             Pending::Claim { slot, device } => self.claimed(slot, device, None)?,
@@ -6846,12 +6853,21 @@ impl Engine {
                 if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
                     ch.keyring_claimed.insert(id);
                     let unclaimed = self.device.answers_claimed_request(opened, &readers);
-                    ch.late_answers.keep(id, opened);
+                    let reading = |m: &&PublicKey| readers.history.contains(*m);
+                    let among = readers.devices.values().filter(reading).count();
+                    ch.late_answers.keep(id, opened, among);
+                    let (asker, now) = (opened.identity, self.now_ms);
+                    if asker != self.keys.identity.public()
+                        && let Err(at) = self.answered.count(asker, channel, now)
+                    {
+                        return ch.late_answers.put_off(id, at);
+                    }
                     self.request(
                         Pending::KeyringClaim {
                             channel,
                             message: id,
-                            answer,
+                            asker,
+                            answer: Box::new(answer),
                             unclaimed,
                         },
                         Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
@@ -6861,16 +6877,18 @@ impl Engine {
                     );
                 }
             }
-            Some(pb::content::Kind::KeyringDelivery(d)) if d.device_key == mine.to_vec() => {
-                let answered = ch.keyring.iter().enumerate().find_map(|(i, secret)| {
-                    let taken = self
-                        .device
-                        .accept_keyring_page(group, secret, opened, &readers);
-                    Some((i + 1 == ch.keyring.len(), taken.ok()?))
-                });
-                let Some((newest_request, taken)) = answered else {
+            Some(pb::content::Kind::KeyringDelivery(d)) => {
+                // Others take whoever sent it to have answered: one that
+                // can't be used, or names another device, brought no key. An
+                // answer to a request forgotten says nothing of anybody.
+                let Some(i) = ch.keyring.iter().position(|s| s.asked_for(d)) else {
                     return;
                 };
+                let newest_request = i + 1 == ch.keyring.len();
+                let taken = self
+                    .device
+                    .accept_keyring_page(group, &ch.keyring[i], opened, &readers)
+                    .unwrap_or_default();
                 ch.missing
                     .answered(opened.identity, newest_request, &taken, group, channel);
                 if taken.added == 0 {
@@ -6933,9 +6951,10 @@ impl Engine {
         // The members whose keyrings offered the keys that failed.
         let mut failed_from = BTreeSet::new();
         // Keyring requests in this page, and the requests already answered
-        // in it (by the seal key each answer names), and by whom.
+        // in it (by the seal key and the device each answer names), and by
+        // whom.
         let mut requests = Vec::new();
-        let mut answered = BTreeSet::new();
+        let mut answered = Vec::new();
         // Heads the texts gossiped, checked once the page is shown.
         let mut heads = Vec::new();
         let mut carried_keys = Vec::new();
@@ -6952,13 +6971,13 @@ impl Engine {
                     && sent_by_listed_device(community, &o)
                 {
                     match &o.content.kind {
-                        Some(pb::content::Kind::KeyringRequest(r)) => {
+                        Some(pb::content::Kind::KeyringRequest(_)) => {
                             if self.now.saturating_sub(m.server_time) <= KEYRING_REQUEST_FRESH {
-                                requests.push((m.id, r.clone(), o));
+                                requests.push((m.id, o));
                             }
                         }
                         Some(pb::content::Kind::KeyringDelivery(d)) => {
-                            answered.insert((d.request_seal_key.clone(), o.identity));
+                            answered.push((d.clone(), o.identity));
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
                             self.measured.take(o.device, r, m.server_time, self.now);
@@ -7059,12 +7078,10 @@ impl Engine {
             self.heard(channel, id, device, gossip, server_time);
         }
         let newest = slot.map_or(0, |s| self.slot_newest(s));
-        for (id, ask, request) in requests {
-            // Not by a member it names, whose keys aren't wanted.
-            let counts = |(seal_key, by): &(Vec<u8>, PublicKey)| {
-                *seal_key == ask.seal_key && !ask.not_from.contains(&by.to_vec())
-            };
-            if !answered.iter().any(counts) {
+        for (id, request) in requests {
+            let answers =
+                |(d, by): &(pb::KeyringDelivery, PublicKey)| missing_keys::answers(&request, d, by);
+            if !answered.iter().any(answers) {
                 self.keyring_content(channel, id, &request, newest);
             }
         }

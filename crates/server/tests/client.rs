@@ -3896,11 +3896,13 @@ impl Meddler {
     }
 
     /// Answers each request for keys stored in the channel (whose group is
-    /// its own) and not in `answered` with a key made up for `step`.
+    /// its own) and not in `answered` with a key made up for `step`, or if
+    /// not `opens` with something that can't be opened.
     async fn mislead(
         &mut self,
         channel: u64,
         step: u64,
+        opens: bool,
         answered: &mut std::collections::BTreeSet<u64>,
     ) {
         self.follow(channel).await;
@@ -3932,9 +3934,14 @@ impl Meddler {
                 continue;
             }
             // Named as one whose keys aren't wanted, it stays silent.
-            let Ok(answer) = self.device.answer_keyring(group, &request, &readers, 0) else {
+            let Ok(mut answer) = self.device.answer_keyring(group, &request, &readers, 0) else {
                 continue;
             };
+            if let Some(pb::content::Kind::KeyringDelivery(d)) = &mut answer.kind
+                && !opens
+            {
+                d.sealed_keyring = vec![7; 100];
+            }
             let envelope = self
                 .device
                 .seal(group, answer, None, now_ms() / 1000)
@@ -4292,13 +4299,14 @@ async fn texts_and_replies_missed_in_gaps_all_day_are_read() {
 /// taken.
 #[tokio::test]
 async fn made_up_keys_for_other_steps_do_not_keep_a_missed_text_from_being_read() {
-    for absent in [0, 3] {
-        println!("{absent} members whose devices are closed");
-        misled_about_a_missed_text(absent).await;
+    // With devices closed, those to answer at once are Bob's one time in 25.
+    for (absent, opens) in [(0, true), (3, true), (3, false)] {
+        println!("{absent} members whose devices are closed, answers that open: {opens}");
+        misled_about_a_missed_text(absent, opens).await;
     }
 }
 
-async fn misled_about_a_missed_text(absent: usize) {
+async fn misled_about_a_missed_text(absent: usize, opens: bool) {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let device = owner_peer.engine.device_key();
@@ -4317,7 +4325,7 @@ async fn misled_about_a_missed_text(absent: usize) {
     let mut misled = std::collections::BTreeSet::new();
     for _ in 0..6 {
         pass(&mut owner_peer, &mut bob_peer, 0).await;
-        meddler.mislead(general, silent, &mut misled).await;
+        meddler.mislead(general, silent, opens, &mut misled).await;
     }
     if absent > 0 {
         // The devices to answer at once are closed: Bob's does later.

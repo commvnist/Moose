@@ -1624,6 +1624,14 @@ pub struct CallKey {
 /// The secret half of a keyring request; used once.
 pub struct KeyringSecret(x25519_dalek::StaticSecret);
 
+impl KeyringSecret {
+    /// Whether `delivery` says it answers this secret's request, whether or
+    /// not it holds anything that can be used.
+    pub fn asked_for(&self, delivery: &pb::KeyringDelivery) -> bool {
+        x25519_dalek::PublicKey::from(&self.0).as_bytes() == delivery.request_seal_key.as_slice()
+    }
+}
+
 /// One device's view of a group: the text channels it carries, each with
 /// the keys this device holds for it by channel epoch (those of earlier
 /// groups of the channel included).
