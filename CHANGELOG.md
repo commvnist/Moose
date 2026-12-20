@@ -8,8 +8,37 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+This release only changes the server and how it is set up. Please install
+it soon if people you don't know well can join your communities, or if
+your members have conversations with people on other servers. The apps stay
+as they are.
+
 ### Security
 
+- **Another server can no longer delete a conversation's files.** A member
+  of a direct or group conversation who ran a server of their own could
+  have the server that hosts it delete its files for good. A server now
+  hands files to a copy only when the conversation really moved to the
+  server it is copied from. A conversation that moves no longer loses a
+  file because a copy of another one on the new server listed the same file
+  first. Files already deleted don't come back.
+- **Filling a community's log takes days, not minutes.** The log of who is
+  in a community and what changed there is never pruned. Someone could grow
+  it until no app could read it and it couldn't move to another server. A
+  server now takes only so many changes from one person, and from people
+  who manage nothing together. Normal use stays well under that, and
+  messages don't count. What doesn't fit goes through later, or the app
+  says when to try again. People who joined within the last day have a
+  share of their own, so a flood of new accounts can't hold up
+  longer-standing members or those who manage the community. Names and
+  topics longer than apps allow are refused.
+- **Members can't shut someone out by listing their device as their own.**
+  The next change to a channel's members then took that person's access
+  away. The server now goes by what the device itself says. A device isn't
+  covered yet before it first connects to the community, nor, after its
+  owner was out of the community, until it connects again.
 - **Caddy no longer logs who made a request that failed, or its address.**
   Whenever the server was away for a moment, as at each update, or someone
   closed the app during a download, Caddy wrote down that person's network
@@ -18,25 +47,6 @@ doesn't exist.
   that none of this was logged. Only someone with root on the machine, or
   whom you sent a log, could read it. The lines now say only what failed and
   why; messages about certificates stay.
-- **Nobody can fill a community's log.** The log of who is in a community
-  and what changed there is never pruned, and one member, or many made-up
-  accounts, could grow it until no app could read it and it couldn't move
-  to another server. A server now takes so many changes from one person,
-  and from people who manage nothing together; normal use stays well
-  under that, and what doesn't fit goes through later. People who joined
-  within the last day have a share of their own, so a flood of new
-  accounts holds up only other newcomers, and never those who manage the
-  community. Owners find a warning in the server's log (see "Limits on a
-  community's log" in docs/self-hosting.md). Names and topics longer than
-  apps allow are refused.
-- **Nobody can stop another member reading by listing their device.** A
-  member with a changed app could claim someone else's device as their
-  own, and the next change to a channel's members shut that person out.
-  The server now goes by what the device itself says. A device that has
-  never connected to the community isn't covered yet.
-
-
-
 
 ### Fixed
 
@@ -44,6 +54,14 @@ doesn't exist.
   device left running while its owner was out for over an hour got no
   messages after they joined again from another one, until it was
   restarted.
+- **A server no longer stops letting people in at about 1,000
+  connections.** Docker may allow a service only 1,024 open files, one for
+  each connection. The server now raises that limit as it starts.
+- **Messages no longer wait up to 40 ms in the server** for the one before
+  to be confirmed.
+- **The app opens after a server goes back to an older release.** Browsers
+  could keep the newer release's page, whose files that server doesn't
+  have. This works when going back from 0.6.1 or later, to 0.6.0 too.
 
 ### Upgrade and operation notes
 
@@ -63,6 +81,18 @@ doesn't exist.
   one was. Call tokens need nothing: they run out by themselves.
 - **Going back to 0.6.0 brings the old logging back,** since it also puts the
   old `Caddyfile` back.
+- **The server's log warns you** when someone has used up what they may add
+  to a community's log, or lists a device that isn't theirs, so you can
+  remove them. See "Limits on a community's log" in `docs/self-hosting.md`.
+- **If several server processes share a database,** stop all the old ones
+  before starting the new: an old one can still delete files as above.
+- **After going back to 0.6.0,** files that two conversations on this server
+  list alike may be unreadable in one of them until you update again, and a
+  conversation that moves on from here meanwhile goes without them.
+- **Restoring an older database backup isn't supported yet.** People may be
+  unable to write in a community that someone joined or left after the
+  backup was made. To go back a version, change the image and keep the
+  database: this release changes nothing in it.
 
 ## [0.6.0] - 2026-12-20
 
@@ -1022,6 +1052,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.6.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.1
 [0.6.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.6.0
 [0.5.1]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.1
 [0.5.0]: https://github.com/commvnist/ComVOIP/releases/tag/v0.5.0
