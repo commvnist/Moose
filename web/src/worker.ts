@@ -1044,8 +1044,9 @@ function connect(c: Conn) {
     } catch (error) {
       console.warn(`comvoip: closing the connection to ${c.host} after a bad frame:`, error);
       ws.close();
-      return;
     }
+    // Also after a bad one: what another session took of it is in its state,
+    // and a save due now would count it as handled.
     after(c);
   };
   ws.onclose = (closed) => {
