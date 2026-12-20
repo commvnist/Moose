@@ -838,12 +838,14 @@ enum Pending {
     },
     /// Webhook posts this device may relay.
     WebhookPosts,
-    /// Deletions in a channel; `stuck`: pages read from the first that held
-    /// one this device couldn't open, 0 for none. `from`: those after this
-    /// message, up to where `Channel::deletions_from` has them heard, for an
-    /// older message fetched by id; None for those since the last heard.
+    /// Deletions in a channel after message `after`; `stuck`: pages read
+    /// from the first that held one this device couldn't open, 0 for none.
+    /// `from`: those after this message, up to where
+    /// `Channel::deletions_from` has them heard, for an older message
+    /// fetched by id; None for those since the last heard.
     Deletions {
         channel: Id,
+        after: u64,
         stuck: u8,
         from: Option<u64>,
     },
@@ -3537,7 +3539,10 @@ impl Engine {
     /// messages only, and the server may still hold one deleted since.
     fn ask_older_deletions(&mut self, channel: Id, id: u64) {
         let ch = self.channels.entry(channel).or_default();
-        if ch.heard_deletions.is_none() {
+        if ch.heard_deletions.is_none() && self.deletions_missed {
+            // It keeps messages from before `id`, so it asks for them all.
+            self.ask_deletions(channel);
+        } else if ch.heard_deletions.is_none() {
             ch.heard_deletions = Some(id);
             ch.deletions_from = id;
             self.ask_deletions(channel);
@@ -3550,6 +3555,7 @@ impl Engine {
         self.request(
             Pending::Deletions {
                 channel,
+                after,
                 stuck,
                 from,
             },
@@ -3563,13 +3569,15 @@ impl Engine {
         );
     }
 
-    /// Takes in a page of deletions, and asks for the next after a full
-    /// one. From one that can't be opened yet (`stuck`), they are asked for
-    /// again once a keyring comes, or on the next connection.
+    /// Takes in the page of deletions after message `after`, and asks for
+    /// the next after a full one that went further. From one that can't be
+    /// opened yet (`stuck`), they are asked for again once a keyring comes,
+    /// or on the next connection.
     fn deletions(
         &mut self,
         channel: Id,
         mut page: Vec<pb::StoredMessage>,
+        after: u64,
         stuck: u8,
         from: Option<u64>,
     ) {
@@ -3577,8 +3585,10 @@ impl Engine {
         // answers with the newest messages instead.
         let known = page.iter().all(|m| m.deletion);
         page.retain(|m| m.deletion);
-        let full = known && page.len() >= DELETIONS_PAGE as usize;
         let last = page.iter().map(|m| m.id).max();
+        // Not after one that brings nothing past `after`: a server that
+        // gives the same page again would be asked without end.
+        let full = known && page.len() >= DELETIONS_PAGE as usize && last > Some(after);
         let unopened = self.read_page(channel, page).1;
         let stuck = match stuck {
             0 => u8::from(unopened),
@@ -4562,11 +4572,12 @@ impl Engine {
             (
                 Pending::Deletions {
                     channel,
+                    after,
                     stuck,
                     from,
                 },
                 Reply::Messages(m),
-            ) => self.deletions(channel, m.messages, stuck, from),
+            ) => self.deletions(channel, m.messages, after, stuck, from),
             (Pending::PinLists { channel, page }, Reply::Messages(m)) => {
                 // A full page with none that counts: read further back.
                 let full = m.messages.len() >= PIN_PAGE as usize;
@@ -10473,5 +10484,64 @@ mod tests {
         e.arrived(text(5, 6), false);
         e.arrived(text(6, 5), true);
         assert_eq!(e.events.len(), 2, "{:?}", e.events);
+    }
+
+    /// The questions for deletions `e` has waiting: after which message,
+    /// and how many pages it read past one it couldn't open.
+    fn deletions_asked(e: &mut Engine) -> Vec<(u64, u8)> {
+        let asked = std::mem::take(&mut e.queue);
+        asked
+            .into_iter()
+            .filter_map(|(_, pending, _)| match pending {
+                Pending::Deletions { after, stuck, .. } => Some((after, stuck)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A full page of deletions after `after`, none of which opens.
+    fn deletions_after(after: u64) -> Vec<pb::StoredMessage> {
+        let deletion = |n| pb::StoredMessage {
+            id: after + n,
+            deletion: true,
+            ..Default::default()
+        };
+        (1..=u64::from(DELETIONS_PAGE)).map(deletion).collect()
+    }
+
+    #[test]
+    fn a_device_updated_from_an_older_version_asks_for_every_deletion_whatever_it_opens_first() {
+        let mut e = engine();
+        e.deletions_missed = true;
+        e.load_thread(1, 9_000);
+        assert_eq!(deletions_asked(&mut e), [(0, 0)]);
+        e.ask_deletions(1);
+        assert_eq!(deletions_asked(&mut e), [(0, 0)]);
+    }
+
+    #[test]
+    fn a_server_that_gives_the_same_deletions_again_is_not_asked_without_end() {
+        let mut e = engine();
+        for from in [None, Some(50)] {
+            e.channels.entry(1).or_default().deletions_from = 9_000;
+            e.deletions(1, deletions_after(100), 100, 0, from);
+            assert_eq!(deletions_asked(&mut e), [(200, 1)]);
+            e.deletions(1, deletions_after(100), 200, 1, from);
+            assert_eq!(deletions_asked(&mut e), []);
+        }
+    }
+
+    #[test]
+    fn deletions_nobody_can_open_are_given_up_after_ten_more_pages() {
+        let mut e = engine();
+        let (mut after, mut stuck) = (0, 0);
+        for page in 1..=11 {
+            assert_eq!(e.channels.entry(1).or_default().heard_deletions, None);
+            e.deletions(1, deletions_after(after), after, stuck, None);
+            let asked = deletions_asked(&mut e);
+            assert_eq!(asked.len(), 1, "after page {page}");
+            (after, stuck) = asked[0];
+        }
+        assert_eq!(e.channels[&1].heard_deletions, Some(1_100));
     }
 }
