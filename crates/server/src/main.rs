@@ -3,6 +3,7 @@
 //! invite to the server network this server keeps (`COMVOIP_NETWORK_SERVERS`);
 //! `comvoipd check-config` says whether the settings can work, changing
 //! nothing (the installer asks before it applies them);
+//! `comvoipd status` says how the server stands (`moose doctor` asks);
 //! `comvoipd healthcheck` exits 0 when the running server answers its
 //! health check (for container health checks); `comvoipd help` lists these.
 
@@ -16,6 +17,7 @@ commands:
   claim-link      print a fresh link that finishes setting the server up
   network-invite  print the invite to this server's network
   check-config    exit 0 when the settings can work; else say which can't
+  status          say how the server stands: database, calls, disk, counts
   healthcheck     exit 0 when the server on this machine answers its health check
   help            show this
   version         print the version
@@ -55,6 +57,13 @@ async fn main() -> std::process::ExitCode {
         Some("claim-link") => claim_link(&config).await,
         Some("network-invite") => network_invite(&config).await,
         Some("check-config") => check_config(&config),
+        Some("status") => {
+            if comvoip_server::health::status(&config).await {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
         Some("healthcheck") => healthcheck(&config).await,
         Some(other) => {
             eprintln!("comvoipd: unknown command {other:?}\n\n{USAGE}");

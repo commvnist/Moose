@@ -768,6 +768,20 @@ pub async fn connection_opened(app: &Arc<App>, identity: PublicKey) {
     }
 }
 
+/// Whether the Valkey at `url` answers, for `comvoipd status`.
+pub async fn ping(url: &str) -> Result<(), String> {
+    let answer = async {
+        let mut connection = redis::Client::open(url)?
+            .get_multiplexed_async_connection()
+            .await?;
+        redis::cmd("PING").exec_async(&mut connection).await
+    };
+    match tokio::time::timeout(Duration::from_secs(5), answer).await {
+        Ok(answer) => answer.map_err(|e| e.to_string()),
+        Err(_) => Err("no answer within 5 seconds".into()),
+    }
+}
+
 /// Records the last connection to this process closing.
 pub async fn connection_closed(app: &Arc<App>, identity: PublicKey) {
     match &app.bus {

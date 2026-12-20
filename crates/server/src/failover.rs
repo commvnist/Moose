@@ -131,10 +131,7 @@ pub async fn take(
     }
     let now = crate::gateway::now_seconds();
     if decoded.created_at.abs_diff(now) > crate::community::MAX_CLOCK_SKEW_SECONDS {
-        return Err(refused(
-            ErrorCode::Clock,
-            "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
-        ));
+        return Err(crate::community::clock_off(decoded.created_at, now).into());
     }
     let Some(old_hub) = conversation.moved_to().await else {
         return Err(refused(
@@ -438,10 +435,7 @@ pub async fn leave_report(
     }
     let now = crate::gateway::now_seconds();
     if report.at.abs_diff(now) > crate::community::MAX_CLOCK_SKEW_SECONDS {
-        return Err(refused(
-            ErrorCode::Clock,
-            "Your device's clock is more than 5 minutes off. Set it to update automatically, then try again.",
-        ));
+        return Err(crate::community::clock_off(report.at, now).into());
     }
     sqlx::query(
         "INSERT INTO reach_reports (space, member, report, made_at, until)
