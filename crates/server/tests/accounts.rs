@@ -2798,13 +2798,236 @@ async fn a_move_proof_at_the_identity_s_current_home_is_refused() {
 
 #[tokio::test]
 async fn a_move_back_after_a_key_change_replaces_the_retired_key_s_account_in_one_transaction() {
-    // Under its own old name, and under a new one.
-    for name in ["alice", "anna"] {
-        move_back_after_a_key_change(name).await;
+    // Under its own old name, and under a new one after two changes.
+    for (name, changes) in [("alice", 1), ("anna", 2)] {
+        move_back_after_a_key_change(name, changes).await;
     }
 }
 
-async fn move_back_after_a_key_change(name: &str) {
+/// `person` changes keys at a home elsewhere; the community's log here
+/// takes the change, signed by their recovery key. Returns the person under
+/// the new key, and its first document.
+async fn change_keys_elsewhere(server: &TestServer, person: &Person) -> (Person, pb::Signed) {
+    let renewed = Person {
+        identity: SigningKey::generate(),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::parse(&person.recovery.to_display()).unwrap(),
+    };
+    let away = document_listing(
+        &renewed,
+        "alice@elsewhere.example",
+        1,
+        &[],
+        &renewed.recovery,
+    );
+    let rotate = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(comvoip_core::identity::sign_rotation(
+            &person.recovery,
+            person.id(),
+            renewed.id(),
+            now(),
+        )),
+        new_document: Some(away.clone()),
+    });
+    let (mut client, _) = Client::login_with(server, &renewed, away.clone()).await;
+    let entry = client.entry(&renewed.identity, rotate).await;
+    client.submit(entry).await.unwrap();
+    (renewed, away)
+}
+
+#[tokio::test]
+async fn a_move_after_a_key_change_leaves_an_account_still_at_home_here_as_it_is() {
+    let alice = Person::new();
+    let server = community_with(&alice).await;
+    let http = Http::new(&server);
+    let here = document_listing(&alice, &format!("alice@{DOMAIN}"), 2, &[], &alice.recovery);
+    let made = password_register_with(
+        &http,
+        "alice",
+        "old",
+        move_proof(&alice, &alice.document(1, vec![]), "alice", now()),
+        moved_account(&here, "old/item"),
+    )
+    .await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+
+    // Nothing the account's own key signed says it moved away, so the new
+    // key gets neither its name nor anything it holds.
+    let (renewed, away) = change_keys_elsewhere(&server, &alice).await;
+    let refused = password_register_start(
+        &http,
+        "alice",
+        "new",
+        move_proof(&renewed, &away, "alice", now()),
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!((refused.status, refused.code()), (409, "ENTRY_REFUSED"));
+
+    // Whoever really moved gets in under another name, with an account of
+    // its own.
+    let back = document_listing(
+        &renewed,
+        &format!("anna@{DOMAIN}"),
+        2,
+        &[],
+        &renewed.recovery,
+    );
+    let moved = password_register_with(
+        &http,
+        "anna",
+        "new",
+        move_proof(&renewed, &away, "anna", now()),
+        moved_account(&back, "new/item"),
+    )
+    .await;
+    assert_eq!(moved.status, 200, "{moved:?}");
+    let new_token = moved.body["token"].as_str().unwrap();
+    assert_eq!(vault_items(&http, new_token).await, ["new/item"]);
+
+    assert_eq!(vault_items(&http, &token).await, ["old/item"]);
+    assert_eq!(password_login(&http, "alice", "old").await.status, 200);
+    assert_eq!(
+        served_document(&http, "alice").await.identity_key,
+        alice.id()
+    );
+
+    // Changing keys again makes no third account.
+    let (again, away) = change_keys_elsewhere(&server, &renewed).await;
+    let refused = password_register_start(
+        &http,
+        "annie",
+        "new",
+        move_proof(&again, &away, "annie", now()),
+    )
+    .await
+    .expect_err("refused");
+    assert_eq!((refused.status, refused.code()), (403, "NOT_PERMITTED"));
+}
+
+#[tokio::test]
+async fn a_sign_in_is_checked_against_a_document_stored_while_it_ran() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let address = format!("owner@{DOMAIN}");
+    let first = owner.document_at(&address, 1);
+    let new_recovery = RecoveryKey::generate();
+    let changed = comvoip_core::identity::change_recovery(
+        &owner.identity,
+        &first,
+        &owner.recovery,
+        &new_recovery,
+        now(),
+    )
+    .unwrap();
+
+    // A change of recovery key is being stored, seen by nobody yet, when a
+    // newer document with the old recovery key signs in and waits behind it.
+    let mut storing = server.pool.begin().await.unwrap();
+    sqlx::query(
+        "UPDATE identities SET document = $2, version = 2, recovery_key = $3 WHERE identity_key = $1",
+    )
+    .bind(owner.id().to_vec())
+    .bind(changed.encode_to_vec())
+    .bind(new_recovery.public().sign_key)
+    .execute(&mut *storing)
+    .await
+    .unwrap();
+    let newer = document_listing(&owner, &address, 9, &[], &owner.recovery);
+    let signing_in = Client::login_with(&server, &owner, newer);
+    let (_, (_, signed_in)) = tokio::join!(
+        async {
+            until_waiting(&server, 1).await;
+            storing.commit().await.unwrap();
+        },
+        signing_in
+    );
+    assert_eq!(
+        signed_in.map_err(|e| code(&e)).unwrap_err(),
+        ErrorCode::BadSignature
+    );
+    let served = served_document(&http, "owner").await;
+    assert_eq!(
+        (served.version, served.recovery.sign_key.to_vec()),
+        (2, new_recovery.public().sign_key)
+    );
+}
+
+#[tokio::test]
+async fn an_account_answers_only_to_the_recovery_key_its_own_document_names() {
+    let (server, _owner, _client) = founded_with_invite(b"welcome", 0).await;
+    let http = Http::new(&server);
+    let alice = Person::new();
+    let made = password_register(&http, "alice", "old", &alice, invite_admission(b"welcome")).await;
+    assert_eq!(made.status, 200, "{made:?}");
+    let away = document_listing(&alice, "alice@elsewhere.example", 3, &[], &alice.recovery);
+    let (mut client, signed_in) = Client::login_with(&server, &alice, away.clone()).await;
+    signed_in.unwrap();
+
+    // Joined under the account's identity key, with a document naming
+    // another recovery key.
+    let other = Person {
+        identity: SigningKey::from_seed(&alice.identity.to_seed()),
+        device: SigningKey::from_seed(&alice.device.to_seed()),
+        recovery: RecoveryKey::generate(),
+    };
+    let entry = client
+        .entry(&other.identity, join(&other, b"welcome"))
+        .await;
+    client.submit(entry).await.unwrap();
+
+    // That recovery key doesn't become the account's by signing in, and
+    // the account's own devices still sign in.
+    let named = document_listing(&other, "alice@elsewhere.example", 9, &[], &other.recovery);
+    let (_, signed_in) = Client::login_with(&server, &other, named).await;
+    assert_eq!(
+        signed_in.map_err(|e| code(&e)).unwrap_err(),
+        ErrorCode::BadSignature
+    );
+    assert_eq!(
+        served_document(&http, "alice").await.recovery.sign_key,
+        comvoip_core::identity::verify_document(&away)
+            .unwrap()
+            .recovery
+            .sign_key
+    );
+    let (_, signed_in) = Client::login_with(&server, &alice, away.clone()).await;
+    signed_in.unwrap();
+
+    // Nor does a key change it signs move the account.
+    let (renewed, theirs) = change_keys_elsewhere(&server, &other).await;
+    let moved = async |name: &str| {
+        let address = format!("{name}@{DOMAIN}");
+        let document = document_listing(&renewed, &address, 2, &[], &renewed.recovery);
+        password_register_with(
+            &http,
+            name,
+            "new",
+            move_proof(&renewed, &theirs, name, now()),
+            moved_account(&document, "new/item"),
+        )
+        .await
+    };
+    let refused = moved("alice").await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (409, "ENTRY_REFUSED"),
+        "{refused:?}"
+    );
+    let beside = moved("anna").await;
+    assert_eq!(beside.status, 200, "{beside:?}");
+    assert_eq!(password_login(&http, "alice", "old").await.status, 200);
+    assert_eq!(
+        served_document(&http, "alice").await.identity_key,
+        alice.id()
+    );
+    let (_, signed_in) = Client::login_with(&server, &alice, away).await;
+    signed_in.unwrap();
+}
+
+async fn move_back_after_a_key_change(name: &str, changes: usize) {
     let alice = Person::new();
     let server = community_with(&alice).await;
     let http = Http::new(&server);
@@ -2828,32 +3051,14 @@ async fn move_back_after_a_key_change(name: &str) {
         204
     );
 
-    // Alice changes keys at a home elsewhere; the community's log here
-    // takes the change, signed by her recovery key.
-    let renewed = Person {
-        identity: SigningKey::generate(),
-        device: SigningKey::generate(),
-        recovery: RecoveryKey::parse(&alice.recovery.to_display()).unwrap(),
-    };
-    let away = document_listing(
-        &renewed,
-        "alice@elsewhere.example",
-        1,
-        &[],
-        &renewed.recovery,
-    );
-    let rotate = Change::RotateIdentity(pb::RotateIdentity {
-        statement: Some(comvoip_core::identity::sign_rotation(
-            &alice.recovery,
-            alice.id(),
-            renewed.id(),
-            now(),
-        )),
-        new_document: Some(away.clone()),
-    });
-    let (mut client, _) = Client::login_with(&server, &renewed, away.clone()).await;
-    let entry = client.entry(&renewed.identity, rotate).await;
-    client.submit(entry).await.unwrap();
+    // Alice moves away, which this server hears of from her own device.
+    let moved = document_listing(&alice, "alice@elsewhere.example", 3, &[], &alice.recovery);
+    let (_, signed_in) = Client::login_with(&server, &alice, moved).await;
+    signed_in.unwrap();
+    let (mut renewed, mut away) = change_keys_elsewhere(&server, &alice).await;
+    for _ in 1..changes {
+        (renewed, away) = change_keys_elsewhere(&server, &renewed).await;
+    }
 
     // A move back under a name someone takes between its start and its
     // finish is refused and changes nothing.

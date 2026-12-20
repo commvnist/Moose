@@ -932,70 +932,104 @@ async fn admit(
     ))
 }
 
-/// Whether another account holds `name`; for a move, an account of the
-/// moving identity's own retired keys doesn't count, since the move
-/// replaces it.
+/// Whether an account other than `replacing`, which a move replaces, holds
+/// `name`.
 async fn name_taken(
     db: impl sqlx::PgExecutor<'_>,
     name: &str,
-    admitted: &Admitted,
+    replacing: Option<&str>,
 ) -> Result<bool, Failure> {
-    let own: Vec<Vec<u8>> = match admitted {
-        Admitted::Member { known } => known.key_history().iter().map(|k| k.to_vec()).collect(),
-        _ => Vec::new(),
-    };
     let taken: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM home_accounts
-                        WHERE name = $1 AND NOT identity_key = ANY($2))",
+                        WHERE name = $1 AND name IS DISTINCT FROM $2)",
     )
     .bind(name)
-    .bind(own)
+    .bind(replacing)
     .fetch_one(db)
     .await?;
     Ok(taken)
 }
 
-/// For a move: the account here that one of the identity's earlier keys
-/// holds, if any, to be replaced: a key change signed by the identity's
-/// recovery key retired that key and the credentials that came with it.
+/// For a move: the account here that the newest of the identity's earlier
+/// keys holds, if the move replaces it, which it does only once that key
+/// itself signed a document naming another home. An account still at home
+/// here stays as it is, whoever asks: "Change keys", signed in to it, is
+/// what replaces its ways in. Someone who moved away and changed keys
+/// before this server heard of the move still gets in, with an account
+/// beside the old one under another name. That happens once: an identity
+/// with two accounts left behind is refused a third.
+///
+/// An account counts as the identity's only if the recovery key its own
+/// document names signed the change away from its key. Any other is passed
+/// over, as a stranger's.
+///
 /// An account the identity's current key holds is refused, whatever
 /// document anyone presents: the identity key alone never replaces an
 /// account's way in (a stolen device holds it), so moving back there is
-/// signing in to that account, and replacing its credentials is what a key
-/// change does, with the recovery key.
+/// signing in to that account.
 async fn moving_from(
+    app: &App,
     conn: &mut sqlx::PgConnection,
     known: &KnownIdentity,
 ) -> Result<Option<String>, Failure> {
+    let refused = |message| Failure::new(StatusCode::FORBIDDEN, ErrorCode::NotPermitted, message);
     let current = known.document().identity_key.to_vec();
     let keys: Vec<Vec<u8>> = known.key_history().iter().map(|k| k.to_vec()).collect();
+    // The account is locked before its document, as `identity_put` does.
     let held: Vec<(String, Vec<u8>)> = sqlx::query_as(
         "SELECT name, identity_key FROM home_accounts WHERE identity_key = ANY($1)
-         ORDER BY array_position($1, identity_key) DESC",
+         ORDER BY array_position($1, identity_key) DESC FOR UPDATE",
     )
     .bind(&keys)
     .fetch_all(&mut *conn)
     .await?;
     if held.iter().any(|(_, key)| *key == current) {
-        return Err(Failure::new(
-            StatusCode::FORBIDDEN,
-            ErrorCode::NotPermitted,
+        return Err(refused(
             "You already have an account here. Sign in to it instead.",
         ));
     }
-    // The newest retired key's account, if keys changed more than once.
-    Ok(held.into_iter().next().map(|(name, _)| name))
+    // The log pins the recovery key a member joined with, which only the
+    // identity key vouched for. The account's own document says whose
+    // recovery key may move it.
+    let mut earlier = Vec::new();
+    for (name, key) in held {
+        let stored: Vec<u8> = sqlx::query_scalar(
+            "SELECT document FROM identities WHERE identity_key = $1 FOR UPDATE",
+        )
+        .bind(&key)
+        .fetch_one(&mut *conn)
+        .await?;
+        let corrupt = |e: &dyn std::fmt::Display| ServerError::Corrupt(e.to_string());
+        let stored = Signed::decode(stored.as_slice()).map_err(|e| corrupt(&e))?;
+        let stored = identity::verify_document(&stored).map_err(|e| corrupt(&e))?;
+        if known.follows_from(&stored) {
+            earlier.push((name, stored));
+        }
+    }
+    let Some((name, document)) = earlier.first() else {
+        return Ok(None);
+    };
+    if *document.address.host() != app.config.domain {
+        return Ok(Some(name.clone()));
+    }
+    if earlier.len() > 1 {
+        return Err(refused(
+            "You already have two accounts here from before your keys changed. Sign in to one of them instead.",
+        ));
+    }
+    Ok(None)
 }
 
 /// Refuses a name another account holds, and a move to a server where the
 /// identity's current key holds an account. Registration start runs it early; account
 /// creation runs it again under the admission lock.
 async fn check_free(app: &App, name: &str, admitted: &Admitted) -> Result<(), Failure> {
+    let mut replacing = None;
     if let Admitted::Member { known } = admitted {
         let mut conn = app.pool.acquire().await?;
-        moving_from(&mut conn, known).await?;
+        replacing = moving_from(app, &mut conn, known).await?;
     }
-    if name_taken(&app.pool, name, admitted).await? {
+    if name_taken(&app.pool, name, replacing.as_deref()).await? {
         return Err(name_taken_failure());
     }
     Ok(())
@@ -1046,8 +1080,8 @@ async fn create_account(
     let mut replacing = None;
     match &admitted {
         Admitted::Member { known } => {
-            replacing = moving_from(&mut tx, known).await?;
-            if name_taken(&mut *tx, name, &admitted).await? {
+            replacing = moving_from(app, &mut tx, known).await?;
+            if name_taken(&mut *tx, name, replacing.as_deref()).await? {
                 return Err(name_taken_failure());
             }
             store_moved(&mut tx, known, &signed).await?;
@@ -1089,7 +1123,7 @@ async fn create_account(
         WayIn::Passkey(_) => None,
     };
     if let Some(old) = &replacing {
-        // A move back after a key change: the retired key's account takes
+        // A move back after a key change: the account left behind takes
         // the current key, the new name and way in, and loses its other
         // ways in, its vault (sealed under a vault key the change replaced),
         // its sessions and its devices' remote-wipe shares. Its inbox and contacts follow the rename.
@@ -1198,7 +1232,7 @@ async fn store_moved(
             ));
         }
     }
-    crate::identity::store(&mut *conn, &document, signed).await?;
+    crate::identity::store(&mut *conn, &document, signed, None).await?;
     Ok(())
 }
 
@@ -2300,7 +2334,7 @@ pub async fn rotate_finish(
     if taken {
         return Err(Failure::bad_request("Make new keys and try again."));
     }
-    crate::identity::store(&mut *tx, &document, &presented).await?;
+    crate::identity::store(&mut *tx, &document, &presented, None).await?;
     sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
         .bind(current.identity_key.as_bytes().as_slice())
         .bind(statement.encode_to_vec())
