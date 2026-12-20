@@ -75,14 +75,16 @@ const screen = {
 
 const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
 
-async function open(page: Page) {
+async function open(page: Page, changed: Partial<Screen> = {}) {
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
       body: `const answers = { init: { account: true }, lockState: ${JSON.stringify(lock)} };
         onmessage = ({ data: { id, request } }) => {
-          postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
-          if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
+          const reply = (reply) => postMessage({ id, reply });
+          if (request.op === "moveCommunity") return void (self.answerMove = reply);
+          reply({ ok: true, value: answers[request.op] ?? null });
+          if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify({ ...screen, ...changed })} } });
         };`,
     }),
   );
@@ -145,4 +147,22 @@ test("the app can load itself again as a dialog closes", async ({ page }) => {
     location.reload();
   });
   await loaded;
+});
+
+test("a move that fails is told to whoever asked, with its settings closed or open", async ({ page }) => {
+  const copies = { hub: "here.example", network: [], named: ["there.example"], revealing: 0, moveTo: ["there.example"] };
+  await open(page, { copies });
+  const answer = (message: string) =>
+    page.workers()[0].evaluate((m) => (self as any).answerMove({ ok: false, message: m }), message);
+  const settings = () => page.getByRole("button", { name: "Community settings" }).click();
+  await settings();
+  await page.getByRole("button", { name: "Move this community to there.example" }).click();
+  await expect(page.getByText("Moving Book club to there.example…")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await answer("This community didn't move. Why.");
+  await expect(page.getByText("Book club: This community didn't move. Why.")).toBeVisible();
+  await settings();
+  await expect(page.getByRole("alert")).toHaveText("This community didn't move. Why.");
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByText("Moving Book club to there.example…")).toBeVisible();
 });

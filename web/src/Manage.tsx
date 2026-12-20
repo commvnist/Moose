@@ -14,6 +14,7 @@ import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { MoveTo, useMove } from "./ui/MoveTo";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, Told } from "./ui/Notice";
 import { originOf } from "./links";
@@ -695,7 +696,7 @@ function Overview({
           <Setting name="Members" about={String(community.members.length)} />
         </>
       )}
-      {manages && screen.copies && <Copies client={client} copies={screen.copies} />}
+      {manages && screen.copies && <Copies client={client} place={screen.host} name={community.name} copies={screen.copies} />}
       {onLeave && (
         <div className="apart">
           <Setting name="Leave community" about="The messages your devices kept of it are deleted.">
@@ -712,15 +713,27 @@ function Overview({
 /// Whether servers in a network with the community's server keep copies of
 /// it, so its history and members survive that server: named in its log,
 /// once no invite link for anyone would reveal its code to them.
-function Copies({ client, copies }: { client: Client; copies: CommunityCopies }) {
+function Copies({
+  client,
+  place,
+  name,
+  copies,
+}: {
+  client: Client;
+  /// The community's key and name.
+  place: string;
+  name: string;
+  copies: CommunityCopies;
+}) {
   const host = copies.hub;
-  const [busy, setBusy] = useState(false);
+  const move = useMove(place);
+  const [asked, setBusy] = useState(false);
+  const busy = asked || (move !== null && move.failed === null);
   const [error, setError] = useState<string | null>(null);
   const run = (
     request:
       | { op: "setCommunityCopies"; on: boolean }
-      | { op: "revokeRevealingInvites" }
-      | { op: "moveCommunity"; to: string },
+      | { op: "revokeRevealingInvites" },
   ) => {
     setBusy(true);
     setError(null);
@@ -762,17 +775,20 @@ function Copies({ client, copies }: { client: Client; copies: CommunityCopies })
           </button>
         </div>
       )}
-      {copies.moveTo.length > 0 && (
-        <div className="row">
+      {(copies.moveTo.length > 0 || move) && (
+        <div className="stack">
           <p>
             Move this community to a server keeping its copy: it is hosted there from then on, and everyone's app follows
             it. {host} keeps serving its history, but takes no more messages.
           </p>
-          {copies.moveTo.map((to) => (
-            <button key={to} disabled={busy} onClick={() => run({ op: "moveCommunity", to })}>
-              Move this community to {to}
-            </button>
-          ))}
+          <MoveTo
+            place={place}
+            name={name}
+            what="community"
+            servers={copies.moveTo}
+            disabled={asked}
+            run={(to) => client.request({ op: "moveCommunity", to })}
+          />
         </div>
       )}
       {error && <p role="alert">{error}</p>}

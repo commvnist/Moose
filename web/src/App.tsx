@@ -27,6 +27,7 @@ import { ask } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, say } from "./ui/Notice";
 import {
   Cancelled,
@@ -2246,6 +2247,7 @@ function GoneBanner({
 /// turns either on or off for all.
 function MoveConversation({
   conversation,
+  name,
   host,
   moveTo,
   copies,
@@ -2254,6 +2256,7 @@ function MoveConversation({
   named,
 }: {
   conversation: string;
+  name: string;
   host: string;
   moveTo: string[];
   copies: boolean | null;
@@ -2261,33 +2264,27 @@ function MoveConversation({
   network: string[];
   named: string[];
 }) {
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
+  const moving = useMove(conversation);
+  const [asked, setOpen] = useState(false);
+  const open = asked || moving !== null;
+  const [copying, setBusy] = useState(false);
+  const busy = copying || (moving !== null && moving.failed === null);
   const [error, setError] = useState<string | null>(null);
   const setCopies = (on: boolean) => {
-    setBusy("copies");
+    setBusy(true);
     setError(null);
     client
       .request({ op: "setReplicas", key: conversation, on })
       .catch((e: Error) => setError(e.message))
-      .finally(() => setBusy(null));
+      .finally(() => setBusy(false));
   };
   const setNetworkCopies = (on: boolean) => {
-    setBusy("copies");
+    setBusy(true);
     setError(null);
     client
       .request({ op: "setNetworkCopies", key: conversation, on })
       .catch((e: Error) => setError(e.message))
-      .finally(() => setBusy(null));
-  };
-  const move = (to: string) => {
-    setBusy(to);
-    setError(null);
-    client
-      .request({ op: "moveConversation", key: conversation, to })
-      .then(() => setOpen(false))
-      .catch((e: Error) => setError(e.message))
-      .finally(() => setBusy(null));
+      .finally(() => setBusy(false));
   };
   return (
     <div className="banner" role="region" aria-label="Conversation's server">
@@ -2298,7 +2295,7 @@ function MoveConversation({
             {keptAtHome ? "Your home server keeps a copy" : "Its members' home servers keep copies"} of its history, so it can be
             read while {host} is down.
           </p>
-          <button disabled={busy !== null} onClick={() => setCopies(false)}>
+          <button disabled={busy} onClick={() => setCopies(false)}>
             Stop keeping copies
           </button>
         </div>
@@ -2306,7 +2303,7 @@ function MoveConversation({
       {copies === false && (
         <div className="row">
           <p>Its history depends on {host} alone: no member's home server keeps a copy.</p>
-          <button disabled={busy !== null} onClick={() => setCopies(true)}>
+          <button disabled={busy} onClick={() => setCopies(true)}>
             Keep copies on members' servers
           </button>
         </div>
@@ -2314,7 +2311,7 @@ function MoveConversation({
       {named.length > 0 && (
         <div className="row">
           <p>Copies are also kept on {named.join(", ")}.</p>
-          <button disabled={busy !== null} onClick={() => setNetworkCopies(false)}>
+          <button disabled={busy} onClick={() => setNetworkCopies(false)}>
             Stop keeping copies on the network
           </button>
         </div>
@@ -2324,7 +2321,7 @@ function MoveConversation({
           <p>
             {host} is in a network with {network.join(", ")}, which can keep copies of its history.
           </p>
-          <button disabled={busy !== null} onClick={() => setNetworkCopies(true)}>
+          <button disabled={busy} onClick={() => setNetworkCopies(true)}>
             Keep copies on {host}'s network
           </button>
         </div>
@@ -2340,15 +2337,20 @@ function MoveConversation({
             Moving it copies its messages to the new server, then everyone's app follows it there. Do this if {host} is slow or
             unreliable.
           </p>
-          <div className="row">
-            <button disabled={busy !== null} onClick={() => setOpen(false)}>
-              Cancel
-            </button>
-            {moveTo.map((to) => (
-              <button key={to} disabled={busy !== null} onClick={() => move(to)}>
-                {busy === to ? `Moving to ${to}…` : `Move this conversation to ${to}`}
+          <div className={moving ? "stack" : "row"}>
+            {!moving && (
+              <button disabled={busy} onClick={() => setOpen(false)}>
+                Cancel
               </button>
-            ))}
+            )}
+            <MoveTo
+              place={conversation}
+              name={name}
+              what="conversation"
+              servers={moveTo}
+              disabled={copying}
+              run={(to) => client.request({ op: "moveConversation", key: conversation, to }).then(() => setOpen(false))}
+            />
           </div>
         </>
       )}
@@ -3492,6 +3494,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
           <MoveConversation
             key={open.key}
             conversation={open.key}
+            name={open.name}
             host={open.host}
             moveTo={open.moveTo}
             copies={open.homes.length > 0 ? (open.view?.community?.replicasOnHomes ?? null) : null}

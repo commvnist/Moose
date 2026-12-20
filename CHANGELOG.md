@@ -173,6 +173,11 @@ doesn't exist.
 - **A conversation moved off a server that was just down is open again
   within seconds.** It could stay closed for up to five minutes, the longer
   the server had been away.
+- **A move to another server is made, or says why not.** Moving a
+  community or a conversation could do nothing at all, when the app
+  happened to reconnect to the old server in between. The app now shows
+  "Moving", then that it is done or what stopped it, with "Try again",
+  also when you have closed the settings meanwhile.
 - A message the app refused (a rule, slow mode, a pause) said "Sending"
   for ever. It says "Not sent" and keeps its words.
 - Two messages with the same words are told apart while they are sent.

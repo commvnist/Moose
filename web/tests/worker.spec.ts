@@ -26,7 +26,7 @@ globalThis.WebSocket = class {
 };
 `;
 /// Put after it: what a test asks of it and looks at.
-const INSIDE = "\nglobalThis.inside = { serve, sessionOf, conns, saver };";
+const INSIDE = "\nglobalThis.inside = { serve, sessionOf, conns, saver, communityCards };";
 
 test.beforeAll(async () => {
   const asked = readdirSync(path("../src"))
@@ -40,6 +40,7 @@ test.beforeAll(async () => {
     configFile: false,
     logLevel: "error",
     cacheDir: path("../node_modules/.vite-worker"),
+    define: { "import.meta.env.VITE_COMVOIP_COMMUNITY_COPIES": '"1"' },
     server: { host: "127.0.0.1", port: 0, hmr: false },
     plugins: [
       {
@@ -200,4 +201,44 @@ test("an engine that breaks on a frame keeps what came in it from no other, and 
   await write(app, "after");
   await says(app, { space: "7", refuse: "after" });
   expect(await rows(app)).toEqual([["refused", "not sent"], ["after", "not sent"]]);
+});
+
+test("a move still reaches the new server when the old one is signed in to again meanwhile", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const NEW = "there.example";
+  await app.worker.evaluate(
+    ([home, to]) => {
+      const { inside } = globalThis as any;
+      const lists = { channels: [], categories: [], roles: [], members: [], webhooks: [], bans: [], invited: [], automod: [] };
+      const community = { ...lists, name: "Book club", permissions: "2", replicaServers: [to], revealingInvites: 0 };
+      const view = { member: true, community, me: "me", hiding: false };
+      const c = inside.conns.get(home);
+      const own: Record<string, unknown> = {
+        view: () => JSON.stringify(view),
+        root_hash: () => "root",
+        move_hub: (...asked: unknown[]) => ((globalThis as any).moved = asked.slice(0, 2)),
+      };
+      c.session = new Proxy(c.session, { get: (s, name) => own[name as string] ?? s[name] });
+      c.screen.view = view;
+      for (const host of [home, to]) inside.communityCards.set(host, { at: Date.now(), copies: true });
+      void inside.serve({ op: "moveCommunity", to });
+    },
+    [HOME, NEW] as const,
+  );
+  const tell = (host: string, event: unknown) =>
+    app.worker.evaluate(
+      ([at, e]) => {
+        const data = new TextEncoder().encode(JSON.stringify({ space: "", events: [e] })).buffer;
+        (globalThis as any).inside.conns.get(at)?.socket?.onmessage({ data });
+      },
+      [host, event] as const,
+    );
+  await tell(HOME, { type: "signedIn", member: true });
+  await tell(NEW, { type: "signedIn", member: false });
+  const moved = async () => {
+    await tell(NEW, { type: "replicaProgress", from: HOME, space: "0", stage: "ready", to: "5" });
+    return app.worker.evaluate(() => (globalThis as any).moved);
+  };
+  await expect.poll(moved).toEqual([NEW, "5"]);
 });

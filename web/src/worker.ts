@@ -557,6 +557,9 @@ interface Conn {
   /// Where this server was asked where its copy of a community is, for a
   /// move there, answered in order.
   keeping: { from: string; space: string; done: (answer: ReplicaAnswer) => void }[];
+  /// Moves to this server under way: it stays open for them, also between
+  /// two questions.
+  movesHere: number;
   /// A move of this community signed and not yet landed or refused.
   moveSigned: ((refused: { message: string; again: boolean } | null) => void) | null;
 }
@@ -924,13 +927,14 @@ async function moveCommunity(to: string) {
   const target = c.member ? memberConnFor(c.host, host) : connFor(host);
   const deadline = Date.now() + MOVE_TIMEOUT_MS;
   const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
-  const late = () => new Problem(`${to} didn't take the community in time. Try again later.`);
+  let why = unreached(to);
+  target.movesHere++;
   try {
     for (let signed = 0; ; signed++) {
       // Where the copy is there.
       let copy: string | null = null;
       while (copy === null) {
-        if (Date.now() > deadline) throw late();
+        if (Date.now() > deadline) throw notMoved("community", why);
         if (!target.signedIn || !target.session) {
           await later(500);
           continue;
@@ -945,12 +949,16 @@ async function moveCommunity(to: string) {
           Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
         );
         if (a === null) {
+          why = `${to} didn't answer in time.`;
           target.keeping = target.keeping.filter((k) => k.from !== from || k.space !== hub.space);
           continue;
         }
-        if (a.type === "replicaRefused") throw new Problem(a.message);
+        if (a.type === "replicaRefused") throw notMoved("community", a.message);
         if (a.stage === "ready") copy = a.to;
-        else await later(1000);
+        else {
+          why = `${to} hasn't finished its copy yet.`;
+          await later(1000);
+        }
       }
       if (serverName(c.community?.host ?? c.host) === to) return;
       const refused = await within(
@@ -968,13 +976,16 @@ async function moveCommunity(to: string) {
       );
       if (refused === "late") {
         c.moveSigned = null;
-        throw late();
+        throw new Problem(
+          `${serverName(hub.host)} hasn't said yet whether this community moved. If it did, the app follows it there by itself.`,
+        );
       }
       if (refused === null) return;
-      if (!refused.again || signed >= 5 || Date.now() > deadline) throw new Problem(refused.message);
+      if (!refused.again || signed >= 5 || Date.now() > deadline) throw notMoved("community", refused.message);
       await later(1000);
     }
   } finally {
+    target.movesHere--;
     closeIfIdle(target);
   }
 }
@@ -2322,6 +2333,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     via: null,
     community: null,
     keeping: [],
+    movesHere: 0,
     moveSigned: null,
   };
   into.set(key, c);
@@ -5257,6 +5269,13 @@ async function settleMove() {
 const MOVE_TIMEOUT_MS = 120_000;
 /// How long one ask for a copy waits for the server's answer.
 const ASK_TIMEOUT_MS = 15_000;
+/// What keeps a move from being made while `to` can't be signed in to.
+const unreached = (to: string) => `${to} can't be reached right now.`;
+/// That a move wasn't made, and why: a server's words without its promise
+/// that the app goes on trying, as it has stopped.
+const notMoved = (what: "community" | "conversation", why: string) =>
+  new Problem(`This ${what} didn't move. ${why.replace(/ The app will try again\.$/, "")}`);
+
 /// `promise`'s value, or `otherwise` if it hasn't settled within `ms`.
 function within<T, U = null>(promise: Promise<T>, ms: number, otherwise: U = null as U): Promise<T | U> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -5377,60 +5396,72 @@ async function moveConversation(key: string, to: string, placement = false) {
   const target = connFor(host);
   const deadline = Date.now() + MOVE_TIMEOUT_MS;
   const later = (ms: number) => new Promise((done) => setTimeout(done, ms));
-  const late = () => new Problem(`${to} didn't take the conversation in time. Try again later.`);
-  for (let signed = 0; ; signed++) {
-    // The copy, asked for until it is complete.
-    let copy: string | null = null;
-    while (copy === null) {
-      if (Date.now() > deadline) throw late();
-      if (!target.signedIn || !target.session) {
-        await later(500);
-        continue;
-      }
-      // An answer lost with a dropped connection is asked for again.
-      let answered: ((answer: MoveAnswer) => void) | null = null;
-      const answer = await within(
-        new Promise<MoveAnswer>((done) => {
-          answered = done;
-          target.moving.push(done);
-          target.session!.ask_move(from, fromSpace, root, Date.now());
-          after(target);
-        }),
-        Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
-      );
-      if (answer === null) {
-        target.moving = target.moving.filter((waiting) => waiting !== answered);
-        continue;
-      }
-      if (answer.type === "moveRefused") throw new Problem(answer.message);
-      if (answer.stage === "moved") return;
-      if (answer.stage === "ready") copy = answer.to;
-      else await later(1000);
-    }
-    // The move, signed on the conversation's log at its server.
-    const at = findSpace(key);
-    if (!at?.session) throw new Problem("The conversation closed. Try again.");
-    if (serverName(hubOf(at).host) === to) return;
-    const refused = await within(
-      new Promise<{ message: string; again: boolean } | null>((done) => {
-        at.moving = done;
-        if (!at.session!.move_hub(to, copy!, placement, Date.now())) {
-          at.moving = null;
-          done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
-          return;
+  let why = unreached(to);
+  target.movesHere++;
+  try {
+    for (let signed = 0; ; signed++) {
+      // The copy, asked for until it is complete.
+      let copy: string | null = null;
+      while (copy === null) {
+        if (Date.now() > deadline) throw notMoved("conversation", why);
+        if (!target.signedIn || !target.session) {
+          await later(500);
+          continue;
         }
-        afterSpace(connOf(at)!, at);
-      }),
-      Math.max(0, deadline - Date.now()),
-      "late" as const,
-    );
-    if (refused === "late") {
-      at.moving = null;
-      throw late();
+        // An answer lost with a dropped connection is asked for again.
+        let answered: ((answer: MoveAnswer) => void) | null = null;
+        const answer = await within(
+          new Promise<MoveAnswer>((done) => {
+            answered = done;
+            target.moving.push(done);
+            target.session!.ask_move(from, fromSpace, root, Date.now());
+            after(target);
+          }),
+          Math.min(ASK_TIMEOUT_MS, deadline - Date.now()),
+        );
+        if (answer === null) {
+          why = `${to} didn't answer in time.`;
+          target.moving = target.moving.filter((waiting) => waiting !== answered);
+          continue;
+        }
+        if (answer.type === "moveRefused") throw notMoved("conversation", answer.message);
+        if (answer.stage === "moved") return;
+        if (answer.stage === "ready") copy = answer.to;
+        else {
+          why = `${to} hasn't finished its copy yet.`;
+          await later(1000);
+        }
+      }
+      // The move, signed on the conversation's log at its server.
+      const at = findSpace(key);
+      if (!at?.session) throw new Problem("The conversation closed. Try again.");
+      if (serverName(hubOf(at).host) === to) return;
+      const refused = await within(
+        new Promise<{ message: string; again: boolean } | null>((done) => {
+          at.moving = done;
+          if (!at.session!.move_hub(to, copy!, placement, Date.now())) {
+            at.moving = null;
+            done({ message: at.screen.notice ?? "The move couldn't be signed.", again: false });
+            return;
+          }
+          afterSpace(connOf(at)!, at);
+        }),
+        Math.max(0, deadline - Date.now()),
+        "late" as const,
+      );
+      if (refused === "late") {
+        at.moving = null;
+        throw new Problem(
+          `${serverName(hubOf(at).host)} hasn't said yet whether this conversation moved. If it did, the app follows it there by itself.`,
+        );
+      }
+      if (refused === null) return;
+      if (!refused.again || signed >= 5 || Date.now() > deadline) throw notMoved("conversation", refused.message);
+      await later(1000);
     }
-    if (refused === null) return;
-    if (!refused.again || signed >= 5 || Date.now() > deadline) throw new Problem(refused.message);
-    await later(1000);
+  } finally {
+    target.movesHere--;
+    closeIfIdle(target);
   }
 }
 
@@ -5869,9 +5900,10 @@ function askForCopies(c: Conn) {
   queueMicrotask(() => after(c));
 }
 
-/// Closes `c` once nothing uses it, if it was opened only to look for or
-/// read a copy.
+/// Closes `c` once nothing uses it, if it was opened only to look for,
+/// read or move to a copy.
 function closeIfIdle(c: Conn) {
+  if (c.movesHere > 0) return;
   if (c.via !== null) {
     if (c.spaces.size > 0 || [...seeking].some(([key, x]) => key === c.via && x.at === c.host)) return;
     close(c);
