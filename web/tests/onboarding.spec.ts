@@ -3883,6 +3883,78 @@ test("a community founded from its setup link gets its channels and invite after
   }
 });
 
+/// Put before the app's engine worker: once `__break` is set, the session
+/// saved next breaks off inside that call. As after a Rust panic, it
+/// answers no call from then on, and can't be freed.
+const BREAKABLE_ENGINE = `(() => {
+  const broken = new Set();
+  const load = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming = async (...args) => {
+    const { instance, module } = await load.apply(WebAssembly, args);
+    const exports = { ...instance.exports };
+    for (const [name, call] of Object.entries(instance.exports)) {
+      if (!/^(session_|__wbg_session_free$)/.test(name)) continue;
+      exports[name] = (session, ...rest) => {
+        if (self.__break && name === "session_snapshot") {
+          self.__break = false;
+          broken.add(session);
+        }
+        if (broken.has(session)) throw new Error("recursive use of an object detected");
+        return call(session, ...rest);
+      };
+    }
+    return { instance: { exports }, module };
+  };
+})();
+`;
+
+test("a community whose engine breaks goes on from what the device saved, and keeps what is written after", async ({ browser }) => {
+  const portF = PORT + 5;
+  const domainF = "f.localhost";
+  const originF = `http://${domainF}:${portF}`;
+  const dbF = `${DB}_broken`;
+  freshDatabase(dbF);
+  const server = await startServer(dbF, domainF, portF);
+  try {
+    const { context, page } = await person(browser);
+    await page.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ status: response.status(), headers, body: BREAKABLE_ENGINE + (await response.text()) });
+    });
+    await page.goto(setupLink(dbF, domainF, originF));
+    await page.getByLabel("Community name").fill("Pottery club");
+    await page.getByLabel("What should people call you?").fill("Pia");
+    await page.getByRole("button", { name: "Use a passkey instead" }).click();
+    await page.getByRole("button", { name: "Create community" }).click();
+    await page.getByRole("button", { name: "general", exact: true }).click({ timeout: 30_000 });
+    await send(page, "before it breaks");
+    await expect(log(page).getByText("before it breaks")).toBeVisible({ timeout: 30_000 });
+    const breaks = () => gatewayOf(page).evaluate(() => (globalThis as unknown as { __break?: boolean }).__break);
+    await gatewayOf(page).evaluate(() => {
+      (globalThis as unknown as { __break: boolean }).__break = true;
+    });
+    await send(page, "as it breaks");
+    await expect.poll(breaks, { timeout: 30_000 }).toBe(false);
+    await send(page, "after it broke");
+    const stored = () =>
+      Number(
+        execFileSync("psql", [databaseUrl(dbF), "-Atc", "SELECT count(*) FROM messages WHERE NOT control"], { encoding: "utf8" }),
+      );
+    await expect.poll(stored, { timeout: 30_000 }).toBe(3);
+    await page.reload();
+    for (const text of ["before it breaks", "as it breaks", "after it broke"]) {
+      await expect(log(page).getByText(text)).toHaveCount(1, { timeout: 60_000 });
+    }
+    expect(stored()).toBe(3);
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});
+
 /// Starts a LiveKit of a test's own at `port`, posting its webhooks to the
 /// server on `serverPort`, once it answers.
 async function startLiveKit(port: number, serverPort: number): Promise<ChildProcess> {

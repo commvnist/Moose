@@ -222,6 +222,48 @@ test("a state that can't be read keeps no other change from the next save", asyn
   expect(disk.state).toBe("changed");
 });
 
+test("an engine that can't be read any more keeps no other from being saved", async () => {
+  const { disk, io, refresh } = slowDisk();
+  const saver = new Saver(io, () => undefined, 1_000_000);
+  const log: string[] = [];
+  const broken = () => {
+    throw new Error("recursive use of an object");
+  };
+  saver.took({}, "broken", broken, "soon", [], () => undefined, () => undefined);
+  await expect(saver.save()).rejects.toThrow("recursive use");
+  for (const name of ["one", "two"]) {
+    saver.took(saver, "a", refresh(() => name), "state", [], () => log.push(name), () => log.push(`${name} not sent`));
+    await disk.step();
+  }
+  expect([log, disk.state]).toEqual([["one", "two"], "two"]);
+});
+
+test("a save that failed is tried again by itself, after longer and longer", async () => {
+  const { disk, saver, took, become } = set(1000);
+  const real = globalThis.setTimeout;
+  const waits: number[] = [];
+  let due = () => undefined as unknown;
+  globalThis.setTimeout = ((f: () => unknown, ms: number) => (waits.push(ms), (due = f), 1)) as unknown as typeof setTimeout;
+  try {
+    disk.full = true;
+    become("without the old keys");
+    took("now", "after a commit");
+    for (let i = 0; i < 8; i++) {
+      due();
+      await disk.step();
+    }
+    expect(waits).toEqual([0, 1000, 2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000]);
+    disk.full = false;
+    due();
+    await disk.step();
+    await saver.settled();
+    expect(disk.state).toBe("without the old keys");
+    expect(waits).toHaveLength(9);
+  } finally {
+    globalThis.setTimeout = real;
+  }
+});
+
 test("a log entry doesn't overtake a text that still waits", async () => {
   const { disk, log, saver, took, become } = set();
   const before = saver.save();

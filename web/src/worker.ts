@@ -1104,7 +1104,7 @@ function after(c: Conn) {
     c.host,
     // A session that only signs in, while the community is followed
     // elsewhere, keeps nothing.
-    () => !c.community && session === c.session && keepState(keptOf(c), session),
+    () => !c.community && session === c.session && keepState(c.host, keptOf(c), session),
     logMoved ? "state" : keep,
     queued.map(b64),
     () => {
@@ -1129,12 +1129,55 @@ interface Taken {
   logMoved: boolean;
 }
 
-/// Puts `session`'s state in `kept`, for the next whole save.
-function keepState(kept: { snapshot: string | null } | undefined, session: Session): boolean {
+/// Puts the state of `session`, the engine at `place`, in `kept`, for the
+/// next whole save.
+function keepState(place: string, kept: { snapshot: string | null } | undefined, session: Session): boolean {
   if (!kept) return false;
-  kept.snapshot = b64(session.snapshot());
+  try {
+    kept.snapshot = b64(session.snapshot());
+  } catch (error) {
+    console.error(`comvoip: the engine of ${place} can't be read:`, error);
+    setTimeout(() => readAgain(place, session));
+    throw error;
+  }
   return true;
 }
+
+/// An engine that broke off inside a call answers nothing any more. The
+/// place it ran starts again from what this device saved of it last, as
+/// after a reload; where that was tried just before, the person is told.
+function readAgain(place: string, session: Session) {
+  const own = place.includes("/") ? undefined : conns.get(place);
+  const s = findSpace(place);
+  const broken = s?.session === session ? s : own?.session === session ? own : null;
+  // It ended meanwhile.
+  if (!saved || !broken) return;
+  const last = readAgainAt.get(place);
+  readAgainAt.set(place, Date.now());
+  let at: Conn | Space | null | undefined = broken;
+  if (last === undefined || Date.now() - last > READ_AGAIN_MS) {
+    try {
+      if (own) {
+        stopCommunity(own);
+        at = open(place);
+      } else if (s) {
+        if (s.wakeTimer) clearTimeout(s.wakeTimer);
+        connOf(s)?.spaces.delete(place);
+        end(s);
+        openSpace(place);
+        at = findSpace(place);
+      }
+      push();
+      return;
+    } catch (error) {
+      console.error(`comvoip: what was saved of ${place} can't be opened:`, error);
+    }
+  }
+  if (at) at.screen.notice = "Something went wrong here, and new changes aren't saved on this device. Reload the app.";
+  push();
+}
+const readAgainAt = new Map<string, number>();
+const READ_AGAIN_MS = 10 * 60_000;
 
 /// Sending without a saved state could lock this device out of a channel
 /// after a reload; reconnecting retries from a clean state.
@@ -3839,7 +3882,7 @@ function afterSpace(c: Conn, s: Space) {
   saver.took(
     session,
     s.of ?? s.key,
-    () => session === s.session && keepState(s.of === null ? saved?.spaces[s.key] : saved?.servers[s.of], session),
+    () => session === s.session && keepState(s.of ?? s.key, s.of === null ? saved?.spaces[s.key] : saved?.servers[s.of], session),
     logMoved ? "state" : keep,
     queued.map(b64),
     () => {

@@ -32,13 +32,20 @@ export interface Disk {
 
 /// How long a change that nothing waits for may stay unsaved.
 const SOON_MS = 1500;
+/// The longest wait before a save that failed is tried again by itself.
+const RETRY_MS = 60_000;
 
 /// Ends the session `holder` runs. It goes from `holder` first: a save it
 /// asked for then finds it gone, where a freed one fails every save.
 export function end(holder: { session: { free(): void } | null }) {
   const session = holder.session;
   holder.session = null;
-  session?.free();
+  try {
+    session?.free();
+  } catch (error) {
+    // One that broke off inside a call can't be freed either.
+    console.warn("comvoip: an engine couldn't be freed:", error);
+  }
 }
 
 interface Changed {
@@ -63,6 +70,8 @@ export class Saver {
   private timer: ReturnType<typeof setTimeout> | null = null;
   /// How long `timer` was set for.
   private wait = 0;
+  /// Whole saves that failed since one worked.
+  private failed = 0;
 
   constructor(
     private readonly disk: Disk,
@@ -159,14 +168,25 @@ export class Saver {
     this.changed = new Map();
     const held = new Set<QueuedText>();
     try {
-      for (const { place, refresh } of changed.values()) {
-        if (refresh()) for (const t of this.texts) if (t.place === place) held.add(t);
+      for (const [session, { place, refresh }] of changed) {
+        let there: boolean;
+        try {
+          there = refresh();
+        } catch (error) {
+          // One that can't be read fails this save, not every later one.
+          changed.delete(session);
+          throw error;
+        }
+        if (there) for (const t of this.texts) if (t.place === place) held.add(t);
       }
       await this.disk.save(this.texts.filter((t) => !held.has(t)));
     } catch (error) {
       for (const [session, c] of changed) if (!this.changed.has(session)) this.changed.set(session, c);
+      // Not left to the next change: keys a commit deleted are still there.
+      this.soon(Math.min(this.soonMs * 2 ** this.failed++, RETRY_MS));
       throw error;
     }
+    this.failed = 0;
     this.texts = this.texts.filter((t) => !held.has(t));
     this.behind = false;
   }
