@@ -72,6 +72,7 @@ import init, {
 import wasmUrl from "./wasm/comvoip_wasm_bg.wasm?url";
 import { UNOPENABLE, cutToSize, openFile, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
+import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
@@ -1899,7 +1900,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "reports":
         {
-          const name = (id: string | null) => (id ? (engineOf(c)?.name_of(id) ?? null) : null);
+          const name = (id: string | null) => (id ? nameOf(engineOf(c), id) : null);
           const all = event.reports.map((r) => ({ ...r, senderName: name(r.sender), closedByName: name(r.closedBy) }));
           screen.reports = all.filter((r) => r.closedAt === null);
           screen.closedReports = all.filter((r) => r.closedAt !== null);
@@ -4987,6 +4988,12 @@ function carryName(s: Space) {
   });
 }
 
+/// What someone in a log is called, members of before included.
+function nameOf(engine: Session | null | undefined, id: string): string | null {
+  const name = engine?.name_of(id);
+  return name == null ? null : personName(name);
+}
+
 function isGroup(s: Space): boolean {
   return saved?.conversations.find((e) => e.conversation === s.key)?.kind === "group";
 }
@@ -5598,7 +5605,7 @@ async function lookUp(
     version: number;
   };
   if (found.address !== text) throw new Problem(`${domain} gave a different person for ${text}.`);
-  return found;
+  return { ...found, name: personName(found.name) };
 }
 
 /// Senders whose homes confirmed them, as `identity address`, and those
@@ -7198,7 +7205,7 @@ async function inboxOnce() {
         drop(id, false);
         continue;
       }
-      const who = { identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name };
+      const who = { identity: opened.sender, hex: opened.senderHex, address: opened.address, name: personName(opened.name) };
       const friend = present(saved.friends).find((f) => f.identity === who.identity);
       const asked = saved.asked[who.identity];
       const dms = opened.kind.dmsAtHome === true;
@@ -7765,14 +7772,7 @@ function info(document: string): DocumentInfo {
 
 /// What `session` shows, its names as they may be shown.
 function viewOf(session: Session): View {
-  const view = readable(JSON.parse(session.view(Date.now())) as View);
-  const c = view.community;
-  if (!c) return view;
-  c.name = legible(c.name);
-  for (const named of [...c.channels, ...c.categories, ...c.roles, ...c.members, ...c.webhooks]) named.name = legible(named.name);
-  for (const channel of c.channels) channel.topic = legible(channel.topic);
-  for (const member of c.members) member.nickname = legible(member.nickname);
-  for (const ban of c.bans) if (ban.name) ban.name = legible(ban.name);
+  const view = cleaned(readable(JSON.parse(session.view(Date.now())) as View));
   learnBlocked(view);
   return view;
 }
@@ -10056,7 +10056,7 @@ async function serve(request: Request): Promise<unknown> {
         const sealed = names && preview.sealed_name;
         if (sealed) await ready;
         const opened = sealed ? open_community_name(names, preview.sealed_name!) : undefined;
-        return { name: opened ?? preview.name, member_count: preview.member_count };
+        return { name: thingName(opened ?? preview.name), member_count: preview.member_count };
       };
       try {
         return await ask(host);
@@ -10780,11 +10780,16 @@ async function serve(request: Request): Promise<unknown> {
     case "audit": {
       const engine = engineOf(shown())!;
       const page = JSON.parse(engine.audit_log(request.person, request.kind, request.limit)) as AuditPage;
-      const name = (id: string) => engine.name_of(id) ?? null;
+      const name = (id: string) => nameOf(engine, id);
       page.entries = page.entries.map((e) => ({
         ...e,
         authorName: name(e.author),
-        parts: e.parts.map((p) => (typeof p !== "string" && "member" in p ? { ...p, name: name(p.member) } : p)),
+        reason: e.reason && visible(e.reason),
+        parts: e.parts.map((p) => {
+          if (typeof p === "string") return p;
+          if ("member" in p) return { ...p, name: name(p.member) };
+          return "name" in p ? { name: visible(p.name) } : p;
+        }),
       }));
       return page;
     }

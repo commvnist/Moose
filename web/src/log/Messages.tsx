@@ -120,6 +120,7 @@ export function rowOf({ shown, state }: Entry, common: Common) {
     state,
     name: hook ?? name,
     address: hook ? undefined : sender?.address,
+    alike: !hook && sender?.alike === true,
     mark: hook ? ("webhook" as const) : sender?.bot ? ("bot" as const) : sender?.former ? ("former" as const) : undefined,
     relayedBy: hook ? name : undefined,
     commandFor: message.commandFor ? (bot ? nameIn(members, message.commandFor) : "a bot") : undefined,

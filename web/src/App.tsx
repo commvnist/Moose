@@ -19,6 +19,7 @@ import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
 import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
+import { visible } from "./clean";
 import { useTitle } from "./title";
 import { APP } from "./name";
 import { passwordProblem } from "./password";
@@ -2167,7 +2168,8 @@ function MemberName({ member }: { member: Member }) {
   return (
     <span className="member-text">
       <span className="member-name">{label(member)}</span>
-      {status && <small className="member-status">{status}</small>}
+      {member.alike && <small className="member-status">{member.address}</small>}
+      {status && <small className="member-status">{visible(status)}</small>}
     </span>
   );
 }

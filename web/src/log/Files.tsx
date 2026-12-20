@@ -3,6 +3,7 @@
 
 import { useEffect, useState } from "react";
 import { DownloadIcon, FileIcon, PlayIcon } from "../icons";
+import { fileName } from "../clean";
 import { UNKNOWN } from "../pictures";
 import { SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo } from "../protocol";
 import { fetchFile, openedNow, saveFile, sizeText, takeOpened, type FileRef } from "./opened";
@@ -104,7 +105,7 @@ function useDownload(file: FileInfo, at: FileRef) {
     setBusy(true);
     setFailed(null);
     try {
-      await saveFile(await fetchFile(at), file.name);
+      await saveFile(await fetchFile(at), fileName(file.name));
     } catch (e) {
       setFailed(e instanceof Error ? e.message : String(e));
     } finally {
@@ -129,7 +130,7 @@ export function FileCard({ file, at }: { file: FileInfo; at: FileRef | null }) {
     <div className="attachment file">
       <FileIcon size={20} className="file-icon" />
       <div className="file-text">
-        <FileName name={file.name} />
+        <FileName name={fileName(file.name)} />
         <small className={failed ? "error" : "muted"}>{failed ?? (busy ? "Downloading…" : sizeText(file.size))}</small>
       </div>
       {at && (

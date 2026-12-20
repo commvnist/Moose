@@ -673,6 +673,8 @@ export interface Member {
   name: string;
   address: string;
   nickname: string;
+  /// Another member's name looks like this one's, so both show their address.
+  alike?: boolean;
   owner: boolean;
   roles: number[];
   timeoutUntil: number;

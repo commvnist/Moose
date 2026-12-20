@@ -295,6 +295,12 @@
   display: block;
 }
 
+/* Shown whole: it tells apart two names that look alike. */
+.message .meta .author-address {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .message .who strong,
 .message strong.who {
   font-weight: var(--strong);
