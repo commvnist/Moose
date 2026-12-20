@@ -406,11 +406,12 @@ async fn a_copy_takes_no_file_of_another_conversation() {
             .await
             .unwrap()
     );
-    let files: Vec<i64> = sqlx::query_scalar("SELECT space FROM blobs")
-        .fetch_all(&a.pool)
-        .await
-        .unwrap();
-    assert_eq!(files, [chat.space as i64]);
+    let holder: i64 =
+        sqlx::query_scalar("SELECT space FROM blobs WHERE id = decode(repeat('07', 16), 'hex')")
+            .fetch_one(&a.pool)
+            .await
+            .unwrap();
+    assert_eq!(holder, chat.space as i64);
     let hex = "07".repeat(16);
     assert_eq!(
         std::fs::read(a.app.config.media_dir.join(hex)).unwrap(),
@@ -1026,7 +1027,15 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
     let chat = conversation(a).await;
     stored_traffic(a, chat.space, 100, 7).await;
     // The conversation's message carrying the file is deleted (expired or
-    // removed): the row stays, message null, until the hourly sweep.
+    // removed): the row stays, message null, until the hourly sweep, held
+    // off here, since the one at start may still be to come.
+    for statement in [
+        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE TRIGGER keep BEFORE UPDATE ON blobs FOR EACH ROW WHEN (NEW.doomed)
+         EXECUTE FUNCTION keep()",
+    ] {
+        sqlx::query(statement).execute(&a.pool).await.unwrap();
+    }
     sqlx::query("DELETE FROM messages WHERE space = $1 AND id = 100")
         .bind(chat.space as i64)
         .execute(&a.pool)
@@ -1069,12 +1078,19 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
             .await
             .unwrap()
     );
-    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
-        .fetch_all(&a.pool)
+    let file: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT space, message FROM blobs WHERE id = decode(repeat('07', 16), 'hex')",
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    assert_eq!(file, (chat.space as i64, None));
+    // Nor one of this server's own community, which has no row in `spaces`.
+    sqlx::query("DELETE FROM blobs WHERE space = $1")
+        .bind(other as i64)
+        .execute(&a.pool)
         .await
         .unwrap();
-    assert_eq!(files, [(chat.space as i64, None)]);
-    // Nor one of this server's own community, which has no row in `spaces`.
     sqlx::query("UPDATE blobs SET space = 0")
         .execute(&a.pool)
         .await
@@ -1086,11 +1102,13 @@ async fn a_copy_takes_no_orphaned_file_of_another_conversation() {
             .await
             .unwrap()
     );
-    let files: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT space, message FROM blobs")
-        .fetch_all(&a.pool)
-        .await
-        .unwrap();
-    assert_eq!(files, [(0, None)]);
+    let file: (i64, Option<i64>) = sqlx::query_as(
+        "SELECT space, message FROM blobs WHERE id = decode(repeat('07', 16), 'hex')",
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    assert_eq!(file, (0, None));
 }
 
 /// A copy made again under another id, before the media sweep, keeps

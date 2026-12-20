@@ -20,6 +20,7 @@ use comvoip_core::address::Host;
 use comvoip_core::keys::{PublicKey, Purpose, SigningKey};
 use comvoip_proto::Message as _;
 use comvoip_proto::v1 as pb;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use webauthn_rs::prelude::Url;
 
@@ -192,6 +193,12 @@ impl ServerIdentity {
 
     pub fn public(&self) -> PublicKey {
         self.key.public()
+    }
+
+    /// A secret only this server has, the same in each of its processes,
+    /// for the use `label` names.
+    pub(crate) fn secret(&self, label: &[u8]) -> [u8; 32] {
+        Sha256::digest([label, &self.key.to_seed()].concat()).into()
     }
 
     /// `body` signed with the server key for `purpose`.

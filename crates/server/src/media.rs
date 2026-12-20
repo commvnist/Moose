@@ -70,8 +70,14 @@ pub struct Media {
     cap: u64,
     /// Upload bytes each identity may still start, per process.
     allowance: Limiter<PublicKey>,
+    /// This server's alone, the same in each of its processes
+    /// ([`Media::beside`]).
+    secret: [u8; 32],
 }
 
+/// How the `token_hash` of a file a copy brought from its hub ends, after
+/// the id the file has there: no upload's token hashes to it.
+pub(crate) const BROUGHT: &[u8; 16] = b"copied from hub.";
 /// A blob id from its hex form in a path.
 pub(crate) fn blob_id(hex: &str) -> Option<[u8; 16]> {
     if hex.len() != 32 {
@@ -128,6 +134,7 @@ impl Media {
         dir: PathBuf,
         max_file_mb: u64,
         cap_gb: u64,
+        secret: [u8; 32],
     ) -> Result<Self, ServerError> {
         let max_file = max_file_mb.saturating_mul(1_000_000);
         // Apps pad a file to its Padmé length before sealing, so a file of
@@ -166,12 +173,20 @@ impl Media {
             max_sealed,
             max_file_mb,
             cap,
+            secret,
             allowance: Limiter::new(per_hour / 3600.0, per_hour),
         })
     }
 
     fn path(&self, id: &[u8]) -> PathBuf {
         self.dir.join(hex(id))
+    }
+
+    /// The id of the row and the file `space` keeps file `id` under where
+    /// another space here holds that id. No one else can tell it, or a hub
+    /// could list it too and leave the file no place.
+    fn beside(&self, space: i64, id: &[u8]) -> Vec<u8> {
+        sha256(&[&self.secret[..], &space.to_be_bytes(), id].concat())[..16].to_vec()
     }
 
     fn part(&self, id: &[u8]) -> PathBuf {
@@ -546,6 +561,45 @@ impl Media {
         Ok(true)
     }
 
+    /// The id under which the file `id` the holder of `secret` may read is
+    /// kept, while a stored message names it. Where several spaces here
+    /// hold one of that id ([`Media::store_copy`]), a space hosted here
+    /// comes before a replica, and then the one that had the id first.
+    async fn readable(&self, id: &[u8], secret: &[u8]) -> Result<Option<Vec<u8>>, sqlx::Error> {
+        let read_hash = comvoip_core::attachment::read_hash(secret);
+        let first: Option<bool> = sqlx::query_scalar(
+            "SELECT b.space = 0 OR coalesce(s.landed, false)
+             FROM blobs b LEFT JOIN spaces s ON s.id = b.space
+             WHERE b.id = $1 AND b.read_hash = $2
+               AND b.complete AND NOT b.doomed AND b.message IS NOT NULL",
+        )
+        .bind(id)
+        .bind(read_hash.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        if first == Some(true) {
+            return Ok(Some(id.to_vec()));
+        }
+        // OFFSET 0 keeps it one indexed read a copied space, where a join
+        // would be planned as a scan of every file.
+        let own: Option<(Vec<u8>, bool)> = sqlx::query_as(
+            "SELECT b.id, s.landed FROM spaces s, LATERAL (
+                 SELECT id FROM blobs
+                 WHERE id = substr(sha256($3 || int8send(s.id) || $1), 1, 16) AND read_hash = $2
+                   AND complete AND NOT doomed AND message IS NOT NULL OFFSET 0) b
+             WHERE s.moved_from IS NOT NULL ORDER BY s.landed DESC LIMIT 1",
+        )
+        .bind(id)
+        .bind(read_hash.as_slice())
+        .bind(self.secret.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match own {
+            Some((own, hosted)) if hosted || first.is_none() => Some(own),
+            _ => first.map(|_| id.to_vec()),
+        })
+    }
+
     /// Serves a blob's sealed bytes to the holder of its read secret, while
     /// a stored message names it; 404 otherwise, whatever the reason.
     async fn get(&self, id: [u8; 16], request: Request) -> Response {
@@ -556,19 +610,11 @@ impl Media {
         let Ok(secret) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(secret) else {
             return not_found();
         };
-        let served: Result<Option<bool>, _> = sqlx::query_scalar(
-            "SELECT true FROM blobs WHERE id = $1 AND read_hash = $2
-               AND complete AND NOT doomed AND message IS NOT NULL",
-        )
-        .bind(id.as_slice())
-        .bind(comvoip_core::attachment::read_hash(&secret).as_slice())
-        .fetch_optional(&self.pool)
-        .await;
-        match served {
-            Ok(Some(true)) => {}
-            Ok(_) => return not_found(),
+        let id = match self.readable(&id, &secret).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return not_found(),
             Err(e) => return internal(e),
-        }
+        };
         let (mut parts, body) = request.into_parts();
         // One range or the whole file: several ranges get the whole file.
         if parts
@@ -606,19 +652,20 @@ impl Media {
     /// `space`: only a complete blob a stored message of that space names.
     pub async fn serve_copy(&self, space: u64, id: [u8; 16]) -> Response {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
-        let served: Result<Option<bool>, _> = sqlx::query_scalar(
-            "SELECT true FROM blobs WHERE id = $1 AND space = $2
+        let kept: Result<Option<Vec<u8>>, _> = sqlx::query_scalar(
+            "SELECT id FROM blobs WHERE id IN ($1, $3) AND space = $2
                AND complete AND NOT doomed AND message IS NOT NULL",
         )
         .bind(id.as_slice())
         .bind(i(space))
+        .bind(self.beside(i(space), &id))
         .fetch_optional(&self.pool)
         .await;
-        match served {
-            Ok(Some(true)) => {}
-            Ok(_) => return not_found(),
+        let id = match kept {
+            Ok(Some(id)) => id,
+            Ok(None) => return not_found(),
             Err(e) => return internal(e),
-        }
+        };
         let served = tower_http::services::ServeFile::new(self.path(&id))
             .try_call(Request::new(Body::empty()))
             .await;
@@ -646,10 +693,12 @@ impl Media {
 
     /// Keeps a copy of a file one of a moving conversation's messages
     /// carries, as its hub stored it, counted against the media cap. A
-    /// file another space here holds stays that space's, unless it is
-    /// `given_way`, the space of the same conversation that gave way to the
-    /// hub `bytes` came from ([`crate::moves::given_way_to`]): then it
-    /// passes to `space` as it is. `Ok(false)` when the cap is full.
+    /// file another space here holds stays that space's, and `space` keeps
+    /// its own beside it ([`Media::beside`]): which of two hubs listing one id
+    /// tells the truth can't be told here. Unless it is `given_way`'s, the
+    /// space of the same conversation that gave way to the hub `bytes` came
+    /// from ([`crate::moves::given_way_to`]): then it passes to `space` as
+    /// it is. `Ok(false)` when the cap is full.
     pub async fn store_copy(
         &self,
         space: u64,
@@ -672,66 +721,91 @@ impl Media {
                 );
                 return Ok(false);
             }
-            // No upload token: a copy is complete, and never uploaded to.
-            // `inserted` is false for a file passed on from `given_way` (the
-            // same conversation: its founding entry is the one this copy was
-            // asked for), or left behind by an earlier copy, deleted since
-            // (its message gone, its space this one or no longer here), and
-            // no row comes back for one already here otherwise: a file whose
-            // message went in another conversation is never attached again.
-            let held: Option<(i64, bool)> =
-                sqlx::query_as("SELECT space, message IS NULL FROM blobs WHERE id = $1 FOR UPDATE")
-                    .bind(&blob.id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            let inserted: Option<bool> = sqlx::query_scalar(
-                "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
-                   read_hash, complete, message, attached_at, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, 0, $7, true, $8, $9, $10)
-                 ON CONFLICT (id) DO UPDATE SET space = EXCLUDED.space, channel = EXCLUDED.channel,
-                   message = EXCLUDED.message, attached_at = EXCLUDED.attached_at
-                 WHERE blobs.size = EXCLUDED.size
-                   AND blobs.read_hash = EXCLUDED.read_hash
-                   AND blobs.complete AND NOT blobs.removed AND NOT blobs.doomed
-                   AND ((blobs.message IS NULL AND (blobs.space = EXCLUDED.space
-                     OR (blobs.space <> 0
-                       AND NOT EXISTS (SELECT 1 FROM spaces WHERE id = blobs.space))))
-                   OR (blobs.space <> EXCLUDED.space AND blobs.space = $11
-                   AND EXISTS (SELECT 1 FROM governance_log g, spaces s
-                     WHERE s.id = EXCLUDED.space AND g.space = blobs.space AND g.sequence = 0
-                       AND g.hash = s.moved_root)))
-                 RETURNING xmax = 0",
+            let own = self.beside(i(space), &blob.id);
+            let kept: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM blobs WHERE id = $1 AND message IS NOT NULL)",
             )
-            .bind(&blob.id)
-            .bind(i(space))
-            .bind(i(blob.channel))
-            .bind(&blob.uploader)
-            .bind(i(blob.size))
-            .bind([0u8; 32].as_slice())
-            .bind(&blob.read_hash)
-            .bind(i(blob.message))
-            .bind(i(blob.attached_at))
-            .bind(i(blob.created_at))
-            .bind(given_way.map(i))
-            .fetch_optional(&mut *tx)
+            .bind(&own)
+            .fetch_one(&mut *tx)
             .await?;
-            if inserted == Some(true) {
-                sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
-                    .bind(i(blob.size))
-                    .execute(&mut *tx)
-                    .await?;
+            if kept {
+                return Ok(true);
             }
-            // One left behind may be what another server sent for this id:
-            // this copy's own hub's bytes take its place.
-            if inserted.is_some() && held.is_none_or(|(_, left_behind)| left_behind) {
-                tokio::fs::rename(&part, self.path(&blob.id)).await?;
+            let mut kept = false;
+            for id in [&blob.id, &own] {
+                // No upload token: a copy is complete, and never uploaded to.
+                // `inserted` is false for a file passed on from `given_way` (the
+                // same conversation: its founding entry is the one this copy was
+                // asked for), or left behind by an earlier copy, deleted since
+                // (its message gone, its space this one or no longer here), and
+                // no row comes back for one already here otherwise: a file whose
+                // message went in another conversation is never attached again.
+                let held: Option<(i64, bool)> =
+                    sqlx::query_as("SELECT space, message IS NULL FROM blobs WHERE id = $1 FOR UPDATE")
+                        .bind(id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                let inserted: Option<bool> = sqlx::query_scalar(
+                    "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                       read_hash, complete, message, attached_at, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, 0, $7, true, $8, $9, $10)
+                     ON CONFLICT (id) DO UPDATE SET space = EXCLUDED.space, channel = EXCLUDED.channel,
+                       message = EXCLUDED.message, attached_at = EXCLUDED.attached_at,
+                       token_hash = CASE WHEN blobs.message IS NULL THEN EXCLUDED.token_hash
+                                         ELSE blobs.token_hash END
+                     WHERE blobs.size = EXCLUDED.size
+                       AND blobs.read_hash = EXCLUDED.read_hash
+                       AND blobs.complete AND NOT blobs.removed AND NOT blobs.doomed
+                       AND ((blobs.message IS NULL AND (blobs.space = EXCLUDED.space
+                         OR (blobs.space <> 0
+                           AND NOT EXISTS (SELECT 1 FROM spaces WHERE id = blobs.space))))
+                       OR (blobs.space <> EXCLUDED.space AND blobs.space = $11
+                       AND EXISTS (SELECT 1 FROM governance_log g, spaces s
+                         WHERE s.id = EXCLUDED.space AND g.space = blobs.space AND g.sequence = 0
+                           AND g.hash = s.moved_root)))
+                     RETURNING xmax = 0",
+                )
+                .bind(id)
+                .bind(i(space))
+                .bind(i(blob.channel))
+                .bind(&blob.uploader)
+                .bind(i(blob.size))
+                .bind([&blob.id, BROUGHT.as_slice()].concat())
+                .bind(&blob.read_hash)
+                .bind(i(blob.message))
+                .bind(i(blob.attached_at))
+                .bind(i(blob.created_at))
+                .bind(given_way.map(i))
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(new) = inserted else {
+                    match held {
+                        Some((holder, false)) if holder == i(space) => {
+                            kept = true;
+                            break;
+                        }
+                        _ => continue,
+                    }
+                };
+                kept = true;
+                if new {
+                    sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
+                        .bind(i(blob.size))
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                // One left behind may be what another server sent for this id:
+                // this copy's own hub's bytes take its place.
+                if held.is_none_or(|(_, left_behind)| left_behind) {
+                    tokio::fs::rename(&part, self.path(id)).await?;
+                }
+                break;
             }
-            if inserted.is_none() && held.is_some_and(|(holder, _)| holder != i(space)) {
+            if !kept {
                 tracing::warn!(
                     space,
                     file = hex(&blob.id),
-                    holder = held.map(|(holder, _)| holder),
-                    "a file a copied message carries is another space's here; the copy goes without it"
+                    "a copied message's file is being deleted here from an earlier copy; the copy goes without it"
                 );
             }
             tx.commit().await?;
