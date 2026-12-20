@@ -64,6 +64,7 @@ use crate::identity::Session;
 use crate::limits::{Episodes, Place, Places};
 use crate::media::{CopiedFile, Noted, lacked};
 use crate::peer::{self, PullError};
+use crate::shares::Taken;
 
 /// Copies one process runs at once.
 pub const COPIES_AT_ONCE: usize = 4;
@@ -2442,8 +2443,17 @@ async fn fetch_file(
     }
     let given_way = given_way(app, source, blob).await?;
     // One passing from a space here takes no room.
-    if given_way.is_none() && !takes_file(app, source, blob.size, named).await? {
-        return Ok(Some(Lack::Here(OUT_OF_SPACE)));
+    let mut share = None;
+    if given_way.is_none() {
+        if !app.media.has_room(blob.size).await? {
+            return Ok(Some(Lack::Here(OUT_OF_SPACE)));
+        }
+        if !named {
+            share = take_share(app, source, blob.size).await?;
+            if share.is_none() {
+                return Ok(Some(Lack::Here(OUT_OF_SPACE)));
+            }
+        }
     }
     let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
     let path = source.path(&format!("blobs/{hex}"));
@@ -2478,7 +2488,13 @@ async fn fetch_file(
     };
     let stored = app.media.store_copy(source.id, blob, &bytes, given_way);
     Ok(match stored.await? {
-        CopiedFile::Stored | CopiedFile::NotMissing => None,
+        CopiedFile::Stored => {
+            if let Some(taken) = share {
+                taken.keep();
+            }
+            None
+        }
+        CopiedFile::NotMissing => None,
         CopiedFile::NoRoom => Some(Lack::Here(OUT_OF_SPACE)),
     })
 }
@@ -2560,21 +2576,9 @@ async fn charged_member(app: &App, id: u64) -> Result<Option<PublicKey>, ServerE
     Ok(member.then_some(account))
 }
 
-/// Counts a file of `size` bytes as held by copy `source`, if this server
-/// has room for it now. Once its move names this server (`named`), its old
-/// hub deletes what it has: only the cap holds then.
-async fn takes_file(
-    app: &App,
-    source: &Source,
-    size: u64,
-    named: bool,
-) -> Result<bool, ServerError> {
-    if !app.media.has_room(size).await? {
-        return Ok(false);
-    }
-    if named {
-        return Ok(true);
-    }
+/// Counts `size` more bytes as held in copies from `source`'s server, if
+/// they fit within the share of the media cap those may hold.
+async fn take_share(app: &App, source: &Source, size: u64) -> Result<Option<Taken>, ServerError> {
     let charged = charged_member(app, source.id).await?;
     let from = source.from.to_string();
     app.media.take_copy(&from, charged.as_ref(), size).await

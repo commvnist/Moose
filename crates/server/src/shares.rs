@@ -117,22 +117,47 @@ struct Sums {
     accounts: HashMap<Vec<u8>, Sum>,
 }
 
+/// Bytes counted as a holder's, until they are kept or, dropped, taken
+/// back: what wasn't stored in the end counts against no one.
+pub struct Taken {
+    shares: Arc<Shares>,
+    person: Option<Vec<u8>>,
+    server: Option<String>,
+    account: Option<Vec<u8>>,
+    size: u64,
+    /// When the sums they were counted in were read.
+    read_at: Option<Instant>,
+}
+
+impl Taken {
+    /// They are stored.
+    pub fn keep(mut self) {
+        self.size = 0;
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let mut sums = self.shares.sums.lock().expect("sums lock");
+        // Sums read since hold only what is stored.
+        if self.size > 0 && sums.read_at == self.read_at {
+            sums.change(self, |sum| sum.all = sum.all.saturating_sub(self.size));
+        }
+    }
+}
+
 impl Sums {
-    fn add(&mut self, holder: &Holder<'_>, size: u64) {
-        self.all.add(size, false);
-        match holder {
-            Holder::Person(p, _) => {
-                let key = p.as_bytes().to_vec();
-                self.people.entry(key).or_default().add(size, false);
-            }
-            Holder::Server(s, account) => {
-                let key = (*s).to_owned();
-                self.servers.entry(key).or_default().add(size, false);
-                if let Some(a) = account {
-                    let key = a.as_bytes().to_vec();
-                    self.accounts.entry(key).or_default().add(size, false);
-                }
-            }
+    /// Does `change` to each sum that `taken` counts in.
+    fn change(&mut self, taken: &Taken, change: impl Fn(&mut Sum)) {
+        change(&mut self.all);
+        if let Some(person) = &taken.person {
+            change(self.people.entry(person.clone()).or_default());
+        }
+        if let Some(server) = &taken.server {
+            change(self.servers.entry(server.clone()).or_default());
+        }
+        if let Some(account) = &taken.account {
+            change(self.accounts.entry(account.clone()).or_default());
         }
     }
 
@@ -188,13 +213,33 @@ impl Shares {
     }
 
     /// Counts `size` more bytes outside the community as `holder`'s, if they
-    /// fit beside what is there and within what `holder` may hold of it.
+    /// fit beside what is there and within what `holder` may hold of it:
+    /// from now on, so that of many at once no more are taken than fit.
     pub async fn take(
         self: &Arc<Self>,
         holder: &Holder<'_>,
         size: u64,
-    ) -> Result<Result<(), NoRoom>, ServerError> {
-        self.room(holder, size, true).await
+    ) -> Result<Result<Taken, NoRoom>, ServerError> {
+        self.room(holder, size, |sums| self.count(sums, holder, size))
+            .await
+    }
+
+    fn count(self: &Arc<Self>, sums: &mut Sums, holder: &Holder<'_>, size: u64) -> Taken {
+        let key = |k: &PublicKey| k.as_bytes().to_vec();
+        let (person, server, account) = match holder {
+            Holder::Person(p, _) => (Some(key(p)), None, None),
+            Holder::Server(s, account) => (None, Some((*s).to_owned()), account.map(key)),
+        };
+        let taken = Taken {
+            shares: self.clone(),
+            person,
+            server,
+            account,
+            size,
+            read_at: sums.read_at,
+        };
+        sums.change(&taken, |sum| sum.add(size, false));
+        taken
     }
 
     /// Whether [`Shares::take`] would take `size` more bytes of `holder`'s.
@@ -203,17 +248,17 @@ impl Shares {
         holder: &Holder<'_>,
         size: u64,
     ) -> Result<bool, ServerError> {
-        Ok(self.room(holder, size, false).await?.is_ok())
+        Ok(self.room(holder, size, |_| ()).await?.is_ok())
     }
 
     /// Reads without the `media_usage` row's lock, so uploads never wait for
     /// each other's sums.
-    async fn room(
+    async fn room<T>(
         self: &Arc<Self>,
         holder: &Holder<'_>,
         size: u64,
-        taken: bool,
-    ) -> Result<Result<(), NoRoom>, ServerError> {
+        take: impl Fn(&mut Sums) -> T,
+    ) -> Result<Result<T, NoRoom>, ServerError> {
         // Most uploads stop here: were every file here this holder's, they
         // would still be within their share.
         let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage")
@@ -226,12 +271,10 @@ impl Shares {
             account: used,
         };
         if self.fits(holder, size, used, all_theirs, false).is_ok() {
-            if taken {
-                self.sums.lock().expect("sums lock").add(holder, size);
-            }
-            return Ok(Ok(()));
+            let mut sums = self.sums.lock().expect("sums lock");
+            return Ok(Ok(take(&mut sums)));
         }
-        let mut fits = Err(NoRoom::Full);
+        let mut no = NoRoom::Full;
         let mut held = Held::default();
         // A refusal goes by sums as they are now.
         for to_refuse in [false, true] {
@@ -246,15 +289,12 @@ impl Shares {
             let mut sums = self.sums.lock().expect("sums lock");
             let past = self.was_past(&sums, holder.member());
             held = sums.held(holder, self.first_month());
-            fits = self.fits(holder, size, used, held, past);
-            if fits.is_ok() {
-                if taken {
-                    sums.add(holder, size);
-                }
-                return Ok(Ok(()));
+            match self.fits(holder, size, used, held, past) {
+                Ok(()) => return Ok(Ok(take(&mut sums))),
+                Err(e) => no = e,
             }
         }
-        let full = matches!(fits, Err(NoRoom::Full));
+        let full = matches!(no, NoRoom::Full);
         let whose = if full {
             String::new()
         } else {
@@ -277,7 +317,7 @@ impl Shares {
                 );
             }
         }
-        Ok(fits)
+        Ok(Err(no))
     }
 
     /// What of the cap files outside the community may fill: a member's, or

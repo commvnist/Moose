@@ -135,6 +135,35 @@ async fn an_account_takes_a_share_of_the_file_space_and_never_the_community_s() 
 }
 
 #[tokio::test]
+async fn uploads_that_are_refused_count_against_no_share() {
+    let (server, _, _community) = founded_with(|c| c.media_max_gb = 1).await;
+    // With files from elsewhere, so that shares are judged by who holds what.
+    sqlx::raw_sql(
+        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                            read_hash, complete, created_at)
+         VALUES (decode(repeat('07', 16), 'hex'), 7, 1, '\\x02', 100000000, '\\x00', 0,
+                 decode(repeat('00', 32), 'hex'), true, extract(epoch FROM now())::bigint);
+         UPDATE media_usage SET bytes = 100000000",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let person = Person::new();
+    let (mut client, chat) = own_conversation(&server, &person, "person").await;
+    for _ in 0..comvoip_server::media::MAX_UNATTACHED {
+        create_upload(&mut client, upload(chat, 1_000))
+            .await
+            .unwrap();
+    }
+    // Of the 462 MB left, with one such upload they would hold their share.
+    server.app.media.shares.read(Duration::ZERO).await.unwrap();
+    for _ in 0..3 {
+        let e = create_upload(&mut client, upload(chat, 60_000_000)).await;
+        assert_eq!(code(&e.unwrap_err()), ErrorCode::RateLimited);
+    }
+}
+
+#[tokio::test]
 async fn copies_from_one_server_leave_room_for_another_s() {
     let server = TestServer::start_configured(fresh_database().await, |c| {
         c.media_max_gb = 1;
