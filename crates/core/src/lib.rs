@@ -26,3 +26,4 @@ pub mod qr;
 pub mod report;
 mod sealed_box;
 pub mod tokens;
+pub mod wait;

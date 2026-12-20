@@ -22,6 +22,7 @@ use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::random_bytes;
 use crate::spaces::Lookup;
 use comvoip_core::keys::PublicKey;
+use comvoip_core::wait;
 
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
 /// clients accept by default, which holds a commit with its welcome.
@@ -846,7 +847,7 @@ async fn run(
     if let Err(wait) = app.sign_ins.spend(ip, now) {
         let e = ApiError::new(
             ErrorCode::RateLimited,
-            format!("Slow down. Try again in {wait} seconds."),
+            format!("Slow down. Try again {}.", wait::after(wait)),
         );
         let _ = tx.send(COMMUNITY.error(request_id, &e, "auth rate")).await;
         let _ = tx
@@ -970,7 +971,7 @@ async fn run(
                 // Every frame counts against the allowance, whatever space
                 // it names or whether that space exists.
                 if let Err(wait) = limit.take(Instant::now()) {
-                    let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again in {wait} seconds."));
+                    let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again {}.", wait::after(wait)));
                     tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
                     continue;
                 }

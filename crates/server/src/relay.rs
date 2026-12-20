@@ -821,7 +821,7 @@ impl Relays {
         }
         .encode_to_vec();
         let slow_down = |cause: &str| {
-            let e = ApiError::new(ErrorCode::RateLimited, "Slow down. Try again in 1 seconds.");
+            let e = ApiError::new(ErrorCode::RateLimited, "Slow down. Try again in a moment.");
             Some(to.error(id, &e, cause))
         };
         let room = &self.app.relay_room;

@@ -114,6 +114,9 @@ doesn't exist.
   was closed.
 - **A copy of a conversation no longer waits for another server that is
   slow.** Copies from servers that answer go on meanwhile.
+- **When a server can't do something, the app says what to do next.** In a
+  few places it showed only a number, such as "The server answered 429",
+  and waits were given in seconds even where they took hours.
 
 ### Security
 
@@ -127,8 +130,8 @@ doesn't exist.
     server's space for files. Delete some files you sent on it, or ask its
     owner for more room." Part of the space is kept for the community's
     channels, so a file refused in a conversation with "This server is out
-    of space for files." may still be taken in a channel. Messages go on
-    in both cases.
+    of space for files. Ask its owner for more room." may still be taken
+    in a channel. Messages go on in both cases.
   - **Many files at once.** You can start 1 GB of uploads an hour, as
     before, and less when the space is nearly full. The app says when to
     try again.
@@ -138,7 +141,7 @@ doesn't exist.
     the connection and try again."
   - **A very busy network.** One network may have 2,000 requests under way
     on a server. Past that nobody new is turned away. The slowest request
-    ends instead, mostly with "The server is busy. Try again in a
+    ends instead, with "The server is busy. Try again in a
     moment.", and can be tried again at once.
   - **Making an account without an invite,** where a server allows it,
     works three times an hour from one home network. After that the app

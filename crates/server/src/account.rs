@@ -22,6 +22,7 @@ use comvoip_core::address;
 use comvoip_core::community::{Hash, invite_code_hash};
 use comvoip_core::identity::{self, IdentityError, KnownIdentity};
 use comvoip_core::keys::PublicKey;
+use comvoip_core::wait;
 use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
 use opaque_ke::{
@@ -189,7 +190,7 @@ impl Failure {
             ..Self::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 ErrorCode::RateLimited,
-                &format!("Slow down. Try again in {wait} seconds."),
+                &format!("Slow down. Try again {}.", wait::after(wait)),
             )
         }
     }

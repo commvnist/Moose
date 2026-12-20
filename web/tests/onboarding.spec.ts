@@ -868,7 +868,7 @@ test.describe.serial("a community from its setup link", () => {
     await box.press("Enter");
     await expect(owner.getByRole("button", { name: "Sending after upload…" })).toBeDisabled();
     fail();
-    await expect(owner.getByText(/^broken\.bin: The upload failed/)).toBeVisible({ timeout: 30_000 });
+    await expect(owner.getByText(/^broken\.bin: The server can't be reached/)).toBeVisible({ timeout: 30_000 });
     await expect(chips).toHaveCount(0);
     await expect(box).toHaveValue("with the broken file");
     await expect(owner.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
@@ -1520,7 +1520,7 @@ test.describe.serial("a community from its setup link", () => {
     // and the app says so instead of failing quietly.
     sql(`UPDATE account_sessions SET expires_at = now() - interval '1 day' WHERE name = 'ada'`);
     await owner.reload();
-    await expect(owner.getByRole("status").filter({ hasText: "can't be saved to your account" })).toBeVisible({
+    await expect(owner.getByRole("status").filter({ hasText: "You're signed out on this device. Sign in again" })).toBeVisible({
       timeout: 30_000,
     });
   });

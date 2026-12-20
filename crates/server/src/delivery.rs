@@ -20,6 +20,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
+use comvoip_core::wait;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 use std::sync::Arc;
@@ -1064,7 +1065,7 @@ impl Delivery {
                 }
                 ApiError::new(
                     ErrorCode::RateLimited,
-                    format!("Slow down. Try again in {wait} seconds."),
+                    format!("Slow down. Try again {}.", wait::after(wait)),
                 )
                 .into()
             })
@@ -1076,7 +1077,10 @@ impl Delivery {
             .map_err(|wait| {
                 ApiError::new(
                     ErrorCode::RateLimited,
-                    format!("That's a lot to store at once. Try again in {wait} seconds."),
+                    format!(
+                        "That's a lot to store at once. Try again {}.",
+                        wait::after(wait)
+                    ),
                 )
                 .into()
             })
@@ -1246,7 +1250,10 @@ impl Delivery {
             {
                 return Err(ApiError::new(
                     ErrorCode::RateLimited,
-                    format!("This bot is sending too fast. Try again in {wait} seconds."),
+                    format!(
+                        "This bot is sending too fast. Try again {}.",
+                        wait::after(wait)
+                    ),
                 )
                 .into());
             }
@@ -1827,7 +1834,10 @@ async fn slow_mode(
     if wait > 0 {
         return Err(ApiError::new(
             ErrorCode::RateLimited,
-            format!("Slow mode is on here. You can send again in {wait} seconds."),
+            format!(
+                "Slow mode is on here. You can send again {}.",
+                wait::after(wait)
+            ),
         )
         .into());
     }

@@ -8,6 +8,7 @@
 mod common;
 
 use common::*;
+use comvoip_core::wait;
 
 // -- Tests ----------------------------------------------------------------
 
@@ -1112,7 +1113,7 @@ async fn devices_behind_one_address_sign_in_together() {
             assert_eq!(close.code, CloseCode::Again);
             let wait: u64 = close.reason.split(' ').next().unwrap().parse().unwrap();
             assert!(
-                refused.message.contains(&format!("in {wait} seconds")),
+                refused.message.contains(&wait::after(wait)),
                 "{:?} against {:?}",
                 close.reason,
                 refused.message

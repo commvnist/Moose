@@ -2,6 +2,7 @@
 // chunk, uploading the sealed bytes with progress, and opening a fetched
 // file. The sealing itself is the shared core's (attachment_* in wasm).
 
+import { refusalIn } from "./refusal";
 import { attachment_chunk, attachment_open_chunk, attachment_seal_chunk } from "./wasm/comvoip_wasm.js";
 
 export const UNOPENABLE = "This file couldn't be opened.";
@@ -50,15 +51,7 @@ export function cutToSize(opened: Blob, size: number, type: string): Blob {
 
 /// What an upload's answer means to the person sending.
 export function uploadFailure(status: number, body: string): string {
-  try {
-    const message = (JSON.parse(body) as { message?: unknown }).message;
-    if (typeof message === "string" && message) return message;
-  } catch {
-    // Not JSON: fall through.
-  }
-  if (status === 507) return "This server is out of space for files.";
-  if (status === 401) return "The upload's permission lapsed. Attach the file again.";
-  return `The upload failed (the server answered ${status}). Attach the file again.`;
+  return refusalIn(body, "The server", status, "Attach the file again in a moment.");
 }
 
 export interface Put {

@@ -15,6 +15,7 @@ use comvoip_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id
 use comvoip_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
 use comvoip_core::identity::KnownIdentity;
 use comvoip_core::keys::PublicKey;
+use comvoip_core::wait;
 use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use sha2::{Digest, Sha256};
@@ -2368,17 +2369,19 @@ impl CommunityService {
         Some(if wait <= lasts {
             ApiError::new(
                 ErrorCode::RateLimited,
-                format!("Slow down. Try again in {wait} seconds."),
+                format!("Slow down. Try again {}.", wait::after(wait)),
             )
         } else {
-            let minutes = wait.div_ceil(60);
             let whose = match who {
                 Whose::Person(_) => "You've",
                 Whose::Newcomers | Whose::Members => "Members have",
             };
             ApiError::new(
                 ErrorCode::EntryRefused,
-                format!("{whose} made many changes here lately. Try again in {minutes} minutes."),
+                format!(
+                    "{whose} made many changes here lately. Try again {}.",
+                    wait::after(wait)
+                ),
             )
         })
     }

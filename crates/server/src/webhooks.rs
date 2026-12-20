@@ -14,6 +14,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
+use comvoip_core::wait;
 use comvoip_proto::v1 as pb;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -67,7 +68,7 @@ fn not_found() -> Response {
 fn limited(wait: u64) -> Response {
     let mut response = status(
         StatusCode::TOO_MANY_REQUESTS,
-        &format!("Slow down. Try again in {wait} seconds."),
+        &format!("Slow down. Try again {}.", wait::after(wait)),
     );
     if let Ok(value) = HeaderValue::from_str(&wait.max(1).to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, value);

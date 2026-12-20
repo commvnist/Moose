@@ -151,6 +151,7 @@ import {
   type VerifiedEntry,
 } from "./store";
 import { passwordProblem } from "./password";
+import { noAnswer, refusalOf } from "./refusal";
 
 const RECOVERY_KEPT_MS = 7 * 24 * 3600 * 1000;
 const ready = init({ module_or_path: wasmUrl });
@@ -222,7 +223,7 @@ async function api<T>(
   if (!response.ok) {
     const error = parsed as { code?: string; message?: string; moved_to?: { domain: string; space: number } } | null;
     throw new Problem(
-      error?.message ?? `The server answered ${response.status}.`,
+      error?.message ?? noAnswer("The server", response.status),
       error?.code,
       response.status,
       error?.moved_to,
@@ -1320,7 +1321,7 @@ async function redeemTicket(where: string, event: { channel: number; via: string
   }
   if (!response.ok) {
     const refusal = (await response.json().catch(() => null)) as { code?: string; message?: string } | null;
-    const message = refusal?.message ?? `${event.via} answered ${response.status}.`;
+    const message = refusal?.message ?? noAnswer(event.via, response.status);
     if (refusal?.code === "TICKET_NOT_SERVED" || refusal?.code === "UNAVAILABLE") return again(message);
     return end(message);
   }
@@ -3118,7 +3119,7 @@ async function fetchFile(where: string, channel: number, message: number, index:
     throw new Problem("Can't reach the server. Check your connection and try again.");
   }
   if (response.status === 404) throw new Problem("This file is no longer available.");
-  if (!response.ok) throw new Problem(`The server answered ${response.status}.`);
+  if (!response.ok) throw new Problem(await refusalOf(response, "The server"));
   let sealed: Uint8Array;
   try {
     sealed = await readSealed(response, expected);
@@ -4127,7 +4128,7 @@ async function lookUp(
     throw new Problem(`${domain} can't be reached right now. Check the address, or try again later.`, "UNREACHABLE");
   }
   if (response.status === 404) throw new Problem(`No one has the address ${text}.`);
-  if (!response.ok) throw new Problem(`${domain} answered ${response.status}. Try again later.`);
+  if (!response.ok) throw new Problem(await refusalOf(response, domain));
   const found = JSON.parse(identity_of(new Uint8Array(await response.arrayBuffer()))) as {
     identity: string;
     hex: string;
@@ -4194,8 +4195,7 @@ async function allow(identity: string, friend: boolean) {
 /// Throws what the server said when it didn't take a change.
 async function refusal(response: Response) {
   if (response.ok) return;
-  const error = (await response.json().catch(() => null)) as { message?: string } | null;
-  throw new Problem(error?.message ?? `Your server answered ${response.status}. Try again in a moment.`);
+  throw new Problem(await refusalOf(response, "Your server"));
 }
 
 /// Stops `identity` sending this account answers and invites; refused
@@ -5781,7 +5781,7 @@ async function deliver(item: Saved["outbox"][number]): Promise<"delivered" | "re
   ) {
     return "retry";
   }
-  return { refused: error?.message ?? `the server answered ${response.status}.` };
+  return { refused: error?.message ?? noAnswer(domain, response.status) };
 }
 
 // -- The shared server list ---------------------------------------------------
@@ -5792,7 +5792,7 @@ let syncing: Promise<void> = Promise.resolve();
 /// device sign-in) gives a new one.
 let listWarning: string | null = null;
 const LIST_UNSAVED =
-  "Your server list can't be saved to your account from this device right now, so your other devices won't see changes to it.";
+  "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
 
 /// Merges this device's server list with the vault's, saves the merge to
 /// both, and starts or stops servers another device added or left. Runs
@@ -6502,7 +6502,7 @@ async function storeDocument(token: string, document: string, again: (current: s
     if (put.ok) return document;
     const answer = (await put.json().catch(() => null)) as { current?: string; message?: string } | null;
     if (put.status !== 409 || !answer?.current || attempt >= 3) {
-      throw new Problem(answer?.message ?? `Your server answered ${put.status}. Try again.`);
+      throw new Problem(answer?.message ?? noAnswer("Your server", put.status));
     }
     const next = again(answer.current);
     if (next === null) return answer.current;
@@ -6555,7 +6555,7 @@ async function relayPut(link: Linking, slot: number, data: string) {
     throw new Problem("Can't reach your server. Check your connection and try again.");
   }
   if (response.status === 404 || response.status === 409) throw new Problem(LINK_GONE, LINK_GONE_CODE);
-  if (!response.ok) throw new Problem(`Your server answered ${response.status}. Start again on the new device.`);
+  if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
 }
 
 /// Waits for relay message `slot`, asking again each time the relay's
@@ -6572,7 +6572,7 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
     linkEnded(link);
     if (response.status === 204) continue;
     if (response.status === 404) throw new Problem(LINK_GONE);
-    if (!response.ok) throw new Problem(`Your server answered ${response.status}. Start again on the new device.`);
+    if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
     return ((await response.json()) as { data: string }).data;
   }
 }
@@ -6638,7 +6638,7 @@ async function linkFinish(): Promise<{ address: string }> {
   // `name` could be any text, made to look like the person's.
   const me = await authed(account.token, "GET", "/v1/account/me");
   if (me.status === 401) throw new Problem(LINK_GONE);
-  if (!me.ok) throw new Problem(`Your server answered ${me.status}. Start again on the new device.`);
+  if (!me.ok) throw new Problem(noAnswer("Your server", me.status, "Start again on the new device."));
   account.name = ((await me.json()) as { name: string }).name;
   const device = await pendingDevice();
   if (device.linked) signOut(device.linked.token);
@@ -6673,7 +6673,7 @@ async function linkUse(inviteCode?: string) {
     }
     throw new Problem("That sign-in has ended. Show a new link and link this device again.", "LINK_ENDED");
   }
-  if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try again.`);
+  if (!listed.ok) throw new Problem(await refusalOf(listed, "Your server"));
   const items = ((await listed.json()) as { items: { item: string; ciphertext: string }[] }).items;
   await signInWith({ token: account.token, name: account.name }, device, account.vaultKey, items, inviteCode);
 }
@@ -6877,7 +6877,7 @@ async function signInWith(
 /// The account's vault items, read with a new session.
 async function vaultItems(token: string): Promise<{ item: string; ciphertext: string }[]> {
   const listed = await authed(token, "GET", "/v1/account/vault");
-  if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try signing in again.`);
+  if (!listed.ok) throw new Problem(await refusalOf(listed, "Your server", "Try signing in again in a moment."));
   return ((await listed.json()) as { items: { item: string; ciphertext: string }[] }).items;
 }
 
@@ -7245,7 +7245,7 @@ async function ownProfileKey(make: boolean): Promise<string | null> {
   const vaultKey = saved.vaultKey;
   type Item = { item: string; ciphertext: string; version: number };
   const listed = await account("GET", "/v1/account/vault");
-  if (!listed.ok) throw new Problem(`Your server answered ${listed.status}. Try again.`);
+  if (!listed.ok) throw new Problem(await refusalOf(listed, "Your server"));
   let current = ((await listed.json()) as { items: Item[] }).items.find((i) => i.item === "profile") ?? null;
   const open = (item: Item) =>
     (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "profile", item.ciphertext))) as { key: string }).key;
@@ -7262,7 +7262,7 @@ async function ownProfileKey(make: boolean): Promise<string | null> {
       // Another device made one first: use that.
       current = ((await put.json()) as { current: Item | null }).current;
     } else {
-      throw new Problem(`Your server answered ${put.status}. Try again.`);
+      throw new Problem(await refusalOf(put, "Your server"));
     }
   }
   if (current) setProfileKey(open(current));
@@ -7339,7 +7339,7 @@ async function storeProfile(profile: Profile) {
   if (!key || !saved?.token) throw new Problem("Sign in again on this device to change your profile.");
   const address = info(keysOf(saved).document).address;
   const response = await authed(saved.token, "PUT", "/v1/account/profile", sealProfile(key, address, profile));
-  if (!response.ok) throw new Problem(`Your server answered ${response.status}. Try again.`);
+  if (!response.ok) throw new Problem(await refusalOf(response, "Your server"));
   profiles.set(address, { at: Date.now(), profile });
   pushProfiles();
 }
@@ -8343,7 +8343,7 @@ async function serve(request: Request): Promise<unknown> {
       const current = await account("GET", "/v1/account/settings");
       const settings = current.ok ? ((await current.json()) as Record<string, unknown>) : {};
       const response = await account("PUT", "/v1/account/settings", { ...settings, dms_at_home: request.dmsAtHome });
-      if (!response.ok) throw new Problem(`Your server answered ${response.status}.`);
+      if (!response.ok) throw new Problem(await refusalOf(response, "Your server"));
       saved.dmsAtHome = request.dmsAtHome;
       await persist();
       push();

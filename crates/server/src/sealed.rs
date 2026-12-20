@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use comvoip_core::keys::PublicKey;
 use comvoip_core::permissions::Permissions;
 use comvoip_core::tokens::{self as token, Class, Token, TokenKey};
+use comvoip_core::wait;
 use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest, Sha256};
@@ -387,7 +388,7 @@ pub async fn post(
             0,
             &ApiError::new(
                 ErrorCode::RateLimited,
-                format!("Slow down. Try again in {wait} seconds."),
+                format!("Slow down. Try again {}.", wait::after(wait)),
             ),
             "sealed requests",
         ));
