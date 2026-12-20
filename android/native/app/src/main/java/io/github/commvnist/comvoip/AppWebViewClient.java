@@ -35,7 +35,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     private static final Map<String, String> HEADERS = Map.of(
         "Content-Security-Policy",
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; "
-            + "connect-src 'self' wss: https:; img-src 'self' data: blob:; style-src 'self'; "
+            + "connect-src 'self' wss: https:; img-src 'self' data: blob:; media-src blob:; style-src 'self'; "
             + "font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         "X-Content-Type-Options", "nosniff",
         "Referrer-Policy", "no-referrer",

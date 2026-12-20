@@ -6,6 +6,7 @@ import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import type { Fake } from "./fake/client";
+import { shippedPolicy } from "./fake/policy";
 
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
@@ -20,7 +21,7 @@ test.beforeAll(async () => {
     configFile: false,
     logLevel: "error",
     cacheDir: path("../node_modules/.vite-log"),
-    server: { host: "127.0.0.1", port: 0, hmr: false },
+    server: { host: "127.0.0.1", port: 0, hmr: false, headers: { "content-security-policy": shippedPolicy() } },
     plugins: [
       {
         name: "stand-in",
@@ -282,7 +283,14 @@ test("a message sent as a file is chosen for it goes with the file", async ({ pa
   await expect(field).toHaveValue("");
 });
 
-test("a draft is stored about once a second while it is typed, and erased as it is sent", async ({ page }) => {
+test("a sound plays in place", async ({ page }) => {
+  await open(page, "n=24");
+  const row = page.locator("[data-message]", { hasText: "voice-22.mp3" });
+  await row.getByRole("button", { name: "Play", exact: true }).click();
+  await expect.poll(() => row.locator("audio").evaluate((a: HTMLAudioElement) => a.readyState)).toBeGreaterThan(1);
+});
+
+test("a draft is stored about once a second while it is typed, and goes with the message sent", async ({ page }) => {
   await open(page);
   const field = page.getByRole("textbox", { name: "Message #general" });
   await field.pressSequentially("a thought that takes some three seconds to write", { delay: 60 });
