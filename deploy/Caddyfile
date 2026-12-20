@@ -134,7 +134,7 @@
 				</style>
 				<h1>Back in a moment</h1>
 				<p>This server is starting, or being updated. Nothing is lost. The page opens by itself once it's ready.</p>
-				<p><small>Is this your server, and has this taken more than 2 minutes? Run <code>sudo moose doctor</code> on its machine.</small></p>
+				<p><small>Is this your server, and has this taken more than 2 minutes? Run <code>sudo /opt/comvoip/moose doctor</code> on its machine.</small></p>
 				</html>
 				HTML 503
 		}

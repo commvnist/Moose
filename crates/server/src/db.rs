@@ -135,7 +135,7 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
             } else {
                 tracing::warn!(
                     "whoever put this database in place has to say whether anything written \
-                     since is missing from it: run `sudo moose doctor`"
+                     since is missing from it: run `sudo /opt/comvoip/moose doctor`"
                 );
             }
         }

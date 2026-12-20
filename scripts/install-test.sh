@@ -182,6 +182,21 @@ cat "$WORK/env" > "$WORK/stack/.env"
 sed -i 's/^COMVOIP_PUBLIC_IP=.*/COMVOIP_PUBLIC_IP=198.51.100.7/' "$WORK/stack/.env"
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/out5" 2>&1 || { cat "$WORK/out5"; exit 1; }
 check "update reports the server" "grep -q 'Updated' '$WORK/out5'"
+
+# Another program called moose stays as it is, and people are told what to
+# type instead. Once it is gone, the command takes its name.
+if grep -qs "$WORK/" /usr/local/bin/moose; then
+    printf '%s\n' '#!/bin/sh' "echo another program, for $WORK/" > /usr/local/bin/moose
+fi
+cp /usr/local/bin/moose "$WORK/theirs"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/outm" 2>&1 || { cat "$WORK/outm"; exit 1; }
+check "another program called moose is left alone" "cmp -s /usr/local/bin/moose '$WORK/theirs'"
+check "the server's own command is named instead" "grep -q 'use: sudo $WORK/stack/moose\$' '$WORK/outm' && '$WORK/stack/moose' help | grep -q 'sudo $WORK/stack/moose doctor'"
+if grep -q "$WORK/" "$WORK/theirs"; then
+    rm /usr/local/bin/moose
+    COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" --update > "$WORK/outm" 2>&1 || { cat "$WORK/outm"; exit 1; }
+    check "the command is moose where the name is free" "moose help | grep -q 'sudo moose doctor'"
+fi
 check "healthz after update" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "update keeps the last line of .env" "grep -qx 'POSTGRES_PASSWORD=$pw' '$WORK/stack/.env' && grep -qx 'COMVOIP_TLS=internal' '$WORK/stack/.env'"
 check "update adds livekit keys a server installed before calls lacks" "grep -q '^LIVEKIT_API_SECRET=' '$WORK/stack/.env'"
@@ -303,7 +318,7 @@ kept="$(newest)"
 sleep 1
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup")" --yes > "$WORK/outb3b" 2>&1 || { cat "$WORK/outb3b"; exit 1; }
 check "the same backup put back twice doesn't number messages alike" "[ \"\$(query 'SELECT last_value FROM messages_id_seq')\" -gt '$first' ]"
-check "a restore keeps what there was" "grep -q 'To take this restore back: sudo moose restore $(basename "$kept")' '$WORK/outb3' && [ '$kept' != '$backup' ]"
+check "a restore keeps what there was" "grep -q 'To take this restore back: sudo .*moose restore $(basename "$kept")' '$WORK/outb3' && [ '$kept' != '$backup' ]"
 check "healthz after a restore" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
 # The server set up again from a backup, as on a new machine.

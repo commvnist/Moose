@@ -91,6 +91,10 @@ A server installed with 0.6.2 or earlier gets the command `moose` on its
 second update. Until then, `sudo sh /opt/comvoip/install.sh --update` does
 the same.
 
+Another program is called `moose` too. If the machine has it, the installer
+leaves it alone and says so: use `sudo /opt/comvoip/moose` then wherever this
+guide says `sudo moose`.
+
 Some settings people look for (all are [below](#every-setting)):
 
 - **Let anyone sign up:** `sudo moose set COMVOIP_OPEN_SIGNUP=yes`. By

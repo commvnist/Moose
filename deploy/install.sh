@@ -44,6 +44,14 @@ NEXT="$DIR/next"
 GOOD="$DIR/good"
 LOG="$DIR/last.log"
 COMMAND=/usr/local/bin/moose
+# The same command, there on every server.
+OWN_COMMAND="$DIR/moose"
+# What to type after sudo. Another program is called moose too.
+MOOSE=moose
+# What runs the nightly backup, by systemd or else cron.
+TIMER=/etc/systemd/system/moose-backup.timer
+TIMED=/etc/systemd/system/moose-backup.service
+CRON=/etc/cron.d/moose-backup
 # The files the server runs from, besides .env.
 STACK="compose.yaml Caddyfile livekit.yaml"
 # What this script needs besides: itself, and what a restore runs.
@@ -241,7 +249,7 @@ ensure_env() { # ensure_env <domain> <file>
             [ -z "$ip" ] || printf 'COMVOIP_PUBLIC_IP=%s\n' "$ip"
         } > "$env.new"
         grep -q '^# Settings' "$env.new" || {
-            printf '\n# Settings. Change one with: sudo moose set NAME=value\n'
+            printf '\n# Settings. Change one with: sudo %s set NAME=value\n' "$MOOSE"
             settings_list | while IFS='|' read -r name value what; do
                 ! grep -q "^$name=" "$env.new" || continue
                 printf '# %s\n#%s=%s\n' "$what" "$name" "$value"
@@ -630,7 +638,7 @@ go_back() { # go_back <domain>
     local want
     # There until all is back, so the next command goes on if this is cut off.
     [ -f "$DIR/.changing" ] || date -u +%FT%TZ > "$DIR/.changing"
-    swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo moose start. Why: $(last_line < "$LOG")"
+    swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo $MOOSE start. Why: $(last_line < "$LOG")"
     good_files
     # Its image's name may mean the new version by now.
     want="$(image_name compose)"
@@ -932,16 +940,36 @@ missing_from_backup() { # missing_from_backup <table> <column>
 
 # ---- Commands ----
 
-# The command `moose`, unless that name is another program's.
+# The command `moose`, in the server's folder, and in the path unless
+# another program has that name.
 add_command() {
-    if [ -e "$COMMAND" ] && ! grep -q "$DIR/install.sh" "$COMMAND" 2>/dev/null; then return 0; fi
-    mkdir -p "$(dirname "$COMMAND")"
-    cat > "$COMMAND.new" <<EOF
+    cat > "$OWN_COMMAND.new" <<EOF
 #!/bin/sh
 # Runs the script that installed this server, so there is one to keep.
-COMVOIP_DIR='$DIR' exec sh '$DIR/install.sh' "\$@"
+$(command_line)
 EOF
-    chmod 755 "$COMMAND.new" && mv "$COMMAND.new" "$COMMAND"
+    chmod 755 "$OWN_COMMAND.new" && mv -f "$OWN_COMMAND.new" "$OWN_COMMAND"
+    name_command
+    if [ "$MOOSE" != moose ]; then
+        say "Another program on this machine is called moose. To look after the server, use: sudo $MOOSE"
+        return 0
+    fi
+    mkdir -p "$(dirname "$COMMAND")"
+    cp -p "$OWN_COMMAND" "$COMMAND.new.$$" && mv -f "$COMMAND.new.$$" "$COMMAND"
+}
+
+command_line() { printf '%s\n' "COMVOIP_DIR='$DIR' exec sh '$DIR/install.sh' \"\$@\""; }
+
+is_our_command() { [ -f "$1" ] && grep -qxF "$(command_line)" "$1"; }
+
+# Sets MOOSE to what runs this server's command, and not another program.
+name_command() {
+    local at
+    MOOSE=moose
+    at="$(command -v moose)" || at=""
+    for at in "$at" "$COMMAND"; do
+        { [ ! -e "$at" ] && [ ! -L "$at" ]; } || is_our_command "$at" || MOOSE="$OWN_COMMAND"
+    done
 }
 
 # Another server here, or the data of one whose .env is gone, shares this
@@ -997,7 +1025,7 @@ running_domain() {
 keep_domain() { # keep_domain <the domain .env names>
     local runs
     runs="$(running_domain)"
-    [ -z "$runs" ] || [ "$runs" = "$1" ] || fail "This server is $runs, and its name can't change: members' accounts and invite links carry it. Put COMVOIP_DOMAIN=$runs back in $DIR/.env and keep that name pointing here. (A server no one has set up yet can start over: sudo moose uninstall --delete-data, then install.) $SAFE"
+    [ -z "$runs" ] || [ "$runs" = "$1" ] || fail "This server is $runs, and its name can't change: members' accounts and invite links carry it. Put COMVOIP_DOMAIN=$runs back in $DIR/.env and keep that name pointing here. (A server no one has set up yet can start over: sudo $MOOSE uninstall --delete-data, then install.) $SAFE"
 }
 
 read_tls() { TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS)}"; TLS="${TLS:-public}"; }
@@ -1087,7 +1115,7 @@ show_claim_link() { # show_claim_link <domain>
         *) fail "The server runs but couldn't make a setup link. $(last_line < "$LOG")" ;;
     esac
     say ""
-    say "To look after it: sudo moose doctor | update | backup | restore | set | logs"
+    say "To look after it: sudo $MOOSE doctor | update | backup | restore | set | logs"
 }
 
 # Copies what the server runs from now into next/, to be changed there.
@@ -1137,7 +1165,7 @@ apply_next() { # apply_next <domain> <what to call the change: The update, say>
     doing "Starting the server"
     ! switch "$1" "$before" || return 0
     good="$(cat "$GOOD/version")"
-    [ -z "${ROLLBACK:-}" ] || WHY="$WHY If that version can't use the database as it is now, you can put back its own, which loses everything since $(backup_time "$DIR/backups/$ROLLBACK"): sudo moose rollback $ROLLBACK --with-data"
+    [ -z "${ROLLBACK:-}" ] || WHY="$WHY If that version can't use the database as it is now, you can put back its own, which loses everything since $(backup_time "$DIR/backups/$ROLLBACK"): sudo $MOOSE rollback $ROLLBACK --with-data"
     [ "$BACK" = yes ] || fail "$2 didn't work, and $good doesn't start again either, so the server is DOWN. Messages and files are untouched.${BACKUP:+ The database from before is in $DIR/backups/$BACKUP.} Why: $WHY. Now: $(why_not)"
     fail "$2 didn't work, so your server is back on $good and runs. Nothing was lost.${OWN_EDITS:+ What you had changed in .env is in $DIR/.env.failed; .env is as it last worked.} Why: $WHY"
 }
@@ -1184,7 +1212,7 @@ update() { # update [--newest]
     was="$(cat "$GOOD/version" 2>/dev/null || :)"
     new="$(version_of "$(image_name compose_next)")"
     if is_held; then
-        warn "Held at $was since the rollback on $(sed -n 1p "$DIR/.held"), so no newer version was fetched. To follow new versions again: sudo moose update --newest"
+        warn "Held at $was since the rollback on $(sed -n 1p "$DIR/.held"), so no newer version was fetched. To follow new versions again: sudo $MOOSE update --newest"
     else
         ok "Newest version: $new"
     fi
@@ -1208,7 +1236,7 @@ update() { # update [--newest]
     back_up_nightly
     say ""
     say "$done_text"
-    [ "$was" = "$new" ] || say "If something is wrong with it, go back with: sudo moose rollback"
+    [ "$was" = "$new" ] || say "If something is wrong with it, go back with: sudo $MOOSE rollback"
 }
 
 # Fills next/ with the version a backup holds. Sets to to its name.
@@ -1267,7 +1295,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes]
     say_https "$domain"
     [ -z "$with_data" ] || say_restored "$DIR/backups/$from"
     say ""
-    say "Your server runs $TO again, and stays on it until you run: sudo moose update --newest"
+    say "Your server runs $TO again, and stays on it until you run: sudo $MOOSE update --newest"
 }
 
 no_such_backup() {
@@ -1289,13 +1317,12 @@ back_up() { # back_up [--nightly]
 }
 
 # Has `backup` run each night, by systemd or else cron. One that was
-# turned off stays off.
+# turned off stays off, and another program's of the same name is left alone.
 back_up_nightly() {
-    local units
-    units=/etc/systemd/system
     if [ -d /run/systemd/system ]; then
-        [ ! -e "$units/moose-backup.timer" ] || return 0
-        cat > "$units/moose-backup.service" <<EOF
+        ! is_our_nightly "$TIMER" || return 0
+        if [ ! -e "$TIMER" ] && { [ ! -e "$TIMED" ] || is_our_nightly "$TIMED"; }; then
+            cat > "$TIMED" <<EOF
 [Unit]
 Description=Back up the server in $DIR
 After=docker.service
@@ -1305,7 +1332,7 @@ Type=oneshot
 Environment=COMVOIP_DIR=$DIR
 ExecStart=/bin/sh $DIR/install.sh backup --nightly
 EOF
-        cat > "$units/moose-backup.timer" <<EOF
+            cat > "$TIMER" <<EOF
 [Unit]
 Description=Back up the server in $DIR each night
 
@@ -1317,24 +1344,34 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-        if systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable --now moose-backup.timer >> "$LOG" 2>&1; then
+            if systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable --now moose-backup.timer >> "$LOG" 2>&1; then
+                ok "It is backed up each night, to $DIR/backups"
+                return
+            fi
+            rm -f "$TIMER" "$TIMED"
+        fi
+    elif [ -d /etc/cron.d ]; then
+        ! is_our_nightly "$CRON" || return 0
+        if [ ! -e "$CRON" ]; then
+            printf '%s\n' "# Backs up the server each night. Empty this file to turn that off." \
+                "30 3 * * * root COMVOIP_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1" > "$CRON"
             ok "It is backed up each night, to $DIR/backups"
             return
         fi
-        rm -f "$units/moose-backup.timer" "$units/moose-backup.service"
-    elif [ -d /etc/cron.d ]; then
-        [ ! -e /etc/cron.d/moose-backup ] || return 0
-        printf '%s\n' "# Backs up the server each night. Empty this file to turn that off." \
-            "30 3 * * * root COMVOIP_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1" > /etc/cron.d/moose-backup
-        ok "It is backed up each night, to $DIR/backups"
-        return
     fi
-    warn "Nightly backups couldn't be set up here. Have 'moose backup' run each night yourself."
+    warn "Nightly backups couldn't be set up here. Have 'sudo $MOOSE backup' run each night yourself."
 }
 
 no_more_nightly() {
-    if [ -e /etc/systemd/system/moose-backup.timer ]; then systemctl disable --now moose-backup.timer >> "$LOG" 2>&1 || :; fi
-    rm -f /etc/systemd/system/moose-backup.timer /etc/systemd/system/moose-backup.service /etc/cron.d/moose-backup
+    local f
+    if is_our_nightly "$TIMER"; then systemctl disable --now moose-backup.timer >> "$LOG" 2>&1 || :; fi
+    for f in "$TIMER" "$TIMED" "$CRON"; do ! is_our_nightly "$f" || rm -f "$f"; done
+}
+
+# This server's, or emptied to turn it off.
+is_our_nightly() {
+    [ -f "$1" ] || return 1
+    [ ! -s "$1" ] || grep -qF -e "$DIR/install.sh backup --nightly" -e "Back up the server in $DIR each night" "$1"
 }
 
 # Puts a backup's messages, accounts and files back, on the version that
@@ -1349,7 +1386,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
     begin
     if [ "$which" = latest ]; then
         which="$(backups | tail -n 1)"
-        [ -n "$which" ] || fail "There's no backup in $DIR/backups. To use one from elsewhere, name its folder: sudo moose restore /path/to/20261219T101500Z"
+        [ -n "$which" ] || fail "There's no backup in $DIR/backups. To use one from elsewhere, name its folder: sudo $MOOSE restore /path/to/20261219T101500Z"
     fi
     case "$which" in
         */*) folder="$which" ;;
@@ -1490,9 +1527,9 @@ say_restored() { # say_restored <folder>
         say "  - anyone you removed after that is still removed;"
         say "  - a device that was lost or removed after that: remove it again."
         say "If people can't send in a community, someone joined or left it after the backup."
-        say "Version 0.7.0 and later cure that: sudo moose update --newest"
+        say "Version 0.7.0 and later cure that: sudo $MOOSE update --newest"
     fi
-    [ -z "${BACKUP:-}" ] || say "To take this restore back: sudo moose restore $BACKUP"
+    [ -z "${BACKUP:-}" ] || say "To take this restore back: sudo $MOOSE restore $BACKUP"
 }
 
 # Sets the server up from a backup on a machine that has no database of it:
@@ -1563,7 +1600,7 @@ change_settings() {
     need_tools
     need_server
     if [ "$#" = 0 ]; then
-        say "Settings of $(setting COMVOIP_DOMAIN). Change one with: sudo moose set NAME=value"
+        say "Settings of $(setting COMVOIP_DOMAIN). Change one with: sudo $MOOSE set NAME=value"
         settings_list | while IFS='|' read -r name value what; do
             now="$(setting "$name")"
             # An invite lets in whoever holds it, so it isn't shown.
@@ -1586,11 +1623,11 @@ change_settings() {
     for pair in "$@"; do
         name="${pair%%=*}" value="${pair#*=}"
         case "$name" in COMVOIP_*) ;; *) name="COMVOIP_$name" ;; esac
-        settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo moose set. $SAFE"
+        settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo $MOOSE set. $SAFE"
         case "$pair" in
-            COMVOIP_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo moose set COMVOIP_NETWORK, which asks for it. $SAFE" ;;
+            COMVOIP_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set COMVOIP_NETWORK, which asks for it. $SAFE" ;;
             *=*) ;;
-            *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo moose set $name=value. $SAFE" ;;
+            *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo $MOOSE set $name=value. $SAFE" ;;
         esac
         changed="${changed:+$changed, }$name"
         case "$value" in *[!A-Za-z0-9_.,:/#@+=-]*) fail "The value of $name holds a character that can't be in one. $SAFE" ;; esac
@@ -1624,16 +1661,16 @@ restored() { # restored yes|no
     case "${1:-}" in
         yes | no) ;;
         *) fail "Say whether the database of this server went back in time.
-  sudo moose restored yes    it is from a backup, or the machine's disk was put back
-                               to an earlier state: what was written after that is missing
-  sudo moose restored no     nothing is missing: it was only moved
+  sudo $MOOSE restored yes    it is from a backup, or the machine's disk was put back
+                             to an earlier state: what was written after that is missing
+  sudo $MOOSE restored no     nothing is missing: it was only moved
 Nothing was changed." ;;
     esac
     begin
     untouched
     need_server
     need_database
-    query "SELECT 1" > /dev/null || fail "The database doesn't answer. Try: sudo moose start. $SAFE"
+    query "SELECT 1" > /dev/null || fail "The database doesn't answer. Try: sudo $MOOSE start. $SAFE"
     if [ "$1" = no ]; then
         case "$(restore_mark)" in
             'false false '*) query "DELETE FROM server_settings WHERE name = 'restored'" > /dev/null || fail "That couldn't be noted: $(last_line < "$LOG") $SAFE" ;;
@@ -1655,7 +1692,7 @@ Nothing was changed." ;;
         ok "The server runs, and people's apps set the channels' encryption up again"
         say_apps_give_back
     else
-        ok "Noted. Version 0.7.0 and later do the rest: sudo moose update --newest"
+        ok "Noted. Version 0.7.0 and later do the rest: sudo $MOOSE update --newest"
     fi
 }
 
@@ -1667,7 +1704,7 @@ start() {
     read_tls
     domain="$(setting COMVOIP_DOMAIN)"
     need_database
-    SAFE="Messages and files are untouched. What's wrong: sudo moose doctor"
+    SAFE="Messages and files are untouched. What's wrong: sudo $MOOSE doctor"
     doing "Starting the server"
     start_stack || fail "The server didn't start. $(why_not) $SAFE"
     ok "The server runs"
@@ -1729,7 +1766,7 @@ attention() { # attention <what> [<what to do>]
 look_at_change() {
     flock -n "$DIR/.lock" true || return 0
     [ ! -f "$DIR/.changing" ] && [ ! -f "$DIR/.restoring" ] \
-        || wrong "A change was cut off half way" "To put back what ran before it: sudo moose start"
+        || wrong "A change was cut off half way" "To put back what ran before it: sudo $MOOSE start"
 }
 
 # Docker's side: each of the five containers.
@@ -1740,11 +1777,11 @@ look_at_parts() {
         what="${s#*:}" s="${s%%:*}"
         c="$(container "$s")"
         if [ -z "$c" ]; then
-            wrong "The $what isn't there (Docker has no container for $s)" "To make it again: sudo moose start"
+            wrong "The $what isn't there (Docker has no container for $s)" "To make it again: sudo $MOOSE start"
         elif [ "$(docker inspect -f '{{.State.Status}}' "$c")" != running ]; then
-            wrong "The $what doesn't run ($s: $(docker ps -a --filter "id=$c" --format '{{.Status}}'))" "To start it: sudo moose start. Why it stopped: sudo moose logs $s"
+            wrong "The $what doesn't run ($s: $(docker ps -a --filter "id=$c" --format '{{.Status}}'))" "To start it: sudo $MOOSE start. Why it stopped: sudo $MOOSE logs $s"
         elif ! is_healthy "$c"; then
-            wrong "The $what runs but isn't well ($s)" "If it stays so for a minute: sudo moose logs $s"
+            wrong "The $what runs but isn't well ($s)" "If it stays so for a minute: sudo $MOOSE logs $s"
         else
             well=$((well + 1))
         fi
@@ -1760,26 +1797,26 @@ look_at_server() {
     said="$(docker exec "$c" comvoipd status 2>&1 | sed 's/\x1b\[[0-9;]*m//g')"
     case "$said" in
         *'unknown command'*)
-            attention "This version ($(version_of "$(image_of comvoipd)")) can't say how its database and calls are" "0.7.0 and later can: sudo moose update"
+            attention "This version ($(version_of "$(image_of comvoipd)")) can't say how its database and calls are" "0.7.0 and later can: sudo $MOOSE update"
             return ;;
     esac
     value="$(printf '%s\n' "$said" | sed -n 's/^version: //p')"
-    if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo moose update --newest"
-    else ok "It runs version $value. To see if there's a newer one: sudo moose update"; fi
+    if is_held; then attention "It runs $value and stays on it, since a rollback" "For the newest version: sudo $MOOSE update --newest"
+    else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
     for name in database valkey calls; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
             # One that doesn't run has its line already.
-            database/*) ! is_healthy "$(container postgres)" || wrong "The database doesn't answer: ${value:-$(printf '%s\n' "$said" | last_line)}" "See sudo moose logs postgres. If the disk is full, free some space first." ;;
+            database/*) ! is_healthy "$(container postgres)" || wrong "The database doesn't answer: ${value:-$(printf '%s\n' "$said" | last_line)}" "See sudo $MOOSE logs postgres. If the disk is full, free some space first." ;;
             calls/ok) ok "The call server answers" ;;
-            calls/off) attention "Calls aren't set up" "To add them: sudo moose update" ;;
-            calls/*) ! is_healthy "$(container livekit)" || wrong "Calls don't work, messages do: $value" "See: sudo moose logs livekit" ;;
-            valkey/failed*) ! is_healthy "$(container valkey)" || wrong "The server processes can't reach each other: $value" "See: sudo moose logs valkey" ;;
+            calls/off) attention "Calls aren't set up" "To add them: sudo $MOOSE update" ;;
+            calls/*) ! is_healthy "$(container livekit)" || wrong "Calls don't work, messages do: $value" "See: sudo $MOOSE logs livekit" ;;
+            valkey/failed*) ! is_healthy "$(container valkey)" || wrong "The server processes can't reach each other: $value" "See: sudo $MOOSE logs valkey" ;;
         esac
     done
     errors="$(docker logs --since 24h "$c" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || :)"
-    [ "${errors:-0}" = 0 ] || attention "The server logged $errors error$(s_if "$errors") in the last 24 hours" "To read them: sudo moose logs | grep ERROR"
+    [ "${errors:-0}" = 0 ] || attention "The server logged $errors error$(s_if "$errors") in the last 24 hours" "To read them: sudo $MOOSE logs | grep ERROR"
 }
 
 look_at_restored() {
@@ -1787,7 +1824,7 @@ look_at_restored() {
     mark="$(restore_mark 2>/dev/null)" || return 0
     case "$mark" in 'false false '*) ;; *) return 0 ;; esac
     attention "The database was put in place by hand, noticed on $(date -u -d "@${mark##* }" '+%-d %b %Y'). Only you know whether it went back in time" \
-        "If what was written after a backup is missing: sudo moose restored yes. If it was only moved and nothing is missing: sudo moose restored no"
+        "If what was written after a backup is missing: sudo $MOOSE restored yes. If it was only moved and nothing is missing: sudo $MOOSE restored no"
 }
 
 look_at_https() { # look_at_https <domain>
@@ -1798,9 +1835,9 @@ look_at_https() { # look_at_https <domain>
         here) attention "HTTPS works on this machine, but https://$1 couldn't be reached from here" "Some routers don't let a machine use its own name. Open it on a phone off your Wi-Fi." ;;
         no)
             case "$HTTPS_SAID" in
-                *'error: 50'* | *'0 bytes received'*) wrong "https://$1 answers, but the server behind it can't serve" "What's wrong is above, or in: sudo moose logs"; return ;;
+                *'error: 50'* | *'0 bytes received'*) wrong "https://$1 answers, but the server behind it can't serve" "What's wrong is above, or in: sudo $MOOSE logs"; return ;;
             esac
-            wrong "https://$1 doesn't work: $(why_no_https)" "Check that $1 points at this machine, and that ports 80 and 443 are open to it. More: sudo moose logs caddy"
+            wrong "https://$1 doesn't work: $(why_no_https)" "Check that $1 points at this machine, and that ports 80 and 443 are open to it. More: sudo $MOOSE logs caddy"
             return ;;
     esac
     [ "$TLS" != internal ] || return 0
@@ -1808,7 +1845,7 @@ look_at_https() { # look_at_https <domain>
     days=$((($(date -d "${until_then:-now}" +%s 2>/dev/null || date +%s) - $(date +%s)) / 86400))
     if [ -z "$until_then" ]; then return 0
     elif [ "$days" -ge 14 ]; then ok "Its certificate is good for $days more days, and renews itself"
-    else attention "Its certificate ends in $days days and should have renewed itself by now" "Port 80 or 443 may be closed from outside. See: sudo moose logs caddy"; fi
+    else attention "Its certificate ends in $days days and should have renewed itself by now" "Port 80 or 443 may be closed from outside. See: sudo $MOOSE logs caddy"; fi
 }
 
 look_at_disk() {
@@ -1854,11 +1891,11 @@ look_at_backups() {
     local last age
     last="$(backups | tail -n 1)"
     if [ -z "$last" ]; then
-        wrong "There's no backup" "Make one: sudo moose backup"
+        wrong "There's no backup" "Make one: sudo $MOOSE backup"
         return
     fi
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
-    if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo moose backup. It says why if it can't."
+    if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
     else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
     look_at_copies
 }
@@ -1901,7 +1938,7 @@ look_at_settings() {
     [ -z "$said" ] || { ASIDE=$((ASIDE + $(printf '%s\n' "$said" | wc -l))); say "$said"; }
     if ! said="$(compose run --rm --no-deps -T comvoipd check-config 2>&1)"; then
         case "$said" in *'unknown command'*) return 0 ;; esac
-        wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)" "Change them with sudo moose set"
+        wrong "The settings can't work: $(printf '%s\n' "$said" | sed -n 's/^comvoipd: //p' | last_line)" "Change them with sudo $MOOSE set"
     fi
 }
 
@@ -1919,11 +1956,11 @@ logs() { # logs [-f] [<part>]
             calls) part=livekit ;;
             https) part=caddy ;;
             comvoipd | postgres | livekit | caddy | valkey) part="$a" ;;
-            *) fail "There are logs of: server, calls, database, https. For example: sudo moose logs calls" ;;
+            *) fail "There are logs of: server, calls, database, https. For example: sudo $MOOSE logs calls" ;;
         esac
     done
     c="$(container "$part")"
-    [ -n "$c" ] || fail "Docker has no container for $part. To make it again: sudo moose start"
+    [ -n "$c" ] || fail "Docker has no container for $part. To make it again: sudo $MOOSE start"
     trap - INT PIPE
     # shellcheck disable=SC2086 # $follow is one option or none
     docker logs --since 48h $follow "$c" 2>&1
@@ -1947,7 +1984,8 @@ uninstall() { # uninstall [--delete-data]
     SAFE="Run the same command again to finish."
     doing "Stopping the server"
     compose down --remove-orphans >> "$LOG" 2>&1 || fail "Couldn't stop the server. $(last_line < "$LOG")"
-    ! grep -qs "$DIR/install.sh" "$COMMAND" || rm -f "$COMMAND"
+    ! is_our_command "$COMMAND" || rm -f "$COMMAND"
+    rm -f "$OWN_COMMAND"
     no_more_nightly
     ok "The server is stopped and no longer starts by itself"
     if [ "${1:-}" = --delete-data ]; then
@@ -1973,21 +2011,29 @@ usage() {
     say "           --skip-dns-check                   although this machine can't reach it there"
     say ""
     say "Once installed:"
-    say "  sudo moose doctor              see how the server is doing, and what to mend"
-    say "  sudo moose update              back up, then update; goes back by itself if it fails"
-    say "  sudo moose update --newest     the same, after a rollback"
-    say "  sudo moose rollback [<backup>] go back to the version before, keeping messages as they are"
-    say "  sudo moose backup              back up now (it also happens each night)"
-    say "  sudo moose restore [latest | <backup> | <folder>]"
-    say "                                   put a backup's messages and accounts back, here or on"
-    say "                                   a new machine"
-    say "  sudo moose restored yes|no     after putting a database in place by hand: whether what"
-    say "                                   was written later is missing from it"
-    say "  sudo moose set [NAME=value]    list or change settings"
-    say "  sudo moose start               start it, after it or a part of it stopped"
-    say "  sudo moose logs [-f] [server | calls | database | https]"
-    say "                                   what it wrote in the last 2 days (-f: and go on)"
-    say "  sudo moose uninstall           stop it and keep its data (--delete-data deletes it)"
+    use doctor "see how the server is doing, and what to mend"
+    use update "back up, then update; goes back by itself if it fails"
+    use "update --newest" "the same, after a rollback"
+    use "rollback [<backup>]" "go back to the version before, keeping messages as they are"
+    use backup "back up now (it also happens each night)"
+    use "restore [latest | <backup> | <folder>]"
+    use "" "put a backup's messages and accounts back, here or on"
+    use "" "a new machine"
+    use "restored yes|no" "after putting a database in place by hand: whether what"
+    use "" "was written later is missing from it"
+    use "set [NAME=value]" "list or change settings"
+    use start "start it, after it or a part of it stopped"
+    use "logs [-f] [server | calls | database | https]"
+    use "" "what it wrote in the last 2 days (-f: and go on)"
+    use uninstall "stop it and keep its data (--delete-data deletes it)"
+}
+
+use() { # use <command> [<what it does>]
+    local before
+    before="sudo $MOOSE"
+    [ -n "$1" ] || before="$(printf '%s' "$before" | sed 's/./ /g')"
+    if [ -n "${2:-}" ]; then printf '  %s %-19s %s\n' "$before" "$1" "$2" 2>/dev/null || :
+    else say "  $before $1"; fi
 }
 
 # All in one function, called on the last line, so that a download cut
@@ -1998,6 +2044,7 @@ main() {
     exec < /dev/null
     # Nor does it stop where no one reads what it says.
     trap '' PIPE
+    name_command
     command="${1:-help}"
     [ "$#" = 0 ] || shift
     case "${command#--}" in

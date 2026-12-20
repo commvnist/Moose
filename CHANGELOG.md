@@ -71,9 +71,6 @@ doesn't exist.
   changed from the call's own controls.** A new quality applies to the
   screen already being shared.
 - **A picture in a call can be made large, hidden, or fill the window.**
-- **`moose`, a command for whoever runs a server:** `sudo moose update`,
-  `rollback`, `set` and `uninstall`. It runs the script in `/opt/comvoip`,
-  whose own commands (`install.sh --update`) work as before.
 - **`moose set` lists a server's settings, says what each does, and
   changes one.** A value that can't work is refused before anything changes.
 - **`moose uninstall`** stops a server and keeps its data.
@@ -97,6 +94,11 @@ doesn't exist.
   is on the server's own disk, and gives the line that copies them elsewhere.
   It prints no secrets and no members' addresses, so you can show it to
   someone who helps.
+- **`moose`, a command for whoever runs a server:** `sudo moose update`,
+  `rollback`, `set` and `uninstall`. It runs the script in `/opt/comvoip`,
+  whose own commands (`install.sh --update`) work as before. Where another
+  program is called `moose`, that one is left alone, and yours is
+  `sudo /opt/comvoip/moose`.
 
 ### Changed
 
