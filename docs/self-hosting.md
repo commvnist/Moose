@@ -161,8 +161,11 @@ goes, so do they. Copy them elsewhere too, with a line like this in
 `sudo crontab -e`, for a machine you can reach by SSH as root does:
 
 ```sh
-30 5 * * * rsync -aH --delete /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/
+30 5 * * * rsync -aH /opt/comvoip/backups/ backup@nas.example.net:comvoip-backups/
 ```
+
+It deletes nothing there, so that losing the backups here doesn't empty the
+copy too. Delete old ones there yourself now and then.
 
 Whoever can read a copy can't read messages or files, which are end-to-end
 encrypted, but can see who is in what and when they wrote, and can pretend
@@ -254,9 +257,9 @@ asks you to type the server's name first.
 ## Every setting
 
 `sudo moose set` shows each with its value. `sudo moose set NAME=value`
-checks the value, backs up the database and starts the server with it. If it
-doesn't start, it goes back to the value before. They are kept in
-`/opt/comvoip/.env`.
+checks the value and starts the server with it. If it doesn't start, it goes
+back to the value before. A setting changes no messages or files, so no
+backup is made. They are kept in `/opt/comvoip/.env`.
 
 | Setting | If not set | What it does |
 |---|---|---|

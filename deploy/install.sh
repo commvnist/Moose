@@ -51,6 +51,8 @@ TOOLS="install.sh after-restore.sql"
 # date, and the COMVOIP_IMAGE line to go back to following.
 STATE="$STACK .env .held"
 SKIP_DNS_CHECK=""
+# Files of STACK and TOOLS this run put in a folder that lacked them.
+MADE=""
 # What a failure or Ctrl-C means for the server, until a command says more.
 SAFE="Nothing was changed."
 
@@ -168,7 +170,7 @@ tidy_up() {
     docker rm -f comvoip-dns-check comvoip-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
-        for f in $STACK $TOOLS last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
+        for f in $MADE last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
         rmdir "$DIR" 2>/dev/null || :
     fi
 }
@@ -478,6 +480,7 @@ fetch() { # fetch <name> <folder>
         said="$(curl -fsSL "$SOURCE/$1" -o "$2/$1.new" 2>&1)" || fail "Couldn't download $1 from $SOURCE. $(printf '%s\n' "$said" | last_line) $SAFE"
     fi
     chmod 644 "$2/$1.new"
+    [ "$2" != "$DIR" ] || [ -e "$DIR/$1" ] || MADE="$MADE $1"
     mv "$2/$1.new" "$2/$1"
 }
 
@@ -600,12 +603,11 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
 # Runs what good/ holds, with the database as it is now, or as it was
 # before a restore this is taking back.
 go_back() { # go_back <domain>
-    local f want
-    swap_back
-    rm -f "${DIR:?}/.held"
-    for f in $STATE; do
-        [ ! -f "$GOOD/$f" ] || { cp -p "$GOOD/$f" "$DIR/$f.new" && mv -f "$DIR/$f.new" "$DIR/$f"; }
-    done
+    local want
+    # There until all is back, so the next command goes on if this is cut off.
+    [ -f "$DIR/.changing" ] || date -u +%FT%TZ > "$DIR/.changing"
+    swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo moose start. Why: $(last_line < "$LOG")"
+    good_files
     # Its image's name may mean the new version by now.
     want="$(image_name compose)"
     if [ "$(image_id "$want")" != "$(cat "$GOOD/image")" ]; then
@@ -619,6 +621,15 @@ go_back() { # go_back <domain>
     rm -f "${DIR:?}/.changing"
 }
 
+# Puts the files good/ holds back in place.
+good_files() {
+    local f
+    rm -f "${DIR:?}/.held"
+    for f in $STATE; do
+        [ ! -f "$GOOD/$f" ] || { cp -p "$GOOD/$f" "$DIR/$f.new" && mv -f "$DIR/$f.new" "$DIR/$f"; }
+    done
+}
+
 image_name() { # image_name <compose|compose_next>: the server image it names
     "$1" config comvoipd 2>/dev/null | sed -n '/^  comvoipd:$/,/^  [^ ]/s/^    image: //p' | head -n 1
 }
@@ -629,8 +640,14 @@ recover() {
     local cut good
     if [ ! -d "$GOOD" ] && [ -d "$GOOD.old" ]; then mv "$GOOD.old" "$GOOD"; fi
     # A restore on a new machine has nothing to go back to: it's run again.
-    [ -d "$GOOD" ] || return 0
+    ! is_half_restored && [ -d "$GOOD" ] || return 0
     [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ] || return 0
+    if ! has_volume; then
+        # Nothing to run: need_database says so, and a restore brings it back.
+        good_files
+        rm -f "${DIR:?}/.changing" "${DIR:?}/.restoring"
+        return 0
+    fi
     cut="$(cat "$DIR/.changing" 2>/dev/null || cat "$DIR/.restoring")" good="$(cat "$GOOD/version")"
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
@@ -798,7 +815,7 @@ drop_old_backups() {
 # It is loaded as comvoip_restore while comvoip is in use. The swap renames
 # comvoip to comvoip_before, which stays until the restored one runs.
 
-has_database() { [ "$(query "SELECT count(*) FROM pg_database WHERE datname = '$1'" postgres)" = 1 ]; }
+count_database() { query "SELECT count(*) FROM pg_database WHERE datname = '$1'" postgres; } # 1 if there is one, else 0
 drop_database() { query "DROP DATABASE IF EXISTS $1 WITH (FORCE)" postgres; }
 
 # A copy loaded for a restore that didn't happen. .loading is there while
@@ -809,7 +826,7 @@ forget_loaded() {
 }
 
 load_database() { # load_database <postgres.dump>
-    local need size free said
+    local need size free said numbered
     # The server's own database must not run out of room meanwhile. A dump
     # is packed: unpacked it's a few times its size.
     need=$(($(du -k "$1" | cut -f 1) * 5))
@@ -817,12 +834,15 @@ load_database() { # load_database <postgres.dump>
     free="$(free_kb "$(docker volume inspect -f '{{.Mountpoint}}' comvoip_postgres 2>/dev/null)")"
     [ -z "$free" ] || [ "$free" -gt $((need + 1048576)) ] \
         || fail "The disk is nearly full: loading the backup needs about $((need / 1024)) MB and must leave 1 GB free, and there's $((free / 1024)) MB. Free some space, then run this again. $SAFE"
+    # The last message number in use here, which may be past the backup's.
+    numbered="$(query "SELECT coalesce(max(last_value), 0) FROM pg_sequences WHERE sequencename = 'messages_id_seq'")" \
+        || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
     : > "$DIR/.loading"
     drop_database comvoip_restore && query "CREATE DATABASE comvoip_restore" postgres \
         && postgres pg_restore -U comvoip -d comvoip_restore --no-owner --exit-on-error < "$1" 2>> "$LOG" \
-        && postgres psql -U comvoip -d comvoip_restore -v ON_ERROR_STOP=1 -q -c "SET comvoip.backup_made = '$(made_at "$(dirname "$1")")'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
-    said="$(grep 'ERROR:' "$LOG" | last_line)"
-    fail "The backup's database couldn't be loaded: $said. $SAFE"
+        && postgres psql -U comvoip -d comvoip_restore -v ON_ERROR_STOP=1 -q -c "SET comvoip.backup_made = '$(made_at "$(dirname "$1")")'" -c "SET comvoip.numbered = '$numbered'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
+    said="$(grep -i 'error:' "$LOG" | last_line)"
+    fail "The backup's database couldn't be loaded: ${said:-$(last_line < "$LOG")}. $SAFE"
 }
 
 rename_databases() { # rename_databases <from> <to> [<from> <to>]
@@ -831,12 +851,18 @@ rename_databases() { # rename_databases <from> <to> [<from> <to>]
     query "BEGIN; ALTER DATABASE $1 RENAME TO $2; ${3:+ALTER DATABASE $3 RENAME TO $4;} COMMIT" postgres
 }
 
-# Puts the database from before a restore back, if one waits to be.
+# Puts the database from before a restore back, if one waits to be. Returns
+# 1 if it couldn't, and the next command tries again: running on whichever
+# database is there would lose what people write, one way or the other.
 swap_back() {
+    local waits
     [ -f "$DIR/.restoring" ] || return 0
     stop_server
-    if ensure_postgres && has_database comvoip_before; then
-        drop_database comvoip_restore && rename_databases comvoip comvoip_restore comvoip_before comvoip && drop_database comvoip_restore || :
+    ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || return 1
+    waits="$(count_database comvoip_before)" || return 1
+    if [ "$waits" = 1 ]; then
+        drop_database comvoip_restore && rename_databases comvoip comvoip_restore comvoip_before comvoip || return 1
+        drop_database comvoip_restore || :
     fi
     rm -f "${DIR:?}/.restoring"
 }
@@ -868,11 +894,15 @@ check_backup() { # check_backup <its folder>
     [ ! -f "$1/media.tar" ] || tar -tf "$1/media.tar" > /dev/null 2>> "$LOG" || fail "The backup $1 is damaged: media.tar can't be read. Use another one. $SAFE"
 }
 
-# How many more rows a table has now than in the backup being restored.
-changes_since() { # changes_since <table>
-    local now old
-    now="$(query "SELECT count(*) FROM $1")" && old="$(query "SELECT count(*) FROM $1" comvoip_restore)" || { echo unknown; return; }
-    echo $((now > old ? now - old : 0))
+# How many rows are here now that the backup being restored doesn't have, by
+# what names each for good. Comparing how many there are would miss those
+# that came while as many went.
+missing_from_backup() { # missing_from_backup <table> <column>
+    local d
+    for d in comvoip comvoip_restore; do
+        query "SELECT $2 FROM $1" "$d" > "$NEXT/.rows" && LC_ALL=C sort "$NEXT/.rows" > "$NEXT/.$d" || { echo unknown; return; }
+    done
+    LC_ALL=C comm -23 "$NEXT/.comvoip" "$NEXT/.comvoip_restore" | wc -l
 }
 
 # ---- Commands ----
@@ -906,9 +936,20 @@ refuse_second_server() {
 # A server whose database is gone would start as a new, empty one, and
 # nobody would know why.
 need_database() {
-    [ ! -d "$GOOD" ] || docker volume inspect comvoip_postgres >/dev/null 2>&1 \
-        || fail "This server's database (the Docker volume comvoip_postgres) is gone, and without it the server would start empty.$(last_backup_text) Nothing was changed."
+    ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to run yet. Run the same restore command again. Nothing was changed."
+    # Without either, this is an install that stopped before it had one.
+    [ -d "$GOOD" ] || [ -n "$(backups)" ] || return 0
+    has_volume || fail "This server's database (the Docker volume comvoip_postgres) is gone, and without it the server would start empty.$(last_backup_text) Nothing was changed."
 }
+
+has_volume() {
+    local all
+    all="$(docker volume ls -q 2>> "$LOG")" || fail "Docker didn't answer: $(last_line < "$LOG") Nothing was changed."
+    printf '%s\n' "$all" | grep -qx comvoip_postgres
+}
+
+# Whether a restore on a new machine stopped before everything was in place.
+is_half_restored() { [ "$(cat "$DIR/.restoring" 2>/dev/null)" = new ]; }
 
 last_backup_text() {
     local b
@@ -977,7 +1018,6 @@ finish_install() { # finish_install <domain>
     installed="$(setting COMVOIP_DOMAIN)"
     [ "$installed" = "$1" ] || fail "This machine already has a server, for $installed. Two servers on one machine aren't supported, and a server's name can't change: use another machine for $1. $SAFE"
     keep_domain "$1"
-    [ ! -f "$DIR/.restoring" ] || fail "A restore on this machine didn't finish. Run the same restore command again. $SAFE"
     need_database
     SAFE="Nothing is lost: run the same command again to finish."
     ensure_env "$1" "$DIR/.env"
@@ -996,7 +1036,6 @@ run_installed() { # run_installed <domain> [restored]
     wait_https "$1" 120 || fail "The server runs, but https://$1 doesn't work yet: $(why_no_https) Check that ports 80 and 443 are open to the internet. $SAFE"
     say_https "$1"
     save_good
-    rm -f "${DIR:?}/.restoring"
     add_command
     [ -n "${2:-}" ] || show_claim_link "$1"
     back_up_nightly
@@ -1296,14 +1335,15 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--skip-dns-check]
     check_backup "$folder"
     ok "The backup is whole: $(backup_time "$folder")"
     domain="$(setting COMVOIP_DOMAIN "$folder/.env")"
-    if [ ! -f "$DIR/.env" ] || [ "$(cat "$DIR/.restoring" 2>/dev/null)" = new ]; then
+    installed="$(setting COMVOIP_DOMAIN)"
+    [ -z "$installed" ] || [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
+    [ -z "$installed" ] || keep_domain "$domain"
+    if [ ! -f "$DIR/.env" ] || is_half_restored || ! has_volume; then
         restore_new "$folder"
     else
-        installed="$(setting COMVOIP_DOMAIN)"
-        [ "$domain" = "$installed" ] || fail "This backup is of $domain, and the server here is $installed. $SAFE"
         untouched
         read_tls
-        keep_domain "$domain"
+        [ -d "$GOOD" ] || save_good
         prepare_next
         forget_environment
         get_after_restore
@@ -1333,41 +1373,34 @@ get_after_restore() {
 
 # The server here runs on while the backup is loaded beside it.
 restore_here() { # restore_here <folder>, with next/ holding what to run then
-    local had before answer
-    had=1
-    docker volume inspect comvoip_postgres >/dev/null 2>&1 || had=""
-    [ -n "$had" ] || SAFE="Your server has no database, and nothing else was changed."
+    local before answer waits
     https_now "$domain"
     before="$HTTPS" BACKUP=""
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE"
+    waits="$(count_database comvoip_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as comvoip_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U comvoip --force comvoip_before. $SAFE"
     check_settings
     doing "Loading the backup beside the database in use"
     load_database "$1/postgres.dump"
-    if [ -n "$had" ]; then
-        ok "The backup is loaded; the server still runs on what it had"
-        say_what_goes "$1"
-    else
-        ok "The backup is loaded"
-    fi
-    if [ -z "$yes" ] && [ -n "$had" ]; then
+    ok "The backup is loaded; the server still runs on what it had"
+    say_what_goes "$1"
+    if [ -z "$yes" ]; then
         answer="$(ask "Put the backup back? Type yes:")" || fail "This needs an answer typed at a terminal, or --yes. $SAFE"
         [ "$answer" = yes ] || fail "Not done. $SAFE"
     fi
     no_interrupt
     date -u +%FT%TZ > "$DIR/.restoring"
     stop_server
-    if [ -n "$had" ]; then
-        doing "Backing up what there is now"
-        # In a process of its own, so a failure starts the server again.
-        if ! (take_backup && printf '%s' "$BACKUP" > "$NEXT/.backup"); then
-            rm -f "${DIR:?}/.restoring"
-            start_stack || fail "The server doesn't start again: $(why_not)"
-            say "Your server runs again as it was."
-            exit 1
-        fi
-        BACKUP="$(cat "$NEXT/.backup")"
-        ok "What there was is in $DIR/backups/$BACKUP"
+    doing "Backing up what there is now"
+    # In a process of its own, so a failure starts the server again.
+    if ! (take_backup && printf '%s' "$BACKUP" > "$NEXT/.backup"); then
+        rm -f "${DIR:?}/.restoring"
+        start_stack || fail "The server doesn't start again: $(why_not)"
+        say "Your server runs again as it was."
+        exit 1
     fi
+    BACKUP="$(cat "$NEXT/.backup")"
+    ok "What there was is in $DIR/backups/$BACKUP"
     doing "Starting the server with the backup"
     WHY=""
     rename_databases comvoip comvoip_before comvoip_restore comvoip || WHY="the databases couldn't be swapped: $(last_line < "$LOG")"
@@ -1380,18 +1413,16 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
 # What goes by a restore, from the two databases side by side.
 say_what_goes() { # say_what_goes <folder>
     local messages accounts log
-    messages="$(changes_since messages)" accounts="$(changes_since home_accounts)" log="$(changes_since governance_log)"
+    messages="$(missing_from_backup messages id)" accounts="$(missing_from_backup home_accounts name)" log="$(missing_from_backup governance_log "encode(hash, 'hex')")"
     say ""
     say "What will be gone from the server, since $(backup_time "$1"):"
     say "  messages: $messages"
     say "  accounts: $accounts"
     say "  changes to communities and groups (who is in them, channels, roles): $log"
-    [ "$log" = 0 ] || {
-        say ""
-        say "IMPORTANT: if someone joined or left since then, nobody may be able to send in"
-        say "that community or group afterwards, until a later version of the apps cures it."
-        say "You can take the restore back the same way."
-    }
+    say ""
+    say "IMPORTANT: if someone joined or left since then, nobody may be able to send in"
+    say "that community or group afterwards, until a later version of the apps cures it."
+    say "You can take the restore back the same way."
     say ""
 }
 
@@ -1407,37 +1438,50 @@ say_restored() { # say_restored <folder>
     [ -z "${BACKUP:-}" ] || say "To take this restore back: sudo moose restore $BACKUP"
 }
 
-# Sets the server up on this machine from a backup of another one: its
-# settings and secrets, on the newest version unless it kept to one.
+# Sets the server up from a backup on a machine that has no database of it:
+# a new one, or this one after its disk was lost. It runs the newest version
+# unless the server kept to one.
 restore_new() { # restore_new <folder>
-    local f
-    TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS "$1/.env")}"
+    local f from was now
+    # A folder copied whole from the old machine has the settings already,
+    # and they may be newer than the backup's.
+    from="$1/.env"
+    [ ! -f "$DIR/.env" ] || from="$DIR/.env"
+    TLS="${COMVOIP_TLS:-$(setting COMVOIP_TLS "$from")}"
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
-    if [ ! -f "$DIR/.restoring" ]; then
-        refuse_second_server
-        say "Setting up $domain on this machine from the backup. Stop the old machine's"
-        say "server first if it still runs: two with one name would split your community."
+    if ! is_half_restored; then
+        [ -f "$DIR/.env" ] || refuse_second_server
+        say "Setting up $domain on this machine from the backup. If it ran on another"
+        say "machine, stop it there first: two with one name would split your community."
         say ""
-        check_dns "$domain"
+        # Its own web server would hold the ports this looks at.
+        [ -n "$(container caddy)" ] || check_dns "$domain"
     fi
-    if [ -z "$(setting COMVOIP_IMAGE "$1/.env")" ]; then
-        for f in $STACK; do fetch "$f" "$DIR"; done
-    else
-        for f in $STACK; do cp "$1/$f" "$DIR/$f" || fail "The backup has no $f. $SAFE"; done
-    fi
+    for f in $STACK; do
+        if [ -z "$(setting COMVOIP_IMAGE "$from")" ]; then
+            fetch "$f" "$DIR"
+        elif [ ! -f "$DIR/$f" ]; then
+            cp "$1/$f" "$DIR/$f" || fail "The backup has no $f. $SAFE"
+            MADE="$MADE $f"
+        fi
+    done
     for f in $TOOLS; do fetch "$f" "$DIR"; done
-    [ ! -f "$1/.held" ] || cp "$1/.held" "$DIR/.held"
+    [ -f "$DIR/.env" ] || [ ! -f "$1/.held" ] || cp "$1/.held" "$DIR/.held"
     # From here a run that stopped can be finished by running it again.
     SAFE="Nothing is lost: the backup is untouched. Run the same command again to finish."
     echo new > "$DIR/.restoring"
-    (umask 077; sed '/^COMVOIP_PUBLIC_IP=/d' "$1/.env" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
+    rm -rf "${GOOD:?}" "${DIR:?}/.changing"
+    was="$(setting COMVOIP_PUBLIC_IP "$from")"
+    (umask 077; sed '/^COMVOIP_PUBLIC_IP=/d' "$from" > "$DIR/.env.new") && mv "$DIR/.env.new" "$DIR/.env"
     ensure_env "$domain" "$DIR/.env"
+    now="$(setting COMVOIP_PUBLIC_IP)"
+    [ -z "$was" ] || [ "$was" = "$now" ] || ok "Calls go to $now from now on, not to $was"
     forget_environment
     doing "Downloading the server"
     pull compose
     ok "Server downloaded"
-    stop_server
+    compose down >> "$LOG" 2>&1 || :
     # Makes the volumes too, the files' one with the owner the server needs.
     compose up --no-start >> "$LOG" 2>&1 && compose up -d --wait postgres >> "$LOG" 2>&1 \
         || fail "The database doesn't start. $(why_not) $SAFE"
@@ -1447,7 +1491,11 @@ restore_new() { # restore_new <folder>
     { drop_database comvoip_before && rename_databases comvoip comvoip_before comvoip_restore comvoip && drop_database comvoip_before; } \
         || fail "The database couldn't be put in place. $(last_line < "$LOG") $SAFE"
     put_files_back "$1" || fail "Members' files couldn't be put back. $(last_line < "$LOG") $SAFE"
+    # The server is this one now. Restoring again would drop what people
+    # write from here on.
+    rm -f "${DIR:?}/.restoring"
     ok "Messages, accounts and files are in place"
+    SAFE="What the backup held is in place on this machine. To go on from here: sudo sh $DIR/install.sh $domain"
     run_installed "$domain" restored
     say_restored "$1"
 }
@@ -1490,7 +1538,9 @@ change_settings() {
         changed="${changed:+$changed, }$name"
         case "$value" in *[!A-Za-z0-9_.,:/#@+=-]*) fail "The value of $name holds a character that can't be in one. $SAFE" ;; esac
         # In place of the line that has it, so the file keeps its order.
-        (umask 077; awk -v name="$name" -v line="$name=$value" '
+        (umask 077; name="$name" line="$name=$value" awk '
+            # Not as arguments, which everyone on the machine can read.
+            BEGIN { name = ENVIRON["name"]; line = ENVIRON["line"] }
             index($0, name "=") == 1 { if (!set) print line; set = 1; next }
             index($0, "#" name "=") == 1 && !set { print line; set = 1; next }
             { print } END { if (!set) print line }' "$NEXT/.env" > "$NEXT/.env.new")
@@ -1539,6 +1589,10 @@ doctor() {
     say "How $(setting COMVOIP_DOMAIN) is doing:"
     say ""
     flock -n "$DIR/.lock" true || attention "An update, backup or change is running now, so some of this may be about to change"
+    if is_half_restored; then
+        wrong "A restore on this machine didn't finish, so there's no server to run yet" "Run the same restore command again."
+        exit 1
+    fi
     look_at_change
     look_at_parts
     look_at_server

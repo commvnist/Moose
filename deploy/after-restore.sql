@@ -17,9 +17,13 @@ BEGIN
     -- Past every message written since the backup, and no further: a
     -- conversation can move to another server only while its ids are at
     -- most 2^32 ahead of that server's, so this leaves room for about 250
-    -- restores.
+    -- restores. Where `moose restore` replaces a database in use, it names
+    -- that one's last number, which is past the backup's when a backup is put
+    -- back twice, or a restore is taken back.
     IF to_regclass('messages_id_seq') IS NOT NULL THEN
-        PERFORM setval('messages_id_seq', nextval('messages_id_seq') + (1 << 24));
+        PERFORM setval('messages_id_seq', greatest(
+            nextval('messages_id_seq'),
+            nullif(current_setting('comvoip.numbered', true), '')::bigint) + (1 << 24));
     END IF;
 
     -- One-time keys, of which the devices have thrown the used ones away.

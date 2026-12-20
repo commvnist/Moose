@@ -284,7 +284,12 @@ sleep 1
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup")" --yes > "$WORK/outb3" 2>&1 || { cat "$WORK/outb3"; exit 1; }
 check "a restore brings the database and files back" "[ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ] && (cd '$WORK/stack' && docker compose exec -T comvoipd cat /var/lib/comvoip/media/kept) | grep -qx sealed"
 check "a restore moves message numbers on" "[ \"\$(query 'SELECT last_value FROM messages_id_seq')\" -gt $((ids + 16000000)) ]"
-check "a restore keeps what there was" "grep -q 'To take this restore back: sudo moose restore $(basename "$(newest)")' '$WORK/outb3' && [ '$(newest)' != '$backup' ]"
+first="$(query 'SELECT last_value FROM messages_id_seq')"
+kept="$(newest)"
+sleep 1
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup")" --yes > "$WORK/outb3b" 2>&1 || { cat "$WORK/outb3b"; exit 1; }
+check "the same backup put back twice doesn't number messages alike" "[ \"\$(query 'SELECT last_value FROM messages_id_seq')\" -gt '$first' ]"
+check "a restore keeps what there was" "grep -q 'To take this restore back: sudo moose restore $(basename "$kept")' '$WORK/outb3' && [ '$kept' != '$backup' ]"
 check "healthz after a restore" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
 # The server set up again from a backup, as on a new machine.
@@ -292,7 +297,16 @@ cp -a "$backup" "$WORK/copy"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update > "$WORK/outb4" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
 check "a server whose database is gone doesn't start empty" "grep -q 'would start empty' '$WORK/outb4' && ! docker volume inspect comvoip_postgres >/dev/null 2>&1"
-COMVOIP_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5" 2>&1 || { cat "$WORK/outb5"; exit 1; }
+# A folder from before good/ was kept, as 0.6.0 leaves it.
+rm -rf "$WORK/stack/good"
+COMVOIP_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$DOMAIN" > "$WORK/outb4b" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
+check "nor does one that only its backups tell of" "grep -q 'would start empty' '$WORK/outb4b' && ! docker volume inspect comvoip_postgres >/dev/null 2>&1"
+# A restored server that doesn't start leaves the backup's data in place.
+if COMVOIP_IMAGE=comvoip:test-broken COMVOIP_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5a" 2>&1; then
+    echo "FAIL a restored server that doesn't start reported success"; exit 1
+fi
+check "a restored server that doesn't start says how to go on" "grep -q 'To go on from here' '$WORK/outb5a' && [ \"\$(docker exec comvoip-postgres-1 psql -U comvoip -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ]"
+COMVOIP_IMAGE="$IMAGE" COMVOIP_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" > "$WORK/outb5" 2>&1 || { cat "$WORK/outb5"; exit 1; }
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T comvoipd cat /var/lib/comvoip/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm -rf "$WORK/stack" && mv "$WORK/new" "$WORK/stack"
 
