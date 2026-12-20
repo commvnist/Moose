@@ -429,6 +429,34 @@ IPv6 /56, and 8 and 16 for people who aren't members. A larger crowd
 behind one address, such as a big school on one carrier NAT, sees some
 devices refused with "too many requests" until others close.
 
+## Limits on a community's log
+
+Changes to a community or group (who is in it, its channels, roles and
+invites, names, deleted messages) go in a log every member's app reads and
+which is never pruned. So that nobody can fill it:
+
+- A member may write 200 changes or 128 KiB at once, which come back over
+  12 hours; someone who manages the community, 5,000 or 4 MiB.
+- People who joined within the last day may write 10,000 changes or 8 MiB
+  a day together, joining included. Members who joined earlier and manage
+  nothing have as much together, apart from that.
+- Moving to a new key after a theft, changing a recovery key and removing
+  a device have room of their own, so they go through when the rest is
+  spent: 1,000 changes or 1 MiB a day for each of those two groups.
+
+What doesn't fit waits and goes through later. The server's log has one
+warning for each spell in which a limit is met. If it names people who
+joined within the last day, close the invites they came by: until then
+other newcomers may have to wait, but nobody else does. If it names a
+member, or members without a role that manages, remove those who mean to
+fill the log. People who manage the community share no limit with others,
+so a flood can't keep them from doing so.
+
+"Joined" is when this server stored it. A community that moves to another
+server starts there with nothing spent and no newcomers; after restoring
+an old backup, people whose joining the backup didn't hold count as
+newcomers for a day.
+
 ## More capacity
 
 To spread the load over several server processes, set `COMVOIP_PROCESSES=2`

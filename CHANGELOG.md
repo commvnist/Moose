@@ -18,6 +18,17 @@ doesn't exist.
   that none of this was logged. Only someone with root on the machine, or
   whom you sent a log, could read it. The lines now say only what failed and
   why; messages about certificates stay.
+- **Nobody can fill a community's log.** The log of who is in a community
+  and what changed there is never pruned, and one member, or many made-up
+  accounts, could grow it until no app could read it and it couldn't move
+  to another server. A server now takes so many changes from one person,
+  and from people who manage nothing together; normal use stays well
+  under that, and what doesn't fit goes through later. People who joined
+  within the last day have a share of their own, so a flood of new
+  accounts holds up only other newcomers, and never those who manage the
+  community. Owners find a warning in the server's log (see "Limits on a
+  community's log" in docs/self-hosting.md). Names and topics longer than
+  apps allow are refused.
 
 ### Upgrade and operation notes
 
