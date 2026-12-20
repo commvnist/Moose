@@ -162,6 +162,8 @@ export function NotificationSettings({ client }: { client: Client }) {
       await client.request({ op: "notify", on: false });
     }
   }
+  // Says why the settings below can't be changed; a block says so itself.
+  const hint = !notify?.on && !blocked && supported;
   return (
     <>
       <h3 className="dialog-section">Notifications</h3>
@@ -193,6 +195,11 @@ export function NotificationSettings({ client }: { client: Client }) {
       {notify?.on && notify.push?.on && notify.refused.length > 0 && (
         <p className="fine">No pushes come from {notify.refused.join(", ")}: the server refused this device's push setting.</p>
       )}
+      {hint && (
+        <p className="fine" id="notify-off">
+          Turn on Show notifications to change the settings below.
+        </p>
+      )}
       <label className="toggle">
         <input
           type="checkbox"
@@ -206,10 +213,10 @@ export function NotificationSettings({ client }: { client: Client }) {
         </span>
       </label>
       {servers.length > 0 && (
-        <fieldset className="permissions" disabled={!notify?.on}>
+        <fieldset className="stack" disabled={!notify?.on} aria-describedby={hint ? "notify-off" : undefined}>
           <legend>Servers</legend>
           {servers.map((s) => (
-            <label key={s.host} className="row">
+            <label key={s.host} className="setting">
               <span>{s.name ?? s.host}</span>
               <select
                 value={notify?.levels[s.host] ?? "mentions"}

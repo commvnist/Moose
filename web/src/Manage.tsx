@@ -925,9 +925,9 @@ function Automod({ client, screen, community }: { client: Client; screen: Screen
       {rules.length === 0 ? (
         <p className="muted">No rules yet.</p>
       ) : (
-        <ul className="list">
+        <ul className="plain">
           {rules.map((r, i) => (
-            <li key={i} className="row">
+            <li key={i} className="setting">
               <span>
                 <strong>{r.name}</strong>
                 <small className="muted">
@@ -1435,7 +1435,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
         </ul>
       )}
       <form
-        className="stack fields"
+        className="stack"
         onSubmit={(e) => {
           e.preventDefault();
           const trimmed = name.trim();

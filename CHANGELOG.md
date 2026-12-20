@@ -6,6 +6,21 @@ the server image `ghcr.io/commvnist/comvoip:v<version>`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Server notification choices say why they can't be changed.** While
+  notifications are off, the choice beside each server in Settings is
+  dimmed, and a line says to turn on Show notifications first. Before, it
+  looked ready to use and did nothing when clicked.
+- **Evener spacing and alignment.** The rows of buttons above the channel
+  list are spaced alike; in dialogs each field's name sits above its
+  field, and tick boxes and radio buttons sit beside their words; long
+  channel names stay on one line; people in a voice channel are indented
+  under it; and every screen's header has the same height.
+- **Phone screens.** Community settings' tabs scroll instead of pushing
+  the dialog wider than the screen, friends' addresses no longer run under
+  the buttons beside them, and no stray bar covers the server icons.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
