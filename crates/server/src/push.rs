@@ -55,8 +55,6 @@ use crate::{App, random_bytes};
 
 /// The shortest time between two pushes to one device.
 pub const PUSH_EVERY: Duration = Duration::from_secs(30);
-/// Pushes waiting to be sent; past it they are dropped.
-const QUEUE: usize = 10_000;
 /// One push's whole request: connecting, the answer and its body.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest subscription endpoint taken.
@@ -82,8 +80,8 @@ const VAPID_FOR: u64 = 12 * 3600;
 
 /// How long a wake row lives unrenewed.
 pub const WAKE_ROWS_KEPT_DAYS: i32 = 30;
-/// Wakes waiting to be posted to homes; past it they are dropped.
-const WAKE_QUEUE: usize = 10_000;
+/// Of this server's own devices, those woken by one query.
+const OWN_AT_ONCE: usize = 1000;
 /// One wake request to a home: connecting, the answer and its body.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `SetWake` levels as stored.
@@ -222,8 +220,8 @@ impl Push {
                 .build()
         }
         .expect("an HTTP client");
-        let (queue, jobs) = mpsc::channel(QUEUE);
-        let (outbound, outbound_jobs) = mpsc::channel(WAKE_QUEUE);
+        let (queue, jobs) = mpsc::channel(crate::turns::WAITING);
+        let (outbound, outbound_jobs) = mpsc::channel(crate::turns::WAITING);
         Ok(Self {
             key,
             public,
@@ -697,7 +695,7 @@ pub async fn set_wake(
 /// 0011 says. Never fails:
 /// a wake is a hint, so a failure is logged.
 pub async fn after_message(
-    app: &App,
+    app: &Arc<App>,
     community: &CommunityService,
     sender: Option<&PublicKey>,
     m: &pb::SendMessage,
@@ -726,6 +724,10 @@ pub async fn after_message(
     let Some(readers) = community.readers(m.channel) else {
         return;
     };
+    let here = app.config.domain.to_string();
+    // This server's own devices are woken without a place in the queue to
+    // other homes: it may be the home of most of a community.
+    let mut own = Vec::new();
     let hints = m.wake.clone().unwrap_or_default();
     let mentioned = community.mentioned(sender, m.channel, &hints, now).await;
     for (device, home, token, level) in rows {
@@ -748,9 +750,30 @@ pub async fn after_message(
         if !fresh(&app.push.woken, &(space, device), kind) {
             continue;
         }
+        if home == here {
+            own.push((token, kind));
+            continue;
+        }
         if let Err(e) = app.push.outbound.try_send((home, (token, kind))) {
             tracing::warn!(error = %e, "wake queue full; wake dropped (the device catches up when opened)");
         }
+    }
+    if !own.is_empty() {
+        let app = app.clone();
+        tokio::spawn(async move {
+            for batch in own.chunks(OWN_AT_ONCE) {
+                wake_own(&app, batch).await;
+            }
+        });
+    }
+}
+
+/// Wakes devices whose home is this server, and forgets the rows of tokens
+/// it doesn't know.
+async fn wake_own(app: &App, batch: &[(Vec<u8>, Kind)]) {
+    match wake_tokens(app, batch).await {
+        Ok(gone) => forget_gone(app, batch, &gone).await,
+        Err(e) => tracing::warn!(error = %e, "waking this server's own devices failed"),
     }
 }
 
@@ -766,60 +789,53 @@ pub async fn run_wakes(app: Arc<App>) {
     .await;
 }
 
-/// Wakes `batch`'s tokens at `home` (this server's own without a
-/// request), and forgets the rows of tokens it calls gone.
+/// Posts `batch`'s tokens to `home`, and forgets the rows of those it calls
+/// gone.
 async fn post_wakes(app: &App, home: &str, batch: &[(Vec<u8>, Kind)]) {
-    let gone = if home == app.config.domain.to_string() {
-        match wake_tokens(app, batch).await {
-            Ok(gone) => gone,
-            Err(e) => {
-                tracing::warn!(error = %e, "waking this server's own devices failed");
-                return;
-            }
-        }
-    } else {
-        let Ok(host) = Host::parse(home) else {
-            tracing::warn!(%home, "a stored wake names no valid home; skipped");
+    let Ok(host) = Host::parse(home) else {
+        tracing::warn!(%home, "a stored wake names no valid home; skipped");
+        return;
+    };
+    let (client, url) = app.peers.locate(&host, "/v1/push/wake");
+    let body = Wakes {
+        wakes: batch
+            .iter()
+            .map(|(token, kind)| Wake {
+                token: B64.encode(token),
+                kind: *kind,
+            })
+            .collect(),
+    };
+    let answer = client
+        .post(&url)
+        .timeout(WAKE_TIMEOUT)
+        .json(&body)
+        .send()
+        .await;
+    let answer = match answer {
+        Ok(a) if a.status().is_success() => a.json::<WakesAnswer>().await,
+        Ok(a) => {
+            tracing::warn!(%home, status = %a.status(), "a home refused wakes; dropped");
             return;
-        };
-        let (client, url) = app.peers.locate(&host, "/v1/push/wake");
-        let body = Wakes {
-            wakes: batch
-                .iter()
-                .map(|(token, kind)| Wake {
-                    token: B64.encode(token),
-                    kind: *kind,
-                })
-                .collect(),
-        };
-        let answer = client
-            .post(&url)
-            .timeout(WAKE_TIMEOUT)
-            .json(&body)
-            .send()
-            .await;
-        let answer = match answer {
-            Ok(a) if a.status().is_success() => a.json::<WakesAnswer>().await,
-            Ok(a) => {
-                tracing::warn!(%home, status = %a.status(), "a home refused wakes; dropped");
-                return;
-            }
-            Err(e) => {
-                tracing::warn!(%home, error = %e, "a home couldn't be reached with wakes; dropped");
-                return;
-            }
-        };
-        match answer {
-            Ok(a) => a.gone,
-            Err(e) => {
-                tracing::warn!(%home, error = %e, "a home's answer to wakes didn't parse");
-                return;
-            }
+        }
+        Err(e) => {
+            tracing::warn!(%home, error = %e, "a home couldn't be reached with wakes; dropped");
+            return;
         }
     };
+    match answer {
+        Ok(a) => forget_gone(app, batch, &a.gone).await,
+        Err(e) => {
+            tracing::warn!(%home, error = %e, "a home's answer to wakes didn't parse");
+        }
+    }
+}
+
+/// Forgets the wakes at the places `gone` of `batch`.
+async fn forget_gone(app: &App, batch: &[(Vec<u8>, Kind)], gone: &[usize]) {
     let gone: Vec<Vec<u8>> = gone
-        .into_iter()
-        .filter_map(|i| batch.get(i).map(|(t, _)| t.clone()))
+        .iter()
+        .filter_map(|i| batch.get(*i).map(|(t, _)| t.clone()))
         .collect();
     if gone.is_empty() {
         return;
