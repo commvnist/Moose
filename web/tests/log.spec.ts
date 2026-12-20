@@ -399,10 +399,20 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
     const after = (await locked.written("ada")).drafts;
     // A message that wasn't sent takes the place of its draft.
     const message = { where: "", pending: { key: "k" }, request: { op: "send", text: "from another tab" } } as KeptUnsent;
-    await locked.saveWith({ home: "here" } as Saved, "ada", { drafts: { design: null }, unsent: { k: message } });
+    await locked.save({ home: "here" } as Saved, [], { of: "ada", changes: { drafts: { design: null }, unsent: { k: message } } });
     const left = { saved: await locked.load(), ...(await locked.written("ada")) };
+    // What became of it is kept with the texts beside the account, or
+    // neither is: not once another tab saved its own.
+    const beside = (how: "arrived" | "removed") =>
+      locked.saveQueued([{ place: "here", text: how }], { of: "ada", changes: { gone: { s: how } } });
+    const kept = async () => ({ gone: (await locked.written("ada")).gone, texts: await locked.loadQueued() });
+    const signs = [await beside("removed"), await kept()];
+    const tab = await Store.open();
+    await tab.unlock({ kind: "pin", secret }, false, null as never);
+    await tab.save({ home: "there" } as Saved, []);
+    signs.push(await beside("arrived"), await kept());
     await locked.forget();
-    return { before, shut, names, after, left, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
+    return { before, shut, names, after, left, signs, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
   });
   const both = { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } }, design: { text: "from another tab" } };
   expect(seen.before).toEqual({ mine: both, another: {}, readable: false });
@@ -412,5 +422,12 @@ test("drafts are kept sealed, open again after a first lock, and go with the acc
   expect(seen.after).toEqual(both);
   expect(seen.left).toMatchObject({ saved: { home: "here" }, unsent: { k: { request: { text: "from another tab" } } } });
   expect(Object.keys(seen.left.drafts)).toEqual(["general"]);
+  const removed = { s: "removed" };
+  expect(seen.signs).toEqual([
+    true,
+    { gone: removed, texts: [{ place: "here", text: "removed" }] },
+    false,
+    { gone: removed, texts: [] },
+  ]);
   expect(seen.gone).toEqual([]);
 });

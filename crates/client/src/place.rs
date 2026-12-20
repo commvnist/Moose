@@ -200,9 +200,10 @@ impl Engine {
     /// next time it is out counts from nothing.
     pub(crate) fn outside_ended(&mut self, slot: Id) {
         for channel in self.slot_channels(slot) {
-            if let Some(ch) = self.channels.get_mut(&channel) {
-                self.unsaved |= ch.out_ms > 0;
-                ch.out_ms = 0;
+            if let Some(ch) = self.channels.get_mut(&channel)
+                && std::mem::take(&mut ch.out_ms) > 0
+            {
+                self.keep(Keep::Soon);
             }
         }
         if let Some(s) = self.slots.get_mut(&slot) {
@@ -305,7 +306,9 @@ impl Engine {
         s.outside.since.get_or_insert(now);
         let out_ms = self.out_ms(slot);
         let waited = self.waited_ms(self.lead(slot));
-        self.unsaved |= (SAVED_EACH_MS..=SAVED_UP_TO_MS).contains(&waited);
+        if (SAVED_EACH_MS..=SAVED_UP_TO_MS).contains(&waited) {
+            self.keep(Keep::Soon);
+        }
         let next = [
             (out_ms < TOLD_AFTER_MS).then(|| TOLD_AFTER_MS - out_ms),
             (out_ms < WAITING_AFTER_MS).then(|| WAITING_AFTER_MS - out_ms),

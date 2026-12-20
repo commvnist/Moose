@@ -152,7 +152,7 @@ impl Revoked {
 
 /// Devices whose key packages a space dropped, as their member joined it
 /// again from another device, or in the hourly sweep after it left. An app
-/// publishes its packages once a connection, so each connects again to be
+/// publishes its packages as it connects, so each connects again to be
 /// added to the space's groups.
 #[derive(Debug)]
 pub struct Rejoined {

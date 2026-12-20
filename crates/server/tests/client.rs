@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::*;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place, Restored,
-    ThreadRef, Trust, rich,
+    Engine, Event, Intent, Keep, Keys, MAX_MEMBER_ENTRIES, Message as Text, Notice, Place,
+    Restored, ThreadRef, Trust, rich,
 };
 use tokio::sync::mpsc;
 
@@ -40,6 +40,44 @@ struct Peer {
     addr: SocketAddr,
     /// Their events not yet looked for, oldest first, by space.
     space_events: Vec<(u64, Event)>,
+    /// What its engine asked to have saved, since a test last took it.
+    asked: Keep,
+    /// Whether what it received last deleted or replaced secrets.
+    deleted_keys: bool,
+}
+
+/// What `engine` keeps for encryption that the server's answer `bytes` may
+/// delete, if it may: the entries of its store.
+fn secrets_before(engine: &Engine, bytes: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let frame = pb::ServerFrame::decode(bytes).ok()?;
+    let Some(pb::server_frame::Frame::Response(r)) = frame.frame else {
+        return None;
+    };
+    let welcome = match r.result? {
+        Reply::Welcome(_) => true,
+        Reply::CommitAccepted(_) | Reply::Commits(_) | Reply::Ready(_) => false,
+        _ => return None,
+    };
+    let mut store = store_of(engine);
+    // Unused key packages go for other reasons too, and may wait.
+    store.retain(|(key, _)| welcome || !key.starts_with(b"KeyPackage"));
+    Some(store)
+}
+
+fn store_of(engine: &Engine) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let state = pb::ClientState::decode(engine.snapshot().as_slice()).unwrap();
+    state.store.into_iter().map(|e| (e.key, e.value)).collect()
+}
+
+/// Whether `engine` lacks any of `before`, or holds another value for it.
+fn lacks(engine: &Engine, before: Option<Vec<(Vec<u8>, Vec<u8>)>>) -> bool {
+    let Some(before) = before else {
+        return false;
+    };
+    let now: std::collections::HashMap<_, _> = store_of(engine).into_iter().collect();
+    before
+        .iter()
+        .any(|(key, value)| now.get(key) != Some(value))
 }
 
 /// A server that hides log entries from one device: it stands between
@@ -135,6 +173,9 @@ struct Double {
     /// Commits to channel groups are held back rather than sent, until
     /// the test sends them.
     hold_commits: bool,
+    /// The server says nothing of the key packages it holds, as one before
+    /// that field.
+    hide_packages: bool,
     /// Key package claims are held back rather than sent, until the test
     /// sends them.
     hold_claims: bool,
@@ -209,6 +250,9 @@ impl Double {
                     if let (Some(from), Some(head)) = (self.hide_from, &mut e.head) {
                         head.sequence = head.sequence.min(from - 1);
                     }
+                }
+                Reply::Ready(r) if self.hide_packages => {
+                    (r.last_resort_held, r.key_packages_held) = (vec![], 0);
                 }
                 Reply::Ready(r) if self.claim_member => r.member = true,
                 Reply::Head(h) if self.head_root.is_some() => {
@@ -294,6 +338,23 @@ fn document_listing(person: &Person, devices: &[&SigningKey], version: u64) -> S
     )
 }
 
+/// Takes what `engine` asks to have saved, as the app does before it sends
+/// `frames`: a device that forgot a log entry, a commit or key packages it
+/// sent could never read the channel again, so those wait for all of it.
+fn saved_first(engine: &mut Engine, frames: &[Vec<u8>]) -> Keep {
+    let keep = engine.take_keep();
+    for frame in frames {
+        let request = pb::ClientFrame::decode(frame.as_slice()).unwrap().request;
+        if let Some(
+            Request::SubmitCommit(_) | Request::SubmitEntry(_) | Request::PublishKeyPackages(_),
+        ) = request
+        {
+            assert_eq!(keep, Keep::State, "sent before the whole state was saved");
+        }
+    }
+    keep
+}
+
 impl Peer {
     async fn connect(server: &TestServer, keys: Keys, intent: Intent) -> Self {
         Self::connect_with(server, keys, intent, Double::default()).await
@@ -321,6 +382,8 @@ impl Peer {
             clock_ahead_ms: 0,
             spaces: Vec::new(),
             space_events: Vec::new(),
+            asked: Keep::Nothing,
+            deleted_keys: false,
             addr: server.addr,
         };
         peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
@@ -337,9 +400,17 @@ impl Peer {
     async fn flush(&mut self) {
         loop {
             let (mut frames, events) = self.engine.take();
+            let deleted = std::mem::take(&mut self.deleted_keys);
+            let keep = saved_first(&mut self.engine, &frames);
+            assert!(
+                !deleted || keep >= Keep::Now,
+                "deleted keys stay on disk: {keep:?}"
+            );
+            self.asked = self.asked.max(keep);
             self.events.extend(events);
             for engine in &mut self.spaces {
                 let (more, events) = engine.take();
+                saved_first(engine, &more);
                 frames.extend(more);
                 let space = engine.space();
                 self.space_events
@@ -677,7 +748,9 @@ impl Peer {
                     && let Some(bytes) = self.double.incoming(&bytes)
                 {
                     let now = self.clock();
+                    let secrets = secrets_before(&self.engine, &bytes);
                     self.engine.receive(&bytes, now).unwrap();
+                    self.deleted_keys |= lacks(&self.engine, secrets);
                     for engine in &mut self.spaces {
                         engine.receive(&bytes, now).unwrap();
                     }
@@ -819,10 +892,19 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     owner_peer
         .engine
         .send_text(general, "hello alice", now_ms());
-    let got = tokio::join!(
-        owner_peer.text(general, "hello alice"),
-        alice_peer.text(general, "hello alice")
-    );
+    // She joined by an invite carrying no names key, and takes it from the
+    // owner's messages, which carry it. No server tells it again, so the
+    // app is told to save it at once.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let got = tokio::join!(owner_peer.text(general, "hello alice"), async {
+        while alice_peer.engine.names_key().is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "no names key came");
+            alice_peer.flush().await;
+            alice_peer.step(deadline).await;
+        }
+        assert_eq!(alice_peer.engine.take_keep(), Keep::State);
+        alice_peer.text(general, "hello alice").await
+    });
     assert_eq!(got.1.sender, owner.id());
     // A reply and a reaction travel sealed like a text, naming the message
     // by its server id.
@@ -877,13 +959,7 @@ async fn the_setup_link_founds_a_community_that_invited_people_chat_in() {
     let first = alongside(&mut owner_peer, alice_peer.text(general, "first")).await;
     assert!(first.history);
     assert_eq!(first.sender, owner.id());
-    // She joined by an invite carrying no names key, and took it from the
-    // owner's messages, which carry it.
-    assert!(alice_peer.engine.names_key().is_some());
     assert_eq!(alice_peer.engine.shown_community().unwrap().name, "Friends");
-    // Taking it sent nothing, so the app is told to save it.
-    assert!(alice_peer.engine.take_unsaved());
-    assert!(!alice_peer.engine.take_unsaved());
     assert_eq!(alice_peer.channel("general"), general);
 }
 
@@ -2088,6 +2164,8 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     assert!(alice_peer.engine.is_member());
@@ -2145,6 +2223,8 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(&mut owner_peer, alice_peer.ready(second)).await;
@@ -2215,6 +2295,8 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     owner_peer.send(general, "in general").await;
@@ -2283,6 +2365,8 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
@@ -2811,6 +2895,8 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     owner_peer.send(general, "second").await;
@@ -2851,6 +2937,8 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         clock_ahead_ms: 25 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(
@@ -2879,6 +2967,8 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         clock_ahead_ms: 25 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     // Bob hears it before his own clock moves on.
@@ -2907,6 +2997,8 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         clock_ahead_ms: 26 * HOUR_MS,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -3023,6 +3115,8 @@ async fn reconnect(server: &TestServer, peer: Peer, ahead_ms: u64, double: Doubl
         clock_ahead_ms: ahead_ms,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     }
 }
@@ -3393,6 +3487,8 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
@@ -4148,7 +4244,7 @@ async fn a_device_alone_gets_back_in_though_its_app_is_never_open_for_long() {
         for _ in 0..10 {
             bob_peer.clock_ahead_ms += 2_000;
             bob_peer.run_for(Duration::from_millis(50)).await;
-            if bob_peer.engine.take_unsaved() {
+            if std::mem::take(&mut bob_peer.asked) > Keep::Nothing {
                 state = bob_peer.engine.snapshot();
             }
         }
@@ -4751,6 +4847,8 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         clock_ahead_ms: 0,
         spaces: Vec::new(),
         space_events: Vec::new(),
+        asked: Keep::Nothing,
+        deleted_keys: false,
         addr: server.addr,
     };
     bob_peer
@@ -5920,6 +6018,8 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
                 clock_ahead_ms: 0,
                 spaces: Vec::new(),
                 space_events: Vec::new(),
+                asked: Keep::Nothing,
+                deleted_keys: false,
                 addr,
             }
         }
@@ -7863,7 +7963,11 @@ async fn a_bot_running_while_it_is_taken_out_and_added_again_reads_on() {
     owner_peer.run_for(Duration::from_millis(500)).await;
     // Its packages were dropped as it was added, by an entry of the
     // owner's: the server has it connect again and publish.
-    bot_peer.run_through_closes(Duration::from_secs(2)).await;
+    alongside(
+        &mut owner_peer,
+        bot_peer.run_through_closes(Duration::from_secs(2)),
+    )
+    .await;
     owner_peer.send(general, "back").await;
     alongside(&mut owner_peer, bot_peer.text(general, "back")).await;
     assert!(!bot_peer.heard("while out"));
@@ -9187,13 +9291,13 @@ async fn a_server_without_sealed_sending_is_asked_again_on_the_next_connection()
 async fn a_text_waiting_for_tokens_is_saved_before_anything_is_sent_for_it() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.engine.set_sealed_sending(true);
-    owner_peer.engine.take_unsaved();
+    owner_peer.engine.take_keep();
     // The token fetch answers later: nothing goes out for the text yet, so
     // only the state saved now keeps it across a reload.
     owner_peer
         .engine
         .send_text(general, "kept", owner_peer.clock());
-    assert!(owner_peer.engine.take_unsaved());
+    assert_eq!(owner_peer.engine.take_keep(), Keep::Queued);
 
     // The page reloads from that state: the text goes once it reconnects.
     let snapshot = owner_peer.engine.snapshot();
@@ -10276,4 +10380,286 @@ async fn texts_are_read_from_a_replica_that_lags_behind_the_group() {
     engine.open_space(bob_b.clock());
     bob_b.spaces.push(engine);
     bob_b.text_in(replica, chat, "two").await;
+}
+
+/// `peer`'s app closed and opened again `times` times, with what it saves;
+/// each time it runs until it reads `channel`, if `reads`.
+async fn reopened(
+    server: &TestServer,
+    mut peer: Peer,
+    (channel, reads): (u64, bool),
+    times: usize,
+    older_server: bool,
+) -> Peer {
+    for _ in 0..times {
+        // Two sets made within a second count as one when old ones go.
+        peer.run_for(Duration::from_millis(1100)).await;
+        let engine = Engine::restore(&peer.engine.snapshot(), DOMAIN).unwrap();
+        let double = Double {
+            hide_packages: older_server,
+            ..Default::default()
+        };
+        peer = Peer::connect_engine(server, engine, double).await;
+        if reads {
+            peer.ready(channel).await;
+        }
+    }
+    peer.run_for(Duration::from_millis(500)).await;
+    peer
+}
+
+/// How many key packages' secrets the app saves.
+fn packages_saved(peer: &Peer) -> usize {
+    pb::ClientState::decode(peer.engine.snapshot().as_slice())
+        .unwrap()
+        .store
+        .iter()
+        .filter(|e| e.key.starts_with(b"KeyPackage"))
+        .count()
+}
+
+#[tokio::test]
+async fn an_app_opened_many_times_saves_few_key_packages() {
+    let (server, _owner, owner_peer, general) = set_up().await;
+    // Each opening makes 11 where the server tells nothing of what it holds.
+    let peer = reopened(&server, owner_peer, (general, true), 8, true).await;
+    let saved = packages_saved(&peer);
+    assert!(saved <= 44, "{saved} key packages saved after 8 openings");
+    let peer = reopened(&server, peer, (general, true), 3, false).await;
+    let after = packages_saved(&peer);
+    assert!(after <= saved, "{after} key packages saved, {saved} before");
+}
+
+#[tokio::test]
+async fn a_device_without_the_secrets_of_the_packages_held_publishes_others() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    // Bob joins while nobody is there to add him, and loses his app's state.
+    owner_peer.run_for(Duration::from_millis(300)).await;
+    owner_peer.socket.close(None).await.unwrap();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    bob_peer.run_for(Duration::from_millis(500)).await;
+    drop(bob_peer);
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    bob_peer.run_for(Duration::from_millis(500)).await;
+
+    let engine = Engine::restore(&owner_peer.engine.snapshot(), DOMAIN).unwrap();
+    let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.send(general, "welcome back").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome back")).await;
+
+    // A restored server holds a last-resort package and no others.
+    let device = bob.device.public();
+    sqlx::query("DELETE FROM key_packages WHERE device_key = $1 AND NOT last_resort")
+        .bind(device.as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let _bob_peer = reopened(&server, bob_peer, (general, true), 1, false).await;
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM key_packages WHERE device_key = $1 AND NOT last_resort",
+    )
+    .bind(device.as_bytes().as_slice())
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, 10);
+}
+
+#[tokio::test]
+async fn a_package_claimed_before_the_device_published_others_still_adds_it() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let bob = Person::new();
+    owner_peer.double.hold_commits = true;
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut bob_peer, owner_peer.until_held()).await;
+    // Bob's app opens four times, publishing each time, before the commit
+    // that adds him by a package from before reaches the server.
+    let opening = reopened(&server, bob_peer, (general, false), 4, true);
+    let mut bob_peer = alongside(&mut owner_peer, opening).await;
+    owner_peer.release_held().await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    owner_peer.send(general, "you are in").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "you are in")).await;
+}
+
+#[tokio::test]
+async fn a_commit_received_is_saved_at_once_as_it_deleted_keys() {
+    let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    // Only the owner may send, so every commit is the owner's.
+    let (mut owner_client, _) = Client::login(&server, &owner).await;
+    let read_only = Change::SetOverwrite(pb::SetOverwrite {
+        target: Some(pb::set_overwrite::Target::Channel(general)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            comvoip_core::community::EVERYONE,
+        )),
+        allow: 0,
+        deny: comvoip_core::permissions::Permissions::SEND_MESSAGES.0,
+    });
+    let entry = owner_client.entry(&owner.identity, read_only).await;
+    owner_client.submit(entry).await.unwrap();
+    let settle = Duration::from_millis(500);
+    alongside(&mut bob_peer, owner_peer.run_for(settle)).await;
+    // How many epochs' keys Bob holds: one more with each commit.
+    let epochs = |p: &Peer| -> usize {
+        let state = pb::ClientState::decode(p.engine.snapshot().as_slice()).unwrap();
+        let channels = state.saved_groups.iter().flat_map(|g| &g.channels);
+        channels.map(|c| c.epoch_keys.len()).sum()
+    };
+    let before = epochs(&bob_peer);
+
+    // The owner's second device is added by a commit of the owner's.
+    let second = SigningKey::generate();
+    let document = document_listing(&owner, &[&owner.device, &second], 2);
+    let mut second_peer =
+        Peer::connect(&server, keys_for(&owner, &second, document), Intent::SignIn).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let kept = alongside(&mut owner_peer, async {
+        alongside(&mut second_peer, async {
+            loop {
+                assert!(tokio::time::Instant::now() < deadline, "no commit came");
+                bob_peer.flush().await;
+                bob_peer.step(deadline).await;
+                if epochs(&bob_peer) > before {
+                    return bob_peer.engine.take_keep();
+                }
+            }
+        })
+        .await
+    })
+    .await;
+    assert!(kept >= Keep::Now, "{kept:?}");
+}
+
+/// How far a text got before the app closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closed {
+    BeforeSending,
+    BeforeTheAnswer,
+    AfterTheAnswer,
+}
+
+#[tokio::test]
+async fn a_text_goes_at_once_and_once_however_the_app_closes() {
+    for closed in [
+        Closed::BeforeSending,
+        Closed::BeforeTheAnswer,
+        Closed::AfterTheAnswer,
+    ] {
+        println!("{closed:?}");
+        let (server, _owner, mut owner_peer, general) = set_up().await;
+        owner_peer.send(general, "before").await;
+        owner_peer.run_for(Duration::from_millis(300)).await;
+        // The state was last saved here: nothing later is in it.
+        let state = owner_peer.engine.snapshot();
+        owner_peer.engine.take_keep();
+        owner_peer.engine.take_queued();
+
+        owner_peer
+            .engine
+            .send_text(general, "only once", owner_peer.clock());
+        let (frames, _) = owner_peer.engine.take();
+        assert_eq!(owner_peer.engine.take_keep(), Keep::Queued);
+        let mut queued = owner_peer.engine.take_queued();
+        assert_eq!(queued.len(), 1);
+        // The server is asked nothing first.
+        let requests: Vec<_> = frames
+            .iter()
+            .map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap().request)
+            .collect();
+        assert!(
+            matches!(requests[..], [Some(Request::SendMessage(_))]),
+            "{requests:?}"
+        );
+        let Some(Request::SendMessage(first)) = &requests[0] else {
+            unreachable!()
+        };
+        let first = pb::Envelope::decode(first.envelope.as_slice()).unwrap();
+        if closed != Closed::BeforeSending {
+            owner_peer.send_frames(frames).await;
+        }
+        if closed == Closed::AfterTheAnswer {
+            owner_peer.text(general, "only once").await;
+            queued.extend(owner_peer.engine.take_queued());
+        }
+        owner_peer.socket.close(None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut engine = Engine::restore(&state, DOMAIN).unwrap();
+        for text in &queued {
+            engine.queue_again(text).unwrap();
+            // A state saved since may hold it already.
+            engine.queue_again(text).unwrap();
+        }
+        let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        owner_peer.ready(general).await;
+        owner_peer.send(general, "after").await;
+        owner_peer.run_for(Duration::from_millis(500)).await;
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 3, "before, only once, after");
+        // The app that forgot sending it shows it as any other message.
+        let shown = owner_peer
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Message(m) if m.text == "only once"))
+            .count();
+        assert_eq!(shown, 1);
+        // Sealed again under the same key, it takes another nonce.
+        if closed == Closed::BeforeSending {
+            let envelopes: Vec<Vec<u8>> =
+                sqlx::query_scalar("SELECT envelope FROM messages WHERE NOT control")
+                    .fetch_all(&server.pool)
+                    .await
+                    .unwrap();
+            assert!(envelopes.iter().all(|e| {
+                let e = pb::Envelope::decode(e.as_slice()).unwrap();
+                e.epoch == first.epoch && e.nonce != first.nonce
+            }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_text_deleted_after_the_app_closed_is_not_sent_again() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    bob_peer.send(general, "before").await;
+    // Bob's state was last saved here; what he sends is kept beside it.
+    bob_peer.run_for(Duration::from_millis(300)).await;
+    let state = bob_peer.engine.snapshot();
+    bob_peer.engine.take_queued();
+    bob_peer.send(general, "spam").await;
+    let beside = bob_peer.engine.take_queued();
+    bob_peer.socket.close(None).await.unwrap();
+
+    let spam = owner_peer.text(general, "spam").await;
+    let now = owner_peer.clock();
+    assert!(owner_peer.engine.change(
+        Change::DeleteMessage(pb::DeleteMessage {
+            channel: general,
+            message_id: spam.id.to_be_bytes().to_vec(),
+        }),
+        now,
+    ));
+    let gone = Event::MessageDeleted {
+        channel: general,
+        id: spam.id,
+    };
+    owner_peer.until(|e| *e == gone).await;
+
+    let mut engine = Engine::restore(&state, DOMAIN).unwrap();
+    for text in &beside {
+        engine.queue_again(text).unwrap();
+    }
+    let mut bob_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    alongside(&mut owner_peer, bob_peer.send(general, "after")).await;
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE NOT control")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 2, "before and after");
 }

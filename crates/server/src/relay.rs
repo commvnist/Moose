@@ -456,7 +456,7 @@ pub async fn listen(
     let ready = gateway::opened_ready(
         &app,
         community,
-        &r.session.identity,
+        &r.session,
         crate::random_bytes::<16>().to_vec(),
     )
     .await;

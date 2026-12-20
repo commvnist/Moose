@@ -1408,6 +1408,46 @@ test.describe.serial("a community from its setup link", () => {
     await ownerNav.getByRole("button", { name: "general", exact: true }).click();
   });
 
+  test("a message the app was closed on before its server had it goes out when it opens again, once", async () => {
+    const box = erin.getByRole("textbox", { name: "Message #general" });
+    await box.fill("sent as the lid closed");
+    await gatewayOf(erin).evaluate(() => {
+      (globalThis as unknown as { __gateway: { cut: boolean } }).__gateway.cut = true;
+    });
+    const saved = () =>
+      erin.evaluate(async () => {
+        const db = await new Promise<IDBDatabase>((done) => {
+          const opening = indexedDB.open("comvoip");
+          opening.onsuccess = () => done(opening.result);
+        });
+        const store = db.transaction(db.objectStoreNames[0]!).objectStore(db.objectStoreNames[0]!);
+        const read = <T>(reading: IDBRequest<T>) => new Promise<T>((done) => (reading.onsuccess = () => done(reading.result)));
+        const [keys, all] = await Promise.all([read(store.getAllKeys()), read(store.getAll())]);
+        db.close();
+        const iv = (all[keys.indexOf("account")] as { iv: Uint8Array }).iv;
+        return { mark: iv.join(), beside: keys.some((k) => String(k).endsWith("-queued")) };
+      });
+    // Once what came before is saved, nothing but the message is left to
+    // save: it stays beside the saved state for a moment.
+    let last = "";
+    await expect
+      .poll(
+        async () => {
+          const before = last;
+          last = (await saved()).mark;
+          return last === before;
+        },
+        { intervals: [2_000], timeout: 30_000 },
+      )
+      .toBe(true);
+    await box.press("Enter");
+    await expect.poll(async () => (await saved()).beside, { intervals: [10], timeout: 10_000 }).toBe(true);
+    await erin.reload();
+    for (const page of [owner, erin]) {
+      await expect(log(page).locator(".message:not(.pending)", { hasText: "sent as the lid closed" })).toHaveCount(1, { timeout: 30_000 });
+    }
+  });
+
   test("a mention notifies while the page isn't looked at, and nothing else does; push says why it is off", async () => {
     // The browser's Notification, recorded, with permission given.
     await erin.evaluate(() => {
@@ -2649,10 +2689,33 @@ test.describe.serial("a community from its setup link", () => {
     await expect(dialog.getByRole("alert")).toContainText("That isn't your recovery key.");
     // The home takes the change, but a proxy answers 502: the browser
     // finds the change at its home and goes on with the keys it kept.
+    // A message came meanwhile, and the save it asked for within 1.5 s is
+    // still due when the old keys' engines end: they must not be read then.
+    await gatewayOf(bea).evaluate(() => {
+      const g = globalThis as unknown as { __due: number | null; __hold: boolean; setTimeout: unknown; clearTimeout: unknown };
+      const { setTimeout, clearTimeout } = globalThis;
+      let held = 0;
+      g.__due = null;
+      g.__hold = true;
+      g.setTimeout = (f: () => void, ms?: number) => (ms === 1500 && g.__hold ? (g.__due = --held) : setTimeout(f, ms));
+      g.clearTimeout = (id?: number) => {
+        if (id === g.__due) g.__due = null;
+        else clearTimeout(id);
+      };
+    });
+    const saveDue = () => gatewayOf(bea).evaluate(() => (globalThis as unknown as { __due: number | null }).__due !== null);
+    await open(erin, /^Bea/);
     const finish = (url: URL) => url.pathname === "/v1/account/rotate/finish";
     await bea.context().route(finish, async (route) => {
       const landed = await route.fetch({ url: route.request().url().replace(DOMAIN_B, "127.0.0.1") });
       expect(landed.status()).toBe(204);
+      await expect(async () => {
+        await say(erin, "Bea", "said while the keys change");
+        await expect.poll(saveDue, { timeout: 3_000 }).toBe(true);
+      }).toPass({ timeout: 30_000 });
+      await gatewayOf(bea).evaluate(() => {
+        (globalThis as unknown as { __hold: boolean }).__hold = false;
+      });
       await route.fulfill({ status: 502, body: "" });
     });
     await dialog.getByLabel("Recovery key").fill(recovery);
@@ -3814,6 +3877,78 @@ test("a community founded from its setup link gets its channels and invite after
     });
     expect(preview.status).toBe(200);
     expect(await preview.json()).toMatchObject({ name: "Pottery club" });
+    await context.close();
+  } finally {
+    await stop(server);
+  }
+});
+
+/// Put before the app's engine worker: once `__break` is set, the session
+/// saved next breaks off inside that call. As after a Rust panic, it
+/// answers no call from then on, and can't be freed.
+const BREAKABLE_ENGINE = `(() => {
+  const broken = new Set();
+  const load = WebAssembly.instantiateStreaming;
+  WebAssembly.instantiateStreaming = async (...args) => {
+    const { instance, module } = await load.apply(WebAssembly, args);
+    const exports = { ...instance.exports };
+    for (const [name, call] of Object.entries(instance.exports)) {
+      if (!/^(session_|__wbg_session_free$)/.test(name)) continue;
+      exports[name] = (session, ...rest) => {
+        if (self.__break && name === "session_snapshot") {
+          self.__break = false;
+          broken.add(session);
+        }
+        if (broken.has(session)) throw new Error("recursive use of an object detected");
+        return call(session, ...rest);
+      };
+    }
+    return { instance: { exports }, module };
+  };
+})();
+`;
+
+test("a community whose engine breaks goes on from what the device saved, and keeps what is written after", async ({ browser }) => {
+  const portF = PORT + 5;
+  const domainF = "f.localhost";
+  const originF = `http://${domainF}:${portF}`;
+  const dbF = `${DB}_broken`;
+  freshDatabase(dbF);
+  const server = await startServer(dbF, domainF, portF);
+  try {
+    const { context, page } = await person(browser);
+    await page.route(ENGINE_WORKER, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") });
+      const headers = { ...response.headers() };
+      delete headers["content-encoding"];
+      delete headers["content-length"];
+      await route.fulfill({ status: response.status(), headers, body: BREAKABLE_ENGINE + (await response.text()) });
+    });
+    await page.goto(setupLink(dbF, domainF, originF));
+    await page.getByLabel("Community name").fill("Pottery club");
+    await page.getByLabel("What should people call you?").fill("Pia");
+    await page.getByRole("button", { name: "Use a passkey instead" }).click();
+    await page.getByRole("button", { name: "Create community" }).click();
+    await page.getByRole("button", { name: "general", exact: true }).click({ timeout: 30_000 });
+    await send(page, "before it breaks");
+    await expect(log(page).getByText("before it breaks")).toBeVisible({ timeout: 30_000 });
+    const breaks = () => gatewayOf(page).evaluate(() => (globalThis as unknown as { __break?: boolean }).__break);
+    await gatewayOf(page).evaluate(() => {
+      (globalThis as unknown as { __break: boolean }).__break = true;
+    });
+    await send(page, "as it breaks");
+    await expect.poll(breaks, { timeout: 30_000 }).toBe(false);
+    await send(page, "after it broke");
+    const stored = () =>
+      Number(
+        execFileSync("psql", [databaseUrl(dbF), "-Atc", "SELECT count(*) FROM messages WHERE NOT control"], { encoding: "utf8" }),
+      );
+    await expect.poll(stored, { timeout: 30_000 }).toBe(3);
+    await page.reload();
+    for (const text of ["before it breaks", "as it breaks", "after it broke"]) {
+      await expect(log(page).getByText(text)).toHaveCount(1, { timeout: 60_000 });
+    }
+    expect(stored()).toBe(3);
     await context.close();
   } finally {
     await stop(server);
@@ -5802,8 +5937,12 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     expect(cut.lock).toContain("rekeying");
     expect(cut.keys).toContain("account");
     // The tab opened before the lock, which no broadcast told, writes
-    // nothing under the old key: its next save finds the lock changed.
-    await send(other, "sent from the tab opened before the lock");
+    // nothing under the old key: its next save finds the lock changed. That
+    // is the message's, unless one under way finds it sooner.
+    await box(other)
+      .fill("sent from the tab opened before the lock", { timeout: 5_000 })
+      .then(() => box(other).press("Enter", { timeout: 5_000 }))
+      .catch(() => undefined);
     await expect(other.getByRole("heading", { name: "This device is locked" })).toBeVisible({ timeout: 30_000 });
 
     // Reopened with the server out of reach: only the PIN opens it, and
@@ -5826,9 +5965,10 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     expect(await keptMessages(page)).toBe(keptBefore);
     // The browser keeps no key that opens anything, and nothing sealed
     // under the one it made.
+    // What was queued beside the state joins it within moments.
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
     expect(shape.lock).not.toContain("rekeying");
     // Search finds what was kept before the lock: its index, sealed under
     // the key before, is made again under the new one.
@@ -6162,9 +6302,8 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
-    const shape = await storeShape(page);
-    expect(shape.cryptoKeys).toEqual([]);
-    expect(shape.keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
+    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "lock", "lock-auths@2"]);
+    expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|passphrase)$/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Lost your passkey?" })).toBeVisible();

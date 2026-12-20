@@ -14,7 +14,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use comvoip_client::{
-    Engine, Event, Intent, Keys, MoveStage, Notice, Place, Restored, Trust, Unsent, rich,
+    Engine, Event, Intent, Keep, Keys, MoveStage, Notice, Place, Restored, Trust, Unsent, rich,
 };
 use comvoip_core::account::{Suite, VaultKey};
 use comvoip_core::address::{Address, Host, suggest_name as suggest};
@@ -1347,6 +1347,22 @@ impl Session {
         })
     }
 
+    /// Queues a text that [`Session::take`] gave as `queued` after the
+    /// state this session is restored from was saved.
+    pub fn queue_again(&mut self, text: &[u8]) -> Result<(), JsError> {
+        self.engine.queue_again(text).map_err(err)
+    }
+
+    /// Drops the text of `send_id` (16 bytes) if one still waits to be
+    /// sent, and answers what to keep beside the state of that, as
+    /// [`Session::take`] gives as `queued`; undefined where none does.
+    pub fn forget_queued(&mut self, send_id: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        let id = send_id
+            .try_into()
+            .map_err(|_| JsError::new("a send id is 16 bytes"))?;
+        Ok(self.engine.forget_queued(&id))
+    }
+
     /// Gives a session restored as a member the `{"found": ...}` or
     /// `{"start": ...}` intent that founded its community or conversation,
     /// while its setup isn't yet seen done: once caught up, it adds the
@@ -1894,11 +1910,24 @@ impl Session {
             .map_err(|_| JsError::new("sealed"))?;
         js_sys::Reflect::set(&out, &"events".into(), &events.into())
             .map_err(|_| JsError::new("events"))?;
-        // Something to keep with nothing to send (a names key a received
-        // message carried, a text waiting for tokens): the app saves the
-        // state anyway.
-        let save = JsValue::from_bool(self.engine.take_unsaved());
-        js_sys::Reflect::set(&out, &"save".into(), &save).map_err(|_| JsError::new("save"))?;
+        // What to save, and whether before sending (the engine's `Keep`).
+        let keep = match self.engine.take_keep() {
+            Keep::Nothing => "nothing",
+            Keep::Soon => "soon",
+            Keep::Queued => "queued",
+            Keep::Now => "now",
+            Keep::State => "state",
+        };
+        js_sys::Reflect::set(&out, &"keep".into(), &keep.into())
+            .map_err(|_| JsError::new("keep"))?;
+        let queued: js_sys::Array = self
+            .engine
+            .take_queued()
+            .iter()
+            .map(|text| js_sys::Uint8Array::from(text.as_slice()))
+            .collect();
+        js_sys::Reflect::set(&out, &"queued".into(), &queued)
+            .map_err(|_| JsError::new("queued"))?;
         js_sys::Reflect::set(&out, &"logMoved".into(), &log_moved.into())
             .map_err(|_| JsError::new("logMoved"))?;
         Ok(out)
