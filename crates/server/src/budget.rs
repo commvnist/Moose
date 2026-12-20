@@ -18,8 +18,6 @@ pub struct Allowance {
     pub seconds: f64,
 }
 
-/// The share of an allowance to spend it to: all of it.
-pub const ALL: f64 = 1.0;
 /// The share below which a spell of refusals is over, and the next one is
 /// told of again.
 const OVER: f64 = 0.5;
@@ -47,22 +45,22 @@ impl Spent {
         self.told &= self.share() >= OVER;
     }
 
-    /// The seconds until one more thing of `bytes` fits within the share
-    /// `limit` of the allowance, if it doesn't at `now`. Spends nothing.
-    pub fn wait(&mut self, of: &Allowance, bytes: usize, limit: f64, now: u64) -> Option<u64> {
+    /// The seconds until one more thing of `bytes` fits within the
+    /// allowance, if it doesn't at `now`. Spends nothing.
+    pub fn wait(&mut self, of: &Allowance, bytes: usize, now: u64) -> Option<u64> {
         self.refill(of, now);
         let with = (self.count + 1.0 / of.count).max(self.bytes + bytes as f64 / of.bytes);
-        let over = with - limit;
+        let over = with - 1.0;
         // Beyond what adding up shares can be off by.
         (over > 1e-9).then(|| (over * of.seconds).ceil() as u64)
     }
 
-    /// Spends one thing of `bytes`, never past `limit`: what was taken
+    /// Spends one thing of `bytes`, never past the allowance: what was taken
     /// unasked (before there was a limit, or by another process) leaves no
     /// one waiting longer than one whole refill.
-    pub fn spend(&mut self, of: &Allowance, bytes: usize, limit: f64, now: u64) {
+    pub fn spend(&mut self, of: &Allowance, bytes: usize, now: u64) {
         self.refill(of, now);
-        let sum = |spent: f64, more: f64| (spent + more).min(limit).max(spent);
+        let sum = |spent: f64, more: f64| (spent + more).min(1.0);
         self.count = sum(self.count, 1.0 / of.count);
         self.bytes = sum(self.bytes, bytes as f64 / of.bytes);
     }
@@ -101,6 +99,26 @@ impl<K: Eq + Hash> Budget<K> {
             self.swept = self.each.len();
         }
         self.each.entry(key).or_default()
+    }
+
+    /// The keys `of` names an allowance for that spent the largest shares of
+    /// it at `now`, at most `count`, the largest first.
+    pub fn most<'a>(
+        &mut self,
+        count: usize,
+        now: u64,
+        of: impl Fn(&K) -> Option<&'a Allowance>,
+    ) -> Vec<&K> {
+        let mut spent: Vec<(&K, f64)> = Vec::new();
+        for (key, each) in &mut self.each {
+            if let Some(allowance) = of(key) {
+                each.refill(allowance, now);
+                spent.push((key, each.share()));
+            }
+        }
+        spent.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        spent.truncate(count);
+        spent.into_iter().map(|(key, _)| key).collect()
     }
 
     /// `old` goes on as `new`, with what it spent.

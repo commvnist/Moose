@@ -14,7 +14,9 @@
 //!   day ahead; it bounds those together, however many there are.
 //! - Moving to a new key, changing a recovery key and removing a device
 //!   share smaller ones of their own, so spending the rest doesn't hold up
-//!   getting rid of a thief, nor do many such moves hold up the rest.
+//!   getting rid of a thief, nor do many such moves hold up the rest. Who
+//!   signed nothing with their recovery key in the last 30 days has another
+//!   to do so from, which takes over a hundred identities to spend.
 //! - Who manages the space, or moderates the channel an entry is for, shares
 //!   none, so nothing others write keeps them from ending it.
 //!
@@ -37,7 +39,7 @@ use comvoip_core::permissions::Permissions;
 use comvoip_proto::Message;
 use comvoip_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
 
-use crate::budget::{ALL, Allowance, Budget, Spent};
+use crate::budget::{Allowance, Budget};
 
 const HOUR: f64 = 3600.0;
 const KIB: f64 = 1024.0;
@@ -72,20 +74,42 @@ static TOGETHER: Allowance = Allowance {
     seconds: 24.0 * HOUR,
 };
 
-/// What either may write together against a thief ([`Counted::limit`] past
-/// [`ALL`]), beside [`TOGETHER`].
+/// What each person may write to remove devices the log lists, and as much
+/// again signed by their recovery key, beside the rest: so whoever holds
+/// their identity key can't keep them from either by spending the rest, and
+/// it takes tens of identities to spend [`RECOVERING_TOGETHER`]. Such a
+/// thief can spend the room for removals, by listing devices they made up
+/// and removing those. A move signed by the recovery key then removes all
+/// the thief listed, and the thief can't spend the room for that.
+static AGAINST_THIEF: Allowance = Allowance {
+    count: 10.0,
+    bytes: 24.0 * KIB,
+    seconds: 12.0 * HOUR,
+};
+
+/// What either may write together of that, beside [`TOGETHER`].
 static RECOVERING_TOGETHER: Allowance = Allowance {
     count: 1_000.0,
     bytes: 1024.0 * KIB,
     seconds: 24.0 * HOUR,
 };
 
-/// As [`ALL`], for removing a device the log lists: a stolen one can't keep
-/// itself from being removed by spending its owner's allowance.
-const REMOVING: f64 = 1.5;
-/// As [`ALL`], for what a recovery key signed: whoever holds someone's
-/// stolen identity key can't keep them from it by spending all of the above.
-const RECOVERING: f64 = 2.0;
+/// What either may write together, beside all of these, as the first entry
+/// in [`FIRST_AGAIN_SECONDS`] that someone's recovery key signed, of
+/// [`FIRST_BYTES`] at most. Spending it takes over 100 identities that
+/// signed none in that time, each with a move and a dispute of it, and as
+/// many new ones each day to keep it spent. With it, room for 22 MiB and
+/// 26,000 entries comes back a day for all who manage nothing, however many
+/// they are, beside one leave for each join.
+static FIRST_TOGETHER: Allowance = Allowance {
+    count: 2_000.0,
+    bytes: 2048.0 * KIB,
+    seconds: 24.0 * HOUR,
+};
+/// Room for the longest document, which a move carries on: a thief may have
+/// made it that long.
+const FIRST_BYTES: usize = 10 * 1024;
+const FIRST_AGAIN_SECONDS: u64 = 30 * 24 * 3600;
 
 /// How long someone who joined is a newcomer.
 const NEWCOMER_SECONDS: u64 = 24 * 3600;
@@ -106,52 +130,98 @@ pub struct Over {
     /// Seconds until it fits, if nothing else is written meanwhile.
     pub wait: u64,
     pub who: Whose,
+    /// Who spent most of what is shared, if that is spent and this spell is
+    /// to be logged.
+    pub most: Vec<PublicKey>,
     /// Whether this spell of refusals is to be logged: its first.
     pub tell: bool,
 }
 
-/// What those who manage nothing share.
+/// What an entry is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Shared {
-    newcomers: bool,
-    recovering: bool,
+enum Purpose {
+    /// Anything, by one who manages the space, or the channel it is for, or
+    /// doesn't. What someone spent of one allowance they don't owe of the
+    /// other, so one who was just given a role can use it.
+    Rest { manages: bool },
+    /// Removing a device the log lists.
+    Removal,
+    /// Moving to a new key or changing the recovery key: a recovery key
+    /// signed it.
+    Recovery,
 }
 
-impl Shared {
+impl Purpose {
+    const ALL: [Purpose; 4] = [
+        Purpose::Rest { manages: false },
+        Purpose::Rest { manages: true },
+        Purpose::Removal,
+        Purpose::Recovery,
+    ];
+
+    /// What each person may write for it.
     fn allowance(self) -> &'static Allowance {
-        if self.recovering {
-            &RECOVERING_TOGETHER
-        } else {
-            &TOGETHER
+        match self {
+            Purpose::Rest { manages: false } => &MEMBER,
+            Purpose::Rest { manages: true } => &MANAGER,
+            Purpose::Removal | Purpose::Recovery => &AGAINST_THIEF,
         }
     }
 }
 
-/// How an entry counts.
+/// What those who manage nothing share, newcomers and others apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Shared {
+    newcomers: bool,
+    part: Part,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Rest,
+    AgainstThief,
+    First,
+}
+
+impl Shared {
+    fn allowance(self) -> &'static Allowance {
+        match self.part {
+            Part::Rest => &TOGETHER,
+            Part::AgainstThief => &RECOVERING_TOGETHER,
+            Part::First => &FIRST_TOGETHER,
+        }
+    }
+}
+
+/// One way an entry may count: whose allowance for what, and what is shared
+/// of it, if anything.
+#[derive(Debug, Clone, Copy)]
+struct Way {
+    person: PublicKey,
+    purpose: Purpose,
+    shared: Option<Shared>,
+}
+
+/// Who wrote an entry, and what for.
 struct Counted {
-    /// Who wrote it: for a move to a new key, who held the one it replaces.
+    /// For a move to a new key, who held the one it replaces.
     person: PublicKey,
     /// Their key in the member list, if they are in it. It differs when a
     /// thief moved them to a key and they dispute it, as the holder of the
     /// one before: then what the thief spent isn't theirs.
     member: Option<PublicKey>,
-    /// As one who manages the space, or the channel the entry is for. What
-    /// someone spent of one allowance they don't owe of the other, so one
-    /// who was just given a role can use it.
     manages: bool,
-    bytes: usize,
-    limit: f64,
+    purpose: Purpose,
 }
 
 impl Counted {
-    fn new(state: &Community, entry: &CommunityEntry, signer: PublicKey, bytes: usize) -> Self {
+    fn new(state: &Community, entry: &CommunityEntry, signer: PublicKey) -> Self {
         let change = entry.change.as_ref();
         // A statement that names someone else's key is refused when the
         // entry is applied, and counts for nothing then.
         let person = match change {
-            Some(Change::RotateIdentity(r)) if !state.is_member(&signer) => {
-                replaced(r).unwrap_or(signer)
-            }
+            Some(Change::RotateIdentity(r)) => replaced(r).unwrap_or(signer),
+            Some(Change::ChangeRecovery(c)) => changed(c).unwrap_or(signer),
             _ => signer,
         };
         let member = if state.is_member(&person) {
@@ -170,17 +240,14 @@ impl Counted {
             person,
             member,
             manages,
-            bytes,
-            limit: match change {
-                Some(Change::RotateIdentity(_) | Change::ChangeRecovery(_)) => RECOVERING,
-                Some(Change::UpdateIdentity(u)) if removes_a_device(state, &person, u) => REMOVING,
-                _ => ALL,
+            purpose: match change {
+                Some(Change::RotateIdentity(_) | Change::ChangeRecovery(_)) => Purpose::Recovery,
+                Some(Change::UpdateIdentity(u)) if removes_a_device(state, &person, u) => {
+                    Purpose::Removal
+                }
+                _ => Purpose::Rest { manages },
             },
         }
-    }
-
-    fn allowance(&self) -> &'static Allowance {
-        if self.manages { &MANAGER } else { &MEMBER }
     }
 }
 
@@ -242,17 +309,53 @@ fn replaced(r: &pb::RotateIdentity) -> Option<PublicKey> {
     PublicKey::from_bytes(&statement.old_identity_key).ok()
 }
 
+/// Whose recovery key a change replaces, as its statement says.
+fn changed(c: &pb::ChangeRecovery) -> Option<PublicKey> {
+    let statement = pb::RecoveryChange::decode(c.statement.as_ref()?.body.as_slice()).ok()?;
+    PublicKey::from_bytes(&statement.identity_key).ok()
+}
+
 /// What each person spent of their allowances in one space, and those who
 /// manage nothing of theirs together.
 #[derive(Debug, Default)]
 pub struct LogAllowance {
-    /// By person, as a manager or not.
-    each: Budget<(PublicKey, bool)>,
+    each: Budget<(PublicKey, Purpose)>,
     shared: Budget<Shared>,
     /// When this server stored the joins of the last day or so.
-    joined: HashMap<PublicKey, u64>,
-    /// Joins held when those older were last dropped.
+    joined: Lately,
+    /// When it stored the last entry each person's recovery key signed, of
+    /// the last month or so.
+    recovered: Lately,
+}
+
+/// When something last happened to whom, forgotten some time after it no
+/// longer matters.
+#[derive(Debug, Default)]
+struct Lately {
+    at: HashMap<PublicKey, u64>,
+    /// How many were held when the old ones were last dropped.
     swept: usize,
+}
+
+impl Lately {
+    fn note(&mut self, who: PublicKey, now: u64, within: u64) {
+        if self.at.len() > 2 * self.swept + 64 {
+            self.at.retain(|_, at| now.saturating_sub(*at) < within);
+            self.swept = self.at.len();
+        }
+        self.at.insert(who, now);
+    }
+
+    fn since(&self, who: &PublicKey, now: u64, within: u64) -> bool {
+        let at = self.at.get(who);
+        at.is_some_and(|at| now.saturating_sub(*at) < within)
+    }
+
+    fn rename(&mut self, old: &PublicKey, new: PublicKey) {
+        if let Some(at) = self.at.remove(old) {
+            self.at.insert(new, at);
+        }
+    }
 }
 
 impl LogAllowance {
@@ -276,61 +379,148 @@ impl LogAllowance {
         if matches!(entry.change, Some(Change::Leave(_))) {
             return Ok(());
         }
-        let counted = Counted::new(state, entry, signer, bytes);
-        if let Some(shared) = self.shared(&counted, now) {
-            let of = shared.allowance();
-            let spent = self.shared.of(shared, of, now);
-            if let Some(wait) = spent.wait(of, bytes, ALL, now) {
-                return Err(Over {
-                    wait,
-                    who: if shared.newcomers {
-                        Whose::Newcomers
-                    } else {
-                        Whose::Members
-                    },
-                    tell: spent.first_refusal(),
-                });
-            }
-        }
-        let Some(wait) = self.person_waits(&counted, now) else {
+        let counted = Counted::new(state, entry, signer);
+        let (_, refused) = self.way(state, &counted, voucher, bytes, now);
+        let Some((wait, way, shared)) = refused else {
             return Ok(());
         };
-        if let Some(voucher) = voucher.filter(|v| state.is_member(v))
-            && self
-                .person_waits(&Counted::new(state, entry, voucher, bytes), now)
-                .is_none()
-        {
-            return Ok(());
+        if let Some(shared) = shared {
+            let tell = self
+                .shared
+                .of(shared, shared.allowance(), now)
+                .first_refusal();
+            return Err(Over {
+                wait,
+                who: if shared.newcomers {
+                    Whose::Newcomers
+                } else {
+                    Whose::Members
+                },
+                most: if tell {
+                    self.most(state, shared, now)
+                } else {
+                    vec![]
+                },
+                tell,
+            });
         }
+        let spent = self
+            .each
+            .of((way.person, way.purpose), way.purpose.allowance(), now);
         Err(Over {
             wait,
             who: Whose::Person(counted.person),
+            most: vec![],
             // Anyone may name a key their own is to replace: the owner is
             // told of a person only by what that person signed.
-            tell: counted.person == signer && self.person(&counted, now).first_refusal(),
+            tell: counted.person == signer && spent.first_refusal(),
         })
     }
 
-    /// What `counted` shares with others who manage nothing.
-    fn shared(&self, counted: &Counted, now: u64) -> Option<Shared> {
-        (!counted.manages).then(|| Shared {
-            newcomers: counted.member.is_none_or(|member| {
-                let joined = self.joined.get(&member);
-                joined.is_some_and(|at| now.saturating_sub(*at) < NEWCOMER_SECONDS)
-            }),
-            recovering: counted.limit > ALL,
-        })
+    /// The way `counted` counts, or its last one and why none has room: the
+    /// seconds until one has, that one, and what is shared of it if that is
+    /// what is spent.
+    fn way(
+        &mut self,
+        state: &Community,
+        counted: &Counted,
+        voucher: Option<PublicKey>,
+        bytes: usize,
+        now: u64,
+    ) -> (Way, Option<(u64, Way, Option<Shared>)>) {
+        let newcomers = counted
+            .member
+            .is_none_or(|member| self.joined.since(&member, now, NEWCOMER_SECONDS));
+        let way = |purpose, part| Way {
+            person: counted.person,
+            purpose,
+            shared: (!counted.manages).then_some(Shared { newcomers, part }),
+        };
+        let first = bytes <= FIRST_BYTES
+            && !self
+                .recovered
+                .since(&counted.person, now, FIRST_AGAIN_SECONDS);
+        let rest = Purpose::Rest {
+            manages: counted.manages,
+        };
+        let (one, other) = match counted.purpose {
+            Purpose::Rest { .. } => (None, way(rest, Part::Rest)),
+            // Someone who removes many devices goes on as with any change.
+            Purpose::Removal => (
+                Some(way(Purpose::Removal, Part::AgainstThief)),
+                way(rest, Part::Rest),
+            ),
+            Purpose::Recovery => (
+                first.then(|| way(Purpose::Recovery, Part::First)),
+                way(Purpose::Recovery, Part::AgainstThief),
+            ),
+        };
+        let mut refused: Option<(u64, Way, Option<Shared>)> = None;
+        for mut way in one.into_iter().chain([other]) {
+            let Some((wait, shared)) = self.refusal(state, &mut way, voucher, bytes, now) else {
+                return (way, None);
+            };
+            if refused.is_none_or(|(least, ..)| wait <= least) {
+                refused = Some((wait, way, shared));
+            }
+        }
+        (other, refused)
     }
 
-    fn person(&mut self, counted: &Counted, now: u64) -> &mut Spent {
-        let key = (counted.person, counted.manages);
-        self.each.of(key, counted.allowance(), now)
+    /// Why `way` has no room for `bytes`: the seconds until it has, and what
+    /// is shared of it if that is spent. Where only its person's room is, it
+    /// goes on as the voucher's.
+    fn refusal(
+        &mut self,
+        state: &Community,
+        way: &mut Way,
+        voucher: Option<PublicKey>,
+        bytes: usize,
+        now: u64,
+    ) -> Option<(u64, Option<Shared>)> {
+        if let Some(shared) = way.shared {
+            let of = shared.allowance();
+            if let Some(wait) = self.shared.of(shared, of, now).wait(of, bytes, now) {
+                return Some((wait, Some(shared)));
+            }
+        }
+        let mut waits = |person, purpose: Purpose| {
+            let of = purpose.allowance();
+            self.each
+                .of((person, purpose), of, now)
+                .wait(of, bytes, now)
+        };
+        let wait = waits(way.person, way.purpose)?;
+        if let Some(voucher) = voucher.filter(|v| state.is_member(v)) {
+            let purpose = Purpose::Rest {
+                manages: manages(state, &voucher),
+            };
+            if waits(voucher, purpose).is_none() {
+                (way.person, way.purpose) = (voucher, purpose);
+                return None;
+            }
+        }
+        Some((wait, None))
     }
 
-    fn person_waits(&mut self, counted: &Counted, now: u64) -> Option<u64> {
-        let (of, limit) = (counted.allowance(), counted.limit);
-        self.person(counted, now)
-            .wait(of, counted.bytes, limit, now)
+    /// The few members who spent most of their own of what is `shared`.
+    fn most(&mut self, state: &Community, shared: Shared, now: u64) -> Vec<PublicKey> {
+        let joined = &self.joined;
+        let spent = self.each.most(5, now, |(person, purpose)| {
+            let part = match purpose {
+                Purpose::Rest { manages: true } => return None,
+                Purpose::Rest { manages: false } => Part::Rest,
+                Purpose::Removal | Purpose::Recovery => Part::AgainstThief,
+            };
+            (state.is_member(person)
+                && (part == Part::Rest) == (shared.part == Part::Rest)
+                && joined.since(person, now, NEWCOMER_SECONDS) == shared.newcomers
+                && !manages(state, person))
+            .then(|| purpose.allowance())
+        });
+        let mut most: Vec<PublicKey> = spent.into_iter().map(|(person, _)| *person).collect();
+        most.dedup();
+        most
     }
 
     /// Counts an entry stored at `now` on top of `state`, as
@@ -350,50 +540,55 @@ impl LogAllowance {
         let Ok(signer) = PublicKey::from_bytes(&entry.author) else {
             return;
         };
-        let mut counted = Counted::new(state, &entry, signer, bytes);
-        if let Some(shared) = self.shared(&counted, now) {
+        let counted = Counted::new(state, &entry, signer);
+        let (way, _) = self.way(state, &counted, voucher, bytes, now);
+        if let Some(shared) = way.shared {
             let of = shared.allowance();
-            self.shared.of(shared, of, now).spend(of, bytes, ALL, now);
+            self.shared.of(shared, of, now).spend(of, bytes, now);
         }
-        if self.person_waits(&counted, now).is_some()
-            && let Some(voucher) = voucher
-        {
-            counted = Counted::new(state, &entry, voucher, bytes);
-        }
-        let (of, limit) = (counted.allowance(), counted.limit);
-        self.person(&counted, now).spend(of, bytes, limit, now);
+        let of = way.purpose.allowance();
+        self.each
+            .of((way.person, way.purpose), of, now)
+            .spend(of, bytes, now);
+        self.note_recovery(&counted, now);
     }
 
     /// Counts an entry read from the log at `now`, that this server stored
     /// at `stored_at` on top of `state`.
     pub fn count_stored(&mut self, state: &Community, signed: &Signed, stored_at: u64, now: u64) {
+        let ago = now.saturating_sub(stored_at);
         // All it spent is back by now.
-        if now.saturating_sub(stored_at) >= TOGETHER.seconds as u64 {
-            return;
+        if ago < TOGETHER.seconds as u64 {
+            self.count(state, signed, None, stored_at.min(now));
+        } else if ago < FIRST_AGAIN_SECONDS
+            && let Ok(entry) = CommunityEntry::decode(signed.body.as_slice())
+            && let Ok(signer) = PublicKey::from_bytes(&entry.author)
+        {
+            self.note_recovery(&Counted::new(state, &entry, signer), stored_at);
         }
-        self.count(state, signed, None, stored_at.min(now));
+    }
+
+    fn note_recovery(&mut self, counted: &Counted, now: u64) {
+        if counted.purpose == Purpose::Recovery {
+            self.recovered
+                .note(counted.person, now, FIRST_AGAIN_SECONDS);
+        }
     }
 
     /// Takes in what an entry stored at `now` did.
     pub fn follow(&mut self, effect: &Effect, now: u64) {
         match effect {
             Effect::MemberJoined(who) => {
-                if self.joined.len() > 2 * self.swept + 64 {
-                    let newcomer = |at: &u64| now.saturating_sub(*at) < NEWCOMER_SECONDS;
-                    self.joined.retain(|_, at| newcomer(at));
-                    self.swept = self.joined.len();
-                }
-                self.joined.insert(*who, now);
+                self.joined.note(*who, now, NEWCOMER_SECONDS);
             }
             // A person who moved to a new key spent what they did under the
-            // old one, and is as new.
+            // old one, is as new, and moved once already.
             Effect::IdentityRotated { old, new } => {
-                for manages in [false, true] {
-                    self.each.rename(&(*old, manages), (*new, manages));
+                for purpose in Purpose::ALL {
+                    self.each.rename(&(*old, purpose), (*new, purpose));
                 }
-                if let Some(at) = self.joined.remove(old) {
-                    self.joined.insert(*new, at);
-                }
+                self.joined.rename(old, *new);
+                self.recovered.rename(old, *new);
             }
             // It came here, where its entries before were stored all at
             // once; or it left, and this server takes no more.
@@ -496,5 +691,25 @@ mod tests {
         assert_eq!(waits(now - 30 * DAY, now, now, false), Some(216));
         // Years of entries a move just stored hold no one up.
         assert_eq!(waits(now - 30 * DAY, now, now, true), None);
+    }
+    #[test]
+    fn the_first_refusal_of_a_spell_names_who_spent_most() {
+        let now = 100 * DAY;
+        let (bob, log, state) = busy(now);
+        let last = log.last().unwrap();
+        let entry = CommunityEntry::decode(last.body.as_slice()).unwrap();
+        let mut allowance = LogAllowance::default();
+        for _ in 0..10_000 {
+            allowance.count(&state, last, None, now);
+        }
+        let mut refused = || {
+            allowance
+                .check(&state, &entry, bob.public(), None, 300, now)
+                .unwrap_err()
+        };
+        let over = refused();
+        assert_eq!((over.who, over.tell), (Whose::Members, true));
+        assert_eq!(over.most, [bob.public()]);
+        assert!(!refused().tell);
     }
 }

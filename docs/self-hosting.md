@@ -442,24 +442,37 @@ devices refused with "too many requests" until others close.
 
 Changes to a community or group (who is in it, its channels, roles and
 invites, names, deleted messages) go in a log every member's app reads and
-which is never pruned. So that nobody can fill it:
+which is never pruned. Past 64 MiB or 100,000 changes it can't move to
+another server. Limits make filling it take days, not minutes:
 
 - A member may write 200 changes or 128 KiB at once, which come back over
   12 hours; someone who manages the community, 5,000 or 4 MiB.
 - People who joined within the last day may write 10,000 changes or 8 MiB
   a day together, joining included. Members who joined earlier and manage
   nothing have as much together, apart from that.
-- Moving to a new key after a theft, changing a recovery key and removing
-  a device have room of their own, so they go through when the rest is
-  spent: 1,000 changes or 1 MiB a day for each of those two groups.
+- Removing a device, and moving to a new key after a theft, have room of
+  their own: 10 changes or 24 KiB each per person and 12 hours, and 1,000
+  or 1 MiB a day for each of those two groups together. The first move in
+  30 days has another 2,000 or 2 MiB, so holding those up takes over 100
+  accounts, and as many new ones each day. A new recovery key counts as
+  any other change.
 
-What doesn't fit waits and goes through later. The server's log has one
-warning for each spell in which a limit is met. If it names people who
-joined within the last day, close the invites they came by: until then
-other newcomers may have to wait, but nobody else does. If it names a
-member, or members without a role that manages, remove those who mean to
-fill the log. People who manage the community share no limit with others,
-so a flood can't keep them from doing so.
+People who manage the community share no limit with others, so a flood
+can't keep them from ending it.
+
+What doesn't fit waits and goes through later, or the app says when to try
+again. The server's log has one warning for each spell in which a limit is
+met. For a limit people share, `most` names the keys that wrote the most.
+If it is about people who joined within the last day, close the invites
+they came by and remove them: until then other newcomers may have to wait,
+but nobody else does. If it is about members without a role that manages,
+look at those it names, and remove the ones that mean to fill the log.
+
+Act on these warnings. The limits slow a flood down; they don't end it.
+Accounts made a day ahead can still hold up what members who manage nothing
+change, such as a nickname, an invite or a new or removed device, until you
+remove them and the room comes back. A flood that goes on without pause
+from both groups fills the log in about two days.
 
 "Joined" is when this server stored it. A community that moves to another
 server starts there with nothing spent and no newcomers; after restoring

@@ -8,7 +8,9 @@
 mod common;
 
 use common::*;
-use comvoip_core::identity::sign_rotation;
+use comvoip_core::identity::{
+    issue_device_certificate, rotate_identity, sign_recovery_change, sign_rotation,
+};
 use comvoip_core::names::{self, Field};
 use comvoip_core::permissions::Permissions;
 use comvoip_server::community::Failure;
@@ -572,8 +574,8 @@ async fn new_identities_hold_up_only_other_newcomers() {
     writer.write(&member, nickname(&member, 0)).await.unwrap();
     let (next, change) = new_key(&member.recovery, member.id(), 2, 1, writer.now);
     writer.write(&next, change).await.unwrap();
-    // Whose old key was taken too disputes the move.
-    let (next, change) = new_key(&member.recovery, member.id(), 3, 1, writer.now);
+    // Whose old key was taken too disputes the move, at any length.
+    let (next, change) = new_key(&member.recovery, member.id(), 3, 3_000, writer.now);
     writer.write(&next, change).await.unwrap();
     let delete = Change::DeleteMessage(pb::DeleteMessage {
         channel,
@@ -618,7 +620,7 @@ async fn identities_prepared_ahead_are_bounded_together() {
     spend_all(&writer, &prepared).await;
     let wrote = size(&server).await.1 - before.1;
     assert!(
-        (8 << 20..=(9 << 20) + 100_000).contains(&wrote),
+        (8 << 20..=11 << 20).contains(&wrote),
         "{wrote} bytes by 90 prepared identities"
     );
     let delete = Change::DeleteMessage(pb::DeleteMessage {
@@ -787,4 +789,183 @@ async fn a_move_by_a_thief_is_disputed_though_the_thief_spent_everything() {
     writer.write(&next, change).await.unwrap();
     let members = server.app.community.state().await.unwrap().members;
     assert!(!members.contains_key(&thief.id()), "the thief stays");
+}
+
+/// However many recoveries some accounts made ahead write, a member whose
+/// key was stolen replaces it at once, though only once.
+#[tokio::test]
+async fn accounts_prepared_ahead_hold_up_no_one_s_recovery() {
+    let (server, _owner, mut people, _channel) = established(80).await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let prepared = people.split_off(2);
+    spend_all(&writer, &prepared).await;
+    let member = &people[0];
+    let (next, change) = new_key(&member.recovery, member.id(), 2, 1, writer.now);
+    let moved = writer.write(&next, change).await.unwrap();
+
+    // Another is no first one: not under the new key, nor once a restart
+    // reads the log, nor days later.
+    let (again, change) = new_key(&member.recovery, next.id(), 3, 1, writer.now);
+    let waits = writer.write(&again, change.clone()).await;
+    assert!(waits.is_err(), "a second move found room");
+    sqlx::query(
+        "UPDATE governance_log SET appended_at = now() - interval '2 days' WHERE sequence = $1",
+    )
+    .bind(moved as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let at = writer.now;
+    let server = server.restart().await;
+    let writer = Writer {
+        server: &server,
+        now: at,
+    };
+    let waits = writer.write(&again, change).await;
+    assert!(waits.is_err(), "a restart made it a first one");
+}
+
+/// Who holds someone's identity key can spend the room for removing devices
+/// on ones they made up. The recovery key removes them all the same.
+#[tokio::test]
+async fn a_recovery_removes_devices_a_thief_listed_and_spent_the_room_to_remove() {
+    let (server, owner, _client) = founded().await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let bob = writer.joined(&owner).await;
+    let mut made_up: Vec<SigningKey> = (0..12).map(|_| SigningKey::generate()).collect();
+    let mut revoked = Vec::new();
+    let mut version = 2;
+    let mut removed = 0;
+    let document = |listed: &[SigningKey], revoked: &[PublicKey], version| {
+        let listed = listed.iter().chain([&bob.device]);
+        Change::UpdateIdentity(pb::UpdateIdentity {
+            document: Some(sign_document(
+                &bob.identity,
+                &DocumentContent {
+                    recovery: bob.recovery.public(),
+                    address: Address::parse("bob@home.example").unwrap(),
+                    display_name: "Bob".into(),
+                    devices: listed
+                        .map(|d| issue_device_certificate(&bob.identity, d.public(), "x", 1))
+                        .collect(),
+                    revoked: revoked.to_vec(),
+                    version,
+                },
+            )),
+        })
+    };
+    writer
+        .write(&bob, document(&made_up, &revoked, version))
+        .await
+        .unwrap();
+    let mut n = 0;
+    while writer.write(&bob, nickname(&bob, n)).await.is_ok() {
+        n += 1;
+    }
+    loop {
+        version += 1;
+        revoked.push(made_up.pop().expect("12 removals took room").public());
+        let change = document(&made_up, &revoked, version);
+        if writer.write(&bob, change).await.is_err() {
+            break;
+        }
+        removed += 1;
+    }
+    assert_eq!(removed, 10, "removals past what the rest may take");
+
+    let (next, change) = new_key(&bob.recovery, bob.id(), version + 1, 1, writer.now);
+    writer.write(&next, change).await.unwrap();
+    let members = server.app.community.state().await.unwrap().members;
+    let listed = &members[&next.id()].identity.document().devices;
+    assert!(listed.is_empty(), "{} devices left", listed.len());
+}
+
+/// Who holds someone's identity key can't spend the room for their recovery
+/// on what another account's recovery key signed, as them or vouching.
+#[tokio::test]
+async fn a_thief_can_t_spend_someone_s_recoveries_on_another_account_s() {
+    for vouching in [false, true] {
+        let (server, owner, mut people, _channel) = established(1).await;
+        let began = now();
+        let later = Writer {
+            server: &server,
+            now: began + 301,
+        };
+        let other = people.pop().unwrap();
+        let head = server.app.community.head().await.unwrap();
+        let mut recovery = &other.recovery;
+        let keys: Vec<RecoveryKey> = (0..30).map(|_| RecoveryKey::generate()).collect();
+        for (n, next) in keys.iter().enumerate() {
+            let statement = sign_recovery_change(recovery, other.id(), next.public(), began);
+            let change = Change::ChangeRecovery(pb::ChangeRecovery {
+                statement: Some(statement),
+            });
+            let done = if vouching {
+                let entry = later.signed(&other, began, change).await;
+                let sequence = head.sequence + 1 + n as u64;
+                let relay = vouch(&owner, &head.root_hash, sequence, &entry);
+                let device = &owner.device;
+                later.submit(&owner, device, &entry, Some(&relay)).await
+            } else {
+                later.write(&owner, change).await
+            };
+            if done.is_err() {
+                break;
+            }
+            recovery = next;
+        }
+        let (next, change) = new_key(&owner.recovery, owner.id(), 2, 1, later.now);
+        let moved = later.write(&next, change).await;
+        assert!(moved.is_ok(), "vouching: {vouching}: {moved:?}");
+    }
+}
+
+/// Whoever holds someone's identity key can make their document long, which
+/// the move by their recovery key carries on. It still is a first one.
+#[tokio::test]
+async fn a_thief_s_long_document_holds_up_no_one_s_recovery() {
+    let (server, _owner, mut people, _channel) = established(80).await;
+    let writer = Writer {
+        server: &server,
+        now: now(),
+    };
+    let prepared = people.split_off(2);
+    let member = &people[0];
+    let document = DocumentContent {
+        recovery: member.recovery.public(),
+        address: Address::parse("someone@home.example").unwrap(),
+        display_name: "x".into(),
+        devices: vec![],
+        revoked: (0..100).map(|_| SigningKey::generate().public()).collect(),
+        version: 2,
+    };
+    let document = sign_document(&member.identity, &document);
+    let listed = Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(document.clone()),
+    });
+    writer.write(member, listed).await.unwrap();
+    spend_all(&writer, &prepared).await;
+
+    let next = Person::new();
+    let certificate = issue_device_certificate(&next.identity, next.device.public(), "x", 1);
+    let (statement, new) = rotate_identity(
+        &member.recovery,
+        &document,
+        &next.identity,
+        &certificate,
+        writer.now,
+    )
+    .unwrap();
+    let change = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(new),
+    });
+    let moved = writer.write(&next, change).await;
+    assert!(moved.is_ok(), "{moved:?}");
 }

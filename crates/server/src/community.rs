@@ -2305,13 +2305,21 @@ impl CommunityService {
             .lock()
             .expect("allowance lock")
             .check(state, entry, signer, voucher, bytes, now);
-        let Over { wait, who, tell } = over.err()?;
+        let Over {
+            wait,
+            who,
+            most,
+            tell,
+        } = over.err()?;
         if tell {
             let space = self.space;
+            let hex = |key: &PublicKey| -> String {
+                key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+            };
+            let most = most.iter().map(hex).collect::<Vec<_>>().join(" ");
             match who {
                 Whose::Person(who) => {
-                    let member: String =
-                        who.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+                    let member = hex(&who);
                     tracing::warn!(
                         space,
                         member,
@@ -2321,13 +2329,15 @@ impl CommunityService {
                 Whose::Newcomers => {
                     tracing::warn!(
                         space,
-                        "people who joined within the last day wrote as much to this log as newcomers may together for now; their further changes and new joins wait, nobody else's. Close the invites they came by if they mean to fill it"
+                        most,
+                        "people who joined within the last day wrote as much to this log as newcomers may together for now; their further changes and new joins wait, nobody else's. Close the invites they came by if they mean to fill it, and remove them; `most` names who wrote the most"
                     );
                 }
                 Whose::Members => {
                     tracing::warn!(
                         space,
-                        "members without a role that manages wrote as much to this log as they may together for now; their further changes wait. Remove those who mean to fill it"
+                        most,
+                        "members without a role that manages wrote as much to this log as they may together for now; their further changes wait. Remove those who mean to fill it; `most` names who wrote the most"
                     );
                 }
             }
