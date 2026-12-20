@@ -900,6 +900,58 @@ async fn one_network_has_few_unknown_servers_looked_up() {
     assert_eq!(asked.load(Ordering::SeqCst), fetched + 2);
 }
 
+// -- Sessions ---------------------------------------------------------------
+
+#[tokio::test]
+async fn sign_ins_never_end_the_sessions_of_the_account_s_own_devices() {
+    let server = TestServer::start_on(fresh_database().await).await;
+    let alice = Person::new();
+    Client::login(&server, &alice).await;
+    make_home_account(&server, &alice, "alice").await;
+    let own = session(&server, "alice", Some(&alice)).await;
+    let idle = session(&server, "alice", Some(&alice)).await;
+    for _ in 0..50 {
+        session(&server, "alice", None).await;
+    }
+    sqlx::query("UPDATE account_sessions SET expires_at = now() + interval '1 day' WHERE device_key IS NOT NULL")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    let sign_in = async || -> String {
+        let device = B64.encode(Person::new().device.public().to_vec());
+        let made: Value = http
+            .post(url(&server, "/v1/account/sessions"))
+            .bearer_auth(&own)
+            .json(&json!({ "device_key": device }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        made["token"].as_str().unwrap().to_owned()
+    };
+    let kept = async |token: &str| -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM account_sessions WHERE token_hash = $1)")
+            .bind(Sha256::digest(B64.decode(token).unwrap()).as_slice())
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    sign_in().await;
+    assert!(kept(&idle).await);
+    // A device is listed only after it signed in: however many of the
+    // account's own devices there are, its session isn't the one to end.
+    sqlx::query("UPDATE account_sessions SET device_key = $1")
+        .bind(alice.device.public().to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let new = sign_in().await;
+    assert!(kept(&new).await);
+}
+
 // -- People and devices nobody lists ------------------------------------------
 
 async fn held(server: &TestServer, person: &Person) -> bool {

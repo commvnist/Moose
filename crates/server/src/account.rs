@@ -1287,8 +1287,10 @@ enum WayIn<'a> {
 const MAX_SESSIONS: i64 = 50;
 
 /// Makes a session for `name`, naming the device that signed in when the
-/// client said which. Past `MAX_SESSIONS` the ones that would lapse first,
-/// which went unused longest, end.
+/// client said which. Past `MAX_SESSIONS` those of devices the account
+/// doesn't list end first, then those that would lapse first, which went
+/// unused longest: so someone who only knows the password signs none of the
+/// person's own devices out.
 async fn new_session(
     conn: &mut sqlx::PgConnection,
     name: &str,
@@ -1305,17 +1307,24 @@ async fn new_session(
     .bind(device.map(|d| d.to_vec()))
     .execute(&mut *conn)
     .await?;
-    let ended = sqlx::query(
-        "DELETE FROM account_sessions WHERE token_hash IN (
-             SELECT token_hash FROM account_sessions WHERE name = $1
-             ORDER BY expires_at DESC, created_at DESC OFFSET $2)",
-    )
-    .bind(name)
-    .bind(MAX_SESSIONS)
-    .execute(conn)
-    .await?
-    .rows_affected();
-    if ended > 0 {
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM account_sessions WHERE name = $1")
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await?;
+    if sessions > MAX_SESSIONS {
+        let listed = listed_devices(conn, name).await?;
+        sqlx::query(
+            "DELETE FROM account_sessions WHERE token_hash IN (
+                 SELECT token_hash FROM account_sessions WHERE name = $1
+                 ORDER BY token_hash = $3 DESC, coalesce(device_key = ANY($4), false) DESC,
+                          expires_at DESC, created_at DESC OFFSET $2)",
+        )
+        .bind(name)
+        .bind(MAX_SESSIONS)
+        .bind(Sha256::digest(token).as_slice())
+        .bind(listed)
+        .execute(&mut *conn)
+        .await?;
         static TOLD: std::sync::LazyLock<crate::limits::Episodes<String>> =
             std::sync::LazyLock::new(Default::default);
         if TOLD.first(name.to_owned(), Instant::now()) {
@@ -1326,6 +1335,35 @@ async fn new_session(
         }
     }
     Ok(B64.encode(token))
+}
+
+/// The keys of the devices `name`'s identity document lists.
+async fn listed_devices(
+    conn: &mut sqlx::PgConnection,
+    name: &str,
+) -> Result<Vec<Vec<u8>>, Failure> {
+    let stored: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT i.document FROM home_accounts a JOIN identities i USING (identity_key)
+         WHERE a.name = $1",
+    )
+    .bind(name)
+    .fetch_optional(conn)
+    .await?;
+    let Some(stored) = stored else {
+        return Ok(Vec::new());
+    };
+    let stored =
+        Signed::decode(stored.as_slice()).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let known =
+        KnownIdentity::first_seen(&stored).map_err(|e| ServerError::Corrupt(e.to_string()))?;
+    let document = known.document();
+    Ok(document
+        .devices
+        .iter()
+        .map(|d| d.device_key)
+        .filter(|d| !document.revoked.contains(d))
+        .map(|d| d.to_vec())
+        .collect())
 }
 
 /// The account a bearer token signs in, renewing it for another 30 days,
