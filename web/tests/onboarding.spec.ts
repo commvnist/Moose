@@ -6501,7 +6501,7 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
     await settings.getByLabel("PIN or passphrase").fill("246810");
     await settings.getByLabel("Again").fill("246810");
     await settings.getByRole("button", { name: "Add", exact: true }).click();
-    await expect(settings.getByText(/with your PIN or passphrase as the other way in/)).toBeVisible({ timeout: 30_000 });
+    await expect(settings.getByText(/^This device is locked with a passkey, with your PIN or passphrase/)).toBeVisible({ timeout: 30_000 });
     // The PIN changes, proven by the passkey; the new PIN's proof isn't kept.
     await crash(true);
     await settings.getByRole("button", { name: "Change PIN or passphrase…" }).click();
