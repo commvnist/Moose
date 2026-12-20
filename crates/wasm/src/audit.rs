@@ -18,8 +18,9 @@ use std::collections::{BTreeSet, HashMap};
 
 /// What is asked for: the newest `limit` entries that match.
 pub struct Query {
-    /// A member, hex: what they did and what was done to them.
-    pub person: Option<String>,
+    /// The keys a member has had, hex: what they did and what was done to
+    /// them. Without any, what concerns anyone.
+    pub person: Vec<String>,
     /// One of the kinds of [`read`]; none is all but "devices".
     pub kind: Option<String>,
     pub limit: usize,
@@ -165,12 +166,12 @@ pub fn read(log: &[Signed], key: Option<&NamesKey>, query: &Query) -> Value {
         };
         let by = hex(&entry.author);
         let about = line.target.as_deref().map(hex);
-        if !asked
+        let theirs = query.person.is_empty()
             || query
                 .person
-                .as_ref()
-                .is_some_and(|p| *p != by && Some(p) != about.as_ref())
-        {
+                .iter()
+                .any(|key| *key == by || Some(key) == about.as_ref());
+        if !asked || !theirs {
             continue;
         }
         found.push_front(json!({
@@ -579,7 +580,8 @@ fn describe(
         }
         Change::Timeout(c) => {
             let who = Member(c.member.clone());
-            let parts = if c.approve {
+            // An approval carries a past time; one that doesn't is a time-out.
+            let parts = if c.approve && c.until <= time {
                 vec![say("approved "), who]
             } else if c.until <= time {
                 vec![say("ended the time-out of "), who]
@@ -791,11 +793,13 @@ mod tests {
             ),
             (ANA, Change::Timeout(timeout(4600, false))),
             (ANA, Change::Timeout(timeout(1, true))),
+            // Marked as an approval, but it silences.
+            (ANA, Change::Timeout(timeout(9000, true))),
             (BEN, Change::UpdateIdentity(pb::UpdateIdentity::default())),
             (BEN, Change::Leave(pb::Leave {})),
         ];
         let all = Query {
-            person: None,
+            person: vec![],
             kind: None,
             limit: 50,
         };
@@ -803,6 +807,7 @@ mod tests {
             sentences(changes.clone(), &all),
             [
                 "people: left",
+                "people: timed out Ben for 8000, until 9000 (spam)",
                 "people: approved Ben (spam)",
                 "people: timed out Ben for 3600, until 4600 (spam)",
                 "channels: changed #plans: renamed it to #ideas and set slow mode to 60",
@@ -815,7 +820,7 @@ mod tests {
             ]
         );
         let bens = Query {
-            person: Some(hex(&BEN)),
+            person: vec![hex(&[3; 32]), hex(&BEN)],
             kind: Some("people".into()),
             limit: 1,
         };

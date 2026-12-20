@@ -2023,8 +2023,17 @@ impl Session {
 
     /// The audit log in sentences, newest first, as JSON (see
     /// [`audit::read`]): the newest `limit` entries, of one
-    /// `kind`, and done by or to `person` (hex) where those are given.
+    /// `kind`, and done by or to `person` (hex) where those are given,
+    /// under whichever key they held at the time.
     pub fn audit_log(&self, person: Option<String>, kind: Option<String>, limit: u32) -> String {
+        let person = person.map_or_else(Vec::new, |id| {
+            let c = self.engine.community();
+            let member = c.and_then(|c| c.members.iter().find(|(key, _)| hex(key) == id));
+            member.map_or_else(
+                || vec![id.clone()],
+                |(_, m)| m.identity.key_history().iter().map(hex).collect(),
+            )
+        });
         let query = audit::Query {
             person,
             kind,
