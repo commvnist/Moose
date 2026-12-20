@@ -108,6 +108,11 @@ const LEASE_WAIT_MS: u64 = 60_000;
 /// on the log gets (1 s, 3 s and 9 s apart), each counted only once the
 /// one before is answered, so a slow answer is waited for.
 const BEYOND_FETCHES: u32 = catch_up::MAX_TRIES;
+/// How long a slot waits after each refusal in a row that says this device
+/// is behind its group or the log, while nothing new came of fetching both.
+/// The first is tried again at once, as two devices often change a group
+/// together.
+const REFUSED_WAITS_MS: [u64; 7] = [0, 1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
 /// How many of a group's newest commits are searched for a welcome that
 /// adds this device.
 const WELCOME_SEARCH: u64 = 20;
@@ -953,6 +958,11 @@ struct Slot {
     restart_at: Option<u64>,
     /// How often this device started the group again lately.
     restarts: Restarts,
+    /// Sends and commits refused in a row as behind, with nothing new from
+    /// the server since the first ([`REFUSED_WAITS_MS`]).
+    refusals: usize,
+    /// Nothing is tried again before then, unless something new comes.
+    retry_at: Option<u64>,
     /// The log head whose change this device holds the server's claim on.
     lease: Option<u64>,
     /// Another device holds the claim: not tried for again before then.
@@ -2660,6 +2670,8 @@ impl Engine {
             slot.busy = false;
             slot.claims.clear();
             slot.segments_asked = None;
+            slot.refusals = 0;
+            slot.retry_at = None;
         }
         self.wait_anew();
         for channel in self.channels.values_mut() {
@@ -3659,6 +3671,7 @@ impl Engine {
                 s.sent_commit = None;
                 s.unordered = false;
                 s.busy = false;
+                self.moved_on(slot);
                 self.sync_slot(slot);
             }
             (
@@ -3671,6 +3684,7 @@ impl Engine {
                 Reply::MessageAccepted(a),
             ) => {
                 self.slots.entry(slot).or_default().busy = false;
+                self.moved_on(slot);
                 if sealed
                     && let Some(Outgoing::Text(text)) =
                         self.channels.get(&channel).and_then(|ch| ch.outbox.front())
@@ -4044,7 +4058,7 @@ impl Engine {
                         if code == ErrorCode::StaleHead {
                             self.fetch_entries();
                         }
-                        self.sync_slot(slot);
+                        self.refused_as_behind(slot);
                     }
                     _ => {
                         self.idle(slot);
@@ -4072,8 +4086,7 @@ impl Engine {
                     // The group moved or must follow the log first; the
                     // text stays queued and is sealed again.
                     ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
-                        s.again = true;
-                        self.sync_slot(slot);
+                        self.refused_as_behind(slot);
                     }
                     _ => {
                         let ch = self.channels.entry(channel).or_default();
@@ -4980,6 +4993,10 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        let slots: Vec<Id> = self.slots.keys().copied().collect();
+        for slot in slots {
+            self.moved_on(slot);
+        }
         self.carry_names_key();
         self.log_moved = true;
         self.offer_logged_document(&decoded);
@@ -5047,10 +5064,17 @@ impl Engine {
     /// Syncs the text channels' `group` an event names, or the group of
     /// `channel` where it names none (per-channel mode).
     fn sync_group(&mut self, group: Id, channel: Id) {
+        if let Some(slot) = self.named_slot(group, channel) {
+            self.sync_slot(slot);
+        }
+    }
+
+    /// The slot of the group an event names, as [`Engine::sync_group`].
+    fn named_slot(&self, group: Id, channel: Id) -> Option<Id> {
         if self.shared() && group != 0 {
-            self.sync_slot(group);
+            Some(group)
         } else {
-            self.sync_channel(channel);
+            self.slot_of(channel)
         }
     }
 
@@ -5176,11 +5200,10 @@ impl Engine {
                 if self.community.as_ref().map(|c| c.head_sequence) < Some(b.head_sequence) {
                     self.fetch_entries();
                 }
-                let slot = if self.shared() && b.group != 0 {
-                    Some(b.group)
-                } else {
-                    self.slot_of(b.channel)
-                };
+                let slot = self.named_slot(b.group, b.channel);
+                if let Some(slot) = slot {
+                    self.moved_on(slot);
+                }
                 // A notice that only names a device to add ranks no one.
                 if let Some(slot) = slot.filter(|_| !b.ranked.is_empty()) {
                     let ranked = b
@@ -5193,7 +5216,12 @@ impl Engine {
                 self.sync_group(b.group, b.channel);
             }
             Some(E::Commit(c)) if c.call => self.sync_call(c.channel),
-            Some(E::Commit(c)) => self.sync_group(c.group, c.channel),
+            Some(E::Commit(c)) => {
+                if let Some(slot) = self.named_slot(c.group, c.channel) {
+                    self.moved_on(slot);
+                }
+                self.sync_group(c.group, c.channel);
+            }
             Some(E::Presence(p)) => {
                 if let Ok(who) = PublicKey::from_bytes(&p.identity) {
                     let changed = if p.online {
@@ -5354,6 +5382,11 @@ impl Engine {
             s.again = true;
             return;
         }
+        if s.retry_at.is_some_and(|at| self.now_ms < at) {
+            s.turn_at = s.retry_at;
+            return;
+        }
+        s.retry_at = None;
         s.busy = true;
         s.again = false;
         let from_epoch = s.group.as_ref().map_or(0, Group::epoch);
@@ -5372,6 +5405,30 @@ impl Engine {
                 call: false,
             }),
         );
+    }
+
+    /// The server refused the slot's send or commit as behind its group or
+    /// the log: brings both in step and tries again, ever later while that
+    /// brings nothing new.
+    fn refused_as_behind(&mut self, slot: Id) {
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        let wait = REFUSED_WAITS_MS[s.refusals.min(REFUSED_WAITS_MS.len() - 1)];
+        s.refusals += 1;
+        s.retry_at = (wait > 0).then_some(now + wait);
+        self.sync_slot(slot);
+    }
+
+    /// Something new came that the slot's group may follow: a send or
+    /// commit refused as behind is tried again now.
+    fn moved_on(&mut self, slot: Id) {
+        let now = self.now_ms;
+        if let Some(s) = self.slots.get_mut(&slot) {
+            s.refusals = 0;
+            if s.retry_at.take().is_some() {
+                s.turn_at = Some(now);
+            }
+        }
     }
 
     /// The step ended: runs another sync if one was asked for meanwhile.
@@ -5531,6 +5588,7 @@ impl Engine {
             }
             last = Some(commit.epoch);
             s.beyond = None;
+            s.refusals = 0;
             if let Some(group) = s.group.take_if(|g| !g.is_active()) {
                 // Removed from the group: it can't be read until re-added,
                 // and a welcome back to the same group id needs the old

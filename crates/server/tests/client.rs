@@ -109,6 +109,11 @@ struct Double {
     refuse_commits: bool,
     /// Claims on a change the device asked for.
     leases_asked: usize,
+    /// Messages are refused STALE_EPOCH without reaching the server, as by
+    /// one that lost the group's last commits.
+    refuse_sends: bool,
+    /// Messages so refused.
+    sends_refused: usize,
     /// Claims are answered ALREADY_DONE, as when another device holds
     /// the change, without reaching the server.
     refuse_leases: bool,
@@ -460,6 +465,13 @@ impl Peer {
                 }
                 Some(Request::GetEntries(_)) if !self.double.fail_entries => {
                     self.double.entries_asked += 1;
+                }
+                Some(Request::SendMessage(_)) if self.double.refuse_sends => {
+                    self.double.sends_refused += 1;
+                    self.engine
+                        .receive(&refuse(ErrorCode::StaleEpoch).encode_to_vec(), self.clock())
+                        .unwrap();
+                    continue;
                 }
                 Some(Request::SendMessage(m)) if m.control => self.double.sent_control += 1,
                 Some(Request::SendMessage(m)) if self.double.swallow_sends => {
@@ -4072,6 +4084,32 @@ async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
     pass(&mut owner_peer, &mut bob_peer, 1).await;
     bob_peer.send(general, "in again").await;
     alongside(&mut bob_peer, owner_peer.text(general, "in again")).await;
+}
+
+#[tokio::test]
+async fn a_text_refused_again_and_again_is_tried_ever_later_until_something_new_comes() {
+    let (server, owner, mut owner_peer, general) = set_up().await;
+    owner_peer.engine.set_sealed_sending(false);
+    owner_peer.double.refuse_sends = true;
+    let now = owner_peer.clock();
+    owner_peer.engine.send_text(general, "held up", now);
+    for _ in 0..30 {
+        owner_peer.run_for(Duration::from_millis(100)).await;
+        owner_peer.clock_ahead_ms += 900;
+    }
+    // At once, again at once, then after 1, 2, 5 and 15 s.
+    let tries = owner_peer.double.sends_refused;
+    assert!((4..=7).contains(&tries), "{tries} tries in 30 s");
+
+    // The next would be 30 s later.
+    owner_peer.double.refuse_sends = false;
+    let mut admin = Client::login(&server, &owner).await.0;
+    let entry = admin.entry(&owner.identity, create_channel("plans")).await;
+    admin.submit(entry).await.unwrap();
+    let sent = owner_peer.text(general, "held up");
+    tokio::time::timeout(Duration::from_secs(10), sent)
+        .await
+        .expect("not tried again when the log moved");
 }
 
 #[tokio::test]

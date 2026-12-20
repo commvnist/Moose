@@ -120,6 +120,9 @@ doesn't exist.
 - **An app that lost its place in a channel gets back in by itself** after
   about a minute, even with nobody else online: after its data was lost,
   say, or a long time away. The limits are the same.
+- **An app whose messages the server can't take for now asks less and
+  less often.** It tried hundreds of times a minute, on the app's battery
+  and the server's time. It goes on as soon as something changes.
 - **What was said while an app was out of a channel is read once it is
   back,** where its owner may read older messages and someone who has them
   is online.
