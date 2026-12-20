@@ -12,6 +12,7 @@ interface Text {
 /// connection, as JSON in place of a frame.
 export interface Part {
   space: string;
+  /// What it tells the app.
   events?: unknown[];
   /// This text is refused: no longer queued, and told as failed.
   refuse?: string;
@@ -84,7 +85,8 @@ class Engine {
     throw new Error("unreachable");
   }
   view() {
-    return JSON.stringify({ member: true, community: null, me: "me", hiding: false });
+    const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
+    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, community: { name: "", root: `root ${this.space}`, ...none } });
   }
 }
 

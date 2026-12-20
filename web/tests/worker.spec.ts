@@ -26,7 +26,7 @@ globalThis.WebSocket = class {
 };
 `;
 /// Put after it: what a test asks of it and looks at.
-const INSIDE = "\nglobalThis.inside = { serve, sessionOf, conns, saver, communityCards };";
+const INSIDE = "\nglobalThis.inside = { serve, sessionOf, conns, saver, communityCards, kept: () => history };";
 
 test.beforeAll(async () => {
   const asked = readdirSync(path("../src"))
@@ -54,7 +54,10 @@ test.beforeAll(async () => {
         transform(code, id) {
           if (id.endsWith("/fake/engine.ts"))
             return code + missing.map((n) => `\nexport const ${n} = () => { throw new Error("${n}: not in the stand-in"); };`).join("");
-          if (id.endsWith("/src/worker.ts")) return ALONE + code + INSIDE;
+          if (id.includes("/src/worker.ts")) {
+            const made = id.endsWith("?keeps-none") ? code.replace(/const KEEP_HISTORY = [^;]+;/, "const KEEP_HISTORY = false;") : code;
+            return ALONE + made + INSIDE;
+          }
         },
         configureServer: (s) => () => {
           s.middlewares.use((_, response) => response.setHeader("content-type", "text/html").end("<title>a tab</title>"));
@@ -102,11 +105,11 @@ async function device(context: BrowserContext, followed = false, more: Record<st
 }
 
 /// The worker of the app opened in a tab of its own.
-async function tab(context: BrowserContext): Promise<{ page: Page; worker: Worker }> {
+async function tab(context: BrowserContext, script = "/src/worker.ts"): Promise<{ page: Page; worker: Worker }> {
   const page = await context.newPage();
   await page.goto(origin);
   const started = page.waitForEvent("worker");
-  await page.evaluate(() => void new Worker("/src/worker.ts", { type: "module" }));
+  await page.evaluate((url) => void new Worker(url, { type: "module" }), script);
   const worker = await started;
   await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
   await worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }));
@@ -152,6 +155,81 @@ const closed = ({ worker }: Tab): Promise<number> => worker.evaluate(() => (glob
 /// What is said at `place`.
 const notice = ({ worker }: Tab, place: string): Promise<string | null> =>
   worker.evaluate((at) => (globalThis as any).inside.sessionOf(at).screen.notice, place);
+
+/// A message as the engine tells of it.
+const message = (id: number, text: string, more: Record<string, unknown> = {}) => ({
+  ...{ type: "message", channel: 1, id, ref: `r${id}`, hash: `h${id}`, sender: "bea", sentAt: id, serverTime: id, text, attachments: [] },
+  ...{ replyTo: null, targetRef: null, emoji: [], previews: [], reaction: null, edit: null, thread: null, ...more },
+});
+/// The messages shown in `ROOM`.
+const shows = ({ worker }: Tab): Promise<string[]> =>
+  worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages[1] ?? []).map((m: any) => m.text), ROOM);
+/// The messages this device has of `ROOM` on its disk, once all it was told
+/// before is there.
+const keeps = ({ worker }: Tab): Promise<string[]> =>
+  worker.evaluate(async (where) => {
+    const { messages } = await (globalThis as any).inside.kept().newest({ where, root: "root 7" }, 50);
+    return messages.map((m: any) => m.text).sort();
+  }, ROOM);
+/// Makes showing `text` fail, and taking anything off the screen.
+const fails = ({ worker }: Tab, text: string) =>
+  worker.evaluate(
+    ([room, bad]) => {
+      const { messages } = (globalThis as any).inside.sessionOf(room).screen;
+      const list = (messages[1] ??= []);
+      list.splice = (at: number, none: number, m: { text: string }) => {
+        if (m.text === bad) throw new TypeError(`can't show "${bad}"`);
+        return Array.prototype.splice.call(list, at, none, m);
+      };
+      Object.defineProperty(messages, 1, {
+        get: () => list,
+        set() {
+          throw new TypeError("can't take it off the screen");
+        },
+      });
+    },
+    [ROOM, text] as const,
+  );
+
+test("a message that can't be shown is kept, as is all that came with it, and a deletion takes its text away", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const logged: string[] = [];
+  one.page.on("console", (m) => logged.push(m.text()));
+  await says(one, HOME, { space: "7", events: [message(1, "to be deleted")] });
+  await fails(one, "a secret");
+  const edit = { targetRef: "r2", edit: { target: 2 } };
+  await says(one, HOME, {
+    space: "7",
+    events: [message(2, "a secret"), message(3, "said after"), { type: "deleted", channel: 1, id: 1 }, message(4, "a better secret", edit), message(5, "last")],
+  });
+  expect(await shows(one)).toEqual(["to be deleted", "said after", "a better secret", "last"]);
+  const told = logged.filter((line) => line.includes("couldn't be shown"));
+  expect(told).toHaveLength(2);
+  expect(told.join()).not.toContain("secret");
+  expect(await keeps(one)).toEqual(["a better secret", "a secret", "last", "said after"]);
+  // Nor does one on the disk that can't be shown hide the others there.
+  await one.worker.evaluate(
+    (where) => (globalThis as any).inside.kept().keep({ where, root: "root 7" }, { channel: 1, id: 1, serverTime: 1, text: "no files listed" }),
+    ROOM,
+  );
+  expect(await keeps(one)).toContain("no files listed");
+  await save(one);
+  await one.page.close();
+  const next = await tab(context);
+  await expect.poll(() => shows(next)).toEqual(["a secret", "said after", "a better secret", "last"]);
+});
+
+test("a device that keeps no messages keeps none of those it shows", async ({ context }) => {
+  await device(context);
+  const one = await tab(context, "/src/worker.ts?keeps-none");
+  await says(one, HOME, { space: "7", events: [message(1, "only shown")] });
+  expect(await shows(one)).toEqual(["only shown"]);
+  await save(one);
+  await one.page.close();
+  const next = await tab(context);
+  expect(await keeps(next)).toEqual([]);
+});
 
 test("a message removed in one tab isn't sent by another tab's account, opened after", async ({ context }) => {
   await device(context);

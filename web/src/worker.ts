@@ -1018,7 +1018,7 @@ function pushNow() {
     inviteLink: saved?.servers[active]?.inviteLink ?? null,
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: saved?.recovery ?? null,
-    warning: listWarning,
+    warning: keepWarning ?? listWarning,
     // With no community shown (none at home), Home is.
     atHome: atHome || !saved?.servers[active],
     home,
@@ -1133,7 +1133,7 @@ function afterOwn(c: Conn, session: Session) {
     },
     (error) => unsaved(ws, error),
   );
-  handle(c, events);
+  showEach(session, events, (events) => handle(c, events));
 }
 
 /// The engines on `c`: its own, and its conversations'.
@@ -1155,12 +1155,37 @@ function apart(place: string, session: Session, act: (session: Session) => void)
   } catch (error) {
     console.error(`comvoip: something went wrong with ${place}:`, error);
   }
+  if (answers(session)) return true;
+  setTimeout(() => readAgain(place, session, true));
+  return false;
+}
+
+/// The event each list of them is at while it is shown.
+const reached = new WeakMap<EngineEvent[], EngineEvent>();
+
+/// Shows `events`, which `session` gave. One that can't be shown keeps none
+/// behind it from being shown and kept: the engine counts them all as taken.
+function showEach(session: Session, events: EngineEvent[], show: (events: EngineEvent[]) => void) {
+  for (let left = events; ; ) {
+    try {
+      return show(left);
+    } catch (error) {
+      const at = reached.get(left);
+      if (!at || !answers(session)) throw error;
+      // The kind alone: an error's own words may quote a message.
+      console.error(`comvoip: an event (${at.type}) couldn't be shown: ${error instanceof Error ? error.name : typeof error}`);
+      left = [...left.slice(left.indexOf(at) + 1), { type: "changed" }];
+    }
+  }
+}
+
+/// Whether `session` still answers: one that broke off inside a call, even
+/// one that only reads, refuses this one.
+function answers(session: Session): boolean {
   try {
-    // One that broke off in a call that only reads refuses this one still.
     session.tick(Date.now());
     return true;
   } catch {
-    setTimeout(() => readAgain(place, session, true));
     return false;
   }
 }
@@ -1550,6 +1575,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   const kept = keptOf(c);
   let changed = false;
   for (const event of events) {
+    reached.set(events, event);
     if (callEvent(c.host, event)) continue;
     if (c.community && !elsewhere && event.type === "failed" && event.channel === null) {
       // Only signing in here, for what this server hosts besides the
@@ -1767,6 +1793,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
     }
   }
+  reached.delete(events);
   const engine = engineOf(c);
   if (!changed || !engine) return;
   const wasOut = screen.view?.removed === true;
@@ -2139,7 +2166,11 @@ function received(
   // there), so it is found by what it says now.
   const list: (ChatMessage & Pick<KeptMessage, "shown">)[] = k.screen.messages[m.channel] ?? [];
   for (const e of list) if (edits(e, m)) m.shown = { text: e.text, by: e.id };
-  const unnamed = k.screen.messages[m.channel]?.find((x) => x.id === m.id && !x.hash);
+  const there = list.find((x) => x.id === m.id);
+  const unnamed = there && !there.hash ? there : undefined;
+  // Kept before it is shown, so that what goes wrong there loses nothing.
+  const place = there ? null : placeOf(where, k);
+  if (place) history!.keep(place, m);
   if (!addMessage(k.screen, m, where)) {
     if (unnamed?.hash) keepAgain(where, k, m.channel, m.id);
     return null;
@@ -2147,8 +2178,6 @@ function received(
   const target = m.edit && list.find((x) => x.id === m.edit!.target);
   if (target && edits(m, target)) change(list, target.id, { shown: { text: m.text, by: m.id } });
   readings.get(k.screen.messages)?.get(m.channel)?.arrived(m);
-  const place = placeOf(where, k);
-  if (place) history!.keep(place, m);
   return m;
 }
 
@@ -2190,10 +2219,8 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
       (r) => r.ref !== undefined && m.targetRef === r.ref && (m.edit?.target === r.id || m.reaction?.target === r.id),
     );
   const gone = [...new Set([id, ...removed.map((m) => m.id), ...list.filter(named).map((m) => m.id)])];
-  k.screen.messages[channel] = list.filter((m) => !gone.includes(m.id));
-  const loaded = k.screen.loaded;
-  if (loaded?.[channel]) loaded[channel] = loaded[channel].filter((m) => !gone.includes(m.id));
-  for (const x of gone) readings.get(k.screen.messages)?.get(channel)?.forget(x);
+  // Dropped here before it leaves the screen, so that what goes wrong there
+  // leaves no text behind.
   const place = placeOf(where, k);
   // First, while each message is still kept to name them: its edits and
   // reactions kept but not loaded.
@@ -2202,6 +2229,10 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
     k.dropped.add(`${channel}:${x}`);
     if (place) history!.drop(place, channel, x);
   }
+  k.screen.messages[channel] = list.filter((m) => !gone.includes(m.id));
+  const loaded = k.screen.loaded;
+  if (loaded?.[channel]) loaded[channel] = loaded[channel].filter((m) => !gone.includes(m.id));
+  for (const x of gone) readings.get(k.screen.messages)?.get(channel)?.forget(x);
 }
 
 /// Keeps message `id` again as it is now shown: marked, say.
@@ -2225,16 +2256,31 @@ function showKept(where: string, k: Keeper) {
   const place = placeOf(where, k);
   if (!place) return;
   k.keptFor = session;
-  void history.newest(place, KEPT_FIRST).then(({ messages, earlier }) => {
-    if (k.session !== session) return;
-    for (const m of messages) {
-      if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where);
-    }
-    k.screen.earlier = earlier;
-    judgeHeld(k);
-    push();
-    countViewed();
-  });
+  void history.newest(place, KEPT_FIRST).then(
+    ({ messages, earlier }) => {
+      if (k.session !== session) return;
+      for (const m of messages) addKept(where, k, m);
+      k.screen.earlier = earlier;
+      judgeHeld(k);
+      push();
+      countViewed();
+    },
+    () => {
+      // Read again when the session next has something to show.
+      if (k.keptFor === session) k.keptFor = null;
+    },
+  );
+}
+
+/// Shows `m`, which this device kept, unless it was deleted since. One that
+/// can't be shown doesn't keep the others from it: it is read at each start.
+function addKept(where: string, k: Keeper, m: KeptMessage) {
+  if (k.dropped.has(`${m.channel}:${m.id}`)) return;
+  try {
+    addMessage(k.screen, m, where);
+  } catch (error) {
+    console.error(`comvoip: a kept message couldn't be shown: ${error instanceof Error ? error.name : typeof error}`);
+  }
 }
 
 /// Counts what is kept before the messages of the channel shown, which is
@@ -2269,9 +2315,7 @@ function readingOf(where: string, k: Keeper, channel: number): Reading | null {
       channel,
       list: () => messages[channel] ?? [],
       setList: (list) => (messages[channel] = list),
-      add: (m) => {
-        if (!k.dropped.has(`${m.channel}:${m.id}`)) addMessage(k.screen, m, where);
-      },
+      add: (m) => addKept(where, k, m),
       readTo: () => saved?.read?.[where]?.channels[channel] ?? Infinity,
       live: () => k.screen.messages === messages,
       changed: (span) => {
@@ -3978,7 +4022,7 @@ function spaceGave(c: Conn, s: Space, session: Session) {
     },
     (error) => unsaved(ws, error),
   );
-  handleSpace(c, s, events);
+  showEach(session, events, (events) => handleSpace(c, s, events));
 }
 
 function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
@@ -3995,6 +4039,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   let dropped = false;
   let raced = false;
   for (const event of events) {
+    reached.set(events, event);
     if (callEvent(s.key, event)) continue;
     switch (event.type) {
       case "ownDocument":
@@ -4132,6 +4177,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
     }
   }
+  reached.delete(events);
   if (!changed || !s.session || !saved || !kept) return;
   const wasOut = screen.view?.removed === true;
   screen.view = viewOf(s.session);
@@ -6268,8 +6314,10 @@ async function inboxOnce() {
   const { items } = (await response.json()) as { items: { id: number; item: string }[] };
   pruneAsked();
   let handled = 0;
-  const drop = (id: number) => {
+  // What the item changed here is saved first: the home has the only copy.
+  const drop = async (id: number) => {
     handled += 1;
+    await persist();
     return account("DELETE", `/v1/inbox/${id}`);
   };
   type Opened = {
@@ -6510,6 +6558,9 @@ let syncing: Promise<void> = Promise.resolve();
 /// for the account API, or it lapsed. Signing in on a device (S11's
 /// device sign-in) gives a new one.
 let listWarning: string | null = null;
+/// Why messages received aren't in the kept history.
+let keepWarning: string | null = null;
+const KEEP_FAILS = "New messages can't be stored on this device right now. Free some space on it, then open the app again.";
 const LIST_UNSAVED =
   "You're signed out on this device. Sign in again, so your other devices see changes to your server list.";
 
@@ -8322,6 +8373,8 @@ async function finishAccount(state: Saved, session: { token: string }) {
     active = key;
     open(key);
   }
+  // No state saved before this one holds a text still to be sent.
+  opened = true;
 }
 
 /// The home's connection: its community, or, for an account in none
@@ -8339,7 +8392,12 @@ async function openAccount(): Promise<{ account: boolean }> {
   // Messages kept without an account here, or while the app flag is
   // off, go.
   if (!raw || !KEEP_HISTORY) await History.erase();
-  if (KEEP_HISTORY) history = await store.openHistory(stale);
+  if (KEEP_HISTORY) {
+    history = await store.openHistory(stale, (failing) => {
+      keepWarning = failing ? KEEP_FAILS : null;
+      push();
+    });
+  }
   if (!raw || !KEEP_HISTORY) await store.eraseDrafts();
   if (!raw) {
     push();
@@ -9010,6 +9068,7 @@ async function serve(request: Request): Promise<unknown> {
         );
         enqueue(who.address, who.identity, { type: "friendAccept", dmsAtHome: saved.dmsAtHome });
       }
+      await persist();
       await account("DELETE", `/v1/inbox/${request_.id}`);
       requests = requests.filter((r) => r !== request_);
       push();
