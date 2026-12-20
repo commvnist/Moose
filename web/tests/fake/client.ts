@@ -5,7 +5,7 @@
 // asks; whoever tests with it drives the rest through `window.fake`.
 
 import { apply, Sent } from "../../src/changes";
-import type { Channel, ChatMessage, FileInfo, Member, Request, Screen } from "../../src/protocol";
+import type { Channel, ChatMessage, Draft, FileInfo, Member, Request, Screen } from "../../src/protocol";
 import { roomFor } from "../../src/pictures";
 import { Reading } from "../../src/reading";
 import type { History, KeptMessage } from "../../src/store";
@@ -403,6 +403,9 @@ async function serve(r: Request): Promise<unknown> {
       screen.pins = { ...screen.pins, [of]: r.pins };
       push();
       return null;
+    case "keepDrafts":
+      stored.push({ at: performance.now(), drafts: r.drafts });
+      return null;
     case "react":
       arrive({ channel: of, sender: ME, reaction: { target: r.target, emoji: r.emoji, remove: r.remove }, targetRef: r.targetRef });
       return null;
@@ -428,12 +431,17 @@ export class Client {
   screen = () => told;
   onNotice = () => () => {};
   onRemoved = () => () => {};
+  onDrafts = () => () => {};
   onProfiles = () => () => {};
   onCall = () => () => {};
 }
 
+/// The drafts the page had stored, with when it did.
+const stored: { at: number; drafts: Record<string, Draft | null> }[] = [];
+
 const fake = {
   arrive,
+  stored,
   /// Changes the screen as the worker would.
   set(part: Partial<Screen>) {
     Object.assign(screen, part);

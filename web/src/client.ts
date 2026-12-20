@@ -1,7 +1,7 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
 import { apply } from "./changes";
-import type { CallEvent, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
+import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 
 export type Notice = Extract<Push, { type: "notify" }>;
 
@@ -25,6 +25,7 @@ export class Client {
   private last: Screen | null = null;
   private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
   private noticeListeners = new Set<(notice: Notice) => void>();
+  private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
 
   constructor() {
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
@@ -38,6 +39,8 @@ export class Client {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {
           for (const listener of this.profileListeners) listener(data.profiles);
+        } else if (data.type === "drafts") {
+          for (const listener of this.draftListeners) listener(data.drafts);
         } else if (data.type === "notify") {
           for (const listener of this.noticeListeners) listener(data);
         } else {
@@ -84,6 +87,11 @@ export class Client {
   onNotice(listener: (notice: Notice) => void): () => void {
     this.noticeListeners.add(listener);
     return () => this.noticeListeners.delete(listener);
+  }
+
+  onDrafts(listener: (drafts: Record<string, Draft>) => void): () => void {
+    this.draftListeners.add(listener);
+    return () => this.draftListeners.delete(listener);
   }
 
   onRemoved(listener: (keysChanged: boolean) => void): () => void {

@@ -245,3 +245,67 @@ test("a message sent as a file is chosen for it goes with the file", async ({ pa
   await expect(row).toContainText("minutes.txt");
   await expect(field).toHaveValue("");
 });
+
+test("a draft is stored about once a second while it is typed, and erased as it is sent", async ({ page }) => {
+  await open(page);
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.pressSequentially("a thought that takes some three seconds to write", { delay: 60 });
+  await field.press("Enter");
+  await expect(page.locator("[data-message]", { hasText: "a thought that takes" })).toHaveCount(1);
+  const stored = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.stored.map((s) => ({ at: s.at, draft: Object.values(s.drafts)[0] })));
+  const erased = stored.pop()!;
+  expect(erased.draft).toBeNull();
+  expect(stored.length).toBeGreaterThan(0);
+  for (let i = 1; i < stored.length; i++) expect(stored[i].at - stored[i - 1].at).toBeGreaterThan(900);
+  expect("a thought that takes some three seconds to write").toContain(stored.at(-1)!.draft!.text);
+});
+
+test("drafts are kept sealed, open again after a first lock, and go with the account", async ({ page }) => {
+  await page.goto(origin);
+  const seen = await page.evaluate(async () => {
+    const { Store } = (await import("/src/store.ts" as string)) as typeof import("../src/store");
+    const raw = () =>
+      new Promise<Record<string, unknown>>((done, fail) => {
+        const r = indexedDB.open("comvoip", 1);
+        r.onerror = () => fail(r.error);
+        r.onsuccess = () => {
+          const s = r.result.transaction("kv").objectStore("kv");
+          const keys = s.getAllKeys();
+          const all = s.getAll();
+          all.onsuccess = () => (r.result.close(), done(Object.fromEntries(keys.result.map((k, i) => [k, all.result[i]]))));
+        };
+      });
+    const readable = async () =>
+      Object.values(await raw()).some((v) => {
+        const data = (v as { data?: ArrayBuffer }).data;
+        return data ? new TextDecoder().decode(data).includes("secret") : JSON.stringify(v).includes("secret");
+      });
+    const store = await Store.open();
+    const other = await Store.open();
+    await Promise.all([
+      store.changeDrafts("ada", { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } } }),
+      other.changeDrafts("ada", { design: { text: "from another tab" } }),
+    ]);
+    const before = { mine: await store.drafts("ada"), another: await store.drafts("bea"), readable: await readable() };
+    const secret = crypto.getRandomValues(new Uint8Array(32));
+    const way = { kind: "pin", salt: new Uint8Array(16), m: 1, t: 1, p: 1, digits: true } as const;
+    await store.relock(null, { pin: { secret, way }, passkey: null }, false, null, null);
+    const locked = await Store.open();
+    const shut = locked.locked() !== null && !(await readable());
+    const names = Object.keys(await raw());
+    await locked.unlock({ kind: "pin", secret }, false, null as never);
+    const after = await locked.drafts("ada");
+    await locked.changeDrafts("ada", { design: null });
+    const left = Object.keys(await locked.drafts("ada"));
+    await locked.forget();
+    return { before, shut, names, after, left, gone: Object.keys(await raw()).filter((k) => k.startsWith("drafts")) };
+  });
+  const both = { general: { text: "a secret plan", replyTo: { id: 7, sender: "bea", ref: "r" } }, design: { text: "from another tab" } };
+  expect(seen.before).toEqual({ mine: both, another: {}, readable: false });
+  expect(seen.shut).toBe(true);
+  expect(seen.names).toContain("drafts@2");
+  expect(seen.names).not.toContain("drafts");
+  expect(seen.after).toEqual(both);
+  expect(seen.left).toEqual(["general"]);
+  expect(seen.gone).toEqual([]);
+});

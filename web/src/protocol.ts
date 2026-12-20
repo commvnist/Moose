@@ -135,6 +135,8 @@ export type Request =
   /// once, its progress showing in `uploads`.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
   | { op: "attach"; channel: number; conversation?: string; file: File; size?: { width: number; height: number } }
+  /// Stores drafts as they now are, by key (drafts.ts); null erases one.
+  | { op: "keepDrafts"; drafts: Record<string, Draft | null> }
   /// Removes an upload from the composer.
   | { op: "unattach"; id: string }
   /// Fetches and opens a file a message carries: answers a Blob, typed
@@ -1044,11 +1046,22 @@ export type CallEvent =
   | { type: "callUnentitled"; channel: number; devices: string[] }
   | { type: "callLeft"; channel: number; message: string };
 
+/// What is written in a field and not yet sent, but for its files.
+export interface Draft {
+  /// With its mentions as a message carries them.
+  text: string;
+  /// A forum post's.
+  title?: string;
+  replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook">;
+}
+
 export type Push =
   /// What changed of the screen (changes.ts).
   | { type: "screen"; change: Change }
   /// Every profile this device could open, by address, whenever one changes.
   | { type: "profiles"; profiles: Record<string, Profile> }
+  /// The drafts this device kept, by key, before any screen.
+  | { type: "drafts"; drafts: Record<string, Draft> }
   /// A system notification to show, while the page isn't looked at.
   | { type: "notify"; title: string; body: string; tag: string; place: string; conversation: boolean }
   | { type: "call"; where: string; event: CallEvent }

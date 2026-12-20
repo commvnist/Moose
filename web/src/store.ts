@@ -9,7 +9,7 @@
 // is kept only wrapped, under a key a PIN or passphrase gives (through
 // Argon2id), so a copy opens nothing without it (docs/design/0003).
 
-import type { ChatMessage, FileInfo } from "./protocol";
+import type { ChatMessage, Draft, FileInfo } from "./protocol";
 import { plain } from "./markdown";
 import { editsMessage } from "./rich";
 import { matches, terms, words } from "./search";
@@ -591,6 +591,17 @@ function call<T>(db: IDBDatabase, mode: IDBTransactionMode, run: (s: IDBObjectSt
 /// first names, can't overwrite what the new key seals.
 const ACCOUNT = ["account", "account@2"] as const;
 const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
+/// What is written and not sent, under names of its own: an app from before
+/// drafts were kept neither reads nor writes them.
+const DRAFTS = ["drafts", "drafts@2"] as const;
+/// One tab at a time changes the drafts, each only its own.
+const DRAFTS_LOCK = "comvoip-drafts";
+
+interface KeptDrafts {
+  /// The identity that wrote them: another account's are not shown.
+  of: string;
+  drafts: Record<string, Draft>;
+}
 
 export class Store {
   /// Writes and the switch to a new storage key run one at a time, so no
@@ -959,7 +970,7 @@ export class Store {
   private async rekey(key: CryptoKey, history: History | boolean): Promise<void> {
     const lock = this.lock!;
     const old = lock.rekeying!;
-    for (const [before, after] of [ACCOUNT, SIGNING_IN]) {
+    for (const [before, after] of [ACCOUNT, SIGNING_IN, DRAFTS]) {
       const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(before));
       if (sealed) {
         const value = await unseal<unknown>(old, sealed).catch((error: unknown) => {
@@ -1002,7 +1013,7 @@ export class Store {
   /// included: this device was removed. Its lock goes too.
   async forget(): Promise<void> {
     await call(this.db, "readwrite", (s) => {
-      for (const name of [...ACCOUNT, ...SIGNING_IN, "lock"]) s.delete(name);
+      for (const name of [...ACCOUNT, ...SIGNING_IN, ...DRAFTS, "lock"]) s.delete(name);
       return s.count();
     });
     this.lock = null;
@@ -1024,6 +1035,46 @@ export class Store {
     } else {
       await this.write(name, value);
     }
+  }
+
+  /// The drafts `of` left, by key. What doesn't open is no draft: a lock
+  /// set by an app that doesn't know them leaves them under a key gone.
+  async drafts(of: string): Promise<Record<string, Draft>> {
+    const old = this.lock?.rekeying;
+    try {
+      let kept = await this.read<KeptDrafts>(DRAFTS[this.lock ? 1 : 0]);
+      if (!kept && old) {
+        const sealed = await call<Sealed | undefined>(this.db, "readonly", (s) => s.get(DRAFTS[0]));
+        kept = sealed ? await unseal<KeptDrafts>(old, sealed) : null;
+      }
+      return kept?.of === of ? kept.drafts : {};
+    } catch (error) {
+      console.error("comvoip: the drafts kept here didn't open:", error);
+      return {};
+    }
+  }
+
+  /// Keeps each of `changes` in place of what was kept under its key; null
+  /// erases it. The others stay as another tab may have left them.
+  async changeDrafts(of: string, changes: Record<string, Draft | null>): Promise<void> {
+    await navigator.locks.request(DRAFTS_LOCK, async () => {
+      const drafts = await this.drafts(of);
+      for (const [key, draft] of Object.entries(changes)) {
+        if (draft) drafts[key] = draft;
+        else delete drafts[key];
+      }
+      if (Object.keys(drafts).length === 0) await this.eraseDrafts();
+      else await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts } satisfies KeptDrafts);
+    });
+  }
+
+  async eraseDrafts(): Promise<void> {
+    await this.exclusive(() =>
+      this.guarded(this.lock?.generation ?? null, (s) => {
+        s.delete(DRAFTS[0]);
+        return s.delete(DRAFTS[1]);
+      }),
+    );
   }
 
   /// The messages this browser keeps, sealed under the same key.

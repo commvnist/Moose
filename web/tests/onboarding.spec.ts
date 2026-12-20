@@ -6747,6 +6747,20 @@ test.describe.serial("reading and writing in a busy channel", () => {
     await owner.getByRole("button", { name: "general", exact: true }).click();
     await expect(box(owner)).toHaveValue("half a thought about @Max");
 
+    // It is there after the app was closed, until it is emptied.
+    await owner.waitForTimeout(1500);
+    await owner.reload();
+    await expect(box(owner)).toHaveValue("half a thought about @Max", { timeout: 30_000 });
+    await notes.click();
+    await expect(notesBox).toHaveValue("for the notes channel");
+    await notesBox.fill("");
+    await owner.waitForTimeout(500);
+    await owner.reload();
+    await notes.click({ timeout: 30_000 });
+    await expect(notesBox).toHaveValue("");
+    await notesBox.fill("for the notes channel");
+    await owner.getByRole("button", { name: "general", exact: true }).click();
+
     // Ctrl+K finds a channel by a few of its letters.
     await owner.keyboard.press("Control+k");
     const switcher = owner.getByRole("dialog", { name: "Jump to a channel or conversation" });

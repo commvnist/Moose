@@ -2660,9 +2660,30 @@ async function persist() {
   });
 }
 
+/// The last change of the drafts kept here.
+let drafting: Promise<void> = Promise.resolve();
+
+/// Keeps drafts as `change` says, given the identity they are of. An
+/// operator's choice that devices keep no messages holds for them too.
+function keepDrafts(change: (of: string) => Promise<void>): Promise<void> {
+  const of = me?.identity;
+  if (!saved || !store || !of || !KEEP_HISTORY) return Promise.resolve();
+  drafting = drafting
+    .then(() => (saved ? change(of) : undefined))
+    .catch((error: unknown) => {
+      if (error instanceof StaleKey) stale();
+      else console.error("comvoip: drafts not kept:", error);
+    });
+  return drafting;
+}
+
 /// Forgets what this device kept of a community or conversation: its
-/// messages and what of them was read.
+/// messages, what of them was read, and what was written there and not sent.
 function forgetKept(place: string) {
+  void keepDrafts(async (of) => {
+    const there = Object.keys(await store!.drafts(of)).filter((key) => key.startsWith(`${place}\u0000`));
+    if (there.length > 0) await store!.changeDrafts(of, Object.fromEntries(there.map((key) => [key, null])));
+  });
   history?.forget(place);
   if (saved?.read) delete saved.read[place];
   if (saved?.notify) delete saved.notify.tokens[place];
@@ -6239,6 +6260,7 @@ async function removed(keysChanged = false) {
   inboxTimer = null;
   outboxTimer = null;
   await saving;
+  await drafting;
   history = null;
   await store?.forget();
   postMessage({ type: "removed", keysChanged } satisfies Push);
@@ -7712,6 +7734,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   // off, go.
   if (!raw || !KEEP_HISTORY) await History.erase();
   if (KEEP_HISTORY) history = await store.openHistory(stale);
+  if (!raw || !KEEP_HISTORY) await store.eraseDrafts();
   if (!raw) {
     push();
     return { account: false };
@@ -7728,6 +7751,7 @@ async function openAccount(): Promise<{ account: boolean }> {
   await persist();
   active = saved.home;
   whoAmI(saved);
+  if (KEEP_HISTORY) postMessage({ type: "drafts", drafts: await store.drafts(me!.identity) } satisfies Push);
   // The keys were changed, on another device or by this one's own
   // change whose answer was lost: settle that before connecting.
   const moved = await lookForKeyChange();
@@ -7868,6 +7892,7 @@ async function serve(request: Request): Promise<unknown> {
     case "eraseDevice": {
       for (const c of allConns()) close(c);
       saved = null;
+      await drafting;
       await Store.erase();
       return null;
     }
@@ -8163,6 +8188,9 @@ async function serve(request: Request): Promise<unknown> {
         if (over) throw new Problem(`That bot card is over a limit (${over[1]}). Its owner can make the bot again within it.`);
         throw new Problem("That isn't a bot card. Copy the whole code `comvoip-bot card` printed.");
       }
+    case "keepDrafts":
+      await keepDrafts((of) => store!.changeDrafts(of, request.drafts));
+      return null;
     case "attach":
       return attach(request.conversation ?? active, request.channel, request.file, request.size);
     case "contactCheck": {

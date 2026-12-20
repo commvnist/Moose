@@ -11,7 +11,7 @@ import {
   type KeyboardEvent,
   type Ref,
 } from "react";
-import { draftKey, keepDraft, keptDraft } from "../drafts";
+import { answered, draftKey, keepDraft, keptDraft } from "../drafts";
 import { named } from "../emoji";
 import { CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons";
 import { useMentions } from "../mentions";
@@ -19,12 +19,23 @@ import { EmojiPicker } from "../EmojiPicker";
 import { useEmojiLibrary } from "../MessageParts";
 import { sizeOf } from "../pictures";
 import { useLinkPreviews } from "../previews";
-import { IMAGE_TYPES, MAX_FILES, MAX_TITLE, type CustomEmoji, type LinkPreview, type UploadChip } from "../protocol";
+import {
+  IMAGE_TYPES,
+  MAX_FILES,
+  MAX_TITLE,
+  type CustomEmoji,
+  type Draft,
+  type LinkPreview,
+  type UploadChip,
+} from "../protocol";
 import type { Shown } from "../rich";
 import { client } from "../session";
 import { Notice } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
 import { useMentionOptions } from "./writing";
+
+/// The message a draft answers.
+export type Answered = NonNullable<Draft["replyTo"]>;
 
 export interface Written {
   /// With its mentions as the text carries them.
@@ -33,7 +44,7 @@ export interface Written {
   files: UploadChip[];
   emoji: CustomEmoji[];
   previews: LinkPreview[];
-  replyTo: Shown | null;
+  replyTo: Answered | null;
 }
 
 export interface Command {
@@ -93,7 +104,7 @@ export function Composer({
   wait: number;
   placeholder: string;
   label: string;
-  nameOf: (m: Shown) => string;
+  nameOf: (m: Answered) => string;
   onSend: (written: Written) => void;
   onCommand: (command: Command, args: string) => void;
   /// Edits the newest of one's own; false where there is none.
@@ -103,8 +114,8 @@ export function Composer({
   const options = useMentionOptions();
   const custom = useEmojiLibrary();
   const [draft, setDraft] = useState("");
-  const [title, setTitle] = useState("");
-  const [replying, setReplying] = useState<Shown | null>(null);
+  const [title, setTitle] = useState(() => keptDraft(keptAt)?.title ?? "");
+  const [replying, setReplying] = useState<Answered | null>(() => keptDraft(keptAt)?.replyTo ?? null);
   const [picking, setPicking] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   /// Sent once its files finish uploading.
@@ -120,12 +131,25 @@ export function Composer({
   const previewsFor = useLinkPreviews(maySend ? draft : "");
   const uploading = adding.length > 0 || files.some((f) => !f.ready);
 
-  // The draft stays with its channel or thread while another is shown.
+  // The draft stays with its channel or thread while another is shown, and
+  // while the app is closed.
+  const restored = useRef(false);
   useLayoutEffect(() => {
-    const kept = keptDraft(keptAt);
+    const kept = keptDraft(keptAt)?.text;
     if (kept) setDraft(mentions.restore(kept));
   }, []);
-  useEffect(() => keepDraft(keptAt, draft ? mentions.sent(draft) : ""), [keptAt, draft]);
+  useEffect(() => {
+    // The first time, what was kept is not in the field yet.
+    if (!restored.current) {
+      restored.current = true;
+      return;
+    }
+    keepDraft(keptAt, {
+      text: draft ? mentions.sent(draft) : "",
+      ...(title ? { title } : {}),
+      ...(replying ? { replyTo: replying } : {}),
+    });
+  }, [keptAt, draft, title, replying]);
 
   // A file is added once it was among `files`, also when removed since.
   const added = useRef(new Set<string>());
@@ -236,7 +260,7 @@ export function Composer({
   useImperativeHandle(ref, () => ({
     focus: () => box.current?.focus(),
     reply(m) {
-      setReplying(m);
+      setReplying(answered(m.message));
       box.current?.focus();
     },
     attach: (list) => void attach(list),

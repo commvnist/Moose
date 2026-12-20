@@ -36,6 +36,9 @@ doesn't exist.
   the next, Enter goes into one, Escape back to the field. Messages are
   edited in place.
 - **A name typed after "@" mentions its person** where only one goes by it.
+- **What you were writing is there after a restart or a crash,** with the
+  message it answers. It is kept encrypted with your messages on this
+  device, and erased when you send it, empty it or sign out.
 - **A file chosen just before you press Enter goes with the message.** It
   could be left out.
 - **Conversations stand in the order of their last message.**

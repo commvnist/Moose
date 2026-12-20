@@ -2978,8 +2978,8 @@ function Conversation({
   function send(w: Written) {
     play("messageOut");
     const key = crypto.randomUUID();
-    const ref = w.replyTo?.message.ref;
-    const replyTo = ref ? { id: w.replyTo!.message.id, ref } : undefined;
+    const ref = w.replyTo?.ref;
+    const replyTo = ref ? { id: w.replyTo!.id, ref } : undefined;
     const thread = root ? refOf(root) : null;
     list.current?.toEnd();
     hand({
@@ -3352,7 +3352,7 @@ function Conversation({
                           : "You can't send messages here"
           }
           label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
-          nameOf={(m) => webhookName(m.message, webhooks) ?? label(members.get(m.message.sender))}
+          nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
           onSend={send}
           onCommand={(c, args) => {
             list.current?.toEnd();
