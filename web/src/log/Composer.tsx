@@ -109,13 +109,16 @@ export function Composer({
   const [problem, setProblem] = useState<string | null>(null);
   /// Sent once its files finish uploading.
   const [waiting, setWaiting] = useState(false);
+  /// Files chosen and not yet among `files`, each by a name of its own
+  /// until the worker gives its id: a message sent meanwhile waits for them.
+  const [adding, setAdding] = useState<string[]>([]);
   const [, setThumbs] = useState(0);
   const box = useRef<HTMLTextAreaElement>(null);
   const emojiButton = useRef<HTMLButtonElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const mentions = useMentions(draft, setDraft, options);
   const previewsFor = useLinkPreviews(maySend ? draft : "");
-  const uploading = files.some((f) => !f.ready);
+  const uploading = adding.length > 0 || files.some((f) => !f.ready);
 
   // The draft stays with its channel or thread while another is shown.
   useLayoutEffect(() => {
@@ -124,9 +127,16 @@ export function Composer({
   }, []);
   useEffect(() => keepDraft(keptAt, draft ? mentions.sent(draft) : ""), [keptAt, draft]);
 
+  // A file is added once it was among `files`, also when removed since.
+  const added = useRef(new Set<string>());
+  useEffect(() => {
+    for (const f of files) added.current.add(f.id);
+    if (adding.some((id) => added.current.has(id))) setAdding(adding.filter((id) => !added.current.has(id)));
+  }, [files, adding]);
+
   const typed = draft.startsWith("/") ? draft.slice(1).split(/\s/, 1)[0].toLowerCase() : null;
   const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
-  const nothing = (!draft.trim() && files.length === 0) || (forum && !title.trim());
+  const nothing = (!draft.trim() && files.length + adding.length === 0) || (forum && !title.trim());
 
   function send() {
     if (wait > 0 || !maySend) return;
@@ -183,7 +193,7 @@ export function Composer({
       setProblem("You can't attach files here.");
       return;
     }
-    const taken = chosen.slice(0, Math.max(0, MAX_FILES - files.length));
+    const taken = chosen.slice(0, Math.max(0, MAX_FILES - files.length - adding.length));
     if (taken.length === chosen.length) setProblem(null);
     else if (taken.length === 0) setProblem(`A message carries up to ${MAX_FILES} files.`);
     else {
@@ -191,6 +201,8 @@ export function Composer({
       setProblem(`Only the first ${some} added: a message carries up to ${MAX_FILES}.`);
     }
     box.current?.focus();
+    const names = taken.map(() => crypto.randomUUID());
+    setAdding((now) => [...now, ...names]);
     const sizes = await Promise.all(taken.map(sizeOf));
     taken.forEach((file, i) => {
       const size = sizes[i];
@@ -198,8 +210,14 @@ export function Composer({
         (id) => {
           if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
           setThumbs((n) => n + 1);
+          setAdding((now) => now.map((x) => (x === names[i] ? id : x)));
         },
-        (e: unknown) => setProblem(e instanceof Error ? e.message : String(e)),
+        (e: unknown) => {
+          setProblem(e instanceof Error ? e.message : String(e));
+          // The words stay: a message goes with all that was chosen for it.
+          setWaiting(false);
+          setAdding((now) => now.filter((x) => x !== names[i]));
+        },
       );
     });
   }

@@ -227,3 +227,21 @@ test("the messages are one stop of the Tab key, and the arrows go from one to th
   await expect.poll(on).not.toBe(String(reached));
   expect(Math.abs(Number(await on()) - reached)).toBeLessThan(6);
 });
+
+test("a message sent as a file is chosen for it goes with the file", async ({ page }) => {
+  await open(page);
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await field.fill("the minutes");
+  // Both in one task: the worker has not heard of the file yet.
+  await field.evaluate((el) => {
+    const input = document.querySelector<HTMLInputElement>('.composer input[type="file"]')!;
+    const chosen = new DataTransfer();
+    chosen.items.add(new File(["x"], "minutes.txt", { type: "text/plain" }));
+    input.files = chosen.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  });
+  const row = page.locator("[data-message]", { hasText: "the minutes" });
+  await expect(row).toContainText("minutes.txt");
+  await expect(field).toHaveValue("");
+});

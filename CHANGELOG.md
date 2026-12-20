@@ -36,6 +36,8 @@ doesn't exist.
   the next, Enter goes into one, Escape back to the field. Messages are
   edited in place.
 - **A name typed after "@" mentions its person** where only one goes by it.
+- **A file chosen just before you press Enter goes with the message.** It
+  could be left out.
 - **Conversations stand in the order of their last message.**
 - **Settings keep still.** Your own settings, a community's and a channel's
   open in one window that stays the same size, with its sections in a list
