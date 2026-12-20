@@ -111,6 +111,12 @@ Grounds say how near a thing is: `sunken` (the rail, code), `surface` (lists, ba
 
 A person without a picture has one of nine fills, the same everywhere (`Avatar`). A role's colour is a bar before its name (`RoleTag`), never without the name and never on a person. Round marks at the end of a row say that something waits, so nothing else is one.
 
+## Name and mark
+
+The name people read is `APP` (`web/src/name.ts`, `desktop/src/name.js`). Let it wrap like any word, and don't count on its length or its capital. What is stored, signed or sent keeps names of its own (`web/scripts/kept.mjs`).
+
+The mark stands for the app, not for a place in it: on the sign-in and setup pages, on icons and on notifications. The button that goes home has a house. It is white on one flat indigo, the same in both themes, or one colour alone where the system asks for that. Change it only in `web/mark.svg`, then run `npm run mark`.
+
 ## Motion
 
 100 ms for hover and press, 160 for panels, 240 for dialogs. Nothing in a conversation moves by itself. With reduced motion asked for, nothing moves at all.
