@@ -3497,6 +3497,7 @@ test.describe.serial("a community from its setup link", () => {
     await other.goto(ORIGIN_B);
     await expect(log(other).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
     await context.setOffline(true);
+    await page.reload(); // a connection already open stays so
     await expect(page.getByText("You're offline. Messages go when you're back.")).toBeVisible({ timeout: 30_000 });
     await send(page, "the hall is booked");
     const booked = log(page).locator(".message", { hasText: "the hall is booked" });
