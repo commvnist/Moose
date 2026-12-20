@@ -3,7 +3,8 @@
 use comvoip_core::identity::{self, Document, IdentityError, KnownIdentity};
 use comvoip_core::keys::{PublicKey, Purpose};
 use comvoip_proto::Message;
-use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
+use futures_util::TryStreamExt;
 use sqlx::PgPool;
 
 use crate::bus::Events;
@@ -59,11 +60,47 @@ pub async fn login(
             identity: document.identity_key,
             device,
         }),
-        Err(_) => Err(LoginError::Api(ApiError::new(
-            ErrorCode::DeviceRevoked,
-            "This device was removed from your account. Sign in again to add it back.",
-        ))),
+        Err(_) => Err(LoginError::Api(ApiError {
+            newest_document: signed_form(pool, &document).await?.map(Box::new),
+            ..ApiError::new(
+                ErrorCode::DeviceRevoked,
+                "This device was removed from your account. Sign in again to add it back.",
+            )
+        })),
     }
+}
+
+/// `document` as its identity signed it, from what is stored or else from
+/// the community's log, which may hold a newer one.
+async fn signed_form(pool: &PgPool, document: &Document) -> Result<Option<Signed>, ServerError> {
+    let is_it =
+        |s: &Signed| identity::verify_document(s).is_ok_and(|d| d.digest == document.digest);
+    if let Some(stored) = stored_document(pool, &document.identity_key)
+        .await?
+        .filter(is_it)
+    {
+        return Ok(Some(stored));
+    }
+    let mut entries = sqlx::query_scalar::<_, Vec<u8>>(
+        "SELECT entry FROM governance_log WHERE space = 0 AND position($1 IN entry) > 0
+         ORDER BY sequence DESC",
+    )
+    .bind(document.identity_key.as_bytes().as_slice())
+    .fetch(pool);
+    while let Some(entry) = entries.try_next().await? {
+        let carried = Signed::decode(entry.as_slice())
+            .ok()
+            .and_then(|s| pb::CommunityEntry::decode(s.body.as_slice()).ok())
+            .and_then(|e| match e.change {
+                Some(Change::UpdateIdentity(u)) => u.document,
+                Some(Change::Join(j)) => j.identity_document,
+                _ => None,
+            });
+        if let Some(found) = carried.filter(is_it) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -218,6 +255,7 @@ async fn accept_over_stored(
         let now = stored_document(pool, &document.identity_key).await?;
         return Ok((now == stored).then_some((newest, None)));
     }
+    forget_other_move(pool, &newest).await?;
     // Removals new against the stored document; the rest were closed
     // when their removal was stored. With none stored, every removal:
     // a device may have signed in on the community's copy, which is
@@ -228,6 +266,20 @@ async fn accept_over_stored(
     };
     events.devices_revoked(newest.identity_key, newly_revoked);
     Ok(Some((newest, Some(presented.clone()))))
+}
+
+/// Drops what was said of a move elsewhere than `document`'s address: the
+/// account went on from there, or came back.
+pub(crate) async fn forget_other_move(
+    db: impl sqlx::PgExecutor<'_>,
+    document: &Document,
+) -> Result<(), ServerError> {
+    sqlx::query("DELETE FROM announced_moves WHERE identity_key = $1 AND address <> $2")
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(document.address.to_string())
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Whether an account here has this identity key.

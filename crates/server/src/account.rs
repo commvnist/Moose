@@ -517,6 +517,54 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// Notes, once per account, the devices removed before `removed_devices`
+/// was kept. A removal by a signed-in device ended the sessions of the
+/// removed one, so a revoked device that a session still names wasn't
+/// removed that way.
+pub async fn note_earlier_removals(pool: &PgPool) -> Result<(), ServerError> {
+    let names: Vec<String> = sqlx::query_scalar("SELECT name FROM earlier_removals")
+        .fetch_all(pool)
+        .await?;
+    for name in names {
+        let mut tx = pool.begin().await?;
+        // Locked as a removal locks it.
+        let identity: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1 FOR UPDATE")
+                .bind(&name)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let document: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT document FROM identities WHERE identity_key = $1")
+                .bind(&identity)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(document) = document {
+            let document = Signed::decode(document.as_slice())
+                .ok()
+                .and_then(|d| identity::verify_document(&d).ok())
+                .ok_or_else(|| ServerError::Corrupt(format!("identity document of {name}")))?;
+            let revoked: Vec<Vec<u8>> = document.revoked.iter().map(|k| k.to_vec()).collect();
+            sqlx::query(
+                "INSERT INTO removed_devices (identity_key, device_key)
+                 SELECT $1, key FROM unnest($2::bytea[]) key
+                 WHERE NOT EXISTS (SELECT 1 FROM account_sessions WHERE name = $3 AND device_key = key)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&identity)
+            .bind(&revoked)
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("DELETE FROM earlier_removals WHERE name = $1")
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 // -- Ceremonies -------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
@@ -1870,6 +1918,63 @@ pub async fn session_put(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Where an account moves.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Move {
+    pub address: String,
+}
+
+/// `PUT /v1/account/move`: the person moves their account to `address`, as
+/// a device signed in to it says. The account's other devices follow the
+/// new address only once this is said.
+pub async fn move_put(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<Move>,
+) -> Result<StatusCode, Failure> {
+    let name = signed_in(&app.pool, &headers).await?;
+    let address = address::Address::parse(&body.address).map_err(|_| Failure::malformed())?;
+    sqlx::query(
+        "INSERT INTO announced_moves (identity_key, address)
+         SELECT identity_key, $2 FROM home_accounts WHERE name = $1
+         ON CONFLICT (identity_key) DO UPDATE SET address = excluded.address",
+    )
+    .bind(&name)
+    .bind(address.to_string())
+    .execute(&app.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What devices signed in to an account said of it here.
+#[derive(Deserialize, Serialize, Debug, PartialEq)]
+pub struct AccountWord {
+    /// Whether one of them removed the device asked about.
+    pub removed: bool,
+    /// Where the person moved the account.
+    pub moved_to: Option<String>,
+}
+
+/// `GET /.well-known/comvoip/word/{identity}/{device}`: what devices signed
+/// in to the account with this identity key said of it and of that device
+/// (both keys unpadded base64url). A document alone doesn't show it: the
+/// identity key signs any. Any site may read it.
+pub async fn account_word(
+    State(app): State<Arc<App>>,
+    Path((identity, device)): Path<(String, String)>,
+) -> Result<Json<AccountWord>, Failure> {
+    let (identity, device) = (decode_b64(&identity)?, decode_b64(&device)?);
+    let (removed, moved_to) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM removed_devices WHERE identity_key = $1 AND device_key = $2),
+                (SELECT address FROM announced_moves WHERE identity_key = $1)",
+    )
+    .bind(identity)
+    .bind(device)
+    .fetch_one(&app.pool)
+    .await?;
+    Ok(Json(AccountWord { removed, moved_to }))
+}
+
 pub async fn sign_out(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -2141,6 +2246,7 @@ pub async fn identity_put(
     .bind(document.recovery.sign_key.as_bytes().as_slice())
     .execute(&mut *tx)
     .await?;
+    crate::identity::forget_other_move(&mut *tx, &document).await?;
     // A removal ends the removed devices' sessions here, and every other
     // session that names no device the document lists (none, or one
     // being linked or signing in), since any of them could have come
@@ -2151,12 +2257,26 @@ pub async fn identity_put(
         .difference(&current.revoked)
         .map(|k| k.to_vec())
         .collect();
+    let listed: Vec<Vec<u8>> = document
+        .devices
+        .iter()
+        .map(|d| d.device_key.to_vec())
+        .collect();
+    // Listed again, it isn't removed any more.
+    sqlx::query("DELETE FROM removed_devices WHERE identity_key = $1 AND device_key = ANY($2)")
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(&listed)
+        .execute(&mut *tx)
+        .await?;
     if !revoked.is_empty() {
-        let listed: Vec<Vec<u8>> = document
-            .devices
-            .iter()
-            .map(|d| d.device_key.to_vec())
-            .collect();
+        sqlx::query(
+            "INSERT INTO removed_devices (identity_key, device_key)
+             SELECT $1, unnest($2::bytea[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(document.identity_key.as_bytes().as_slice())
+        .bind(&revoked)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "DELETE FROM account_sessions
              WHERE name = $1

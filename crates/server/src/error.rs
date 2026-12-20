@@ -3,7 +3,7 @@
 //! reporting a problem can quote it.
 
 use comvoip_core::community::Hub;
-use comvoip_proto::v1::{self as pb, ErrorCode};
+use comvoip_proto::v1::{self as pb, ErrorCode, Signed};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
@@ -11,6 +11,8 @@ pub struct ApiError {
     pub message: String,
     /// With `SpaceMoved`: where the space's log names its hub now.
     pub moved_to: Option<Hub>,
+    /// With `DeviceRevoked` at sign-in: the document that leaves it out.
+    pub newest_document: Option<Box<Signed>>,
 }
 
 impl ApiError {
@@ -19,6 +21,7 @@ impl ApiError {
             code,
             message: message.into(),
             moved_to: None,
+            newest_document: None,
         }
     }
 
@@ -73,6 +76,7 @@ impl ApiError {
                 .map(|h| h.domain.to_string())
                 .unwrap_or_default(),
             moved_space: self.moved_to.as_ref().map_or(0, |h| h.space),
+            newest_document: self.newest_document.as_deref().cloned(),
         }
     }
 }
