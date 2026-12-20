@@ -6330,6 +6330,13 @@ impl Engine {
     /// group carries (the first such channel by id), if the group is
     /// ready.
     fn send_next(&mut self, slot: Id) -> Result<(), ClientError> {
+        if self.is_reading() {
+            // A replica takes no message: a send would go unanswered, and
+            // the slot would follow nothing while it waits. Texts stay
+            // queued for the hub.
+            self.idle(slot);
+            return Ok(());
+        }
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
         let queued = self.slot_channels(slot).into_iter().find(|c| {
             group.is_some_and(|g| g.channel_epoch(*c).is_some())
@@ -9016,6 +9023,26 @@ mod tests {
             })
             .collect();
         assert_eq!(left, ["text"]);
+    }
+
+    #[test]
+    fn a_message_queued_while_reading_a_replica_leaves_the_channel_free() {
+        let mut e = engine();
+        e.assignment = Assignment::new(GroupMode::PerChannel);
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let group = e.device.create_group(7, 0, head).unwrap();
+        let slot = e.slots.entry(7).or_default();
+        slot.group = Some(group);
+        slot.busy = true;
+        let ch = e.channels.entry(7).or_default();
+        ch.outbox
+            .push_back(Outgoing::Control(pb::Content::default()));
+        e.reading = Some(("hub.example".into(), 5));
+        e.send_next(7).unwrap();
+        assert!(!e.slots[&7].busy);
     }
 
     #[test]

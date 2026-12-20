@@ -118,7 +118,8 @@ impl Engine {
         wrong_key: Option<u64>,
         failed_from: BTreeSet<PublicKey>,
     ) {
-        if !self.reads_history(channel) {
+        // A replica takes no request: they are made anew at the hub.
+        if self.is_reading() || !self.reads_history(channel) {
             return;
         }
         let now = self.now_ms;
