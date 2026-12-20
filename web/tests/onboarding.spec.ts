@@ -2356,12 +2356,13 @@ test.describe.serial("a community from its setup link", () => {
       await owner.getByRole("button", { name: "Permissions", exact: true }).click();
       const subjects = owner.getByRole("region", { name: "Permissions by role and member" });
       if (setting === "Deny") {
+        await subjects.getByRole("button", { name: "Add role…" }).click();
         await subjects.getByLabel("Role to add").selectOption({ label: "Moderator" });
-        await subjects.getByRole("button", { name: "Add", exact: true }).click();
+        await subjects.getByRole("button", { name: "Add role", exact: true }).click();
       } else {
         await subjects.getByRole("button", { name: "Moderator" }).click();
       }
-      await subjects.getByRole("radiogroup", { name: "Connect for Moderator" }).getByText(setting).click();
+      await subjects.getByRole("radiogroup", { name: "Join calls for Moderator" }).getByText(setting).click();
       await owner.getByRole("button", { name: "Close" }).click();
     };
     await connect("Deny");
