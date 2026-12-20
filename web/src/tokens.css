@@ -151,3 +151,12 @@
     --press: 1;
   }
 }
+
+/* Text so large that a phone holds few words across: a finger doesn't grow
+   with it, so what is pressed stays at 44 pixels and leaves the words the
+   room. */
+@media (max-width: 17em) {
+  :root {
+    --height-44: 44px;
+  }
+}

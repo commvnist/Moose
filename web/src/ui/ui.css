@@ -470,3 +470,58 @@ button.surface-item.active:hover:not(:disabled) {
     border-color: Highlight;
   }
 }
+
+/* -- Very large text on a phone -------------------------------------------- */
+
+/* Names and words get the width: things stack, and what only repeats what
+   is known makes way. */
+@media (max-width: 17em) {
+  .lock,
+  .channel-title > .muted,
+  .channel-title .sigil {
+    display: none;
+  }
+
+  /* As large as your own picture beside them. */
+  .server {
+    width: var(--space-32);
+    height: var(--space-32);
+  }
+
+  .dialog:not(.surface) {
+    width: calc(100vw - var(--space-16));
+    max-height: calc(100dvh - var(--space-16));
+  }
+
+  .dialog .dialog-header,
+  .dialog .dialog-body {
+    padding-inline: var(--space-12);
+  }
+
+  /* The main button, last, stays the nearest to the thumb. */
+  .actions,
+  .actions:has(> :nth-child(3)) {
+    grid-auto-flow: row;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .segmented {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .segmented label + label {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .setting,
+  .field-row {
+    flex-wrap: wrap;
+  }
+
+  .composer {
+    gap: var(--space-2);
+    padding-inline: var(--space-4);
+  }
+}

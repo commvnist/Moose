@@ -111,6 +111,12 @@
   }
 }
 
+@media (max-width: 17em) {
+  :root {
+    --height-44: 44px;
+  }
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --canvas: #16161b;
